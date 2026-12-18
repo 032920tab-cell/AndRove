@@ -667,6 +667,9 @@ impl LivePhysicsSimulator {
         input: &humanoid_motion::Input, swim_y: f64, goal: Option<[f64; 3]>) {
         use crate::rust_host::frame_phases::local_physics::{deep_enough, SWIM_SPEED};
         let mut input = *input;
+        if let Some(grip) = self.motion.grip {
+            input.facing = grip;
+        }
         let swimming = self.has_water() && input.forced.is_none()
             && !input.keep_velocity && input.mover_velocity.is_none()
             && self.motion.allows_state(humanoid_motion::SWIMMING)
@@ -1010,8 +1013,11 @@ impl LivePhysicsSimulator {
         self.sync_motion_from_body();
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
-            let off_floor = matches!(self.motion.state, humanoid_motion::CLIMBING | humanoid_motion::SWIMMING)
-                && self.motion.allows_state(self.motion.state);
+            let off_floor = match self.motion.state {
+                humanoid_motion::CLIMBING => self.has_climbing_contact(),
+                humanoid_motion::SWIMMING => self.motion.allows_state(humanoid_motion::SWIMMING),
+                _ => false,
+            };
             if (self.state.grounded || off_floor)
                 && self.motion.allows_state(humanoid_motion::JUMPING)
                 && !self.free_motion
@@ -1141,6 +1147,13 @@ impl LivePhysicsSimulator {
         self.state.grounded = false;
     }
 
+    fn has_climbing_contact(&mut self) -> bool {
+        if !self.motion.allows_state(humanoid_motion::CLIMBING) { return false; }
+        let [x,z] = self.motion.grip.unwrap_or_else(|| self.motion_input([0.;3], None).facing);
+        humanoid_motion::ladder_ahead(&self.surfaces, self.motion.position, &self.dimensions(),
+            [x,0.,z], &mut self.scratch).is_some()
+    }
+
     pub fn apply_jump(&mut self, speed: f64) -> Result<bool, LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
@@ -1155,6 +1168,10 @@ impl LivePhysicsSimulator {
         let dims = self.dimensions();
         let params = self.motion_params();
         let support = self.motion.takeoff_support(&self.surfaces, &dims, &params, &mut self.scratch);
+        if self.motion.state == humanoid_motion::CLIMBING && support.is_none()
+            && !self.has_climbing_contact() {
+            return Ok(false);
+        }
         let [x, y, z] = self.takeoff_velocity(support);
         let jumped = self.motion.jump_from_support(support, speed + y);
         self.state.grounded = self.motion.grounded;
@@ -7754,6 +7771,35 @@ mod tests {
                     sim.advance(1. + tick as f64 * 0.02, MovementIntent { direction }).unwrap();
                 }
                 assert_eq!(sim.humanoid_state() == humanoid_motion::CLIMBING, tick == 2, "server={server}");
+            }
+        }
+    }
+
+    #[test]
+    fn predicted_climber_rechecks_grip_for_direct_and_queued_jumps() {
+        for queued in [false, true] {
+            for keep in [false, true] {
+                let mut body = snapshot();
+                body.body.center = [0., 9., 0.];
+                body.body.half_size = [1., 3., 0.5];
+                body.body.grounded = false;
+                let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+                sim.set_humanoid_shape(2., 45.);
+                let truss = Collider::new(ShapeKind::Block, [2.25,10.,0.], sim.rotation,
+                    [2.,20.,2.], true).unwrap();
+                sim.set_surfaces(Arc::new(CollisionWorld::new(vec![truss])));
+                sim.step_once([1.,0.,0.], None, None).unwrap();
+                assert_eq!(sim.motion.state, humanoid_motion::CLIMBING);
+                if !keep {
+                    sim.set_surfaces(Arc::new(CollisionWorld::new(vec![])));
+                }
+                let jumped = if queued {
+                    sim.step_once([0.;3], Some(50.), None).unwrap()
+                } else {
+                    sim.apply_jump(50.).unwrap()
+                };
+                assert_eq!(jumped, keep, "queued={queued} keep={keep}");
+                assert_eq!(sim.state.velocity[1] > 40., keep);
             }
         }
     }

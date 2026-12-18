@@ -88,6 +88,7 @@ pub(super) struct StepInput {
 struct Predicted {
     consumed_jump: Option<u64>,
     motion_state: u8,
+    grip: Option<[f64; 2]>,
     sliding: bool,
     reactions: Option<Box<[crate::rust_host::frame_phases::local_physics::ReactionState]>>,
     step: u32,
@@ -445,6 +446,7 @@ impl Rewind {
         Predicted {
             consumed_jump: self.consumed_jump,
             motion_state: simulator.motion.state,
+            grip: simulator.motion.grip,
             sliding: simulator.motion.sliding,
             step, body: simulator.state, rotation: simulator.rotation,
             motor_rate: simulator.motor_rate,
@@ -983,6 +985,7 @@ impl Rewind {
             // state before that input, not the airborne state at receipt.
             // Keep the floor cleared: the corrected footprint can differ.
             simulator.motion.state = at_step.motion_state;
+            simulator.motion.grip = at_step.grip;
             self.consumed_jump = at_step.consumed_jump;
             simulator.motion.sliding = !grounded && at_step.sliding;
             simulator.reactions.clear();

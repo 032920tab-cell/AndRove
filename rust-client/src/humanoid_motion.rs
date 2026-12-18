@@ -376,6 +376,8 @@ pub(crate) struct Motion {
     pub(crate) state_enabled: u32,
     pub grounded: bool,
     pub floor: Option<Floor>,
+    // Horizontal approach at contact, independent of avatar turn lag.
+    pub(crate) grip: Option<[f64; 2]>,
     /// Ground contacts (touchdowns and supported steps) in the last call.
     pub contacts: usize,
     transitions: Vec<(u8, f32)>,
@@ -406,6 +408,7 @@ impl Motion {
             state_enabled: u32::MAX,
             grounded,
             floor: None,
+            grip: None,
             contacts: 0,
             transitions: Vec::new(),
             sliding: false,
@@ -425,6 +428,7 @@ impl Motion {
             return;
         }
         if self.state != state {
+            if state != CLIMBING { self.grip = None; }
             self.state = state;
             if self.transitions.len() >= MAX_TRANSITIONS {
                 self.transitions.remove(0);
@@ -517,6 +521,7 @@ impl Motion {
     }
 
     pub(crate) fn clear_floor_after_pivot(&mut self) {
+        self.grip = None;
         self.settling = false;
         self.floor = None;
         self.grounded = false;
@@ -802,6 +807,11 @@ impl Motion {
         let incoming_y = v[1];
         let climb = climb.filter(|n| !(grounded && -(input.move_dir[0] * n[0] + input.move_dir[2] * n[2]) <= 0.0));
         if let Some(climb_normal) = climb {
+            if self.state != CLIMBING {
+                let [x, _, z] = input.move_dir;
+                let len = x.hypot(z);
+                self.grip = Some(if len > 1e-3 { [x/len, z/len] } else { input.facing });
+            }
             // Up the truss at 0.7 WalkSpeed while pushing toward it, down while
             // pulling away; it hangs on without input.
             let toward = -(input.move_dir[0] * climb_normal[0] + input.move_dir[2] * climb_normal[2]);
