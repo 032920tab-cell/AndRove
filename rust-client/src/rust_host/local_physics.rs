@@ -4869,17 +4869,9 @@ fn run_simulation(
             let mut driven_facing = false;
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && combined_movers.iter().all(|m| match m {
-                    MoverSpec::AngularVelocity(_) => {
-                        driven_facing = true;
-                        true
-                    }
-                    MoverSpec::AlignOrientation(d) => {
-                        driven_facing |= d.constrains_yaw(root_pos, &root_rot);
-                        true
-                    }
-                    MoverSpec::BodyAngularVelocity { max_torque, .. }
-                    | MoverSpec::BodyGyro { max_torque, .. } => {
-                        driven_facing |= max_torque[1] > 0.;
+                    MoverSpec::AngularVelocity(_) | MoverSpec::AlignOrientation(_)
+                    | MoverSpec::BodyAngularVelocity { .. } | MoverSpec::BodyGyro { .. } => {
+                        driven_facing |= drives_yaw(m, root_pos, &root_rot);
                         true
                     }
                     MoverSpec::BodyVelocity { .. } => true,
@@ -9190,6 +9182,27 @@ fn fire_pair_touch(
 }
 
 // --- Mover & Constraint Parsing ---
+
+fn drives_yaw(spec: &MoverSpec, pos: [f64; 3], rot: &[f64; 9]) -> bool {
+    match spec {
+        MoverSpec::AngularVelocity(_) => true,
+        MoverSpec::AlignOrientation(d) => d.constrains_yaw(pos, rot),
+        MoverSpec::BodyAngularVelocity { max_torque, .. }
+        | MoverSpec::BodyGyro { max_torque, .. } => max_torque[1] > 0.,
+        _ => false,
+    }
+}
+
+pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str,
+    belongs: impl Fn(&str) -> bool) -> Option<bool> {
+    let workspace = ctx.borrow().services.get("Workspace")?.clone();
+    let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
+    if !in_scope(id) { return None; }
+    let (part, spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
+    if !belongs(&part) || spec.relative_body().is_some_and(belongs) { return None; }
+    let (pos, rot) = read_part_frame(ctx, &part)?;
+    Some(drives_yaw(&spec, pos, &rot))
+}
 
 fn lift_force(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> [f64; 3] {
     let [x, y, z] = mul_mat_vec(&frame.basis(rot), force);

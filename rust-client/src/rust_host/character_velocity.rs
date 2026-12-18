@@ -246,7 +246,7 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 }
 
 #[derive(Clone, Default)]
-struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>, f64)>>>);
+struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>, f64, bool)>>>);
 type LimitedTarget = (MoverTarget, Option<crate::humanoid_motion::MoverLimit>);
 
 pub(in crate::rust_host) fn compose_drive(previous: Option<LimitedTarget>, next: LimitedTarget) -> LimitedTarget {
@@ -549,6 +549,21 @@ fn vertical_accel(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> f64 {
         .map(|m| force / m).filter(|a| a.is_finite() && a.abs() <= 1e6).unwrap_or(0.)
 }
 
+const ANGULAR_CLASSES: [&str; 4] = ["AngularVelocity", "BodyAngularVelocity", "AlignOrientation", "BodyGyro"];
+
+fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> bool {
+    ANGULAR_CLASSES.iter().any(|class| {
+        let ids = {
+            let w = ctx.borrow();
+            if w.nodes.first_live_id_of_class(class).is_none() { return false; }
+            w.nodes.class_ids_unordered(&[class])
+        };
+        ids.iter().any(|id| crate::rust_host::frame_phases::local_physics::character_yaw_drive(
+            ctx, id, class, |part| assembly.contains(part),
+        ) == Some(true))
+    })
+}
+
 pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua::Result<()> {
     if replaying_intents(lua) || world::uses_actor_namespace(ctx) {
         return Ok(());
@@ -567,6 +582,7 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
             && world.nodes.first_live_id_of_class("BodyForce").is_none()
             && world.nodes.first_live_id_of_class("BodyThrust").is_none()
             && world.nodes.first_live_id_of_class("VectorForce").is_none()
+            && ANGULAR_CLASSES.iter().all(|class| world.nodes.first_live_id_of_class(class).is_none())
         {
             return Ok(());
         }
@@ -579,11 +595,13 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     let assembly = CharacterAssembly { ctx, root: &root, members: Default::default(), mass: Default::default() };
     let desired = active_character_mover_velocity(lua, ctx, &assembly);
     let lift = vertical_accel(ctx, &assembly);
+    let yaw = yaw_driven(ctx, &assembly);
     let unchanged = {
         let guard = state.borrow();
         match guard.get(&world_key) {
-            None => desired.is_none() && lift == 0.,
-            Some((prev_root, prev_vel, prev_lift)) => prev_root == &root && *prev_vel == desired && *prev_lift == lift,
+            None => desired.is_none() && lift == 0. && !yaw,
+            Some((prev_root, prev_vel, prev_lift, prev_yaw)) => prev_root == &root
+                && *prev_vel == desired && *prev_lift == lift && *prev_yaw == yaw,
         }
     };
     if unchanged {
@@ -600,6 +618,7 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         json!({
             "kind": "BodyMoverVelocity",
             "vertical_accel": lift,
+            "yaw_driven": yaw,
             "root_id": root,
             "player_id": player,
             "character_id": character,
@@ -610,8 +629,8 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     )?;
 
     let mut guard = state.borrow_mut();
-    if desired.is_some() || lift != 0. {
-        guard.insert(world_key, (root, desired, lift));
+    if desired.is_some() || lift != 0. || yaw {
+        guard.insert(world_key, (root, desired, lift, yaw));
     } else {
         guard.remove(&world_key);
     }

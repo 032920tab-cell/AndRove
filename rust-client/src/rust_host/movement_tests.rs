@@ -42,6 +42,29 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn yaw_drive_prediction_respects_free_twist_and_disabled_motors() {
+    let (lua, world) = runtime();
+    lua.load(r#"
+        local root=game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+        hold=Instance.new("AlignOrientation",root)
+        hold.Mode=Enum.OrientationAlignmentMode.OneAttachment
+        hold.Attachment0=Instance.new("Attachment",root)
+        hold.Attachment0.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        hold.CFrame=hold.Attachment0.CFrame
+    "#).exec().unwrap();
+    for (edit, expected) in [("", true), ("hold.AlignType=Enum.AlignType.PrimaryAxisParallel",false),
+        ("hold.Attachment0.CFrame=CFrame.identity",true), ("hold.Enabled=false",false),
+        ("gyro=Instance.new('BodyGyro',hold.Parent); gyro.MaxTorque=Vector3.yAxis*100",true),
+        ("gyro.MaxTorque=Vector3.xAxis*100",false)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["yaw_driven"],expected,"{edit}");
+    }
+}
+
+#[test]
 fn counter_torque_prediction_tracks_reference_and_enabled_state() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

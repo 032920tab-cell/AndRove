@@ -422,6 +422,7 @@ pub struct LivePhysicsSimulator {
     mover_axes: humanoid_motion::MoverAxes,
     mover_max_accel: Option<humanoid_motion::MoverLimit>,
     vertical_accel: f64,
+    yaw_driven: bool,
     velocity_pending: bool,
     launch_drift: [f64; 2],
     gravity: f64,
@@ -502,6 +503,7 @@ impl LivePhysicsSimulator {
             mover_axes: humanoid_motion::MoverAxes::Full,
             mover_max_accel: None,
             vertical_accel: 0.,
+            yaw_driven: false,
             velocity_pending: false,
             launch_drift: [0.; 2],
             gravity,
@@ -796,8 +798,10 @@ impl LivePhysicsSimulator {
         };
         // AutoRotate: the Humanoid turns its root toward the move direction.
         let initial = self.rotation;
-        self.rotation = self.facing.turn(initial, intent.direction, steering_seconds,
-            self.active_state.or(Some(self.motion.state)), self.free_motion);
+        if !self.yaw_driven {
+            self.rotation = self.facing.turn(initial, intent.direction, steering_seconds,
+                self.active_state.or(Some(self.motion.state)), self.free_motion);
+        }
         if initial != self.rotation && clock.fixed_steps > 0 {
             let yaw = prediction_facing::yaw_of;
             if let (Some(from),Some(to)) = (yaw(initial),yaw(self.rotation)) {
@@ -901,8 +905,10 @@ impl LivePhysicsSimulator {
         self.state.center = self.motion.position;
         self.state.velocity = self.motion.velocity;
         self.state.grounded = self.motion.grounded && !self.flying;
-        self.rotation = self.facing.turn(self.rotation, direction, self.stepper.step_seconds,
-            self.active_state.or(Some(self.motion.state)), self.free_motion);
+        if !self.yaw_driven {
+            self.rotation = self.facing.turn(self.rotation, direction, self.stepper.step_seconds,
+                self.active_state.or(Some(self.motion.state)), self.free_motion);
+        }
         self.velocity_pending = false;
         Ok(jumped)
     }
@@ -4221,7 +4227,8 @@ impl LocalPrediction {
                     self.rejected_intents += 1;
                     continue;
                 }
-                if intent.get("vertical_accel").is_some_and(|a| !a.as_f64().is_some_and(|v| v.abs() <= 1e6)) {
+                if intent.get("yaw_driven").is_some_and(|v| !v.is_boolean())
+                    || intent.get("vertical_accel").is_some_and(|a| !a.as_f64().is_some_and(|v| v.abs() <= 1e6)) {
                     return Err(LivePhysicsError::InvalidIntent);
                 }
                 let raw = intent
@@ -4842,6 +4849,7 @@ impl LocalPrediction {
                         simulator.set_limited_mover(Some(v), mover_axes(control)?, mover_limit(control)?)?;
                     }
                     simulator.vertical_accel = control["vertical_accel"].as_f64().unwrap_or_default();
+                    simulator.yaw_driven = control["yaw_driven"].as_bool().unwrap_or_default();
                     self.accepted_velocities += 1;
                 }
                 Some("SetStateEnabled") => {

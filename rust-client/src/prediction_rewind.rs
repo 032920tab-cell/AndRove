@@ -168,7 +168,7 @@ pub(super) struct Rewind {
     inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
     // Sparse change points on simulation steps, independent of input restamping.
-    movers: VecDeque<(u32, Mover, f64)>,
+    movers: VecDeque<(u32, Mover, f64, bool)>,
     /// Ground height and position of the server's last grounded pose.
     floor: Option<(f64, [f64; 2])>,
     /// A matching local collider supplies its own edges, slopes and holes.
@@ -340,7 +340,7 @@ impl Rewind {
 
     fn mover_at(&self, step: u32) -> Mover {
         self.movers.iter().rev().find(|(at, ..)| ahead(step, *at) >= 0)
-            .and_then(|(_, mover, _)| *mover)
+            .and_then(|(_, mover, ..)| *mover)
     }
 
     fn clear_history(&mut self) {
@@ -358,8 +358,9 @@ impl Rewind {
     fn record_mover(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
         let live = current_mover(simulator);
         let lift = simulator.vertical_accel;
-        if self.movers.back().map(|&(_, m, a)| (m, a)).unwrap_or_default() != (live, lift) {
-            self.movers.push_back((step, live, lift));
+        let yaw = simulator.yaw_driven;
+        if self.movers.back().map(|&(_, m, a, y)| (m, a, y)).unwrap_or_default() != (live, lift, yaw) {
+            self.movers.push_back((step, live, lift, yaw));
         }
     }
 
@@ -812,24 +813,29 @@ impl Rewind {
         self.push_history(self.snapshot(step_at, simulator));
         let live = current_mover(simulator);
         let live_lift = simulator.vertical_accel;
+        let live_yaw = simulator.yaw_driven;
         let mut change = self.movers.partition_point(|(at, ..)| ahead(step_at, *at) >= 0);
         if !confirmed_teleport {
             restore_mover(simulator, self.mover_at(step_at));
-            simulator.vertical_accel = self.movers.get(change.wrapping_sub(1)).map_or(0., |row| row.2);
+            let previous = self.movers.get(change.wrapping_sub(1));
+            simulator.vertical_accel = previous.map_or(0., |row| row.2);
+            simulator.yaw_driven = previous.is_some_and(|row| row.3);
         }
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
             let mut transition = None;
-            if let Some(&(at, mover, lift)) = self.movers.get(change) {
+            if let Some(&(at, mover, lift, yaw)) = self.movers.get(change) {
                 if at == step {
                     simulator.vertical_accel = lift;
+                    simulator.yaw_driven = yaw;
                     if mover != current_mover(simulator) { transition = Some(mover); }
                     change += 1;
                 }
             }
             if let Err(error) = self.simulate(simulator, step, transition) {
                 simulator.vertical_accel = live_lift;
+                simulator.yaw_driven = live_yaw;
                 restore_mover(simulator, live);
                 return Err(error);
             }
@@ -839,6 +845,7 @@ impl Rewind {
         // the live body before reconciliation. Replay overwrote that velocity.
         // Unlike a persistent target, a release won't reapply on the next step.
         simulator.vertical_accel = live_lift;
+        simulator.yaw_driven = live_yaw;
         if live.is_none() && simulator.mover_velocity.is_some() {
             simulator.release_mover(self.input_at(current.wrapping_add(1)).direction)?;
         } else {
@@ -1000,6 +1007,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn yaw_drive_replay_preserves_release_and_pending_lock() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        sim.yaw_driven = true;
+        rewind.record_input(1,100,StepInput { direction: [1.,0.,0.], jump: None });
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.rotation,start);
+        assert!(sim.state.center[0] > 0.);
+        sim.yaw_driven = false;
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let turned = sim.rotation;
+        assert_ne!(turned,start);
+        sim.yaw_driven = true;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: Some(start) };
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,24);
+        assert_eq!(sim.rotation,turned);
+        rewind.advance(&mut sim,125,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.rotation,turned);
+    }
+
+    #[test]
     fn replay_restores_vertical_force_changes_and_pending_release() {
         let mut sim = test_simulator([0.,100.,0.]);
         sim.state.grounded = false;
@@ -1107,7 +1139,7 @@ mod tests {
             assert!(sim.state.velocity[1] <= 0., "gap={gap}: {:?}", sim.state);
             rewind.advance(&mut sim, 112, None, 0., |_, _| {}).unwrap();
             assert!((sim.state.velocity[1] + 2. * 196.2 / 240.).abs() < 1e-8);
-            assert_eq!(rewind.movers.back(), Some(&(111, None, 0.)));
+            assert_eq!(rewind.movers.back(), Some(&(111, None, 0., false)));
         }
     }
 
