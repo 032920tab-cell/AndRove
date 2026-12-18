@@ -12181,6 +12181,48 @@ fn sleeping_chain_remeasures_every_span_after_payload_mass_changes() {
 }
 
 #[test]
+fn sleeping_pivots_correct_small_anchor_edits_without_gravity() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        pairsToCheck={}
+        for _,kind in {"HingeConstraint","BallSocketConstraint","UniversalConstraint","PlaneConstraint"} do
+            for _,reverse in {false,true} do
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide=true,false
+                p.Position=Vector3.new(0,50,0)
+                local q=Instance.new("Part",workspace)
+                q.CanCollide,q.Position=false,p.Position
+                local a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+                if kind=="UniversalConstraint" then b.CFrame=CFrame.Angles(math.pi/2,0,0) end
+                local j=Instance.new(kind,workspace)
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                table.insert(pairsToCheck,{a,b,kind})
+            end
+        end
+        function edit(x)
+            for _,pair in pairsToCheck do pair[1].Position=Vector3.new(x,0,0) end
+        end
+        function verify()
+            for _,pair in pairsToCheck do
+                local gap=(pair[1].WorldPosition-pair[2].WorldPosition).Magnitude
+                assert(gap<1e-8,pair[3].." gap "..gap)
+            end
+        end
+    "#).exec().unwrap();
+    let state=ensure_state(&lua);
+    tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+    for offset in [0.00005,-0.000002,0.] {
+        lua.load(format!("edit({offset})")).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("verify()").exec().unwrap();
+        let before=state.borrow().runs;
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(state.borrow().runs,before);
+    }
+}
+
+#[test]
 fn sleeping_pivots_wake_for_small_resolved_gravity_arms() {
     for class in ["RopeConstraint","RodConstraint","HingeConstraint","BallSocketConstraint",
                   "CylindricalConstraint","PlaneConstraint"] {

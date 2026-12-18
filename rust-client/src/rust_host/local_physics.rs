@@ -2887,7 +2887,7 @@ fn active_mechanical_constraint_parts(
         } else {
             cylinder::Spin::surface(ctx, cid, &class, &part0, None)
         };
-        if len3(sub3(p,q)) <= 1e-4 && !spin.wake(&r,&s) {
+        if len3(sub3(p,q)) <= PIN_REST_DISTANCE && !spin.wake(&r,&s) {
             if u0 == u1 { return None; }
             let (base, tip, pivot) = if u0 { (&part1,&part0,q) } else { (&part0,&part1,p) };
             let moving = part_has_active_local_velocity(ctx, base) && {
@@ -3354,12 +3354,16 @@ fn pivot_gravity_load(
     physics_socket::Socket::read(ctx, id, class).gravity_load(&a, &b, torque)
 }
 
+// Use the same positional thresholds for waking and projecting a joint.
+const PIN_REST_DISTANCE: f64 = 1e-7;
+const PLANE_REST_DISTANCE: f64 = 1e-8;
+
 // Keep numerical noise at a settled distance from retriggering the solver
 // without swallowing small edits or treating a short link as a pin.
 fn distance_stop_tolerance(length: f64) -> f64 {
     // Zero-length links use the socket solver, whose position threshold
     // is 1e-14 in squared distance.
-    if length == 0. { 1e-7 } else { 1e-9_f64.min(length * 1e-6) }
+    if length == 0. { PIN_REST_DISTANCE } else { 1e-9_f64.min(length * 1e-6) }
 }
 
 fn mechanical_constraint_wants_wake(
@@ -3371,7 +3375,7 @@ fn mechanical_constraint_wants_wake(
 ) -> bool {
     if legacy_axis(cls) {
         return physics_joints::rotate_frames(ctx,id,att0_id,att1_id).is_some_and(|((p,r),(q,s))|
-            len3(sub3(p,q)) > 1e-4 || cylinder::Spin::surface(ctx,id,cls,att0_id,None).wake(&r,&s));
+            len3(sub3(p,q)) > PIN_REST_DISTANCE || cylinder::Spin::surface(ctx,id,cls,att0_id,None).wake(&r,&s));
     }
     if cls == "LineForce" {
         return physics_line::Line::read(ctx, id)
@@ -3389,8 +3393,8 @@ fn mechanical_constraint_wants_wake(
         "AnimationConstraint" => animation::Drive::read(ctx, id)
             .is_some_and(|drive| drive.wants_wake(p0, r0, p1, r1)),
         "TorsionSpringConstraint" => torsion::Spring::read(ctx, id).wants_wake(&r0, &r1),
-        "PlaneConstraint" => dot3(delta, col0(&r0)).abs() > 1.0e-4,
-        "BallSocketConstraint" | "UniversalConstraint" => dist > 1.0e-4
+        "PlaneConstraint" => dot3(delta, col0(&r0)).abs() > PLANE_REST_DISTANCE,
+        "BallSocketConstraint" | "UniversalConstraint" => dist > PIN_REST_DISTANCE
             || physics_socket::Socket::read(ctx, id, cls).wants_wake(&r0, &r1),
         "SpringConstraint" => {
             let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.0).max(0.0);
@@ -3418,7 +3422,7 @@ fn mechanical_constraint_wants_wake(
             (dist - length).abs() > distance_stop_tolerance(length)
                 || rod::limits(ctx, id).is_some_and(|angles| rod::outside(delta, &r0, &r1, angles))
         }
-        "HingeConstraint" => dist > 1e-4 || cylinder::Spin::hinge(ctx, id).wake(&r0, &r1),
+        "HingeConstraint" => dist > PIN_REST_DISTANCE || cylinder::Spin::hinge(ctx, id).wake(&r0, &r1),
         "PrismaticConstraint" | "CylindricalConstraint" => {
             if cls == "PrismaticConstraint" && r0.iter().zip(r1).any(|(a,b)| (a-b).abs() > 1e-4) {
                 return true;
@@ -7578,7 +7582,7 @@ fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     // projected Attachment1, and exchange impulses at that same point.
     let speed = dot3(sub3(sub3(v1, v0), cross3(w0, offset)), normal);
     if speed == 0. {
-        return distance.abs() > 1e-8;
+        return distance.abs() > PLANE_REST_DISTANCE;
     }
     let point = sub3(p1, scale3(normal, distance * im1 / sum));
     let response = mc.ep0.response(bodies, point, normal) + mc.ep1.response(bodies, point, normal);
@@ -7587,7 +7591,7 @@ fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
         mc.ep0.push(bodies, point, impulse);
         mc.ep1.push(bodies, point, scale3(impulse, -1.));
     }
-    distance.abs() > 1e-8 || speed.abs() > 1e-8
+    distance.abs() > PLANE_REST_DISTANCE || speed.abs() > 1e-8
 }
 
 fn project_mechanical_constraint(

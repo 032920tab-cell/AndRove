@@ -777,7 +777,8 @@ pub(super) fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly
     }
     let diff = sub3(p1, p0);
     let relative = sub3(v1, v0);
-    let changed = dot3(diff, diff) > 1e-14 || dot3(relative, relative) > 1e-10;
+    let changed = dot3(diff, diff) > PIN_REST_DISTANCE * PIN_REST_DISTANCE
+        || dot3(relative, relative) > 1e-10;
     let mut shift = |ep: &ConstraintEndpoint, amount: f64| {
         if let Some(i) = ep.body() {
             let b = &mut bodies[i];
