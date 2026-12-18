@@ -242,11 +242,16 @@ fn detonate(
     }
     let hits = {
         let w = ctx.borrow();
-        let cache = RayCache::navigation_rows(&w);
+        let bounds = WorldAabb {
+            low: sub3(center, [radius; 3]),
+            high: add3(center, [radius; 3]),
+        };
+        RayCache::refresh(&w);
+        let windowed = RayCache::select_window(&w, bounds, false);
+        let cache = w.ray_cache.borrow();
         let mut hits = Vec::new();
-        for part in
-            cache.navigation_candidates(sub3(center, [radius; 3]), add3(center, [radius; 3]))
-        {
+        for row in cache.blast_candidates(windowed, bounds) {
+            let part = row.id.as_ref();
             if w.nodes.class_name(part) == Some("Terrain")
                 || joint_graph::world_root(ctx, part).as_deref() != Some(root)
             {

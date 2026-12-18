@@ -1910,6 +1910,13 @@ impl RayCache {
             (WorldAabb { low, high }).overlaps_center_extents(part.pos, part.ext)
     }
 
+    fn blast_candidates(&self, windowed: bool, bounds: WorldAabb) -> impl Iterator<Item = &CachedPart> {
+        // Include non-queryable parts and preserve the fallback for meshes.
+        self.candidates(windowed).filter(move |row| {
+            row.flags & PREP_POSE == 0 || bounds.overlaps_center_extents(row.pos, row.ext)
+        })
+    }
+
     pub(super) fn navigation_candidates(
         &self,
         low: [f64; 3],
@@ -8853,6 +8860,25 @@ mod spatial_broadphase_tests {
             materialized_before,
             "spatial queries must not materialize untouched shared world records"
         );
+        let bounds = super::WorldAabb { low: [-20.; 3], high: [20.; 3] };
+        let candidates = || {
+            let w = world.borrow();
+            super::RayCache::refresh(&w);
+            let windowed = super::RayCache::select_window(&w, bounds, false);
+            let cache = w.ray_cache.borrow();
+            let mut ids = cache.blast_candidates(windowed, bounds)
+                .map(|row| row.id.to_string()).collect::<Vec<_>>();
+            ids.sort();
+            (cache.candidates(windowed).count(), ids)
+        };
+        candidates();
+        let (visited, ids) = candidates();
+        assert_eq!(ids, ["near_a", "near_b"]);
+        assert!(visited < 32, "visited {visited} rows in a warm blast window");
+        let far = super::world::instance(&lua, &world, "far_0000")?;
+        lua.globals().set("moved", far)?;
+        lua.load("moved.CFrame = CFrame.new(4, 0, 0)").exec()?;
+        assert_eq!(candidates().1, ["far_0000", "near_a", "near_b"]);
         Ok(())
     }
 
