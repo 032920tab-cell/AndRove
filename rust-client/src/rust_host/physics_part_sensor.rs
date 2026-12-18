@@ -32,9 +32,26 @@ fn floor_offsets(ctx: &world::WorldRef, part: &str, rot: [f64; 9], size: Point)
     let axis = col0(&rot);
     let horizontal = axis[0].hypot(axis[2]);
     let disk = shape == 0 || (shape == 2 && horizontal < 1e-7);
+    let mut footprint = [[0.; 3]; 6];
+    let mut count = 0;
     let bottom = match shape {
         0 => half[0],
         2 => half[0] * axis[1].abs() + half[1] * horizontal,
+        3 | 4 => {
+            let mut depth = 0_f64;
+            let eps = 1e-7 * half.into_iter().fold(1., f64::max);
+            for v in poly::wedge_vertices(shape, rot, half) {
+                depth = depth.max(-v[1]);
+                let p = scale3(v, 0.9);
+                if !footprint[..count].iter().any(|q: &Point|
+                    (p[0]-q[0]).abs() <= eps && (p[2]-q[2]).abs() <= eps)
+                {
+                    footprint[count] = p;
+                    count += 1;
+                }
+            }
+            depth
+        }
         _ => world_extents(&rot, half)[1],
     };
     let radial = 0.9 * half[1];
@@ -46,6 +63,9 @@ fn floor_offsets(ctx: &world::WorldRef, part: &str, rot: [f64; 9], size: Point)
         if rot[i].abs() < 1e-7 && rot[6+i].abs() < 1e-7 { 0. } else { size[i] * 0.45 }
     });
     let offsets = (0..8).filter_map(move |bits| {
+        if count != 0 {
+            return footprint[..count].get(bits).copied();
+        }
         if disk {
             let (x,z) = match bits / 2 {
                 0 => (radial, 0.),
@@ -528,6 +548,36 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn wedge_floor_sensor_uses_projected_vertices_and_true_bottom() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local root = Instance.new("Part", workspace)
+            local edge = Instance.new("Part", workspace)
+            root.Anchored, edge.Anchored = true, true
+            root.Size, edge.Size = v(4,4,4), v(.25,1,.25)
+            local s = Instance.new("ControllerPartSensor", root)
+            s.SearchDistance = 5
+            for _, shape in {Enum.PartType.Wedge, Enum.PartType.CornerWedge} do
+                root.Shape = shape
+                root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,0,math.pi/2)
+                local z = if shape == Enum.PartType.Wedge then 1.8 else -1.8
+                edge.Position = v(-1.8,17.5,-z)
+                assert(not s.SensedPart, "support under missing vertex")
+                edge.Position = v(-1.8,17.5,z)
+                assert(s.SensedPart == edge, "missed wedge tip")
+                root.CFrame = CFrame.new(0,20,0)
+                edge.Position = v(-1.8,17.5,-z)
+                assert(s.SensedPart == edge, "missed upright base")
+            end
+            root.Shape = Enum.PartType.Wedge
+            root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(-3*math.pi/4,0,0)
+            edge.Position = v(1.8,18.5,1.8*math.sqrt(2))
+            assert(s.SensedPart == edge, "used box depth below sloping face")
+        "#).exec().unwrap();
     }
 
     #[test]

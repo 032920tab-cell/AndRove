@@ -37,6 +37,20 @@ pub(in crate::rust_host) fn visit_faces(shape: u8, rot: [f64; 9], half: V, mut v
     }
 }
 
+fn corners([x, y, z]: V) -> [V; 8] {
+    [
+        [-x, -y, -z], [x, -y, -z], [x, -y, z], [-x, -y, z],
+        [-x, y, -z], [x, y, -z], [x, y, z], [-x, y, z],
+    ]
+}
+
+pub(super) fn wedge_vertices(shape: u8, rot: [f64; 9], half: V) -> impl Iterator<Item = V> {
+    let points = corners(half);
+    let faces = if shape == 3 { WEDGE } else { CORNER };
+    // The first face is the base; the second adds the ridge or apex.
+    faces[0].iter().chain(&faces[1][2..]).map(move |&i| mul_mat_vec(&rot, points[i]))
+}
+
 struct Hull {
     points: [V; 8],
     faces: &'static [&'static [usize]],
@@ -50,17 +64,7 @@ impl Hull {
     }
     fn faces_only(shape: u8, rot: [f64; 9], [x, y, z]: V) -> Self {
         let r = orthonormalize(rot);
-        let points = [
-            [-x, -y, -z],
-            [x, -y, -z],
-            [x, -y, z],
-            [-x, -y, z],
-            [-x, y, -z],
-            [x, y, -z],
-            [x, y, z],
-            [-x, y, z],
-        ]
-        .map(|p| mul_mat_vec(&r, p));
+        let points = corners([x, y, z]).map(|p| mul_mat_vec(&r, p));
         let faces = match shape {
             3 => WEDGE,
             4 => CORNER,
