@@ -14,6 +14,7 @@ fn test_world() -> WorldRef {
 
 fn local_tween(ctx: &WorldRef, info: TweenInfo) -> Rc<RefCell<TweenState>> {
     Rc::new(RefCell::new(TweenState {
+        destroyed: false,
         name: None,
         archivable: true,
         tags: Default::default(),
@@ -3084,6 +3085,44 @@ fn replicated_track_animations_are_released_with_their_slot() {
     lua.gc_collect().unwrap();
     step(&lua, &ctx, 0.).unwrap();
     assert!(ensure_store(&lua).tracks.is_empty());
+}
+
+#[test]
+fn playback_destroying_disconnects_once_and_preserves_tween_playback() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        local target = Instance.new("NumberValue", workspace)
+        local tween = game:GetService("TweenService"):Create(target, TweenInfo.new(.1), {Value = 5})
+        local track = animator:LoadAnimation(workspace.IncomingAnimation)
+        counts = {0, 0}
+        ended, stopped, completed = 0, 0, 0
+        track.Ended:Connect(function() ended += 1 end)
+        track.Stopped:Connect(function() stopped += 1 end)
+        track:Play(0)
+        track:Stop(1)
+        tween.Completed:Connect(function() completed += 1 end)
+        for i, obj in {tween, track} do
+            local c = obj.Destroying:Connect(function(...)
+                assert(select('#', ...) == 0)
+                counts[i] += 1
+            end)
+            local changed = obj.Changed:Connect(function() end)
+            obj:Destroy()
+            obj:Destroy()
+            assert(not c.Connected and not changed.Connected)
+        end
+        tween:Play()
+        number = target
+    "#).exec()?;
+    step(&lua, &ctx, 0.2)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(counts[1] == 1 and counts[2] == 1)
+        assert(ended == 1 and stopped == 1)
+        assert(number.Value == 5 and completed == 0)
+    "#).exec()
 }
 
 #[test]

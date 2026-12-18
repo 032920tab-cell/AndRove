@@ -182,6 +182,7 @@ type RetiredSignals = Rc<RefCell<Vec<(std::rc::Weak<RefCell<world::World>>, Stri
 
 #[derive(Clone)]
 struct TweenState {
+    destroyed: bool,
     name: Option<Rc<str>>,
     archivable: bool,
     tags: PlaybackTags,
@@ -409,6 +410,10 @@ pub(super) fn collection_tags(
 
 macro_rules! playback_archivable {
     ($fields:ident) => {
+        $fields.add_field_method_get("Destroying", |lua, this| {
+            let state = this.state.borrow();
+            super::signals::signal(lua, &state.world, &state.id, "Destroying")
+        });
         $fields.add_field_method_get("Archivable", |_, this| Ok(this.state.borrow().archivable));
         $fields.add_field_method_set("Archivable", |lua, this, value: bool| {
             let (ctx, id) = {
@@ -612,9 +617,20 @@ impl UserData for TweenHandle {
             set_tween_state(lua, &mut s, state)
         });
         // Roblox (checked): Destroy on a tween doesn't stop it; a later Play
-        // still runs. It only locks the (already nil) Parent.
+        // still runs. Retire listeners independently of the playback clock.
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name()));
-        m.add_method("Destroy", |_, _, ()| Ok(()));
+        m.add_method("Destroy", |lua, this, ()| {
+            let (world, id) = {
+                let mut state = this.state.borrow_mut();
+                world::require_serial(lua, &state.world, "Destroy")?;
+                if state.destroyed { return Ok(()); }
+                state.destroyed = true;
+                (state.world.clone(), state.id.clone())
+            };
+            let fired = playback_event(lua, &world, &id, "Destroying", vec![]);
+            super::signals::cleanup_instance(lua, &world, &id)?;
+            fired
+        });
         m.add_method("IsA", |_, _, class: String| {
             Ok(matches!(class.as_str(), "Tween" | "TweenBase" | "Instance"))
         });
@@ -839,6 +855,7 @@ fn tween_create(
         let tween_id = format!("local-tween-{}", store.next_tween_id);
         let retired = Rc::downgrade(&store.retired_signals);
         let state = Rc::new(RefCell::new(TweenState {
+            destroyed: false,
             name: None,
             archivable: true,
             tags: Default::default(),
@@ -3177,6 +3194,7 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
 }
 
 fn destroy_track(lua: &Lua, handle: &TrackHandle, (): ()) -> mlua::Result<()> {
+    world::require_serial(lua, &handle.state.borrow().world, "Destroy")?;
     if handle.state.borrow().destroyed {
         return Ok(());
     }
@@ -3184,10 +3202,8 @@ fn destroy_track(lua: &Lua, handle: &TrackHandle, (): ()) -> mlua::Result<()> {
     let (ctx, id, emote) = {
         let mut t = handle.state.borrow_mut();
         t.destroyed = true;
-        t.active = false;
-        t.weight = 0.;
-        t.target_weight = 0.;
-        t.fade_duration = 0.;
+        // Stop(fade) already fired Stopped but still owes Ended.
+        t.finish(lua)?;
         (t.world.clone(), t.id.clone(), t.emote)
     };
     {
@@ -3195,11 +3211,12 @@ fn destroy_track(lua: &Lua, handle: &TrackHandle, (): ()) -> mlua::Result<()> {
         store.tracks.retain(|track| !Rc::ptr_eq(track, &handle.state));
         shrink_vec(&mut store.tracks);
     }
+    let fired = playback_event(lua, &ctx, &id, "Destroying", vec![]);
     super::signals::cleanup_instance(lua, &ctx, &id)?;
     if emote {
         release_replicated_animation(lua, &handle.state)?;
     }
-    Ok(())
+    fired
 }
 
 impl UserData for TrackHandle {
@@ -4754,6 +4771,7 @@ fn advance_tracks(
         if !t.world.borrow().nodes.is_live(&t.animator) {
             t.destroyed = true;
             t.finish(lua)?;
+            playback_event(lua, &t.world, &t.id, "Destroying", vec![])?;
             if t.emote {
                 t.emote = false;
                 ended_emotes.push(track.clone());
