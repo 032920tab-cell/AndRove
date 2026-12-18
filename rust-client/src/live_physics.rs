@@ -848,7 +848,7 @@ impl LivePhysicsSimulator {
             if self.state.grounded
                 && self.motion.allows_state(humanoid_motion::JUMPING)
                 && !self.free_motion
-                && self.mover_velocity.is_none()
+                && self.vertical_free()
                 && self.facing.may_walk(self.active_state)
             {
                 // Running uphill gives positive vertical speed even though
@@ -928,7 +928,7 @@ impl LivePhysicsSimulator {
         if !speed.is_finite() || speed <= 0.0 || speed > 100_000.0 {
             return Err(LivePhysicsError::InvalidIntent);
         }
-        if !self.motion.allows_state(humanoid_motion::JUMPING) {
+        if !self.motion.allows_state(humanoid_motion::JUMPING) || !self.vertical_free() {
             return Ok(false);
         }
         self.sync_motion_from_body();
@@ -1009,6 +1009,10 @@ impl LivePhysicsSimulator {
 
     pub fn position(&self) -> [f64; 3] {
         self.state.center
+    }
+
+    fn vertical_free(&self) -> bool {
+        self.mover_velocity.is_none() || self.mover_axes.vertical_free()
     }
 
     pub fn mover_velocity(&self) -> Option<[f64; 3]> {
@@ -4821,7 +4825,7 @@ impl LocalPrediction {
                     if simulator.motion.state_enabled & mask != 0 {
                         simulator.apply_humanoid_state(state);
                         if state == 3
-                            && simulator.mover_velocity.is_none()
+                            && simulator.vertical_free()
                             && simulator.state.velocity[1] <= 0.0
                         {
                             let _ = simulator.apply_jump(50.0);
@@ -9384,6 +9388,22 @@ mod tests {
         assert_eq!(p.rewind.report()["replayed_steps"], 11);
         assert!((sim.state.center[0] - 5.1).abs() < 1e-6);
         assert!(!p.rewind.jumped);
+    }
+
+    #[test]
+    fn horizontal_drive_keeps_jump_and_sideways_control() {
+        use humanoid_motion::MoverAxes;
+        for queued in [false, true] {
+            let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+            sim.state.center[1] = 0.5;
+            sim.state.grounded = true;
+            sim.set_mover_target(Some([6.,0.,0.]), MoverAxes::Line([1.,0.,0.])).unwrap();
+            if !queued { assert!(sim.apply_jump(50.).unwrap()); }
+            let jumped = sim.step_once([0.,0.,1.], queued.then_some(50.), None).unwrap();
+            assert_eq!(jumped, queued);
+            assert!(sim.state.velocity[1] > 0., "{:?}", sim.state);
+            assert_eq!([sim.state.velocity[0],sim.state.velocity[2]], [6.,10.]);
+        }
     }
 
     #[test]

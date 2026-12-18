@@ -87,6 +87,39 @@ pub(crate) enum MoverAxes {
 }
 
 impl MoverAxes {
+    pub(crate) fn vertical_free(self) -> bool {
+        match self {
+            Self::Full => false,
+            Self::Line(a) => a[1].abs() < 1e-7,
+            Self::Plane(a) => a[0].hypot(a[2]) < 1e-7,
+        }
+    }
+
+    // Apply only the horizontal part of the walk command that cannot
+    // change the mover target. Steering must not inject vertical speed.
+    fn steer(self, v: &mut Vec3, x: f64, z: f64) {
+        let (dx, dz) = (x - v[0], z - v[2]);
+        match self {
+            Self::Line([a, _, b]) => {
+                let length_sq = a*a + b*b;
+                if length_sq < 1e-14 {
+                    v[0] = x;
+                    v[2] = z;
+                } else {
+                    let along = (a*dz - b*dx) / length_sq;
+                    v[0] -= b * along;
+                    v[2] += a * along;
+                }
+            }
+            Self::Plane([a, y, b]) if y.abs() < 1e-7 => {
+                let along = a*dx + b*dz;
+                v[0] += a * along;
+                v[2] += b * along;
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn normalized(self) -> Option<Self> {
         let axis = match self {
             Self::Full => return Some(self),
@@ -408,13 +441,17 @@ impl Motion {
             .flatten();
 
         // Horizontal control.
-        if input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding {
+        if !input.keep_velocity && !self.sliding {
             let speed = if input.may_walk { params.walk_speed } else { 0.0 };
             let walk = matches!(self.state, RUNNING | LANDED | JUMPING | FREEFALL | CLIMBING | SWIMMING | SEATED | PLATFORM_STANDING)
                 || !forced;
-            if walk {
+            if walk && input.mover_velocity.is_none() {
                 v[0] = input.move_dir[0] * speed;
                 v[2] = input.move_dir[2] * speed;
+            } else if walk && input.may_walk
+                && (was_grounded || input.move_dir[0] != 0. || input.move_dir[2] != 0.)
+            {
+                input.mover_axes.steer(&mut v, input.move_dir[0] * speed, input.move_dir[2] * speed);
             }
         }
 
@@ -587,7 +624,7 @@ impl Motion {
             if report_landing && !was_grounded && dt > 0. {
                 landing = floor.map(|f| f.touchdown(self.position, dims, v, end_vy, dt));
             }
-            if input.mover_velocity.is_none() {
+            if input.mover_velocity.is_none() || input.mover_axes.vertical_free() {
                 v[1] = 0.0;
                 if !forced {
                     if self.state == FREEFALL || self.state == JUMPING {
@@ -1497,6 +1534,26 @@ mod tests {
             let mut cmd = input([0.;3]);
             cmd.mover_velocity = Some([8.,9.,10.]);
             cmd.mover_axes = axes.normalized().unwrap();
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            for i in 0..3 {
+                assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn walking_only_steers_unconstrained_horizontal_directions() {
+        let world = CollisionWorld::new(Vec::new());
+        for (axes, expected) in [
+            (MoverAxes::Line([0.,1.,0.]), [16.,4.,0.]),
+            (MoverAxes::Line([1.,0.,1.]), [11.,-params().gravity*DT,-5.]),
+            (MoverAxes::Plane([1.,0.,0.]), [16.,4.,3.]),
+            (MoverAxes::Full, [3.,4.,3.]),
+        ] {
+            let mut m = Motion::new([0.,100.,0.], [0.;3], false);
+            let mut cmd = input([1.,0.,0.]);
+            cmd.mover_axes = axes.normalized().unwrap();
+            cmd.mover_velocity = Some([3.,4.,3.]);
             m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
             for i in 0..3 {
                 assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
