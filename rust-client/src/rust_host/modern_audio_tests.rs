@@ -186,6 +186,29 @@ fn idle_audio_drops_samples_and_the_last_destroyed_player_releases_the_cache() {
 }
 
 #[test]
+fn wind_synth_uses_animated_distance_from_spin_axis() {
+    let (lua,ctx,_) = setup();
+    super::super::step(&lua,&ctx,0.05).unwrap();
+    lua.load(r#"
+        local part=Instance.new("Part",workspace)
+        part.Anchored=true
+        part.AssemblyAngularVelocity=Vector3.new(0,10,0)
+        local bone=Instance.new("Bone",part)
+        local mount=Instance.new("Attachment",bone)
+        local w=Instance.new("AudioWindSynthesizer",mount)
+        local a=Instance.new("AudioAnalyzer",audio)
+        local wire=Instance.new("Wire",audio)
+        wire.SourceInstance=w;wire.TargetInstance=a
+        workspace.GlobalWind=Vector3.zero
+        assert(a.PeakLevel==0)
+        bone.Transform=CFrame.new(4,0,0)
+        assert(a.PeakLevel>0,"off-axis wind")
+        bone.Transform=CFrame.new(0,4,0)
+        assert(a.PeakLevel==0,"on-axis wind")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn wind_profiles_follow_relative_air_and_record_at_mixer_time() {
     let (lua,ctx,_) = setup();
     lua.load(r#"

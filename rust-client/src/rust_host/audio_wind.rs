@@ -37,7 +37,7 @@ impl Source {
             return None;
         }
         let target = audio_attenuation::position_target(ctx, id)?;
-        let pose = movement::spatial_frame(ctx, &target)?;
+        let pose = movement::animated_spatial_frame(ctx, &target)?;
         let speed = OwnedAir::relative_speed(lua, ctx, &target, pose.position)?;
         if !speed.is_finite() || speed <= 0. {
             return None;

@@ -237,7 +237,7 @@ struct Pose {
 }
 impl Pose {
     fn world(ctx: &WorldRef, id: &str) -> Option<Self> {
-        let cf = movement::visual_frame(ctx, id)?;
+        let cf = movement::animated_spatial_frame(ctx, id)?;
         let origin = cf.position.map(|x| x as f32);
         let axes = std::array::from_fn(|i| std::array::from_fn(|j| cf.rotation[j * 3 + i] as f32));
         (valid(origin) && axes.iter().copied().all(valid)).then_some(Self { origin, axes })

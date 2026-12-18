@@ -746,9 +746,9 @@ fn writes(records: &[Record]) -> Vec<world::PoseWrite> {
         })
         .collect()
 }
-/// Visual sources follow the animated skeleton even through ordinary
+/// Audio and visual sources follow the animated skeleton even through ordinary
 /// attachments. Keep script-visible WorldCFrame in its rest space.
-pub(crate) fn visual_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
+pub(crate) fn animated_spatial_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
     if world::is_a(ctx, id, "Attachment") {
         if !ctx.borrow().nodes.is_live(id) {
             return None;

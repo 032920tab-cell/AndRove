@@ -1310,6 +1310,46 @@ fn audio_world_frames_follow_parent_and_explicit_position_sources() -> mlua::Res
 }
 
 #[test]
+fn audio_tracks_animated_source_and_listener_through_nested_sockets() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local part=Instance.new("Part",workspace)
+        part.CFrame=CFrame.identity
+        local jaw=Instance.new("Bone",part)
+        local mount=Instance.new("Attachment",jaw)
+        local tip=Instance.new("Attachment",mount)
+        local ear=Instance.new("Bone",part)
+        ear.CFrame=CFrame.new(0,0,-8)
+        local e=Instance.new("AudioEmitter",tip)
+        local l=Instance.new("AudioListener",workspace)
+        l.PositionType=Enum.ListenerPositionType.Instance
+        l.PositionInstance=ear
+        e:SetAngleAttenuation({[0]=1,[180]=0})
+        local function check(want)
+            local actual=e:GetAudibilityFor(l)
+            assert(math.abs(actual-want)<.00001,tostring(actual).." vs "..want)
+            assert(l:GetAudibilityFor(e)==actual)
+        end
+        check(.5)
+        jaw.Transform=CFrame.new(0,0,-4)
+        check(1)
+        ear.Transform=CFrame.new(0,0,-4)
+        check(.5)
+        jaw.Transform=jaw.Transform*CFrame.Angles(0,math.pi/2,0)
+        check(.25)
+        assert(e:GetWorldCFrame()==jaw.TransformedWorldCFrame)
+        assert(l:GetWorldCFrame()==ear.TransformedWorldCFrame)
+        assert(tip.WorldCFrame==CFrame.identity)
+        mount.Parent=part
+        check(1/3)
+        ear:Destroy()
+        check(0)
+    "#).exec()
+}
+
+#[test]
 fn audio_audibility_combines_both_distance_and_angle_curves_in_world_space() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

@@ -39,7 +39,7 @@ fn enum_value(ctx: &WorldRef, id: &str, key: &str) -> i64 {
 }
 
 fn pose(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
-    movement::spatial_frame(ctx, &position_target(ctx, id)?)
+    movement::animated_spatial_frame(ctx, &position_target(ctx, id)?)
 }
 
 pub(in crate::rust_host) fn position_target(ctx: &WorldRef, id: &str) -> Option<String> {
