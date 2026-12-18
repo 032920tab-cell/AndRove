@@ -486,6 +486,12 @@ fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields 
     result
 }
 
+#[derive(Clone, Default)]
+pub(super) struct FrameClock {
+    pub number: std::cell::Cell<i64>,
+    pub seconds: std::cell::Cell<f64>,
+}
+
 pub struct World {
     pub nodes: NodeMap,
     /// Live reception tolerates updates for nodes skipped on the wire.
@@ -525,7 +531,7 @@ pub struct World {
     pub(crate) styling: super::styling::StyleStore,
     pub sequence: u64,
     /// Root frame admission drives this clock, not receipt order or Actor slices.
-    pub(super) frame_number: Rc<std::cell::Cell<i64>>,
+    pub(super) frame_clock: Rc<FrameClock>,
     /// Advances only when joint connectivity inputs change. Pose receipts can
     /// advance `sequence` many times without invalidating the rigid graph.
     pub(crate) joint_topology_revision: u64,
@@ -874,7 +880,7 @@ impl World {
             preview_parts: Default::default(),
             styling: self.styling.clone(),
             sequence: self.sequence,
-            frame_number: Rc::new(std::cell::Cell::new(self.frame_number.get())),
+            frame_clock: Rc::new((*self.frame_clock).clone()),
             joint_topology_revision: self.joint_topology_revision,
             joint_dirty: Default::default(),
             actor_runnable_revision: self.actor_runnable_revision,
@@ -923,7 +929,7 @@ impl World {
 
     pub fn fork_for_actor(&self, actor_id: &str) -> World {
         let mut fork = self.fork_for_vm();
-        fork.frame_number = self.frame_number.clone();
+        fork.frame_clock = self.frame_clock.clone();
         fork.debris = self.debris.fork_for_actor();
         fork.actor_last_root_topology_revision = Some(self.joint_topology_revision);
         fork.actor_root_joint_cursor = Some(super::joint_graph::topology_cursor(self));
@@ -1372,7 +1378,7 @@ impl World {
             preview_parts: Default::default(),
             styling: Default::default(),
             sequence,
-            frame_number: Rc::new(std::cell::Cell::new(0)),
+            frame_clock: Rc::default(),
             joint_topology_revision: 0,
             joint_dirty: Default::default(),
             actor_runnable_revision: 0,
@@ -1731,7 +1737,7 @@ impl World {
         if let Some(run) = world.services.get("RunService") {
             let initial = get_property_from_world(&world, run, "FrameNumber").ok()
                 .and_then(|v| v.as_i64()).unwrap_or(0);
-            world.frame_number.set(initial);
+            world.frame_clock.number.set(initial);
         }
         Ok(world)
     }

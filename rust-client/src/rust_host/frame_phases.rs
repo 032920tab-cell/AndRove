@@ -203,11 +203,12 @@ pub(crate) fn step(
     lua: &Lua,
     ctx: &world::WorldRef,
     scheduler: &scheduler::SchedulerRef,
-    started: Instant,
+    _started: Instant,
     elapsed: f64,
     budget: Duration,
 ) -> mlua::Result<scheduler::StepReport> {
     let mut admission = lua.remove_app_data::<FrameAdmission>().unwrap_or_default();
+    let elapsed = if elapsed.is_finite() { elapsed.max(0.) } else { 0. };
     admission.elapsed += elapsed;
     admission.credit += elapsed;
     admission.callbacks.retain(|(thread, yields)| {
@@ -227,7 +228,9 @@ pub(crate) fn step(
     let elapsed = admission.elapsed;
     if !world::uses_actor_namespace(ctx) {
         let w = ctx.borrow();
-        w.frame_number.set(w.frame_number.get().saturating_add(1));
+        let clock = &w.frame_clock;
+        clock.number.set(clock.number.get().saturating_add(1));
+        clock.seconds.set(clock.seconds.get() + elapsed);
     }
     // Keep sub-tick time across admitted frames. Limit backlog after a
     // suspended client to one second of catch-up work.
@@ -269,7 +272,7 @@ pub(crate) fn step(
                 }
                 let args = if *event == "Stepped" {
                     MultiValue::from_vec(vec![
-                        Value::Number(started.elapsed().as_secs_f64()),
+                        Value::Number(ctx.borrow().frame_clock.seconds.get()),
                         Value::Number(elapsed),
                     ])
                 } else {
@@ -419,6 +422,42 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc, time::Duration};
     #[test]
+    fn game_time_agrees_with_stepped_and_late_actor_bindings() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            game:GetService("RunService").Stepped:Connect(function(t, dt)
+                stamp, delta, observed = t, dt, time()
+            end)
+        "#).exec().unwrap();
+        let start = Instant::now();
+        let pump = |dt| {
+            let report = step(&lua, &ctx, &scheduler, start, dt, Duration::from_millis(100)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        };
+        pump(0.25);
+        lua.load("assert(stamp == .25 and observed == stamp and delta == .25, tostring(stamp))").exec().unwrap();
+        let actor = Lua::new();
+        let fork = Rc::new(RefCell::new(ctx.borrow().fork_for_actor("late")));
+        super::super::install_bindings(&actor, &fork).unwrap();
+        actor.load("assert(time() == .25)").exec().unwrap();
+        lua.load("setfpscap(20)").exec().unwrap();
+        pump(0.015625);
+        lua.load("assert(time() == .25)").exec().unwrap();
+        pump(0.0625);
+        lua.load("assert(time() == .328125 and stamp == time() and delta == .078125)").exec().unwrap();
+        actor.load("assert(time() == .328125)").exec().unwrap();
+    }
+
+    #[test]
     fn frame_number_tracks_admission_not_packets_or_fixed_ticks() {
         let lua = Lua::new();
         let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
@@ -448,11 +487,11 @@ mod tests {
         lua.load("assert(run.FrameNumber == 40)").exec().unwrap();
         let actor = ctx.borrow().fork_for_actor("worker");
         pump(0.03);
-        assert_eq!(actor.frame_number.get(), 41);
+        assert_eq!(actor.frame_clock.number.get(), 41);
         lua.load("assert(run.FrameNumber == 41, tostring(run.FrameNumber))").exec().unwrap();
         ctx.borrow_mut().sequence = 200;
         pump(0.05);
-        assert_eq!(actor.frame_number.get(), 42);
+        assert_eq!(actor.frame_clock.number.get(), 42);
         lua.load(r#"
             assert(table.concat(ticks, ",") == "41,41,41,42,42,42")
             assert(table.concat(frames, ",") == "41,42")

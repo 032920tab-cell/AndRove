@@ -780,13 +780,6 @@ pub(super) fn install(
         Ok(seconds)
     })?;
     globals.set("tick", now)?;
-    // `time()` is seconds since the VM started, unlike epoch-based `tick()`.
-    // It must be monotonic and start near zero for interval comparisons.
-    let started = std::time::Instant::now();
-    globals.set(
-        "time",
-        lua.create_function(move |_, ()| Ok(started.elapsed().as_secs_f64()))?,
-    )?;
     // Roblox (checked on a server): only "count" is accepted, and it answers
     // whole kilobytes like gcinfo(). The option is luaL_checkstring'd, so a
     // number converts to text and fails the same way as any other option.

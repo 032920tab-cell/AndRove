@@ -3998,6 +3998,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     let encode: Function = globals.get("base64encode")?;
     let decode: Function = globals.get("base64decode")?;
     source_crypto::install(lua, &globals, encode, decode)?;
+    // Game time belongs to the session, including Actors created mid-frame.
+    let clock = world.borrow().frame_clock.clone();
+    globals.set("time", lua.create_function(move |_, ()| Ok(clock.seconds.get()))?)?;
     if let Ok(crypt) = globals.get::<Table>("crypt") {
         for name in ["hash", "hmac", "generatebytes", "generatekey", "encrypt", "decrypt"] {
             if let Ok(func) = crypt.get::<Function>(name) {
