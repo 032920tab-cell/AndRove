@@ -837,7 +837,21 @@ pub(crate) fn sample_bounds(
                 box_cut::merge_slabs(&mut slabs, 1);
                 Some(slabs)
             };
-            if let Some(slabs) = &compact {
+            if let Some(slabs) = &mut compact {
+                // Dry corners outside a circular footprint can fragment a
+                // single pool into hundreds of irrelevant pieces. Cull only
+                // disjoint slabs before charging the shape-clipping budget.
+                // Keep tangencies for face-only sensor contacts.
+                if slabs.len() > 512 && (sphere.is_some() || cylinder_axis == Some(1)) {
+                    let x = min[0] + size[0] * 0.5;
+                    let z = min[2] + size[2] * 0.5;
+                    let radius = size[0].max(size[2]) * 0.5 + pad;
+                    slabs.retain(|(a,b,_)| {
+                        let dx = (a[0] - x).max(x - b[0]).max(0.);
+                        let dz = (a[2] - z).max(z - b[2]).max(0.);
+                        dx*dx + dz*dz <= radius*radius
+                    });
+                }
                 cost = slabs.len() as u64;
             }
         }

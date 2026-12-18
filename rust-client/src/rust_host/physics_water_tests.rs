@@ -1203,6 +1203,42 @@ fn overhead_coverage_follows_rotated_polyhedron_footprints() {
 }
 
 #[test]
+fn fragmented_pool_sensor_ignores_water_outside_round_footprint() {
+    let mut cells = Vec::new();
+    for x in -16_i32..16 {
+        for y in 0..9 {
+            for z in -16_i32..16 {
+                let near = |n: i32| n.max(-n-1).max(0);
+                let inside = near(x).pow(2) + near(z).pow(2) < 16*16;
+                cells.push(inside || (x+y+z)%2 == 0);
+            }
+        }
+    }
+    let (lua, _, _) = tests::setup_world(vec![json!({
+        "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+        "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid", "origin":[-64,8,-64], "cell_size":[4,4,4],
+            "dimensions":[32,9,32], "occupancy":cells,
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    })]);
+    lua.load(format!("{SETUP}\n{}", r#"
+        local p,s=part(0,24,1)
+        p.Anchored=true
+        p.Shape=Enum.PartType.Cylinder
+        p.Size=v(32,128,128)
+        p.CFrame=cf(0,24,0)*CFrame.Angles(0,0,math.pi/2)
+        assert(s.FullySubmerged,"fragmented dry corners are outside the disk")
+        for _,y in {14,42} do
+            t:FillBlock(cf(62,y,2),v(4,4,4),Enum.Material.Rock)
+            assert(not s.FullySubmerged,"missing water over or inside the disk")
+            t:FillBlock(cf(62,y,2),v(4,4,4),Enum.Material.Water)
+            assert(s.FullySubmerged,"restored disk")
+        end
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn large_round_sensor_checks_actual_rim_across_dense_water() {
     for snapshot in [false, true] {
         let (lua, _, _) = tests::setup_world(vec![json!({
