@@ -325,6 +325,68 @@ fn animation_content_test_world(animation_id: &str, animation_content: &str) -> 
 }
 
 #[test]
+fn track_property_notifications_follow_load_play_fade_and_end() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    let pump = || super::super::scheduler::step(
+        &lua, &scheduler, Instant::now(), Duration::from_millis(50)
+    );
+    lua.load(r#"
+        t = animator:LoadAnimation(workspace.IncomingAnimation)
+        assert(not pcall(function() t:GetPropertyChangedSignal("Stopped") end))
+        counts, specific = {}, {}
+        t.Changed:Connect(function(k) counts[k] = (counts[k] or 0) + 1 end)
+        for _, k in {"IsPlaying","Looped","Priority","Length","Speed","TimePosition","WeightTarget","WeightCurrent","Name"} do
+            t:GetPropertyChangedSignal(k):Connect(function(...)
+                assert(select('#', ...) == 0)
+                specific[k] = (specific[k] or 0) + 1
+            end)
+        end
+        function expect(k, n)
+            assert(counts[k] == n and specific[k] == n, k .. ":" .. tostring(counts[k]) .. "/" .. tostring(specific[k]))
+        end
+        t.Name = "Clip"
+        t.Name = "Clip"
+        t:Play(.5, 1, 2)
+        t:AdjustSpeed(2)
+    "#).exec()?;
+    complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://12345","clip":{
+        "version":1,"kind":"KeyframeSequence","length":1.0,"looped":true,"priority":null,
+        "keyframes":[{"time":0.0,"name":"Keyframe","markers":[]}]}}]))?;
+    pump();
+    lua.load(r#"
+        expect("Name",1); expect("Length",1); expect("Looped",1)
+        expect("IsPlaying",1); expect("WeightTarget",1); expect("Speed",1)
+        t.Looped = false
+        t.Looped = false
+        t.Priority = Enum.AnimationPriority.Action
+        t.Priority = Enum.AnimationPriority.Action
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    pump();
+    lua.load(r#"
+        expect("TimePosition",1); expect("WeightCurrent",1)
+        expect("Looped",2); expect("Priority",1)
+        t.TimePosition = .75
+        t:AdjustWeight(.25,0)
+    "#).exec()?;
+    pump();
+    lua.load("expect('WeightTarget',2); expect('WeightCurrent',2); expect('TimePosition',2)").exec()?;
+    step(&lua, &ctx, 0.25)?;
+    pump();
+    lua.load(r#"
+        expect("IsPlaying",2); expect("TimePosition",3)
+        expect("WeightTarget",3); expect("WeightCurrent",3)
+        t:Play(0)
+        t:Stop(.5)
+    "#).exec()?;
+    step(&lua, &ctx, 0.5)?;
+    pump();
+    lua.load("expect('IsPlaying',4); expect('WeightCurrent',5); expect('WeightTarget',5)").exec()
+}
+
+#[test]
 fn animation_players_publish_one_loading_transition_per_shared_clip() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));

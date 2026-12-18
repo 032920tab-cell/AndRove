@@ -1288,6 +1288,48 @@ struct TrackState {
     loop_override: bool,
 }
 
+// Only capture public scalar values; never clone a track or its assets for
+// change detection. Compare the final result, not intermediate loop segments.
+struct TrackProperties {
+    playing: bool,
+    looped: bool,
+    priority: i32,
+    length: f64,
+    position: f64,
+    speed: f64,
+    weight: f64,
+    target: f64,
+}
+
+impl TrackProperties {
+    fn read(t: &TrackState) -> Self {
+        Self {
+            playing: t.playing, looped: t.looped, priority: t.priority,
+            length: t.length.unwrap_or(0.), position: t.position,
+            speed: t.speed, weight: t.weight, target: t.target_weight,
+        }
+    }
+
+    fn emit(self, lua: &Lua, t: &TrackState) -> mlua::Result<()> {
+        macro_rules! changed {
+            ($old:expr, $new:expr, $name:literal) => {
+                if $old != $new {
+                    world::emit_named_change(lua, &t.world, &t.id, $name, concat!("property:", $name))?;
+                }
+            };
+        }
+        changed!(self.playing, t.playing, "IsPlaying");
+        changed!(self.looped, t.looped, "Looped");
+        changed!(self.priority, t.priority, "Priority");
+        changed!(self.length, t.length.unwrap_or(0.), "Length");
+        changed!(self.position, t.position, "TimePosition");
+        changed!(self.speed, t.speed, "Speed");
+        changed!(self.weight, t.weight, "WeightCurrent");
+        changed!(self.target, t.target_weight, "WeightTarget");
+        Ok(())
+    }
+}
+
 impl TrackState {
     fn timeline(&self) -> &str {
         self.graph_source.as_ref().map_or(&self.reference, |source| &source.id)
@@ -2767,6 +2809,7 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
         return Ok(());
     }
     let was_playing = t.playing;
+    let before = TrackProperties::read(&t);
     t.playing = false;
     t.active = was_playing && fade > 0.;
     t.fade_from = t.weight;
@@ -2776,6 +2819,7 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
     if t.fade_duration == 0. {
         t.weight = 0.;
     }
+    before.emit(lua, &t)?;
     let snapshot = t.clone();
     drop(t);
     if was_playing {
@@ -2794,8 +2838,16 @@ impl UserData for TrackHandle {
         // AnimationTrack is an Instance in Roblox: typeof says "Instance".
         f.add_meta_field("__type", "Instance");
         f.add_field_method_get("Name", |_, s| Ok(s.state.borrow().name.clone()));
-        f.add_field_method_set("Name", |_, s, name: String| {
-            s.state.borrow_mut().name = name;
+        f.add_field_method_get("Changed", |lua, s| {
+            let t = s.state.borrow();
+            super::signals::signal(lua, &t.world, &t.id, "Changed")
+        });
+        f.add_field_method_set("Name", |lua, s, name: String| {
+            let mut t = s.state.borrow_mut();
+            if t.name != name {
+                t.name = name;
+                world::emit_named_change(lua, &t.world, &t.id, "Name", "property:Name")?;
+            }
             Ok(())
         });
         f.add_field_method_get("ClassName", |_, _| Ok("AnimationTrack"));
@@ -2836,6 +2888,7 @@ impl UserData for TrackHandle {
             drop(t);
             queue_animation_intent(lua, &snapshot, "Priority", json!({"priority":n}))?;
             if changed {
+                world::emit_named_change(lua, &snapshot.world, &snapshot.id, "Priority", "property:Priority")?;
                 animation_replication::send(&snapshot, CombinedUpdate::priority(&snapshot, n))?;
             }
             Ok(())
@@ -2844,12 +2897,16 @@ impl UserData for TrackHandle {
         f.add_field_method_set("Looped", |lua, s, value: bool| {
             let mut t = s.state.borrow_mut();
             // Roblox sends the first explicit assignment even when it matches.
-            let changed = !t.loop_override || t.looped != value;
+            let value_changed = t.looped != value;
+            let changed = !t.loop_override || value_changed;
             t.looped = value;
             t.loop_override = true;
             let snapshot = t.clone();
             drop(t);
             queue_animation_intent(lua, &snapshot, "Looped", json!({"looped":value}))?;
+            if value_changed {
+                world::emit_named_change(lua, &snapshot.world, &snapshot.id, "Looped", "property:Looped")?;
+            }
             if changed {
                 animation_replication::send(&snapshot, CombinedUpdate::looped(&snapshot, value))?;
             }
@@ -2879,6 +2936,7 @@ impl UserData for TrackHandle {
                 json!({"position":snapshot.position}),
             )?;
             if snapshot.position != before {
+                world::emit_named_change(lua, &snapshot.world, &snapshot.id, "TimePosition", "property:TimePosition")?;
                 animation_replication::send(&snapshot, CombinedUpdate::time_position(&snapshot, value))?;
             }
             Ok(())
@@ -2906,6 +2964,13 @@ impl UserData for TrackHandle {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         animation_parameters::add_methods(m);
         animation_poses::targets::add_methods(m);
+        m.add_method("GetPropertyChangedSignal", |lua, s, key: String| {
+            if super::reflection::property("AnimationTrack", &key).is_none() {
+                return Err(err(format!("{key} is not a valid property name.")));
+            }
+            let t = s.state.borrow();
+            super::signals::signal(lua, &t.world, &t.id, &format!("property:{key}"))
+        });
         m.add_method(
             "Play",
             |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| {
@@ -2947,6 +3012,7 @@ impl UserData for TrackHandle {
                 {
                     return Err(err("animation playback arguments are out of range"));
                 }
+                let before = TrackProperties::read(&t);
                 t.playing = true;
                 t.active = true;
                 t.position = 0.;
@@ -2964,6 +3030,7 @@ impl UserData for TrackHandle {
                 if t.fade_duration == 0. {
                     t.weight = t.target_weight;
                 }
+                before.emit(lua, &t)?;
                 let snapshot = t.clone();
                 drop(t);
                 queue_animation_intent(
@@ -3058,6 +3125,7 @@ impl UserData for TrackHandle {
             drop(t);
             queue_animation_intent(lua, &snapshot, "AdjustSpeed", json!({"speed":speed}))?;
             if changed {
+                world::emit_named_change(lua, &snapshot.world, &snapshot.id, "Speed", "property:Speed")?;
                 animation_replication::send(&snapshot, CombinedUpdate::speed(&snapshot, speed))?;
             }
             Ok(())
@@ -3078,6 +3146,7 @@ impl UserData for TrackHandle {
                     return Ok(());
                 }
                 let changed = t.target_weight != weight;
+                let before = TrackProperties::read(&t);
                 t.fade_from = t.weight;
                 t.target_weight = weight;
                 t.fade_duration = fade;
@@ -3085,6 +3154,7 @@ impl UserData for TrackHandle {
                 if t.fade_duration == 0. {
                     t.weight = t.target_weight;
                 }
+                before.emit(lua, &t)?;
                 let snapshot = t.clone();
                 drop(t);
                 queue_animation_intent(
@@ -3696,6 +3766,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
             for track in &store.tracks {
                 let mut t = track.borrow_mut();
                 if t.timeline() == reference {
+                    let before = TrackProperties::read(&t);
                     t.length = timeline_length(&clip, t.graph_source.as_deref());
                     if !t.loop_override && t.graph_source.is_none() {
                         t.looped = clip.get("looped").and_then(Json::as_bool).unwrap_or(false);
@@ -3708,6 +3779,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
                             .unwrap_or(t.priority);
                     }
                     t.position = t.position.min(t.length.unwrap_or(t.position));
+                    before.emit(lua, &t)?;
                 }
             }
             store.animation_clips.insert(reference, clip);
@@ -3719,6 +3791,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
                 if t.playing && t.clip_ids().any(|id| id == reference) {
                     t.playing = false;
                     t.active = false;
+                    world::emit_named_change(lua, &t.world, &t.id, "IsPlaying", "property:IsPlaying")?;
                     if let Some(ctx) = &ctx {
                         playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
                     }
@@ -4197,12 +4270,23 @@ fn advance_tracks(
         if only.is_some_and(|id| id != t.animator) {
             continue;
         }
+        let watched = (t.playing || t.active || t.emote)
+            && !super::signals::none_keyed(lua, &t.world, std::iter::once(t.id.as_str()));
+        let before = watched.then(|| TrackProperties::read(&t));
+        macro_rules! finish_track {
+            () => {
+                if let Some(before) = before {
+                    before.emit(lua, &t)?;
+                }
+                continue
+            };
+        }
         if t.emote && !t.world.borrow().nodes.is_live(&t.animator) {
             t.active = false;
             t.playing = false;
             t.emote = false;
             ended_emotes.push(track.clone());
-            continue;
+            finish_track!();
         }
         if t.fade_duration > 0. {
             t.fade_elapsed = (t.fade_elapsed + elapsed).min(t.fade_duration);
@@ -4215,22 +4299,22 @@ fn advance_tracks(
                 t.weight = 0.;
                 playback_event(lua, ctx, &t.id, "Ended", vec![])?;
             }
-            continue;
+            finish_track!();
         }
         let rate = t.speed * t.graph_source.as_ref().map_or(1., |source| {
             source.prepare_clock(t.position, t.parameters.as_deref());
             source.rate(t.parameters.as_deref(), clips)
         });
         if rate == 0. {
-            continue;
+            finish_track!();
         }
         let Some(clip) = clips.get(t.timeline()) else {
-            continue;
+            finish_track!();
         };
         let Some(length) = timeline_length(clip, t.graph_source.as_deref())
             .filter(|n| n.is_finite())
         else {
-            continue;
+            finish_track!();
         };
         t.length = Some(length);
         if length <= 0. {
@@ -4238,7 +4322,7 @@ fn advance_tracks(
             t.active = false;
             playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
             playback_event(lua, ctx, &t.id, "Ended", vec![])?;
-            continue;
+            finish_track!();
         }
         let mut remaining = elapsed * rate.abs();
         let forward = rate > 0.;
@@ -4246,7 +4330,7 @@ fn advance_tracks(
         // has stopped advancing. Do not synthesize extra root loop events.
         let once = t.graph_source.as_ref().is_some_and(|g| g.single_once());
         if once && forward {
-            if t.position >= length { continue; }
+            if t.position >= length { finish_track!(); }
             remaining = remaining.min(length - t.position);
         }
         if !remaining.is_finite() || remaining / length > 256. {
@@ -4256,7 +4340,7 @@ fn advance_tracks(
             t.target_weight = 0.;
             playback_event(lua, ctx, &t.id, "Stopped", vec![])?;
             playback_event(lua, ctx, &t.id, "Ended", vec![])?;
-            continue;
+            finish_track!();
         }
         let mut segments = 0;
         while t.playing {
@@ -4338,6 +4422,9 @@ fn advance_tracks(
             if remaining <= 0. && !pending {
                 break;
             }
+        }
+        if let Some(before) = before {
+            before.emit(lua, &t)?;
         }
     }
     Ok(ended_emotes)
@@ -4529,6 +4616,7 @@ fn sync_slot(
     };
     {
         let mut t = track.borrow_mut();
+        let before = TrackProperties::read(&t);
         if let Some(looped) = looped {
             t.looped = looped;
             t.loop_override = true;
@@ -4537,6 +4625,7 @@ fn sync_slot(
             t.priority = priority;
             t.priority_override = true;
         }
+        before.emit(lua, &t)?;
     }
     use mlua::ObjectLike as _;
     let handle = Value::UserData(track_userdata(lua, &track)?);
