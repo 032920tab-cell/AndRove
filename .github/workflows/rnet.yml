@@ -1,0 +1,34 @@
+# Build the public `rnet` binary by linking the thin C wrapper (rnet-cli) against
+# the committed, prebuilt, self-contained rbxnet archive. No transport source is
+# present in this repo; the archive is a compiled, stripped artifact.
+name: rnet
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "rnet-cli/**"
+      - ".github/workflows/rnet.yml"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build rnet-cli against the prebuilt archive
+        run: |
+          set -euo pipefail
+          cmake -S rnet-cli -B rnet-cli/build \
+            -DRBXNET_TRIPLE=${{ matrix.triple }} -DCMAKE_BUILD_TYPE=Release
+          cmake --build rnet-cli/build --config Release
+          ls -l rnet-cli/build/rnet
+          ./rnet-cli/build/rnet --help 2>&1 | head -1 || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rnet-${{ matrix.triple }}
+          path: rnet-cli/build/rnet
