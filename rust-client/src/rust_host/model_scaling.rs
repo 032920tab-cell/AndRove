@@ -853,32 +853,9 @@ fn apply(
             .mul(Frame::decode(&staged(&primary, "PivotOffset")?)?)?
             .json();
     } else if automatic(ctx, root) {
-        let mut low = [f64::INFINITY; 3];
-        let mut high = [f64::NEG_INFINITY; 3];
-        let mut any = false;
-        for id in &ids {
-            if world::is_a(ctx, id, "BasePart") {
-                let cf = Frame::decode(&staged(id, "CFrame")?)?;
-                let size = staged(id, "Size")?;
-                let a = size["$vector3"]
-                    .as_array()
-                    .ok_or_else(|| err("invalid scaled Size"))?;
-                for i in 0..3 {
-                    let extent = (0..3)
-                        .map(|j| cf.r[i * 3 + j].abs() * a[j].as_f64().unwrap() / 2.)
-                        .sum::<f64>();
-                    low[i] = low[i].min(cf.p[i] - extent);
-                    high[i] = high[i].max(cf.p[i] + extent);
-                }
-                any = true;
-            }
-        }
-        let mut final_pivot = Frame::identity();
-        if any {
-            final_pivot.p = std::array::from_fn(|i| low[i] / 2. + high[i] / 2.);
-        }
-        Frame::from_cf(&final_pivot.value())?;
-        cache.pivot = final_pivot.json();
+        // Use GetPivot's origin-relative arithmetic and validate the combined
+        // extents before committing, even when every part fits individually.
+        cache.pivot = bounds_with(ctx, &ids, Frame::identity(), false, staged)?.0.json();
     }
     let mut state = ctx.borrow().scale_state.clone();
     state

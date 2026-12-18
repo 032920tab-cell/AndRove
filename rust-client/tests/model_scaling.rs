@@ -153,6 +153,23 @@ fn scale_does_not_publish_zero_size_to_vector3_readers() {
 "#);
 }
 #[test]
+fn automatic_scale_rejects_unreadable_bounds_before_committing() {
+    run(r#"
+ local a=part(nil,CFrame.new(-1,0,0),Vector3.one)
+ local b=part(nil,CFrame.new(1,0,0),Vector3.one)
+ local pivot,sz=m:GetPivot(),m:GetExtentsSize()
+ -- Each position and size fits in a float, but the full width does not.
+ local ok,msg=pcall(function() m:ScaleTo(1.2e38) end)
+ assert(not ok and string.find(msg,"bounds"),tostring(msg))
+ assert(m:GetScale()==1 and m:GetPivot()==pivot and m:GetExtentsSize()==sz)
+ assert(a.Position.X==-1 and b.Position.X==1)
+ m:ScaleTo(2)
+ assert(m:GetExtentsSize()==sz*2)
+ m:ScaleTo(1)
+ assert(m:GetPivot()==pivot and m:GetExtentsSize()==sz)
+"#);
+}
+#[test]
 fn invalid_arguments_and_overflow_are_atomic() {
     run(r#"
  m.WorldPivot=CFrame.new();local a=part();local cf,sz=a.CFrame,a.Size

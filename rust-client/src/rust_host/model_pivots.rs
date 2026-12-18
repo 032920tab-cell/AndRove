@@ -355,6 +355,16 @@ fn bounds_impl(
     axes: Frame,
     tolerate_missing_size: bool,
 ) -> mlua::Result<(Frame, [f64; 3])> {
+    bounds_with(ctx, ids, axes, tolerate_missing_size, |id, key| world::get_property(ctx, id, key))
+}
+
+fn bounds_with(
+    ctx: &WorldRef,
+    ids: &[String],
+    axes: Frame,
+    tolerate_missing_size: bool,
+    read: impl Fn(&str, &str) -> mlua::Result<Json>,
+) -> mlua::Result<(Frame, [f64; 3])> {
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     // Measure relative to the first part, not the pivot or world origin:
@@ -367,14 +377,14 @@ fn bounds_impl(
         if !terrain && !world::is_a(ctx, id, "BasePart") {
             continue;
         }
-        let part = if terrain { Frame::identity() } else { frame(ctx, id, "CFrame")? };
+        let part = if terrain { Frame::identity() } else { Frame::decode_shorthand(&read(id, "CFrame")?)? };
         let part = part.relative_to(*origin.get_or_insert(part.p));
         let cf = if orientation == Frame::identity() {
             part
         } else {
             Frame::from_cf(&compose(&inv.value(), &part.value()))?
         };
-        let half = match world::get_property(ctx, id, "Size") {
+        let half = match read(id, "Size") {
             Ok(value) => {
                 if let Some(size) = value
                     .get("$vector3")
