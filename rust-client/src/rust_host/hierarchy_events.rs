@@ -22,6 +22,21 @@ fn listens(observed: &Observed, event: &str, id: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Receipt(HashMap<usize, Vec<Change>>);
 impl Receipt {
+    // A surviving service can move through the provisional root internally
+    // during one atomic replacement. Publish only its committed destination.
+    pub(super) fn finish_service_move(&mut self, id: &str, parent: &str) -> bool {
+        for change in self.0.values_mut().flatten() {
+            if change.id == id && change.fallback {
+                change.new = Some(parent.to_owned());
+                // A newly received root had no listeners before this batch.
+                change.child_added = false;
+                change.added_to.clear();
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn parent_edits(&self) -> impl Iterator<Item = (usize, &str, Option<&str>)> {
         self.0.iter().flat_map(|(&index, changes)| changes.iter()
             .filter(|change| change.old != change.new)
@@ -49,6 +64,7 @@ impl Receipt {
     }
 }
 struct Change {
+    fallback: bool,
     id: String,
     old: Option<String>,
     new: Option<String>,
@@ -356,6 +372,7 @@ impl<'a> Graph<'a> {
             ancestry.sort_by_key(|id| rank.get(id.as_str()).copied().unwrap_or(usize::MAX));
         }
         let change = Change {
+            fallback: false,
             id: id.to_owned(),
             child_removed: old
                 .as_deref()
@@ -482,7 +499,8 @@ pub(super) fn prepare_received(
                     ).collect::<Vec<_>>();
                     services.sort_unstable();
                     for id in services {
-                        if let Some(change) = graph.move_node(&observed, id, Some(world::SNAPSHOT_ROOT.into()), false)? {
+                        if let Some(mut change) = graph.move_node(&observed, id, Some(world::SNAPSHOT_ROOT.into()), false)? {
+                            change.fallback = true;
                             changes.push(change);
                         }
                     }

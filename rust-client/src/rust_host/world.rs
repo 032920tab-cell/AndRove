@@ -3088,6 +3088,8 @@ pub fn apply_delta_with_lua(
     ctx.borrow_mut()
         .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
+    adopted.retain(|id| !ctx.borrow().nodes.live_parent_str(id)
+        .is_some_and(|p| hierarchy_events.finish_service_move(id, &p)));
     super::frame_phases::local_physics::received_bindings(lua, ctx, actions, starting_sequence, &hierarchy_events);
     if let Some(receipt) = collision {
         receipt.commit(lua,ctx,&mut property_events)?;
@@ -3702,8 +3704,7 @@ pub fn sync_actor_fork_with_lua(
     let defaults;
     let workspace_changed;
     let sequence_changed;
-    let mut adopted = Vec::new();
-    let mut returned = Vec::new();
+    let mut service_moves = Vec::new();
     {
         let root = root_world.borrow();
         defaults = binding_defaults(lua, actor_world, super::services::live_local_player(&root),
@@ -3712,34 +3713,20 @@ pub fn sync_actor_fork_with_lua(
         workspace_changed = actor.services.get("Workspace") != root.services.get("Workspace");
         sequence_changed = actor.sequence != root.sequence;
         if sequence_changed && actor.nodes.is_live(SNAPSHOT_ROOT)
-            && root.nodes.class_count(&["DataModel"]) > 1
-            && world_globals::preferred_game(&actor).as_deref() == Some(SNAPSHOT_ROOT)
+            && (root.nodes.class_count(&["DataModel"]) > 1 || actor.nodes.class_count(&["DataModel"]) > 1)
+            && world_globals::preferred_game(&actor) != world_globals::preferred_game(&root)
         {
             for id in root.services.values() {
-                if root.nodes.server_owned(id) == Some(false)
-                    && actor.nodes.live_parent_str(id).as_deref() == Some(SNAPSHOT_ROOT)
-                    && root.nodes.live_parent_str(id).is_some_and(|p| p != SNAPSHOT_ROOT
-                        && root.nodes.class_name(&p) == Some("DataModel"))
-                    && !hierarchy_events.parent_edits().any(|(_, moved, _)| moved == id)
-                {
-                    adopted.push(id.clone());
+                if root.nodes.server_owned(id) != Some(false) { continue; }
+                let Some(old) = actor.nodes.live_parent(id) else { continue };
+                let Some(new) = root.nodes.live_parent(id) else { continue };
+                if old == new || actor.nodes.class_name(&old) != Some("DataModel")
+                    || root.nodes.class_name(&new) != Some("DataModel") { continue; }
+                if new != SNAPSHOT_ROOT && hierarchy_events.finish_service_move(id, &new) {
+                    continue;
                 }
-            }
-        }
-        if sequence_changed && root.nodes.is_live(SNAPSHOT_ROOT)
-            && actor.nodes.class_count(&["DataModel"]) > 1
-            && world_globals::preferred_game(&actor).as_deref() != Some(SNAPSHOT_ROOT)
-        {
-            for id in root.services.values() {
-                if root.nodes.server_owned(id) == Some(false)
-                    && root.nodes.live_parent_str(id).as_deref() == Some(SNAPSHOT_ROOT)
-                    && !hierarchy_events.parent_edits().any(|(_, moved, _)| moved == id)
-                {
-                    if let Some(old) = actor.nodes.live_parent(id).filter(|p| p != SNAPSHOT_ROOT
-                        && actor.nodes.class_name(p) == Some("DataModel") && !root.nodes.is_live(p))
-                    {
-                        returned.push((id.clone(), old));
-                    }
+                if !hierarchy_events.parent_edits().any(|(_, moved, _)| moved == id) {
+                    service_moves.push((id.clone(), old, new));
                 }
             }
         }
@@ -3849,10 +3836,9 @@ pub fn sync_actor_fork_with_lua(
             super::curves::replay_events(lua, actor_world, row)?;
         }
     }
-    publish_service_adoptions(lua, actor_world, adopted)?;
-    returned.sort_unstable();
-    for (id, old) in returned {
-        super::hierarchy_events::local_parent(lua, actor_world, &id, Some(old), Some(SNAPSHOT_ROOT.into()))?;
+    service_moves.sort_unstable();
+    for (id, old, new) in service_moves {
+        super::hierarchy_events::local_parent(lua, actor_world, &id, Some(old), Some(new))?;
     }
     refresh_derived_properties(lua)
 }
