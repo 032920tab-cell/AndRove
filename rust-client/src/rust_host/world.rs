@@ -7209,8 +7209,8 @@ fn set_property_value_watched(
         }
     }
     if key == "Parent" && old_parent != new_parent {
-        if old_parent.is_some() {
-            super::frame_phases::local_physics::parent_changed(lua, ctx, id);
+        if let Some(previous) = old_parent.as_deref() {
+            super::frame_phases::local_physics::parent_changed(lua, ctx, id, previous);
         }
         hierarchy_changed(lua, ctx, id, old_parent, new_parent)?;
         refresh_derived_properties(lua)?;

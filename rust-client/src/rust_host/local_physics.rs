@@ -345,6 +345,7 @@ struct LocalPhysicsState {
     // A preview WorldModel has its own simulation clock. Stepping it cannot
     // end the Workspace's contacts, or keep the automatic simulation awake.
     active_touches: HashMap<String, ContactSample>,
+    pending_departures: Vec<TouchPair>,
     sample_header_epoch: u64,
     load_topology: Option<(u64,usize)>,
     /// The last world root scan (see `WorkspaceScan`).
@@ -1051,6 +1052,7 @@ impl LocalPhysicsState {
         self.active_humanoids.clear();
         self.local_owned_humanoids.clear();
         self.active_touches.clear();
+        self.pending_departures.clear();
         self.sample_header_epoch = u64::MAX;
         self.load_topology = None;
         self.scan = None;
@@ -1209,12 +1211,26 @@ fn resolve_default_world_root(
 
 // Retire displaced loads before ancestry listeners can restore a binding.
 // Unrelated leaf edits need no scan of active drives.
-pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previous: &str) {
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
-    if st.loads.is_empty() && st.positions.is_empty() { return; }
+    if st.active_touches.is_empty() && st.loads.is_empty() && st.positions.is_empty() { return; }
     let w = ctx.borrow();
     if st.world_uid != w.uid { return; }
+    // A part may leave and re-enter between steps. Drop the old sample
+    // immediately but defer signals until the solver releases its borrows.
+    if !st.active_touches.is_empty() && (w.has_live_children(id)
+        || w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")))
+    {
+        let LocalPhysicsState { active_touches, pending_departures, .. } = &mut *st;
+        active_touches.retain(|root, sample| {
+            if !in_world_root(&w, previous, root) || in_world_root(&w, id, root) {
+                return true;
+            }
+            retain_world_contacts(lua, &w, root, sample, pending_departures)
+        });
+    }
+    if st.loads.is_empty() && st.positions.is_empty() { return; }
     if w.has_live_children(id) {
         retire_displaced_loads(ctx, &mut st);
         return;
@@ -1241,7 +1257,7 @@ pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
 fn retire_departed_samples(
     lua: &Lua, ctx: &world::WorldRef, state: &mut LocalPhysicsState,
 ) -> Vec<TouchPair> {
-    let mut ended = Vec::new();
+    let mut ended = std::mem::take(&mut state.pending_departures);
     loads::retire_internal(ctx,state);
     let w = ctx.borrow();
     let epoch = w.nodes.header_epoch();
@@ -1250,19 +1266,25 @@ fn retire_departed_samples(
     retire_displaced_loads(ctx, state);
     state.active_touches.retain(|root, sample| {
         if !w.nodes.is_live(root) { return false; }
-        let member = |id: &str| in_world_root(&w, id, root);
-        sample.pairs.retain(|pair| {
-            let (a, b) = pair;
-            if member(a) && member(b) { return true; }
-            if signals::may_observe_touches(lua) && w.nodes.is_live(a) && w.nodes.is_live(b) {
-                ended.push(pair.clone());
-            }
-            false
-        });
-        sample.controller_contacts.retain(|c| member(&c.root) && member(&c.surface));
-        !sample.pairs.is_empty()
+        retain_world_contacts(lua, &w, root, sample, &mut ended)
     });
     ended
+}
+
+fn retain_world_contacts(
+    lua: &Lua, w: &world::World, root: &str, sample: &mut ContactSample, ended: &mut Vec<TouchPair>,
+) -> bool {
+    let member = |id: &str| in_world_root(w, id, root);
+    sample.pairs.retain(|pair| {
+        let (a, b) = pair;
+        if member(a) && member(b) { return true; }
+        if signals::may_observe_touches(lua) && w.nodes.is_live(a) && w.nodes.is_live(b) {
+            ended.push(pair.clone());
+        }
+        false
+    });
+    sample.controller_contacts.retain(|c| member(&c.root) && member(&c.surface));
+    !sample.pairs.is_empty()
 }
 
 fn retire_displaced_loads(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
@@ -1786,6 +1808,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     // O(1) zero-allocation fast exit when nothing has changed and nothing is awake.
     if !st.full_gravity_enabled
         && st.initial_scan_done
+        && st.pending_departures.is_empty()
         && st.idle_board_axes.is_none_or(|axes| {
             st.idle_record_epoch == record_epoch && axes == super::super::input::skateboard_axes(lua)
         })
@@ -13150,6 +13173,43 @@ mod tests {
         "#).exec().unwrap();
         poll();
         lua.load("assert(#calls==2)").exec().unwrap();
+    }
+
+    #[test]
+    fn same_frame_world_round_trip_retires_contacts_before_reentry() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            local preview = Instance.new("WorldModel", workspace)
+            local folder = Instance.new("Folder", workspace)
+            local sensor = Instance.new("Part", workspace)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.Position = Vector3.yAxis * 30
+            local probe = Instance.new("Part", folder)
+            probe.Position = sensor.Position
+            events = {}
+            sensor.Touched:Connect(function(p)
+                if p == probe then table.insert(events, "+") end
+            end)
+            sensor.TouchEnded:Connect(function(p)
+                if p == probe then table.insert(events, "-") end
+            end)
+            workspace:StepPhysics(.01)
+            folder.Parent = Instance.new("Folder", workspace)
+            assert(#sensor:GetTouchingParts() == 1, "same world")
+            folder.Parent = preview
+            folder.Parent = workspace
+            assert(#sensor:GetTouchingParts() == 0, "stale folder contact")
+            assert(game:GetService("Stats").ContactsCount == 0)
+            workspace:StepPhysics(.01)
+            probe.Parent = nil
+            probe.Parent = folder
+            assert(#probe:GetTouchingParts() == 0, "stale detached contact")
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"assert(table.concat(events) == "+-+-+", table.concat(events))"#)
+            .exec().unwrap();
     }
 
     #[test]
