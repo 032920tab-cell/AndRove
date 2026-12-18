@@ -298,11 +298,7 @@ fn prune_tweens(tweens: &mut Vec<Rc<RefCell<TweenState>>>) {
         let Ok(s) = entry.try_borrow() else {
             return true;
         };
-        match s.state {
-            1 | 2 => true,
-            4 | 5 => false,
-            _ => Rc::strong_count(entry) > 1,
-        }
+        matches!(s.state, 1 | 2)
     });
     shrink_vec(tweens);
 }
@@ -611,55 +607,58 @@ impl UserData for TweenHandle {
                 }
                 return Ok(());
             }
-            let (id, target, goals) = {
-                let s = this.state.borrow();
-                if s.state == 1 || s.state == 2 {
-                    return Ok(());
-                }
-                let Some(target) = &s.target else { return Ok(()) };
-                (s.id.clone(), target.clone(), s.goals.clone())
-            };
-            {
-                let mut store = lua
-                    .app_data_mut::<Store>()
-                    .ok_or_else(|| err("Tween playback store is unavailable"))?;
-                for prior in &store.tweens {
-                    let mut previous = prior.borrow_mut();
-                    if previous.id != id
-                        && previous.target.as_deref() == Some(target.as_str())
-                        && (previous.state == 1 || previous.state == 2)
-                        && previous
-                            .goals
-                            .iter()
-                            .any(|(key, _)| goals.iter().any(|(goal, _)| goal == key))
-                    {
-                        previous.elapsed = 0.;
-                        previous.last = 0.;
-                        previous.starts = Vec::new();
-                        set_tween_state(lua, &mut previous, 5)?;
-                    }
-                }
-                prune_tweens(&mut store.tweens);
-                if !store.tweens.iter().any(|t| Rc::ptr_eq(t, &this.state)) {
-                    store.tweens.push(this.state.clone());
-                }
-            }
-            drain_retired_signals(lua);
             let mut s = this.state.borrow_mut();
+            if matches!(s.state, 1 | 2) {
+                return Ok(());
+            }
+            let Some(target) = &s.target else { return Ok(()) };
+            // Validate before displacing a running tween. Resume keeps its original starts.
             if s.state != 3 {
-                s.elapsed = 0.;
-                s.last = 0.;
-                s.last_error = None;
                 let mut starts = Vec::with_capacity(s.goals.len());
                 for (key, goal) in &s.goals {
-                    let start = full_cframe(world::get_property(&s.world, &target, key)?);
+                    let start = full_cframe(world::get_property(&s.world, target, key)?);
                     if !compatible(&start, goal) {
                         return Err(err("Tween target property changed type"));
                     }
                     starts.push((key.clone(), start));
                 }
                 s.starts = starts;
+                s.elapsed = 0.;
+                s.last = 0.;
+                s.last_error = None;
             }
+            {
+                let mut store = lua
+                    .app_data_mut::<Store>()
+                    .ok_or_else(|| err("Tween playback store is unavailable"))?;
+                let mut cancelled = false;
+                for prior in &store.tweens {
+                    if Rc::ptr_eq(prior, &this.state) {
+                        continue;
+                    }
+                    let mut previous = prior.borrow_mut();
+                    if previous.target == s.target
+                        && (previous.state == 1 || previous.state == 2)
+                        && previous
+                            .goals
+                            .iter()
+                            .any(|(key, _)| s.goals.iter().any(|(goal, _)| goal == key))
+                    {
+                        previous.elapsed = 0.;
+                        previous.last = 0.;
+                        previous.starts = Vec::new();
+                        set_tween_state(lua, &mut previous, 5)?;
+                        cancelled = true;
+                    }
+                }
+                if cancelled {
+                    prune_tweens(&mut store.tweens);
+                }
+                if !store.tweens.iter().any(|t| Rc::ptr_eq(t, &this.state)) {
+                    store.tweens.push(this.state.clone());
+                }
+            }
+            drain_retired_signals(lua);
             let state = if s.elapsed < s.info.delay { 1 } else { 2 };
             set_tween_state(lua, &mut s, state)
         });
@@ -678,6 +677,10 @@ impl UserData for TweenHandle {
             let mut s = this.state.borrow_mut();
             if s.state == 2 {
                 set_tween_state(lua, &mut s, 3)?;
+                drop(s);
+                if let Some(mut store) = lua.app_data_mut::<Store>() {
+                    prune_tweens(&mut store.tweens);
+                }
             }
             Ok(())
         });
@@ -884,12 +887,10 @@ fn tween_create(
     // Roblox (checked) makes a Tween with no goals; playing it changes nothing.
     let state = {
         let mut store = ensure_store(lua);
-        prune_tweens(&mut store.tweens);
-        // Roblox has no cap on live tweens (checked: 3,000 playing plus 5,000
-        // created on one server, no error), so neither does Rove.
+        // Lua handles own idle tweens. Only Play adds a clock reference.
         let tween_id = store.next_tween_key();
         let retired = Rc::downgrade(&store.retired_signals);
-        let state = Rc::new(RefCell::new(TweenState {
+        Rc::new(RefCell::new(TweenState {
             destroyed: false,
             name: None,
             archivable: true,
@@ -907,9 +908,7 @@ fn tween_create(
             last_error: None,
             cancel_on_play,
             retired,
-        }));
-        store.tweens.push(state.clone());
-        state
+        }))
     };
     drain_retired_signals(lua);
     Ok(MultiValue::from_vec(vec![Value::UserData(

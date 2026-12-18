@@ -2964,6 +2964,29 @@ fn destroyed_sound_accepts_property_writes_and_stays_silent() {
 }
 
 #[test]
+#[ignore = "manual tween creation and idle frame benchmark"]
+fn measure_idle_tweens() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let start = Instant::now();
+    lua.load(r#"
+        local service = game:GetService("TweenService")
+        local info = TweenInfo.new(1)
+        local target = Instance.new("NumberValue", workspace)
+        kept = {}
+        for i = 1, 5000 do
+            kept[i] = service:Create(target, info, {Value = i})
+        end
+    "#).exec()?;
+    let creation = start.elapsed();
+    step(&lua, &ctx, 0.01)?;
+    let start = Instant::now();
+    for _ in 0..100 { step(&lua, &ctx, 0.01)?; }
+    eprintln!("5000 idle tweens: create={creation:?}, frame={:?}, slots={}",
+        start.elapsed() / 100, ensure_store(&lua).tweens.capacity());
+    lua.load("assert(#kept == 5000 and kept[5000].PlaybackState == Enum.PlaybackState.Begin)").exec()
+}
+
+#[test]
 fn tween_service_has_no_live_tween_cap() {
     // Roblox (checked on a live server): 3,000 playing repeat-forever tweens plus 5,000
     // more created on one part raise no error. MM2's CoinVisualizer hit Rove's old
@@ -3003,7 +3026,16 @@ fn tween_service_has_no_live_tween_cap() {
     )
     .exec()
     .unwrap();
-    assert_eq!(lua.app_data_ref::<Store>().unwrap().tweens.len(), 800);
+    let active = || lua.app_data_ref::<Store>().unwrap().tweens.len();
+    assert_eq!(active(), 400);
+    lua.load("assert(#kept == 800); kept[800]:Play(); kept[800]:Play()").exec().unwrap();
+    assert_eq!(active(), 401);
+    lua.load("kept[800]:Pause()").exec().unwrap();
+    assert_eq!(active(), 400);
+    lua.load("kept[800]:Play()").exec().unwrap();
+    assert_eq!(active(), 401);
+    lua.load("kept[799]:Play(); assert(kept[800].PlaybackState == Enum.PlaybackState.Cancelled)").exec().unwrap();
+    assert_eq!(active(), 401);
 }
 
 #[test]
