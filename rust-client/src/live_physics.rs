@@ -428,6 +428,9 @@ struct MotorGroup {
     drives: Vec<crate::rust_host::frame_phases::local_physics::AngularDrive>,
 }
 
+#[derive(PartialEq, Eq)]
+enum JumpContact { None, Stroke, Launch }
+
 /// Predicts the received local character in memory; no transport is attached.
 #[derive(Clone, Debug)]
 pub struct LivePhysicsSimulator {
@@ -440,6 +443,7 @@ pub struct LivePhysicsSimulator {
     free_motion: bool,
     flying: bool,
     active_state: Option<u8>,
+    stroke_pending: bool,
     mover_velocity: Option<[f64; 3]>,
     mover_axes: humanoid_motion::MoverAxes,
     mover_max_accel: Option<humanoid_motion::MoverLimit>,
@@ -535,6 +539,7 @@ impl LivePhysicsSimulator {
             free_motion: false,
             flying: false,
             active_state: None,
+            stroke_pending: false,
             mover_velocity: None,
             mover_axes: humanoid_motion::MoverAxes::Full,
             mover_max_accel: None,
@@ -667,6 +672,7 @@ impl LivePhysicsSimulator {
         input: &humanoid_motion::Input, swim_y: f64, goal: Option<[f64; 3]>) {
         use crate::rust_host::frame_phases::local_physics::{deep_enough, SWIM_SPEED};
         let mut input = *input;
+        let stroke = std::mem::take(&mut self.stroke_pending);
         if let Some(grip) = self.motion.grip {
             input.facing = grip;
         }
@@ -678,7 +684,7 @@ impl LivePhysicsSimulator {
         if swimming {
             // Re-aim in three dimensions on every wet step, including
             // the first step inside water and steps replayed after a correction.
-            let [x, y, z] = if let Some(target) = goal {
+            let [x, mut y, z] = if let Some(target) = goal {
                 let d = [0,1,2].map(|i| target[i] - self.motion.position[i]);
                 let stride = params.walk_speed * SWIM_SPEED * self.stepper.step_seconds;
                 let scale = d[0].hypot(d[2]).hypot(d[1]).max(stride);
@@ -686,6 +692,7 @@ impl LivePhysicsSimulator {
             } else {
                 [input.move_dir[0], swim_y, input.move_dir[2]]
             };
+            if stroke { y = 1.; }
             let speed = if input.may_walk {
                 params.walk_speed * SWIM_SPEED / x.hypot(z).hypot(y).max(1.)
             } else { 0. };
@@ -814,6 +821,7 @@ impl LivePhysicsSimulator {
         self.received_revision = revision;
         self.received_at_monotonic = received_at_monotonic;
         self.state = body;
+        self.stroke_pending = false;
         self.launch_drift = [0.; 2];
         self.velocity_pending = false;
         self.gravity = gravity;
@@ -1013,27 +1021,31 @@ impl LivePhysicsSimulator {
         self.sync_motion_from_body();
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
-            let off_floor = self.has_off_floor_contact();
-            if (self.state.grounded || off_floor)
-                && self.motion.allows_state(humanoid_motion::JUMPING)
+            if self.motion.allows_state(humanoid_motion::JUMPING)
                 && !self.free_motion
                 && self.vertical_free()
                 && self.facing.may_walk(self.active_state)
             {
-                // Running uphill gives positive vertical speed even though
-                // the previous step ended on the ground. Check contact instead.
-                let foot = self.state.center[1] - self.state.half_size[1];
-                let support = self.motion.takeoff_support(&self.surfaces, &self.dimensions(),
-                    &self.motion_params(), &mut self.scratch);
-                if off_floor || support.is_some() || prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
-                {
-                    let [x, y, z] = self.takeoff_velocity(support);
-                    self.launch_drift = [x, z];
-                    self.motion.jump(speed + y);
-                    jumped = true;
-                } else {
-                    self.motion.grounded = false;
-                    self.motion.floor = None;
+                let contact = self.jump_contact();
+                if contact == JumpContact::Stroke {
+                    // Keep the held input available for takeoff at the surface.
+                    self.stroke_pending = true;
+                } else if self.state.grounded || contact == JumpContact::Launch {
+                    // Uphill motion can give positive vertical speed on the ground.
+                    let foot = self.state.center[1] - self.state.half_size[1];
+                    let support = self.motion.takeoff_support(&self.surfaces, &self.dimensions(),
+                        &self.motion_params(), &mut self.scratch);
+                    if contact == JumpContact::Launch || support.is_some()
+                        || prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
+                    {
+                        let [x, y, z] = self.takeoff_velocity(support);
+                        self.launch_drift = [x, z];
+                        self.motion.jump(speed + y);
+                        jumped = true;
+                    } else {
+                        self.motion.grounded = false;
+                        self.motion.floor = None;
+                    }
                 }
             }
         }
@@ -1145,10 +1157,11 @@ impl LivePhysicsSimulator {
 
     // Both jump paths can run before the next movement step notices a
     // streamed-out ladder or a change in water level.
-    fn has_off_floor_contact(&mut self) -> bool {
+    fn jump_contact(&mut self) -> JumpContact {
+        use crate::rust_host::frame_phases::local_physics::deep_enough;
         let state = self.motion.state;
-        if !self.motion.allows_state(state) { return false; }
-        match state {
+        if !self.motion.allows_state(state) { return JumpContact::None; }
+        let launch = match state {
             humanoid_motion::CLIMBING => {
                 let [x,z] = self.motion.grip.unwrap_or_else(|| self.motion_input([0.;3], None).facing);
                 humanoid_motion::ladder_ahead(&self.surfaces, self.motion.position, &self.dimensions(),
@@ -1156,11 +1169,17 @@ impl LivePhysicsSimulator {
             }
             // ChangeState can hold Swimming independently of terrain.
             // Only automatically detected swimming needs a fresh sample.
-            humanoid_motion::SWIMMING => self.active_state == Some(state)
-                || (self.has_water() && crate::rust_host::frame_phases::local_physics::deep_enough(
-                    state.into(), self.immersion(self.motion.position, self.dimensions().root_half))),
+            humanoid_motion::SWIMMING if self.active_state == Some(state) => true,
+            humanoid_motion::SWIMMING if self.has_water() => {
+                let depth = self.immersion(self.motion.position, self.dimensions().root_half);
+                if deep_enough(humanoid_motion::JUMPING.into(), depth) {
+                    return JumpContact::Stroke;
+                }
+                deep_enough(state.into(), depth)
+            }
             _ => false,
-        }
+        };
+        if launch { JumpContact::Launch } else { JumpContact::None }
     }
 
     pub fn apply_jump(&mut self, speed: f64) -> Result<bool, LivePhysicsError> {
@@ -1177,9 +1196,15 @@ impl LivePhysicsSimulator {
         let dims = self.dimensions();
         let params = self.motion_params();
         let support = self.motion.takeoff_support(&self.surfaces, &dims, &params, &mut self.scratch);
-        if support.is_none() && matches!(self.motion.state, humanoid_motion::CLIMBING | humanoid_motion::SWIMMING)
-            && !self.has_off_floor_contact() {
-            return Ok(false);
+        if matches!(self.motion.state, humanoid_motion::CLIMBING | humanoid_motion::SWIMMING) {
+            match self.jump_contact() {
+                JumpContact::Stroke => {
+                    self.stroke_pending = true;
+                    return Ok(true);
+                }
+                JumpContact::None if support.is_none() => return Ok(false),
+                _ => {}
+            }
         }
         let [x, y, z] = self.takeoff_velocity(support);
         let jumped = self.motion.jump_from_support(support, speed + y);
@@ -1209,6 +1234,7 @@ impl LivePhysicsSimulator {
             || self.last_call_at.is_some_and(|last|now<last)
         { return Err(LivePhysicsError::InvalidIntent); }
         self.state.center=position;
+        self.stroke_pending = false;
         self.launch_drift = [0.; 2];
         self.state.grounded=false;
         self.rotation=rotation;
@@ -9861,6 +9887,22 @@ mod tests {
         swimmer.set_surfaces(pool(10.));
         swimmer.step_once([0.;3], None, None).unwrap();
         assert_eq!(swimmer.motion.state, humanoid_motion::SWIMMING);
+        for queued in [false, true] {
+            let mut sim = swimmer.clone();
+            sim.set_surfaces(pool(16.));
+            if queued {
+                assert!(!sim.step_once([0.;3], Some(50.), None).unwrap(),
+                    "a stroke must not consume a queued surface jump");
+            } else {
+                assert!(sim.apply_jump(50.).unwrap());
+                assert_eq!(sim.motion.state, humanoid_motion::SWIMMING);
+                sim.step_once([0.;3], None, None).unwrap();
+            }
+            assert_eq!(sim.motion.state, humanoid_motion::SWIMMING);
+            assert!((sim.state.velocity[1] - sim.walk_speed * 0.875).abs() < 1e-6);
+            sim.step_once([0.;3], None, None).unwrap();
+            assert_eq!(sim.state.velocity[1], 0., "stroke leaked into the next step");
+        }
         for queued in [false, true] {
             for (top, enabled, expected) in [(2.,true,false), (8.49,true,false),
                 (8.5,true,true), (9.,false,false), (9.,true,true)] {
