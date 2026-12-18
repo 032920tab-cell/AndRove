@@ -356,15 +356,7 @@ fn json_positive_scalar(v: &Json) -> bool {
 
 fn body_velocity_axes(v: &Json) -> Option<MoverAxes> {
     let [x, y, z] = v.get("$vector3")?.as_array()?.as_slice() else { return None };
-    let enabled = [x, y, z].map(json_positive_scalar);
-    let count = enabled.iter().filter(|&&on| on).count();
-    // MaxForce uses world axes. A two-axis drive stores the omitted normal.
-    match count {
-        0 => None,
-        1 => Some(MoverAxes::Line(enabled.map(|on| if on { 1. } else { 0. }))),
-        2 => Some(MoverAxes::Plane(enabled.map(|on| if on { 0. } else { 1. }))),
-        _ => Some(MoverAxes::Full),
-    }
+    MoverAxes::world_axes([x, y, z].map(json_positive_scalar))
 }
 
 fn json_finite_vec3(v: &Json) -> Option<[f64; 3]> {

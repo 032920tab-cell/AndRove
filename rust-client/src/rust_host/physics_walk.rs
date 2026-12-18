@@ -779,8 +779,29 @@ impl Nearby<'_> {
         // without applying the same impulse a second time.
         let mut drive = None;
         for mover in &asm.movers {
-            let MoverSpec::LinearVelocity(d) = mover else { continue };
-            let Some(next) = d.walker_drive(&asm.rot, asm.mass) else { continue };
+            let next = match mover {
+                MoverSpec::LinearVelocity(d) => {
+                    let Some(next) = d.walker_drive(&asm.rot, asm.mass) else { continue };
+                    next
+                }
+                MoverSpec::BodyVelocity { velocity, max_force, p } => {
+                    let Some(axes) = motion::MoverAxes::world_axes(max_force.map(|f| f > 0.)) else { continue };
+                    // Low proportional gains apply a partial impulse over
+                    // the whole step, not a short ramp to the solved speed.
+                    let caps = std::array::from_fn(|i| {
+                        let mut cap = max_force[i].max(0.) / asm.mass;
+                        if p * h < asm.mass {
+                            let free = if i == 1 { asm.freefall_y } else { walk.motion.velocity[i] };
+                            cap = cap.min((velocity[i] - free).abs() * p / asm.mass);
+                        }
+                        cap.is_finite().then_some(cap)
+                    });
+                    ((axes.apply([0.; 3], *velocity), axes), Some(motion::MoverLimit::Axes {
+                        basis: [[1.,0.,0.], [0.,1.,0.], [0.,0.,1.]], caps,
+                    }))
+                }
+                _ => continue,
+            };
             let combined = crate::rust_host::movement::compose_drive(drive, next);
             drive = Some(combined);
             if combined.0.1 == motion::MoverAxes::Full { break; }

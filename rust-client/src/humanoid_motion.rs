@@ -87,6 +87,15 @@ pub(crate) enum MoverAxes {
 }
 
 impl MoverAxes {
+    pub(crate) fn world_axes(enabled: [bool; 3]) -> Option<Self> {
+        match enabled.iter().filter(|&&on| on).count() {
+            0 => None,
+            1 => Some(Self::Line(enabled.map(|on| if on { 1. } else { 0. }))),
+            2 => Some(Self::Plane(enabled.map(|on| if on { 0. } else { 1. }))),
+            _ => Some(Self::Full),
+        }
+    }
+
     pub(crate) fn vertical_free(self) -> bool {
         match self {
             Self::Full => false,

@@ -2650,6 +2650,33 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn legacy_body_velocity_keeps_walking_and_integrates_proportional_force() {
+    for low_gain in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,4,0)
+            local drive=Instance.new("BodyVelocity",root)
+            drive.Velocity=v(12,100,100)
+            drive.P=({low_gain} and 6 or 10000)*root.AssemblyMass
+            drive.MaxForce=v(120,0,0)*root.AssemblyMass
+            h:Move(Vector3.zAxis,false)
+            local x,speed=0,0
+            for i=1,12 do
+                local nextSpeed=if {low_gain} then speed+.1*(12-speed) else math.min(12,speed+2)
+                x+=(speed+nextSpeed)/120
+                speed=nextSpeed
+                steps(1)
+            end
+            assert((root.Position-v(x,3,3.2)).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(speed,0,16)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            drive:Destroy()
+            steps(1)
+            assert((root.AssemblyLinearVelocity-v(0,0,16)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
 fn multiple_character_drives_release_independent_axes_on_removal() {
     for reverse in [false, true] {
         run(&format!(r#"

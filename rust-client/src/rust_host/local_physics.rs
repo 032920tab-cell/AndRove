@@ -4866,7 +4866,8 @@ fn run_simulation(
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && (combined_movers.is_empty() || (water.is_none()
-                    && combined_movers.iter().all(|m| matches!(m, MoverSpec::LinearVelocity(d)
+                    && combined_movers.iter().all(|m| matches!(m, MoverSpec::BodyVelocity { .. })
+                        || matches!(m, MoverSpec::LinearVelocity(d)
                         if d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
                             && d.walker_drive(&root_rot, mass).is_some()))))
                 && settings.enabled && !settings.stopped;
