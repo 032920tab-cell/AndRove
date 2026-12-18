@@ -2650,6 +2650,33 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn line_drive_preserves_dry_walking_and_swimming_across_water_edges() {
+    run(r#"
+        workspace.Terrain:FillBlock(CFrame.new(12,4,0),v(16,8,64),Enum.Material.Water)
+        local d=Instance.new("LinearVelocity",root)
+        d.Attachment0=Instance.new("Attachment",root)
+        d.RelativeTo=Enum.ActuatorRelativeTo.World
+        d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+        d.LineDirection=Vector3.xAxis
+        d.LineVelocity=60
+        d.ForceLimitsEnabled=false
+        h:Move(Vector3.zAxis,false)
+        local function check(x,z,swimming)
+            assert(math.abs(root.Position.X-x)<.001,tostring(root.Position))
+            assert(math.abs(root.Position.Y-3)<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(60,0,z)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            assert((h:GetState()==Enum.HumanoidStateType.Swimming)==swimming,tostring(h:GetState()))
+        end
+        steps(2)
+        check(2,16,false)
+        steps(8)
+        check(10,14,true)
+        steps(14)
+        check(24,16,false)
+    "#);
+}
+
+#[test]
 fn legacy_body_velocity_keeps_walking_and_integrates_proportional_force() {
     for low_gain in [false, true] {
         run(&format!(r#"

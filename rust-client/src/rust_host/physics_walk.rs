@@ -807,6 +807,8 @@ impl Nearby<'_> {
             drive = Some(combined);
             if combined.0.1 == motion::MoverAxes::Full { break; }
         }
+        let mut swim_stroke = walk.input.mover_velocity;
+        let solved_velocity = asm.lin_vel;
         if let Some(((_, axes), limit)) = drive {
             walk.input.mover_velocity = Some(asm.lin_vel);
             walk.input.mover_axes = axes;
@@ -993,10 +995,28 @@ impl Nearby<'_> {
                 let bounds = Aabb3::from_center_extents(walk.motion.position, asm.half_size);
                 let wet = geometry::terrain_voxels::water::sample(ctx, id, bounds.min, bounds.max, false);
                 walk.water(wet.fraction, walk.motion.position, h / steps as f64);
+                swim_stroke = walk.input.mover_velocity;
                 if walk.input.mover_velocity.is_some() {
                     loose = false;
                 }
             }
+            // Terrain sampling rewrites the stroke when entering or
+            // leaving water. Keep the constraint independent of that
+            // input, and swim only along its unconstrained directions.
+            let mut driven;
+            let input = if let Some(((_, axes), limit)) = drive {
+                driven = walk.input;
+                driven.mover_velocity = Some(solved_velocity);
+                driven.mover_axes = axes;
+                driven.mover_max_accel = limit;
+                if driven.forced == Some(motion::SWIMMING) {
+                    let stroke = swim_stroke.unwrap_or_default();
+                    walk.motion.velocity = axes.apply(stroke, walk.motion.velocity);
+                    driven.no_gravity = true;
+                    driven.keep_velocity = true;
+                }
+                &driven
+            } else { &walk.input };
             let m = &mut walk.motion;
             let previous = m.state;
             let was_grounded = m.grounded;
@@ -1006,7 +1026,7 @@ impl Nearby<'_> {
                 &self.world,
                 &dims,
                 &walk.params,
-                &walk.input,
+                input,
                 h / steps as f64,
                 &mut self.scratch,
                 climb,
