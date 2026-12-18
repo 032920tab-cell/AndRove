@@ -161,6 +161,7 @@ mod physics_walk;
 pub(crate) use physics_walk::triangle as walk_triangle;
 #[path = "physics_velocity.rs"]
 mod velocity;
+pub(crate) use velocity::character_target;
 pub(crate) use velocity::OwnedLinear;
 #[path = "physics_buoyancy_sensor.rs"]
 mod buoyancy_sensor;
@@ -3546,7 +3547,7 @@ fn attachment_owner<'a>(
     None
 }
 
-fn resolve_attachment_part(ctx: &world::WorldRef, att_id: &str) -> Option<String> {
+pub(crate) fn resolve_attachment_part(ctx: &world::WorldRef, att_id: &str) -> Option<String> {
     Some(attachment_owner(&ctx.borrow(), att_id, |_| {})?.into_owned())
 }
 
@@ -9850,6 +9851,13 @@ fn read_enum_val(ctx: &world::WorldRef, id: &str, key: &str) -> Option<i64> {
     })?;
     if matches!(key, "ActuatorType" | "AngularActuatorType") {
         return Some(crate::rust_host::client_data::actuator_mode(&v));
+    }
+    if matches!(key, "RelativeTo" | "ForceRelativeTo" | "VelocityConstraintMode" | "ForceLimitMode") {
+        let kind = match key {
+            "RelativeTo" | "ForceRelativeTo" => "ActuatorRelativeTo",
+            _ => key,
+        };
+        return crate::rust_host::client_data::enum_code(kind, &v).map(i64::from);
     }
     v.get("$enum")
         .and_then(|e| e.get("value"))

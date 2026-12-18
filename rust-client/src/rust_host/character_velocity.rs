@@ -209,14 +209,11 @@ fn json_finite_vec3(v: &Json) -> Option<[f64; 3]> {
     Some(out)
 }
 
-fn json_finite_vec2(v: &Json) -> Option<[f64; 2]> {
-    let arr = v.get("$vector2").and_then(Json::as_array)?;
-    if arr.len() != 2 {
-        return None;
-    }
-    let x = arr[0].as_f64().filter(|n| n.is_finite() && n.abs() < 1.0e9)?;
-    let y = arr[1].as_f64().filter(|n| n.is_finite() && n.abs() < 1.0e9)?;
-    Some([x, y])
+fn mover_part(ctx: &WorldRef, id: &str) -> Option<String> {
+    let attachment = world::get_property(ctx, id, "Attachment0").ok()?;
+    crate::rust_host::frame_phases::local_physics::resolve_attachment_part(
+        ctx, attachment.get("$ref")?.as_str()?,
+    )
 }
 
 fn part_belongs_to_character(ctx: &WorldRef, part_id: &str, character: &str, root: &str) -> bool {
@@ -264,13 +261,8 @@ fn active_character_mover_velocity(
         let lv_near: Vec<String> = lv_all
             .into_iter()
             .filter(|id| {
-                let Some(parent) = live_parent(id) else { return false };
-                let attached = world::get_property(ctx, id, "Attachment0")
-                    .ok()
-                    .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
-                    .and_then(|attachment| live_parent(&attachment))
-                    .unwrap_or(parent);
-                part_belongs_to_character(ctx, &attached, character, root)
+                live_parent(id).is_some() && mover_part(ctx, id)
+                    .is_some_and(|part| part_belongs_to_character(ctx, &part, character, root))
             })
             .collect();
         if bv_near.len() + lv_near.len() <= 1 {
@@ -287,113 +279,15 @@ fn active_character_mover_velocity(
     // Check LinearVelocity constraints first (newest wins).
     // Like all Roblox constraints, LinearVelocity is inactive while Parent is nil.
     for id in lv_ids.iter().rev() {
-        let lv_parent = {
-            let w = ctx.borrow();
-            if !w.nodes.is_live(id) {
-                continue;
-            }
-            w.nodes.live_parent(id)
-        };
-        let Some(lv_parent) = lv_parent else {
-            continue;
-        };
-        let enabled = world::get_property(ctx, id, "Enabled")
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
+        if ctx.borrow().nodes.live_parent(id).is_none()
+            || world::get_property(ctx, id, "Enabled").ok().and_then(|v| v.as_bool()) == Some(false)
+        {
             continue;
         }
-        let attached_part = world::get_property(ctx, id, "Attachment0")
-            .ok()
-            .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
-            .and_then(|att_id| {
-                let w = ctx.borrow();
-                w.nodes
-                    .is_live(&att_id)
-                    .then(|| w.nodes.live_parent(&att_id))
-                    .flatten()
-            })
-            .or(Some(lv_parent));
-        let Some(part_id) = attached_part else {
-            continue;
-        };
-        if !part_belongs_to_character(ctx, &part_id, character, root) {
-            continue;
-        }
-        let mode_code = |key: &str, default| {
-            world::get_property(ctx, id, key).ok()
-                .map_or(Some(default), |v| crate::rust_host::client_data::enum_code(key, &v))
-        };
-        let Some(mode) = mode_code("VelocityConstraintMode", 2) else { continue };
-        let limits_enabled = world::get_property(ctx, id, "ForceLimitsEnabled")
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if limits_enabled {
-            // A line always uses the scalar cap, even in PerAxis mode.
-            let has_force = match (mode, mode_code("ForceLimitMode", 0)) {
-                (0, _) | (_, Some(0)) => world::get_property(ctx, id, "MaxForce")
-                    .is_ok_and(|v| json_positive_scalar(&v)),
-                (1, Some(1)) => world::get_property(ctx, id, "MaxPlanarAxesForce")
-                    .is_ok_and(|v| v.get("$vector2").unwrap_or(&v).as_array()
-                        .is_some_and(|a| a.len() == 2 && a.iter().any(json_positive_scalar))),
-                (2, Some(1)) => world::get_property(ctx, id, "MaxAxesForce")
-                    .is_ok_and(|v| json_positive_vec3(&v)),
-                _ => false,
-            };
-            if !has_force {
-                continue;
-            }
-        }
-        let vel = match mode {
-            0 => {
-                let dir = world::get_property(ctx, id, "LineDirection")
-                    .ok()
-                    .and_then(|v| json_finite_vec3(&v))
-                    .unwrap_or([1.0, 0.0, 0.0]);
-                let speed = world::get_property(ctx, id, "LineVelocity")
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .filter(|n| n.is_finite() && n.abs() < 1.0e9)
-                    .unwrap_or(0.0);
-                let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-                if len > 1e-12 {
-                    Some([
-                        dir[0] / len * speed,
-                        dir[1] / len * speed,
-                        dir[2] / len * speed,
-                    ])
-                } else {
-                    Some([0.0; 3])
-                }
-            }
-            1 => {
-                let p = world::get_property(ctx, id, "PlaneVelocity")
-                    .ok()
-                    .and_then(|v| json_finite_vec2(&v))
-                    .unwrap_or([0.0, 0.0]);
-                let a0 = world::get_property(ctx, id, "PrimaryTangentAxis")
-                    .ok()
-                    .and_then(|v| json_finite_vec3(&v))
-                    .unwrap_or([1.0, 0.0, 0.0]);
-                let a1 = world::get_property(ctx, id, "SecondaryTangentAxis")
-                    .ok()
-                    .and_then(|v| json_finite_vec3(&v))
-                    .unwrap_or([0.0, 1.0, 0.0]);
-                Some([
-                    a0[0] * p[0] + a1[0] * p[1],
-                    a0[1] * p[0] + a1[1] * p[1],
-                    a0[2] * p[0] + a1[2] * p[1],
-                ])
-            }
-            _ => world::get_property(ctx, id, "VectorVelocity")
-                .ok()
-                .and_then(|v| json_finite_vec3(&v))
-                .or(Some([0.0; 3])),
-        };
-        if let Some(vel) = vel {
-            return Some(vel);
+        let Some(part) = mover_part(ctx, id) else { continue };
+        if !part_belongs_to_character(ctx, &part, character, root) { continue; }
+        if let Some(velocity) = crate::rust_host::frame_phases::local_physics::character_target(ctx, id, &part) {
+            return Some(velocity);
         }
     }
 

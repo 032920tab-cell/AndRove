@@ -2983,6 +2983,27 @@ mod wave9_teleport_mover_tests {
             assert_eq!(velocities, [json!([7.,0.,0.]), Json::Null, json!([2.,3.,0.]), Json::Null]);
         }
 
+        world.borrow_mut().effects.remove("movement_intents");
+        lua.load(r#"
+            local torso = game:GetService("Players").LocalPlayer.Character.Torso
+            local a = Instance.new("Attachment", torso)
+            a.CFrame = CFrame.fromMatrix(Vector3.zero, Vector3.yAxis, -Vector3.xAxis)
+            local lv = Instance.new("LinearVelocity")
+            lv.RelativeTo = Enum.ActuatorRelativeTo.Attachment0
+            lv.ForceLimitsEnabled = false
+            lv.VectorVelocity = Vector3.new(4, 0, 0)
+            lv.Parent = torso
+            lv.Attachment0 = a
+            lv.Attachment0 = nil
+            lv:Destroy()
+        "#).exec().unwrap();
+        {
+            let w = world.borrow();
+            let intents = w.effects["movement_intents"].as_array().unwrap();
+            let velocities: Vec<_> = intents.iter().map(|row| row["velocity"].clone()).collect();
+            assert_eq!(velocities, [json!([0.,4.,0.]), Json::Null]);
+        }
+
         // Humanoid EquipTool, UnequipTools, TakeDamage (with ForceField), and FloorMaterial
         lua.load(
             r#"

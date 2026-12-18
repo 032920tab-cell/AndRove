@@ -2,6 +2,28 @@
 //! constrained degree of freedom and a plane has two, never three.
 use super::*;
 
+/// Prediction takes a world-space target. Use the solver's attachment frames,
+/// orthonormal plane and support velocity instead of treating local axes as world axes.
+pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str) -> Option<[f64; 3]> {
+    let workspace = ctx.borrow().services.get("Workspace")?.clone();
+    let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
+    if !in_scope(id) || !in_scope(part) { return None; }
+    let (rotation, local, other) = match read_enum_val(ctx, id, "RelativeTo").unwrap_or(2) {
+        0 => {
+            let att = read_ref(ctx, id, "Attachment0")?;
+            let (_, (_, local)) = attachment_on_body(ctx, &ctx.borrow(), &att)?;
+            (read_part_frame(ctx, part)?.1, local, None)
+        }
+        1 => (IDENTITY_ROT, IDENTITY_ROT, Some(read_ref(ctx, id, "Attachment1")?)),
+        2 => (IDENTITY_ROT, IDENTITY_ROT, None),
+        _ => return None,
+    };
+    let drive = Drive::read(ctx, id, local, other.as_deref(), &|p| p != part && in_scope(p))?;
+    let target = add3(drive.frame.support_velocity(),
+        mul_mat_vec(&drive.frame.basis(&rotation), drive.target));
+    target.iter().all(|x| x.is_finite() && x.abs() < 1e9).then_some(target)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Limit {
     Magnitude(f64),
