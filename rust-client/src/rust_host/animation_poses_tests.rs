@@ -2498,6 +2498,36 @@ fn ping_pong_clip_turns_once_at_each_boundary() {
 }
 
 #[test]
+fn once_graph_velocity_follows_rewind_without_measuring_reset_jump() {
+    for mode in ["OnceAndHold", "OnceAndReset"] {
+        let (lua, ctx) = reverse_graph(false, mode);
+        step(&lua, &ctx, 1.25);
+        lua.load(r#"
+            function checkSpeed(speed, expected)
+                m:AdjustSpeed(speed)
+                joint.Enabled = false
+                animator:ApplyJointVelocities({joint})
+                -- Re-enabling the joint shares momentum with the root.
+                -- Measure the contribution of the animation, not assembly drift.
+                local v = arm.AssemblyLinearVelocity.X - root.AssemblyLinearVelocity.X
+                assert(math.abs(v - expected) < .01, tostring(v))
+                joint.Enabled = true
+            end
+            assert(m.TimePosition == 1)
+            checkSpeed(1, 0)
+            checkSpeed(0, 0)
+            checkSpeed(-1, 4)
+        "#).exec().unwrap();
+        step(&lua, &ctx, 1.25);
+        lua.load(r#"
+            assert(m.TimePosition == 0)
+            checkSpeed(-1, 0)
+            checkSpeed(1, -4)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn once_graph_rewinds_to_start_without_wrapping_or_stopping() {
     for player in [false, true] {
         for mode in ["OnceAndHold", "OnceAndReset"] {

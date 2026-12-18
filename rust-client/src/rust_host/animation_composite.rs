@@ -191,13 +191,10 @@ impl Fold {
             let duration = window.duration(full);
             let mut time = graph.sample_time(*window, position, length, duration);
             if let Some((span, k)) = velocity {
-                let delta = span * graph.child_rate(*window);
                 if window.once() {
-                    let at = graph.elapsed(*window, position, length, duration);
-                    if k == 1 && at >= 0. && at < duration {
-                        time = (at + delta).clamp(0., duration);
-                    }
+                    time = graph.once_velocity_times(*window, position, length, duration, span)[k];
                 } else {
+                    let delta = span * graph.child_rate(*window);
                     let a = (time + delta.min(0.)).clamp(0., (duration - delta.abs()).max(0.));
                     time = if (delta < 0.) == (k == 0) {
                         (a + delta.abs()).min(duration)

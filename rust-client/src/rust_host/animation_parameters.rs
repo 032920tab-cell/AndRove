@@ -570,6 +570,22 @@ impl GraphSource {
         else { t / length * duration }
     }
 
+    /// Differentiate the moving side of a one-shot, never its reset jump.
+    /// A clock at the end can move back into the clip on a negative step.
+    pub fn once_velocity_times(
+        &self, w: ClipWindow, position: f64, length: f64, duration: f64, span: f64,
+    ) -> [f64; 2] {
+        let at = self.elapsed(w, position, length, duration);
+        if at < 0. || at > duration {
+            return [self.sample_time(w, position, length, duration); 2];
+        }
+        let next = self.elapsed(w, position + span, length, duration);
+        if at == duration && next >= duration {
+            return [w.terminal(duration); 2];
+        }
+        [at, next.clamp(0., duration)]
+    }
+
     pub fn sample_time(&self, w: ClipWindow, position: f64, length: f64, duration: f64) -> f64 {
         if w.once() {
             let t = self.elapsed(w, position, length, duration);
