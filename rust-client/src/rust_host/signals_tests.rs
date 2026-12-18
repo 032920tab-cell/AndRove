@@ -28,6 +28,38 @@ fn tick(lua: &Lua, sched: &scheduler::SchedulerRef) -> scheduler::StepReport {
 }
 
 #[test]
+fn cleanup_many_instances_preserves_unrelated_and_shared_signal_names() -> mlua::Result<()> {
+    let (lua, world, _) = fixture();
+    let cb = lua.create_function(|_, ()| Ok(()))?;
+    let ids: Vec<_> = (0..2000).map(|i| format!("object{i}")).collect();
+    for id in &ids {
+        for name in ["Changed", "Touched", "marker:step"] {
+            signals::connect_owned(&lua, &world, id, name, cb.clone(), "batch", false)?;
+        }
+    }
+    signals::connect_owned(&lua, &world, "keep", "Changed", cb, "other", false)?;
+    let start = Instant::now();
+    for id in &ids {
+        signals::cleanup_instance(&lua, &world, id)?;
+    }
+    eprintln!("cleanup 2000 objects with 6000 keys: {:?}", start.elapsed());
+    assert!(signals::none_keyed(&lua, &world, ids.iter().map(String::as_str)));
+    assert!(!signals::may_observe_touches(&lua));
+    assert!(signals::has_signal_key(&lua, &world, "keep", "Changed"));
+    for i in 0..500 {
+        let callback = lua.create_function(|_, ()| Ok(()))?;
+        signals::connect_owned(&lua, &world, "many", &format!("marker:{i}"), callback, "large", false)?;
+    }
+    for i in 0..499 {
+        signals::disconnect_owned(&lua, &world, "many", &format!("marker:{i}"), "large")?;
+    }
+    assert!(signals::has_signal_key(&lua, &world, "many", "marker:499"));
+    signals::cleanup_instance(&lua, &world, "many")?;
+    assert_eq!(signals::diagnostics(&lua)?.active_signal_keys, 1);
+    Ok(())
+}
+
+#[test]
 fn disconnected_signal_indexes_release_names_without_emptying_hub() -> mlua::Result<()> {
     let (lua, world, sched) = fixture();
     let connect = |id: &str, name: &str, owner: &str| {

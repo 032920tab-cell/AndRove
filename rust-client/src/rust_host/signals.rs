@@ -99,9 +99,9 @@ struct ClosedEntry {
 
 pub struct SignalHub {
     signals: RawHashMap<SignalKey, Vec<ConnectionRecord>, RandomState>,
-    /// Count distinct signal keys, not callbacks. Both indexes are updated
-    /// whenever the first record arrives or the last one leaves.
-    keyed_instances: RawHashMap<ClosedKey, SignalCounts, foldhash::fast::RandomState>,
+    /// Share signal names with the primary index. The common single-signal
+    /// instance needs no secondary allocation or scan at destruction.
+    keyed_instances: RawHashMap<ClosedKey, InstanceSignals, foldhash::fast::RandomState>,
     keys_by_name: RawHashMap<Arc<str>, RawHashMap<ClosedKey, (), RandomState>, RandomState>,
     closed_instances: RawHashMap<ClosedKey, ClosedEntry, RandomState>,
     closed_order: VecDeque<ClosedKey>,
@@ -243,10 +243,9 @@ impl SignalHub {
 
     fn records_mut(&mut self, key: &SignalKey) -> &mut Vec<ConnectionRecord> {
         self.signals.entry(key.clone()).or_insert_with(|| {
-            let counts = self.keyed_instances.entry((key.0, key.1.clone())).or_default();
-            counts.keys += 1;
-            counts.frames += u32::from(frame_signal(&key.2));
-            counts.loops |= key.2.as_ref() == "DidLoop";
+            self.keyed_instances.entry((key.0, key.1.clone()))
+                .and_modify(|names| names.insert(key.2.clone()))
+                .or_insert_with(|| InstanceSignals::One(key.2.clone()));
             self.keys_by_name.entry(key.2.clone())
                 .or_insert_with(|| RawHashMap::with_hasher(RandomState::new()))
                 .insert((key.0, key.1.clone()), ());
@@ -256,16 +255,17 @@ impl SignalHub {
 
     fn unindex(&mut self, key: SignalKeyRef<'_>) {
         let id = ClosedKeyRef(key.0, key.1);
-        if let Some(counts) = self.keyed_instances.get_mut(&id) {
-            counts.keys -= 1;
-            counts.frames -= u32::from(frame_signal(key.2));
-            if key.2 == "DidLoop" { counts.loops = false; }
-            if counts.keys == 0 { self.keyed_instances.remove(&id); }
+        if self.keyed_instances.get_mut(&id).is_some_and(|names| names.remove(key.2)) {
+            self.keyed_instances.remove(&id);
         }
-        if let Some(ids) = self.keys_by_name.get_mut(key.2) {
+        self.remove_named(id, key.2);
+    }
+
+    fn remove_named(&mut self, id: ClosedKeyRef<'_>, name: &str) {
+        if let Some(ids) = self.keys_by_name.get_mut(name) {
             ids.remove(&id);
             if ids.is_empty() {
-                self.keys_by_name.remove(key.2);
+                self.keys_by_name.remove(name);
             } else if ids.capacity() > 16 && ids.len() * 4 <= ids.capacity() {
                 ids.shrink_to(ids.len() * 2);
             }
@@ -566,11 +566,55 @@ pub(super) fn may_observe_touches(lua: &Lua) -> bool {
     state.keys_by_name.contains_key("Touched") || state.keys_by_name.contains_key("TouchEnded")
 }
 
-#[derive(Default)]
-struct SignalCounts {
-    keys: u32,
-    frames: u32,
-    loops: bool,
+enum InstanceSignals {
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
+    Large(Box<HashSet<Arc<str>>>),
+}
+
+impl InstanceSignals {
+    fn visit(&self, mut visit: impl FnMut(&Arc<str>)) {
+        match self {
+            Self::One(name) => visit(name),
+            Self::Many(names) => names.iter().for_each(visit),
+            Self::Large(names) => names.iter().for_each(visit),
+        }
+    }
+
+    fn insert(&mut self, name: Arc<str>) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![first.clone(), name]),
+            Self::Many(names) if names.len() == 16 => {
+                *self = Self::Large(Box::new(names.drain(..).chain([name]).collect()));
+            }
+            Self::Many(names) => names.push(name),
+            Self::Large(names) => { names.insert(name); }
+        }
+    }
+
+    fn remove(&mut self, name: &str) -> bool {
+        match self {
+            Self::One(only) => only.as_ref() == name,
+            Self::Large(names) => {
+                names.remove(name);
+                if names.len() <= 8 {
+                    *self = Self::Many(names.drain().collect());
+                } else if names.len() * 4 <= names.capacity() {
+                    names.shrink_to(names.len() * 2);
+                }
+                false
+            }
+            Self::Many(names) => {
+                if let Some(at) = names.iter().position(|n| n.as_ref() == name) {
+                    names.swap_remove(at);
+                    if names.len() == 1 {
+                        *self = Self::One(names.pop().unwrap());
+                    }
+                }
+                false
+            }
+        }
+    }
 }
 
 fn frame_signal(name: &str) -> bool {
@@ -587,7 +631,14 @@ pub(super) fn timeline_interest(lua: &Lua, ctx: &WorldRef, id: &str) -> Timeline
     let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return TimelineInterest::default() };
     let state = hub.borrow();
     state.keyed_instances.get(&ClosedKeyRef(world_key(ctx), id))
-        .map(|counts| TimelineInterest { frames: counts.frames != 0, loops: counts.loops })
+        .map(|entry| {
+            let mut interest = TimelineInterest::default();
+            entry.visit(|name| {
+                interest.frames |= frame_signal(name);
+                interest.loops |= name.as_ref() == "DidLoop";
+            });
+            interest
+        })
         .unwrap_or_default()
 }
 
@@ -647,7 +698,12 @@ pub(crate) fn storage_bytes(lua: &Lua) -> usize {
     let Ok(hub) = hub.try_borrow() else { return 0 };
     hub.signals.capacity() * size_of::<(SignalKey, Vec<ConnectionRecord>)>()
         + hub.signals.values().map(|v| v.capacity()).sum::<usize>() * size_of::<ConnectionRecord>()
-        + hub.keyed_instances.capacity() * size_of::<(ClosedKey, SignalCounts)>()
+        + hub.keyed_instances.capacity() * size_of::<(ClosedKey, InstanceSignals)>()
+        + hub.keyed_instances.values().map(|entry| match entry {
+            InstanceSignals::One(_) => 0,
+            InstanceSignals::Many(names) => names.capacity() * size_of::<Arc<str>>(),
+            InstanceSignals::Large(names) => size_of::<HashSet<Arc<str>>>() + names.capacity() * size_of::<Arc<str>>(),
+        }).sum::<usize>()
         + hub.closed_instances.capacity() * size_of::<(ClosedKey, ClosedEntry)>()
         + hub.closed_order.capacity() * size_of::<ClosedKey>()
 }
@@ -1052,29 +1108,15 @@ pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
         let mut state = hub.borrow_mut();
         state.record_closed_instance(ctx, id);
         let mut waiters = Vec::new();
-        if state.keyed_instances.remove(&ClosedKeyRef(world_id, id)).is_some() {
-            let before = state.signals.len();
-            let mut names = Vec::new();
-            state.signals.retain(|key, records| {
-                if key.0 == world_id && key.1.as_ref() == id {
-                    waiters.extend(records.drain(..).filter_map(|record| record.waiter));
-                    names.push(key.2.clone());
-                    false
-                } else {
-                    true
+        let instance = ClosedKeyRef(world_id, id);
+        if let Some(entry) = state.keyed_instances.remove(&instance) {
+            entry.visit(|name| {
+                if let Some(records) = state.signals.remove(&SignalKeyRef(world_id, id, name)) {
+                    waiters.extend(records.into_iter().filter_map(|record| record.waiter));
                 }
+                state.remove_named(instance, name);
             });
-            for name in names {
-                if let Some(named) = state.keys_by_name.get_mut(name.as_ref()) {
-                    named.remove(&ClosedKeyRef(world_id, id));
-                    if named.is_empty() {
-                        state.keys_by_name.remove(name.as_ref());
-                    }
-                }
-            }
-            if state.signals.len() != before {
-                state.maybe_shrink_signals();
-            }
+            state.maybe_shrink_signals();
         }
         waiters
     };
