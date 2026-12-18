@@ -42,6 +42,41 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn attachment_lift_tracks_welded_center_of_mass() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        local side = Instance.new("Part",workspace)
+        side.CFrame = root.CFrame + Vector3.xAxis*4
+        local weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root,side
+        local lift = Instance.new("VectorForce",side)
+        socket = Instance.new("Attachment",side)
+        socket.Position = Vector3.new(-2,3,0)
+        lift.Attachment0 = socket
+        lift.Force = Vector3.yAxis*root.AssemblyMass*100
+        thrust = Instance.new("BodyThrust")
+        thrust.Location = Vector3.new(2,-1,0)
+        thrust.Force = Vector3.yAxis*root.AssemblyMass*50
+        target = root
+    "#).exec().unwrap();
+    for (edit, expected) in [("",100.), ("socket.Position=Vector3.zero",0.),
+        ("thrust.Parent=target",50.), ("socket.Position=-Vector3.xAxis*2",150.),
+        ("thrust.Location=Vector3.zero",100.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects.get("movement_intents").and_then(|v| v.as_array()?.last()).expect("missing lift");
+        assert!((last["vertical_accel"].as_f64().unwrap()-expected).abs()<1e-4,"{edit}: {last}");
+    }
+}
+
+#[test]
 fn internal_velocity_reference_does_not_mask_drive_or_disable_lift() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

@@ -2681,6 +2681,30 @@ fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
 }
 
 #[test]
+fn attachment_force_through_mass_center_preserves_walking_but_offset_spins() {
+    for offset in [0,1] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,8,0)
+            local a=Instance.new("Attachment",root)
+            a.Position=v({offset},2,0)
+            local f=Instance.new("VectorForce",root)
+            f.Attachment0=a
+            f.RelativeTo=Enum.ActuatorRelativeTo.World
+            f.Force=Vector3.yAxis*root.AssemblyMass*100
+            walk()
+            steps(6)
+            if {offset}==0 then
+                assert((root.Position-v(1.6,8,0)).Magnitude<.001,tostring(root.Position))
+                assert(root.AssemblyAngularVelocity.Magnitude<.001)
+            else
+                assert(root.AssemblyAngularVelocity.Magnitude>1)
+            end
+        "#));
+    }
+}
+
+#[test]
 fn centered_attachment_lift_tracks_rotation_while_walking() {
     for reference in [false, true] {
         run(&format!(r#"

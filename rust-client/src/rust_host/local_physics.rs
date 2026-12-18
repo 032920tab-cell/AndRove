@@ -4834,6 +4834,7 @@ fn run_simulation(
             }
         }
         let mass = total_mass.max(1.0e-12);
+        let inertia = inertia.and_then(|acc| acc.finish().ok()).map(Box::new);
 
         let mut foot_clearance = 0.0;
         let mut character_id = None;
@@ -4871,8 +4872,13 @@ fn run_simulation(
                     MoverSpec::LinearVelocity(d) =>
                         d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
                             && d.walker_drive(&root_rot, mass).is_some(),
-                    MoverSpec::Force { force, frame, location: None } => {
+                    MoverSpec::Force { force, frame, location } => {
                         let Some(y) = centered_lift(frame, &root_rot, *force) else { return false };
+                        if let Some(point) = location {
+                            let Some(tensor) = &inertia else { return false };
+                            let arm = mul_mat_vec(&root_rot, sub3(*point, tensor.center));
+                            if !vertical_arm(arm) { return false; }
+                        }
                         vertical_force += y;
                         true
                     }
@@ -5061,7 +5067,7 @@ fn run_simulation(
             local_mesh: if humanoid_id.is_none() {
                 precise::MovingMeshes::collect(ctx, root_part, &members)
             } else { None },
-            inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
+            inertia,
             root_id: root_id.clone(),
             character_id,
             humanoid_id,
@@ -9175,16 +9181,29 @@ fn centered_lift(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> Op
     (x.abs() <= tolerance && z.abs() <= tolerance && y.is_finite()).then_some(y)
 }
 
+// An attachment above or below the COM still has zero moment about it
+// under vertical load. Allow for f32 rounding of the attachment pose.
+fn vertical_arm([x, _, z]: [f64; 3]) -> bool {
+    x.abs() <= 1e-6 && z.abs() <= 1e-6
+}
+
 pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str,
-    belongs: impl FnOnce(&str) -> bool) -> Option<f64> {
+    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<f64> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
     let (part, spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
     if !belongs(&part) { return None; }
-    let MoverSpec::Force { force, frame, location: None } = spec else { return None };
-    let rot = if frame.fixed_world() { IDENTITY_ROT } else { read_part_frame(ctx, &part)?.1 };
-    centered_lift(&frame, &rot, force)
+    let MoverSpec::Force { force, frame, location } = spec else { return None };
+    let (pos, rot) = if frame.fixed_world() && location.is_none() {
+        ([0.; 3], IDENTITY_ROT)
+    } else { read_part_frame(ctx, &part)? };
+    let lift = centered_lift(&frame, &rot, force)?;
+    if let Some(point) = location {
+        let arm = add3(sub3(pos, center()?), mul_mat_vec(&rot, point));
+        if !vertical_arm(arm) { return None; }
+    }
+    Some(lift)
 }
 
 fn build_mover_spec(
