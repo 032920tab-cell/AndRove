@@ -106,14 +106,20 @@ impl Stop {
 pub(super) fn impact(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
 ) -> Option<rod::Impact> {
-    let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution: e, .. } = mc.kind
+    let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution: e, ref spin, .. } = mc.kind
         else { return None };
     let (p, r, v, w, ..) = eval_endpoint(&mc.ep0, bodies);
-    let (q, _, u, z, ..) = eval_endpoint(&mc.ep1, bodies);
+    let (q, second, u, z, ..) = eval_endpoint(&mc.ep1, bodies);
     let axis = normalize3(col0(&r));
     // Allow for roundoff when the world axis came through a Luau Vector3.
     let transverse = |omega| len3(cross3(axis, omega)) > 1e-6 * len3(omega).max(1.);
-    if transverse(w) || transverse(z) { return None; }
+    if transverse(w) { return None; }
+    if transverse(z) {
+        let spin = spin.as_ref()?;
+        let twist = col0(&mul_mat(&r, &spin.incline));
+        if mc.ep0.body().is_some() || len3(sub3(twist, col0(&second))) > 1e-6
+            || len3(cross3(twist, z)) > 1e-6 * len3(z).max(1.) { return None; }
+    }
     let delta = sub3(q, p);
     let speed = sub3(u, v);
     let station = dot3(delta, axis);

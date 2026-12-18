@@ -2733,6 +2733,34 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn inclined_cylinder_rebounds_in_slide_and_twist_in_one_step() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("CylindricalConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,.5
+        j.LowerLimit,j.UpperLimit=-2,2
+        j.AngularLimitsEnabled,j.AngularRestitution=true,.5
+        j.LowerAngle,j.UpperAngle=-175,175
+        for _,incline in {90,37} do
+            j.InclinationAngle=incline
+            local frame=p.CFrame*CFrame.Angles(0,0,math.rad(incline))
+            for _,sign in {-1,1} do
+                q.CFrame=frame*CFrame.Angles(math.rad(170*sign),0,0)+v(1.75*sign,0,0)
+                q.AssemblyAngularVelocity=frame.RightVector*(math.rad(20*sign)*60)
+                q.AssemblyLinearVelocity=v(30*sign,0,0)
+                step()
+                near(q.CFrame.UpVector,(frame*CFrame.Angles(math.rad(167.5*sign),0,0)).UpVector,"twist travel")
+                near(q.AssemblyAngularVelocity,frame.RightVector*math.rad(-600*sign),"twist speed")
+                near(q.Position,p.Position+v(1.875*sign,0,0),"slide travel")
+                near(q.AssemblyLinearVelocity,v(-15*sign,0,0),"slide speed")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn angular_stops_rebound_before_wrapping_and_keep_remaining_rotation() {
     run(r#"
         p.Anchored=true
