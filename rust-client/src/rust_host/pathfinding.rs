@@ -1032,6 +1032,15 @@ impl Bounds {
         }
     }
 
+    fn with_clearance(mut self, radius: f64, scale: f32) -> Self {
+        let extra = radius * (f64::from(scale) - 1.).max(0.);
+        for axis in [0, 2] {
+            self.low[axis] -= extra;
+            self.high[axis] += extra;
+        }
+        self
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
         (0..3).all(|i| self.low[i] <= other.high[i] && other.low[i] <= self.high[i])
     }
@@ -1954,6 +1963,27 @@ struct NavWorld {
     zone_buckets: Vec<Vec<u16>>,
 }
 
+#[test]
+fn navigation_large_clearance_only_expands_relevant_obstacles() {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        for i = 1, 2 do
+            local wall = Instance.new("Part", workspace)
+            wall.Anchored, wall.Size = true, Vector3.new(1,20,10)
+            wall.Position = Vector3.new(i*40,0,0)
+            if i == 1 then
+                Instance.new("NavigationModifier", wall).ClearanceScale = 64
+            end
+        end
+    "#).exec().unwrap();
+    let params = AgentParameters { navigation_links: true, ..Default::default() };
+    let bounds = Bounds { low: [-4.; 3], high: [4.; 3] };
+    let nav = NavWorld::build(&ctx, &params, bounds).unwrap();
+    assert_eq!(nav.solids.len(), 1);
+    assert_eq!(nav.bucket_dims, [2, 2]);
+    assert!(!nav.cylinder_air_clear(0., 0., params.radius, 0., 4.));
+}
+
 impl NavWorld {
     fn build(
         ctx: &WorldRef,
@@ -2029,15 +2059,13 @@ impl NavWorld {
             }
         }
 
-        let mut expanded_bounds = query_bounds.navigation_region(params);
+        let expanded_bounds = query_bounds.navigation_region(params);
         let max_scale = part_modifiers.values().chain(model_modifiers.values())
             .filter(|m| m.mode != ModifierMode::Ignored)
             .fold(1_f32, |s, m| s.max(m.clearance_scale));
-        let extra = params.radius * f64::from(max_scale - 1.);
-        for axis in [0, 2] {
-            expanded_bounds.low[axis] -= extra;
-            expanded_bounds.high[axis] += extra;
-        }
+        // Only the broad phase needs the largest clearance. Keep the grid,
+        // terrain extraction and unmodified parts inside the local region.
+        let candidates = expanded_bounds.with_clearance(params.radius, max_scale);
 
         let mut solids = Vec::new();
         let mut zones = Vec::new();
@@ -2053,7 +2081,7 @@ impl NavWorld {
         let rows = super::geometry::RayCache::navigation_rows(&world);
         let mut mesh_work = 0;
         let mut pending_meshes = Vec::new();
-        for id in rows.navigation_candidates(expanded_bounds.low, expanded_bounds.high) {
+        for id in rows.navigation_candidates(candidates.low, candidates.high) {
             if !world.nodes.is_live(id) {
                 continue;
             }
@@ -2116,6 +2144,7 @@ impl NavWorld {
             let mode = modifier.as_ref().map_or(ModifierMode::Legacy, |m| m.mode);
             if mode == ModifierMode::Ignored { continue; }
             let clearance_scale = modifier.as_ref().map_or(1., |m| m.clearance_scale);
+            let expanded_bounds = expanded_bounds.with_clearance(params.radius, clearance_scale);
             if !can_collide && modifier.is_none() {
                 continue;
             }
@@ -2210,6 +2239,7 @@ impl NavWorld {
             let Ok(Some(mesh)) = super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
                 else { continue };
             let mesh = std::rc::Rc::new(mesh);
+            let expanded_bounds = expanded_bounds.with_clearance(params.radius, solids[slot].clearance_scale);
             let base = solids.len();
             let mut first = mesh.closed_shell().then(|| SolidObstacle {
                 clearance_scale: solids[slot].clearance_scale,
