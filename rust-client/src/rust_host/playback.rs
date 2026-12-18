@@ -340,6 +340,10 @@ impl UserData for TweenHandle {
             let s = this.state.borrow();
             super::signals::signal(lua, &s.world, &s.id, "Completed")
         });
+        f.add_field_method_get("Changed", |lua, this| {
+            let s = this.state.borrow();
+            super::signals::signal(lua, &s.world, &s.id, "Changed")
+        });
         // A Roblox Tween is an Instance (Tween < TweenBase < Instance): scripts
         // read these and call Destroy/IsA on it (Steal An Egg: tween:Destroy()).
         f.add_field_method_get("ClassName", |_, _| Ok("Tween"));
@@ -360,12 +364,18 @@ impl UserData for TweenHandle {
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("GetPropertyChangedSignal", |lua, this, key: String| {
+            if super::reflection::property("Tween", &key).is_none() {
+                return Err(err(format!("{key} is not a valid property name.")));
+            }
+            let s = this.state.borrow();
+            super::signals::signal(lua, &s.world, &s.id, &format!("property:{key}"))
+        });
         m.add_method("Play", |lua, this, ()| {
             if this.state.borrow().cancel_on_play {
                 let mut s = this.state.borrow_mut();
                 if s.state != 5 {
-                    s.state = 5;
-                    notify(lua, &mut s, 5)?;
+                    set_tween_state(lua, &mut s, 5)?;
                 }
                 return Ok(());
             }
@@ -393,8 +403,7 @@ impl UserData for TweenHandle {
                         previous.elapsed = 0.;
                         previous.last = 0.;
                         previous.starts = Vec::new();
-                        previous.state = 5;
-                        notify(lua, &mut previous, 5)?;
+                        set_tween_state(lua, &mut previous, 5)?;
                     }
                 }
                 prune_tweens(&mut store.tweens);
@@ -418,8 +427,8 @@ impl UserData for TweenHandle {
                 }
                 s.starts = starts;
             }
-            s.state = if s.elapsed < s.info.delay { 1 } else { 2 };
-            Ok(())
+            let state = if s.elapsed < s.info.delay { 1 } else { 2 };
+            set_tween_state(lua, &mut s, state)
         });
         // Roblox (checked): Destroy on a tween doesn't stop it; a later Play
         // still runs. It only locks the (already nil) Parent.
@@ -432,10 +441,10 @@ impl UserData for TweenHandle {
         m.add_method("IsDescendantOf", |_, _, _: Value| Ok(false));
         m.add_method("FindFirstChild", |_, _, _: MultiValue| Ok(Value::Nil));
         m.add_method("GetChildren", |lua, _, ()| lua.create_table());
-        m.add_method("Pause", |_, this, ()| {
+        m.add_method("Pause", |lua, this, ()| {
             let mut s = this.state.borrow_mut();
             if s.state == 2 {
-                s.state = 3;
+                set_tween_state(lua, &mut s, 3)?;
             }
             Ok(())
         });
@@ -446,8 +455,7 @@ impl UserData for TweenHandle {
                     s.elapsed = 0.;
                     s.last = 0.;
                     s.starts = Vec::new();
-                    s.state = 5;
-                    notify(lua, &mut s, 5)?;
+                    set_tween_state(lua, &mut s, 5)?;
                     true
                 } else {
                     false
@@ -463,8 +471,16 @@ impl UserData for TweenHandle {
         });
     }
 }
-fn notify(lua: &Lua, s: &mut TweenState, state: i32) -> mlua::Result<()> {
+fn set_tween_state(lua: &Lua, s: &mut TweenState, state: i32) -> mlua::Result<()> {
+    if s.state == state {
+        return Ok(());
+    }
+    s.state = state;
     if lua.app_data_ref::<super::signals::SignalHubRef>().is_none() {
+        return Ok(());
+    }
+    world::emit_named_change(lua, &s.world, &s.id, "PlaybackState", "property:PlaybackState")?;
+    if !matches!(state, 4 | 5) || !super::signals::has_signal_key(lua, &s.world, &s.id, "Completed") {
         return Ok(());
     }
     super::signals::fire(
@@ -3930,7 +3946,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             && (cycle == 0. || s.elapsed >= cycle * (s.info.repeats as f64 + 1.));
         let phase = if cycle > 0. { s.elapsed % cycle } else { 0. };
         let delayed = !done && phase < s.info.delay;
-        s.state = if delayed { 1 } else { 2 };
+        set_tween_state(lua, &mut s, if delayed { 1 } else { 2 })?;
         // Entering a repeat delay must commit the previous endpoint even
         // if the last sampled frame was midway through interpolation.
         if delayed && !crossed_cycle {
@@ -3979,14 +3995,12 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         if let Err(error) = applied {
             s.last_error = Some(error.to_string());
             s.starts = Vec::new();
-            s.state = 5;
-            notify(lua, &mut s, 5)?;
+            set_tween_state(lua, &mut s, 5)?;
             continue;
         }
         if done {
             s.starts = Vec::new();
-            s.state = 4;
-            notify(lua, &mut s, 4)?;
+            set_tween_state(lua, &mut s, 4)?;
         }
     }
     let mut store = ensure_store(lua);

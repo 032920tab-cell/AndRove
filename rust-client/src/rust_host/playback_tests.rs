@@ -1992,6 +1992,57 @@ fn tween_service_cframe_slerps_shortest_path_and_near_parallel_orthonormal_rotat
 }
 
 #[test]
+fn tween_state_signals_cover_delay_pause_conflict_and_replay() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    let pump = || super::super::scheduler::step(
+        &lua, &scheduler, Instant::now(), Duration::from_millis(50)
+    );
+    lua.load(r#"
+        ts = game:GetService("TweenService")
+        obj = Instance.new("NumberValue", workspace)
+        info = TweenInfo.new(.5, Enum.EasingStyle.Linear, Enum.EasingDirection.In, 0, false, .25)
+        t = ts:Create(obj, info, {Value = 10})
+        assert(not pcall(function() t:GetPropertyChangedSignal("Completed") end))
+        log = {}
+        t.Changed:Connect(function(key) table.insert(log, key) end)
+        t:GetPropertyChangedSignal("PlaybackState"):Connect(function(...)
+            table.insert(log, t.PlaybackState.Name .. select('#', ...))
+        end)
+        t.Completed:Connect(function(st) table.insert(log, "done:" .. st.Name) end)
+        function check(state, terminal)
+            local want = "PlaybackState," .. state .. "0"
+            if terminal then want ..= ",done:" .. state end
+            assert(table.concat(log, ",") == want, table.concat(log, ",") .. " vs " .. want)
+            table.clear(log)
+        end
+        t:Play()
+        t:Play()
+        t:Pause()
+    "#).exec()?;
+    pump();
+    lua.load("check('Delayed')").exec()?;
+    step(&lua, &ctx, 0.25)?;
+    pump();
+    lua.load("check('Playing'); t:Pause(); t:Pause()").exec()?;
+    pump();
+    lua.load("check('Paused'); t:Play()").exec()?;
+    pump();
+    lua.load("check('Playing'); other = ts:Create(obj, info, {Value = 5}); other:Play()").exec()?;
+    pump();
+    lua.load("check('Cancelled', true); t:Play()").exec()?;
+    pump();
+    lua.load("check('Delayed')").exec()?;
+    step(&lua, &ctx, 0.25)?;
+    pump();
+    lua.load("check('Playing')").exec()?;
+    step(&lua, &ctx, 0.5)?;
+    pump();
+    lua.load("check('Completed', true)").exec()
+}
+
+#[test]
 fn tweens_update_running_sound_and_audio_player_settings() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     lua.load(r#"
