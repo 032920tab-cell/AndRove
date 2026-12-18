@@ -5619,6 +5619,55 @@ fn disabling_reaction_hides_only_the_second_body_load() {
 }
 
 #[test]
+fn received_world_round_trip_retires_only_displaced_loads() {
+    let (lua, ctx, _) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        preview=Instance.new("WorldModel",workspace)
+        folder=Instance.new("Folder",workspace)
+        sibling=Instance.new("Folder",workspace)
+        p=Instance.new("Part",folder)
+        p.Position=Vector3.new(0,50,0)
+        a=Instance.new("Attachment",p)
+        f=Instance.new("VectorForce",p)
+        f.RelativeTo=Enum.ActuatorRelativeTo.World
+        f.Attachment0=a
+        f.Force=Vector3.xAxis*8
+        m=Instance.new("BodyPosition",p)
+        m.Position=p.Position+Vector3.yAxis*5
+        function check(force,servo)
+            assert(f:GetDebugAppliedForce(0).X==force,"constraint")
+            assert((m:GetLastForce().Magnitude>0)==servo,"servo")
+        end
+        function sample()
+            workspace:StepPhysics(1/60)
+            check(8,true)
+        end
+        sample()
+    "#).exec().unwrap();
+    let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+    let reparent = |node: &str, away: &str, back: &str| {
+        let start = ctx.borrow().sequence;
+        world::apply_delta_with_lua(&lua,&ctx,&json!({
+            "version":1,"delta":true,"sequence":start+2,"actions":[
+                {"kind":"set","id":id(node),"sequence":start+1,"fields":{"Parent":{"$ref":id(away)}}},
+                {"kind":"set_property","id":id(node),"sequence":start+2,"property":"Parent","value":{"$ref":id(back)}}
+            ]
+        }),None).unwrap();
+    };
+    reparent("folder","sibling","workspace");
+    lua.load("check(8,true)").exec().unwrap();
+    reparent("folder","preview","workspace");
+    lua.load("check(0,false); sample()").exec().unwrap();
+    reparent("p","preview","folder");
+    lua.load("check(0,false); sample()").exec().unwrap();
+    reparent("f","preview","p");
+    lua.load("check(0,true); sample()").exec().unwrap();
+    reparent("m","sibling","p");
+    lua.load("check(8,false)").exec().unwrap();
+}
+
+#[test]
 fn received_attachment_ancestry_round_trip_invalidates_only_changed_owners() {
     let (lua, ctx, _) = tests::setup_world(Vec::new());
     lua.load(r#"

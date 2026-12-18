@@ -176,18 +176,18 @@ pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsSta
     state.load_topology = Some(topology);
 }
 
-// Walk back through only the edits on this socket's ancestry. At each
-// change, resolve the owner again: a moved folder or bone can switch parts
-// without either the constraint or its immediate socket changing.
-fn kept_owner(
+// Walk back through edits on the current ancestry. A moved folder can
+// switch the owning part or simulation without changing the socket ID.
+fn kept_ancestor(
     w: &world::World,
     edits: &HashMap<&str, Vec<(usize, Option<&str>)>>,
-    socket: &str,
+    start: &str,
     owner: &str,
+    boundary: fn(&str) -> bool,
 ) -> bool {
     let mut before = usize::MAX;
     loop {
-        let mut current = std::borrow::Cow::Borrowed(socket);
+        let mut current = std::borrow::Cow::Borrowed(start);
         let mut latest = None;
         let mut found = false;
         for _ in 0..w.nodes.len().min(100_000) {
@@ -196,7 +196,7 @@ fn kept_owner(
                 break;
             }
             let Some(class) = w.nodes.live_class_name(&current) else { return false };
-            if joint_graph::attachment_boundary(class) { return false; }
+            if boundary(class) { return false; }
             let parent = if let Some(history) = edits.get(current.as_ref()) {
                 let split = history.partition_point(|(index, _)| *index < before);
                 if split > 0 {
@@ -227,13 +227,10 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
     if (st.loads.is_empty() && st.positions.is_empty()) || st.world_uid != ctx.borrow().uid { return; }
     let w = ctx.borrow();
-    if !st.loads.is_empty() {
+    {
         let mut edits = HashMap::<_, Vec<_>>::new();
         for (index, id, old) in hierarchy.parent_edits() {
-            // Moving the owning part itself never changes the socket's owner.
-            if matches!(actions[index]["kind"].as_str(), Some("set" | "set_property"))
-                && !w.nodes.class_name(id).is_some_and(joint_graph::attachment_boundary)
-            {
+            if matches!(actions[index]["kind"].as_str(), Some("set" | "set_property")) {
                 edits.entry(id).or_default().push((index, old));
             }
         }
@@ -241,11 +238,23 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
             for history in edits.values_mut() {
                 history.sort_unstable_by_key(|entry| entry.0);
             }
-            st.loads.retain(|_, reading| {
-                reading.sockets.iter().zip([Some(&reading.first), reading.second.as_ref()])
-                    .all(|(socket, part)| socket.as_ref().zip(part)
-                        .is_none_or(|(socket, part)| kept_owner(&w, &edits, socket, part)))
+            let stayed_in_world = |id: &str, root: &str| {
+                kept_ancestor(&w, &edits, id, root, |class| matches!(class, "Workspace" | "WorldModel"))
+            };
+            st.loads.retain(|id, reading| {
+                stayed_in_world(id, &reading.root) &&
+                    reading.sockets.iter().zip([Some(&reading.first), reading.second.as_ref()])
+                        .all(|(socket, part)| part.is_none_or(|part| {
+                            stayed_in_world(part, &reading.root) && socket.as_ref().is_none_or(|socket|
+                                kept_ancestor(&w, &edits, socket, part, joint_graph::attachment_boundary))
+                        }))
             });
+            for (id, record) in &mut st.positions {
+                // Keep the arrival latch, but never reuse a force from another body.
+                if edits.contains_key(id.as_str()) || !stayed_in_world(&record.part, &record.root) {
+                    record.force = [0.; 3];
+                }
+            }
         }
     }
     for row in actions {
