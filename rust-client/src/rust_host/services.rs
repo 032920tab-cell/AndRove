@@ -7274,11 +7274,7 @@ fn stats_count_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
         return Ok(None);
     }
     let count = match key {
-        "InstanceCount" => world
-            .nodes
-            .matching_class_ids(|_| true)
-            .filter(|node| world.nodes.is_live(node))
-            .count() as i64,
+        "InstanceCount" => world.nodes.live_count() as i64,
         "PrimitivesCount" | "MovingPrimitivesCount" | "ContactsCount" => {
             use super::frame_phases::local_physics;
             let Some(workspace) = world.services.get("Workspace") else {

@@ -85,6 +85,9 @@ pub struct NodeMap {
     /// records changes; property-only writes (`data_mut`, pruning) keep it. Drawn
     /// from `NEXT_EPOCH` too, so it is never shared by two maps.
     header_epoch: std::cell::Cell<u64>,
+    // Stats counts live records including unparented instances, not only
+    // descendants of the DataModel. No instance references are retained.
+    live_count_cache: std::cell::Cell<Option<(u64, usize)>>,
     /// Records handed out for a write that may or may not touch the header
     /// (`get_mut` and friends), with a hash of the header they had before. Most
     /// such writes change only properties, so `header_epoch` compares them when
@@ -1876,6 +1879,18 @@ impl NodeMap {
     pub(crate) fn live_class_name(&self, id: &str) -> Option<&str> {
         self.entry(id).filter(|e| !e.destroyed()).map(NodeEntry::class_name)
     }
+    pub(crate) fn live_count(&self) -> usize {
+        let epoch = self.header_epoch();
+        if let Some((stamp, count)) = self.live_count_cache.get() {
+            if stamp == epoch {
+                return count;
+            }
+        }
+        let count = self.records.iter().filter(|entry| !entry.destroyed()).count();
+        self.live_count_cache.set(Some((epoch, count)));
+        count
+    }
+
     pub(crate) fn is_live(&self, id: &str) -> bool {
         self.records
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -2562,6 +2577,31 @@ impl NodeMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_count_tracks_destruction_replacement_and_actor_sync() {
+        let mut map = NodeMap::default();
+        assert_eq!(map.live_count(), 0);
+        map.insert("a".into(), node("a", "ws"));
+        map.insert("b".into(), node("b", "ws"));
+        assert_eq!(map.live_count(), 2);
+        map.get_mut("a").unwrap().parent = None;
+        assert_eq!(map.live_count(), 2);
+        let mut fork = map.clone();
+        let saved = map.save_entry("a");
+        map.get_mut("a").unwrap().destroyed = true;
+        assert_eq!(map.live_count(), 1);
+        assert_eq!(fork.live_count(), 2);
+        fork.adopt_entry("a", &map);
+        assert_eq!(fork.live_count(), 1);
+        map.restore_entry("a", saved);
+        assert_eq!(map.live_count(), 2);
+        fork.insert("a".into(), node("a", "ws"));
+        assert_eq!(fork.live_count(), 2);
+        fork.remove("b");
+        assert_eq!(fork.live_count(), 1);
+        assert_eq!(map.live_count(), 2);
+    }
 
     #[test]
     fn roster_epoch_tracks_player_edits_and_actor_sync_but_not_parts() {
