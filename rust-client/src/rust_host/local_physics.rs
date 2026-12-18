@@ -304,6 +304,9 @@ struct HumanoidController {
 struct LocalPhysicsState {
     positions: HashMap<String, position::Record>,
     loads: HashMap<Arc<str>, loads::Reading>,
+    // Braking impulses are observable for their final step, not a static
+    // reaction that should persist while the assembly sleeps.
+    sleeping_brakes: Vec<Arc<str>>,
     workspace_time: f64,
     full_gravity_enabled: bool,
     world_uid: u64,
@@ -1027,6 +1030,7 @@ impl LocalPhysicsState {
         self.world_uid = uid;
         self.positions.clear();
         self.loads.clear();
+        self.sleeping_brakes.clear();
         self.workspace_time = 0.;
         self.initial_scan_done = false;
         self.paused_activity = false;
@@ -1790,6 +1794,12 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     let mut st = state_app.0.borrow_mut();
     st.ensure_world(ctx);
     st.auto_throttle = None;
+    if !st.sleeping_brakes.is_empty() {
+        let LocalPhysicsState { sleeping_brakes, loads, .. } = &mut *st;
+        for id in sleeping_brakes.drain(..) {
+            loads.remove(&id);
+        }
+    }
     let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch, record_epoch) = {
         let w = ctx.borrow();
         let mut_stamp = w
@@ -4934,7 +4944,9 @@ fn run_simulation(
         });
         included.contains(part)
     };
-    if !state_rc.borrow().loads.is_empty() || !state_rc.borrow().positions.is_empty() {
+    if !state_rc.borrow().loads.is_empty() || !state_rc.borrow().positions.is_empty()
+        || !state_rc.borrow().sleeping_brakes.is_empty()
+    {
         let w = ctx.borrow();
         let mut state = state_rc.borrow_mut();
         // A detached control is absent from scan.controls. Retire readings
@@ -4947,7 +4959,7 @@ fn run_simulation(
             }
             true
         });
-        let LocalPhysicsState { loads, suspended, .. } = &mut *state;
+        let LocalPhysicsState { loads, suspended, sleeping_brakes, .. } = &mut *state;
         loads.retain(|id, reading| {
             if !w.nodes.is_live(id) { return false; }
             if reading.root.as_ref() != world_root_id { return true; }
@@ -4970,6 +4982,9 @@ fn run_simulation(
             }
             true
         });
+        // A manual step can replace a load before the automatic tick.
+        // Do not expire its replacement or accumulate duplicate entries.
+        sleeping_brakes.retain(|id| loads.contains_key(id));
     }
     if assemblies.is_empty() {
         if !explicit_call {
@@ -5785,6 +5800,14 @@ fn run_simulation(
                 .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()))
                 .or(afloat).or(hanging);
             if let Some(support) = floor_id.filter(|_| sleeping) {
+                for mover in &asm.movers {
+                    if !mover.resting_brake() { continue; }
+                    if let Some((binding, sample)) = mover.frame().and_then(|f| readings.get(f.slot)) {
+                        if sample.applied {
+                            st.sleeping_brakes.push(binding.id.clone());
+                        }
+                    }
+                }
                 if hanging == Some(support) && !st.suspended.contains_key(support) {
                     if let Some(id) = ctx.borrow().nodes.shared_id(support) {
                         st.suspended.insert(id, asm.root_id.clone());
@@ -8461,6 +8484,7 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     if st.world_uid != ctx.borrow().uid { return (0, 0); }
     let mut parts = st.positions.capacity() * size_of::<(String, position::Record)>()
         + st.loads.capacity() * size_of::<(Arc<str>, loads::Reading)>()
+        + st.sleeping_brakes.capacity() * size_of::<Arc<str>>()
         + st.sleeping.capacity() * size_of::<(String, SleepingBody)>();
     if let Some(scan) = &st.scan {
         parts += scan.parts.capacity() * size_of::<Arc<str>>()
@@ -14691,6 +14715,59 @@ mod tests {
         lua.load("monitor.MaxForce = Vector3.zero").exec().unwrap();
         step_auto(&lua,&ctx,1./60.).unwrap();
         lua.load("assert(monitor:GetLastForce()==Vector3.zero)").exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_brake_releases_final_impulse_on_next_automatic_frame() {
+        let (lua,ctx,_) = setup_world(Vec::new());
+        lua.load(r#"
+            box=Instance.new("Part",workspace)
+            box.Size=Vector3.one*2
+            box.CFrame=CFrame.new(0,1,0)
+            brake=Instance.new("LinearVelocity",box)
+            brake.Attachment0=Instance.new("Attachment",box)
+            brake.RelativeTo=Enum.ActuatorRelativeTo.World
+            brake.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            brake.LineDirection=Vector3.xAxis
+            brake.ForceLimitsEnabled=false
+            brake.LineVelocity=0
+            workspace:StepPhysics(.1)
+        "#).exec().unwrap();
+        for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+        lua.load("box.AssemblyLinearVelocity=Vector3.xAxis*3").exec().unwrap();
+        step_auto(&lua,&ctx,1./240.).unwrap();
+        lua.load(r#"
+            assert(brake:GetDebugAppliedForce(0).X < -1,"no braking impulse")
+            assert(box.AssemblyLinearVelocity.Magnitude < .001,"did not stop")
+        "#).exec().unwrap();
+        let before = simulation_runs(&lua);
+        step_auto(&lua,&ctx,1./60.).unwrap();
+        lua.load("assert(brake:GetDebugAppliedForce(0)==Vector3.zero,'stale braking impulse')").exec().unwrap();
+        assert_eq!(simulation_runs(&lua), before);
+    }
+
+    #[test]
+    fn stopped_drive_retires_last_force_and_off_center_torque() {
+        let (lua,ctx,_) = setup_world(Vec::new());
+        lua.load(r#"
+            local box=Instance.new("Part",workspace)
+            box.Size=Vector3.one*2
+            box.CFrame=CFrame.new(0,1,0)
+            force=Instance.new("VectorForce",box)
+            force.RelativeTo=Enum.ActuatorRelativeTo.World
+            force.Attachment0=Instance.new("Attachment",box)
+            force.Attachment0.Position=Vector3.xAxis*.5
+            force.Force=-Vector3.yAxis*8
+            workspace:StepPhysics(.1)
+            assert(force:GetDebugAppliedForce(0).Y < -7)
+            assert(force:GetDebugAppliedTorque(0).Z < -3)
+            force.Force=Vector3.zero
+        "#).exec().unwrap();
+        for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+        lua.load(r#"
+            assert(force:GetDebugAppliedForce(0)==Vector3.zero,"stale force")
+            assert(force:GetDebugAppliedTorque(0)==Vector3.zero,"stale torque")
+        "#).exec().unwrap();
     }
 
     #[test]
