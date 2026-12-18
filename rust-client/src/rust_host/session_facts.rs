@@ -386,6 +386,9 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                 );
             }
             if topic == "animatedImages.revision" {
+                if let Some(id) = a.as_deref() {
+                    return Ok(Value::Integer(ctx.borrow().snapshot.animated_image_revision(id) as i64));
+                }
                 let kind = crate::rust_host::world::world_snapshot_meta::AssetKind::AnimatedImage;
                 return Ok(Value::Integer(ctx.borrow().snapshot.asset_revision(kind) as i64));
             }

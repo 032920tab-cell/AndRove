@@ -52,7 +52,14 @@ local function resolve(provider,id,data)
     local cache=state(provider)
     local revision=read("animatedImages.revision")
     if cache.imageRevision~=revision then
-        cache.images={}
+        local retained={count=0}
+        for key,image in cache.images or {} do
+            if key~="count" and image.revision==read("animatedImages.revision",key) then
+                retained[key]=image
+                retained.count+=1
+            end
+        end
+        cache.images=retained
         cache.imageRevision=revision
     end
     cache=cache.images
@@ -60,7 +67,7 @@ local function resolve(provider,id,data)
     data=data or read("animatedImages",id)
     assert(type(data)=="table" and type(data.Frames)=="table","Animated image unavailable")
     assert((cache.count or 0)<128 and #data.Frames<=4096,"Animated image budget exceeded")
-    local image={frames={},clips={},count=0}
+    local image={frames={},clips={},count=0,revision=read("animatedImages.revision",id)}
     for _,name in ipairs(data.Frames) do image.frames[label(name)]=true end
     for name,rows in data.Clips or {} do put(image,label(name),sequence(rows)) end
     image.first=data.DefaultClip or names(image)[1]

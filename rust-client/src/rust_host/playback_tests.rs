@@ -594,6 +594,37 @@ fn preload_discovers_inherited_and_content_only_dependencies() -> mlua::Result<(
 }
 
 #[test]
+fn unrelated_image_refresh_preserves_live_clips_and_player_time() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    let mut patch = json!({"animatedImages":{"42":{"Frames":["A","B"],
+        "Clips":{"Idle":[{"FrameName":"A","Duration":1}]},
+        "FrameImages":{"A":"rbxassetid://101","B":"rbxassetid://102"}}}});
+    ctx.borrow_mut().snapshot.patch_client_data(patch.as_object().unwrap().clone());
+    lua.load(r#"
+        provider=game:GetService("AnimationClipProvider")
+        p=Instance.new("AnimationPlayer",workspace)
+        image=Content.fromAssetId(42)
+        p.AnimationContent=image
+        provider:AddAnimatedImageClipAsync(image,"Walk",{{FrameName="B",Duration=2}})
+        p:SetParameter("Clip","Walk")
+        p:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    for other in ["C", "D"] {
+        patch["animatedImages"]["43"] = json!({"Frames":[other]});
+        ctx.borrow_mut().snapshot.patch_client_data(patch.as_object().unwrap().clone());
+        step(&lua, &ctx, 0.25)?;
+        lua.load(r#"
+            assert(p:GetParameter("Clip")=="Walk","lost override")
+            assert(table.concat(provider:GetAnimatedImageClipsAsync(image),",")=="Idle,Walk")
+        "#).exec()?;
+    }
+    lua.load("assert(p.IsPlaying and p.TimePosition==0.75, tostring(p.TimePosition))").exec()
+}
+
+#[test]
 fn removed_image_stops_and_recovers_without_skeletal_requests() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));

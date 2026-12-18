@@ -82,6 +82,8 @@ pub struct SnapshotMeta {
     // Host media caches must ignore ordinary delta/sequence updates.
     client_api_revision: u64,
     asset_revisions: [u64; 5],
+    // Only unchanged rows need an exception to the latest catalog revision.
+    image_versions: Option<Rc<std::collections::HashMap<String, u64>>>,
     // Unlike the media revision, this includes non-media topic patches.
     pub(crate) lookup_revision: u64,
     pub(crate) profile_index: Rc<crate::rust_host::client_data::ProfileIndex>,
@@ -213,6 +215,7 @@ impl SnapshotMeta {
     }
 
     pub(crate) fn invalidate_media(&mut self) {
+        self.image_versions = None;
         self.generation = next_generation();
         self.asset_revisions.fill(self.generation);
         self.client_api_revision = self.generation;
@@ -227,7 +230,26 @@ impl SnapshotMeta {
         }
     }
 
+    pub(crate) fn animated_image_revision(&self, id: &str) -> u64 {
+        self.image_versions.as_ref().and_then(|versions| versions.get(id)).copied()
+            .unwrap_or_else(|| self.asset_revision(AssetKind::AnimatedImage))
+    }
+
     pub(crate) fn patch_client_data(&mut self, patch: JsonMap<String, Json>) {
+        let image_versions = match patch.get("animatedImages") {
+            None => self.image_versions.clone(),
+            Some(rows) => {
+                let mut retained = std::collections::HashMap::new();
+                if let (Some(new), Some(old)) = (rows.as_object(), self[CLIENT_API]["animatedImages"].as_object()) {
+                    for (id, row) in new {
+                        if row.is_object() && old.get(id) == Some(row) {
+                            retained.insert(id.clone(), self.animated_image_revision(id));
+                        }
+                    }
+                }
+                (!retained.is_empty()).then(|| Rc::new(retained))
+            }
+        };
         let versions = ["latestVersionUri", "assetVersions", "assetVersionHistory"]
             .iter().any(|key| patch.contains_key(*key));
         let changes = [
@@ -256,6 +278,7 @@ impl SnapshotMeta {
                 topics.insert(key, value);
             }
         }
+        self.image_versions = image_versions;
         if !media {
             self.client_api_revision = previous;
         }
@@ -356,6 +379,7 @@ impl SnapshotMeta {
             }
         }
         if key == CLIENT_API {
+            self.image_versions = None;
             self.profile_index = Rc::default();
             self.asset_revisions.fill(self.generation);
             self.client_api_revision = self.generation;
@@ -371,6 +395,7 @@ impl SnapshotMeta {
     pub fn insert(&mut self, key: String, value: Json) -> Option<Json> {
         self.generation = next_generation();
         if key == CLIENT_API {
+            self.image_versions = None;
             self.profile_index = Rc::default();
             self.asset_revisions.fill(self.generation);
             self.client_api_revision = self.generation;
@@ -414,6 +439,7 @@ impl SnapshotMeta {
     pub fn remove(&mut self, key: &str) -> Option<Json> {
         self.generation = next_generation();
         if key == CLIENT_API {
+            self.image_versions = None;
             self.profile_index = Rc::default();
             self.asset_revisions.fill(self.generation);
             self.client_api_revision = self.generation;
@@ -468,6 +494,7 @@ impl SnapshotMeta {
         self.server_clock = other.server_clock;
         self.client_api_revision = other.client_api_revision;
         self.asset_revisions = other.asset_revisions;
+        self.image_versions = other.image_versions.clone();
         self.lookup_revision = other.lookup_revision;
         self.profile_index = other.profile_index.clone();
         self.small.retain(|key, _| other.small.contains_key(key));
