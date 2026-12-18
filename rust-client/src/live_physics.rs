@@ -2272,7 +2272,6 @@ struct SeatMount {
 impl ColliderMemo {
     fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
         let mut world = CollisionWorld::new(surfaces);
-        world.floor_materials = std::mem::take(&mut self.floor_materials);
         world.floor_grids = std::mem::take(&mut self.floor_grids);
         if !self.water_runs.is_empty() {
             world.water = Some(Box::new(CollisionWorld::new(std::mem::take(&mut self.water_runs))));
@@ -2407,6 +2406,19 @@ impl ColliderMemo {
             if (!entry.inherits_motion && entry.floor_index != u32::MAX) || self.floor_members.contains_key(id) {
                 self.changed_floors.insert(key.clone());
             }
+        }
+    }
+
+    // Material changes don't alter geometry or the identity of a support
+    // during rewind. Update every hull, even on a welded child whose
+    // velocity is inherited from a different part.
+    fn set_floor_material(&mut self, id: &str, raw: &serde_json::Value) {
+        let Some(index) = self.parts.get(id).map(|p| p.floor_index)
+            .filter(|&index| index != u32::MAX) else { return };
+        let code = surface_material(raw);
+        let extra = self.mesh_floors.get(&index).map_or(0..0, |mesh| mesh.extra.clone());
+        for i in std::iter::once(index).chain(extra) {
+            record_material(&mut self.floor_materials, i as usize, code);
         }
     }
 
@@ -3150,7 +3162,9 @@ fn surface_material(value: &serde_json::Value) -> u16 {
 
 // Keep all-Plastic scenes allocation-free. Expanded hulls use their parent material.
 fn record_material(materials: &mut Vec<u16>, index: usize, code: u16) {
-    if code != 256 {
+    if let Some(slot) = materials.get_mut(index) {
+        *slot = code;
+    } else if code != 256 {
         materials.resize(index + 1, 256);
         materials[index] = code;
     }
@@ -3645,6 +3659,9 @@ fn received_surfaces_near(
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
     memo.counts[0] = surfaces.len();
+    if materials.capacity() > materials.len().saturating_mul(4).max(64) {
+        materials.shrink_to_fit();
+    }
     (surfaces, terrain_owner)
 }
 
@@ -4209,6 +4226,9 @@ impl LocalPrediction {
                         }
                         Some("set") => {
                             let fields = &action["fields"];
+                            if let (Some(id), Some(material)) = (action["id"].as_str(), fields.get("Material")) {
+                                memo.set_floor_material(id, material);
+                            }
                             // A streamed part can get its first usable pose or
                             // size in a later packet, before the normal scan.
                             if self.cached_colliders.is_some() && ["CFrame","ReplicationPV","Size","size","CanCollide","Parent"]
@@ -4255,8 +4275,6 @@ impl LocalPrediction {
                                         None => true,
                                     })
                                 })
-                                || (fields.get("Material").is_some()
-                                    && memo.parts.get(id).is_some_and(|p| p.floor_index != u32::MAX))
                                 // A shape edit can fill or open a gap before the
                                 // character touches it, including mesh box fallbacks.
                                 || (["PhysicalConfigData","CollisionFidelity","Size","size","Shape","shape"]
@@ -5677,9 +5695,9 @@ impl LocalPrediction {
                 if let Some(grid) = sim.surfaces.floor_grids.iter().find(|g| g.range.contains(&index)) {
                     return Some(grid.at(floor.support_point(sim.state.center,sim.dimensions().root_half)));
                 }
-                sim.surfaces.floor_materials.get(index).copied()
-            }).filter(|&code| crate::rust_host::enums::catalog_name("Material", code.into()).is_some()
-            ).unwrap_or(256)
+                self.collider_memo.floor_materials.get(index).copied()
+            }).filter(|&code| crate::rust_host::enums::catalog_name("Material", code.into()).is_some())
+                .unwrap_or(256)
         };
         let mut feedback = serde_json::json!({
             "humanoid_id":humanoid,
@@ -9338,7 +9356,7 @@ mod tests {
                 let y = if kind==3 {-1.} else {0.};
                 assert!((right.position[1]-y).abs()<1e-6,"{right:?}");
                 let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
-                    {"kind":"set","sequence":11,"id":"1:7","fields":{"AssemblyLinearVelocity":[4,0,0]}}
+                    {"kind":"set","sequence":11,"id":"1:7","fields":{"AssemblyLinearVelocity":[4,0,0],"Material":1088}}
                 ]});
                 world.apply_delta(&delta).unwrap();
                 p.observe_replication(&SessionRecord {
@@ -9348,6 +9366,7 @@ mod tests {
                 p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.02).unwrap();
                 let sim = p.simulator.as_ref().unwrap();
                 assert_eq!(sim.floor_motion[&right.collider].linear,[4.,0.,0.]);
+                assert_eq!(p.collider_memo.floor_materials[right.collider as usize],1088);
                 assert!(p.collider_memo.supports("1:7",right.collider));
                 assert_eq!(p.collider_builds,1);
                 let delta = json!({"version":1,"delta":true,"sequence":12,"actions":[
@@ -9628,6 +9647,39 @@ mod tests {
     }
 
     #[test]
+    fn material_edits_preserve_other_floors_and_replay_scene() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.push(json!({"id":"1:19","class_name":"Part","parent":"1:4","properties":{
+            "Anchored":true,"CanCollide":true,"Material":512,"Size":[2,1,2],
+            "CFrame":{"position":[24,-0.5,0],"rotation_id":2}}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+        let scene = p.simulator.as_ref().unwrap().surfaces.clone();
+        for (seq, code) in [(11,848),(12,256),(13,1088)] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:7","fields":{"Material":code,"AssemblyLinearVelocity":[4,0,0]}}
+            ]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:seq,world_delta:delta.into(),
+                events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],
+                1.+(seq-10) as f64 * 0.02).unwrap().unwrap();
+            assert_eq!(frame.velocity[0],4.);
+            assert_eq!(p.feedback().unwrap()["floor_material"],code);
+            let other = p.collider_memo.parts["1:19"].floor_index;
+            assert_eq!(p.collider_memo.floor_materials[other as usize],512);
+            assert!(Arc::ptr_eq(&scene,&p.simulator.as_ref().unwrap().surfaces));
+            assert_eq!(p.collider_builds,1);
+        }
+    }
+
+    #[test]
     fn predicted_floor_material_tracks_material_only_edits_and_takeoff() {
         use serde_json::json;
         let mut world = received_world(7.);
@@ -9647,6 +9699,7 @@ mod tests {
         });
         p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.04).unwrap();
         assert_eq!(p.feedback().unwrap()["floor_material"],848);
+        assert_eq!(p.collider_builds,1);
         let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
         p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.06).unwrap();
         assert_eq!(p.feedback().unwrap()["floor_material"],1792);
