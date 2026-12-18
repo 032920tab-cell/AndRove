@@ -496,12 +496,14 @@ impl Mailbox {
         }
     }
     fn close(&self) {
+        self.streams.close();
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
             self.changed.notify_all();
         }
     }
     fn finish(&self, failed: bool) -> (usize, usize) {
+        self.streams.close();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         state.failed = failed;
@@ -4775,6 +4777,29 @@ mod tests {
             !queue.update_would_wait(),
             "a closed queue reports through push"
         );
+    }
+    #[test]
+    fn mailbox_shutdown_releases_stream_waiters_and_rejects_late_requests() {
+        for owner_failed in [false, true] {
+            let queue = Mailbox::default();
+            let now = Instant::now();
+            let request = |timeout| queue.streams.request([0.; 3], 64., timeout, true, now);
+            let sent = request(0.).unwrap();
+            assert!(queue.streams.service(now, true, false, |_| false).is_some());
+            let pending = request(5.).unwrap();
+            assert!(!sent.done(now) && !pending.done(now));
+            if owner_failed {
+                queue.finish(true);
+            } else {
+                queue.close();
+            }
+            assert!(sent.done(now) && pending.done(now));
+            assert!(!queue.streams.active());
+            queue.streams.cancel_all();
+            queue.streams.refresh_settings(Some(true), 128.);
+            assert!(request(0.).is_none());
+            assert!(queue.streams.service(now, true, false, |_| false).is_none());
+        }
     }
     #[test]
     fn bounded_queue_closure_wakes_producers_and_preserves_queued_data() {
