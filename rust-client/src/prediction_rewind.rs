@@ -165,11 +165,47 @@ fn restore_mover(simulator: &mut LivePhysicsSimulator, mover: Mover) {
     simulator.mover_max_accel = mover.and_then(|(_, _, limit)| limit);
 }
 
+// Settings are sampled on simulation boundaries, not when an input packet
+// is stamped. Restoring them must not repeat one-time ChangeState effects.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Controller {
+    facing: super::prediction_facing::Facing,
+    walk_speed: f64,
+    gravity: f64,
+    max_slope_angle: f64,
+    state_enabled: u32,
+    active_state: Option<u8>,
+    free_motion: bool,
+    flying: bool,
+}
+
+impl Controller {
+    fn read(sim: &LivePhysicsSimulator) -> Self {
+        Self {
+            facing: sim.facing, walk_speed: sim.walk_speed, gravity: sim.stepper.gravity,
+            max_slope_angle: sim.max_slope_angle, state_enabled: sim.motion.state_enabled,
+            active_state: sim.active_state, free_motion: sim.free_motion, flying: sim.flying,
+        }
+    }
+
+    fn restore(self, sim: &mut LivePhysicsSimulator) {
+        sim.facing = self.facing;
+        sim.walk_speed = self.walk_speed;
+        sim.stepper.gravity = self.gravity;
+        sim.max_slope_angle = self.max_slope_angle;
+        sim.motion.state_enabled = self.state_enabled;
+        sim.active_state = self.active_state;
+        sim.free_motion = self.free_motion;
+        sim.flying = self.flying;
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rewind {
     step: Option<u32>,
     inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
+    controllers: VecDeque<(u32, Controller)>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
     /// Ground height and position of the server's last grounded pose.
@@ -352,6 +388,7 @@ impl Rewind {
     fn clear_history(&mut self) {
         self.history.clear();
         self.movers.clear();
+        self.controllers.clear();
     }
 
     fn seed_history(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
@@ -362,6 +399,10 @@ impl Rewind {
     }
 
     fn record_mover(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
+        let settings = Controller::read(simulator);
+        if self.controllers.back().is_none_or(|(_, previous)| *previous != settings) {
+            self.controllers.push_back((step, settings));
+        }
         let live = current_mover(simulator);
         let lift = simulator.vertical_accel;
         let yaw = simulator.motor_spin;
@@ -382,6 +423,9 @@ impl Rewind {
         }
         // Inputs before the oldest kept step are needed only for that step.
         if let Some(oldest) = self.history.front().map(|p| p.step) {
+            while self.controllers.len() > 1 && ahead(oldest, self.controllers[1].0) >= 0 {
+                self.controllers.pop_front();
+            }
             while self.movers.len() > 1 && ahead(oldest, self.movers[1].0) >= 0 {
                 self.movers.pop_front();
             }
@@ -812,6 +856,13 @@ impl Rewind {
         // would feed the label error back into every later comparison.
         let step_at = server_step;
         let at_step = at_step.clone();
+        let live_controller = Controller::read(simulator);
+        let mut controller_change = self.controllers.partition_point(|(at, _)| ahead(step_at, *at) >= 0);
+        if !confirmed_teleport {
+            if let Some((_, settings)) = self.controllers.get(controller_change.wrapping_sub(1)) {
+                settings.restore(simulator);
+            }
+        }
         self.adopt(simulator, &pose, grounded, at_step.rotation);
         let live_rate = simulator.motor_rate;
         let live_elapsed = simulator.motor_elapsed;
@@ -845,6 +896,7 @@ impl Rewind {
             on_teleport(pose.center, simulator);
             self.clear_history();
             self.record_mover(step_at, simulator);
+            controller_change = self.controllers.len();
         } else {
             self.history.truncate(index);
         }
@@ -866,6 +918,12 @@ impl Rewind {
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
+            if let Some(&(at, settings)) = self.controllers.get(controller_change) {
+                if at == step {
+                    settings.restore(simulator);
+                    controller_change += 1;
+                }
+            }
             let mut transition = None;
             if let Some(&(at, mover, lift, yaw, cost, ref group)) = self.movers.get(change) {
                 if at == step {
@@ -882,6 +940,7 @@ impl Rewind {
                 }
             }
             if let Err(error) = self.simulate(simulator, step, transition) {
+                live_controller.restore(simulator);
                 simulator.vertical_accel = live_lift;
                 simulator.motor_spin = live_yaw;
                 simulator.motor_cost = live_cost;
@@ -897,6 +956,7 @@ impl Rewind {
         // A release received after the last simulated step already changed
         // the live body before reconciliation. Replay overwrote that velocity.
         // Unlike a persistent target, a release won't reapply on the next step.
+        live_controller.restore(simulator);
         simulator.vertical_accel = live_lift;
         simulator.motor_spin = live_yaw;
         simulator.motor_cost = live_cost;
@@ -1242,20 +1302,59 @@ mod tests {
     }
 
     #[test]
+    fn replay_uses_historical_camera_turning_speed_and_gravity() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        rewind.record_input(1,100,StepInput { direction: [1.,0.,0.], jump: None });
+        let start = sim.rotation;
+        sim.facing.camera_heading = Some([1.,0.]);
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,108,None,0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.controllers.len(),1);
+        sim.facing.auto_rotate = false;
+        sim.facing.camera_heading = None;
+        sim.walk_speed = 4.;
+        sim.stepper.gravity = 50.;
+        rewind.advance(&mut sim,120,None,0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.controllers.len(),2);
+        let before = sim.state;
+        let turned = sim.rotation;
+        assert_ne!(turned,start);
+        sim.facing.auto_rotate = true;
+        sim.facing.camera_heading = Some([-1.,0.]);
+        sim.stepper.gravity = 0.;
+        sim.walk_speed = 32.;
+        let pending = Controller::read(&sim);
+        let pose = ServerPose { step: Some(100), center:[0.,100.,3.], velocity:[0.;3], rotation:Some(start) };
+        rewind.advance(&mut sim,120,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,20);
+        assert_eq!(sim.rotation,turned);
+        assert_eq!(sim.state.velocity,before.velocity);
+        assert_eq!(sim.state.center[..2],before.center[..2]);
+        assert_eq!(Controller::read(&sim),pending);
+        rewind.advance(&mut sim,121,None,0.,|_,_|{}).unwrap();
+        assert!(sim.rotation[2]>0.99);
+    }
+
+    #[test]
     fn mover_changes_expire_with_history_across_step_wrap() {
         let mut sim = test_simulator([0.,100.,0.]);
         let mut rewind = Rewind::default();
         for i in 0..(HISTORY_STEPS as u32 + 16) {
             let step = i.wrapping_sub(20);
+            sim.walk_speed = i as f64;
             sim.set_mover_velocity(Some([i as f64,0.,0.])).unwrap();
             rewind.record_mover(step, &sim);
             rewind.push_history(rewind.snapshot(step, &sim));
         }
         assert_eq!(rewind.movers.len(), HISTORY_STEPS);
+        assert_eq!(rewind.controllers.len(), HISTORY_STEPS);
+        assert_eq!(rewind.controllers.front().unwrap().1.walk_speed,16.);
         assert_eq!(rewind.mover_at(u32::MAX).unwrap().0[0], 19.);
         assert_eq!(rewind.mover_at(0).unwrap().0[0], 20.);
         rewind.clear_history();
         assert!(rewind.movers.is_empty());
+        assert!(rewind.controllers.is_empty());
     }
 
     #[test]
