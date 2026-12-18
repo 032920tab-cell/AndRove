@@ -801,11 +801,16 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64, status: Vec<(String,
             continue;
         }
         let asset = m.assets.get(&p.uri);
-        if asset.is_some_and(|a| a.failed) && p.playing {
+        if asset.is_some_and(|a| a.failed) {
+            // Failure is terminal for this asset, unlike a busy decoder or
+            // missing analysis samples. Do not let a queued Play revive it.
             p.playing = false;
-            if was != p.active() {
+            p.actions = Vec::new();
+            p.timeline = None;
+            if was {
                 notices.push((id.clone(), "IsPlaying", true));
             }
+            continue;
         }
         let len = asset.map_or(0., |a| a.duration);
         if !p.ready && len > 0. {

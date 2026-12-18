@@ -1248,6 +1248,59 @@ fn saturated_decoder_pool_retries_even_if_readiness_is_polled_repeatedly() {
         .unwrap();
 }
 #[test]
+fn decoder_failure_clears_pending_starts_once_and_allows_asset_replacement() {
+    for immediate in [false, true] {
+        let (lua,ctx,scheduler) = setup();
+        let (sender, receiver) = mpsc::channel();
+        {
+            let mut store = ensure_store(&lua);
+            let mixer = store.mixer.as_mut().unwrap();
+            mixer.assets.insert("rbxassetid://9999".into(), Asset {
+                pending: Some(receiver),
+                ..Default::default()
+            });
+        }
+        lua.load(r#"
+            backup=Instance.new("AudioPlayer",audio)
+            backup.Asset=p.Asset
+            assert(backup.IsReady)
+            p.Asset="rbxassetid://9999"
+            changes,ended=0,0
+            p:GetPropertyChangedSignal("IsPlaying"):Connect(function() changes+=1 end)
+            p.Ended:Connect(function() ended+=1 end)
+            local now=audio:GetMixerTime()
+            first=p:Play(now+.01)
+            later=p:Play(now+.2)
+            stop=p:Stop(now+.3)
+        "#).exec().unwrap();
+        if immediate {
+            lua.load("p:Play()").exec().unwrap();
+        }
+        pump(&lua,&scheduler);
+        lua.load("assert(p.IsPlaying and changes==1,tostring(changes))").exec().unwrap();
+        sender.send(None).unwrap();
+        super::super::step(&lua,&ctx,0.05).unwrap();
+        pump(&lua,&scheduler);
+        lua.load(r#"
+            assert(not p.IsPlaying,"failed asset still playing")
+            assert(not p.IsReady and p.TimePosition==0)
+            assert(changes==2 and ended==0,tostring(changes))
+            assert(not p:Cancel(first) and not p:Cancel(later) and not p:Cancel(stop))
+        "#).exec().unwrap();
+        super::super::step(&lua,&ctx,0.5).unwrap();
+        pump(&lua,&scheduler);
+        lua.load(r#"
+            assert(changes==2 and ended==0 and not p.IsPlaying)
+            p.Asset=backup.Asset
+            p:Play()
+        "#).exec().unwrap();
+        super::super::step(&lua,&ctx,0.05).unwrap();
+        lua.load("assert(p.IsReady and p.IsPlaying and math.abs(p.TimePosition-.05)<1e-6)")
+            .exec().unwrap();
+    }
+}
+
+#[test]
 fn scheduled_start_waits_for_decoded_audio_before_counting_samples() {
     let (lua,ctx,_) = setup();
     // Hold the ready fixture behind a pending decoder for exactly 512 frames.
