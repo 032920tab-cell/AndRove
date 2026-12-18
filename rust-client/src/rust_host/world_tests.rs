@@ -2808,10 +2808,13 @@ fn replicated_first_load_and_dismissal_reach_each_vm_once() -> mlua::Result<()> 
     };
     let (lua, queue) = setup(&root)?;
     let (peer, peer_queue) = setup(&actor)?;
-    for seq in 1..=4 {
+    for seq in 1..=6 {
+        let revision = root.borrow().actor_runnable_revision;
         let delta = json!({"version":1,"sequence":seq,"delta":true,"actions":[],
-            "replicated_first_complete":true,"initial_replication_complete":seq >= 3});
+            "replicated_first_complete":seq != 2 && seq != 5,
+            "initial_replication_complete":seq >= 3 && seq != 5});
         super::world::apply_delta_with_lua(&lua,&root,&delta,None)?;
+        assert_eq!(root.borrow().actor_runnable_revision != revision, matches!(seq, 1 | 3));
         super::world::sync_actor_fork_with_lua(&peer,&actor,&root,&[])?;
         if seq <= 2 {
             peer.load("game:GetService('ReplicatedFirst'):RemoveDefaultLoadingScreen()").exec()?;
@@ -2820,6 +2823,8 @@ fn replicated_first_load_and_dismissal_reach_each_vm_once() -> mlua::Result<()> 
             super::services::tick(vm,ctx)?;
             super::scheduler::step(vm, q, std::time::Instant::now(), std::time::Duration::from_millis(100));
             assert_eq!(vm.globals().get::<String>("events")?, if seq < 3 { "FRD" } else { "FRDL" });
+            assert!(super::lifecycle::replicated_first_ready(&ctx.borrow()));
+            assert_eq!(vm.load("return game:IsLoaded()").eval::<bool>()?, seq >= 3);
         }
     }
     let late = Rc::new(RefCell::new(root.borrow().fork_for_actor("late")));

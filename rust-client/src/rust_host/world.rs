@@ -1796,6 +1796,11 @@ impl World {
             }
         }
         let mut before_metadata = Vec::new();
+        let load_changed = ["initial_replication_complete", "replicated_first_complete"]
+            .iter()
+            .any(|&key| delta.get(key).is_some_and(|value| {
+                self.snapshot.get(key).is_none_or(|old| old != true && old != value)
+            }));
         let before_catalog = self.script_catalog.clone();
         if let Some(root) = delta.as_object() {
             for key in root.keys() {
@@ -1885,8 +1890,7 @@ impl World {
             }
         }
         let runnable_changed = delta.get("script_sources").is_some()
-            || delta.get("initial_replication_complete").is_some()
-            || delta.get("replicated_first_complete").is_some()
+            || load_changed
             || delta["actions"].as_array().is_some_and(|actions| {
                 actions.iter().any(|action| {
                     action["sequence"].as_u64().unwrap_or(0) > before_sequence
@@ -2659,6 +2663,13 @@ impl World {
         self.snapshot["sequence"] = json!(target);
         for (key, value) in root {
             if matches!(key.as_str(), "actions" | "sequence" | "version" | "delta") {
+                continue;
+            }
+            // Both load milestones are one-way within this world. Teleports
+            // start a fresh snapshot; an update cannot unload this one.
+            if matches!(key.as_str(), "initial_replication_complete" | "replicated_first_complete")
+                && self.snapshot.get(key).is_some_and(|old| old == true)
+            {
                 continue;
             }
             if key == "services" {
