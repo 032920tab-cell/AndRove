@@ -3597,6 +3597,47 @@ fn ik_queries_layer_on_a_playing_clip_without_replacing_its_rest_pose() {
 }
 
 #[test]
+fn nested_constraint_binds_driving_bone_to_driven_part() {
+    let (lua, ctx) = setup();
+    lua.load(r#"
+        hand=Instance.new("Part",rig)
+        hand.Name="Hand"
+        outer=Instance.new("Attachment",bone)
+        inner=Instance.new("Attachment",hand)
+        link=Instance.new("AnimationConstraint",hand)
+        link.IsKinematic=true
+        link.Attachment0=Instance.new("Attachment",outer)
+        link.Attachment1=Instance.new("Attachment",inner)
+    "#).exec().unwrap();
+    let mut data = clip(4.);
+    for frame in data["keyframes"].as_array_mut().unwrap() {
+        frame["poses"] = json!([pose(&["Arm","Bone","Hand"], 3.)]);
+    }
+    complete(&lua, "test", data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua, &ctx, 0.1);
+    lua.load(r#"
+        assert(link.Transform.X==3, tostring(link.Transform))
+        assert(track:GetTargetInstance("Hand")==link)
+        outer.Parent=arm
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.1);
+    lua.load("assert(link.Transform.X==0); outer.Parent=bone").exec().unwrap();
+    step(&lua, &ctx, 0.1);
+    lua.load("assert(link.Transform.X==3); track:Stop(0); body=load('body')").exec().unwrap();
+    let mut body = clip(4.);
+    for frame in body["keyframes"].as_array_mut().unwrap() {
+        frame["poses"] = json!([pose(&["Arm","Hand"], 5.)]);
+    }
+    complete(&lua, "body", body);
+    lua.load("body:Play(0)").exec().unwrap();
+    step(&lua, &ctx, 0.1);
+    lua.load("assert(link.Transform.X==5); link.Attachment0=bone").exec().unwrap();
+    step(&lua, &ctx, 0.1);
+    lua.load("assert(link.Transform.X==5)").exec().unwrap();
+}
+
+#[test]
 fn cached_direct_socket_follows_reparenting_and_independent_bone_motion() {
     let (lua, ctx) = setup();
     lua.load(r#"

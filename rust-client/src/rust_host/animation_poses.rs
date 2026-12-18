@@ -224,17 +224,31 @@ fn rig(
         let (a, b, child) = if class == "AnimationConstraint" {
             // Retain channels authored against a bone as well as channels
             // using the original body-part pair on an extended skeleton.
-            let mut part_of = |key: &'static str| -> Option<String> {
+            // Match LoadFromModel: static sockets contribute offsets, not
+            // channel names. Only the driving side stops at a moving bone.
+            let mut endpoint = |key: &'static str, driving: bool| -> Option<String> {
                 refs.push((id.clone(), key, stored_ref(ctx, id, key)));
-                let attachment = world::ref_id(&world::get_property(ctx, id, key).ok()?)?;
-                ctx.borrow().nodes.live_parent(&attachment)
+                let mut cursor = world::ref_id(&world::get_property(ctx, id, key).ok()?)?;
+                let w = ctx.borrow();
+                for _ in 0..256 {
+                    if !members.contains(cursor.as_str()) {
+                        return None;
+                    }
+                    let class = w.nodes.class_name(&cursor)?;
+                    if (driving && class == "Bone") || world::class_is_a_pub(class, "BasePart") {
+                        return Some(cursor);
+                    }
+                    if !world::class_is_a_pub(class, "Attachment") {
+                        return None;
+                    }
+                    guards.insert(cursor.clone());
+                    cursor = w.nodes.live_parent(&cursor)?;
+                }
+                None
             };
-            let (Some(a), Some(b)) = (part_of("Attachment0"), part_of("Attachment1")) else {
+            let (Some(a), Some(b)) = (endpoint("Attachment0", true), endpoint("Attachment1", false)) else {
                 continue;
             };
-            if !members.contains(a.as_str()) || !members.contains(b.as_str()) {
-                continue;
-            }
             let w = ctx.borrow();
             let owner = |id: &str| -> Option<String> {
                 let mut cursor = id.to_owned();
@@ -253,14 +267,11 @@ fn rig(
                 }
                 None
             };
-            if w.nodes.class_name(&a).is_some_and(|c| world::class_is_a_pub(c, "Attachment"))
-                || w.nodes.class_name(&b).is_some_and(|c| world::class_is_a_pub(c, "Attachment"))
-            {
-                if let (Some(left), Some(right)) = (owner(&a), owner(&b)) {
-                    if let (Some(l), Some(r)) = (w.nodes.header_name(&left), w.nodes.header_name(&right)) {
+            if w.nodes.class_name(&a) == Some("Bone") {
+                if let Some(left) = owner(&a) {
+                    if let (Some(l), Some(r)) = (w.nodes.header_name(&left), w.nodes.header_name(&b)) {
                         body_path = Some((l.into_owned(), r.into_owned()));
                         guards.insert(left);
-                        guards.insert(right);
                     }
                 }
             }
