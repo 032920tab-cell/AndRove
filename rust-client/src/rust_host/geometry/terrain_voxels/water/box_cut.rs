@@ -632,7 +632,8 @@ pub(super) fn integrate_complete(
         (corners, cell.planes(&corners), sign)
     };
     // Bound work for dense meshes and large snapshot/local edit overlaps.
-    let limit = 16384 / triangles.len().max(1);
+    const MAX_CLIPS: usize = 16384;
+    let limit = MAX_CLIPS / triangles.len().max(1);
     let budget = slab_budget(triangles.len());
     visit(&mut |a, b, sign| {
         if (0..3).all(|i| b[i] > a[i]) {
@@ -648,19 +649,24 @@ pub(super) fn integrate_complete(
             }
         }
     })?;
-    if slabs.len() > budget { return None; }
+    // Small surfaces store one extra cell as an overflow marker, never
+    // integrate that truncated prefix even if it fits the AABB budget.
+    if slabs.len() > budget || cells.len() > limit { return None; }
     merge_slabs(&mut slabs,limit);
-    if slabs.len() > limit {
-        return None;
-    }
+    // A sparse shoreline can exceed the Cartesian product limit while
+    // touching very few tetrahedra. Bound the cheap AABB checks separately
+    // and charge only possible intersections against the clipping budget.
+    let max_checks = 4 * MAX_CLIPS / triangles.len().max(1);
+    if slabs.len() > max_checks { return None; }
     if let Some((a,b,sign)) = first { cells.push(prepare(a,b,sign)); }
     cells.extend(slabs.into_iter().map(|(a,b,sign)| prepare(a,b,sign)));
-    if cells.len() > limit { return None; }
     if cells.is_empty() {
         return Some(Immersion::default());
     }
+    if limit == 0 || cells.len() > max_checks { return None; }
     let mut total = 0.;
     let mut cut = Cut::with_spin(omega);
+    let mut remaining = MAX_CLIPS;
     for tri in triangles {
         let [a, b, c] = tri?;
         let dv = dot3(a, cross(b, c)) / 6.;
@@ -686,6 +692,7 @@ pub(super) fn integrate_complete(
             if (0..3).any(|i| high[i] <= corners[0][i] || low[i] >= corners[7][i]) {
                 continue;
             }
+            remaining = remaining.checked_sub(1)?;
             let sign = weight * dv.signum();
             for (face, (normal, _)) in faces.iter().zip(planes) {
                 let mut poly = [[0.; 3]; 10];
@@ -708,6 +715,56 @@ pub(super) fn integrate_complete(
     cut.moment = scale3(cut.moment, total.signum());
     cut.slope *= total.signum();
     Some(cut.result(center, total.abs()))
+}
+
+#[test]
+fn mesh_water_rejects_truncated_and_dense_intersections() {
+    let mesh = crate::rust_host::geometry::FixedGeometry::from_hulls(vec![
+        (0..8).map(|i| std::array::from_fn(|j| if i & (1<<j) == 0 { -1. } else { 1. })).collect()
+    ]);
+    let faces = mesh.water_faces().unwrap();
+    // The extra (dry) cells must not turn overflow into a partial result.
+    let partial = integrate([0.;3],faces.iter().copied().map(Some),None,|add| {
+        add([-2.;3],[2.;3],1.);
+        for i in 0..slab_budget(faces.len())+1 {
+            let x = 4.+i as f64;
+            add([x,0.,0.],[x+1.,1.,1.],1.);
+        }
+    });
+    assert!(partial.is_none());
+    // All pairs overlap. The AABB budget allows them but the clipping
+    // limit must still reject the result.
+    let repeated = (0..faces.len()*16).map(|i| Some(faces[i%faces.len()]));
+    let dense = integrate([0.;3],repeated,None,|add| {
+        for _ in 0..100 { add([-2.;3],[2.;3],1.); }
+    });
+    assert!(dense.is_none());
+}
+
+#[test]
+fn sparse_water_clips_only_intersecting_mesh_sections() {
+    // 128 separate two-stud cubes, every eighth one submerged. The full
+    // face/slab product exceeds the budget but most pairs are disjoint.
+    let parts = (0..128).map(|i| {
+        (0..8).map(|j| [
+            4.*(i as f64-63.5)+if j&1==0 {-1.} else {1.},
+            if j&2==0 {-1.} else {1.}, if j&4==0 {-1.} else {1.}
+        ]).collect()
+    }).collect();
+    let mesh = crate::rust_host::geometry::FixedGeometry::from_hulls(parts);
+    let faces = mesh.water_faces().unwrap();
+    assert!(faces.len()*16 > 16384);
+    let wet = integrate([0.;3],faces.iter().copied().map(Some),Some([1.;3]),|add| {
+        for i in 0..16 {
+            let x = 32.*i as f64 - 256.;
+            add([x,-2.,-2.],[x+4.,2.,2.],1.);
+        }
+    }).unwrap();
+    assert!((wet.fraction-0.125).abs()<1e-9,"{wet:?}");
+    assert!(length3(sub3(wet.center,[-14.,0.,0.]))<1e-8);
+    let variance = 32.*32.*(16.*16.-1.)/12.;
+    let spin = [2./3.,2./3.+variance,2./3.+variance];
+    assert!(length3(sub3(wet.spin_load.unwrap(),spin))<1e-6);
 }
 
 #[test]
