@@ -3039,8 +3039,8 @@ pub fn apply_delta_with_lua(
     let mut early = EarlyFields::default();
     let mut hierarchy_events =
         super::hierarchy_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &mut early)?;
-    let mut state_events = super::humanoid_state::prepare(ctx, actions, Some(starting_sequence), &early, &hierarchy_events)?;
     let mut health_events = super::humanoid_health::prepare(ctx, actions, Some(starting_sequence), &early, &hierarchy_events);
+    let mut state_events = super::humanoid_state::prepare(ctx, actions, Some(starting_sequence), &early, &hierarchy_events, &mut health_events)?;
     let mut property_events =
         super::property_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &hierarchy_events);
     let binding = delta.get("local_player").map_or(previous_player.as_deref(), Json::as_str);
@@ -3655,8 +3655,8 @@ pub fn sync_actor_fork_with_lua(
     let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
     let mut custom = super::custom_events::Replay::prepare(lua, actor_world, journal, actor_world.borrow().sequence);
-    let mut state_events = super::humanoid_state::prepare(actor_world, journal, None, &Default::default(), &Default::default())?;
     let mut health_events = super::humanoid_health::prepare(actor_world, journal, None, &Default::default(), &Default::default());
+    let mut state_events = super::humanoid_state::prepare(actor_world, journal, None, &Default::default(), &Default::default(), &mut health_events)?;
     let mut property_events =
         super::property_events::prepare_for_actor(lua, actor_world, journal, &listened);
     let loaded;

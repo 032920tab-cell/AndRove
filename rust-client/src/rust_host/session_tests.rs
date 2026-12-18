@@ -408,6 +408,26 @@ fn stored_humanoid_health_preserves_intermediate_events_and_death() {
             return h.Health,changes,table.concat(values,","),deaths,h:GetState()==Enum.HumanoidStateType.Dead,b.Health,other
         "#}));
         assert_eq!(result["values"], json!([0.0,2.0,"40,0",1.0,true,90.0,0.0]), "shared={shared}: {result}");
+
+        command(&mut session, json!({"op":"execute","source":r#"
+            transitions={}
+            h.StateChanged:Connect(function(a,b) table.insert(transitions,a.Name..">"..b.Name) end)
+            h.Died:Connect(function() table.insert(transitions,"Died") end)
+        "#}));
+        let delta = json!({"version":1,"delta":true,"sequence":10,"actions":[
+            {"kind":"set","sequence":7,"id":"h","fields":{"Health_XML":75,"HumanoidStateType":3}},
+            {"kind":"set","sequence":8,"id":"h","fields":{"Health_XML":0}},
+            {"kind":"set","sequence":9,"id":"h","fields":{"HumanoidStateType":15}},
+            {"kind":"set","sequence":10,"id":"h","fields":{"Health_XML":100,"HumanoidStateType":8}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            return h.Health,h:GetState().Name,table.concat(transitions,",")
+        "#}));
+        assert_eq!(result["values"], json!([100.0,"Running","Dead>Jumping,Jumping>Dead,Died,Dead>Running"]), "shared={shared}: {result}");
     }
 }
 

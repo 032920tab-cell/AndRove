@@ -179,6 +179,7 @@ pub(super) fn prepare(
     previous: Option<u64>,
     early: &world::EarlyFields,
     hierarchy: &super::hierarchy_events::Receipt,
+    health: &mut super::humanoid_health::Receipt,
 ) -> mlua::Result<Receipt> {
     let fresh = |a: &Json| previous.is_none_or(|s| a["sequence"].as_u64().unwrap_or(0) > s);
     let mut receipt = Receipt::default();
@@ -194,6 +195,8 @@ pub(super) fn prepare(
         return Ok(receipt);
     }
     let mut states = HashMap::<String, Option<i32>>::new();
+    let mut pending_deaths = HashMap::new();
+    let mut evaluation = HashMap::new();
     let mut created = HashMap::<&str, &str>::new();
     for (index, a) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
         if matches!(a["kind"].as_str(), Some("remove" | "destroy")) {
@@ -202,6 +205,8 @@ pub(super) fn prepare(
                 .chain(hierarchy.removed(index))
             {
                 created.insert(id, "");
+                pending_deaths.remove(id);
+                evaluation.remove(id);
                 states.remove(id);
             }
             continue;
@@ -210,8 +215,10 @@ pub(super) fn prepare(
             let node = &a["node"];
             if let (Some(id), Some(class)) = (node["id"].as_str(), node["class_name"].as_str()) {
                 created.insert(id, class);
+                pending_deaths.remove(id);
                 states.remove(id);
                 if class == "Humanoid" {
+                    evaluation.insert(id, node["properties"]["EvaluateStateMachine"] != false);
                     states.insert(
                         id.into(),
                         node["properties"]
@@ -237,9 +244,26 @@ pub(super) fn prepare(
             continue;
         }
         let fields = property_events::fields(a);
+        if let Some(enabled) = fields.get("EvaluateStateMachine").and_then(|v| v.as_bool()) {
+            evaluation.insert(id, enabled);
+        }
+        // Health reaches zero before Died is delivered. Include this edge
+        // when computing the predecessor of the next server state.
+        if health.died_at(index) && evaluation.get(id).copied().unwrap_or_else(|| evaluates(ctx, id)) {
+            let old = match states.insert(id.into(), Some(15)) {
+                Some(state) => state,
+                None => visible(ctx, id)?,
+            };
+            if let Some((prior, before)) = pending_deaths.insert(id, (index, old.unwrap_or(8))) {
+                health.supersede_death(prior, before);
+            }
+        }
         let Some(value) = fields.get("HumanoidStateType") else {
             continue;
         };
+        if let Some((death, old)) = pending_deaths.remove(id) {
+            health.supersede_death(death, old);
+        }
         let next = decode(value)?;
         if !states.contains_key(id) {
             states.insert(id.into(), visible(ctx, id)?);
@@ -275,7 +299,7 @@ mod tests {
                     w.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":&rows[..1]}), None).unwrap();
                 }
                 let ctx = Rc::new(RefCell::new(w));
-                let receipt = prepare(&ctx, &rows, Some(split), &Default::default(), &Default::default()).unwrap();
+                let receipt = prepare(&ctx, &rows, Some(split), &Default::default(), &Default::default(), &mut Default::default()).unwrap();
                 let mut expected = HashMap::from([(2, ("hum".into(), Some(3), 5))]);
                 if complete || permissive {
                     expected.insert(1, ("hum".into(), Some(8), 3));
@@ -308,7 +332,7 @@ mod tests {
                 let previous = Some(split as u64);
                 let hierarchy = super::super::hierarchy_events::prepare_received(
                     &Lua::new(), &ctx, &rows, previous, &mut early).unwrap();
-                let result = prepare(&ctx, &rows, previous, &early, &hierarchy).unwrap();
+                let result = prepare(&ctx, &rows, previous, &early, &hierarchy, &mut Default::default()).unwrap();
                 let old = if explicit { 3 } else { 8 };
                 assert_eq!(result.0, HashMap::from([(2, ("hum".into(), Some(old), 5))]), "split {split}");
             }

@@ -146,18 +146,25 @@ fn fire(
     health: f64,
     died: bool,
     local: bool,
+    superseded_death: Option<i32>,
 ) -> mlua::Result<()> {
     if died
         && ctx.borrow().nodes.is_live(id)
         && world::get_property(ctx, id, "EvaluateStateMachine").ok() != Some(Json::Bool(false))
     {
-        let old = super::humanoid_state::observed(ctx, id)?.or(Some(8));
-        if old != Some(15) {
-            world::set_engine_property(ctx, id, "__HumanoidStateFeedback", json!(15), None)?;
-            if local {
-                super::humanoid_state::emit(lua, ctx, id, old, 15)?;
-            } else {
-                super::humanoid_state::notify(lua, ctx, id, old, 15)?;
+        // A later received state has already been committed. Report the
+        // intermediate transition without overwriting that final state.
+        if let Some(old) = superseded_death {
+            super::humanoid_state::notify(lua, ctx, id, Some(old), 15)?;
+        } else {
+            let old = super::humanoid_state::observed(ctx, id)?.or(Some(8));
+            if old != Some(15) {
+                world::set_engine_property(ctx, id, "__HumanoidStateFeedback", json!(15), None)?;
+                if local {
+                    super::humanoid_state::emit(lua, ctx, id, old, 15)?;
+                } else {
+                    super::humanoid_state::notify(lua, ctx, id, old, 15)?;
+                }
             }
         }
         if let Some(rule) = DeathCollision::read(ctx, id) {
@@ -431,7 +438,7 @@ fn set_humanoid_health(
                 row["_humanoid_died"] = json!(died);
             }
         }
-        fire(lua, ctx, id, next, died, true)?;
+        fire(lua, ctx, id, next, died, true, None)?;
     }
     Ok(true)
 }
@@ -516,11 +523,19 @@ pub(super) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "Humanoid", "GetCanCollideOnDeath", get_death_collision);
 }
 #[derive(Default)]
-pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>);
+pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>, HashMap<usize, i32>);
 impl Receipt {
+    pub(super) fn died_at(&self, index: usize) -> bool {
+        self.0.get(&index).is_some_and(|event| event.2)
+    }
+
+    pub(super) fn supersede_death(&mut self, index: usize, old: i32) {
+        self.1.insert(index, old);
+    }
+
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         if let Some((id, health, died)) = self.0.remove(&index) {
-            fire(lua, ctx, &id, health, died, false)?;
+            fire(lua, ctx, &id, health, died, false, self.1.remove(&index))?;
         }
         Ok(())
     }
