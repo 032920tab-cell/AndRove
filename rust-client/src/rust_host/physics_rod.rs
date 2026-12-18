@@ -133,16 +133,15 @@ impl Impact {
     }
 }
 
-// RATTLE position impulse in the relative frame of two centered ends.
-// Preserve the tangential half-step velocity. The radial component must
-// put the end of the straight drift on the sphere, not on its tangent.
+// Drift between gravity half-kicks. Integrate the circular arc in the
+// relative frame, using its chord for the ordinary collision sweep.
 pub(super) fn drift(
     mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], h: f64, gravity: f64,
-) {
+) -> Option<Impact> {
     let (length, rope) = match mc.kind {
         ConstraintKind::Rod { length, limits: None } => (length, false),
         ConstraintKind::Rope { length, winch: None, .. } => (length, true),
-        _ => return,
+        _ => return None,
     };
     let state = |ep: &ConstraintEndpoint| match *ep {
         ConstraintEndpoint::Static { world_pos, .. } => (world_pos, [0.; 3], 0.),
@@ -153,11 +152,11 @@ pub(super) fn drift(
     };
     let (p, v, ma) = state(&mc.ep0);
     let (q, u, mb) = state(&mc.ep1);
-    if ma + mb <= 0. { return; }
+    if ma + mb <= 0. { return None; }
     let delta = sub3(q, p);
     let relative = sub3(u, v);
     let distance = len3(delta);
-    if distance < 1e-6 || (distance - length).abs() > 1e-5 { return; }
+    if length < 1e-6 || (distance - length).abs() > (length * 1e-5).min(1e-5) { return None; }
     let axis = scale3(delta, distance.recip());
     let radial = dot3(relative, axis);
     // Leave an actual outward impact to the restitution solver. A resting
@@ -165,17 +164,37 @@ pub(super) fn drift(
     let relative_g = if ma == 0. { gravity } else if mb == 0. { -gravity } else { 0. };
     if matches!(mc.kind, ConstraintKind::Rope { restitution, .. } if restitution > 0.)
         && radial + axis[1] * relative_g * h * 0.5 > BOUNCE_VELOCITY_THRESHOLD {
-        return;
+        return None;
     }
     let tangent = sub3(relative, scale3(axis, radial));
-    let Some(target) = radial_rate(length,distance,tangent,h) else { return };
-    if rope && radial <= target { return; }
-    let impulse = (target - radial) / (ma + mb);
+    let speed = len3(tangent);
+    // A rope cannot push. An inward launch follows a straight line
+    // until the next outward crossing, even on a long step.
+    if rope && radial + axis[1] * relative_g * h * 0.5 < -1e-6 { return None; }
+    let angle = speed * h / length;
+    let (chord, after) = if angle < 1e-5 {
+        let target = radial_rate(length, distance, tangent, h)?;
+        if rope && radial <= target { return None; }
+        (add3(tangent, scale3(axis, target)), None)
+    } else {
+        if rope && radial < 0. && len3(add3(delta, scale3(relative, h))) <= length {
+            return None;
+        }
+        let (sin, cos) = angle.sin_cos();
+        let chord = add3(scale3(axis, (length*cos - distance)/h), scale3(tangent, sin/angle));
+        let after = sub3(scale3(tangent, cos), scale3(axis, speed*sin));
+        (chord, Some(after))
+    };
+    let impulse = scale3(sub3(chord, relative), (ma + mb).recip());
     for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
         if let Some(i) = ep.body() {
-            bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(axis, weight * impulse));
+            bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(impulse, weight));
         }
     }
+    after.map(|velocity| Impact {
+        end: add3(delta, scale3(chord, h)), speed: chord,
+        change: sub3(velocity, chord), shift: [0.; 3],
+    })
 }
 
 pub(super) fn limits(ctx: &world::WorldRef, id: &str) -> Option<[f64; 2]> {

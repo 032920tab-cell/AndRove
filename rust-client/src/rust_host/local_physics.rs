@@ -5333,9 +5333,9 @@ fn run_simulation(
         }
         for &index in &pendulums {
             let mc = &mech_constraints[index];
-            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+            let orbit = loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| rod::drift(mc, b, h, gravity));
-            if let Some(hit) = rod::impact(mc, &assemblies, h) {
+            if let Some(hit) = orbit.or_else(|| rod::impact(mc, &assemblies, h)) {
                 limit_impacts.push((index, hit));
             }
         }

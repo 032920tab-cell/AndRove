@@ -10904,6 +10904,27 @@ fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
 }
 
 #[test]
+fn fast_passive_orbits_keep_phase_and_speed_across_step_sizes() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(1)
+        for _,class in {"RodConstraint","RopeConstraint"} do
+            local j=Instance.new(class,workspace)
+            j.Length=1
+            j.Attachment0,j.Attachment1=a,b
+            for _,hz in {60,240} do
+                q.Position=p.Position+v(1,0,0)
+                q.AssemblyLinearVelocity=v(0,0,90)
+                for i=1,hz/10 do workspace:StepPhysics(1/hz) end
+                near(q.AssemblyLinearVelocity,v(-90*math.sin(9),0,90*math.cos(9)),class.." velocity "..hz)
+                near(q.Position-p.Position,v(math.cos(9),0,math.sin(9)),class.." position "..hz)
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn passive_pendulums_preserve_swing_energy_and_report_tension() {
     for hz in [60, 240] {
         let (lua, _ctx, _) = tests::setup_world(Vec::new());
