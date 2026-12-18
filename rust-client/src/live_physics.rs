@@ -416,6 +416,7 @@ struct RelativeSpin {
 
 #[derive(Debug)]
 struct MotorGroup {
+    direct_local: Option<[f64;3]>,
     relative: Vec<RelativeSpin>,
     initial_rate: Option<[f64;3]>,
     references: Vec<Option<usize>>,
@@ -963,7 +964,9 @@ impl LivePhysicsSimulator {
     }
 
     fn advance_motor(&mut self, omega: [f64; 3], seconds: f64) {
-        let omega = if let Some(group) = &self.motor_group {
+        let omega = if let Some(local) = self.motor_group.as_ref().and_then(|g| g.direct_local) {
+            std::array::from_fn(|i| (0..3).map(|j| self.rotation[3*i+j]*local[j]).sum())
+        } else if let Some(group) = &self.motor_group {
             self.orientation_rows.clear();
             if self.motor_elapsed == 0. {
                 self.reactions.clone_from(&group.initial);
@@ -1248,8 +1251,8 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
     let invalid = || LivePhysicsError::InvalidIntent;
     use crate::rust_host::frame_phases::local_physics::SpinRow;
     let rows = value.as_array().filter(|rows| !rows.is_empty()).ok_or_else(invalid)?;
-    let inertia = motor_cost(intent)?.ok_or_else(invalid)?;
-    let inverse = inverse_wedge_tensor(inertia, 1.).map_err(|_| invalid())?;
+    let mut direct_local = None;
+    let inertia = motor_cost(intent)?;
     let mut drives = Vec::with_capacity(rows.len());
     let mut orientations = Vec::new();
     let mut references = Vec::new();
@@ -1293,6 +1296,17 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
                     reference: reference(reaction, support)? });
                 continue;
             }
+            SpinRow::Local { local_spin, torque, initial, resolved } => {
+                if ![local_spin, initial, resolved].into_iter().all(valid_speed)
+                    || torque.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                if rows.len() == 1 && torque.is_none() {
+                    direct_local = Some(local_spin);
+                    continue;
+                }
+                initial_rate.get_or_insert(initial);
+                (AngularTarget::Constraint { target: local_spin, local: true,
+                    max_torque: torque.unwrap_or(f64::INFINITY), reference_spin: [0.;3] }, 0., [Some(0.);3])
+            }
             SpinRow::Constraint(target, cap) => {
                 if !valid_speed(target) || cap.is_some_and(|v| v <= 0.) { return Err(invalid()); }
                 (AngularTarget::Constraint { target, local: false, max_torque: cap.unwrap_or(f64::INFINITY),
@@ -1309,7 +1323,10 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
         drives.push(AngularDrive { target, gain, limits: limits.map(|v| v.unwrap_or(f64::INFINITY)),
             inverse_moments: [0.; 3] });
     }
-    Ok(Some(Arc::new(MotorGroup { inverse, drives, orientations, references, initial, tensors,
+    let inverse = if direct_local.is_some() { [[0.;3];3] } else {
+        inverse_wedge_tensor(inertia.ok_or_else(invalid)?, 1.).map_err(|_| invalid())?
+    };
+    Ok(Some(Arc::new(MotorGroup { direct_local, inverse, drives, orientations, references, initial, tensors,
         relative: relative_rows, initial_rate })))
 }
 

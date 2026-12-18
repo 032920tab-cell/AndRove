@@ -775,7 +775,18 @@ impl Rewind {
         let launch_mismatch = at_step.launch_drift != [0.; 2] && [0, 2].into_iter().any(|axis| {
             (pose.velocity[axis] - at_step.body.velocity[axis]).abs() > 0.1
         });
-        let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch;
+        // A motor can be turning in place. Compare against the labeled
+        // step (not a nearby position match) and ignore sub-degree noise.
+        // Ordinary walking retains its locally controlled facing.
+        let motor_mismatch = pose.rotation.is_some_and(|r| {
+            let delta = r.iter().zip(at_step.rotation).map(|(a,b)| (a-b).powi(2)).sum::<f64>();
+            // Squared Frobenius distance between rotations = 8 sin²(angle/2).
+            delta > 8. * (0.5_f64.to_radians().sin()).powi(2)
+                && crate::physics_sender::validate_rotation(r)
+                && self.movers.iter().rev().find(|(at, ..)| ahead(server_step, *at) >= 0)
+                    .is_some_and(|row| row.3.is_some())
+        });
+        let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch || motor_mismatch;
         let r = |v: [f64; 3]| v.map(|x| (x * 100.0).round() / 100.0);
         self.trace.push_back(serde_json::json!([server_step, current, best as i64 - index as i64, (error * 1000.0).round() / 1000.0,
             r(pose.center), r(predicted.center), (pose.velocity[1] * 10.0).round() / 10.0, grounded,
@@ -1281,6 +1292,31 @@ mod tests {
         rewind.record_input(4, 116, walk);
         rewind.record_input(4, 116, stop);
         assert_eq!(rewind.input_at(200), stop);
+    }
+
+    #[test]
+    fn local_motor_spin_follows_rotation_only_correction_during_replay() {
+        for limited in [false,true] {
+            let mut sim = test_simulator([0.,100.,0.]);
+            let mut rewind = Rewind::default();
+            sim.motor_spin = Some([6.,0.,0.]);
+            sim.motor_group = super::super::motor_group(&serde_json::json!({
+                "motor_spin":[6.,0.,0.],
+                "motor_cost":limited.then_some([[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]),
+                "motor_group":[{"local_spin":[6.,0.,0.],"torque":limited.then_some(240.),
+                    "initial":[0.,0.,0.],"resolved":[6.,0.,0.]}]
+            })).unwrap();
+            rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+            let pose = ServerPose { step: Some(100), center: sim.state.center,
+                velocity: sim.state.velocity, rotation: Some([0.,0.,1.,0.,1.,0.,-1.,0.,0.]) };
+            rewind.advance(&mut sim,103,None,0.,|_,_|{}).unwrap();
+            let speed = if limited { 3. } else { 6. };
+            assert!((sim.motor_rate[0]-speed).abs()<1e-7);
+            rewind.advance(&mut sim,103,Some(pose),0.,|_,_|{}).unwrap();
+            assert_eq!(rewind.replayed_steps,3);
+            assert!((sim.motor_rate[2]+speed).abs()<1e-7,"{:?}", sim.motor_rate);
+            assert!(sim.motor_rate[0].abs()<1e-7);
+        }
     }
 
     #[test]

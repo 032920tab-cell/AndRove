@@ -279,6 +279,37 @@ fn finite_motor_cost_tracks_welded_mass_and_torque() {
 }
 
 #[test]
+fn local_motor_spin_rebases_welded_mount_into_root_frame() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        root.CFrame=CFrame.Angles(0,math.pi/2,0)
+        local side=Instance.new("Part",workspace)
+        side.CFrame=root.CFrame*CFrame.new(3,0,0)*CFrame.Angles(0,math.pi/2,0)
+        local weld=Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1=root,side
+        local motor=Instance.new("AngularVelocity",side)
+        motor.Attachment0=Instance.new("Attachment",side)
+        motor.Attachment0.CFrame=CFrame.Angles(0,0,math.pi/2)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+        motor.AngularVelocity=Vector3.yAxis*6
+        motor.MaxTorque=12
+    "#).exec().unwrap();
+    super::refresh_movers(&lua,&world).unwrap();
+    let w=world.borrow();
+    let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+    let row=&last["motor_group"][0];
+    assert!((row["local_spin"][2].as_f64().unwrap()-6.).abs()<1e-5,"{last}");
+    assert!((last["motor_spin"][0].as_f64().unwrap()-6.).abs()<1e-5);
+    assert_eq!(row["torque"],12.);
+}
+
+#[test]
 fn motor_spin_intent_resolves_attachment_and_torque_limit() {
     let (lua, world) = runtime();
     lua.load(r#"

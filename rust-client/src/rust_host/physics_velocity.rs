@@ -33,13 +33,25 @@ fn reaction_tensor(ctx: &world::WorldRef, part: &str, members: &[String]) -> Opt
 }
 
 impl Drive {
-    pub(super) fn predicted_spin(&self, ctx: &world::WorldRef, driven: &str, rot: &[f64; 9]) -> Option<SpinRow> {
+    pub(super) fn predicted_spin(&self, ctx: &world::WorldRef, driven: &str, rot: &[f64; 9], root: &str) -> Option<SpinRow> {
         let Limit::Magnitude(max) = self.limit else { return None };
         let torque = max.is_finite().then_some(max);
         let relative = mul_mat_vec(&self.frame.basis(rot), self.target);
         let support = self.frame.support_velocity();
         let target = add3(relative, support);
         if !target.iter().all(|v| v.abs() <= 1e6) { return None; }
+        if self.frame.follows_self {
+            // Attachment0 can sit on a welded member. Preserve its axis in
+            // root space so a corrected root pose also turns the motor.
+            let local_spin = if driven == root {
+                mul_mat_vec(&self.frame.axes, self.target)
+            } else {
+                let (_, root_rot) = read_part_frame(ctx, root)?;
+                mul_mat_vec(&transpose_mat(&root_rot), target)
+            };
+            let initial = read_vec3_prop(ctx, root, "AssemblyAngularVelocity").unwrap_or_default();
+            return Some(SpinRow::Local { local_spin, torque, resolved: target, initial });
+        }
         let reaction = self.frame.prediction_reaction(ctx)?;
         if reaction.is_none() && cross3(relative, support) == [0.;3] {
             return Some(SpinRow::Constraint(target, torque));

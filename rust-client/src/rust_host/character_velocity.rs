@@ -586,13 +586,16 @@ fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCo
         _ => {
             if group.is_empty() { group.push(first); }
             let target = match group[0] {
-                SpinRow::Relative { resolved, .. } => resolved,
+                SpinRow::Relative { resolved, .. } | SpinRow::Local { resolved, .. } => resolved,
                 _ => [0.;3],
             };
             (target, None)
         }
     };
-    let scale = if group.is_empty() { cap } else { Some(1.) };
+    // A single unlimited velocity constraint imposes its rate directly,
+    // even when the replicated assembly has no mass data yet.
+    let direct = matches!(group.as_slice(), [SpinRow::Local { torque: None, .. }]);
+    let scale = if group.is_empty() || direct { cap } else { Some(1.) };
     let cost = if let Some(max) = scale {
         let Some(tensor) = assembly.parts().and_then(|parts|
             crate::rust_host::frame_phases::local_physics::motor_cost(ctx, assembly.root, parts, max))
