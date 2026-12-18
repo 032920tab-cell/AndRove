@@ -43,7 +43,7 @@ fn disjoint_flight(
         let dt = (now-body.at).min(0.25);
         let (mut lo,mut hi) = dynamics::motion_bounds(body.frame.position,body.frame.linear,
             dt,g,&dynamics::Loads::default());
-        let radius = sweep_radius(size,shape)+offset_margin(scene::mesh_offset(view,&item.id,size));
+        let radius = sweep_radius(size,shape)+offset_margin(scene.moving_offset(view,&item.id,size));
         for k in 0..3 {
             lo[k]-=radius;
             hi[k]+=radius;

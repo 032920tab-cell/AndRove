@@ -656,6 +656,15 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
         let sampled = flight.sample(dt,&mut SpinCursor::default()).0;
         flight.linear = add3(flight.linear,scale3(sub3(end,sampled.position),dt.recip()));
     }
+    // After impact a remaining segment may last only nanoseconds. Dividing
+    // world-coordinate roundoff by dt invents a second closing velocity
+    // even when the impulse has already balanced the contact.
+    for i in 0..3 {
+        let scale = start.position[i].abs()+end[i].abs()+center[i].abs();
+        if (flight.linear[i]-start.linear[i]).abs()*dt <= 8.*f64::EPSILON*scale {
+            flight.linear[i] = start.linear[i];
+        }
+    }
     flight
 }
 

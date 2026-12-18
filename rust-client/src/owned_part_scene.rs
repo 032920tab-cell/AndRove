@@ -1264,7 +1264,13 @@ pub(crate) struct ReactionDrive {
 #[derive(Default)]
 struct MovingMesh {
     geometry: OnceLock<Option<Arc<crate::rust_host::geometry::FixedGeometry>>>,
-    volume: OnceLock<Option<f64>>,
+    moments: OnceLock<Option<Box<SolidMoments>>>,
+}
+
+struct SolidMoments {
+    volume: f64,
+    center: [f64;3],
+    tensor: Option<[[f64;3];3]>,
 }
 
 #[derive(Default)]
@@ -1732,11 +1738,26 @@ impl Scene {
         }).as_ref()
     }
 
+    fn solid_moments(&self, view: &WorldView, id: &str, size: [f64;3]) -> Option<&SolidMoments> {
+        let cache = self.moving_meshes.get(id)?;
+        cache.moments.get_or_init(|| {
+            let (volume,center,covariance) = Self::moving_geometry(cache,view,id,size)?.solid_moments()?;
+            let tensor = crate::rust_host::frame_phases::local_physics::unit_tensor(covariance);
+            Some(Box::new(SolidMoments { volume, center, tensor }))
+        }).as_deref()
+    }
+
     fn displacement_volume(&self, view: &WorldView, id: &str, size: [f64;3]) -> Option<f64> {
-        mesh_volume(view,id,size).or_else(|| {
-            let cache = self.moving_meshes.get(id)?;
-            *cache.volume.get_or_init(|| Self::moving_geometry(cache,view,id,size)?.solid_volume())
-        })
+        mesh_volume(view,id,size).or_else(|| self.solid_moments(view,id,size).map(|m| m.volume))
+    }
+
+    pub(crate) fn moving_offset(&self, view: &WorldView, id: &str, size: [f64;3]) -> [f64;3] {
+        if self.moving_meshes.contains_key(id) && (mesh_volume(view,id,size).is_none()
+            || view.read_only_node(id).and_then(|n| n.property_vec3("UnscaledCofm")).is_none())
+        {
+            return self.solid_moments(view,id,size).map_or([0.;3],|m| m.center);
+        }
+        mesh_offset(view,id,size)
     }
 
     pub fn independent_loads(&self, view: &WorldView, id: &str, size: [f64;3],
@@ -1752,11 +1773,12 @@ impl Scene {
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
         let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned();
-        let offset=mesh_offset(view,id,size);
+        let offset=self.moving_offset(view,id,size);
         let mesh_tensor = view.class_name(id).filter(|class| mesh_class(class)).and_then(|_| {
             crate::rust_host::geometry::part_mass_properties::received_mesh_covariance(
                 size, |key| view.get_property(id,key),
             ).and_then(crate::rust_host::frame_phases::local_physics::unit_tensor)
+                .or_else(|| self.solid_moments(view,id,size)?.tensor)
         });
         if mesh_tensor.is_none() && offset==[0.;3] && water.is_none() && air.is_none() && forces.is_empty() {
             return Ok(Loads { primitive, moving_mesh, ..Default::default() });

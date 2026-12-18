@@ -1825,11 +1825,29 @@ impl FixedGeometry {
             })
         }).as_deref()
     }
-    pub(crate) fn solid_volume(&self) -> Option<f64> {
-        // The exterior surface excludes internal faces of overlapping hulls.
-        let volume = self.water_faces()?.iter().map(|&[a,b,c]| dot3(a,cross(b,c)))
-            .sum::<f64>().abs()/6.;
-        (volume.is_finite() && volume > 0.).then_some(volume)
+    pub(crate) fn solid_moments(&self) -> Option<(f64,V3,[V3;3])> {
+        // Signed tetrahedra from the origin to each exterior face. The
+        // common factor of six cancels in the normalized moments.
+        let mut volume = 0.;
+        let mut first = [0.;3];
+        let mut second = [[0.;3];3];
+        for &[a,b,c] in self.water_faces()? {
+            let weight = dot3(a,cross(b,c));
+            let sum = add3(add3(a,b),c);
+            volume += weight;
+            for i in 0..3 {
+                first[i] += weight*sum[i];
+                for j in i..3 {
+                    second[i][j] += weight*(sum[i]*sum[j]+a[i]*a[j]+b[i]*b[j]+c[i]*c[j]);
+                }
+            }
+        }
+        if !volume.is_finite() || volume == 0. { return None; }
+        let center = first.map(|v| v/(4.*volume));
+        if !center.iter().all(|v| v.is_finite()) { return None; }
+        let covariance = std::array::from_fn(|i| std::array::from_fn(|j|
+            second[i.min(j)][i.max(j)]/(20.*volume)-center[i]*center[j]));
+        Some((volume.abs()/6.,center,covariance))
     }
 
     // Fluid-only consumers do not need to retain the source hull vertices.

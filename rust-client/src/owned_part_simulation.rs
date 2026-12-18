@@ -5185,12 +5185,14 @@ mod scene_cache_tests {
     fn owned_mesh_missing_volume_uses_solid_platforms_not_gap() {
         let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
             ("TriangleMeshPart".into(),"BasePart".into())]);
-        for (kind,volume) in [(1,32.),(3,24.),(5,26.)] {
+        for (kind,volume,reported) in [(1,32.,false),(3,24.,false),(5,26.,false),(3,23.,true)] {
             let store=created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
                 {"id":"m","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
                     "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[6,2,4]},
                     "PhysicalConfigData":{"$bytes_hex":platform_hex(kind)},"CollisionFidelity":0,
+                    "InitialSize":{"$vector3":[6,2,4]},
+                    "UnscaledVolume":if reported {json!(volume)} else {Value::Null},
                     "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}}
             ]));
             let view=store.view();
@@ -5203,6 +5205,21 @@ mod scene_cache_tests {
             assert!((mass-2.*volume).abs()<1e-6,"kind {kind}: mass {mass}");
             let loads=scene.loads(&view,"m",size).unwrap();
             assert!((loads.mesh_volume.unwrap()-volume).abs()<1e-6);
+            if kind == 3 {
+                // The right platform is a ramp with half the left box's mass.
+                let center = loads.center_offset();
+                for (actual,expected) in center.into_iter().zip([-2./3.,-1./9.,2./9.]) {
+                    assert!((actual-expected).abs()<1e-8,"center {center:?}");
+                }
+                let tensor = loads.mesh_tensor.as_ref().unwrap();
+                assert!((tensor[0][1]-8./27.).abs()<1e-8);
+                assert!((tensor[0][2]+16./27.).abs()<1e-8);
+            } else if kind == 1 {
+                let tensor = loads.mesh_tensor.as_ref().expect("missing platform inertia");
+                for (i,expected) in [5./3.,17./3.,14./3.].into_iter().enumerate() {
+                    assert!((tensor[i][i]-expected).abs()<1e-8,"tensor {tensor:?}");
+                }
+            }
             let mut p=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
                 linear:[0.;3],angular:[0.;3]};
             assert!(loads.water_step(scene.water.as_ref().unwrap(),&mut p,size,120.,1./240.,false));
