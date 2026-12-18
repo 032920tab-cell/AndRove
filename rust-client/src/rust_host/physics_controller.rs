@@ -137,8 +137,7 @@ enum Mode {
         offset: f64,
         stand: f64,
         lift: f64,
-        accel: f64,
-        brake: f64,
+        acceleration_limit: f64,
         traction: Traction,
     },
 }
@@ -290,7 +289,20 @@ impl Drive {
         let mut facing = normalize3(read_vec3_prop(ctx, id, "FacingDirection").unwrap_or_default());
         let climbing = world::is_a(ctx, &active, "ClimbController");
         let mut automatic = None;
-        let mode = if world::is_a(ctx, &active, "SwimController") {
+        let speed = read_number(ctx, id, "BaseMoveSpeed").unwrap_or(16.).max(0.)
+            * prop("MoveSpeedFactor", 1.);
+        let mut input = bounded(read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(), 1.);
+        let swimming = world::is_a(ctx, &active, "SwimController");
+        if !swimming && !climbing {
+            // Vertical input must select coast/brake despite projection roundoff.
+            let lateral = plane(input, up);
+            input = if dot3(lateral, lateral) <= dot3(input, input) * (8. * f64::EPSILON).powi(2) {
+                [0.; 3]
+            } else {
+                lateral
+            };
+        }
+        let mode = if swimming {
             Mode::Swim {
                 rates: if rigid {
                     [f64::INFINITY; 3]
@@ -395,13 +407,19 @@ impl Drive {
                     force: prop("MoveMaxForce", 10000.),
                 }
             } else {
+                // AccelerationTime is measured to the requested speed;
+                // DecelerationTime is measured from full speed to rest.
+                let (target, time) = if input == [0.; 3] || speed == 0. {
+                    (speed, prop("DecelerationTime", 0.))
+                } else {
+                    (speed * len3(input), prop("AccelerationTime", 0.))
+                };
                 Mode::Ground {
                     contact,
                     offset: prop("GroundOffset", 1.),
                     stand: prop("StandForce", 10000.),
                     lift: prop("StandSpeed", 100.),
-                    accel: prop("AccelerationTime", 0.),
-                    brake: prop("DecelerationTime", 0.),
+                    acceleration_limit: if time > 0. { target / time } else { f64::INFINITY },
                     traction,
                 }
             }
@@ -410,18 +428,6 @@ impl Drive {
         };
         if !matches!(mode, Mode::Swim { .. }) {
             facing = normalize3(plane(facing, up));
-        }
-        let mut input = bounded(read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(), 1.);
-        if matches!(mode, Mode::Air { .. } | Mode::Ground { .. }) {
-            // Up is constant through the solve. A vertical command must
-            // select coast/brake even if projection leaves roundoff. Scale
-            // the tolerance by input magnitude to retain tiny analog moves.
-            let lateral = plane(input, up);
-            input = if dot3(lateral, lateral) <= dot3(input, input) * (8. * f64::EPSILON).powi(2) {
-                [0.; 3]
-            } else {
-                lateral
-            };
         }
         Ok(Some(Self {
             root,
@@ -440,8 +446,7 @@ impl Drive {
             } else {
                 turn * prop("TurnSpeedFactor", 1.)
             },
-            speed: read_number(ctx, id, "BaseMoveSpeed").unwrap_or(16.).max(0.)
-                * prop("MoveSpeedFactor", 1.),
+            speed,
             balance: if rigid {
                 f64::INFINITY
             } else {
@@ -630,8 +635,7 @@ impl Drive {
                 offset,
                 stand,
                 lift,
-                accel,
-                brake,
+                acceleration_limit,
                 ref traction,
             } => {
                 let Some(Contact {
@@ -656,12 +660,7 @@ impl Drive {
                 if gap + approach * h < -tolerance {
                     return;
                 }
-                let time = if desired == [0.; 3] { brake } else { accel };
-                let limit = if time > 0. {
-                    self.speed * h / time
-                } else {
-                    f64::INFINITY
-                };
+                let limit = acceleration_limit * h;
                 let grip = traction.coefficient * stand * h / b.mass;
                 let mut change = bounded(
                     sub3(desired, plane(relative, up)),
@@ -999,6 +998,26 @@ mod checks {
         step();
         lua.load("table.sort(changes); assert(table.concat(changes,',')=='afalse,atrue,gfalse,gtrue',table.concat(changes,','))").exec().unwrap();
     }
+    #[test]
+    fn ground_analog_input_ramps_to_requested_speed_then_brakes_at_full_rate() {
+        run(r#"
+            m.ActiveController=g
+            m.MovingDirection=v(.3,0,.4)
+            g.AccelerationTime=.5
+            g.DecelerationTime=.5
+            local function check(seconds, expected)
+                workspace:StepPhysics(seconds)
+                assert((p.AssemblyLinearVelocity-expected).Magnitude<.002,
+                    tostring(p.AssemblyLinearVelocity).." vs "..tostring(expected))
+            end
+            check(.25,v(.9,0,1.2))
+            check(.25,v(1.8,0,2.4))
+            m.MovingDirection=Vector3.zero
+            check(.125,v(.9,0,1.2))
+            check(.125,Vector3.zero)
+        "#)
+    }
+
     #[test]
     fn manager_automatic_steps_turn_accelerate_and_release() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
