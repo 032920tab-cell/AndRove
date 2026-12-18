@@ -47,6 +47,30 @@ fn run_after(body: &str, after: &str) {
 }
 
 #[test]
+fn filtered_step_drives_a_humanoid_through_a_welded_member() {
+    run(r#"
+        local limb = Instance.new("Part", rig)
+        limb.Size = Vector3.one
+        limb.CFrame = root.CFrame + v(0,2,0)
+        limb.CanCollide = false
+        limb.Massless = true
+        local weld = Instance.new("WeldConstraint", root)
+        weld.Part0, weld.Part1 = root, limb
+        local loose = Instance.new("Part", rig)
+        loose.Position = v(0,10,10)
+        walk()
+        workspace:StepPhysics(1/60, {loose})
+        assert(root.Position == v(0,3,0))
+        local frozen = loose.Position
+        for i=1,20 do workspace:StepPhysics(1/60, {limb}) end
+        assert(root.Position.X > 2, tostring(root.Position))
+        assert(math.abs(root.Position.Y - 3) < .05, tostring(root.Position))
+        assert((limb.Position - root.Position - v(0,2,0)).Magnitude < .01)
+        assert(loose.Position == frozen)
+    "#)
+}
+
+#[test]
 fn disabled_state_machine_leaves_motion_and_collision_to_parts() {
     run(r#"
         h.EvaluateStateMachine=false

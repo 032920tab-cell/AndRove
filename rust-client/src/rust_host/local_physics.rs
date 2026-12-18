@@ -4221,6 +4221,9 @@ fn run_simulation(
 
     // Map Humanoids under `world_root_id` by their resolved character root part.
     let mut humanoid_by_root: HashMap<String, (String, String)> = HashMap::new();
+    // Manual filters select rigid assemblies. Resolve indirect membership
+    // only if a rig needs it, and walk each selected component at most once.
+    let mut selected_rig_members = None;
     // Passive rigs use normal part physics, but their sleeping record still
     // watches the Humanoid so enabling evaluation wakes the controller.
     let mut passive_rigs = HashMap::new();
@@ -4246,7 +4249,29 @@ fn run_simulation(
             if water_wake && !state_rc.borrow().active_roots.contains(&hrp) {
                 continue;
             }
-            if filter_parts.is_none_or(|f| f.contains(&hrp)) {
+            let selected = filter_parts.is_none_or(|filter| {
+                if filter.contains(&hrp) {
+                    return true;
+                }
+                if filter.is_empty() || !graph.incident.contains_key(hrp.as_str()) {
+                    return false;
+                }
+                let members = selected_rig_members.get_or_insert_with(|| {
+                    let mut seen = HashSet::default();
+                    let mut members = HashSet::<&str, foldhash::fast::RandomState>::default();
+                    let mut connected = Vec::new();
+                    for part in filter {
+                        if root_set.contains_key(part.as_str())
+                            && graph.connected_into(part, &mut seen, &mut connected).is_ok()
+                        {
+                            members.extend(connected.iter().copied());
+                        }
+                    }
+                    members
+                });
+                members.contains(hrp.as_str())
+            });
+            if selected {
                 // Without automatic evaluation the rig is an ordinary assembly:
                 // no hip clearance, floor sensors, forced collision or drive.
                 // A scripted state still produces local events.
@@ -4285,6 +4310,7 @@ fn run_simulation(
         }
     }
 
+    drop(selected_rig_members);
     // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
     let mut rigid = WakePins::default();
