@@ -89,7 +89,8 @@ pub(crate) fn unit_primitive(size:[f64;3], shape:i64) -> Option<([f64;3], Matrix
 
 fn mesh_covariance(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matrix> {
     let Some(raw) = world::stored_property(ctx, id, "__MeshCovariance").filter(|v| !v.is_null()) else {
-        return part_mass_properties::received_mesh_covariance(size, |key| world::get_property(ctx,id,key).ok());
+        return part_mass_properties::received_mesh_covariance(size, |key| world::get_property(ctx,id,key).ok())
+            .or_else(|| part_mass_properties::hull_moments(ctx,id,size).map(|m|m.2));
     };
     let [xx, yy, zz, xy, xz, yz] = serde_json::from_value::<[f64; 6]>(raw).ok()?;
     let unit = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];

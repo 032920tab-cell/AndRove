@@ -4399,6 +4399,44 @@ fn crossroads_mesh_snapshot(complete: bool) -> serde_json::Value {
 }
 
 #[test]
+fn local_mesh_uses_closed_hulls_when_mass_geometry_is_missing() {
+    use super::part_mass_properties as mass;
+    let config = crate::physical_config::tests::platform_hex(3);
+    for (mode,expected) in [(0,48.),(2,96.)] {
+        let snapshot=json!({"version":1,"sequence":3,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"m","class_name":"MeshPart","name":"m","parent":"ws","server_owned":true,
+             "properties":{"Size":{"$vector3":[6,2,4]},"CollisionFidelity":mode,
+                "PhysicalConfigData":{"$bytes_hex":config},
+                "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}}
+        ]});
+        let ctx: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+        let measured=mass::read(&ctx,"m").unwrap();
+        assert!((measured-expected).abs()<1e-7,"mode {mode}: {measured}");
+        assert!((mass::volume(&ctx,"m",[6.,2.,4.])*2.-expected).abs()<1e-7);
+        let center=super::mass_local_center(&ctx,"m").unwrap();
+        if mode==2 {
+            assert_eq!(center,[0.;3]);
+        } else {
+            assert!((center[0]+2./3.).abs()<1e-7);
+            let tensor=super::assembly_inertia::unit_mesh(&ctx,"m",[6.,2.,4.]).unwrap();
+            assert!((tensor[0][1]-8./27.).abs()<1e-7);
+            let mut observation=mass::Observation::capture(&ctx,"m").unwrap();
+            let mut edit=|key: &'static str, value: serde_json::Value, seq, expected: f64| {
+                observation.update(&std::collections::BTreeMap::from([(key,&value)]),Some(seq));
+                assert!((observation.read().unwrap()-expected).abs()<1e-7,"{key}");
+            };
+            edit("Size",json!({"$vector3":[12,2,4]}),4,96.);
+            edit("Mass",json!(91.),5,91.);
+            edit("CollisionFidelity",json!(2),6,192.);
+            edit("CollisionFidelity",json!(0),7,96.);
+            edit("PhysicalConfigData",json!({"$bytes_hex":crate::physical_config::tests::platform_hex(1)}),8,128.);
+        }
+    }
+}
+
+#[test]
 fn mesh_parts_and_unions_weigh_their_replicated_mesh_volume_like_roblox() {
     use super::part_mass_properties;
     for complete in [false, true] {

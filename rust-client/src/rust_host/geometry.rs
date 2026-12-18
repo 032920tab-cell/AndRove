@@ -5338,7 +5338,7 @@ fn get_mass(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Re
 // Centroid-only changes affect point velocity, but must not expire Mass.
 fn mesh_center_inputs_current(ctx: &WorldRef, id: &str, revision: u64) -> bool {
     !ctx.borrow().nodes.class_name(id).is_some_and(part_mass_properties::is_triangle_mesh)
-        || ["InitialSize", "UnscaledVolume", "UnscaledCofm"].iter()
+        || ["InitialSize", "UnscaledVolume", "UnscaledCofm", "PhysicalConfigData", "CollisionFidelity"].iter()
             .all(|key| world::get_property_revision(ctx, id, key).unwrap_or(0) <= revision)
 }
 
@@ -5347,7 +5347,7 @@ fn mass_center_report_current(ctx: &WorldRef, id: &str) -> bool {
         let w = ctx.borrow();
         w.nodes.server_owned(id) == Some(true)
             && !world::local_fields(&w, id).is_some_and(|fields|
-                ["Size", "Shape", "InitialSize", "UnscaledVolume", "UnscaledCofm"]
+                ["Size", "Shape", "InitialSize", "UnscaledVolume", "UnscaledCofm", "PhysicalConfigData", "CollisionFidelity"]
                     .iter().any(|key| fields.contains_key(*key)))
     };
     let revision = world::get_property_revision(ctx, id, "CenterOfMass").unwrap_or(0);
