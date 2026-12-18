@@ -2899,6 +2899,47 @@ fn video_frame_uses_host_media_and_tracks_playback_events() -> Result<()> {
 }
 
 #[test]
+fn video_sampler_decodes_only_requested_host_frames() -> Result<()> {
+    let (lua, w) = setup()?;
+    let frames: Vec<_> = (0..8).map(|i| serde_json::json!({
+        "Time":i, "Pixels":{"$buffer_hex":format!("{i:02X}0000FF").repeat(128*128)}
+    })).collect();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"video":{
+        "rbxassetid://33":{"Width":128,"Height":128,"TimeLength":8,"Frames":frames}
+    }});
+    lua.load(r#"
+        vs=game:GetService("VideoService")
+        content=Content.fromAssetId(33)
+        local p=Instance.new("VideoPlayer",workspace)
+        p.VideoContent=content
+        assert(p:LoadAsync()==Enum.AssetFetchStatus.Success)
+        p:Destroy()
+    "#).exec()?;
+    lua.gc_collect()?;
+    let before = lua.used_memory();
+    lua.load("sampler=vs:CreateVideoSamplerAsync(content)").exec()?;
+    lua.gc_collect()?;
+    let extra = lua.used_memory().saturating_sub(before);
+    eprintln!("Lua heap for video sampler: {extra} bytes");
+    assert!(extra < 128*128*4);
+    lua.load(r#"
+        local rows=sampler:GetSamplesAtTimesAsync({6.5,0,6.75,8,-1,9})
+        assert(rows[1].Time==6 and rows[2].Time==0 and rows[4].Time==7)
+        assert(rows[1].Image==rows[3].Image and not rows[5] and not rows[6])
+        for _,i in {1,2,4} do
+            local image=assets:CreateEditableImageAsync(rows[i].Image)
+            assert(buffer.readu8(image:ReadPixelsBuffer(v(0,0),v(1,1)),0)==rows[i].Time)
+            image:Destroy()
+        end
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["video"]["rbxassetid://33"]["TimeLength"] = serde_json::json!(9);
+    lua.load(r#"
+        assert(not pcall(sampler.GetSamplesAtTimesAsync,sampler,{1}))
+        assert(vs:CreateVideoSamplerAsync(content).TimeLength==9)
+    "#).exec()
+}
+
+#[test]
 fn video_players_do_not_retain_frame_buffers_for_timeline_playback() -> Result<()> {
     let (lua, w) = setup()?;
     w.borrow_mut().snapshot["client_api"] = serde_json::json!({"video":{

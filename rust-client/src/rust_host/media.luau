@@ -236,18 +236,21 @@ local function frameContent(clip,frame)
 end
 function M.CreateVideoSamplerAsync(_,content,options)
     assert(typeof(content)=="Content","Expected video content")
-    local clip=assert(video(content.Uri),"Video unavailable")
+    local uri=content.Uri
+    local recordings=state(game).videos
+    local clip=(recordings and recordings[uri]) or read("video.sampler",uri) or assert(video(uri),"Video unavailable")
     local length=duration(clip)
-    local frames=clip.Frames
+    local frames=clip.Times or clip.Frames
     assert(frames and #frames>0 and length>0,"No video frames available")
     local function sample(t)
         if not (t>=0 and t<=length) then return nil end
         local a,b=1,#frames
         while a<b do
             local mid=math.floor((a+b+1)/2)
-            if frames[mid].Time<=t then a=mid else b=mid-1 end
+            local at=if clip.Times then frames[mid] else frames[mid].Time
+            if at<=t then a=mid else b=mid-1 end
         end
-        return frames[a]
+        return a
     end
     local data={ClassName="VideoSampler",VideoContent=content,TimeLength=length}
     local sampler
@@ -257,12 +260,16 @@ function M.CreateVideoSamplerAsync(_,content,options)
         local results,cache={},{}
         for i,t in ipairs(times) do
             assert(type(t)=="number","Expected numeric timestamps")
-            local frame=sample(t)
-            if frame then
-                local image=cache[frame] or frameContent(clip,frame)
+            local index=sample(t)
+            if index then
+                local image=cache[index]
+                if not image then
+                    local frame=if clip.FrameAt then clip.FrameAt(index) else frames[index]
+                    image=frameContent(clip,frame)
+                end
                 if image then
-                    cache[frame]=image
-                    results[i]={Time=frame.Time,Image=image}
+                    cache[index]=image
+                    results[i]={Time=if clip.Times then frames[index] else frames[index].Time,Image=image}
                 end
             end
         end

@@ -402,6 +402,44 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                 };
                 return Ok(Value::Integer(revision as i64));
             }
+            if topic == "video.sampler" {
+                let Some(uri) = a.filter(|s| !s.is_empty() && s.len() <= 512) else {
+                    return Ok(Value::Nil);
+                };
+                let w = ctx.borrow();
+                let Some(clip) = w.snapshot["client_api"]["video"].get(&uri) else {
+                    return Ok(Value::Nil);
+                };
+                let Some(frames) = clip["Frames"].as_array() else { return Ok(Value::Nil) };
+                let revision = w.snapshot.video_revision(&uri);
+                let weak = std::rc::Rc::downgrade(&ctx);
+                let metadata = lua.create_table()?;
+                for field in ["Width", "Height", "TimeLength"] {
+                    metadata.raw_set(field, clip[field].as_f64())?;
+                }
+                // Store only the time index in Lua. No world or frame data
+                // is retained by the sampler's deferred frame reader.
+                let times = lua.create_table_with_capacity(frames.len(), 0)?;
+                let mut last = 0.;
+                for (i, frame) in frames.iter().enumerate() {
+                    let time = frame["Time"].as_f64().filter(|t| *t >= last)
+                        .ok_or_else(|| mlua::Error::runtime("Invalid video frame time"))?;
+                    times.raw_set(i + 1, time)?;
+                    last = time;
+                }
+                metadata.raw_set("Times", times)?;
+                metadata.raw_set("FrameAt", lua.create_function(move |lua, index: usize| {
+                    let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+                    let w = ctx.borrow();
+                    if w.snapshot.video_revision(&uri) != revision {
+                        return Err(mlua::Error::runtime("Video changed; create a new sampler"));
+                    }
+                    let frame = w.snapshot["client_api"]["video"][&uri]["Frames"]
+                        .get(index.wrapping_sub(1)).ok_or_else(|| mlua::Error::runtime("Invalid frame"))?;
+                    values::from_json(lua, frame)
+                })?)?;
+                return Ok(Value::Table(metadata));
+            }
             if topic == "video.info" {
                 // Timeline reads must not clone and decode the entire frame array.
                 let Some(uri) = a.as_deref().filter(|s| s.len() <= 512) else {
