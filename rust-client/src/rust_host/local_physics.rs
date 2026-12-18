@@ -1015,6 +1015,14 @@ fn workspace_scan(
     scan
 }
 
+// Only shrink on retirement, never during the clear-and-refill phase
+// of a normal step. Leave headroom for small changes in the next frame.
+fn trim_samples<K: Eq + std::hash::Hash, V>(records: &mut HashMap<K, V>) {
+    if records.capacity() > 64 && records.len() < records.capacity() / 4 {
+        records.shrink_to(records.len() * 2);
+    }
+}
+
 impl LocalPhysicsState {
     fn sleeping_part(&self, id: &str) -> bool {
         self.sleeping.contains_key(id) || self.sleeping_groups.contains_member(id)
@@ -1028,47 +1036,22 @@ impl LocalPhysicsState {
         // The bindings normally did this already. A replacement world can
         // occupy the same Rc, so identify it by uid, not address.
         install_world(ctx);
-        self.world_uid = uid;
-        self.positions.clear();
-        self.loads.clear();
-        self.sleeping_brakes.clear();
-        self.workspace_time = 0.;
-        self.initial_scan_done = false;
-        self.paused_activity = false;
-        self.idle_sequence = u64::MAX;
-        self.idle_topology_revision = u64::MAX;
-        self.idle_header_epoch = u64::MAX;
-        self.idle_record_epoch = u64::MAX;
-        self.idle_board_axes = None;
-        self.idle_node_count = usize::MAX;
-        self.last_mutations_stamp = (0, 0);
-        self.last_intent_sequence = 0;
-        self.active_roots.clear();
-        self.auto_cursor = 0;
-        self.auto_throttle = None;
-        self.sleeping.clear();
-        self.sleep_revision = self.sleep_revision.wrapping_add(1);
-        self.suspended.clear();
-        self.chain_parents.clear();
-        self.sleeping_groups = compound::SleepingGroups::default();
-        self.water = physics_water::Watch::default();
-        self.wind = air::Watch::default();
-        self.sleep_cursor = None;
-        self.sleep_headers = None;
-        self.sleep_rules = geometry::GroupRules::default();
-        self.sleep_destroy_height = None;
-        self.sleep_exclusions.clear();
-        self.active_humanoids.clear();
-        self.local_owned_humanoids.clear();
-        self.active_touches.clear();
-        self.pending_departures.clear();
-        self.sample_header_epoch = u64::MAX;
-        self.load_topology = None;
-        self.scan = None;
-        self.scene = None;
-        self.parts_cursor = None;
-        self.material_stamp = (0, false, false);
-        self.surfaces.clear();
+        // Release the previous world's high-water allocations. Only the
+        // VM's simulation preference and diagnostic counter span worlds.
+        *self = Self {
+            world_uid: uid,
+            full_gravity_enabled: self.full_gravity_enabled,
+            #[cfg(test)]
+            runs: self.runs,
+            idle_sequence: u64::MAX,
+            idle_topology_revision: u64::MAX,
+            idle_header_epoch: u64::MAX,
+            idle_record_epoch: u64::MAX,
+            idle_node_count: usize::MAX,
+            sample_header_epoch: u64::MAX,
+            sleep_revision: self.sleep_revision.wrapping_add(1),
+            ..Self::default()
+        };
     }
 }
 
@@ -1264,7 +1247,7 @@ pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previou
     }
     if st.positions.get_mut(id).is_some_and(|r| !r.retain_displaced()) {
         st.positions.remove(id);
-        position::trim(&mut st.positions);
+        trim_samples(&mut st.positions);
     }
     if st.loads.get(id).is_some_and(|reading| !reading.matches(ctx, id)) {
         st.loads.remove(id);
@@ -1277,6 +1260,7 @@ pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previou
                 || reading.matches(ctx, cid)
         });
     }
+    trim_samples(&mut st.loads);
 }
 
 // Explicit steps can visit multiple worlds before the next automatic
@@ -1340,7 +1324,8 @@ fn retire_displaced_loads(ctx: &world::WorldRef, state: &mut LocalPhysicsState) 
         }
         true
     });
-    position::trim(&mut state.positions);
+    trim_samples(&mut state.positions);
+    trim_samples(&mut state.loads);
 }
 
 fn step_physics_method(
@@ -14520,6 +14505,44 @@ mod tests {
         }
         let events:String=lua.load("return table.concat(events,',')").eval().unwrap();
         assert_eq!(events,"enter,exit,enter");
+    }
+
+    #[test]
+    fn large_load_cache_releases_storage_on_detach_and_world_replacement() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            group = Instance.new("Folder", workspace)
+            local function make(parent, i)
+                local p = Instance.new("Part", parent)
+                p.Position = Vector3.new(i*10,30,0)
+                local f = Instance.new("VectorForce", p)
+                f.RelativeTo = Enum.ActuatorRelativeTo.World
+                f.Attachment0 = Instance.new("Attachment", p)
+                f.Force = Vector3.xAxis * 5
+                return f
+            end
+            kept = make(workspace, 0)
+            for i = 1,128 do make(group, i) end
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        assert_eq!(state.borrow().loads.len(), 129);
+        let before = storage_bytes(&lua, &ctx).0;
+        lua.load("group.Parent = nil; assert(kept:GetDebugAppliedForce(0).X == 5)").exec().unwrap();
+        assert_eq!(state.borrow().loads.len(), 1);
+        assert!(state.borrow().loads.capacity() <= 16);
+        assert!(storage_bytes(&lua, &ctx).0 < before);
+        lua.load("group.Parent = workspace; workspace:StepPhysics(.01)").exec().unwrap();
+        let (_, replacement, _) = setup_world(Vec::new());
+        let mut st = state.borrow_mut();
+        assert_eq!(st.loads.len(), 129);
+        st.full_gravity_enabled = true;
+        st.ensure_world(&replacement);
+        assert!(st.full_gravity_enabled);
+        assert_eq!(st.loads.capacity(), 0);
+        assert_eq!(st.active_roots.capacity(), 0);
+        assert_eq!(st.surfaces.rows.capacity(), 0);
     }
 
     #[test]

@@ -31,12 +31,6 @@ impl Record {
     }
 }
 
-pub(super) fn trim(records: &mut HashMap<String, Record>) {
-    if records.capacity() > 64 && records.len() < records.capacity() / 4 {
-        records.shrink_to(records.len() * 2);
-    }
-}
-
 impl Servo {
     pub(super) fn powered(&self) -> bool {
         (self.p > 0. || self.d > 0.) && self.limits.iter().any(|&v| v > 0.)

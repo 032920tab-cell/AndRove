@@ -284,7 +284,7 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
                 }
                 true
             });
-            position::trim(&mut st.positions);
+            trim_samples(&mut st.positions);
         }
     }
     let Some(mut st) = local else { return };
@@ -335,6 +335,7 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
             reading.sample.reaction = false;
         }
     }
+    trim_samples(&mut st.loads);
 }
 
 // Invalidate on the write, not just when queried: a script can restore
@@ -358,6 +359,7 @@ pub(crate) fn binding_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &
         }
         _ => {}
     }
+    trim_samples(&mut st.loads);
 }
 
 fn read(
