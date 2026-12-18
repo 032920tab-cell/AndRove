@@ -186,6 +186,39 @@ fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
 }
 
 #[test]
+fn complete_axis_pair_supplies_missing_attachment_rotation() {
+    let axes = json!({"Axis":{"$vector3":[0,4,0]},"SecondaryAxis":{"$vector3":[0,1,2]}});
+    let check = r#"
+        local a=workspace.Point
+        local rot=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,Vector3.zAxis,Vector3.xAxis)
+        frame(a.WorldCFrame,CFrame.new(11,2,3)*rot)
+        frame(a:Clone().CFrame,CFrame.new(1,2,3)*rot)
+    "#;
+    let mut snapshot = axes.clone();
+    snapshot["Position"] = json!({"$vector3":[1,2,3]});
+    execute(&mut received(snapshot, "part"), check);
+    let mut bundled = axes.clone();
+    bundled["CFrame"] = json!({"$cframe":{"position":[1,2,3]}});
+    let mut r = received(json!({"CFrame":pose([4.,5.,6.])}), "part");
+    assert_eq!(update(&mut r, 2, "point", bundled.clone())["ok"], true);
+    execute(&mut r, check);
+    bundled["SecondaryAxis"] = bundled["Axis"].clone();
+    let result = r.call(json!({"op":"update","delta":{"version":1,"delta":true,"sequence":3,
+        "actions":[{"kind":"set","sequence":3,"id":"point","fields":bundled}]}}));
+    assert!(result.is_err() || result.unwrap()["ok"] == false);
+    execute(&mut r, check);
+    for id in [json!(18),Value::Null] {
+        let mut frame = json!({"position":[1,2,3]});
+        if !id.is_null() { frame["rotation_id"] = id; }
+        let mut r = received(json!({"CFrame":{"$cframe":frame}}), "part");
+        execute(&mut r, "assert(not pcall(function() return workspace.Point.WorldCFrame end))");
+        let result = update(&mut r, 2, "point", axes.clone());
+        assert_eq!(result["ok"], true, "{result}");
+        execute(&mut r, check);
+    }
+}
+
+#[test]
 fn snapshot_components_and_received_axis_history_survive_clone() {
     let mut r = received(
         json!({"Position":{"$vector3":[1,2,3]},"Orientation":{"$vector3":[20,30,40]}}),

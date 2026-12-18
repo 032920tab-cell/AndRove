@@ -205,7 +205,7 @@ fn prepare_local(raw: &Json, key: &str, value: &Json) -> mlua::Result<Json> {
         frame.p = position(raw)?;
         return Ok(frame.json());
     }
-    let mut frame = Frame::decode(raw)?;
+    let frame = Frame::decode(raw)?;
     let mut x = [frame.r[0], frame.r[3], frame.r[6]];
     let mut y = [frame.r[1], frame.r[4], frame.r[7]];
     let z = [frame.r[2], frame.r[5], frame.r[8]];
@@ -216,19 +216,32 @@ fn prepare_local(raw: &Json, key: &str, value: &Json) -> mlua::Result<Json> {
     } else {
         return Err(err("unsupported attachment local property"));
     }
+    frame_from_axes(frame.p, x, y, (key == "Axis").then_some(z))
+}
+
+fn frame_from_axes(
+    p: [f64; 3],
+    x: [f64; 3],
+    mut y: [f64; 3],
+    fallback_z: Option<[f64; 3]>,
+) -> mlua::Result<Json> {
     let along = dot(x, y);
     y = std::array::from_fn(|i| y[i] - along * x[i]);
     if dot(y, y) < 1e-20 {
-        if key == "SecondaryAxis" {
-            return Err(err("attachment axes must not be parallel"));
-        }
+        let z = fallback_z.ok_or_else(|| err("attachment axes must not be parallel"))?;
         y = cross(z, x);
     }
     y = unit(y)?;
     let z = unit(cross(x, y))?;
-    frame.r = [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
+    let frame = Frame { p, r: [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]] };
     Frame::from_cf(&frame.value())?;
     Ok(frame.json())
+}
+
+// Two axes in the same receipt fully specify a basis. Applying them as
+// individual edits would require an unrelated previous orientation.
+fn received_axes(raw: &Json, axis: &Json, secondary: &Json) -> mlua::Result<Json> {
+    frame_from_axes(position(raw)?, unit(vector_json(axis)?)?, unit(vector_json(secondary)?)?, None)
 }
 fn received_revision(node: &world::Node, key: &str) -> u64 {
     node.revisions
@@ -271,18 +284,32 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
         }
     }
     let base = received_revision(node, "CFrame");
+    let axis_revision = received_revision(node, "Axis");
+    let pair = if axis_revision == received_revision(node, "SecondaryAxis")
+        && (original.is_none() || axis_revision >= base)
+    {
+        received_property(node, "Axis").zip(received_property(node, "SecondaryAxis"))
+            .filter(|_| original.is_none() || axis_revision > base || Frame::decode(&raw).is_err())
+    } else {
+        None
+    };
     let mut components = LOCAL
         .iter()
         .enumerate()
         .skip(1)
         .filter_map(|(order, key)| {
             let sequence = received_revision(node, key);
-            (sequence > base || original.is_none()).then_some((sequence, order, *key))
+            (sequence > base || original.is_none() || (*key == "Axis" && pair.is_some()))
+                .then_some((sequence, order, *key))
         })
         .collect::<Vec<_>>();
     components.sort_unstable();
     for (_, _, key) in components {
-        if let Some(value) = received_property(node, key) {
+        if let (Some((x, y)), "Axis") = (&pair, key) {
+            raw = received_axes(&raw, x, y)?;
+        } else if key == "SecondaryAxis" && pair.is_some() {
+            continue;
+        } else if let Some(value) = received_property(node, key) {
             raw = prepare_local(&raw, key, &value)?;
         }
     }
@@ -322,14 +349,28 @@ pub(crate) fn clear_received_attachment_overrides(
         }
     }
     if touched {
-        if fields.contains_key("CFrame") {
+        let pair = fields.get("Axis").zip(fields.get("SecondaryAxis"));
+        if let Some(frame) = fields.get("CFrame") {
+            // Validate a missing basis before committing this receipt. A
+            // complete CFrame still takes precedence over same-revision aliases.
+            if let Some((x, y)) = pair {
+                if Frame::decode(frame).is_err() {
+                    received_axes(frame, x, y).map_err(|e| e.to_string())?;
+                }
+            }
             node.properties.remove(RECEIVED_POSE);
         } else {
             let mut raw = received_frame(node).unwrap_or_else(|_| json!({"$cframe":{}}));
             for key in LOCAL.into_iter().skip(1) {
+                if pair.is_some() && matches!(key, "Axis" | "SecondaryAxis") {
+                    continue;
+                }
                 if let Some(value) = fields.get(key) {
                     raw = prepare_local(&raw, key, value).map_err(|e| e.to_string())?;
                 }
+            }
+            if let Some((x, y)) = pair {
+                raw = received_axes(&raw, x, y).map_err(|e| e.to_string())?;
             }
             node.properties.insert(
                 RECEIVED_POSE.into(),
