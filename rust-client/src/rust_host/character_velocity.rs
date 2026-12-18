@@ -395,19 +395,36 @@ fn mover_part(ctx: &WorldRef, id: &str) -> Option<String> {
     )
 }
 
-fn part_belongs_to_character(ctx: &WorldRef, part_id: &str, character: &str, root: &str) -> bool {
-    if part_id == root {
-        return true;
+// A parent is not a physical connection. Share one lazy rigid-component
+// snapshot across all drives, then discard it before the next edit.
+struct CharacterAssembly<'a> {
+    ctx: &'a WorldRef,
+    root: &'a str,
+    members: std::cell::OnceCell<Option<Vec<String>>>,
+    mass: std::cell::OnceCell<Option<f64>>,
+}
+
+impl CharacterAssembly<'_> {
+    fn parts(&self) -> Option<&[String]> {
+        self.members.get_or_init(|| crate::rust_host::geometry::mass_assembly_members(
+            self.ctx, self.root).ok()).as_deref()
     }
-    is_basepart(ctx, part_id)
-        && ctx.borrow().nodes.live_parent(part_id).as_deref() == Some(character)
+
+    fn contains(&self, part: &str) -> bool {
+        part == self.root || self.parts().is_some_and(|parts| parts.iter().any(|p| p == part))
+    }
+
+    fn mass(&self) -> Option<f64> {
+        *self.mass.get_or_init(|| crate::rust_host::geometry::mass_value_for_members(
+            self.ctx, self.root, "AssemblyMass", self.parts()?).ok()?.as_f64()
+            .filter(|m| *m > 0.))
+    }
 }
 
 fn active_character_mover_velocity(
     lua: &Lua,
     ctx: &WorldRef,
-    character: &str,
-    root: &str,
+    assembly: &CharacterAssembly<'_>,
 ) -> Option<LimitedTarget> {
     {
         let w = ctx.borrow();
@@ -435,13 +452,13 @@ fn active_character_mover_velocity(
         };
         let mut bv_near: Vec<String> = bv_all
             .into_iter()
-            .filter(|id| live_parent(id).is_some_and(|part| part_belongs_to_character(ctx, &part, character, root)))
+            .filter(|id| live_parent(id).is_some_and(|part| assembly.contains(&part)))
             .collect();
         let mut lv_near: Vec<String> = lv_all
             .into_iter()
             .filter(|id| {
                 live_parent(id).is_some() && mover_part(ctx, id)
-                    .is_some_and(|part| part_belongs_to_character(ctx, &part, character, root))
+                    .is_some_and(|part| assembly.contains(&part))
             })
             .collect();
         if bv_near.len() > 1 || lv_near.len() > 1 {
@@ -463,8 +480,7 @@ fn active_character_mover_velocity(
             continue;
         }
         let Some(part) = mover_part(ctx, id) else { continue };
-        if !part_belongs_to_character(ctx, &part, character, root) { continue; }
-        if let Some((velocity, limit)) = crate::rust_host::frame_phases::local_physics::character_target(ctx, id, &part) {
+        if let Some((velocity, limit)) = crate::rust_host::frame_phases::local_physics::character_target(ctx, id, &part, || assembly.mass()) {
             let target = combine_mover(combined, velocity);
             max_accel = merge_limit(combined, max_accel, velocity, limit, target);
             combined = Some(target);
@@ -474,19 +490,6 @@ fn active_character_mover_velocity(
 
     // Check classic BodyVelocity movers (newest wins).
     for id in bv_ids.iter().rev() {
-        let parent_id = {
-            let w = ctx.borrow();
-            if !w.nodes.is_live(id) {
-                continue;
-            }
-            w.nodes.live_parent(id)
-        };
-        let Some(part_id) = parent_id else {
-            continue;
-        };
-        if !part_belongs_to_character(ctx, &part_id, character, root) {
-            continue;
-        }
         // Match the local solver: a disabled legacy servo must not mask
         // an older drive on the same axis or suppress walking.
         let p = world::get_property(ctx, id, "P").ok().and_then(|v| v.as_f64()).unwrap_or(1250.);
@@ -495,8 +498,7 @@ fn active_character_mover_velocity(
         }
         let Ok(force) = world::get_property(ctx, id, "MaxForce") else { continue };
         let Some(axes) = body_velocity_axes(&force) else { continue };
-        let limit = crate::rust_host::geometry::query_mass(ctx, &part_id, "AssemblyMass", &mut 0)
-            .ok().and_then(|v| v.as_f64()).filter(|m| *m > 0.)
+        let limit = assembly.mass()
             .map(|mass| MoverLimit::Axes {
                 gains: Some(std::array::from_fn(|i| {
                     if json_positive_scalar(&force["$vector3"][i]) { p/mass } else { 0. }
@@ -521,10 +523,7 @@ fn active_character_mover_velocity(
     combined.map(|target| (target, max_accel))
 }
 
-fn vertical_accel(ctx: &WorldRef, root: &str) -> f64 {
-    use crate::rust_host::geometry::{mass_assembly_members, mass_value_for_members};
-    // Resolve the rigid component at most once for membership and mass.
-    let mut members = None;
+fn vertical_accel(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> f64 {
     let mut force = 0.;
     for class in ["BodyForce", "VectorForce"] {
         let ids = {
@@ -533,18 +532,14 @@ fn vertical_accel(ctx: &WorldRef, root: &str) -> f64 {
             w.nodes.class_ids_unordered(&[class])
         };
         for id in ids {
-            let belongs = |part: &str| part == root ||
-                members.get_or_insert_with(|| mass_assembly_members(ctx, root).ok())
-                    .as_ref().is_some_and(|parts| parts.iter().any(|p| p == part));
+            let belongs = |part: &str| assembly.contains(part);
             if let Some(y) = crate::rust_host::frame_phases::local_physics::character_lift(ctx, &id, class, belongs) {
                 force += y;
             }
         }
     }
     if force == 0. { return 0.; }
-    let Some(parts) = members.unwrap_or_else(|| mass_assembly_members(ctx, root).ok()) else { return 0.; };
-    mass_value_for_members(ctx, root, "AssemblyMass", &parts)
-        .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.)
+    assembly.mass()
         .map(|m| force / m).filter(|a| a.is_finite() && a.abs() <= 1e6).unwrap_or(0.)
 }
 
@@ -574,8 +569,9 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         return Ok(());
     };
 
-    let desired = active_character_mover_velocity(lua, ctx, &character, &root);
-    let lift = vertical_accel(ctx, &root);
+    let assembly = CharacterAssembly { ctx, root: &root, members: Default::default(), mass: Default::default() };
+    let desired = active_character_mover_velocity(lua, ctx, &assembly);
+    let lift = vertical_accel(ctx, &assembly);
     let unchanged = {
         let guard = state.borrow();
         match guard.get(&world_key) {

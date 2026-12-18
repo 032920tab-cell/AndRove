@@ -42,6 +42,41 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn velocity_prediction_uses_rigid_connections_not_character_parentage() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        local part = Instance.new("Part",workspace)
+        local drive = Instance.new("BodyVelocity",part)
+        drive.MaxForce = Vector3.xAxis * 100
+        drive.Velocity = Vector3.xAxis * 4
+        local lift = Instance.new("LinearVelocity",workspace)
+        lift.Attachment0 = Instance.new("Attachment",part)
+        lift.ForceLimitsEnabled = false
+        lift.VelocityConstraintMode = Enum.VelocityConstraintMode.Line
+        lift.LineDirection = Vector3.yAxis
+        lift.LineVelocity = 9
+        weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root,part
+        member = part
+    "#).exec().unwrap();
+    for (edit, expected) in [("",json!([4.,9.,0.])),
+        ("member.Parent=weld.Parent.Parent; weld.Enabled=false",json!(null)),
+        ("weld.Enabled=true",json!([4.,9.,0.])), ("weld:Destroy()",json!(null))] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects.get("movement_intents").and_then(|v| v.as_array()?.last()).expect("missing velocity");
+        assert_eq!(last["velocity"],expected,"{edit}");
+    }
+}
+
+#[test]
 fn welded_lift_tracks_member_rotation_mass_and_disconnect() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

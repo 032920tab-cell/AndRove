@@ -4,7 +4,7 @@ use super::*;
 
 /// Prediction takes a world-space target. Use the solver's attachment frames,
 /// orthonormal plane and support velocity instead of treating local axes as world axes.
-pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
+pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str, mass: impl FnOnce() -> Option<f64>)
     -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
@@ -21,8 +21,7 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
     };
     let drive = Drive::read(ctx, id, local, other.as_deref(), &|p| p != part && in_scope(p))?;
     let basis = drive.frame.basis(&rotation);
-    drive.motion_target(basis, || geometry::query_mass(ctx, part, "AssemblyMass", &mut 0).ok()
-        .and_then(|v| v.as_f64()).filter(|mass| *mass > 0.))
+    drive.motion_target(basis, mass)
 }
 
 impl Drive {
