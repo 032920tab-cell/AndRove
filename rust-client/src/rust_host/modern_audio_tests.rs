@@ -102,6 +102,40 @@ fn pump(lua: &Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn legacy_sound_loaded_without_playback() {
+    let (lua, ctx, scheduler) = setup();
+    lua.load(r#"
+        a=Instance.new("Sound",audio)
+        a.SoundId="rbxassetid://1501"
+        task.spawn(function() a.Loaded:Wait(); done=true end)
+        b=Instance.new("Sound",audio)
+        count=0
+        b.Loaded:Connect(function() count+=1 end)
+        b.SoundId="rbxassetid://1501"
+        c=Instance.new("Sound",audio)
+        c:GetPropertyChangedSignal("IsLoaded"):Once(function() ready=c.IsLoaded end)
+        c.AudioContent=Content.fromUri("rbxassetid://1501")
+        d=Instance.new("Sound",audio)
+        d.SoundId="rbxassetid://1501"
+        d:GetPropertyChangedSignal("TimeLength"):Once(function() duration=d.TimeLength end)
+        a.Played:Connect(function() played=true end)
+        b.Played:Connect(function() played=true end)
+    "#).exec().unwrap();
+    for _ in 0..300 {
+        super::super::step(&lua, &ctx, 0.).unwrap();
+        pump(&lua, &scheduler);
+        if lua.load("return done and count==1 and ready and duration==1").eval::<bool>().unwrap() { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(done and count==1, tostring(done)..":"..count)
+        assert(ready and duration==1, tostring(ready)..":"..tostring(duration))
+        assert(not played and not a.IsPlaying and not b.IsPlaying)
+        assert(a.IsLoaded and b.IsLoaded and a.TimeLength==1 and b.TimeLength==1)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn legacy_asset_duration_drives_loaded_played_and_ended() {
     let (lua, ctx, scheduler) = setup();
     lua.load(r#"

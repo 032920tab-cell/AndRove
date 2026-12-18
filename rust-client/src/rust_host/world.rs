@@ -7365,6 +7365,7 @@ pub(crate) fn watch_property_signal(
     super::styling::query::watch(lua, ctx, id, key)?;
     super::styling::events::watch(lua, ctx, id, key)?;
     super::audio_wiring::watch_signal(lua, ctx, id, key);
+    super::playback::watch_sound_load(lua, ctx, id, key)?;
     super::custom_events::watch(lua, key);
     super::joint_graph::watch_signal(lua, ctx, id, key)?;
     super::geometry::mass_events::watch_signal(lua, ctx, id, key)

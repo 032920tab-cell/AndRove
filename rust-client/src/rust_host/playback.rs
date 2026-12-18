@@ -2287,6 +2287,27 @@ sound_getter_adapter!(get_sound_resumed_signal, "Resumed");
 sound_getter_adapter!(get_sound_stopped_signal, "Stopped");
 sound_getter_adapter!(get_sound_ended_signal, "Ended");
 sound_getter_adapter!(get_sound_loop_signal, "DidLoop");
+
+const SOUND_LOAD_SIGNALS: [&str; 3] = ["Loaded", "property:IsLoaded", "property:TimeLength"];
+
+pub(super) fn watch_sound_load(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<()> {
+    if SOUND_LOAD_SIGNALS.contains(&key) && world::is_a(ctx, id, "Sound") {
+        load_observed_sound(lua, ctx, id)?;
+    }
+    Ok(())
+}
+
+fn load_observed_sound(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    if ctx.borrow().nodes.is_live(id)
+        && world::get_property(ctx, id, "SoundId").ok()
+            .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+    {
+        let index = sound_state(lua, ctx, id)?;
+        sound_load(lua, ctx, id, index)?;
+    }
+    Ok(())
+}
+
 fn set_sound_asset(
     lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value,
 ) -> mlua::Result<bool> {
@@ -2355,6 +2376,13 @@ fn set_sound_asset(
             world::emit_property_changed_direct(lua, ctx, id, "SoundId")?;
         } else if key == "SoundId" && changed {
             world::emit_property_changed_direct(lua, ctx, id, "AudioContent")?;
+        }
+        // A waiter can be registered before the script supplies the asset.
+        for signal in SOUND_LOAD_SIGNALS {
+            if super::signals::has_receivers(lua, ctx, id, signal)? {
+                load_observed_sound(lua, ctx, id)?;
+                break;
+            }
         }
     }
     Ok(true)
