@@ -2271,8 +2271,13 @@ impl Scene {
         let current = revision("CurrentPhysicalProperties");
         if let Some(mass) = view.get_property(id,"Mass").filter(|v| allow_mass && !v.is_null()) {
             let report = revision("Mass");
+            // Without an explicit mesh volume the collision hull determines
+            // mass, even if the outer dimensions have not changed.
+            let geometry_current = || !mesh_class(node.class_name())
+                || (revision("PhysicalConfigData") <= report && revision("CollisionFidelity") <= report)
+                || size_node(view,&node).and_then(|size| mesh_volume(view,id,size)).is_some();
             if report >= material.max(current) && ["Size","size","Shape","shape","InitialSize","UnscaledVolume"]
-                .into_iter().all(|key| revision(key) <= report) {
+                .into_iter().all(|key| revision(key) <= report) && geometry_current() {
                 return mass.as_f64().filter(|m| m.is_finite() && *m > 0.).map(Physical::Mass).ok_or(missing);
             }
         }

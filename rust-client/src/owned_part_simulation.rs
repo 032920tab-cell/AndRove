@@ -5182,6 +5182,49 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn moving_mesh_revisions_refresh_mass_center_and_inertia() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into())]);
+        let mut store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"m","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[6,2,4]},
+                "PhysicalConfigData":{"$bytes_hex":platform_hex(1)},"CollisionFidelity":0,
+                "Mass":64.,"CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}}
+        ]));
+        let mut sim=Simulation::default();
+        sim.refresh_scene(&store.view(),&parents);
+        let initial=sim.scene.loads(&store.view(),"m",[6.,2.,4.]).unwrap();
+        assert_eq!(initial.mass,64.);
+        let mut size=[6.,2.,4.];
+        for (fields,mass) in [
+            (json!({"PhysicalConfigData":{"$bytes_hex":platform_hex(3)}}),48.),
+            (json!({"Size":{"$vector3":[12,2,4]}}),96.),
+            (json!({"Mass":91.}),91.),
+            (json!({"CollisionFidelity":2}),192.),
+            (json!({"CollisionFidelity":0,"Mass":90.}),90.),
+        ] {
+            let seq=store.view().sequence()+1;
+            let rows=vec![json!({"kind":"set","sequence":seq,"id":"m","fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            sim.observe_scene_actions(&rows);
+            let view=store.view();
+            sim.refresh_scene(&view,&parents);
+            if fields.get("Size").is_some() { size[0]=12.; }
+            let actual=sim.scene.body_mass(&view,"m",size).unwrap();
+            assert!((actual-mass).abs()<1e-6,"revision {seq}: {actual} vs {mass}");
+            let loads=sim.scene.loads(&view,"m",size).unwrap();
+            if fields["CollisionFidelity"]==2 {
+                assert!(loads.moving_mesh.is_none());
+            } else {
+                let scale=size[0]/6.;
+                assert!((loads.center_offset()[0]+scale*2./3.).abs()<1e-8);
+                assert!((loads.mesh_tensor.unwrap()[0][1]-scale*8./27.).abs()<1e-8);
+            }
+        }
+    }
+
+    #[test]
     fn owned_mesh_missing_volume_uses_solid_platforms_not_gap() {
         let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
             ("TriangleMeshPart".into(),"BasePart".into())]);

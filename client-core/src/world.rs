@@ -2186,6 +2186,8 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "InitialSize"
             | "UnscaledVolume"
             | "UnscaledCofm"
+            | "PhysicalConfigData"
+            | "CollisionFidelity"
             | "Size"
             | "size"
             | "Shape"
