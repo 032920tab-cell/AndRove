@@ -4195,6 +4195,14 @@ fn mouse_property(lua: &Lua, c: &WorldRef, i: &str, k: &str) -> mlua::Result<Opt
     player_mouse_getter(lua, c, i, k)
 }
 
+pub(super) fn gamepad_slots(value: &Json) -> mlua::Result<u8> {
+    gamepads::slots(value)
+}
+
+pub(super) fn refresh_gamepads(lua: &Lua,ctx: &WorldRef,slots: u8) -> mlua::Result<()> {
+    gamepads::reconcile(lua,ctx,slots)
+}
+
 pub(super) fn refresh_haptics(lua: &Lua,ctx: &WorldRef) {
     gamepads::refresh(lua,ctx);
 }
@@ -4242,6 +4250,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     initial.capabilities.insert(key.clone(), enabled);
                 }
             }
+        }
+    }
+    if initial.capabilities.get("GamepadEnabled") == Some(&true) {
+        let slots = gamepads::slots(&ctx.borrow().snapshot["client_api"]["connectedGamepads"])?;
+        for i in 0..8 {
+            if slots & (1 << i) != 0 { initial.gamepads.insert(i,gamepads::Pad::default()); }
         }
     }
     if initial.capabilities.get("TouchEnabled") == Some(&true)
@@ -4789,6 +4803,10 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     cancel_devices(lua,&ctx,disabled,None,true)?;
     if disconnect {
         gamepads::disconnect_all(lua, &ctx, &service)?;
+    } else if changed.contains(&"GamepadEnabled") && !disabled("GamepadEnabled") {
+        let slots = ctx.borrow().snapshot["client_api"].get("connectedGamepads")
+            .map(gamepads::slots).transpose()?;
+        if let Some(mask) = slots { gamepads::reconcile(lua,&ctx,mask)?; }
     }
     for key in changed {
         world::emit_property_changed_direct(lua, &ctx, &service, key)?;

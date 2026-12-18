@@ -175,6 +175,54 @@ const SUBSCRIPTION_EVENT: &str = "UserSubscriptionStatusChanged";
 
 #[cfg(test)]
 #[test]
+fn gamepad_snapshot_and_hotplug_updates_reconcile_only_changed_slots() {
+    use serde_json::json;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "input_capabilities":{"GamepadEnabled":true},
+        "client_api":{"connectedGamepads":["Gamepad3","Gamepad1"],
+            "gamepadKeys":{"Gamepad3":["ButtonA"]},"haptics":{"Gamepad1":["Large"]}},
+        "services":{"Workspace":"ws","UserInputService":"uis"},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"uis","class_name":"UserInputService","name":"UserInputService","parent":"game"}
+        ]
+    }),32).unwrap();
+    let setup = vm.execute_control(r#"
+        u=game:GetService("UserInputService")
+        h=game:GetService("HapticService")
+        p=Enum.UserInputType
+        active=u:GetGamepadState(p.Gamepad3)[1]
+        changes={}
+        u.GamepadConnected:Connect(function(k) table.insert(changes,"+"..k.Name) end)
+        u.GamepadDisconnected:Connect(function(k) table.insert(changes,"-"..k.Name) end)
+        local slots=u:GetConnectedGamepads()
+        return #slots,slots[1].Name,slots[2].Name,active.KeyCode.Name,h:IsVibrationSupported(p.Gamepad1)
+    "#.into(),500).unwrap();
+    assert_eq!(setup["values"],json!([2.,"Gamepad1","Gamepad3","ButtonA",true]));
+    for invalid in [json!(["Gamepad1","Gamepad1"]),json!(["Gamepad9"]),json!("Gamepad2")] {
+        assert!(vm.patch_client_data(json!({"connectedGamepads":invalid,"haptics":null})).is_err());
+    }
+    let check=vm.execute_control("return #changes,h:IsVibrationSupported(p.Gamepad1)".into(),500).unwrap();
+    assert_eq!(check["values"],json!([0.,true]));
+    for slots in [json!(["Gamepad3","Gamepad8"]),json!(["Gamepad8","Gamepad3"])] {
+        vm.patch_client_data(json!({"connectedGamepads":slots})).unwrap();
+        vm.step_frame().unwrap();
+    }
+    let check=vm.execute_control(r#"
+        return table.concat(changes,","),active==u:GetGamepadState(p.Gamepad3)[1],
+            u:GetGamepadConnected(p.Gamepad8),h:IsVibrationSupported(p.Gamepad1)
+    "#.into(),500).unwrap();
+    assert_eq!(check["values"],json!(["+Gamepad8,-Gamepad1",true,true,false]));
+    vm.patch_client_data(json!({"connectedGamepads":null})).unwrap();
+    vm.step_frame().unwrap();
+    let check=vm.execute_control("return #changes,#u:GetConnectedGamepads()".into(),500).unwrap();
+    assert_eq!(check["values"],json!([4.,0.]));
+}
+
+#[cfg(test)]
+#[test]
 fn streaming_patch_signals_compare_typed_values_and_defaults() {
     use serde_json::json;
     let mut vm = Runtime::new(json!({
@@ -1440,6 +1488,8 @@ impl Runtime {
     /// The sensors topic accepts right-handed [x,y,z] samples: RotationRate
     /// (rad/s), Gravity and LinearAcceleration (m/s², gravity excluded from
     /// linear acceleration). Supply any legacy UIS records in the same patch.
+    /// connectedGamepads lists present slots (e.g. ["Gamepad1","Gamepad3"])
+    /// when GamepadEnabled is true. An empty array or null disconnects all.
     /// gamepadKeys maps connected slots to KeyCode names, for example
     /// {"Gamepad1":["ButtonA","Thumbstick1"]}. Input events add observed
     /// controls for the lifetime of the connection.
@@ -1458,6 +1508,8 @@ impl Runtime {
         {
             return Err("Invalid client data topic".into());
         }
+        let slots = patch.get("connectedGamepads").map(crate::rust_host::input::gamepad_slots)
+            .transpose().map_err(|e| e.to_string())?;
         self.with_host_world(|lua, world| {
             if patch.is_empty() {
                 return Ok(());
@@ -1483,6 +1535,9 @@ impl Runtime {
             drop(w);
             if haptics_changed {
                 crate::rust_host::input::refresh_haptics(lua,world);
+            }
+            if let Some(mask) = slots {
+                crate::rust_host::input::refresh_gamepads(lua,world,mask).map_err(|e| e.to_string())?;
             }
             if workspace_changed {
                 services::player_stream::refresh_requests(lua, world);

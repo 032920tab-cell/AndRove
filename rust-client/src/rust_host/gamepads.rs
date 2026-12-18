@@ -112,6 +112,45 @@ pub(super) fn slot(name: &str) -> Option<u8> {
         _ => None,
     }
 }
+
+pub(super) fn slots(value: &Json) -> Result<u8> {
+    if value.is_null() { return Ok(0); }
+    let invalid = || mlua::Error::runtime("Expected distinct Gamepad1 through Gamepad8 slots");
+    let names = value.as_array().filter(|a| a.len() <= 8).ok_or_else(invalid)?;
+    let mut mask = 0;
+    for name in names {
+        let bit = 1 << name.as_str().and_then(slot).ok_or_else(invalid)?;
+        if mask & bit != 0 { return Err(invalid()); }
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+pub(super) fn reconcile(lua: &Lua, ctx: &WorldRef, mask: u8) -> Result<()> {
+    let data = state(lua)?;
+    let old = {
+        let state = data.borrow();
+        if state.capabilities.get("GamepadEnabled") != Some(&true) { return Ok(()); }
+        state.gamepads.keys().fold(0u8, |bits, &slot| bits | (1 << slot))
+    };
+    if old == mask { return Ok(()); }
+    let service = ctx.borrow().services.get("UserInputService").cloned();
+    let service = match service {
+        Some(id) => id,
+        None => world::instance_id(&world::ensure_client_service(lua,ctx,"UserInputService")?)
+            .ok_or_else(|| mlua::Error::runtime("input service unavailable"))?,
+    };
+    // Add first: swapping controllers must not reset PreferredInput as
+    // though the last device had been unplugged without a replacement.
+    for (changes, connected) in [(mask & !old, true), (old & !mask, false)] {
+        for i in 0..8 {
+            if changes & (1 << i) != 0 {
+                connection(lua,ctx,&service,&format!("Gamepad{}",i+1),connected)?;
+            }
+        }
+    }
+    Ok(())
+}
 pub(super) fn code(lua: &Lua, key: &str) -> Result<i32> {
     let code = enums::enum_item_value(&enums::enum_item(lua, "KeyCode", key)?)?;
     if !(1000..=1017).contains(&code) {
