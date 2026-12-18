@@ -2795,6 +2795,32 @@ mod tests {
     }
 
     #[test]
+    fn navigation_mesh_limits_use_surface_slope_even_across_the_ramp() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local ramp = Instance.new("Part", workspace)
+            ramp.Anchored, ramp.Size = true, Vector3.new(40,1,40)
+            ramp.CFrame = CFrame.Angles(0,0,math.rad(30))
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local options = {NavigationMeshConfiguration=cfg, AgentCanJump=false}
+            local start = ramp.CFrame * Vector3.new(0,.5,-10)
+            local goal = ramp.CFrame * Vector3.new(0,.5,10)
+            local f = nav:CreatePathFollower(options)
+            f:SetDestination(goal)
+            for _,angle in {31,29,30,0,45} do
+                cfg.AgentMaxSlopeAngle = angle
+                local expected = angle >= 30
+                local route = nav:FindPathAsync(start, goal, options)
+                assert((route.status==Enum.PathStatus.Success)==expected, angle.." "..route.status.Name)
+                f:Update(start)
+                assert((f.Status.Name=="TraversingPath")==expected, angle.." "..f.Status.Name)
+                assert((nav:ProjectToNavMesh(start,options)~=nil)==expected)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn navigation_mesh_dimensions_and_step_height_drive_routes() {
         let (lua, _) = setup();
         lua.load(r#"

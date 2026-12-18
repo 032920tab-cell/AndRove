@@ -112,6 +112,7 @@ pub(crate) struct AgentParameters {
     radius: f64,
     pub(super) height: f64,
     max_step: f64,
+    min_surface_up: f64,
     configuration: Option<Rc<str>>,
     can_jump: bool,
     can_climb: bool,
@@ -127,6 +128,7 @@ impl Default for AgentParameters {
             radius: 2.0,
             height: 5.0,
             max_step: MAX_STEP_UP,
+            min_surface_up: 0.,
             configuration: None,
             can_jump: true,
             can_climb: false,
@@ -1411,6 +1413,30 @@ mod curved_clearance_tests {
     }
 
     #[test]
+    fn curved_support_normals_change_from_crown_to_rim() {
+        for shape in [0, 2] {
+            let floor = curved([0.; 3], [5.; 3], shape);
+            for (z, expected) in [(0., 1.), (3., 0.8), (5., 0.)] {
+                let (lo, hi, up) = floor.column::<true>(0., z).unwrap();
+                assert!((up - expected).abs() < 1e-9);
+                assert_eq!(floor.vertical_span_at(0., z), Some((lo, hi)));
+            }
+        }
+    }
+
+    #[test]
+    fn triangle_support_slope_is_independent_of_winding() {
+        let mut pts = [[0.; 3], [2., 2., 0.], [0., 4., 2.]];
+        for _ in 0..2 {
+            let floor = ShapeGeometry::Triangle { pts };
+            let (_, height, up) = floor.column::<true>(0.5, 0.5).unwrap();
+            assert_eq!(height, 1.5);
+            assert!((up - 1. / 6_f64.sqrt()).abs() < 1e-9);
+            pts.swap(1, 2);
+        }
+    }
+
+    #[test]
     fn small_curved_floors_keep_their_height_at_large_elevations() {
         for shape in [0, 2] {
             let y = 10_000_000.;
@@ -1438,6 +1464,12 @@ mod curved_clearance_tests {
 impl ShapeGeometry {
     /// Exact vertical interval `[y_bottom, y_top]` where `(x, *, z)` lies inside this shape.
     fn vertical_span_at(&self, x: f64, z: f64) -> Option<(f64, f64)> {
+        self.column::<false>(x,z).map(|(lo,hi,_)| (lo,hi))
+    }
+
+    // The upper clipping plane supplies the support normal. Skip normal
+    // calculations for ordinary span queries and unrestricted agents.
+    fn column<const SLOPE: bool>(&self, x: f64, z: f64) -> Option<(f64, f64, f64)> {
         match self {
             Self::Interior(_) | Self::MeshZone(_) => None,
             Self::Hull { mesh, index } => mesh.hull_column(*index,x,z),
@@ -1451,7 +1483,7 @@ impl ShapeGeometry {
                 let lx = rot_xz[0] * dx + rot_xz[2] * dz;
                 let lz = rot_xz[1] * dx + rot_xz[3] * dz;
                 if lx.abs() <= half[0] + 1e-7 && lz.abs() <= half[2] + 1e-7 {
-                    Some((center[1] - half[1], center[1] + half[1]))
+                    Some((center[1] - half[1], center[1] + half[1], 1.))
                 } else {
                     None
                 }
@@ -1471,6 +1503,7 @@ impl ShapeGeometry {
                 let d = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
                 let mut y_lo = f64::NEG_INFINITY;
                 let mut y_hi = f64::INFINITY;
+                let mut up = 1.;
                 let mut clip_plane = |n: [f64; 3], e: f64| -> bool {
                     let den = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
                     let gap = e - (n[0] * o[0] + n[1] * o[1] + n[2] * o[2]);
@@ -1479,6 +1512,9 @@ impl ShapeGeometry {
                     }
                     let y = gap / den;
                     if den > 0.0 {
+                        if SLOPE && y < y_hi {
+                            up = den / (n[0]*n[0] + n[1]*n[1] + n[2]*n[2]).sqrt();
+                        }
                         y_hi = y_hi.min(y);
                     } else {
                         y_lo = y_lo.max(y);
@@ -1504,7 +1540,7 @@ impl ShapeGeometry {
                     return None;
                 }
                 if y_lo.is_finite() && y_hi.is_finite() {
-                    Some((y_lo.min(y_hi), y_hi.max(y_lo)))
+                    Some((y_lo.min(y_hi), y_hi.max(y_lo), up))
                 } else {
                     None
                 }
@@ -1520,7 +1556,7 @@ impl ShapeGeometry {
                         return None;
                     }
                     let span = span_sq.sqrt();
-                    return Some((py - span, py + span));
+                    return Some((py - span, py + span, if SLOPE { span / half[0] } else { 1. }));
                 }
 
                 // Clip the vertical line against the cylinder's end caps
@@ -1537,6 +1573,7 @@ impl ShapeGeometry {
                     return None;
                 }
                 let speed_sq = d[1] * d[1] + d[2] * d[2];
+                let mut up = d[0].abs();
                 let radius_sq = half[1] * half[1];
                 if speed_sq > 0. {
                     // The perpendicular distance avoids subtracting two
@@ -1549,11 +1586,14 @@ impl ShapeGeometry {
                     let mid = -(o[1] * d[1] + o[2] * d[2]) / speed_sq;
                     let span = (chord_sq / speed_sq).sqrt();
                     lo = lo.max(mid - span);
+                    if SLOPE && mid + span < hi {
+                        up = span * speed_sq / half[1];
+                    }
                     hi = hi.min(mid + span);
                 } else if o[1] * o[1] + o[2] * o[2] > radius_sq {
                     return None;
                 }
-                (lo <= hi && lo.is_finite() && hi.is_finite()).then_some((py + lo, py + hi))
+                (lo <= hi && lo.is_finite() && hi.is_finite()).then_some((py + lo, py + hi, up))
             }
             Self::Triangle { pts } => {
                 // Vertical ray through (x, z) hitting triangle pts.
@@ -1573,7 +1613,14 @@ impl ShapeGeometry {
                 let v = (v0x * pz - v0z * px) / det;
                 if u >= -1e-6 && v >= -1e-6 && u + v <= 1.0 + 1e-6 {
                     let y = pts[0][1] + u * (pts[1][1] - pts[0][1]) + v * (pts[2][1] - pts[0][1]);
-                    Some((y - 0.15, y))
+                    let up = if SLOPE {
+                        let dy0 = pts[1][1] - pts[0][1];
+                        let dy1 = pts[2][1] - pts[0][1];
+                        let nx = dy0 * v1z - v0z * dy1;
+                        let nz = v0x * dy1 - dy0 * v1x;
+                        det.abs() / (nx*nx + det*det + nz*nz).sqrt()
+                    } else { 1. };
+                    Some((y - 0.15, y, up))
                 } else {
                     None
                 }
@@ -2447,12 +2494,17 @@ impl NavWorld {
                     if mesh.interior([x, floor_y+0.08, z]) { return None; }
                     continue;
                 }
-                if let Some((y_bot, y_top)) = obs.geom.vertical_span_at(x, z) {
+                let column = if params.min_surface_up > 0. {
+                    obs.geom.column::<true>(x, z)
+                } else {
+                    obs.geom.column::<false>(x, z)
+                };
+                if let Some((y_bot, y_top, up)) = column {
                     // Reject if center `(x, z)` is embedded inside this solid above `floor_y + 0.08`.
                     if y_top > floor_y + 0.08 && y_bot < head_y - 0.02 {
                         return None;
                     }
-                    if (y_top - floor_y).abs() <= 0.12 {
+                    if (y_top - floor_y).abs() <= 0.12 && up + 1e-7 >= params.min_surface_up {
                         if best_floor_cost
                             .as_ref()
                             .is_none_or(|(c, _)| obs.cost_mult > *c)
@@ -3288,7 +3340,11 @@ impl AgentParameters {
         };
         let dimensions = (number("AgentRadius", 128., false)?, number("AgentHeight", 256., false)?,
             number("AgentMaxStepHeight", 256., true)?);
-        let changed = dimensions != (self.radius, self.height, self.max_step);
+        let angle = number("AgentMaxSlopeAngle", 90., true)?;
+        let min_up = if angle == 90. { 0. } else { angle.to_radians().cos() };
+        let changed = dimensions != (self.radius, self.height, self.max_step)
+            || self.min_surface_up != min_up;
+        self.min_surface_up = min_up;
         (self.radius, self.height, self.max_step) = dimensions;
         Ok(changed)
     }

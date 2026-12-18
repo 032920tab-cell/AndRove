@@ -1901,7 +1901,7 @@ impl FixedGeometry {
         })
     }
 
-    pub(in crate::rust_host) fn hull_column(&self, index: usize, x:f64, z:f64) -> Option<(f64,f64)> {
+    pub(in crate::rust_host) fn hull_column(&self, index: usize, x:f64, z:f64) -> Option<(f64,f64,f64)> {
         let piece = self.0.piece(index);
         let bounds = self.0.bounds;
         let extent = bounds.high[1] - bounds.low[1] + 2.;
@@ -1910,9 +1910,10 @@ impl FixedGeometry {
             let point = Body::primitive(CFrameValue::new(center,IDENTITY_ROT),[0.;3],0);
             let motion = Motion { center, direction:[0.,sign,0.], length:extent, gradient:0., margin:0. };
             let hit = sweep_pair(point.piece(0),piece,motion,extent,&mut 0).ok()??;
-            Some(y + sign*hit.distance)
+            Some((y + sign*hit.distance, hit.normal[1].abs()))
         };
-        Some((cast(bounds.low[1]-1.,1.)?,cast(bounds.high[1]+1.,-1.)?))
+        let (top, up) = cast(bounds.high[1]+1.,-1.)?;
+        Some((cast(bounds.low[1]-1.,1.)?.0, top, up))
     }
 
     pub(in crate::rust_host) fn clearance_blocked(&self, index:Option<usize>, x:f64,z:f64,
