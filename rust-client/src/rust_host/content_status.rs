@@ -37,6 +37,9 @@ impl Status {
 
 pub(super) fn revision(ctx: &WorldRef, kind: AssetKind, uri: &str) -> u64 {
     let w = ctx.borrow();
+    if matches!(kind, AssetKind::Video) {
+        return w.snapshot.video_revision(uri);
+    }
     if matches!(kind, AssetKind::AnimatedImage) {
         if let Some(id) = crate::rust_host::engine_methods::asset_uri_id(uri) {
             return w.snapshot.animated_image_revision(&id.to_string());

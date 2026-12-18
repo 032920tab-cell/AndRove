@@ -2899,6 +2899,53 @@ fn video_frame_uses_host_media_and_tracks_playback_events() -> Result<()> {
 }
 
 #[test]
+fn unrelated_media_updates_preserve_loaded_players_and_video_status() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    let mut data = json!({
+        "video":{"rbxassetid://33":{"Width":2,"Height":1,"TimeLength":2}},
+        "speech":{"voice":{"Test":{"Samples":[0,1,0,-1],"Rate":4}}}
+    });
+    w.borrow_mut().snapshot["client_api"] = data.clone();
+    lua.load(r#"
+        player=Instance.new("VideoPlayer",workspace)
+        player.VideoContent=Content.fromAssetId(33)
+        speech=Instance.new("AudioTextToSpeech",workspace)
+        speech.VoiceId,speech.Text="voice","Test"
+        cp=game:GetService("ContentProvider")
+        cp:Preload(player)
+        uri=player.VideoContent.Uri
+        assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.Success)
+        player:Play()
+        speech:Play()
+    "#).exec()?;
+    for topic in ["speech", "video"] {
+        super::super::playback::step(&lua, &w, 0.25)?;
+        data[topic]["other"] = json!({});
+        w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+            (topic.into(), data[topic].clone())
+        ]));
+        lua.load(r#"
+            local t=player.TimePosition
+            assert(t>0 and t==speech.TimePosition)
+            assert(player:LoadAsync()==Enum.AssetFetchStatus.Success)
+            assert(player.TimePosition==t and player.IsPlaying,"video restarted")
+            assert(speech:LoadAsync()==Enum.AssetFetchStatus.Success)
+            assert(speech.TimePosition==t and speech.IsPlaying,"speech restarted")
+            assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.Success)
+        "#).exec()?;
+    }
+    data["video"]["rbxassetid://33"]["Width"] = json!(8);
+    data["speech"]["voice"]["Test"]["Rate"] = json!(8);
+    w.borrow_mut().snapshot.patch_client_data(data.as_object().unwrap().clone());
+    lua.load(r#"
+        assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.None)
+        assert(player:LoadAsync()==Enum.AssetFetchStatus.Success and player.Resolution.X==8)
+        assert(speech:LoadAsync()==Enum.AssetFetchStatus.Success and speech.TimeLength==.5)
+    "#).exec()
+}
+
+#[test]
 fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;

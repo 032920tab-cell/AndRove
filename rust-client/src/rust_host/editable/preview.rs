@@ -92,7 +92,7 @@ impl Pack {
             self.remaining -= 80;
             return Some(json!(key));
         }
-        let revision = world.snapshot.client_api_revision();
+        let revision = world.snapshot.video_revision(uri);
         let mut cached = world.assets.video_preview.borrow_mut();
         if !cached.as_ref().is_some_and(|c| c.revision == revision && c.uri == uri && c.index == index) {
             let bytes = hex.len() / 2;

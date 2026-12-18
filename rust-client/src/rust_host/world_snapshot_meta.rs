@@ -80,10 +80,10 @@ pub struct SnapshotMeta {
     /// Changes with every write (see `NEXT_GENERATION`); 0 only when empty and new.
     generation: u64,
     // Host media caches must ignore ordinary delta/sequence updates.
-    client_api_revision: u64,
+    speech_revision: u64,
     asset_revisions: [u64; 5],
     // Only unchanged rows need an exception to the latest catalog revision.
-    image_versions: Option<Rc<std::collections::HashMap<String, u64>>>,
+    media_versions: [Option<Rc<std::collections::HashMap<String, u64>>>; 3],
     // Unlike the media revision, this includes non-media topic patches.
     pub(crate) lookup_revision: u64,
     pub(crate) profile_index: Rc<crate::rust_host::client_data::ProfileIndex>,
@@ -215,10 +215,10 @@ impl SnapshotMeta {
     }
 
     pub(crate) fn invalidate_media(&mut self) {
-        self.image_versions = None;
+        self.media_versions = Default::default();
         self.generation = next_generation();
         self.asset_revisions.fill(self.generation);
-        self.client_api_revision = self.generation;
+        self.speech_revision = self.generation;
         self.lookup_revision = self.generation;
     }
 
@@ -231,25 +231,39 @@ impl SnapshotMeta {
     }
 
     pub(crate) fn animated_image_revision(&self, id: &str) -> u64 {
-        self.image_versions.as_ref().and_then(|versions| versions.get(id)).copied()
+        self.media_versions[0].as_ref().and_then(|v| v.get(id)).copied()
             .unwrap_or_else(|| self.asset_revision(AssetKind::AnimatedImage))
     }
 
+    pub(crate) fn video_revision(&self, uri: &str) -> u64 {
+        self.media_versions[1].as_ref().and_then(|v| v.get(uri)).copied()
+            .unwrap_or_else(|| self.asset_revision(AssetKind::Video))
+    }
+
+    pub(crate) fn voice_revision(&self, voice: &str) -> u64 {
+        self.media_versions[2].as_ref().and_then(|v| v.get(voice)).copied()
+            .unwrap_or(self.speech_revision)
+    }
+
     pub(crate) fn patch_client_data(&mut self, patch: JsonMap<String, Json>) {
-        let image_versions = match patch.get("animatedImages") {
-            None => self.image_versions.clone(),
-            Some(rows) => {
-                let mut retained = std::collections::HashMap::new();
-                if let (Some(new), Some(old)) = (rows.as_object(), self[CLIENT_API]["animatedImages"].as_object()) {
-                    for (id, row) in new {
-                        if row.is_object() && old.get(id) == Some(row) {
-                            retained.insert(id.clone(), self.animated_image_revision(id));
-                        }
+        let mut media_versions = self.media_versions.clone();
+        for (i, topic) in ["animatedImages", "video", "speech"].into_iter().enumerate() {
+            let Some(rows) = patch.get(topic) else { continue };
+            let mut retained = std::collections::HashMap::new();
+            if let (Some(new), Some(old)) = (rows.as_object(), self[CLIENT_API][topic].as_object()) {
+                for (id, row) in new {
+                    if row.is_object() && old.get(id) == Some(row) {
+                        let revision = match i {
+                            0 => self.animated_image_revision(id),
+                            1 => self.video_revision(id),
+                            _ => self.voice_revision(id),
+                        };
+                        retained.insert(id.clone(), revision);
                     }
                 }
-                (!retained.is_empty()).then(|| Rc::new(retained))
             }
-        };
+            media_versions[i] = (!retained.is_empty()).then(|| Rc::new(retained));
+        }
         let versions = ["latestVersionUri", "assetVersions", "assetVersionHistory"]
             .iter().any(|key| patch.contains_key(*key));
         let changes = [
@@ -264,8 +278,8 @@ impl SnapshotMeta {
             self.server_clock.update(sample, Instant::now(), false);
         }
         let keep_profiles = (!patch.contains_key("userInfo")).then(|| self.profile_index.clone());
-        let media = patch.contains_key("speech") || patch.contains_key("video");
-        let previous = self.client_api_revision;
+        let speech = patch.contains_key("speech");
+        let previous = self.speech_revision;
         let slot = self.get_mut_or_null(CLIENT_API);
         if slot.is_null() {
             *slot = Json::Object(JsonMap::new());
@@ -278,9 +292,9 @@ impl SnapshotMeta {
                 topics.insert(key, value);
             }
         }
-        self.image_versions = image_versions;
-        if !media {
-            self.client_api_revision = previous;
+        self.media_versions = media_versions;
+        if !speech {
+            self.speech_revision = previous;
         }
         for (i, changed) in changes.into_iter().enumerate() {
             if !changed {
@@ -292,8 +306,8 @@ impl SnapshotMeta {
         }
     }
 
-    pub(crate) fn client_api_revision(&self) -> u64 {
-        self.client_api_revision
+    pub(crate) fn speech_revision(&self) -> u64 {
+        self.speech_revision
     }
 
     pub fn from_map(map: JsonMap<String, Json>) -> Self {
@@ -379,10 +393,10 @@ impl SnapshotMeta {
             }
         }
         if key == CLIENT_API {
-            self.image_versions = None;
+            self.media_versions = Default::default();
             self.profile_index = Rc::default();
             self.asset_revisions.fill(self.generation);
-            self.client_api_revision = self.generation;
+            self.speech_revision = self.generation;
             self.lookup_revision = self.generation;
             return Rc::make_mut(&mut self.large).entry(key.to_owned()).or_insert(Json::Null);
         }
@@ -395,10 +409,10 @@ impl SnapshotMeta {
     pub fn insert(&mut self, key: String, value: Json) -> Option<Json> {
         self.generation = next_generation();
         if key == CLIENT_API {
-            self.image_versions = None;
+            self.media_versions = Default::default();
             self.profile_index = Rc::default();
             self.asset_revisions.fill(self.generation);
-            self.client_api_revision = self.generation;
+            self.speech_revision = self.generation;
             self.lookup_revision = self.generation;
         }
         if key == SIGNATURES_KEY {
@@ -439,10 +453,10 @@ impl SnapshotMeta {
     pub fn remove(&mut self, key: &str) -> Option<Json> {
         self.generation = next_generation();
         if key == CLIENT_API {
-            self.image_versions = None;
+            self.media_versions = Default::default();
             self.profile_index = Rc::default();
             self.asset_revisions.fill(self.generation);
-            self.client_api_revision = self.generation;
+            self.speech_revision = self.generation;
             self.lookup_revision = self.generation;
         }
         if key == SIGNATURES_KEY {
@@ -492,9 +506,9 @@ impl SnapshotMeta {
         }
         self.generation = other.generation;
         self.server_clock = other.server_clock;
-        self.client_api_revision = other.client_api_revision;
+        self.speech_revision = other.speech_revision;
         self.asset_revisions = other.asset_revisions;
-        self.image_versions = other.image_versions.clone();
+        self.media_versions = other.media_versions.clone();
         self.lookup_revision = other.lookup_revision;
         self.profile_index = other.profile_index.clone();
         self.small.retain(|key, _| other.small.contains_key(key));

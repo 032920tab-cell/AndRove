@@ -392,10 +392,15 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                 let kind = crate::rust_host::world::world_snapshot_meta::AssetKind::AnimatedImage;
                 return Ok(Value::Integer(ctx.borrow().snapshot.asset_revision(kind) as i64));
             }
-            if topic == "media.revision" {
-                return Ok(Value::Integer(
-                    ctx.borrow().snapshot.client_api_revision() as i64
-                ));
+            if topic == "video.revision" || topic == "speech.revision" {
+                let w = ctx.borrow();
+                let key = a.as_deref().unwrap_or_default();
+                let revision = if topic == "video.revision" {
+                    w.snapshot.video_revision(key)
+                } else {
+                    w.snapshot.voice_revision(key)
+                };
+                return Ok(Value::Integer(revision as i64));
             }
             if topic == "video.info" {
                 // Timeline reads must not clone and decode the entire frame array.

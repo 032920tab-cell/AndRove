@@ -28,7 +28,7 @@ end
 function M.syncFrame(o)
     local cache=state(o)
     local uri=o.Video
-    local revision=read("media.revision")
+    local revision=read("video.revision",uri)
     local recording=state(game).videos
     local captured=recording and recording[uri]~=nil or false
     if cache.key~=uri or cache.revision~=revision or cache.captured~=captured then
@@ -71,10 +71,10 @@ end
 function M.LoadAsync(o)
     local cache=state(o)
     local k=key(o)
-    local revision=read("media.revision")
+    local visual=o:IsA("VideoPlayer")
+    local revision=if visual then read("video.revision",k) else read("speech.revision",o.VoiceId)
     if cache.clip and k==cache.key and cache.revision==revision then return status.Success end
     if cache.clip then M.Unload(o) end
-    local visual=o:IsA("VideoPlayer")
     local clip=if visual then video(k) else speech(o)
     if not clip then return status.Failure end
     local length=duration(clip)
