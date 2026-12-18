@@ -2650,6 +2650,38 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn vertical_drive_hovers_walks_and_lands_on_a_belt() {
+    for limited in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=120
+            local belt=block(0,9.5,0,80,1,80)
+            belt.AssemblyLinearVelocity=v(0,0,6)
+            root.CFrame=CFrame.new(0,15,0)
+            local drive=Instance.new("LinearVelocity",root)
+            drive.Attachment0=Instance.new("Attachment",root)
+            drive.RelativeTo=Enum.ActuatorRelativeTo.World
+            drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            drive.LineDirection=-Vector3.yAxis
+            drive.LineVelocity=0
+            drive.ForceLimitsEnabled={limited}
+            drive.MaxForce=2400*root.AssemblyMass
+            walk()
+            steps(6)
+            assert((root.Position-v(1.6,15,0)).Magnitude<.001,tostring(root.Position))
+            drive.LineVelocity=30
+            steps(12)
+            assert(belt.AssemblyLinearVelocity.Z==6,tostring(belt.AssemblyLinearVelocity))
+            assert(math.abs(root.Position.Y-13)<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(16,0,6)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            assert(h:GetState()==Enum.HumanoidStateType.Running,tostring(h:GetState()))
+            drive.LineVelocity=-30
+            steps(2)
+            assert(root.Position.Y>13.5,tostring(root.Position))
+        "#));
+    }
+}
+
+#[test]
 fn vertical_lift_coasts_after_reaching_speed_in_either_direction() {
     for initial in [0, 60] {
         for n in [1, 2, 5] {

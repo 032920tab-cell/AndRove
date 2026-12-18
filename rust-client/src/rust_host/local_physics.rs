@@ -4866,7 +4866,7 @@ fn run_simulation(
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && (combined_movers.is_empty() || (water.is_none()
-                    && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)] if d.vertical_lift().is_some())))
+                    && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)] if d.vertical_drive().is_some())))
                 && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
@@ -5399,7 +5399,7 @@ fn run_simulation(
             if regular_steps + boundaries.len() >= cap { break; }
             if body.walk.is_none() { continue; }
             let [MoverSpec::LinearVelocity(d)] = body.movers.as_slice() else { continue };
-            let Some((speed, force)) = d.vertical_lift() else { continue };
+            let Some((speed, force)) = d.vertical_drive() else { continue };
             let delta = speed - body.lin_vel[1];
             let accel = (force / body.mass).copysign(delta) - gravity;
             if accel != 0. {

@@ -564,6 +564,8 @@ impl Motion {
             .flatten();
 
         // Horizontal control.
+        let vertical_line = input.mover_velocity.is_some()
+            && matches!(input.mover_axes, MoverAxes::Line([x, _, z]) if x == 0. && z == 0.);
         let mut steering = None;
         if !input.keep_velocity && !self.sliding {
             let speed = if input.may_walk { params.walk_speed } else { 0.0 };
@@ -776,7 +778,7 @@ impl Motion {
             if report_landing && !was_grounded && dt > 0. {
                 landing = floor.map(|f| f.touchdown(self.position, dims, v, end_vy, dt));
             }
-            if input.mover_velocity.is_none() || input.mover_axes.vertical_free() {
+            if input.mover_velocity.is_none() || input.mover_axes.vertical_free() || vertical_line {
                 v[1] = 0.0;
                 if !forced {
                     if self.state == FREEFALL || self.state == JUMPING {
@@ -810,7 +812,9 @@ impl Motion {
         let partial_ride = input.mover_velocity.is_some()
             && matches!(input.mover_axes, MoverAxes::Line(_))
             && input.mover_axes.vertical_free();
-        let can_ride = climb.is_none() && (input.mover_velocity.is_none() || partial_ride)
+        // A vertical drive leaves both horizontal directions free. Only
+        // inherit transport on contact, not while hovering above a belt.
+        let can_ride = climb.is_none() && (input.mover_velocity.is_none() || partial_ride || (vertical_line && grounded))
             && !input.keep_velocity && !self.sliding;
         let mut carry_start = None;
         let mut rotating_landing = None;
