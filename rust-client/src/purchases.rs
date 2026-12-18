@@ -651,8 +651,23 @@ pub fn clear() {
 }
 
 #[cfg(test)]
-pub(crate) fn reset_for_test() {
+pub(crate) struct TestSession { _guard: std::sync::MutexGuard<'static, ()> }
+
+#[cfg(test)]
+impl Drop for TestSession {
+    fn drop(&mut self) {
+        *STATE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+// Fake workers use the same process-wide session as the prompt handlers.
+// Hold this separate lock across the entire scenario, including async polls.
+#[cfg(test)]
+pub(crate) fn test_session() -> TestSession {
+    static SESSION: Mutex<()> = Mutex::new(());
+    let guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
     *STATE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    TestSession { _guard: guard }
 }
 
 fn log(control: Option<&DashboardControl>, message: &str) {
@@ -1151,7 +1166,7 @@ mod tests {
 
     #[test]
     fn prompts_are_off_without_a_policy_and_declined_outside_it() {
-        reset_for_test();
+        let _session = test_session();
         assert_eq!(prompt(Kind::Product, 1698495048), Prompted::Off);
         assert!(confirm(Kind::Product, 1698495048, 25).unwrap_err().contains("off"));
         install(Some(policy()), fake(vec![]), 78, 14787369036, None, None, false);
@@ -1164,12 +1179,11 @@ mod tests {
         assert!(confirm(Kind::Product, 1698495048, 25).unwrap_err().contains("place 1"));
         let records = status()["purchases"].as_array().unwrap().clone();
         assert!(records.iter().all(|r| r["result"] == "declined"));
-        reset_for_test();
     }
 
     #[test]
     fn outstanding_charge_blocks_new_prompts_across_teleport() {
-        reset_for_test();
+        let _session = test_session();
         let product = 1698495048;
         let place = 14787369036;
         install(Some(policy()), fake(vec![Ok(json!({"purchased":true,"price":25}))]), 77, place, None, None, false);
@@ -1195,12 +1209,11 @@ mod tests {
         let (bought, record) = wait(second);
         assert!(!bought);
         assert!(record["reason"].as_str().unwrap().contains("session's 40"));
-        reset_for_test();
     }
 
     #[test]
     fn a_held_prompt_is_bought_on_confirm_and_logged_in_status() {
-        reset_for_test();
+        let _session = test_session();
         install(Some(policy()), fake(vec![Ok(json!({"purchased":true,"price":25}))]), 77, 14787369036, None, None, false);
         let Prompted::Held(ticket) = prompt(Kind::Product, 1698495048) else { panic!() };
         assert_eq!(prompt(Kind::Product, 1698495048), Prompted::Duplicate);
@@ -1218,12 +1231,11 @@ mod tests {
         let (bought, record) = wait(ticket);
         assert!(!bought);
         assert!(record["reason"].as_str().unwrap().contains("session's 40"), "{record}");
-        reset_for_test();
     }
 
     #[test]
     fn auto_confirm_buys_at_once_and_failure_declines() {
-        reset_for_test();
+        let _session = test_session();
         let mut p = policy();
         p.auto_confirm = true;
         install(Some(p), fake(vec![Ok(json!({"purchased":false,"reason":"InsufficientFunds"}))]), 77, 14787369036, None, None, false);
@@ -1232,12 +1244,11 @@ mod tests {
         assert!(!bought);
         assert_eq!(record["result"], "failed");
         assert_eq!(status()["spent_robux"], 0);
-        reset_for_test();
     }
 
     #[test]
     fn an_unconfirmed_prompt_closes_after_prompt_seconds() {
-        reset_for_test();
+        let _session = test_session();
         let mut p = policy();
         p.prompt_seconds = 5;
         install(Some(p), fake(vec![]), 77, 14787369036, None, None, false);
@@ -1247,7 +1258,6 @@ mod tests {
         assert!(!bought);
         assert_eq!(record["result"], "closed");
         assert!(confirm(Kind::Product, 1698495048, 25).is_ok_and(|(t, opened)| t != ticket && opened));
-        reset_for_test();
     }
 
     #[test]

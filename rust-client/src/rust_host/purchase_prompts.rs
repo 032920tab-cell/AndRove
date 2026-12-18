@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn without_a_policy_a_prompt_is_declined_at_once_and_only_here() {
-        purchases::reset_for_test();
+        let _session = purchases::test_session();
         let (lua, ctx, sched) = setup();
         run(&lua, &format!("{LISTEN} mps:PromptProductPurchase(game.Players.LocalPlayer, {REVIVE})"));
         step_until(&lua, &sched, "return got ~= nil");
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn a_held_prompt_waits_for_confirmpurchase_then_finishes_true_here_and_on_the_server() {
-        purchases::reset_for_test();
+        let _session = purchases::test_session();
         let (lua, ctx, sched) = setup();
         purchases::install(Some(policy("")), purchases::fake(vec![Ok(json!({"purchased":true,"price":25}))]), 77, PLACE, None, None, false);
         run(&lua, &format!("{LISTEN} mps:PromptProductPurchase(game.Players.LocalPlayer, {REVIVE})"));
@@ -304,12 +304,11 @@ mod tests {
         assert_eq!(lua.load("return got[1], got[2], got[3]").eval::<(i64, i64, bool)>().unwrap(), (77, REVIVE as i64, true));
         assert_eq!(sent(&ctx), json!([{"node":"mps","event":"PromptProductPurchaseFinished","argument_types":[44,44,9],"arguments":[77,REVIVE,true]}]));
         assert_eq!(lua.load("return getpurchasestate().spent_robux").eval::<i64>().unwrap(), 25);
-        purchases::reset_for_test();
     }
 
     #[test]
     fn a_refused_or_failed_purchase_finishes_false_and_tells_the_server() {
-        purchases::reset_for_test();
+        let _session = purchases::test_session();
         let (lua, ctx, sched) = setup();
         purchases::install(Some(policy(r#","auto_confirm":true"#)), purchases::fake(vec![Ok(json!({"purchased":false,"reason":"InsufficientFunds"}))]), 77, PLACE, None, None, false);
         // Not on the policy's product list: declined at once.
@@ -324,12 +323,11 @@ mod tests {
         assert_eq!(rows[0]["arguments"], json!([77, 5, false]));
         assert_eq!(rows[1]["arguments"], json!([77, REVIVE, false]));
         assert_eq!(lua.load("return getpurchasestate().purchases[2].result").eval::<String>().unwrap(), "failed");
-        purchases::reset_for_test();
     }
 
     #[test]
     fn the_servers_prompt_is_bought_under_auto_confirm() {
-        purchases::reset_for_test();
+        let _session = purchases::test_session();
         let (lua, ctx, sched) = setup();
         // Without a policy the server's request changes nothing.
         super::server_prompt(&lua, &ctx, "mps", "PromptProductPurchaseRequested", &[json!({"$ref":"player"}), json!(REVIVE as f64), json!(false), json!(null)]).unwrap();
@@ -341,6 +339,5 @@ mod tests {
         step_until(&lua, &sched, "return got ~= nil");
         assert_eq!(lua.load("return got[1], got[2], got[3]").eval::<(i64, i64, bool)>().unwrap(), (77, REVIVE as i64, true));
         assert_eq!(sent(&ctx)[0]["arguments"], json!([77, REVIVE, true]));
-        purchases::reset_for_test();
     }
 }
