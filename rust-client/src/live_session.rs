@@ -4457,6 +4457,17 @@ fn disconnect_frame(message: &Incoming) -> Option<&[u8]> {
     .then_some(&message.payload[..])
 }
 
+// At shutdown, stop producers before draining the remaining buffered frames.
+// Otherwise a busy reader can keep replenishing the queue past the deadline.
+fn drain_final_frames(rx: &mut mpsc::Receiver<Incoming>, reason: &mut Option<Incoming>) {
+    rx.close();
+    while let Ok(message) = rx.try_recv() {
+        if reason.is_none() && disconnect_frame(&message).is_some() {
+            *reason = Some(message);
+        }
+    }
+}
+
 /// Reserve memory before pulling a datagram. This future can wait for budget
 /// inside select without stalling clock/reply branches or growing an extra queue.
 async fn receive_budgeted_datagram(
@@ -5333,18 +5344,21 @@ pub fn run_with_options(
         let mut late_disconnect=pending_world.take().filter(|m| disconnect_frame(m).is_some());
         drop(network_tx);
         let server_ended=session_result.is_err() || close.is_some() || application_close.is_some();
-        let _=tokio::time::timeout(if server_ended {LATE_FRAME_WAIT+Duration::from_millis(100)} else {Duration::ZERO},async {
-            while let Some(message)=network_rx.recv().await {
-                if late_disconnect.is_none() && disconnect_frame(&message).is_some() {late_disconnect=Some(message);}
-            }
-        }).await;
-        while let Ok(message)=network_rx.try_recv() {
-            if late_disconnect.is_none() && disconnect_frame(&message).is_some() {late_disconnect=Some(message);}
+        if server_ended && late_disconnect.is_none() {
+            let _=tokio::time::timeout(LATE_FRAME_WAIT+Duration::from_millis(100),async {
+                while let Some(message)=network_rx.recv().await {
+                    if disconnect_frame(&message).is_some() {
+                        late_disconnect=Some(message);
+                        break;
+                    }
+                }
+            }).await;
         }
         crate::memory_diagnostics::heap("transport_before_stop");
         stop.store(true,Ordering::Release);
         connection.close(0u32.into(),b"rust session complete"); endpoint.close(0u32.into(),b"rust session complete");
         readers.abort_all(); while readers.join_next().await.is_some() {}
+        drain_final_frames(&mut network_rx, &mut late_disconnect);
         drop(network_rx); drop(world_tx);
         let mut report=owner.await.map_err(|_| "world-owner-join-failed")?;
         if report["server_disconnect_notification"].is_null() {
@@ -5957,6 +5971,26 @@ mod tests {
     #[test]
     fn idle_worker_detects_vm_failure_without_another_world_packet() {
         failed_vm_worker(false);
+    }
+
+    #[test]
+    fn final_drain_closes_input_and_retains_only_first_disconnect() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let budget = Arc::new(Semaphore::new(4));
+        let frame = |kind| Incoming {
+            application: 4, channel: 1, payload: vec![kind], received_clock_word: 0,
+            _budget: budget.clone().try_acquire_owned().unwrap(),
+        };
+        for kind in [129, 152, 21, 129] {
+            tx.try_send(frame(kind)).unwrap();
+        }
+        let mut reason = None;
+        drain_final_frames(&mut rx, &mut reason);
+        assert!(tx.is_closed());
+        assert!(rx.is_empty());
+        assert_eq!(budget.available_permits(), 3);
+        assert_eq!(reason.unwrap().payload, [152]);
+        assert_eq!(budget.available_permits(), 4);
     }
 
     #[test]
