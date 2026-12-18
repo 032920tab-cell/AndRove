@@ -87,6 +87,43 @@ fn check_mesh_edits(geometry: Json) {
 }
 
 #[test]
+fn sampled_water_in_a_received_hull_gap_produces_no_lift() {
+    // More than 512 disjoint cells, all between the two bars. The eight
+    // sample columns across X hit wet cells only in the central quarter.
+    let mut cells = Vec::new();
+    for x in 0..32 {
+        for y in 0..32 {
+            for z in 0..32 {
+                cells.push((12..20).contains(&x) && (x + y + z) % 2 == 0);
+            }
+        }
+    }
+    let (lua, _, _) = tests::setup_world(vec![json!({
+        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-64,0,-64],"cell_size":[4,4,4],
+            "dimensions":[32,32,32],"occupancy":cells,
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    }), json!({
+        "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+        "received_creation_complete":true,"properties":{
+            "Size":{"$vector3":[128,128,128]},"InitialSize":{"$vector3":[128,128,128]},
+            "UnscaledVolume":1398101.33333333,"Anchored":false,"Massless":false,
+            "CFrame":{"$cframe":{"position":[0,64,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+        }
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local sensor=Instance.new("FluidForceSensor",workspace.Bars)
+        near(sensor.BuoyancyForce.Y/workspace.Gravity,0)
+        t:FillBlock(cf(48,64,0),v(32,128,128),Enum.Material.Water)
+        near(sensor.BuoyancyForce.Y/workspace.Gravity,32*128*128,1)
+        near(sensor.BuoyancyTorque.Z/workspace.Gravity,48*32*128*128,10)
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn received_hull_gaps_exclude_water_from_touch_lift_and_overhead() {
     let (lua,_,_)=tests::setup_world(vec![json!({
         "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",

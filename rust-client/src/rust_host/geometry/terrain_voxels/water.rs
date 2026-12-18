@@ -1640,7 +1640,10 @@ pub(crate) fn sample_bounds(
         let has_shell = matches!(pool,Some(Pool::Shell(_)));
         if !sensor && cost > direct_limit && !has_shell {
             return stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size,
-                sphere, cylinder_axis, oriented, omega);
+                sphere, cylinder_axis, oriented, omega,
+                mesh.map(|(part, center, rotation, half)| SampleMesh {
+                    world: &w, part, center, rotation, half,
+                }));
         }
         let mut wet = Immersion::default();
         let mut volume = 0.;
@@ -2131,7 +2134,7 @@ fn vertical_cuts(
 #[test]
 fn sampled_sphere_clips_dry_corners_and_integrates_wet_octants() {
     let sample = |low| stratified(None, None, &[(low, [1.; 3])], [-1.; 3], [2.; 3],
-        Some(([0.; 3], 1.)), None, None, Some([1., 0., 0.]));
+        Some(([0.; 3], 1.)), None, None, Some([1., 0., 0.]), None);
     assert_eq!(sample([0.75; 3]).fraction, 0.);
     let octant = sample([0.; 3]);
     assert!((octant.fraction - 0.125).abs() < 1e-8);
@@ -2148,7 +2151,7 @@ fn sampled_cylinder_clips_radial_corners_on_each_axis() {
         let mut omega = [0.; 3];
         omega[axis] = 1.;
         let sample = |low| stratified(None, None, &[(low, [1.; 3])], [-1.; 3], [2.; 3],
-            None, Some(axis), None, Some(omega));
+            None, Some(axis), None, Some(omega), None);
         assert_eq!(sample([0.75; 3]).fraction, 0.);
         let octant = sample([0.; 3]);
         assert!((octant.fraction - 0.125).abs() < 1e-10);
@@ -2171,7 +2174,7 @@ fn sampled_oriented_parts_ignore_empty_corners_and_track_wet_spin() {
             axes: [[c,c,0.],[-c,c,0.],[0.,0.,1.]], shape,
         };
         let sample = |low, high| stratified(None, None, &[(low, high)], [-1.; 3],
-            [2.; 3], None, None, Some(body), Some([0., 0., 1.]));
+            [2.; 3], None, None, Some(body), Some([0., 0., 1.]), None);
         let corner = sample([0.75; 3], [1.; 3]);
         assert_eq!(corner.fraction, 0., "shape {shape}");
         // Split along Z: the rotated corner wedge lies entirely at X >= 0.
@@ -2185,6 +2188,14 @@ fn sampled_oriented_parts_ignore_empty_corners_and_track_wet_spin() {
     }
 }
 
+struct SampleMesh<'a> {
+    world: &'a crate::rust_host::world::World,
+    part: &'a str,
+    center: Vector,
+    rotation: [f64; 9],
+    half: Vector,
+}
+
 // Bound the cost of a big raft to 512 samples.
 fn stratified(
     grid: Option<&TerrainGrid>,
@@ -2196,6 +2207,7 @@ fn stratified(
     cylinder_axis: Option<usize>,
     oriented: Option<box_cut::Bounds>,
     omega: Option<Vector>,
+    mesh: Option<SampleMesh<'_>>,
 ) -> Immersion {
     let point = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 + 0.5) / N as f64;
     let top = min[1] + size[1];
@@ -2220,7 +2232,7 @@ fn stratified(
     let exact = slices.is_some();
     let (cuts, count) = slices.unwrap_or(([0.; N + 1], N));
     // Retain cells only when the bounding box is not the solid itself.
-    let clip = sphere.is_some() || cylinder_axis.is_some() || oriented.is_some();
+    let clip = sphere.is_some() || cylinder_axis.is_some() || oriented.is_some() || mesh.is_some();
     let mut slabs = Vec::new();
     let edge = |axis: usize, i: usize| min[axis] + size[axis] * (i as f64 / N as f64);
     let mut depth = 0.;
@@ -2343,6 +2355,16 @@ fn stratified(
                 add(a, b, sign);
             }
         });
+    } else if let Some(mesh) = mesh {
+        // Coalesce adjacent samples before charging the triangle budget.
+        // Missing geometry or an over-budget cut retains the coarse estimate.
+        box_cut::merge_slabs(&mut slabs, 1);
+        return box_cut::mesh(mesh.world, mesh.part, mesh.center, mesh.rotation, mesh.half,
+            omega, |add| {
+                for (a, b, sign) in slabs {
+                    add(a, b, sign);
+                }
+            }).unwrap_or(wet);
     }
     wet
 }
