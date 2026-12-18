@@ -151,6 +151,36 @@ fn received_subtree_deletion_releases_curve_storage_only_after_commit() {
 }
 
 #[test]
+fn curve_edits_keep_only_surviving_key_storage() {
+    let (lua, root, _) = setup();
+    lua.load(r#"
+        c=Instance.new("FloatCurve",workspace)
+        local keys={}
+        for i=1,1024 do keys[i]=FloatCurveKey.new(i,i) end
+        c:SetKeys(keys)
+        copy=c:Clone()
+        assert(c:RemoveKeyAtIndex(2,1022)==1022)
+        assert(c.Length==2 and c:GetKeyAtIndex(2).Time==1024)
+        assert(copy.Length==1024 and copy:GetKeyAtIndex(2).Time==2)
+    "#).exec().unwrap();
+    let check = |len| {
+        let w = root.borrow();
+        let keys = w.curve_state.entries.values().find_map(|entry| match &*entry.data {
+            Data::Float(keys) if keys.len() == len => Some(keys),
+            _ => None,
+        }).unwrap();
+        assert_eq!(keys.capacity(),len);
+    };
+    check(2);
+    lua.load("c:InsertKey(FloatCurveKey.new(4,4)); assert(c:GetKeyAtIndex(2).Time==4)").exec().unwrap();
+    check(3);
+    lua.load("c:RemoveKeyAtIndex(1,3)").exec().unwrap();
+    check(0);
+    lua.load("c:SetKeys(table.create(1024,FloatCurveKey.new(5,6)))").exec().unwrap();
+    check(1);
+}
+
+#[test]
 fn local_curve_subtree_deletion_reclaims_capacity_with_or_without_peers() {
     for shared in [false, true] {
         let (lua, root, _) = setup();
