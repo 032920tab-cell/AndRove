@@ -2880,6 +2880,61 @@ fn loaded_resumes_waiters_registered_before_the_received_datamodel() -> mlua::Re
 }
 
 #[test]
+fn service_adoption_notifies_parent_and_ancestry_once_in_each_vm() -> mlua::Result<()> {
+    let root = Rc::new(RefCell::new(World::from_snapshot(&json!({
+        "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+            {"id":"run","name":"RunService","class_name":"RunService","server_owned":false}
+        ]
+    }), None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let journal_actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("journal")));
+    let setup = |ctx: &WorldRef| -> mlua::Result<_> {
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &queue)?;
+        super::world::install(&lua, ctx)?;
+        super::signals::install(&lua, ctx)?;
+        lua.load(r#"
+            local service = game:GetService("RunService")
+            events = ""
+            game.ChildRemoved:Connect(function(child)
+                if child == service then events ..= "R" end
+            end)
+            service.AncestryChanged:Connect(function(child, parent)
+                assert(child == service and parent == game)
+                events ..= "A"
+            end)
+            service:GetPropertyChangedSignal("Parent"):Connect(function()
+                assert(service.Parent == game)
+                events ..= "P"
+            end)
+        "#).exec()?;
+        Ok((lua, queue))
+    };
+    let (lua, queue) = setup(&root)?;
+    let (peer, peer_queue) = setup(&actor)?;
+    let (journal_vm, journal_queue) = setup(&journal_actor)?;
+    let mut delta = json!({"version":1,"sequence":1,"delta":true,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"real","name":"received","class_name":"DataModel"}}
+    ],"services":{"Workspace":"missing"}});
+    assert!(super::world::apply_delta_with_lua(&lua, &root, &delta, None).is_err());
+    delta.as_object_mut().unwrap().remove("services");
+    super::world::apply_delta_with_lua(&lua, &root, &delta, None)?;
+    let journal = [json!({"kind":"set","id":"run","fields":{"Parent":{"$ref":"real"}}})];
+    for pass in 0..2 {
+        super::world::sync_actor_fork_with_lua(&peer, &actor, &root, &[])?;
+        super::world::sync_actor_fork_with_lua(&journal_vm, &journal_actor, &root,
+            if pass == 0 { &journal } else { &[] })?;
+        for (vm, q) in [(&lua,&queue),(&peer,&peer_queue),(&journal_vm,&journal_queue)] {
+            let report = super::scheduler::step(vm, q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(vm.globals().get::<String>("events")?, "RAP");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn early_engine_services_follow_received_game_without_losing_listeners() -> mlua::Result<()> {
     let ctx = Rc::new(RefCell::new(World::from_snapshot(
         &json!({"version":1,"sequence":0,"nodes":[]}), None,

@@ -1728,6 +1728,15 @@ impl World {
         delta: &Json,
         shared: Option<&SharedProjectedWorldView>,
     ) -> Result<(), String> {
+        self.apply_delta_collecting_services(delta, shared, &mut Vec::new())
+    }
+
+    fn apply_delta_collecting_services(
+        &mut self,
+        delta: &Json,
+        shared: Option<&SharedProjectedWorldView>,
+        adopted: &mut Vec<String>,
+    ) -> Result<(), String> {
         // Keep one before-image per modified node. Cloning the complete graph
         // for every receipt doubled its storage even for a one-property update.
         // Callbacks run only after this transaction has successfully committed.
@@ -1807,7 +1816,7 @@ impl World {
             }
         }
         if let Err(error) =
-            self.apply_delta_in_place(delta, shared, &mut before_nodes, &mut before_services)
+            self.apply_delta_in_place(delta, shared, &mut before_nodes, &mut before_services, adopted)
         {
             for (id, saved) in before_nodes {
                 self.nodes.restore_entry(&id, saved);
@@ -1969,6 +1978,7 @@ impl World {
         shared: Option<&SharedProjectedWorldView>,
         before_nodes: &mut HashMap<String, world_nodes::SavedEntry>,
         before_services: &mut Option<HashMap<String, String>>,
+        adopted: &mut Vec<String>,
     ) -> Result<(), String> {
         let root = delta.as_object().ok_or("world delta must be an object")?;
         let display = super::camera::display_update(root)?;
@@ -2735,6 +2745,7 @@ impl World {
                     {
                         if let Some(node) = self.nodes.get_mut(id) {
                             node.parent = Some(game.clone());
+                            adopted.push(id.clone());
                         }
                     }
                 }
@@ -3053,8 +3064,9 @@ pub fn apply_delta_with_lua(
     let mut custom = super::custom_events::Replay::prepare(lua, ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
     let collision = super::avatar_collision::prepare(lua,ctx,actions,starting_sequence);
+    let mut adopted = Vec::new();
     ctx.borrow_mut()
-        .apply_delta(delta, shared)
+        .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
     super::frame_phases::local_physics::received_bindings(lua, ctx, actions, starting_sequence, &hierarchy_events);
     if let Some(receipt) = collision {
@@ -3128,6 +3140,7 @@ pub fn apply_delta_with_lua(
         }
         destroyed_nodes.extend(destroyed);
     }
+    publish_service_adoptions(lua, ctx, adopted)?;
     super::movement::received_joint_poses(
         lua,
         ctx,
@@ -3611,6 +3624,17 @@ fn fire_replicated_first(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
+// Implicit moves happen after the explicit action list. Collection membership
+// was planned separately; only replay the hierarchy and Parent notifications.
+fn publish_service_adoptions(lua: &Lua, ctx: &WorldRef, mut ids: Vec<String>) -> mlua::Result<()> {
+    ids.sort_unstable();
+    for id in ids {
+        let parent = ctx.borrow().nodes.live_parent(&id);
+        super::hierarchy_events::local_parent(lua, ctx, &id, Some(SNAPSHOT_ROOT.into()), parent)?;
+    }
+    Ok(())
+}
+
 fn fire_loaded(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     super::signals::fire(lua, ctx, id, "Loaded", MultiValue::new())?;
     // Early scripts can wait on the provisional game before the received
@@ -3658,6 +3682,7 @@ pub fn sync_actor_fork_with_lua(
     let defaults;
     let workspace_changed;
     let sequence_changed;
+    let mut adopted = Vec::new();
     {
         let root = root_world.borrow();
         defaults = binding_defaults(lua, actor_world, super::services::live_local_player(&root),
@@ -3665,6 +3690,21 @@ pub fn sync_actor_fork_with_lua(
         let mut actor = actor_world.borrow_mut();
         workspace_changed = actor.services.get("Workspace") != root.services.get("Workspace");
         sequence_changed = actor.sequence != root.sequence;
+        if sequence_changed && actor.nodes.is_live(SNAPSHOT_ROOT)
+            && root.nodes.class_count(&["DataModel"]) > 1
+            && world_globals::preferred_game(&actor).as_deref() == Some(SNAPSHOT_ROOT)
+        {
+            for id in root.services.values() {
+                if root.nodes.server_owned(id) == Some(false)
+                    && actor.nodes.live_parent_str(id).as_deref() == Some(SNAPSHOT_ROOT)
+                    && root.nodes.live_parent_str(id).is_some_and(|p| p != SNAPSHOT_ROOT
+                        && root.nodes.class_name(&p) == Some("DataModel"))
+                    && !hierarchy_events.parent_edits().any(|(_, moved, _)| moved == id)
+                {
+                    adopted.push(id.clone());
+                }
+            }
+        }
         loaded = actor.snapshot["initial_replication_complete"] != true
             && root.snapshot["initial_replication_complete"] == true;
         first_ready = super::lifecycle::replicated_first_ready(&actor);
@@ -3771,6 +3811,7 @@ pub fn sync_actor_fork_with_lua(
             super::curves::replay_events(lua, actor_world, row)?;
         }
     }
+    publish_service_adoptions(lua, actor_world, adopted)?;
     refresh_derived_properties(lua)
 }
 
