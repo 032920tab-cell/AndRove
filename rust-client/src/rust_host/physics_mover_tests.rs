@@ -10894,6 +10894,41 @@ fn vertical_winch_sleeps_at_target_and_wakes_for_added_weight() {
 }
 
 #[test]
+fn weightless_springs_settle_then_follow_length_and_gravity_changes() {
+    for axis in ["Vector3.xAxis", "Vector3.yAxis", "Vector3.new(3,4,0).Unit"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(format!(r#"
+            workspace.Gravity=0
+            p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            p.Position=Vector3.new(0,50,0)
+            q=Instance.new("Part",workspace)
+            q.CanCollide,q.Size=false,Vector3.one*2
+            q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            q.Position=p.Position-{axis}*5
+            s=Instance.new("SpringConstraint",workspace)
+            s.Attachment0,s.Attachment1=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            s.Stiffness,s.Damping,s.FreeLength=480,120,3
+        "#)).exec().unwrap();
+        for length in [3., 4., 4.0005] {
+            lua.load(format!("s.FreeLength={length}")).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 240, 1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            let (distance, speed): (f64, f64) = lua.load(
+                "return (q.Position-p.Position).Magnitude,q.AssemblyLinearVelocity.Magnitude"
+            ).eval().unwrap();
+            assert_eq!(state.borrow().runs, before, "{axis} distance={distance} speed={speed}");
+            assert!((distance-length).abs()<1e-5 && speed==0.);
+        }
+        lua.load("workspace.Gravity=60").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(q.AssemblyLinearVelocity.Y<0)").exec().unwrap();
+    }
+}
+
+#[test]
 fn damped_spring_settles_from_motion_and_wakes_for_gravity_change() {
     for gravity in [60., 61.] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());

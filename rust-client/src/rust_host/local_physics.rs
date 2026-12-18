@@ -2724,21 +2724,27 @@ fn active_mechanical_constraint_parts(
         }) {
             return None;
         }
-    } else if class == "SpringConstraint" && u0 != u1 && read_gravity(ctx, world_root_id) > 0. {
+    } else if class == "SpringConstraint" && u0 != u1 {
         let (base, part) = if u0 { (&part1, &part0) } else { (&part0, &part1) };
-        if !moving_support_load(ctx, cid, &class, base, [&att0, &att1], u0, dt, idle_support_dt)
-            && !pivot_gravity_load(ctx, cid, &class, part, [&att0, &att1], u0,
-                read_gravity(ctx, world_root_id), &mut pins.force_limited)
-        {
-            pins.record_support(ctx, cid, part);
-            return None;
+        if !moving_support_load(ctx, cid, &class, base, [&att0, &att1], u0, dt, idle_support_dt) {
+            let gravity = read_gravity(ctx, world_root_id);
+            let moving = if gravity == 0. {
+                mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
+            } else {
+                pivot_gravity_load(ctx, cid, &class, part, [&att0, &att1], u0,
+                    gravity, &mut pins.force_limited)
+            };
+            if !moving {
+                pins.record_support(ctx, cid, part);
+                return None;
+            }
         }
     } else if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0, dt, idle_support_dt))
         && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint"
                 | "UniversalConstraint" | "PrismaticConstraint" | "CylindricalConstraint"
-                | "SpringConstraint" | "RopeConstraint" | "RodConstraint" | "PlaneConstraint")
+                | "RopeConstraint" | "RodConstraint" | "PlaneConstraint")
             && {
                 let gravity = read_gravity(ctx, world_root_id);
                 let part = if u0 { &part0 } else { &part1 };
@@ -3171,8 +3177,8 @@ fn mechanical_constraint_wants_wake(
             // Keep the real free length in the force solver for external
             // loads, but only request a wake for reachable travel.
             let reachable = if limits { free_len.clamp(min_len, max_len) } else { free_len };
-            (stiffness > 0.0 && max_force > 0.0 && (dist - reachable).abs() > 1.0e-3)
-                || (limits && (dist < min_len - 1.0e-3 || dist > max_len + 1.0e-3))
+            (stiffness > 0.0 && max_force > 0.0 && (dist - reachable).abs() > SPRING_REST_DISTANCE)
+                || (limits && (dist < min_len - SPRING_REST_DISTANCE || dist > max_len + SPRING_REST_DISTANCE))
         }
         "RopeConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
@@ -3510,6 +3516,8 @@ struct MechanicalConstraintSpec {
     kind: ConstraintKind,
 }
 
+const SPRING_REST_DISTANCE: f64 = 1e-9;
+
 impl MechanicalConstraintSpec {
     // Only a stationary, centered load has no remaining swing or torque.
     fn supported_body(
@@ -3537,6 +3545,20 @@ impl MechanicalConstraintSpec {
         let (point, frame, ..) = eval_endpoint(endpoint, bodies);
         let delta = sub3(point, anchor);
         let arm = sub3(point, body.center());
+        if gravity == 0. {
+            let ConstraintKind::Spring { stiffness, damping, free_length, max_force,
+                limits_enabled, min_length, max_length } = self.kind else { return None };
+            if damping <= 0. || stiffness <= 0. || max_force <= 0. || len3(arm) > 1e-9 {
+                return None;
+            }
+            let target = if limits_enabled { free_length.clamp(min_length, max_length) } else { free_length };
+            // A spring damps only the radial component. Do not erase a
+            // slow orbit just because its distance is at equilibrium.
+            let distance = len3(delta);
+            return ((distance - target).abs() <= SPRING_REST_DISTANCE
+                && len3(cross3(delta, body.lin_vel)) <= distance * 1e-12
+                && len3(body.ang_vel) <= 1e-12).then_some(i);
+        }
         // A pivot can oppose gravity at coincidence. A guide instead
         // reacts through attachment 1, even when the rail is the moving end.
         if matches!(self.kind, ConstraintKind::Hinge(_) | ConstraintKind::Socket(_)) {
@@ -5242,15 +5264,20 @@ fn run_simulation(
         }
     }
     let mut suspended = HashMap::new();
-    if !explicit_call && gravity > 0. {
+    if !explicit_call {
         for mc in &mech_constraints {
+            if gravity == 0. && !matches!(mc.kind, ConstraintKind::Spring { .. }) { continue; }
             let Some(i) = mc.supported_body(&assemblies, gravity) else { continue };
             let body = &mut assemblies[i];
             if !body.movers.is_empty() || body.controller_driven { continue; }
             let spring = matches!(mc.kind, ConstraintKind::Spring { .. });
             // Publish a stopped load, not its last sub-threshold drift.
             if spring && !full_gravity && !body.shifted_by_contact {
-                body.lin_vel[1] = 0.;
+                if gravity == 0. {
+                    body.lin_vel = [0.; 3];
+                } else {
+                    body.lin_vel[1] = 0.;
+                }
             }
             suspended.insert(i, mc.id.as_str());
         }
