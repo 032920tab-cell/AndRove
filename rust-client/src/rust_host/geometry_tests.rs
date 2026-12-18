@@ -4399,6 +4399,39 @@ fn crossroads_mesh_snapshot(complete: bool) -> serde_json::Value {
 }
 
 #[test]
+fn welded_mesh_revisions_invalidate_the_other_members_mass_report() {
+    let frame = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    for (mode, field, report, expected, x) in [
+        (0,"PhysicalConfigData",2,56.,256./56.),
+        (2,"CollisionFidelity",2,104.,576./104.),
+        (0,"PhysicalConfigData",3,72.,9.),
+    ] {
+        let snapshot=json!({"version":1,"sequence":3,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"root","class_name":"Part","name":"root","parent":"ws","server_owned":true,
+             "property_revisions":{"AssemblyMass":report,"AssemblyCenterOfMass":report},
+             "properties":{"CFrame":frame(0),"Mass":8.,"Anchored":false,"Massless":false,
+                "Shape":{"$enum":{"type":"PartType","value":1}},"Size":{"$vector3":[2,2,2]},
+                "AssemblyMass":72.,"AssemblyCenterOfMass":{"$vector3":[9,0,0]}}},
+            {"id":"m","class_name":"MeshPart","name":"m","parent":"ws","server_owned":true,
+             "property_revisions":{(field):3,"Mass":2},
+             "properties":{"CFrame":frame(6),"Size":{"$vector3":[6,2,4]},"Mass":64.,
+                "Anchored":false,"Massless":false,"CollisionFidelity":mode,
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(3)},
+                "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}},
+            {"id":"w","class_name":"WeldConstraint","name":"w","parent":"ws","server_owned":true,
+             "properties":{"Part0":{"$ref":"root"},"Part1":{"$ref":"m"},"Enabled":true}}
+        ]});
+        let ctx: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+        let mass = super::mass_assembly_value(&ctx,"root","AssemblyMass").unwrap();
+        assert_eq!(mass,json!(expected),"{field}, report {report}");
+        let center = super::assembly_center_for_motion(&ctx,"root").unwrap();
+        assert!((center[0]-x).abs()<1e-7,"{field}: {center:?}");
+    }
+}
+
+#[test]
 fn local_mesh_uses_closed_hulls_when_mass_geometry_is_missing() {
     use super::part_mass_properties as mass;
     let config = crate::physical_config::tests::platform_hex(3);

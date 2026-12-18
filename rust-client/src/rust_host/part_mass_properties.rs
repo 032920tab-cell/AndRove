@@ -159,14 +159,19 @@ impl Observation {
         let variant = self.values[4].as_ref().and_then(Json::as_str);
         crate::rust_host::material_history::report_current(&ctx, material, variant, sequence)
     }
+    // A collision edit changes inferred mass, but not an explicit volume.
+    // Apply the same rule to a report on any member of a welded assembly.
+    fn hull_report_current(&self, sequence: u64) -> bool {
+        self.hull.as_ref().is_none_or(|h| (!h.local.contains(&true)
+            && h.revisions.iter().all(|&r| r <= sequence))
+            || self.values[1].as_ref().and_then(|s| read_size(s).ok()).and_then(|size|
+                scaled_mesh_geometry(size,self.values[7].as_ref(),self.values[8].as_ref())).is_some())
+    }
     pub(crate) fn read(&self) -> mlua::Result<f64> {
         let current_report = self.received
             && self.local & SHAPE_INPUTS == 0
             && self.revisions[0] >= *self.revisions[1..].iter().max().unwrap()
-            && self.hull.as_ref().is_none_or(|h| (!h.local.contains(&true)
-                && h.revisions.iter().all(|&r| r <= self.revisions[0]))
-                || self.values[1].as_ref().and_then(|s| read_size(s).ok()).and_then(|size|
-                    scaled_mesh_geometry(size,self.values[7].as_ref(),self.values[8].as_ref())).is_some())
+            && self.hull_report_current(self.revisions[0])
             && self.material_report_current(self.revisions[0]);
         if current_report {
             if let Some(value) = self.values[0].as_ref().filter(|v| !v.is_null()) {
@@ -316,6 +321,7 @@ pub(crate) fn assembly_inputs_current(
         .revisions
         .iter()
         .all(|revision| *revision <= sequence)
+        && observation.hull_report_current(sequence)
         && observation.material_report_current(sequence))
 }
 

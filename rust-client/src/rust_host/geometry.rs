@@ -5530,7 +5530,8 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
                 ]
                 .iter()
                 .any(|key| fields.contains_key(*key))
-                || (center && (fields.contains_key("CFrame") || fields.contains_key("UnscaledCofm")))
+                || (center && ["CFrame", "UnscaledCofm", "PhysicalConfigData", "CollisionFidelity"]
+                    .iter().any(|key| fields.contains_key(*key)))
             })
     }) {
         return true;
