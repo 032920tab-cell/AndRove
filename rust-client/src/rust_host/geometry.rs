@@ -3900,6 +3900,50 @@ fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: 
     Collider::from_half(ShapeKind::of("Part", Some(shape)), center, rotation, half, false).contains(origin)
 }
 
+/// Split horizontal ladder scans at nearby part boundaries. The caller's
+/// regular grid still samples curved surfaces and gaps inside mesh bounds.
+pub(crate) fn ladder_cuts(
+    ctx: &WorldRef, origin: [f64; 3], dir: [f64; 3], reach: f64, height: f64,
+    moving: Option<(&SensorScene<'_>, usize)>, cuts: &mut [f64],
+) -> usize {
+    if dir[1].abs() > 1e-7 { return 0; }
+    let world = ctx.borrow();
+    RayCache::refresh(&world);
+    let mut bounds = WorldAabb::from_ray(origin, dir, reach);
+    bounds.high[1] += height;
+    let window = RayCache::select_window(&world, bounds, false);
+    let cache = world.ray_cache.borrow();
+    let mut n = 0;
+    let mut add = |pos: [f64;3], ext: [f64;3]| {
+        if !bounds.overlaps_center_extents(pos, ext) { return true; }
+        for y in [pos[1]-ext[1], pos[1]+ext[1]] {
+            if y <= origin[1] || y >= origin[1]+height { continue; }
+            if n == cuts.len() { return false; }
+            cuts[n] = y;
+            n += 1;
+        }
+        true
+    };
+    if let Some((scene, owner)) = moving {
+        for pose in &scene.poses {
+            if pose.owner == owner { continue; }
+            let Some(i) = cache.find(pose.id) else { continue };
+            let row = &cache.parts[i];
+            if row.flags & PREP_POSE != 0
+                && !add(pose.pos, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false)) {
+                return n;
+            }
+        }
+    }
+    for row in cache.candidates(window) {
+        if row.flags & PREP_POSE == 0 || moving.is_some_and(|(s,_)| s.displaced.contains(row.id.as_ref())) {
+            continue;
+        }
+        if !add(row.pos, row.ext) { break; }
+    }
+    n
+}
+
 /// Share the compiled filter and geometry budget across a sensor's full
 /// footprint or vertical ladder scan.
 pub(crate) fn sensor_rays<'a>(

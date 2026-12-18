@@ -261,15 +261,25 @@ pub(super) fn probe_at(
             return Ok(None);
         }
         let count = (height / 0.25).ceil().clamp(1., 64.) as usize;
+        let base = p[1] - offset;
+        let mut cuts = [0.; 129];
+        for (i, y) in cuts[..=count].iter_mut().enumerate() {
+            *y = base + height * i as f64 / count as f64;
+        }
+        let extra = geometry::ladder_cuts(ctx, [p[0],base,p[2]], dir, reach, height,
+            moving, &mut cuts[count+1..]);
+        let cuts = &mut cuts[..=count+extra];
+        if extra > 0 { cuts.sort_unstable_by(f64::total_cmp); }
         let mut first = None;
-        let spacing = height / count as f64;
-        let mut missed = 0usize;
-        for i in 0..count {
-            let y = p[1] - offset + height * (i as f64 + 0.5) / count as f64;
+        let mut gap = 0.;
+        for pair in cuts.windows(2) {
+            let spacing = pair[1] - pair[0];
+            if spacing <= 1e-9 { continue; }
+            let y = pair[0] + spacing * 0.5;
             let Some(hit) = cast([p[0], y, p[2]], dir, false)?.filter(|(h, _)| h.normal[1].abs() < 0.5)
             else {
                 if first.is_some() {
-                    missed += 1;
+                    gap += spacing;
                 }
                 continue;
             };
@@ -278,14 +288,13 @@ pub(super) fn probe_at(
             }
             // Offset moves the search window. Rung gaps are distances in
             // studs, just as in humanoid motion and climb pathfinding.
-            let gap = missed as f64 * spacing;
             if gap > LADDER_MIN_GAP && gap <= LADDER_MAX_GAP + 1e-9 {
                 return Ok(first);
             }
             if first.is_none() || gap > LADDER_MIN_GAP {
                 first = Some(hit);
             }
-            missed = 0;
+            gap = 0.;
         }
         return Ok(None);
     }
@@ -573,6 +582,39 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn ladder_sensor_resolves_thin_rungs_and_exact_gaps() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local function part(y,z)
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.Size,p.Position=true,v(4,.0625,.5),v(0,y,z)
+                return p
+            end
+            local root,lo,hi=part(20,0),part(21,-2),part(22,-2)
+            local s=Instance.new("ControllerPartSensor",root)
+            s.LadderSearchOffset,s.SearchDistance=0,4
+            for _,mode in {Enum.SensorMode.Ladder, Enum.SensorMode.ClassicLadder} do
+                s.SensorMode=mode
+                for _,height in {6,64} do
+                    s.LadderSearchHeight=height
+                    for _,gap in {.25,.3125,1,2,2.0625} do
+                        hi.Position=v(0,21.0625+gap,-2)
+                        local expected=if gap>.3 and gap<=2 then lo else nil
+                        assert(s.SensedPart==expected,"gap "..gap.." height "..height)
+                    end
+                end
+            end
+            hi.Position=v(0,22,-2)
+            local wall=part(22,-1)
+            wall.Size=v(4,6,.5)
+            assert(not s.SensedPart,"saw ladder through wall")
+            wall.CanCollide=false
+            assert(s.SensedPart==lo)
+        "#).exec().unwrap();
     }
 
     #[test]
