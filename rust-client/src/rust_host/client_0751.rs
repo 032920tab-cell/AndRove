@@ -65,7 +65,6 @@ struct ScreenshotRequest {
 struct Follower {
     factory_created: bool,
     agent: AgentParameters,
-    allowed: BTreeSet<String>,
     destination: Option<[f64; 3]>,
     arrival_radius: f64,
     root_height: f64,
@@ -84,7 +83,6 @@ impl Default for Follower {
         Self {
             agent: AgentParameters::default(),
             factory_created: false,
-            allowed: BTreeSet::new(),
             destination: None,
             arrival_radius: 0.0,
             root_height: 0.,
@@ -760,8 +758,7 @@ fn follower_allow_all(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlu
     let state = state(lua);
     let mut state = state.borrow_mut();
     let follower = live_follower(&mut state, ctx, id)?;
-    follower.allowed = ["Walk", "Jump", "Climb", "Swim"].into_iter().map(str::to_owned).collect();
-    pathfinding::navigation_allowed(&mut follower.agent, &follower.allowed);
+    pathfinding::navigation_allowed(&mut follower.agent, None);
     follower.checked = None;
     Ok(MultiValue::new())
 }
@@ -790,9 +787,8 @@ fn follower_set_allowed(
     let state = state(lua);
     let mut state = state.borrow_mut();
     let follower = live_follower(&mut state, ctx, id)?;
-    pathfinding::navigation_allowed(&mut follower.agent, &allowed);
+    pathfinding::navigation_allowed(&mut follower.agent, Some(allowed));
     follower.checked = None;
-    follower.allowed = allowed;
     Ok(MultiValue::new())
 }
 
@@ -2769,6 +2765,54 @@ mod tests {
             expect("Waiting")
             f.AutoGenerateNavigation = true
             expect("TraversingPath")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_links_respect_direction_permissions_and_live_edits() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function stop(y)
+                local part = Instance.new("Part", workspace)
+                part.Anchored = true
+                part.Size, part.Position = Vector3.new(20,2,20), Vector3.new(0,y-1,0)
+                local a = Instance.new("Attachment", part)
+                a.Position = Vector3.yAxis
+                return a
+            end
+            local a,b = stop(0),stop(64)
+            local link = Instance.new("NavigationLink", workspace)
+            link.StartAttachment, link.EndAttachment = a,b
+            link.TraversalType, link.Label, link.Bidirectional = "Elevator", "North", false
+            local p,q = a.WorldPosition,b.WorldPosition
+            local route = nav:FindPathAsync(p,q)
+            assert(route.status == Enum.PathStatus.Success, route.status.Name)
+            assert(route.waypoints[1].action == Enum.PathWaypointAction.Custom)
+            assert(route.waypoints[1].label == "North")
+            assert(nav:FindPathAsync(q,p).status == Enum.PathStatus.NoPath)
+            local allowed, blocked = nav:CreatePathFollower(), nav:CreatePathFollower()
+            allowed:SetDestination(q)
+            blocked:SetDestination(q)
+            allowed:SetAllowedTraversalTypes({"Walk","Elevator"})
+            blocked:SetAllowedTraversalTypes({"Walk","North"})
+            allowed:Update(p)
+            blocked:Update(p)
+            assert(allowed:GetNextPosition() and blocked.Status.Name == "Failed")
+            link.TraversalType = "Cable"
+            allowed:Update(p)
+            assert(allowed.Status.Name == "Failed")
+            allowed:AllowAllTraversalTypes()
+            allowed:Update(p)
+            assert(allowed:EnterLink())
+            allowed:ExitLink()
+            allowed:SetCosts({North=math.huge})
+            allowed:Update(p)
+            assert(allowed.Status.Name == "Failed")
+            link.Bidirectional = true
+            assert(nav:FindPathAsync(q,p).status == Enum.PathStatus.Success)
+            link.EndAttachment = nil
+            assert(nav:FindPathAsync(q,p).status == Enum.PathStatus.NoPath)
         "#).exec().unwrap();
     }
 

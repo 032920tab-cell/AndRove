@@ -449,10 +449,13 @@ impl RigFilter {
         else { return Self::default() };
         let mut filter = Self { roots: character_roots(world,&workspace), ..Self::default() };
         if filter.roots.is_empty() { return filter; }
-        for link in world.nodes.class_ids_unordered(&["PathfindingLink"]) {
+        for link in world.nodes.class_ids_unordered(&["PathfindingLink", "NavigationLink"]) {
             if !world.nodes.is_live(&link) { continue; }
-            for key in ["Attachment0","Attachment1"] {
-                let Some(mut id) = read_prop_non_materializing(world,&link,"PathfindingLink",key)
+            let Some(class) = world.nodes.class_name(&link) else { continue };
+            let keys = if class == "NavigationLink" { ["StartAttachment","EndAttachment"] }
+                else { ["Attachment0","Attachment1"] };
+            for key in keys {
+                let Some(mut id) = read_prop_non_materializing(world,&link,class,key)
                     .and_then(|v| world::ref_id(&v)) else { continue };
                 for _ in 0..4096 {
                     if id == workspace || filter.endpoints.contains(&id) { break; }
@@ -533,7 +536,7 @@ impl Monitor {
         let nodes = &world.nodes;
         let relevant = |id: &str| nodes.class_name(id).is_none_or(|class| {
             matches!(class, "Workspace" | "WorldModel" | "Terrain" | "Humanoid"
-                | "PathfindingLink" | "PathfindingModifier")
+                | "PathfindingLink" | "NavigationLink" | "PathfindingModifier")
                 || world::class_is_a_pub(class,"BasePart")
                 || world::class_is_a_pub(class,"Attachment")
         });
@@ -575,7 +578,7 @@ impl Monitor {
                     // in the same batch. Never retain stale endpoint ancestry.
                     if dirty && (reset_rigs || self.rigs.is_none()) { return; }
                     let class = nodes.class_name(id);
-                    if class == Some("PathfindingLink") {
+                    if matches!(class, Some("PathfindingLink" | "NavigationLink")) {
                         reset_rigs = true;
                     }
                     if dirty {
@@ -596,7 +599,7 @@ impl Monitor {
                     }
                     dirty = match class {
                         None
-                        | Some("Terrain" | "PathfindingLink" | "PathfindingModifier" | "Model") => {
+                        | Some("Terrain" | "PathfindingLink" | "NavigationLink" | "PathfindingModifier" | "Model") => {
                             true
                         }
                         Some(class) => {

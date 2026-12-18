@@ -57,10 +57,18 @@ pub(super) fn anchors(
                 .all(|i| p[i] >= bounds.low[i] && p[i] <= bounds.high[i])
                 .then_some(p)
         };
-        let Some(a) = anchor("Attachment0") else {
+        let modern = world.nodes.class_name(id) == Some("NavigationLink");
+        if modern {
+            let kind = prop("TraversalType");
+            let kind = kind.as_ref().and_then(Json::as_str).unwrap_or("Jump");
+            if params.traversal_types.as_ref().is_some_and(|set| !set.contains(kind))
+                || (kind == "Jump" && !params.can_jump) || (kind == "Climb" && !params.can_climb)
+            { continue; }
+        }
+        let Some(a) = anchor(if modern { "StartAttachment" } else { "Attachment0" }) else {
             continue;
         };
-        let Some(b) = anchor("Attachment1") else {
+        let Some(b) = anchor(if modern { "EndAttachment" } else { "Attachment1" }) else {
             continue;
         };
         let label = bounded_label(prop("Label"));
@@ -68,7 +76,7 @@ pub(super) fn anchors(
         if a == b || !cost.is_finite() {
             continue;
         }
-        let both = prop("IsBidirectional")
+        let both = prop(if modern { "Bidirectional" } else { "IsBidirectional" })
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         result.push(Anchors {

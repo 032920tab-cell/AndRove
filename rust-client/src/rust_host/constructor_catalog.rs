@@ -45,6 +45,17 @@ impl Catalog {
 }
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 pub(super) fn class(name: &str) -> Option<&'static Value> {
+    // The 751 reflection schema adds NavigationLink after the pinned catalog.
+    if name == "NavigationLink" {
+        static LINK: OnceLock<Value> = OnceLock::new();
+        return Some(LINK.get_or_init(|| serde_json::json!({
+            "name":"NavigationLink", "creatable":true, "properties":{
+                "Archivable":{"value":true}, "Bidirectional":{"value":true},
+                "StartAttachment":{"value":null}, "EndAttachment":{"value":null},
+                "Label":{"value":"Jump"}, "TraversalType":{"value":"Jump"}
+            }
+        })));
+    }
     CATALOG
         .get_or_init(|| Catalog::new(include_str!("../../../runtime/class-constructors-745.json")))
         .get(name)

@@ -113,6 +113,8 @@ pub(crate) struct AgentParameters {
     pub(super) height: f64,
     can_jump: bool,
     can_climb: bool,
+    navigation_links: bool,
+    traversal_types: Option<Rc<BTreeSet<String>>>,
     waypoint_spacing: f64,
     costs: HashMap<String, f64>,
 }
@@ -124,6 +126,8 @@ impl Default for AgentParameters {
             height: 5.0,
             can_jump: true,
             can_climb: false,
+            navigation_links: false,
+            traversal_types: None,
             waypoint_spacing: 4.0,
             costs: HashMap::new(),
         }
@@ -1909,12 +1913,14 @@ impl NavWorld {
         let mut part_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut model_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut link_ids = Vec::new();
-        let modifiers = world.nodes.class_ids_any(&["PathfindingModifier", "PathfindingLink"]);
+        let modifiers = world.nodes.class_ids_any(if params.navigation_links {
+            &["PathfindingModifier", "PathfindingLink", "NavigationLink"]
+        } else { &["PathfindingModifier", "PathfindingLink"] });
         for mod_id in modifiers.iter().map(String::as_str) {
             if !in_workspace_root(&world, mod_id, &workspace_id, &mut ws_memo) {
                 continue;
             }
-            if world.nodes.class_name(mod_id) == Some("PathfindingLink") {
+            if matches!(world.nodes.class_name(mod_id), Some("PathfindingLink" | "NavigationLink")) {
                 link_ids.push(mod_id);
                 continue;
             }
@@ -3262,7 +3268,9 @@ pub(crate) struct NavigationWaypoint {
 }
 
 pub(crate) fn navigation_parameters(options: Option<Value>) -> mlua::Result<AgentParameters> {
-    parse_agent_parameters(options)
+    let mut params = parse_agent_parameters(options)?;
+    params.navigation_links = true;
+    Ok(params)
 }
 
 pub(crate) fn parse_navigation_costs(costs_table: &Table) -> mlua::Result<HashMap<String, f64>> {
@@ -3301,9 +3309,11 @@ pub(crate) fn navigation_costs(params: &mut AgentParameters, costs: HashMap<Stri
     true
 }
 
-pub(crate) fn navigation_allowed(params: &mut AgentParameters, allowed: &BTreeSet<String>) {
-    params.can_jump = allowed.contains("Jump");
-    params.can_climb = allowed.contains("Climb");
+pub(crate) fn navigation_allowed(params: &mut AgentParameters, allowed: Option<BTreeSet<String>>) {
+    params.navigation_links = true;
+    params.can_jump = allowed.as_ref().is_none_or(|set| set.contains("Jump"));
+    params.can_climb = allowed.as_ref().is_none_or(|set| set.contains("Climb"));
+    params.traversal_types = allowed.map(Rc::new);
 }
 
 pub(crate) fn navigation_compute(
