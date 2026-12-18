@@ -5619,6 +5619,57 @@ fn disabling_reaction_hides_only_the_second_body_load() {
 }
 
 #[test]
+fn received_attachment_ancestry_round_trip_invalidates_only_changed_owners() {
+    let (lua, ctx, _) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        p=Instance.new("Part",workspace)
+        q=Instance.new("Part",workspace)
+        p.Position=Vector3.new(0,50,0)
+        q.Position=Vector3.new(30,50,0)
+        base=Instance.new("Attachment",p)
+        other=Instance.new("Attachment",p)
+        tip=Instance.new("Attachment",base)
+        f=Instance.new("VectorForce",p)
+        f.RelativeTo=Enum.ActuatorRelativeTo.World
+        f.Attachment0=tip
+        f.Force=Vector3.xAxis*8
+        workspace:StepPhysics(1/60)
+        assert(f:GetDebugAppliedForce(0).X==8)
+    "#).exec().unwrap();
+    let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+    let reparent = |node: &str,away: &str,back: &str| {
+        let start = ctx.borrow().sequence;
+        world::apply_delta_with_lua(&lua,&ctx,&json!({
+            "version":1,"delta":true,"sequence":start+2,"actions":[
+                {"kind":"set","id":id(node),"sequence":start+1,"fields":{"Parent":{"$ref":id(away)}}},
+                {"kind":"set_property","id":id(node),"sequence":start+2,"property":"Parent","value":{"$ref":id(back)}}
+            ]
+        }),None).unwrap();
+    };
+    reparent("tip","other","base");
+    lua.load("assert(f:GetDebugAppliedForce(0).X==8,'same owner')").exec().unwrap();
+    // The intermediate mount itself changes owners while the socket is
+    // riding it. Neither final parent alone reveals this displacement.
+    let start = ctx.borrow().sequence;
+    world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":start+4,"actions":[
+            {"kind":"set","id":id("tip"),"sequence":start+1,"fields":{"Parent":id("other")}},
+            {"kind":"set","id":id("other"),"sequence":start+2,"fields":{"Parent":id("q")}},
+            {"kind":"set","id":id("other"),"sequence":start+3,"fields":{"Parent":id("p")}},
+            {"kind":"set","id":id("tip"),"sequence":start+4,"fields":{"Parent":id("base")}}
+        ]
+    }),None).unwrap();
+    lua.load("assert(f:GetDebugAppliedForce(0)==Vector3.zero,'temporary mount')").exec().unwrap();
+    lua.load("workspace:StepPhysics(1/60); assert(f:GetDebugAppliedForce(0).X==8)").exec().unwrap();
+    reparent("base","q","p");
+    lua.load("assert(f:GetDebugAppliedForce(0)==Vector3.zero,'stale nested load')").exec().unwrap();
+    lua.load("workspace:StepPhysics(1/60); assert(f:GetDebugAppliedForce(0).X==8)").exec().unwrap();
+    reparent("tip","q","base");
+    lua.load("assert(f:GetDebugAppliedForce(0)==Vector3.zero,'stale direct load')").exec().unwrap();
+}
+
+#[test]
 fn received_socket_round_trip_retires_only_displaced_loads() {
     let (lua, ctx, _) = tests::setup_world(Vec::new());
     lua.load(r#"

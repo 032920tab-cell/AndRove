@@ -176,13 +176,78 @@ pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsSta
     state.load_topology = Some(topology);
 }
 
+// Walk back through only the edits on this socket's ancestry. At each
+// change, resolve the owner again: a moved folder or bone can switch parts
+// without either the constraint or its immediate socket changing.
+fn kept_owner(
+    w: &world::World,
+    edits: &HashMap<&str, Vec<(usize, Option<&str>)>>,
+    socket: &str,
+    owner: &str,
+) -> bool {
+    let mut before = usize::MAX;
+    loop {
+        let mut current = std::borrow::Cow::Borrowed(socket);
+        let mut latest = None;
+        let mut found = false;
+        for _ in 0..w.nodes.len().min(100_000) {
+            if current == owner {
+                found = true;
+                break;
+            }
+            let Some(class) = w.nodes.live_class_name(&current) else { return false };
+            if joint_graph::attachment_boundary(class) { return false; }
+            let parent = if let Some(history) = edits.get(current.as_ref()) {
+                let split = history.partition_point(|(index, _)| *index < before);
+                if split > 0 {
+                    latest = latest.max(Some(history[split - 1].0));
+                }
+                history.get(split).map(|(_, old)| *old)
+            } else { None };
+            current = match parent {
+                Some(Some(id)) => std::borrow::Cow::Borrowed(id),
+                Some(None) => return false,
+                None => match w.nodes.live_parent_str(&current) {
+                    Some(id) => id,
+                    _ => return false,
+                },
+            };
+        }
+        if !found { return false; }
+        let Some(index) = latest else { return true };
+        before = index;
+    }
+}
+
 // Replay binding edits only after commit. Comparing the final graph alone
 // misses a detach/rebind or disable/enable pair in the same receipt.
-pub(crate) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, actions: &[Json], previous: u64) {
+pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, actions: &[Json], previous: u64,
+    hierarchy: &crate::rust_host::hierarchy_events::Receipt) {
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
     if (st.loads.is_empty() && st.positions.is_empty()) || st.world_uid != ctx.borrow().uid { return; }
     let w = ctx.borrow();
+    if !st.loads.is_empty() {
+        let mut edits = HashMap::<_, Vec<_>>::new();
+        for (index, id, old) in hierarchy.parent_edits() {
+            // Moving the owning part itself never changes the socket's owner.
+            if matches!(actions[index]["kind"].as_str(), Some("set" | "set_property"))
+                && !w.nodes.class_name(id).is_some_and(joint_graph::attachment_boundary)
+            {
+                edits.entry(id).or_default().push((index, old));
+            }
+        }
+        if !edits.is_empty() {
+            for history in edits.values_mut() {
+                history.sort_unstable_by_key(|entry| entry.0);
+            }
+            st.loads.retain(|_, reading| {
+                reading.sockets.iter().zip([Some(&reading.first), reading.second.as_ref()])
+                    .all(|(socket, part)| socket.as_ref().zip(part)
+                        .is_none_or(|(socket, part)| kept_owner(&w, &edits, socket, part)))
+            });
+        }
+    }
     for row in actions {
         if st.loads.is_empty() && st.positions.is_empty() { break; }
         let Some(id) = row["id"].as_str() else { continue };

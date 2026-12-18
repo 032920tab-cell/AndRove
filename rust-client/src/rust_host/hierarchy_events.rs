@@ -22,6 +22,12 @@ fn listens(observed: &Observed, event: &str, id: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Receipt(HashMap<usize, Vec<Change>>);
 impl Receipt {
+    pub(super) fn parent_edits(&self) -> impl Iterator<Item = (usize, &str, Option<&str>)> {
+        self.0.iter().flat_map(|(&index, changes)| changes.iter()
+            .filter(|change| change.old != change.new)
+            .map(move |change| (index, change.id.as_str(), change.old.as_deref())))
+    }
+
     pub(super) fn removed(&self, index: usize) -> impl Iterator<Item = &str> {
         self.0.get(&index).into_iter().flatten()
             .filter(|change| change.destroy).map(|change| change.id.as_str())
