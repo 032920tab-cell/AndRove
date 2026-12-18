@@ -437,51 +437,34 @@ fn set_humanoid_health(
 }
 
 fn protected(ctx: &WorldRef, id: &str) -> bool {
-    let root = world::get_property(ctx, id, "RootPart")
-        .ok()
-        .as_ref()
-        .and_then(reference);
-    let owner = ctx.borrow().nodes.live_parent(id);
-    let root = root.or_else(|| {
-        owner.as_ref().and_then(|owner| {
-            world::children(ctx, owner).into_iter().find(|part| {
-                world::is_a(ctx, part, "BasePart")
-                    && world::get_property(ctx, part, "Name")
-                        .ok()
-                        .is_some_and(|name| name == "HumanoidRootPart")
-            })
-        })
-    });
     let world = ctx.borrow();
+    let fields = world.nodes.class_ids("ForceField");
+    if fields.is_empty() {
+        return false;
+    }
+    let owner = world.nodes.live_parent(id);
     let mut parents = HashSet::new();
-    if let Some(root) = root {
-        parents.insert(root);
-    }
-    // A sibling force field always protects; ancestor fields exclude Workspace.
-    if let Some(owner) = &owner {
-        parents.insert(owner.clone());
-    }
-    let mut cursor = owner;
-    let mut seen = HashSet::new();
-    while let Some(id) = cursor {
-        if !seen.insert(id.clone()) {
+    let mut cursor = owner.as_deref().map(str::to_owned);
+    while let Some(node) = cursor {
+        if world.nodes.class_name(&node) == Some("Workspace") {
             break;
         }
-        if world.nodes.class_name(&id) != Some("Workspace") {
-            parents.insert(id.clone());
+        cursor = world.nodes.live_parent(&node);
+        if !parents.insert(node) {
+            break;
         }
-        cursor = world.nodes.live_parent(&id);
     }
-    // Cached ForceField IDs instead of walking every instance per damage or
-    // received Health change.
-    let protected = world.nodes.class_ids("ForceField").iter().any(|key| {
-        world.nodes.is_live(key)
-            && world
-                .nodes
-                .live_parent(key)
-                .is_some_and(|parent| parents.contains(&parent))
-    });
-    protected
+    // RootPart already resolves the character's named child. A second search
+    // by name could select a different instance when names collide.
+    let root = std::cell::OnceCell::new();
+    fields.iter().any(|field| {
+        let Some(parent) = world.nodes.live_parent_str(field) else { return false };
+        owner.as_deref() == Some(parent.as_ref())
+            || parents.contains(parent.as_ref())
+            || root.get_or_init(|| {
+                world::get_property(ctx, id, "RootPart").ok().as_ref().and_then(reference)
+            }).as_deref() == Some(parent.as_ref())
+    })
 }
 fn take_damage(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !world::is_a(ctx, id, "Humanoid") || !ctx.borrow().nodes.is_live(id) {
@@ -699,6 +682,45 @@ mod tests {
             let result = prepare(&ctx, &rows, previous, &early, &hierarchy);
             assert_eq!(result.0, HashMap::from([(3, ("hum".into(), 0., true))]), "split {split}");
         }
+    }
+
+    #[test]
+    fn damage_uses_the_resolved_root_and_current_forcefield_parent() {
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+            "version":1,"sequence":0,"services":{"Workspace":"ws"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}
+            ]
+        }), None).unwrap()));
+        let lua = Lua::new();
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            local folder = Instance.new("Folder", workspace)
+            local model = Instance.new("Model", folder)
+            local h = Instance.new("Humanoid", model)
+            local blocker = Instance.new("Folder", model)
+            blocker.Name = "HumanoidRootPart"
+            local part = Instance.new("Part", model)
+            part.Name = blocker.Name
+            local field = Instance.new("ForceField", part)
+            local function damage(expected)
+                h:TakeDamage(10)
+                assert(h.Health == expected, tostring(h.Health))
+            end
+            assert(h.RootPart == nil)
+            damage(90)
+            blocker:Destroy()
+            assert(h.RootPart == part)
+            damage(90)
+            field.Parent = workspace
+            damage(80)
+            field.Parent = folder
+            damage(80)
+            field.Parent = model
+            damage(80)
+            field:Destroy()
+            damage(70)
+        "#).exec().unwrap();
     }
 
     #[test]
