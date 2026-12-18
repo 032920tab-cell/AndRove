@@ -31,6 +31,40 @@ pub(super) struct System {
     motion: Vec<Motion>,
 }
 
+// A positive minimum excludes a sphere in relative space. Both ends of
+// a step can be outside even when the path passes through the sphere.
+pub(super) fn compression(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
+) -> Option<rod::Impact> {
+    let ConstraintKind::Spring { min_length, .. } = mc.kind else { return None };
+    let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    let delta = sub3(q, p);
+    let speed = sub3(u, v);
+    let approach = -dot3(delta, speed);
+    if approach <= 0. { return None; }
+    let radius2 = min_length * min_length;
+    let gap = dot3(delta, delta) - radius2;
+    if gap < 0. || gap > 2. * approach * h { return None; }
+    // Cross product form avoids subtracting nearly equal large terms
+    // on head-on approaches to a very small minimum length.
+    let moment = cross3(delta, speed);
+    let disc = radius2 * dot3(speed, speed) - dot3(moment, moment);
+    if disc <= 0. { return None; }
+    let root = disc.sqrt();
+    let time = gap / (approach + root);
+    if time > h { return None; }
+    // Reconstruct the hit point from its transverse and axial components
+    // so subtracting the full travel cannot erase a tiny radius.
+    let normal = scale3(sub3(cross3(speed, moment), scale3(speed, root)),
+        1. / (dot3(speed, speed) * min_length));
+    let change = scale3(normal, root / min_length);
+    Some(rod::Impact {
+        end: add3(delta, scale3(speed, h)), speed, change,
+        shift: scale3(change, h - time),
+    })
+}
+
 impl System {
     pub(super) fn prepare(joints: &[MechanicalConstraintSpec], count: usize) -> Self {
         let active = |mc: &MechanicalConstraintSpec| match mc.kind {

@@ -12059,6 +12059,40 @@ fn tiny_spring_coincident_damping_follows_relative_motion() {
 }
 
 #[test]
+fn spring_compression_stop_catches_crossings_and_preserves_tangent() {
+    run(r#"
+        local q,b=body(2)
+        local s=Instance.new("SpringConstraint",q)
+        s.Attachment0,s.Attachment1=a,b
+        s.Stiffness,s.Damping=0,0
+        s.LimitsEnabled,s.MaxLength,s.MinLength=true,10,1
+        p.Anchored=true
+        q.AssemblyLinearVelocity=v(-240,0,0)
+        step()
+        near(q.Position-p.Position,v(1,0,0),"cannot swap sides")
+        near(q.AssemblyLinearVelocity,Vector3.zero,"compression")
+        q.Position=p.Position+v(2,-.5,0)
+        q.AssemblyLinearVelocity=v(-120,60,0)
+        step()
+        near(q.Position-p.Position,v(1,.5,0),"remaining drift")
+        near(q.AssemblyLinearVelocity,v(0,60,0),"tangent")
+        q.Position=p.Position+v(2,1,0)
+        q.AssemblyLinearVelocity=v(-240,0,0)
+        step()
+        near(q.Position-p.Position,v(-2,1,0),"grazing contact")
+        p.Anchored=false
+        s.Attachment0,s.Attachment1=b,a
+        q.Position=p.Position+v(2,0,0)
+        p.AssemblyLinearVelocity=v(90,0,0)
+        q.AssemblyLinearVelocity=v(-150,0,0)
+        step()
+        near(q.Position-p.Position,v(1,0,0),"two free ends")
+        near(p.AssemblyLinearVelocity,v(-30,0,0))
+        near(q.AssemblyLinearVelocity,v(-30,0,0))
+    "#);
+}
+
+#[test]
 fn tiny_spring_minimum_length_separates_along_displacement() {
     run(r#"
         p.Anchored=true
