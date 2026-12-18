@@ -393,22 +393,15 @@ struct DataModelRuntimeState {
 type DataModelRuntimeStates =
     Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, DataModelRuntimeState)>>>;
 
-#[derive(Clone)]
-struct PhysicsCollisionGroupRow {
-    id: u8,
-    mask: u32,
-    name: String,
-}
+use super::geometry::GroupRow as PhysicsCollisionGroupRow;
 
 struct PhysicsServiceState {
-    initialized: bool,
     rows: Vec<PhysicsCollisionGroupRow>,
 }
 
 impl Default for PhysicsServiceState {
     fn default() -> Self {
         Self {
-            initialized: false,
             rows: vec![PhysicsCollisionGroupRow {
                 id: 0,
                 mask: u32::MAX,
@@ -8868,140 +8861,24 @@ fn avatar_editor_service_method(
     }
 }
 
-fn parse_legacy_collision_groups(raw: &str) -> Option<Vec<PhysicsCollisionGroupRow>> {
-    if raw.is_empty() {
-        return Some(vec![PhysicsCollisionGroupRow {
-            id: 0,
-            mask: u32::MAX,
-            name: "Default".into(),
-        }]);
-    }
-    let mut rows = Vec::new();
-    let mut seen_ids = 0u32;
-    let mut seen_names = HashSet::new();
-    for entry in raw.split('\\') {
-        let mut parts = entry.split('^');
-        let name = parts.next()?;
-        let id = parts.next()?.parse::<u8>().ok()?;
-        let mask = parts.next()?.parse::<i64>().ok()?;
-        if parts.next().is_some()
-            || id >= 32
-            || mask < (i32::MIN as i64)
-            || mask > (u32::MAX as i64)
-            || (seen_ids & (1u32 << id)) != 0
-            || !seen_names.insert(name.to_owned())
-            || (id == 0) != (name == "Default")
-        {
-            return None;
-        }
-        seen_ids |= 1u32 << id;
-        rows.push(PhysicsCollisionGroupRow {
-            id,
-            mask: mask as u32,
-            name: name.to_owned(),
-        });
-    }
-    if (seen_ids & 1) == 0 {
-        return None;
-    }
-    rows.sort_by_key(|r| r.id);
-    Some(rows)
-}
-
-fn parse_binary_collision_group_data(bytes: &[u8]) -> Option<Vec<PhysicsCollisionGroupRow>> {
-    fn next_u8(bytes: &[u8], pos: &mut usize) -> Option<u8> {
-        let b = *bytes.get(*pos)?;
-        *pos += 1;
-        Some(b)
-    }
-    if bytes.is_empty() {
-        return Some(vec![PhysicsCollisionGroupRow {
-            id: 0,
-            mask: u32::MAX,
-            name: "Default".into(),
-        }]);
-    }
-    let mut p = 0usize;
-    if next_u8(bytes, &mut p)? != 1 {
-        return None;
-    }
-    let count = next_u8(bytes, &mut p)? as usize;
-    if count == 0 || count > MAX_COLLISION_GROUPS {
-        return None;
-    }
-    let mut rows = Vec::with_capacity(count);
-    let mut seen_ids = 0u32;
-    let mut seen_names = HashSet::with_capacity(count);
-    for _ in 0..count {
-        let id = next_u8(bytes, &mut p)?;
-        if next_u8(bytes, &mut p)? != 4 {
-            return None;
-        }
-        let mut mask = 0u32;
-        for shift in (0..32).step_by(8) {
-            mask |= (next_u8(bytes, &mut p)? as u32) << shift;
-        }
-        let len = next_u8(bytes, &mut p)? as usize;
-        let end = p.checked_add(len)?;
-        let name = std::str::from_utf8(bytes.get(p..end)?).ok()?.to_owned();
-        p = end;
-        if id >= 32
-            || (seen_ids & (1u32 << id)) != 0
-            || !seen_names.insert(name.clone())
-            || (id == 0) != (name == "Default")
-        {
-            return None;
-        }
-        seen_ids |= 1u32 << id;
-        rows.push(PhysicsCollisionGroupRow { id, mask, name });
-    }
-    if p != bytes.len() || (seen_ids & 1) == 0 {
-        return None;
-    }
-    rows.sort_by_key(|r| r.id);
-    Some(rows)
-}
-
-fn load_workspace_collision_groups(ctx: &WorldRef) -> Option<Vec<PhysicsCollisionGroupRow>> {
+fn load_workspace_collision_groups(ctx: &WorldRef) -> Option<Rc<super::geometry::GroupTable>> {
     let world = ctx.borrow();
-    let ws_id = world
-        .services
-        .get("Workspace")
-        .cloned()
+    let ws_id = world.services.get("Workspace").cloned()
         .or_else(|| world.nodes.first_live_id_of_class("Workspace"))?;
-    if let Ok(raw_data) = world::get_property_from_world(&world, &ws_id, "CollisionGroupData") {
-        if let Some(s) = raw_data.as_str() {
-            if s.len() <= 4096 {
-                return parse_binary_collision_group_data(s.as_bytes());
-            }
-        } else if let Some(hex) = raw_data.get("$bytes_hex").and_then(Json::as_str) {
-            if hex.len() % 2 == 0 && hex.len() <= 8192 {
-                let decoded: Option<Vec<u8>> = hex
-                    .as_bytes()
-                    .chunks_exact(2)
-                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-                    .collect();
-                if let Some(bytes) = decoded {
-                    return parse_binary_collision_group_data(&bytes);
-                }
-            }
-        }
-    }
-    if let Ok(Json::String(legacy)) =
-        world::get_property_from_world(&world, &ws_id, "CollisionGroups")
-    {
-        return parse_legacy_collision_groups(&legacy);
-    }
-    None
+    super::geometry::query_groups(&world, &ws_id).ok()
 }
 
 /// Workspace's collision groups in the binary form a place file stores
 /// (`CollisionGroupData`): version 1, a count, then per group its id, mask width 4, the
 /// mask (little-endian) and its length-prefixed name. Only Default when none are known.
 pub(super) fn collision_group_data(ctx: &WorldRef) -> Vec<u8> {
-    let rows = load_workspace_collision_groups(ctx).unwrap_or_else(|| {
-        vec![PhysicsCollisionGroupRow { id: 0, mask: u32::MAX, name: "Default".into() }]
-    });
+    match load_workspace_collision_groups(ctx) {
+        Some(table) => encode_group_rows(&table.rows),
+        None => encode_group_rows(&PhysicsServiceState::default().rows),
+    }
+}
+
+fn encode_group_rows(rows: &[PhysicsCollisionGroupRow]) -> Vec<u8> {
     let mut out = vec![1, rows.len() as u8];
     for row in rows {
         out.extend_from_slice(&[row.id, 4]);
@@ -9026,9 +8903,17 @@ fn sync_workspace_collision_groups(ctx: &WorldRef, rows: &[PhysicsCollisionGroup
             (wid, has_binary)
         })
     };
-    let Some((ws_id, false)) = ws_info else {
+    let Some((ws_id, binary)) = ws_info else { return };
+    if binary {
+        use std::fmt::Write;
+        let bytes = encode_group_rows(rows);
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(hex, "{byte:02x}").unwrap();
+        }
+        let _ = world::set_engine_property(ctx, &ws_id, "CollisionGroupData", json!({"$bytes_hex":hex}), None);
         return;
-    };
+    }
     let serialized = rows
         .iter()
         .map(|row| format!("{}^{}^{}", row.name, row.id, row.mask as i32))
@@ -9057,21 +8942,6 @@ fn validate_collision_group_name(value: Option<&Value>, method: &str) -> mlua::R
     Ok(raw.to_str()?.to_string())
 }
 
-fn ensure_physics_groups_initialized(lua: &Lua, ctx: &WorldRef) {
-    let needs_init = with_physics_service_state(lua, ctx, |state| !state.initialized);
-    if needs_init {
-        let loaded = load_workspace_collision_groups(ctx);
-        with_physics_service_state(lua, ctx, |state| {
-            if !state.initialized {
-                if let Some(rows) = loaded {
-                    state.rows = rows;
-                }
-                state.initialized = true;
-            }
-        });
-    }
-}
-
 fn physics_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -9093,7 +8963,13 @@ fn physics_service_method(
             MAX_COLLISION_GROUPS as i64,
         )]));
     }
-    ensure_physics_groups_initialized(lua, ctx);
+    if let Some(table) = load_workspace_collision_groups(ctx) {
+        with_physics_service_state(lua, ctx, |state| {
+            if state.rows != table.rows {
+                state.rows.clone_from(&table.rows);
+            }
+        });
+    }
     let mut out = MultiValue::new();
     match method {
         "RegisterCollisionGroup" => {

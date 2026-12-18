@@ -14665,6 +14665,31 @@ mod tests {
     }
 
     #[test]
+    fn binary_collision_group_service_edits_reach_rays_and_saved_data() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        let data = json!({"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"});
+        world::set_engine_property(&ctx, "ws", "CollisionGroupData", data, None).unwrap();
+        let before = crate::rust_host::services::collision_group_data(&ctx);
+        lua.load(r#"
+            local phys = game:GetService("PhysicsService")
+            local floor = workspace.Baseplate
+            floor.CollisionGroup = "Ghost"
+            local function hit()
+                return workspace:Raycast(Vector3.yAxis * 3, -Vector3.yAxis * 6)
+            end
+            assert(not hit())
+            phys:CollisionGroupSetCollidable("Default", "Ghost", true)
+            assert(phys:CollisionGroupsAreCollidable("Default", "Ghost"))
+            assert(hit().Instance == floor)
+        "#).exec().unwrap();
+        let mut expected = before;
+        assert_eq!(expected.len(), 28);
+        expected[4] = 3;
+        expected[18] = 3;
+        assert_eq!(crate::rust_host::services::collision_group_data(&ctx), expected);
+    }
+
+    #[test]
     fn host_group_patches_refresh_rays_and_sleeping_touch_pairs() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         let patch = |settings| ctx.borrow_mut().snapshot.patch_client_data(
@@ -14673,6 +14698,8 @@ mod tests {
         let blocked = "Default^0^1\\Ghost^1^2";
         patch(json!({"CollisionGroups":blocked,"TouchesUseCollisionGroups":false}));
         lua.load(r#"
+            phys=game:GetService("PhysicsService")
+            assert(not phys:CollisionGroupsAreCollidable("Default","Ghost"))
             sensor=Instance.new("Part",workspace)
             sensor.Anchored=true
             sensor.CanCollide=false
@@ -14698,6 +14725,7 @@ mod tests {
         lua.load("assert(events=='+-' and not hit())").exec().unwrap();
         patch(json!({"CollisionGroups":"Default^0^3\\Ghost^1^3","TouchesUseCollisionGroups":true}));
         lua.load("assert(hit(), 'stale ray filter')").exec().unwrap();
+        lua.load("assert(phys:CollisionGroupsAreCollidable('Default','Ghost'))").exec().unwrap();
         pump_frames(&lua,&ctx,&sched,3,1./60.);
         lua.load("assert(events=='+-+',events)").exec().unwrap();
         patch(json!({
@@ -14706,6 +14734,7 @@ mod tests {
             "TouchesUseCollisionGroups":true
         }));
         lua.load("assert(not hit(), 'binary matrix did not override legacy data')").exec().unwrap();
+        lua.load("assert(not phys:CollisionGroupsAreCollidable('Default','Ghost'))").exec().unwrap();
         pump_frames(&lua,&ctx,&sched,3,1./60.);
         lua.load("assert(events=='+-+-',events)").exec().unwrap();
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();

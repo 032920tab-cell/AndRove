@@ -5766,14 +5766,14 @@ fn mass_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<O
 }
 
 #[derive(Clone, PartialEq)]
-struct GroupRow {
-    id: u8,
-    mask: u32,
-    name: String,
+pub(super) struct GroupRow {
+    pub(super) id: u8,
+    pub(super) mask: u32,
+    pub(super) name: String,
 }
 #[derive(Clone, PartialEq)]
 pub(super) struct GroupTable {
-    rows: Vec<GroupRow>,
+    pub(super) rows: Vec<GroupRow>,
     pub(super) complete: bool,
 }
 
@@ -5798,7 +5798,7 @@ struct WorkspaceGroups {
 /// Repeated spatial queries share only a successful Workspace lookup. Node
 /// epochs include local writes, sequence covers receipts, and the service
 /// id distinguishes remaps. A WorldModel may have its own group matrix.
-fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>> {
+pub(super) fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>> {
     if world.services.get("Workspace").map(String::as_str) != Some(root) || root.len() > 128 {
         return group_table_in_world(world, root).map(Rc::new);
     }
