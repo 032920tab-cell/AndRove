@@ -1359,6 +1359,57 @@ fn tween_service_get_value_evaluates_real_curves_and_validates_inputs() {
 }
 
 #[test]
+fn snapshot_sound_waiting_for_a_slot_starts_after_short_clips_end() -> mlua::Result<()> {
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game"}),
+        json!({"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"}),
+    ];
+    for i in 0..513 {
+        let name = format!("clip{i:03}");
+        nodes.push(json!({"id":name,"class_name":"Sound","name":name,"parent":"workspace",
+            "properties":{"Playing":true,"TimeLength":0.5,"SoundId":"rbxassetid://901"}}));
+    }
+    let snapshot = json!({"version":1,"sequence":0,"services":{"Workspace":"workspace"},"nodes":nodes});
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    super::super::install_bindings(&lua, &ctx)?;
+    step(&lua, &ctx, 0.5)?;
+    step(&lua, &ctx, 0.25)?;
+    lua.load("assert(not workspace.clip000.Playing and workspace.clip512.TimePosition == .25)").exec()
+}
+
+#[test]
+fn stopped_sounds_release_slots_without_destroying_instances() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(r#"
+        held = {}
+        paused = Instance.new("Sound", workspace)
+        paused:Play()
+        paused.TimePosition = 1.5
+        paused:Pause()
+        for i = 1, 600 do
+            local s = Instance.new("Sound", workspace)
+            s.SoundId = "rbxassetid://" .. i
+            s.Volume = .25
+            s:Play()
+            s:Stop()
+            held[i] = s
+        end
+    "#).exec()?;
+    step(&lua, &ctx, 0.1)?;
+    assert_eq!(ensure_store(&lua).sounds.len(), 1);
+    lua.load(r#"
+        assert(paused.TimePosition == 1.5)
+        paused:Resume()
+        assert(held[1].SoundId == "rbxassetid://1" and held[1].Volume == .25)
+        assert(not held[600].Playing and held[600].TimePosition == 0)
+        held[1]:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.25)?;
+    lua.load("assert(held[1].TimePosition == .25 and paused.TimePosition == 1.75)").exec()
+}
+
+#[test]
 fn snapshot_sounds_advance_before_first_script_read() -> mlua::Result<()> {
     let snapshot = json!({
         "version": 1, "sequence": 0, "services": {"Workspace":"workspace"},
@@ -1379,7 +1430,8 @@ fn snapshot_sounds_advance_before_first_script_read() -> mlua::Result<()> {
     super::super::scheduler::install(&lua, &sched)?;
     super::super::install_bindings(&lua, &ctx)?;
     step(&lua, &ctx, 0.25)?;
-    assert_eq!(ensure_store(&lua).sounds.len(), 2);
+    // The short clip has ended; only the looping track needs a clock.
+    assert_eq!(ensure_store(&lua).sounds.len(), 1);
     lua.load(r#"
         assert(not workspace.Short.Playing and workspace.Short.TimePosition == 0)
         assert(workspace.Music.Playing and workspace.Music.TimePosition == .25)

@@ -215,6 +215,7 @@ struct Store {
     tweens: Vec<Rc<RefCell<TweenState>>>,
     sounds: Vec<SoundState>,
     sound_scan: Option<(usize, u64)>,
+    waiting_for_sound_slot: bool,
     tracks: Vec<Rc<RefCell<TrackState>>>,
     retired_signals: RetiredSignals,
     // Only outstanding requests. Completed keys live in exactly one result map.
@@ -1285,7 +1286,7 @@ impl TrackState {
     }
 }
 
-fn prune_sounds(sounds: &mut Vec<SoundState>, reclaim_idle: bool) {
+fn prune_sounds(sounds: &mut Vec<SoundState>) {
     sounds.retain(|s| {
         if s.id.is_empty() {
             return false;
@@ -1298,13 +1299,16 @@ fn prune_sounds(sounds: &mut Vec<SoundState>, reclaim_idle: bool) {
                 return false;
             }
         }
-        if reclaim_idle
-            && !s.playing
+        // The instance holds the settings and stopped position. Retain
+        // decoder status for ContentProvider and loop counts for Resume.
+        if !s.playing
             && s.pending.is_none()
             && s.pending_action.is_none()
             && s.position == 0.
             && s.requested_position == 0.
-            && !s.attempted
+            && s.loops == 0
+            && !s.decode_failed
+            && !(s.loaded && s.asset.starts_with("rbxasset://workspace/"))
         {
             return false;
         }
@@ -1353,7 +1357,10 @@ fn discover_playing_sounds(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     // Deterministic admission when a snapshot exceeds the local voice limit.
     ids.sort_unstable();
     for id in ids {
-        let Ok(index) = sound_state(lua, ctx, &id) else { break };
+        let Ok(index) = sound_state(lua, ctx, &id) else {
+            ensure_store(lua).waiting_for_sound_slot = true;
+            break;
+        };
         if !ensure_store(lua).sounds[index].attempted {
             sound_load(lua, ctx, &id, index)?;
         }
@@ -1372,10 +1379,7 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
         return Ok(index);
     }
     if store.sounds.len() >= 512 {
-        prune_sounds(&mut store.sounds, false);
-    }
-    if store.sounds.len() >= 512 {
-        prune_sounds(&mut store.sounds, true);
+        prune_sounds(&mut store.sounds);
     }
     if store.sounds.len() >= 512 {
         return Err(err("local sound limit exceeded"));
@@ -4034,6 +4038,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         sound.position = (from + elapsed * sound.speed).min(86400. * 1024.);
         if sound.duration.is_some() || sound.regions.is_some() {
             if end <= start {
+                sound.loops = 0;
                 sound.position = 0.;
                 sound.requested_position = 0.;
                 sound.playing = false;
@@ -4066,6 +4071,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                         None,
                     ));
                 } else {
+                    sound.loops = 0;
                     sound.position = 0.;
                     sound.requested_position = 0.;
                     sound.playing = false;
@@ -4106,7 +4112,11 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     // Missing local asset bytes remain unloaded; known clips run their actual
     // keyframe/marker timelines and audio advances only when duration is known.
     prune_tweens(&mut store.tweens);
-    prune_sounds(&mut store.sounds, false);
+    prune_sounds(&mut store.sounds);
+    if store.waiting_for_sound_slot && store.sounds.len() < 512 {
+        store.waiting_for_sound_slot = false;
+        store.sound_scan = None;
+    }
     prune_tracks(&mut store.tracks);
     sweep_clips(&mut store);
     drop(store);
