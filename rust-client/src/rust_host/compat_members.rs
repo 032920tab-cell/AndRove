@@ -836,6 +836,9 @@ fn client_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Resul
 /// Client-side defaults used when a property has not been supplied.
 pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
     Some(match (class, key) {
+        ("NavigationPathFollower", "AutoGenerateNavigation") => Json::Bool(true),
+        ("NavigationPathFollower", "Status") =>
+            json!({"$enum":{"type":"NavigationPathFollowerStatus","name":"Ready","value":0}}),
         ("WrapLayer", "RotateScaleDeformationMap" | "ScaleOnlyDeformationMap") =>
             json!({"$content":{"source_type":0}}),
         ("Selection", "SelectionThickness") => json!(0.02_f32 as f64),

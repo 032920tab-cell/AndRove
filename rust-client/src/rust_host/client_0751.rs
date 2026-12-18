@@ -688,7 +688,7 @@ pub(super) fn clone_navigation_follower(
     let state = state(lua);
     let mut state = state.borrow_mut();
     let agent = state.followers.get(source)
-        .map(|f| f.agent.cloned_for_tree(ids)).unwrap_or_default();
+        .map(|f| f.agent.cloned_for_tree(ids)).unwrap_or_else(AgentParameters::navigation_default);
     // The new follower has its own destination, progress and search cache.
     state.followers.insert(target.to_owned(), Follower {
         agent, factory_created: true, ..Follower::default()
@@ -801,10 +801,14 @@ fn live_follower<'a>(state: &'a mut State, ctx: &WorldRef, id: &str) -> mlua::Re
     if !ctx.borrow().nodes.is_live(id) {
         return Err(mlua::Error::RuntimeError("NavigationPathFollower was destroyed".into()));
     }
-    if !state.followers.contains_key(id) {
-        state.followers.insert(id.into(), Follower::default());
-    }
-    Ok(state.followers.get_mut(id).unwrap())
+    Ok(register_follower(&mut state.followers, id))
+}
+
+fn register_follower<'a>(followers: &'a mut BTreeMap<String, Follower>, id: &str) -> &'a mut Follower {
+    followers.entry(id.into()).or_insert_with(|| Follower {
+        agent: AgentParameters::navigation_default(),
+        ..Follower::default()
+    })
 }
 
 fn follower_allow_all(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
@@ -920,7 +924,11 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     let (previous, compute, can_generate) = {
         let mut state = state.borrow_mut();
         let State { followers, navigation_monitor, navigation_configs, .. } = &mut *state;
-        let follower = followers.get_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing follower".into()))?;
+        let follower = match followers.get_mut(id) {
+            Some(follower) => follower,
+            None if ctx.borrow().nodes.is_live(id) => register_follower(followers, id),
+            None => return Err(mlua::Error::RuntimeError("NavigationPathFollower was destroyed".into())),
+        };
         let previous = follower.position.replace(position);
         if follower.agent.refresh_coverage(ctx, auto_generate, navigation_configs) {
             follower.checked = None;
@@ -1160,7 +1168,8 @@ fn follower_exit_link(
 fn follower_reset(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     let state = state(lua);
     let mut state = state.borrow_mut();
-    if let Some(follower) = state.followers.get_mut(id) {
+    {
+        let follower = live_follower(&mut state, ctx, id)?;
         follower.destination = None;
         follower.root_height = 0.;
         follower.link_start = None;
@@ -3250,6 +3259,21 @@ mod tests {
             assert(route.waypoints[1].action == Enum.PathWaypointAction.Custom)
             assert(route.waypoints[1].label == "North")
             assert(nav:FindPathAsync(q,p).status == Enum.PathStatus.NoPath)
+            local loaded = workspace.Follower
+            assert(loaded.AutoGenerateNavigation and loaded.Status.Name == "Ready")
+            local cloned = loaded:Clone()
+            for _, f in ipairs({loaded, cloned}) do
+                f:Update(p)
+                assert(f.Status.Name == "Ready")
+                f:SetDestination(q)
+                f:Update(p)
+                assert(f:EnterLink())
+                f:Reset()
+                assert(f.Status.Name == "Ready" and not f:GetNextPosition())
+                f:Destroy()
+                assert(not pcall(function() f:Reset() end))
+                assert(not pcall(function() f:Update(p) end))
+            end
             local allowed, blocked = nav:CreatePathFollower(), nav:CreatePathFollower()
             allowed:SetDestination(q)
             blocked:SetDestination(q)

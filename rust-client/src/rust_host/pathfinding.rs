@@ -145,6 +145,10 @@ impl Default for AgentParameters {
 }
 
 impl AgentParameters {
+    pub(super) fn navigation_default() -> Self {
+        Self { navigation_links: true, ..Self::default() }
+    }
+
     pub(super) fn off_route(&self, ctx: &WorldRef, monitor: &mut NavigationMonitor,
         position: [f64; 3], points: &[NavigationWaypoint]) -> bool {
         let xz = |p: [f64; 3]| [p[0], p[2]];
@@ -1998,7 +2002,7 @@ fn navigation_large_clearance_only_expands_relevant_obstacles() {
             end
         end
     "#).exec().unwrap();
-    let params = AgentParameters { navigation_links: true, ..Default::default() };
+    let params = AgentParameters::navigation_default();
     let bounds = Bounds { low: [-4.; 3], high: [4.; 3] };
     let nav = NavWorld::build(&ctx, &params, bounds).unwrap();
     assert_eq!(nav.solids.len(), 1);
