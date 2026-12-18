@@ -4000,8 +4000,15 @@ impl CollisionFilter {
 
     fn read(ctx: &world::WorldRef, root: &str) -> Self {
         let groups = geometry::PhysicsGroups::read(ctx, root);
+        // WorldModels can have their own group matrix, but the switch
+        // controlling touch filtering belongs to the Workspace service.
+        let filter_touches = groups.is_some() && {
+            let w = ctx.borrow();
+            let workspace = w.services.get("Workspace").map_or(root, String::as_str);
+            read_bool(ctx, workspace, "TouchesUseCollisionGroups") == Some(true)
+        };
         Self {
-            filter_touches: groups.is_some() && read_bool(ctx, root, "TouchesUseCollisionGroups") == Some(true),
+            filter_touches,
             groups,
             ..Default::default()
         }
@@ -14416,6 +14423,35 @@ mod tests {
             let events: String = lua.globals().get("events").unwrap();
             assert_eq!(events, "+-", "anchored={anchored}");
         }
+    }
+
+    #[test]
+    fn world_model_contacts_follow_workspace_touch_group_policy() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            preview = Instance.new("WorldModel", workspace)
+            local sensor = Instance.new("Part", preview)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.CollisionGroup = "Ghost"
+            sensor.Size = Vector3.one * 8
+            local probe = Instance.new("Part", preview)
+            events = ""
+            sensor.Touched:Connect(function(p) if p == probe then events ..= "+" end end)
+            sensor.TouchEnded:Connect(function(p) if p == probe then events ..= "-" end end)
+            function check(expected)
+                preview:StepPhysics(.01)
+                assert(#sensor:GetTouchingParts() == expected, "sensor "..expected)
+                assert(#probe:GetTouchingParts() == expected, "probe "..expected)
+            end
+        "#).exec().unwrap();
+        for enabled in [false,true,false] {
+            world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(enabled),None).unwrap();
+            lua.load(if enabled { "check(0)" } else { "check(1)" }).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,1,0.01);
+        }
+        lua.load("assert(events == '+-+', events)").exec().unwrap();
     }
 
     #[test]
