@@ -9648,6 +9648,47 @@ fn rod_cones_wake_on_transverse_support_motion_at_either_end() {
 }
 
 #[test]
+fn narrow_rod_limits_wake_only_outside_the_cone_and_settle() {
+    for reverse in [false,true] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.globals().set("reverse",reverse).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            p.Position=Vector3.new(0,50,0)
+            q=Instance.new("Part",workspace)
+            q.CanCollide,q.Position=false,Vector3.new(4,50,0)
+            a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            rod=Instance.new("RodConstraint",workspace)
+            rod.Attachment0,rod.Attachment1=if reverse then b else a,if reverse then a else b
+            rod.Length,rod.LimitsEnabled=4,true
+            function limit(degrees)
+                rod.LimitAngle0,rod.LimitAngle1=if reverse then 180 else degrees,if reverse then degrees else 180
+            end
+            limit(.01)
+        "#).exec().unwrap();
+        let state=ensure_state(&lua);
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        let before=state.borrow().runs;
+        lua.load("a.CFrame=CFrame.Angles(0,.00005,0)").exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        assert_eq!(state.borrow().runs,before,"in-cone edit woke the rod");
+        for angle in [0.001,0.] {
+            lua.load(format!("limit({angle})")).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+            lua.load(format!(r#"
+                local expected=-4*math.sin(.00005-math.rad({angle}))
+                assert(math.abs(q.Position.Z-expected)<1e-7,q.Position.Z.." expected "..expected)
+            "#)).exec().unwrap();
+            let runs=state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+            assert_eq!(state.borrow().runs,runs,"corrected rod stayed active");
+        }
+    }
+}
+
+#[test]
 fn rod_angle_alone_wakes_a_stationary_assembly() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

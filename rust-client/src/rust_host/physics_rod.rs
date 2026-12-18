@@ -519,10 +519,19 @@ pub(super) fn limits(ctx: &world::WorldRef, id: &str) -> Option<[f64; 2]> {
 }
 
 pub(super) fn outside(delta: [f64; 3], a: &[f64; 9], b: &[f64; 9], angles: [f64; 2]) -> bool {
-    let distance = len3(delta);
-    distance > 1e-9
-        && (dot3(col0(a), delta) < distance * (angles[0].cos() - 1e-8)
-            || -dot3(col0(b), delta) < distance * (angles[1].cos() - 1e-8))
+    dot3(delta, delta) > 1e-18
+        && (cone_error(delta, a, angles[0]) > JOINT_REST_ANGLE
+            || cone_error(scale3(delta, -1.), b, angles[1]) > JOINT_REST_ANGLE)
+}
+
+// A cosine tolerance loses resolution near both 0 and 180 degrees.
+// Use the signed angular gap for wake, projection and velocity stops.
+fn cone_error(delta: [f64; 3], frame: &[f64; 9], limit: f64) -> f64 {
+    if limit >= std::f64::consts::PI {
+        return 0.;
+    }
+    let axis = col0(frame);
+    len3(cross3(axis, delta)).atan2(dot3(axis, delta)) - limit
 }
 
 // A fixed end can only pivot the rod itself. At a movable end, rotate
@@ -550,12 +559,10 @@ fn cone_pose(
 }
 
 pub(super) fn cone_turn(delta:[f64;3],r:&[f64;9],limit:f64) -> Option<([f64;3],f64)> {
+    let excess = cone_error(delta, r, limit);
+    if excess <= 0. { return None; }
     let dir = normalize3(delta);
     let axis = col0(&r);
-    let cosine = dot3(axis, dir);
-    if cosine >= limit.cos() {
-        return None;
-    }
     let cross = cross3(axis, dir);
     let len = len3(cross);
     let normal = if len > 1e-10 {
@@ -563,7 +570,6 @@ pub(super) fn cone_turn(delta:[f64;3],r:&[f64;9],limit:f64) -> Option<([f64;3],f
     } else {
         col1(&r)
     };
-    let excess = len.atan2(cosine) - limit;
     Some((normal,excess))
 }
 
@@ -615,18 +621,35 @@ pub(super) fn cone_rate(
     relative: [f64; 3],
     limit: f64,
 ) -> ([f64; 3], f64) {
+    if limit >= std::f64::consts::PI || cone_error(delta, r, limit) < -1e-8 {
+        return ([0.; 3], 0.);
+    }
     let dir = normalize3(delta);
     let axis = col0(r);
     let cosine = dot3(axis, dir);
-    if limit >= std::f64::consts::PI || cosine > limit.cos() + 1e-8 {
-        return ([0.; 3], 0.);
-    }
     let tangent = if limit < 1e-8 {
         normalize3(sub3(relative, scale3(dir, dot3(relative, dir))))
     } else {
         normalize3(sub3(scale3(dir, cosine), axis))
     };
     (tangent, dot3(relative, tangent))
+}
+
+#[test]
+fn cone_stops_only_at_the_boundary_near_parallel_and_opposite_axes() {
+    use std::f64::consts::PI;
+    let frame = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    for limit in [0.00005, PI - 0.00005] {
+        let direction = |angle: f64| [angle.cos(), angle.sin(), 0.];
+        let outward = [-limit.sin(), limit.cos(), 0.];
+        let inside = direction(limit - 0.00002);
+        assert_eq!(cone_rate(inside, &frame, outward, limit).1, 0.);
+        assert!(cone_rate(direction(limit), &frame, outward, limit).1 > 0.99999);
+        let beyond = direction(limit + 0.00002);
+        assert!(outside(beyond, &frame, &frame, [limit, PI]));
+        let (_, turn) = cone_turn(beyond, &frame, limit).unwrap();
+        assert!((turn - 0.00002).abs() < 1e-12);
+    }
 }
 
 pub(super) fn project(

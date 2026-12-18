@@ -3764,7 +3764,7 @@ impl MechanicalConstraintSpec {
         &self, bodies: &[SimulatedAssembly], gravity: f64,
     ) -> Option<usize> {
         use ConstraintEndpoint::{Assembly, Static};
-        if !matches!(self.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { limits: None, .. }
+        if !matches!(self.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { .. }
             | ConstraintKind::Spring { .. } | ConstraintKind::Hinge(_) | ConstraintKind::Socket(_) | ConstraintKind::Plane
             | ConstraintKind::Prismatic { .. }) {
             return None;
