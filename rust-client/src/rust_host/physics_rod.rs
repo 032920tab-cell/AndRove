@@ -97,25 +97,7 @@ pub(super) fn sweep_steps(
             }
             far2 >= inner * inner
         };
-        let observe = sensors.is_some() && bob.can_touch;
-        let relevant = |solid, touch| (bob.can_collide && solid) || (observe && touch);
-        let mut passive_hit = false;
-        if let Some(passive) = sensors.filter(|_| observe) {
-            passive.visit(area, |_, bounds| {
-                passive_hit = intersects(&bounds);
-                !passive_hit
-            });
-        }
-        if passive_hit || colliders.nearby(area).any(|(_, c)|
-                relevant(c.can_collide, c.can_touch) && intersects(&c.bounds))
-            || bodies.iter().enumerate().any(|(j, other)| {
-                if !relevant(other.can_collide, other.can_touch) || ends.contains(&Some(j)) { return false; }
-                let extent = len3(other.collision_half()) + len3(sub3(other.center(), other.pos));
-                let path = Aabb3::from_center_extents(other.center(), [extent; 3])
-                    .swept(scale3(other.lin_vel, dt));
-                intersects(&path)
-            })
-        {
+        if sweep_candidate(bob, bodies, ends, colliders, sensors, dt, area, intersects) {
             required = steps;
         }
     }
@@ -123,6 +105,31 @@ pub(super) fn sweep_steps(
         if let Some(time) = catch { catches.push(time); }
     }
     required.max(1)
+}
+
+pub(super) fn sweep_candidate(
+    bob: &SimulatedAssembly, bodies: &[SimulatedAssembly], ends: [Option<usize>; 2],
+    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64,
+    area: Aabb3, intersects: impl Fn(&Aabb3) -> bool,
+) -> bool {
+    let observe = sensors.is_some() && bob.can_touch;
+    let relevant = |solid, touch| (bob.can_collide && solid) || (observe && touch);
+    let mut passive_hit = false;
+    if let Some(passive) = sensors.filter(|_| observe) {
+        passive.visit(area, |_, bounds| {
+            passive_hit = intersects(&bounds);
+            !passive_hit
+        });
+    }
+    passive_hit || colliders.nearby(area).any(|(_, c)|
+        relevant(c.can_collide, c.can_touch) && intersects(&c.bounds))
+        || bodies.iter().enumerate().any(|(j, other)| {
+            if !relevant(other.can_collide, other.can_touch) || ends.contains(&Some(j)) { return false; }
+            let extent = len3(other.collision_half()) + len3(sub3(other.center(), other.pos));
+            let path = Aabb3::from_center_extents(other.center(), [extent; 3])
+                .swept(scale3(other.lin_vel, dt));
+            intersects(&path)
+        })
 }
 
 pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> Option<f64> {

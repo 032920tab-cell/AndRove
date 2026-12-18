@@ -5182,7 +5182,7 @@ fn run_simulation(
         for &index in &bouncing_rails {
             if regular_steps + boundaries.len() >= cap { break; }
             slider::crossings(&mech_constraints[index], &assemblies, dt, &mut boundaries,
-                cap - regular_steps, sensors.is_some());
+                cap - regular_steps, colliders, sensors);
         }
     }
     let regular_h = dt / regular_steps as f64;

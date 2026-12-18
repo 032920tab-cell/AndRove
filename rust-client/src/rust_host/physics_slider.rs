@@ -105,10 +105,11 @@ impl Stop {
 // the beginning of a step is handled by release_stop instead.
 pub(super) fn crossings(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], dt: f64,
-    times: &mut Vec<f64>, cap: usize, observe: bool,
+    times: &mut Vec<f64>, cap: usize, colliders: Colliders<'_>, sensors: Option<&Passives<'_>>,
 ) {
     let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
         else { return };
+    let observe = sensors.is_some();
     if !mc.recipients().any(|i| bodies[i].can_collide || (observe && bodies[i].can_touch)) { return; }
     let (p, r, v, ..) = eval_endpoint(&mc.ep0, bodies);
     let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
@@ -118,6 +119,20 @@ pub(super) fn crossings(
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
     if rate == 0. || station < lo || station > hi || hi == lo { return; }
     let mut time = ((if rate > 0. { hi } else { lo }) - station) / rate;
+    if time >= dt { return; }
+    // Include both the unconstrained sweep and possible rebound travel.
+    // A free pair can also collide with its other end, so only cull
+    // isolated rails with one stationary support.
+    let ends = [mc.ep0.body(), mc.ep1.body()];
+    if let [Some(i), None] | [None, Some(i)] = ends {
+        let body = &bodies[i];
+        let extent = len3(body.collision_half()) + len3(sub3(body.center(), body.pos));
+        let area = Aabb3::from_center_extents(body.center(), [extent; 3])
+            .swept(scale3(body.lin_vel, dt))
+            .swept(scale3(axis, -dot3(body.lin_vel, axis) * dt * (1. + restitution)));
+        if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, area,
+            |bounds| area.overlaps(bounds, TOUCH_MARGIN)) { return; }
+    }
     let mut speed = rate.abs();
     while time < dt && times.len() < cap {
         if time > 0. { times.push(time); }

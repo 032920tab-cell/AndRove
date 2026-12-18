@@ -2733,6 +2733,27 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn isolated_rail_rebounds_do_not_substep_distant_bodies() {
+    run(r#"
+        workspace.Gravity=72
+        p.Anchored=true
+        local q,b=body(0)
+        q.CanCollide=true
+        local falling=body(100)
+        falling.CanCollide=true
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-.25,.25
+        q.AssemblyLinearVelocity=v(120,0,0)
+        step()
+        near(falling.Position,v(100,50-72/3600,0),"distant body")
+        near(q.Position,p.Position,"four rebounds")
+        near(q.AssemblyLinearVelocity,v(120,0,0))
+    "#);
+}
+
+#[test]
 fn slider_sweep_respects_stops_before_transferring_momentum() {
     run(r#"
         p.Anchored=true
