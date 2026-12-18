@@ -1253,6 +1253,17 @@ fn check_fragmented_sensor(scripted: bool) {
         p.Size=v(32,128,128)
         p.CFrame=cf(0,24,0)*CFrame.Angles(0,0,math.pi/2)
         assert(s.FullySubmerged,"fragmented dry corners are outside the disk")
+        local force=Instance.new("FluidForceSensor",p)
+        local volume=math.pi*64*64*32
+        near(force.BuoyancyForce.Y/workspace.Gravity,volume,.1)
+        for _,y in {14,42} do
+            -- One complete cell inside the disk, or just above the top.
+            t:FillBlock(cf(54,y,2),v(4,4,4),Enum.Material.Rock)
+            near(force.BuoyancyForce.Y/workspace.Gravity,volume-(if y==14 then 64 else 0),.1)
+            near(force.BuoyancyTorque.Z/workspace.Gravity,if y==14 then -54*64 else 0,.1)
+            t:FillBlock(cf(54,y,2),v(4,4,4),Enum.Material.Water)
+            near(force.BuoyancyForce.Y/workspace.Gravity,volume,.1)
+        end
         for _,y in {14,42} do
             t:FillBlock(cf(62,y,2),v(4,4,4),Enum.Material.Rock)
             assert(not s.FullySubmerged,"missing water over or inside the disk")

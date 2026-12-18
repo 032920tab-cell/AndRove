@@ -95,22 +95,31 @@ impl Brush {
     }
 }
 
+struct DiskRegion {
+    center: [f64; 2],
+    radius: f64,
+    bottom: f64,
+    top: f64,
+    slabs: Option<std::rc::Rc<[box_cut::Slab]>>,
+}
+
 #[derive(Default)]
 pub(super) struct Counts {
     liquid: u32,
     pure: u32,
     slabs: std::cell::OnceCell<Option<Box<[box_cut::Slab]>>>,
+    disk: RefCell<Option<Box<DiskRegion>>>,
 }
 
 impl Counts {
     pub(super) fn add(&mut self, v: Voxel) {
-        if layer(v).is_some() { self.slabs.take(); }
+        if layer(v).is_some() { self.slabs.take(); self.disk.get_mut().take(); }
         self.liquid += u32::from(v.material == MATERIAL_WATER || v.liquid != 0);
         self.pure += u32::from(v.material == MATERIAL_WATER);
     }
 
     pub(super) fn remove(&mut self, v: Voxel) {
-        if layer(v).is_some() { self.slabs.take(); }
+        if layer(v).is_some() { self.slabs.take(); self.disk.get_mut().take(); }
         self.liquid -= u32::from(v.material == MATERIAL_WATER || v.liquid != 0);
         self.pure -= u32::from(v.material == MATERIAL_WATER);
     }
@@ -456,6 +465,28 @@ fn local_runs(grid: &TerrainGrid, include: impl Fn(Vector, Vector) -> bool) -> O
     }
     box_cut::merge_slabs(&mut runs, 1);
     Some(runs)
+}
+
+// Only used when the entire grid did not fit the slab cache. Include
+// overhead so a sensor and its force query can reuse the same footprint.
+fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::Rc<[box_cut::Slab]>> {
+    let center = [(min[0]+max[0])*0.5, (min[2]+max[2])*0.5];
+    let radius = (max[0]-min[0]).max(max[2]-min[2])*0.5 + 1e-7;
+    let bottom = min[1] - 1e-7;
+    let top = max[1] + CELL_SIZE + 1e-7;
+    let mut cache = grid.water.disk.borrow_mut();
+    if let Some(old) = cache.as_ref() {
+        if old.center == center && old.radius == radius && old.bottom == bottom && old.top == top {
+            return old.slabs.clone();
+        }
+    }
+    let slabs = local_runs(grid, |a,b| {
+        let dx = (a[0]-center[0]).max(center[0]-b[0]).max(0.);
+        let dz = (a[2]-center[1]).max(center[1]-b[2]).max(0.);
+        b[1] >= bottom && a[1] <= top && dx*dx + dz*dz <= radius*radius
+    }).filter(|runs| runs.len() <= 512).map(std::rc::Rc::from);
+    *cache = Some(Box::new(DiskRegion { center, radius, bottom, top, slabs: slabs.clone() }));
+    slabs
 }
 
 // The sensor includes a touching face and needs a whole voxel above the
@@ -816,17 +847,12 @@ pub(crate) fn sample_bounds(
         let local = if needs_shape && lake.is_none() && tanks.is_empty() && cost > 4096 {
             grid.and_then(local_slabs)
         } else { None };
+        let disk = if local.is_none() && circular && cost > 4096 && lake.is_none() && tanks.is_empty() {
+            grid.and_then(|g| disk_slabs(g, min, max))
+        } else { None };
+        let local = local.or(disk.as_deref());
         if let Some(slabs) = local {
             cost = slabs.len() as u64;
-        } else if sensor && circular && cost > 4096 && lake.is_none() && tanks.is_empty() {
-            // The whole grid may be too fragmented to cache. Merge only
-            // runs inside this query, retaining no extra per-grid storage.
-            if let Some(grid) = grid {
-                compact = local_runs(grid, |a,b| {
-                    (0..3).all(|i| b[i] >= low[i] && a[i] <= high[i]) && overlaps_disk(a,b)
-                });
-                if let Some(slabs) = &compact { cost = slabs.len() as u64; }
-            }
         } else if (mesh.is_some() || (needs_shape && cost > direct_limit))
             && (sensor || cost > 512)
             && (2..=limit).contains(&cost)
