@@ -2733,6 +2733,34 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn angular_stops_rebound_before_wrapping_and_keep_remaining_rotation() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        for _,cls in {"HingeConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            if cls=="HingeConstraint" then
+                j.LimitsEnabled,j.Restitution=true,.5
+            else
+                j.AngularLimitsEnabled,j.AngularRestitution=true,.5
+            end
+            j.LowerAngle,j.UpperAngle=-175,175
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                for _,sign in {-1,1} do
+                    q.CFrame=p.CFrame*CFrame.Angles(math.rad(170*sign),0,0)
+                    q.AssemblyAngularVelocity=v(math.rad(20*sign)*60,0,0)
+                    step()
+                    near(q.CFrame.UpVector,(p.CFrame*CFrame.Angles(math.rad(167.5*sign),0,0)).UpVector,"wrapped stop")
+                    near(q.AssemblyAngularVelocity,v(math.rad(-10*sign)*60,0,0),"twist")
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn spinning_cylinder_keeps_axial_rebound_travel() {
     run(r#"
         p.Anchored=true

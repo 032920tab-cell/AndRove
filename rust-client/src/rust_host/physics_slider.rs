@@ -119,8 +119,19 @@ pub(super) fn impact(
     let station = dot3(delta, axis);
     let rate = dot3(speed, axis);
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
-    if rate.abs() <= BOUNCE_VELOCITY_THRESHOLD || station < lo || station > hi { return None; }
+    let (target, outgoing) = rebound(station, rate, h, (lo, hi, e), BOUNCE_VELOCITY_THRESHOLD)?;
     let end = add3(delta, scale3(speed, h));
+    Some(rod::Impact {
+        end, speed,
+        change: scale3(axis, outgoing - rate),
+        shift: scale3(axis, target - dot3(end, axis)),
+    })
+}
+
+pub(super) fn rebound(
+    station: f64, rate: f64, h: f64, (lo, hi, e): (f64, f64, f64), threshold: f64,
+) -> Option<(f64, f64)> {
+    if rate.abs() <= threshold || station < lo || station > hi || lo >= hi { return None; }
     let stop = if rate > 0. { hi } else { lo };
     let time = h - (stop - station) / rate;
     if time <= 0. { return None; }
@@ -138,7 +149,8 @@ pub(super) fn impact(
         let possible = ((travel / width * (1. - e)).ln_1p() / log).floor();
         // Don't count crossings after the first non-bouncing impact:
         // each extra crossing would switch which end holds the part.
-        let cutoff = ((rate.abs() / BOUNCE_VELOCITY_THRESHOLD).ln() / log).ceil();
+        let cutoff = if threshold == 0. { f64::INFINITY }
+            else { ((rate.abs() / threshold).ln() / log).ceil() };
         let n = possible.min(cutoff);
         let spent = width * (n * log).exp_m1() / (1. - e);
         let factor = if n == cutoff { 0. } else { (-n * log).exp() };
@@ -147,14 +159,10 @@ pub(super) fn impact(
     let odd = count % 2. == 1.;
     let direction = if odd { rate.signum() } else { -rate.signum() };
     let last = if direction > 0. { lo } else { hi };
-    let stopped = rate.abs() * factor <= BOUNCE_VELOCITY_THRESHOLD;
+    let stopped = rate.abs() * factor <= threshold;
     let target = if stopped { last } else { last + direction * residual };
     let outgoing = if stopped { 0. } else { direction * rate.abs() * factor * e };
-    Some(rod::Impact {
-        end, speed,
-        change: scale3(axis, outgoing - rate),
-        shift: scale3(axis, target - dot3(end, axis)),
-    })
+    Some((target, outgoing))
 }
 
 pub(super) fn align(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {

@@ -40,7 +40,48 @@ pub(crate) struct Spin {
     pub(super) limits: Option<(f64, f64, f64)>,
 }
 
+pub(super) struct TwistImpact {
+    axis: [f64; 3],
+    rate: f64,
+    end: f64,
+    target: f64,
+    outgoing: f64,
+}
+
+impl TwistImpact {
+    pub(super) fn resolve(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+        let (_, a, _, w, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (_, b, _, z, ..) = eval_endpoint(&mc.ep1, bodies);
+        // Reject trajectories changed by contact or free precession.
+        if len3(sub3(col0(&b), self.axis)) > 1e-6
+            || (dot3(sub3(z, w), self.axis) - self.rate).abs() > 1e-6
+            || wrap_pi(hinge_angle_rad(&a, &b) - self.end).abs() > 1e-6 { return; }
+        let response = |ep: &ConstraintEndpoint| ep.body().map_or(0., |i|
+            dot3(self.axis, bodies[i].spin(self.axis)));
+        let sum = response(&mc.ep0) + response(&mc.ep1);
+        if sum > 0. {
+            physics_socket::Socket::rotate(mc, bodies, self.axis,
+                self.end - self.target, (self.rate - self.outgoing) / sum);
+        }
+    }
+}
+
 impl Spin {
+    pub(super) fn impact(&self, mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64)
+        -> Option<TwistImpact> {
+        let limits = self.limits?;
+        if self.incline != IDENTITY_ROT { return None; }
+        let (_, a, _, w, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (_, b, _, z, ..) = eval_endpoint(&mc.ep1, bodies);
+        let axis = normalize3(col0(&a));
+        if len3(sub3(axis, col0(&b))) > 1e-6
+            || non_zero_vec3(cross3(axis, w)) || non_zero_vec3(cross3(axis, z)) { return None; }
+        let angle = hinge_angle_rad(&a, &b);
+        let rate = dot3(sub3(z, w), axis);
+        let (target, outgoing) = slider::rebound(angle, rate, h, limits, 0.)?;
+        Some(TwistImpact { axis, rate, end: angle + rate*h, target, outgoing })
+    }
+
     pub(super) fn surface(
         ctx: &world::WorldRef, id: &str, cls: &str, part: &str, clock: Option<&dyn Fn() -> f64>,
     ) -> Self {
