@@ -142,9 +142,36 @@ test('software rendering bounds triangle work on large scenes',()=>{
     const renderer=new SoftwareWorldRenderer({canvas:new Canvas()});renderer.setSize(32,32);
     const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(60,1,.1,100);
     camera.position.set(0,0,5);camera.lookAt(0,0,0);
-    const mesh=new THREE.InstancedMesh(new THREE.SphereGeometry(.5,16,12),new THREE.MeshStandardMaterial(),200);
+    const mesh=new THREE.InstancedMesh(new THREE.SphereGeometry(.5,16,12),new THREE.MeshStandardMaterial(),201);
+    mesh.frustumCulled=false;
     for(let i=0;i<200;i++)mesh.setMatrixAt(i,new THREE.Matrix4().makeTranslation(1000,0,0));scene.add(mesh);
+    mesh.setMatrixAt(200,new THREE.Matrix4());
+    renderer.render(scene,camera);
+    assert.equal(renderer.truncated,false);
+    assert.equal(renderer.info.render.calls,1);
+    assert.equal(renderer.info.render.triangles,mesh.geometry.index.count/3);
+    for(let i=0;i<200;i++)mesh.setMatrixAt(i,new THREE.Matrix4());
     renderer.render(scene,camera);assert.equal(renderer.truncated,true);
+    assert.equal(renderer.info.render.triangles,50000);
+    renderer.dispose();mesh.geometry.dispose();mesh.material.dispose();
+});
+
+test('software visibility follows parent, layers, material and changing geometry',()=>{
+    const renderer=new SoftwareWorldRenderer({canvas:new Canvas()});renderer.setSize(32,32);
+    const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(60,1,.1,100);
+    camera.position.z=5;
+    const group=new THREE.Group(),mesh=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+    scene.add(group);group.add(mesh);
+    const calls=()=>{renderer.render(scene,camera);return renderer.info.render.calls;};
+    assert.equal(calls(),1);
+    group.visible=false;assert.equal(calls(),0);group.visible=true;
+    mesh.layers.set(1);assert.equal(calls(),0);mesh.layers.set(0);
+    mesh.material.visible=false;assert.equal(calls(),0);mesh.material.visible=true;
+    mesh.geometry.translate(100,0,0);assert.equal(calls(),0);
+    mesh.geometry.translate(-100,0,0);assert.equal(calls(),1);
+    mesh.position.z=10;assert.equal(calls(),0);
+    mesh.position.z=0;mesh.scale.set(-100,1,1);
+    assert.equal(calls(),1);assert.ok(renderer.info.render.triangles>0);
     renderer.dispose();mesh.geometry.dispose();mesh.material.dispose();
 });
 

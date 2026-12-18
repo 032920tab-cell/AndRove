@@ -1,4 +1,4 @@
-import {Matrix4, Matrix3, Color, Vector3, NearestFilter} from 'three';
+import {Matrix4, Matrix3, Box3, Color, Vector3, NearestFilter} from 'three';
 import {illuminate} from './world-lights.js';
 
 // Clip in homogeneous space before perspective division. This keeps large
@@ -151,6 +151,19 @@ export function rasterTriangle(vertices,width,height,pixels,depth,color,opacity=
     }
 }
 
+// Test the local box against the six clip planes pulled back through the
+// instance transform. This stays conservative under shear and negative scale.
+// Whole-batch frustum culling is disabled for moving instances in the viewer.
+function outsideClip(box,m) {
+    const {min,max}=box;
+    for(let axis=0;axis<3;axis++)for(let sign=-1;sign<=1;sign+=2){
+        const x=m[3]+sign*m[axis],y=m[7]+sign*m[4+axis],z=m[11]+sign*m[8+axis];
+        const far=m[15]+sign*m[12+axis]+x*(x<0?min.x:max.x)+y*(y<0?min.y:max.y)+z*(z<0?min.z:max.z);
+        if(far < -1e-7)return true;
+    }
+    return false;
+}
+
 export class SoftwareWorldRenderer {
     constructor({canvas=document.createElement('canvas')}={}) {
         this.domElement=canvas;this.context=canvas.getContext('2d',{alpha:false});
@@ -159,6 +172,7 @@ export class SoftwareWorldRenderer {
         this.instance=new Matrix4();this.model=new Matrix4();this.mvp=new Matrix4();this.viewProjection=new Matrix4();
         this.normal=new Matrix3();this.color=new Color();this.direction=new Vector3();
         this.unproject=new Matrix4();
+        this.bounds=new WeakMap();
         this.light=new Vector3(.3,.8,.45).normalize();
     }
     setPixelRatio() {} // Deliberately bounded resolution on the CPU path.
@@ -195,13 +209,31 @@ export class SoftwareWorldRenderer {
         const lamps=scene.userData.localLights;
         if(lamps)this.unproject.copy(this.viewProjection).invert();
         const opaque=[],transparent=[];
-        scene.traverse(object=>{if(object.isMesh&&object.visible&&object.geometry){const material=Array.isArray(object.material)?object.material[0]:object.material;(material?.transparent?transparent:opaque).push(object);}});
+        scene.traverseVisible(object=>{
+            if(!object.isMesh||!object.geometry||!object.layers.test(camera.layers))return;
+            const material=Array.isArray(object.material)?object.material[0]:object.material;
+            if(material?.visible)(material.transparent?transparent:opaque).push(object);
+        });
         if(transparent.some(m=>m.renderOrder))transparent.sort((a,b)=>a.renderOrder-b.renderOrder);
         let triangles=0;this.truncated=false;
         objects:for(const object of [...opaque,...transparent]) {
             const geometry=object.geometry,positions=geometry.getAttribute('position'),normals=geometry.getAttribute('normal'),uv=geometry.getAttribute('uv'),indices=geometry.index;
             const colors=object.material?.vertexColors&&geometry.getAttribute('color');
             if(!positions)continue;
+            const start=geometry.drawRange?.start||0,end=Math.min(indices?indices.count:positions.count,start+(geometry.drawRange?.count??Infinity));
+            if(start+2>=end)continue;
+            // Streamed effect buffers have a changing active prefix and
+            // unused capacity. Leave those to the per-triangle clipper.
+            let box=null;
+            if(geometry.userData?.activeVertices==null){
+                const version=positions.isInterleavedBufferAttribute?positions.data.version:positions.version;
+                let cached=this.bounds.get(positions);
+                if(!cached||cached.version!==version){
+                    cached={version,box:(cached?.box??new Box3()).setFromBufferAttribute(positions)};
+                    this.bounds.set(positions,cached);
+                }
+                box=cached.box;
+            }
             const material=Array.isArray(object.material)?object.material[0]:object.material;
             const appearance=material.userData?.surfaceAppearance;
             const effect=material.userData?.effect,cells=geometry.getAttribute('cellBlend');
@@ -214,9 +246,12 @@ export class SoftwareWorldRenderer {
                 samplingMap={image:samplingMap.image,flipY:samplingMap.flipY,magFilter:samplingMap.magFilter,repeat:{x,y},offset:{x:u,y:v},wrapS:material.userData.repeatTexture?1000:samplingMap.wrapS,wrapT:material.userData.repeatTexture?1000:samplingMap.wrapT};}
             const count=object.isInstancedMesh?object.count:1;
             for(let instance=0;instance<count;instance++) {
-                this.info.render.calls++;
                 if(object.isInstancedMesh){object.getMatrixAt(instance,this.instance);this.model.multiplyMatrices(object.matrixWorld,this.instance);}else this.model.copy(object.matrixWorld);
-                this.mvp.multiplyMatrices(this.viewProjection,this.model);this.normal.getNormalMatrix(this.model);
+                this.mvp.multiplyMatrices(this.viewProjection,this.model);
+                if(box&&outsideClip(box,this.mvp.elements))continue;
+                if(triangles>=50000){this.truncated=true;break objects;}
+                this.info.render.calls++;
+                this.normal.getNormalMatrix(this.model);
                 if(object.isInstancedMesh&&object.instanceColor)object.getColorAt(instance,this.color);else this.color.copy(material?.color||new Color(.64,.64,.64));
                 const surface=appearance||mask||effect||lamps?{tint,overlay:appearance?.overlay,pixelated:appearance?.pixelated,albedo:this.color.toArray(),mask,emissive,effect,cell:cells?[0,0,0]:null}:null;
                 if(lamps&&!effect)Object.assign(surface,{lamps,unproject:this.unproject.elements,normal:this.direction,
@@ -230,7 +265,6 @@ export class SoftwareWorldRenderer {
                     if(colors)vertices[i].push(colors.getX(i),colors.getY(i),colors.getZ(i),colors.itemSize===4?colors.getW(i):1);
                     if(tile&&normals){const nx=Math.abs(normals.getX(i)),ny=Math.abs(normals.getY(i)),nz=Math.abs(normals.getZ(i));vertices[i][4]=(ny>=nx&&ny>=nz?x*sx:nx>=nz?z*sz:x*sx)/tile;vertices[i][5]=(ny>=nx&&ny>=nz?z*sz:y*sy)/tile;}
                 }
-                const start=geometry.drawRange?.start||0,end=Math.min(indices?indices.count:positions.count,start+(geometry.drawRange?.count??Infinity));
                 for(let i=start;i+2<end;i+=3) {
                     if(++triangles>50000){this.truncated=true;break objects;}
                     const a=indices?indices.getX(i):i,b=indices?indices.getX(i+1):i+1,c=indices?indices.getX(i+2):i+2;
