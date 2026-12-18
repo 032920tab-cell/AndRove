@@ -2957,6 +2957,32 @@ mod wave9_teleport_mover_tests {
             assert_eq!(intents[4]["velocity"], Json::Null);
         }
 
+        world.borrow_mut().effects.remove("movement_intents");
+        lua.load(r#"
+            local torso = game:GetService("Players").LocalPlayer.Character.Torso
+            local lv = Instance.new("LinearVelocity")
+            lv.Attachment0 = Instance.new("Attachment", torso)
+            lv.ForceLimitMode = Enum.ForceLimitMode.PerAxis
+            lv.MaxAxesForce = Vector3.zero
+            lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Line
+            lv.LineVelocity = 7
+            lv.MaxForce = 100
+            lv.Parent = torso
+            lv.MaxForce = 0
+            lv.MaxPlanarAxesForce = Vector2.zero
+            lv.PlaneVelocity = Vector2.new(2, 3)
+            lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+            lv.MaxPlanarAxesForce = Vector2.new(20, 30)
+            lv.MaxPlanarAxesForce = Vector2.zero
+            lv:Destroy()
+        "#).exec().unwrap();
+        {
+            let w = world.borrow();
+            let intents = w.effects["movement_intents"].as_array().unwrap();
+            let velocities: Vec<_> = intents.iter().map(|row| row["velocity"].clone()).collect();
+            assert_eq!(velocities, [json!([7.,0.,0.]), Json::Null, json!([2.,3.,0.]), Json::Null]);
+        }
+
         // Humanoid EquipTool, UnequipTools, TakeDamage (with ForceField), and FloorMaterial
         lua.load(
             r#"

@@ -321,42 +321,31 @@ fn active_character_mover_velocity(
         if !part_belongs_to_character(ctx, &part_id, character, root) {
             continue;
         }
+        let mode_code = |key: &str, default| {
+            world::get_property(ctx, id, key).ok()
+                .map_or(Some(default), |v| crate::rust_host::client_data::enum_code(key, &v))
+        };
+        let Some(mode) = mode_code("VelocityConstraintMode", 2) else { continue };
         let limits_enabled = world::get_property(ctx, id, "ForceLimitsEnabled")
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         if limits_enabled {
-            let force_mode = world::get_property(ctx, id, "ForceLimitMode")
-                .ok()
-                .and_then(|v| {
-                    v.get("$enum")
-                        .and_then(|e| e.get("value"))
-                        .unwrap_or(&v)
-                        .as_i64()
-                })
-                .unwrap_or(0);
-            let has_force = if force_mode == 1 {
-                world::get_property(ctx, id, "MaxAxesForce")
-                    .ok()
-                    .is_some_and(|v| json_positive_vec3(&v))
-            } else {
-                world::get_property(ctx, id, "MaxForce")
-                    .ok()
-                    .is_some_and(|v| json_positive_scalar(&v))
+            // A line always uses the scalar cap, even in PerAxis mode.
+            let has_force = match (mode, mode_code("ForceLimitMode", 0)) {
+                (0, _) | (_, Some(0)) => world::get_property(ctx, id, "MaxForce")
+                    .is_ok_and(|v| json_positive_scalar(&v)),
+                (1, Some(1)) => world::get_property(ctx, id, "MaxPlanarAxesForce")
+                    .is_ok_and(|v| v.get("$vector2").unwrap_or(&v).as_array()
+                        .is_some_and(|a| a.len() == 2 && a.iter().any(json_positive_scalar))),
+                (2, Some(1)) => world::get_property(ctx, id, "MaxAxesForce")
+                    .is_ok_and(|v| json_positive_vec3(&v)),
+                _ => false,
             };
             if !has_force {
                 continue;
             }
         }
-        let mode = world::get_property(ctx, id, "VelocityConstraintMode")
-            .ok()
-            .and_then(|v| {
-                v.get("$enum")
-                    .and_then(|e| e.get("value"))
-                    .unwrap_or(&v)
-                    .as_i64()
-            })
-            .unwrap_or(2);
         let vel = match mode {
             0 => {
                 let dir = world::get_property(ctx, id, "LineDirection")
@@ -533,6 +522,7 @@ fn set_mover_property(
             "VectorVelocity"
             | "MaxForce"
             | "MaxAxesForce"
+            | "MaxPlanarAxesForce"
             | "ForceLimitsEnabled"
             | "ForceLimitMode"
             | "VelocityConstraintMode"
@@ -633,6 +623,7 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) {
         "Velocity",
         "MaxForce",
         "MaxAxesForce",
+        "MaxPlanarAxesForce",
         "ForceLimitsEnabled",
         "ForceLimitMode",
         "VelocityConstraintMode",
