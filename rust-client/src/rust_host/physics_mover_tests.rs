@@ -9434,6 +9434,34 @@ fn vehicle_seat_motor_conserves_momentum_and_limits_drive_torque() {
 }
 
 #[test]
+fn vehicle_drive_tracks_physical_wheel_radius_after_shape_and_size_edits() {
+    run(r#"
+        local seat=Instance.new("VehicleSeat",workspace)
+        seat.Anchored,seat.CanCollide=true,false
+        seat.CFrame=p.CFrame*CFrame.new(-5,0,0)
+        local axle=Instance.new("Rotate",seat)
+        axle.Part0,axle.Part1=seat,p
+        axle.C1=CFrame.Angles(0,math.pi/2,0)
+        axle.C0=CFrame.new(5,0,0)*axle.C1
+        seat.MaxSpeed,seat.Torque,seat.Throttle=12,1000000,1
+        local function expect(radius)
+            step()
+            near(p.AssemblyAngularVelocity,v(-12/radius,0,0),"rolling radius "..radius)
+        end
+        p.Size=v(2,4,8)
+        expect(4)
+        p.Shape=Enum.PartType.Cylinder
+        expect(2)
+        p.Size=v(2,8,6)
+        expect(3)
+        p.Shape=Enum.PartType.Ball
+        expect(1)
+        p.Shape=Enum.PartType.Block
+        expect(4)
+    "#)
+}
+
+#[test]
 fn vehicle_seat_drives_mirrored_legacy_axles_through_a_weld() {
     let (lua,ctx,sched)=tests::setup_world(Vec::new());
     lua.load(r#"

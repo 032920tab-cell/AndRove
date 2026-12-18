@@ -9,16 +9,6 @@ mod wedge;
 pub(super) const SWIM_SPEED: f64 = 0.875;
 const LINEAR_DRAG: f64 = 10.;
 
-// Match the physical volume, inertia and contact solver. A stretched Size
-// does not enlarge a ball or cylinder beyond its smallest radial diameter.
-fn physical_half(shape: u8, [x, y, z]: [f64; 3]) -> [f64; 3] {
-    match shape {
-        0 => [x.min(y).min(z); 3],
-        2 => [x, y.min(z), y.min(z)],
-        _ => [x, y, z],
-    }
-}
-
 fn extents(shape: u8, rot: &[f64; 9], half: [f64; 3]) -> [f64; 3] {
     match shape {
         0 => half,
@@ -67,7 +57,7 @@ fn sample_part(
     pos: [f64; 3], rot: &[f64; 9], half: [f64; 3], sensor: bool,
     spin: Option<&mut MeshSpin>,
 ) -> water::Immersion {
-    let half = physical_half(shape, half);
+    let half = geometry::collision_half(half, shape.into());
     // A Luau quarter turn can retain a tiny cosine after conversion to
     // f32. Snap only cardinal frames, before computing either bounds or
     // clipping planes, so a voxel face coincides in both calculations.

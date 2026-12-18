@@ -95,13 +95,18 @@ impl Vehicles {
         else {
             return passive();
         };
-        // Project each local diameter perpendicular to the axle so a wide
-        // wheel's thickness does not set its rolling radius.
+        // Drive the physical rim, not the visual bounds of a stretched
+        // sphere or cylinder. Axle thickness does not set rolling speed.
+        let shape = geometry::simulation_shape(&ctx.borrow(), wheel);
+        let half = geometry::collision_half(scale3(size, 0.5), shape.into());
         let axis = col0(&local);
-        let radius = (0..3)
-            .map(|i| size[i] * (1. - axis[i] * axis[i]).max(0.).sqrt())
-            .fold(0., f64::max)
-            * 0.5;
+        let radius = match shape {
+            0 => half[0],
+            2 => half[1].max(half[0] * axis[1].hypot(axis[2])),
+            _ => (0..3)
+                .map(|i| half[i] * axis[(i+1)%3].hypot(axis[(i+2)%3]))
+                .fold(0., f64::max),
+        };
         if radius < 1e-5 {
             return passive();
         }
