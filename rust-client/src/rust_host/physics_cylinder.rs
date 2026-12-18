@@ -329,16 +329,20 @@ impl Spin {
         physics_socket::AngularStop::at(self.angle(a, b), lo, hi)
     }
 
+    const REST_ANGLE: f64 = 1e-9;
+
     pub(super) fn wake(&self, a: &Frame, b: &Frame) -> bool {
         let angle = self.angle(a, b);
         len3(sub3(col0(&mul_mat(a, &self.incline)), col0(b))) > 1e-5
             || self
                 .limits
-                .is_some_and(|(lo, hi, _)| angle < lo - 1e-5 || angle > hi + 1e-5)
+                .is_some_and(|(lo, hi, _)| angle < lo - Self::REST_ANGLE || angle > hi + Self::REST_ANGLE)
             || (self.torque > 0. && self.speed != 0. && match self.mode {
                 1 => self.acceleration > 0. && !self.blocked(angle, self.speed),
-                2 => self.gain > 0. && self.servo_error(angle).abs() > 1e-5
-                    && !self.blocked(angle, self.servo_error(angle)),
+                2 => {
+                    let error = self.servo_error(angle);
+                    self.gain > 0. && error != 0. && !self.blocked(angle, error)
+                }
                 _ => false,
             })
     }
@@ -441,7 +445,8 @@ impl Spin {
 
     fn servo_error(&self, angle: f64) -> f64 {
         let error = self.target - angle;
-        if self.limits.is_none() { wrap_pi(error) } else { error }
+        let error = if self.limits.is_none() { wrap_pi(error) } else { error };
+        if error.abs() <= Self::REST_ANGLE { 0. } else { error }
     }
 
     fn change(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> f64 {

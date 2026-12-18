@@ -12264,6 +12264,49 @@ fn fractional_distance_support_sleeps_until_length_changes() {
 }
 
 #[test]
+fn small_angular_servo_and_stop_edits_wake_then_settle() {
+    for class in ["HingeConstraint", "CylindricalConstraint"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("class", class).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            local function body()
+                local p = Instance.new("Part", workspace)
+                p.CanCollide = false
+                p.Position = Vector3.new(0,10,0)
+                return p, Instance.new("Attachment",p)
+            end
+            local anchor,a = body()
+            anchor.Anchored = true
+            q,b = body()
+            joint = Instance.new(class,workspace)
+            joint.Attachment0,joint.Attachment1 = a,b
+            if class == "HingeConstraint" then
+                joint.ActuatorType = Enum.ActuatorType.Servo
+            else
+                joint.AngularActuatorType = Enum.ActuatorType.Servo
+            end
+            joint.AngularSpeed,joint.ServoMaxTorque = 1,10000
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        for (edit, expected) in [
+            ("joint.TargetAngle = .0004", 0.0004),
+            ("joint.UpperAngle = .0002; if class == 'HingeConstraint' then joint.LimitsEnabled = true else joint.AngularLimitsEnabled = true end", 0.0002),
+            ("joint.TargetAngle = -.0002", -0.0002),
+        ] {
+            lua.load(edit).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            let angle = lua.load("return math.deg(math.atan2(q.CFrame.UpVector.Z, q.CFrame.UpVector.Y))").eval::<f64>().unwrap();
+            assert!((angle - expected).abs() < 0.000002, "{class} {edit}: angle {angle}");
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            assert_eq!(state.borrow().runs, before, "{class} kept stepping after {edit}");
+        }
+    }
+}
+
+#[test]
 fn automatic_rails_correct_small_stop_servo_and_alignment_edits() {
     for class in ["PrismaticConstraint", "CylindricalConstraint"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
