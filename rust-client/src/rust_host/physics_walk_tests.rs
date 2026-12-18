@@ -2650,6 +2650,41 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn multiple_character_drives_release_independent_axes_on_removal() {
+    for reverse in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,4,0)
+            local function line(axis,speed,cap)
+                local d=Instance.new("LinearVelocity",root)
+                d.Attachment0=Instance.new("Attachment",root)
+                d.RelativeTo=Enum.ActuatorRelativeTo.World
+                d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                d.LineDirection=axis
+                d.LineVelocity=speed
+                d.ForceLimitsEnabled=true
+                d.MaxForce=cap*root.AssemblyMass
+                return d
+            end
+            local x,z
+            if {reverse} then z=line(Vector3.zAxis,8,80) end
+            x=line(Vector3.xAxis,6,120)
+            if not z then z=line(Vector3.zAxis,8,80) end
+            h:Move(-Vector3.zAxis,false)
+            steps(12)
+            assert((root.Position-v(1.05,3,1.2)).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(6,0,8)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            z:Destroy()
+            steps(3)
+            assert((root.AssemblyLinearVelocity-v(6,0,-16)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            x:Destroy()
+            steps(3)
+            assert((root.AssemblyLinearVelocity-v(0,0,-16)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
 fn two_way_drive_shares_impulse_without_overriding_walking() {
     for depth in [1, 2] {
         for vector in [false, true] {

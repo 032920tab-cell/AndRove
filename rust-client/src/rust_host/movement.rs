@@ -16,6 +16,7 @@ use std::{cell::Cell, rc::Rc};
 
 #[path = "character_velocity.rs"]
 mod character_velocity;
+pub(in crate::rust_host) use character_velocity::compose_drive;
 #[path = "character_transform.rs"]
 mod character_transform;
 #[path = "owned_part_transform.rs"]

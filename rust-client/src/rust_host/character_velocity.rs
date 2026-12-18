@@ -249,6 +249,12 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>)>>>);
 type LimitedTarget = (MoverTarget, Option<crate::humanoid_motion::MoverLimit>);
 
+pub(in crate::rust_host) fn compose_drive(previous: Option<LimitedTarget>, next: LimitedTarget) -> LimitedTarget {
+    let (target, limit) = previous.unzip();
+    let combined = combine_mover(target, next.0);
+    (combined, merge_limit(target, limit.flatten(), next.0, next.1, combined))
+}
+
 // Maximum acceleration a drive can supply along a unit direction, without
 // spending any budget on a higher priority direction.
 fn axis_cap(limit: Option<MoverLimit>, axis: [f64;3]) -> Option<f64> {

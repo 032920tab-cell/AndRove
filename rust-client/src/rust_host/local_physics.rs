@@ -4866,9 +4866,9 @@ fn run_simulation(
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && (combined_movers.is_empty() || (water.is_none()
-                    && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)]
+                    && combined_movers.iter().all(|m| matches!(m, MoverSpec::LinearVelocity(d)
                         if d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
-                            && d.walker_drive(&root_rot, mass).is_some())))
+                            && d.walker_drive(&root_rot, mass).is_some()))))
                 && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
@@ -5400,12 +5400,14 @@ fn run_simulation(
         for body in &assemblies {
             if regular_steps + boundaries.len() >= cap { break; }
             if body.walk.is_none() { continue; }
-            let [MoverSpec::LinearVelocity(d)] = body.movers.as_slice() else { continue };
-            d.ramp_times(body, &assemblies, gravity, |time| {
-                if time > TIME_EPS && time < dt - TIME_EPS && regular_steps + boundaries.len() < cap {
-                    boundaries.push(time);
-                }
-            });
+            for mover in &body.movers {
+                let MoverSpec::LinearVelocity(d) = mover else { continue };
+                d.ramp_times(body, &assemblies, gravity, |time| {
+                    if time > TIME_EPS && time < dt - TIME_EPS && regular_steps + boundaries.len() < cap {
+                        boundaries.push(time);
+                    }
+                });
+            }
         }
     }
     if !deadlines.is_empty() || !boundaries.is_empty() {

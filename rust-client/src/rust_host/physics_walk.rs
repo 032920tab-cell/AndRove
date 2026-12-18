@@ -777,8 +777,15 @@ impl Nearby<'_> {
         // The constraint solver already spent the force budget and recorded
         // the load. Reconstruct its velocity change for the capsule sweep,
         // without applying the same impulse a second time.
-        if let [MoverSpec::LinearVelocity(d)] = asm.movers.as_slice() {
-            let ((_, axes), limit) = d.walker_drive(&asm.rot, asm.mass).expect("walker requires a local or world drive");
+        let mut drive = None;
+        for mover in &asm.movers {
+            let MoverSpec::LinearVelocity(d) = mover else { continue };
+            let Some(next) = d.walker_drive(&asm.rot, asm.mass) else { continue };
+            let combined = crate::rust_host::movement::compose_drive(drive, next);
+            drive = Some(combined);
+            if combined.0.1 == motion::MoverAxes::Full { break; }
+        }
+        if let Some(((_, axes), limit)) = drive {
             walk.input.mover_velocity = Some(asm.lin_vel);
             walk.input.mover_axes = axes;
             asm.lin_vel = walk.motion.velocity;
