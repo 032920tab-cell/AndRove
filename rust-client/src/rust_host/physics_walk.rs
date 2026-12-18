@@ -771,14 +771,14 @@ impl Nearby<'_> {
         // The constraint solver already spent the force budget and recorded
         // the load. Reconstruct its velocity change for the capsule sweep,
         // without applying the same impulse a second time.
-        if !asm.movers.is_empty() && h > 0. {
+        if let [MoverSpec::LinearVelocity(d)] = asm.movers.as_slice() {
             let initial = asm.freefall_y + walk.params.gravity * h;
             let target = asm.lin_vel[1];
-            let force = (target - asm.freefall_y) / h;
+            let cap = d.vertical_lift().map_or(0., |(_, force)| force / asm.mass);
             asm.lin_vel[1] = initial;
             walk.input.mover_velocity = Some([0., target, 0.]);
             walk.input.mover_axes = motion::MoverAxes::Line([0., 1., 0.]);
-            walk.input.mover_max_accel = Some(motion::MoverLimit::Magnitude(force.abs()));
+            walk.input.mover_max_accel = Some(motion::MoverLimit::Magnitude(cap));
         }
         if let Some(target) = walk.destination.filter(|_| !walk.goal_swimming) {
             let delta = sub3(target, asm.pos);

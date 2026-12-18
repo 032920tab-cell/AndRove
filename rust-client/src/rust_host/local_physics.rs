@@ -4866,7 +4866,7 @@ fn run_simulation(
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && (combined_movers.is_empty() || (water.is_none()
-                    && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)] if d.vertical_lift())))
+                    && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)] if d.vertical_lift().is_some())))
                 && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
@@ -5389,6 +5389,27 @@ fn run_simulation(
     // alone would still count a belt or moving target's post-timeout travel.
     // Keep the common no-deadline path allocation-free and at constant dt.
     const TIME_EPS: f64 = 1e-9;
+    // Split a lift at the end of its ramp so both the character and
+    // moving obstacles use the same clock for impacts during the coast.
+    if drive_count != 0 {
+        let count = assemblies.len().max(1);
+        let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
+        let cap = (budget / count / count).min(regular_steps * 16);
+        for body in &assemblies {
+            if regular_steps + boundaries.len() >= cap { break; }
+            if body.walk.is_none() { continue; }
+            let [MoverSpec::LinearVelocity(d)] = body.movers.as_slice() else { continue };
+            let Some((speed, force)) = d.vertical_lift() else { continue };
+            let delta = speed - body.lin_vel[1];
+            let accel = (force / body.mass).copysign(delta) - gravity;
+            if accel != 0. {
+                let time = delta / accel;
+                if time > TIME_EPS && time < dt - TIME_EPS {
+                    boundaries.push(time);
+                }
+            }
+        }
+    }
     if !deadlines.is_empty() || !boundaries.is_empty() {
         deadlines.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
         boundaries.extend(deadlines.iter().map(|&(_, time)| time));

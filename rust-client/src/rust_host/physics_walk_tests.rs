@@ -2650,6 +2650,32 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn vertical_lift_coasts_after_reaching_speed_in_either_direction() {
+    for initial in [0, 60] {
+        for n in [1, 2, 5] {
+            run(&format!(r#"
+                workspace.Gravity=600
+                root.CFrame=CFrame.new(0,20,0)
+                root.AssemblyLinearVelocity=v(0,{initial},0)
+                local lift=Instance.new("LinearVelocity",root)
+                lift.Attachment0=Instance.new("Attachment",root)
+                lift.RelativeTo=Enum.ActuatorRelativeTo.World
+                lift.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                lift.LineDirection=Vector3.yAxis
+                lift.LineVelocity=30
+                lift.ForceLimitsEnabled=true
+                lift.MaxForce=({initial}==0 and 4200 or 3000)*root.AssemblyMass
+                h:Move(Vector3.zero,false)
+                for i=1,{n} do workspace:StepPhysics(1/(60*{n})) end
+                local expected=20+({initial}+30)/240+30/120
+                assert(math.abs(root.Position.Y-expected)<.0001,tostring(root.Position))
+                assert(math.abs(root.AssemblyLinearVelocity.Y-30)<.001,tostring(root.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
 fn moving_ceiling_measures_lift_speed_at_impact() {
     run_after(r#"
         workspace.Gravity=0

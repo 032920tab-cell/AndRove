@@ -295,10 +295,12 @@ impl OwnedLinear {
 }
 
 impl Drive {
-    pub(super) fn vertical_lift(&self) -> bool {
-        self.dimensions == 1 && !self.frame.follows_self && !self.frame.has_reference()
-            && self.frame.axes[3].abs() == 1. && self.frame.axes[3] * self.target[0] > 0.
-            && matches!(self.limit, Limit::Magnitude(cap) if cap.is_finite())
+    pub(super) fn vertical_lift(&self) -> Option<(f64, f64)> {
+        let Limit::Magnitude(cap) = self.limit else { return None };
+        let speed = self.frame.axes[3] * self.target[0];
+        (self.dimensions == 1 && !self.frame.follows_self && !self.frame.has_reference()
+            && self.frame.axes[3].abs() == 1. && speed > 0. && cap.is_finite())
+            .then_some((speed, cap))
     }
 
     pub(super) fn resting_brake(&self, angular: bool) -> bool {
