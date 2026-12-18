@@ -246,7 +246,7 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 }
 
 #[derive(Clone, Default)]
-struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>)>>>);
+struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>, f64)>>>);
 type LimitedTarget = (MoverTarget, Option<crate::humanoid_motion::MoverLimit>);
 
 pub(in crate::rust_host) fn compose_drive(previous: Option<LimitedTarget>, next: LimitedTarget) -> LimitedTarget {
@@ -521,6 +521,26 @@ fn active_character_mover_velocity(
     combined.map(|target| (target, max_accel))
 }
 
+fn vertical_accel(ctx: &WorldRef, root: &str) -> f64 {
+    let mut force = 0.;
+    for class in ["BodyForce", "VectorForce"] {
+        let ids = {
+            let w = ctx.borrow();
+            if w.nodes.first_live_id_of_class(class).is_none() { continue; }
+            w.nodes.class_ids_unordered(&[class])
+        };
+        for id in ids {
+            if let Some(y) = crate::rust_host::frame_phases::local_physics::character_lift(ctx, &id, class, root) {
+                force += y;
+            }
+        }
+    }
+    if force == 0. { return 0.; }
+    crate::rust_host::geometry::query_mass(ctx, root, "AssemblyMass", &mut 0)
+        .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.)
+        .map(|m| force / m).filter(|a| a.is_finite() && a.abs() <= 1e6).unwrap_or(0.)
+}
+
 pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua::Result<()> {
     if replaying_intents(lua) || world::uses_actor_namespace(ctx) {
         return Ok(());
@@ -536,6 +556,8 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         let world = ctx.borrow();
         if world.nodes.first_live_id_of_class("BodyVelocity").is_none()
             && world.nodes.first_live_id_of_class("LinearVelocity").is_none()
+            && world.nodes.first_live_id_of_class("BodyForce").is_none()
+            && world.nodes.first_live_id_of_class("VectorForce").is_none()
         {
             return Ok(());
         }
@@ -546,11 +568,12 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     };
 
     let desired = active_character_mover_velocity(lua, ctx, &character, &root);
+    let lift = vertical_accel(ctx, &root);
     let unchanged = {
         let guard = state.borrow();
         match guard.get(&world_key) {
-            None => desired.is_none(),
-            Some((prev_root, prev_vel)) => prev_root == &root && *prev_vel == desired,
+            None => desired.is_none() && lift == 0.,
+            Some((prev_root, prev_vel, prev_lift)) => prev_root == &root && *prev_vel == desired && *prev_lift == lift,
         }
     };
     if unchanged {
@@ -566,6 +589,7 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         ctx,
         json!({
             "kind": "BodyMoverVelocity",
+            "vertical_accel": lift,
             "root_id": root,
             "player_id": player,
             "character_id": character,
@@ -576,8 +600,8 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     )?;
 
     let mut guard = state.borrow_mut();
-    if desired.is_some() {
-        guard.insert(world_key, (root, desired));
+    if desired.is_some() || lift != 0. {
+        guard.insert(world_key, (root, desired, lift));
     } else {
         guard.remove(&world_key);
     }

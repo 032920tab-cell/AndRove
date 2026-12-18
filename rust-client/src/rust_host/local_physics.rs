@@ -4872,12 +4872,9 @@ fn run_simulation(
                         d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
                             && d.walker_drive(&root_rot, mass).is_some(),
                     MoverSpec::Force { force, frame, location: None } => {
-                        let [x, y, z] = mul_mat_vec(&frame.basis(&root_rot), *force);
+                        let Some(y) = centered_lift(frame, &root_rot, *force) else { return false };
                         vertical_force += y;
-                        // Quarter turns in an attachment's f32 CFrame leave
-                        // a tiny horizontal component even for vertical lift.
-                        let tolerance = if frame.fixed_world() { 0. } else { y.abs() * 1e-6 };
-                        x.abs() <= tolerance && z.abs() <= tolerance
+                        true
                     }
                     _ => false,
                 })
@@ -9170,6 +9167,24 @@ fn fire_pair_touch(
 }
 
 // --- Mover & Constraint Parsing ---
+
+fn centered_lift(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> Option<f64> {
+    let [x, y, z] = mul_mat_vec(&frame.basis(rot), force);
+    // Quarter turns in an attachment's f32 CFrame leave a tiny horizontal component.
+    let tolerance = if frame.fixed_world() { 0. } else { y.abs() * 1e-6 };
+    (x.abs() <= tolerance && z.abs() <= tolerance && y.is_finite()).then_some(y)
+}
+
+pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str, root: &str) -> Option<f64> {
+    let workspace = ctx.borrow().services.get("Workspace")?.clone();
+    let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
+    if !in_scope(id) { return None; }
+    let (part, spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
+    if part != root { return None; }
+    let MoverSpec::Force { force, frame, location: None } = spec else { return None };
+    let rot = if frame.fixed_world() { IDENTITY_ROT } else { read_part_frame(ctx, root)?.1 };
+    centered_lift(&frame, &rot, force)
+}
 
 fn build_mover_spec(
     ctx: &world::WorldRef,

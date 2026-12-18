@@ -42,6 +42,39 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn vertical_force_intents_follow_attachment_edits_and_removal() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        root.Size = Vector3.new(2,2,1)
+        local weight = root.AssemblyMass * 100
+        local legacy = Instance.new("BodyForce")
+        legacy.Force = Vector3.yAxis * weight
+        legacy.Parent = root
+        lift = Instance.new("VectorForce")
+        lift.ApplyAtCenterOfMass = true
+        lift.Attachment0 = Instance.new("Attachment",root)
+        lift.Attachment0.CFrame = CFrame.Angles(0,0,math.pi/2)
+        lift.Force = Vector3.xAxis * (weight/2)
+        lift.Parent = root
+    "#).exec().unwrap();
+    for (edit, expected) in [("",150.), ("lift.Attachment0.CFrame=CFrame.identity",100.),
+        ("lift.Parent.BodyForce:Destroy()",0.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert!(last["velocity"].is_null());
+        assert!((last["vertical_accel"].as_f64().unwrap()-expected).abs()<1e-4, "{last}");
+    }
+}
+
+#[test]
 fn humanoid_move_and_move_to_preserve_local_intent_shapes() {
     let (lua, world) = runtime();
     let mutation_cursor = world.borrow().effects["mutations"]

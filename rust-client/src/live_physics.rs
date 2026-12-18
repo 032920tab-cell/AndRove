@@ -421,6 +421,7 @@ pub struct LivePhysicsSimulator {
     mover_velocity: Option<[f64; 3]>,
     mover_axes: humanoid_motion::MoverAxes,
     mover_max_accel: Option<humanoid_motion::MoverLimit>,
+    vertical_accel: f64,
     velocity_pending: bool,
     launch_drift: [f64; 2],
     gravity: f64,
@@ -500,6 +501,7 @@ impl LivePhysicsSimulator {
             mover_velocity: None,
             mover_axes: humanoid_motion::MoverAxes::Full,
             mover_max_accel: None,
+            vertical_accel: 0.,
             velocity_pending: false,
             launch_drift: [0.; 2],
             gravity,
@@ -575,7 +577,7 @@ impl LivePhysicsSimulator {
             mover_velocity: self.mover_velocity,
             mover_axes: self.mover_axes,
             mover_max_accel: self.mover_max_accel,
-            no_gravity: self.flying,
+            no_gravity: self.flying && self.vertical_accel == 0.,
             keep_velocity: self.free_motion || self.velocity_pending,
             facing,
             floor_hint,
@@ -583,7 +585,11 @@ impl LivePhysicsSimulator {
     }
 
     fn motion_params(&self) -> humanoid_motion::Params {
-        humanoid_motion::Params::new(self.walk_speed, self.stepper.gravity, self.max_slope_angle)
+        let mut params = humanoid_motion::Params::new(self.walk_speed, self.stepper.gravity, self.max_slope_angle);
+        if self.vertical_accel != 0. {
+            params.gravity = if self.flying { 0. } else { params.gravity } - self.vertical_accel;
+        }
+        params
     }
 
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
@@ -4215,6 +4221,9 @@ impl LocalPrediction {
                     self.rejected_intents += 1;
                     continue;
                 }
+                if intent.get("vertical_accel").is_some_and(|a| !a.as_f64().is_some_and(|v| v.abs() <= 1e6)) {
+                    return Err(LivePhysicsError::InvalidIntent);
+                }
                 let raw = intent
                     .get("velocity")
                     .or_else(|| intent.get("vector"))
@@ -4832,6 +4841,7 @@ impl LocalPrediction {
                             received_vector_ref(Some(raw)).ok_or(LivePhysicsError::InvalidIntent)?;
                         simulator.set_limited_mover(Some(v), mover_axes(control)?, mover_limit(control)?)?;
                     }
+                    simulator.vertical_accel = control["vertical_accel"].as_f64().unwrap_or_default();
                     self.accepted_velocities += 1;
                 }
                 Some("SetStateEnabled") => {
@@ -9931,6 +9941,23 @@ mod tests {
             top = top.max(frame.position[1]);
         }
         assert!(top > 3.0 + 1.0, "rose to {top}");
+    }
+
+    #[test]
+    fn vertical_force_intent_lifts_then_coasts_after_release() {
+        let world = received_world(7.);
+        let parents = test_parents();
+        let mut pred = LocalPrediction::default();
+        let lift = |sequence, accel: f64| serde_json::json!({
+            "sequence":sequence,"kind":"BodyMoverVelocity","root_id":"1:6",
+            "player_id":"1:2","character_id":"1:3","velocity":null,"vertical_accel":accel
+        });
+        pred.advance(&world.view(), &parents, "1:2", 42, 7, true, &[lift(1,396.2)], 1.).unwrap();
+        let raised = pred.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.1).unwrap().unwrap();
+        assert!(raised.velocity[1] > 15., "{:?}", raised.velocity);
+        let coast = pred.advance(&world.view(), &parents, "1:2", 42, 7, true, &[lift(2,0.)], 1.15).unwrap().unwrap();
+        assert!(coast.velocity[1] > 0. && coast.velocity[1] < raised.velocity[1]);
+        assert!(coast.position[1] > raised.position[1]);
     }
 
     #[test]
