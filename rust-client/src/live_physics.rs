@@ -1200,20 +1200,30 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
     let value = &intent["motor_group"];
     if value.is_null() { return Ok(None); }
     let invalid = || LivePhysicsError::InvalidIntent;
-    let rows = value.as_array().filter(|rows| rows.len() >= 2).ok_or_else(invalid)?;
+    use crate::rust_host::frame_phases::local_physics::SpinRow;
+    let rows = value.as_array().filter(|rows| !rows.is_empty()).ok_or_else(invalid)?;
     let inertia = motor_cost(intent)?.ok_or_else(invalid)?;
     let inverse = inverse_wedge_tensor(inertia, 1.).map_err(|_| invalid())?;
     let mut drives = Vec::with_capacity(rows.len());
     for row in rows {
-        let pair = row.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
-        let target = received_vector_ref(pair.first()).ok_or_else(invalid)?;
-        if target.iter().any(|v| v.abs() > 1e6) { return Err(invalid()); }
-        let max_torque = if pair[1].is_null() { f64::INFINITY }
-            else { pair[1].as_f64().filter(|v| *v > 0.).ok_or_else(invalid)? };
-        drives.push(AngularDrive {
-            target: AngularTarget::Constraint { target, local: false, max_torque, reference_spin: [0.; 3] },
-            gain: 0., limits: [0.; 3], inverse_moments: [0.; 3],
-        });
+        let command = <SpinRow as serde::Deserialize>::deserialize(row).map_err(|_| invalid())?;
+        let valid_speed = |v: [f64; 3]| v.iter().all(|x| x.abs() <= 1e6);
+        let (target, gain, limits) = match command {
+            SpinRow::Constraint(target, cap) => {
+                if !valid_speed(target) || cap.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                (AngularTarget::Constraint { target, local: false, max_torque: cap.unwrap_or(f64::INFINITY),
+                    reference_spin: [0.; 3] }, 0., [Some(0.); 3])
+            }
+            SpinRow::Speed { speed, gain, limits } if valid_speed(speed) =>
+                (AngularTarget::Speed(speed), gain, limits),
+            SpinRow::Gyro { rotation, gain, damping, limits }
+                if damping >= 0. && crate::physics_sender::validate_rotation(rotation) =>
+                (AngularTarget::Orientation(rotation, damping), gain, limits),
+            _ => return Err(invalid()),
+        };
+        if gain < 0. || limits.iter().flatten().any(|v| *v < 0.) { return Err(invalid()); }
+        drives.push(AngularDrive { target, gain, limits: limits.map(|v| v.unwrap_or(f64::INFINITY)),
+            inverse_moments: [0.; 3] });
     }
     Ok(Some(Arc::new(MotorGroup { inverse, drives })))
 }

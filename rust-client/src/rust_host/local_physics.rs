@@ -9197,17 +9197,35 @@ fn drives_yaw(spec: &MoverSpec, pos: [f64; 3], rot: &[f64; 9]) -> bool {
     }
 }
 
-pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str,
-    belongs: impl Fn(&str) -> bool) -> Option<Option<([f64; 3], f64)>> {
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum SpinRow {
+    Constraint([f64; 3], Option<f64>),
+    Speed { speed: [f64; 3], gain: f64, limits: [Option<f64>; 3] },
+    Gyro { rotation: [f64; 9], gain: f64, damping: f64, limits: [Option<f64>; 3] },
+}
+
+pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str, root: &str,
+    belongs: impl Fn(&str) -> bool) -> Option<Option<SpinRow>> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
-    let (part, spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
+    let (part, mut spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
     if !belongs(&part) || spec.relative_body().is_some_and(belongs) { return None; }
     let (pos, rot) = read_part_frame(ctx, &part)?;
     if !drives_yaw(&spec, pos, &rot) { return None; }
+    if part != root && matches!(spec, MoverSpec::BodyGyro { .. }) {
+        let (_, root_rot) = read_part_frame(ctx, root)?;
+        spec.rebase([0.; 3], mul_mat(&transpose_mat(&root_rot), &rot));
+    }
+    let limits = |v: [f64; 3]| v.map(|x| x.is_finite().then_some(x.max(0.)));
     Some(match spec {
-        MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &part, &rot),
+        MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &part, &rot)
+            .map(|(omega, max)| SpinRow::Constraint(omega, max.is_finite().then_some(max))),
+        MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } =>
+            Some(SpinRow::Speed { speed: ang_vel, gain: p, limits: limits(max_torque) }),
+        MoverSpec::BodyGyro { target_rot, max_torque, p, d } =>
+            Some(SpinRow::Gyro { rotation: target_rot, gain: p, damping: d, limits: limits(max_torque) }),
         _ => None,
     })
 }

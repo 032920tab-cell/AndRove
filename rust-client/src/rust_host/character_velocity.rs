@@ -1,5 +1,6 @@
 //! Forward current local-character root velocity and body-mover edits to the prediction owner.
 use super::*;
+use crate::rust_host::frame_phases::local_physics::SpinRow;
 use std::{cell::RefCell, collections::HashMap};
 
 /// Whether `id` is, or sits inside, a model directly under Workspace that is named like
@@ -253,7 +254,7 @@ struct SpinCommand {
     cost: Option<[[f64; 3]; 3]>,
     // For multiple drives, cost is the unscaled inertia tensor and each
     // row has its own torque budget. None encodes unlimited torque.
-    group: Vec<([f64; 3], Option<f64>)>,
+    group: Vec<SpinRow>,
 }
 type LimitedTarget = (MoverTarget, Option<crate::humanoid_motion::MoverLimit>);
 
@@ -570,17 +571,23 @@ fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCo
         };
         for id in ids {
             let Some(target) = crate::rust_host::frame_phases::local_physics::character_yaw_drive(
-                ctx, &id, class, |part| assembly.contains(part),
+                ctx, &id, class, assembly.root, |part| assembly.contains(part),
             ) else { continue };
-            let Some((omega, max)) = target else { return Some(SpinCommand::default()); };
-            let row = (omega, max.is_finite().then_some(max));
+            let Some(row) = target else { return Some(SpinCommand::default()); };
             if let Some(initial) = first {
                 if group.is_empty() { group.push(initial); }
                 group.push(row);
             } else { first = Some(row); }
         }
     }
-    let (target, cap) = first?;
+    let first = first?;
+    let (target, cap) = match first {
+        SpinRow::Constraint(target, cap) => (target, cap),
+        _ => {
+            if group.is_empty() { group.push(first); }
+            ([0.; 3], None)
+        }
+    };
     let scale = if group.is_empty() { cap } else { Some(1.) };
     let cost = if let Some(max) = scale {
         let Some(tensor) = assembly.parts().and_then(|parts|

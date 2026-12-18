@@ -42,6 +42,44 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn legacy_motor_intents_rebase_welded_gyro_and_keep_speed_limits() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        local side=Instance.new("Part",workspace)
+        side.CFrame=CFrame.Angles(0,math.pi/2,0)
+        local weld=Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1=root,side
+        local gyro=Instance.new("BodyGyro",side)
+        gyro.CFrame=side.CFrame
+        gyro.P,gyro.D=800,40
+        gyro.MaxTorque=Vector3.new(0,math.huge,0)
+        local speed=Instance.new("BodyAngularVelocity",root)
+        speed.P=1000
+        speed.AngularVelocity=Vector3.yAxis*10
+        speed.MaxTorque=Vector3.yAxis*60
+    "#).exec().unwrap();
+    super::refresh_movers(&lua,&world).unwrap();
+    let w=world.borrow();
+    let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+    let rows=last["motor_group"].as_array().unwrap();
+    assert_eq!(rows.len(),2);
+    assert_eq!(rows[0]["speed"],json!([0.,10.,0.]));
+    assert_eq!(rows[0]["limits"],json!([0.,60.,0.]));
+    assert_eq!(rows[1]["limits"],json!([0.,null,0.]));
+    assert_eq!(rows[1]["damping"],40.);
+    for i in 0..9 {
+        let expected=if i%4==0 { 1. } else { 0. };
+        assert!((rows[1]["rotation"][i].as_f64().unwrap()-expected).abs()<1e-6);
+    }
+}
+
+#[test]
 fn competing_motor_intents_preserve_independent_caps_and_release() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

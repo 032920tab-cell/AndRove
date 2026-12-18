@@ -1262,6 +1262,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_motor_prediction_replays_speed_then_gyro_braking() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        let group = |row: serde_json::Value| super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,0.,0.], "motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[row]
+        })).unwrap();
+        sim.motor_spin = Some([0.; 3]);
+        sim.motor_group = group(serde_json::json!({"speed":[8.,10.,0.],"gain":1000.,"limits":[0.,60.,0.]}));
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-3.).abs()<1e-7,"{:?}",sim.motor_rate);
+        assert_eq!(sim.motor_rate[0],0.);
+        sim.motor_group = group(serde_json::json!({"rotation":start,"gain":800.,"damping":40.,"limits":[0.,null,0.]}));
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        assert!(sim.motor_rate[1]<0.,"{:?}",sim.motor_rate);
+        let before = sim.rotation;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: Some(start) };
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,24);
+        assert_eq!(sim.rotation,before);
+    }
+
+    #[test]
     fn competing_motor_budgets_survive_replay_and_pending_removal() {
         let mut sim = test_simulator([0.,100.,0.]);
         let mut rewind = Rewind::default();
