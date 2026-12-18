@@ -545,11 +545,15 @@ fn controller_method(lua: &Lua, id: &str, args: MultiValue, method: &str) -> mlu
     Ok(MultiValue::new())
 }
 
+fn stick_active([x,y]: [f64;2]) -> bool {
+    x*x + y*y > 0.2*0.2
+}
+
 // Apply the radial deadzone only to movement, preserving raw queries.
 fn movement_stick(active: Option<&gamepads::Pad>) -> [f64; 2] {
     active.and_then(|pad| {
         let [x, y] = pad.sticks[0];
-        (pad.driving && x*x + y*y > 0.2*0.2).then_some([y, x])
+        (pad.driving && stick_active([x,y])).then_some([y, x])
     }).unwrap_or_default()
 }
 
@@ -946,7 +950,8 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 input_type.to_owned()
             };
             let stick = controller.is_some_and(|(_, code)| matches!(code, 1016 | 1017));
-            let driving = event["processed"] != true && ctx.borrow().focused_textbox.is_none();
+            let driving = s.window_focused && event["processed"] != true
+                && ctx.borrow().focused_textbox.is_none();
             let continuous = stick || matches!(input_type.as_str(), "MouseMovement" | "MouseWheel" | "Focus");
             if !continuous
                 && state_name == "Begin"
@@ -996,6 +1001,9 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             write_input_object(lua,ctx,&id,input_tag.clone(),key_tag.clone(),&state_name,&event)?;
             if let Some((slot, code)) = controller {
                 let pad = s.gamepads.entry(slot).or_default();
+                // A held stick produces Change events even while chat owns
+                // input. Only a new excursion from neutral may resume driving.
+                let can_steer = pad.driving || !stick_active(pad.sticks[0]);
                 pad.observed |= 1 << (code-1000);
                 pad.inputs.entry(code).and_modify(|s| s.position=pad_position)
                     .or_insert_with(|| gamepads::Sample { id:id.clone(), position:pad_position });
@@ -1010,7 +1018,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 }
                 if code == 1016 {
                     stick_direction = pad.direction(&event, &state_name);
-                    pad.driving = driving && !matches!(state_name.as_str(), "End" | "Cancel");
+                    pad.driving = driving && can_steer && !matches!(state_name.as_str(), "End" | "Cancel");
                 }
             }
             if continuous && !stick {
@@ -1033,11 +1041,11 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                         s.cancelled_contacts.remove(i);
                     }
                 }
-                let (order,previous,owned) = if let Some(contact) = s.contacts.get(&identity) {
-                    (contact.order,contact.pressure,contact.playback && playback)
+                let (order,previous,owned,can_drive) = if let Some(contact) = s.contacts.get(&identity) {
+                    (contact.order,contact.pressure,contact.playback && playback,contact.driving)
                 } else {
                     s.next_press = s.next_press.saturating_add(1);
-                    (s.next_press,1.,playback)
+                    (s.next_press,1.,playback,true)
                 };
                 let pressure = if controller.is_some() && matches!(key.as_str(),"ButtonL2"|"ButtonR2") {
                     event["position"][2].as_f64().unwrap_or(previous).clamp(0.,1.)
@@ -1046,7 +1054,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                     identity,
                     Contact {
                         playback: owned,
-                        driving: driving && (input_type == "Keyboard" ||
+                        driving: driving && can_drive && (input_type == "Keyboard" ||
                             (controller.is_some() && matches!(key.as_str(), "ButtonL2" | "ButtonR2"))),
                         touch_slot,
                         order,

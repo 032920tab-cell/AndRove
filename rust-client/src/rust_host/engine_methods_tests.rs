@@ -20,6 +20,63 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn vehicle_controls_stay_suspended_until_neutral_after_chat_or_focus_loss() -> Result<()> {
+    use crate::rust_host::input;
+    use serde_json::json;
+    let (lua,ctx)=setup()?;
+    let _sched=scheduler_for(&lua)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    lua.load(r#"
+        seat=Instance.new("VehicleSeat",workspace)
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        Instance.new("Part",model).Name="HumanoidRootPart"
+        local player=game:GetService("Players").LocalPlayer
+        player.Character=model
+        box=Instance.new("TextBox",player.PlayerGui)
+        seat:Sit(h)
+        function axes(t,s)
+            assert(seat.ThrottleFloat==t and seat.SteerFloat==s,
+                tostring(seat.ThrottleFloat)..","..tostring(seat.SteerFloat))
+        end
+    "#).exec()?;
+    let stick=|x:f64| input::action(&lua,&ctx,&json!([{
+        "input_type":"Gamepad1","key_code":"Thumbstick1","phase":"change","position":[x,0,0]
+    }]));
+    let pedal=|phase:&str,z:f64| input::action(&lua,&ctx,&json!([{
+        "input_type":"Gamepad1","key_code":"ButtonR2","phase":phase,"position":[0,0,z]
+    }]));
+    stick(0.75)?;
+    pedal("begin",0.5)?;
+    lua.load("axes(1,.75); box:CaptureFocus(); axes(0,0); box:ReleaseFocus()").exec()?;
+    pedal("change",0.6)?;
+    stick(0.625)?;
+    lua.load(r#"
+        axes(0,0)
+        local u=game:GetService("UserInputService")
+        assert(u:IsGamepadButtonDown("Gamepad1","ButtonR2"))
+        for _,input in u:GetGamepadState("Gamepad1") do
+            if input.KeyCode==Enum.KeyCode.Thumbstick1 then assert(input.Position.X==.625) end
+        end
+    "#).exec()?;
+    stick(0.125)?;
+    stick(-0.5)?;
+    lua.load("axes(0,-.5)").exec()?;
+    pedal("end",0.)?;
+    pedal("begin",0.3)?;
+    lua.load("axes(1,-.5)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Focus","phase":"end"}]))?;
+    stick(0.5)?;
+    lua.load("axes(0,0)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Focus","phase":"begin"}]))?;
+    stick(0.75)?;
+    lua.load("axes(0,0)").exec()?;
+    stick(0.)?;
+    stick(0.5)?;
+    lua.load("axes(0,.5)").exec()
+}
+
+#[test]
 fn vehicle_gamepad_priority_deadzone_and_reconnect() -> Result<()> {
     use crate::rust_host::input;
     use serde_json::json;
