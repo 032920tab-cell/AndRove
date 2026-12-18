@@ -530,6 +530,14 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         // A single interval (including a thin surface) remains exact.
         let span=scale3(ext,2./N as f64);
         let layers=i64::from(hi[1])-i64::from(lo[1])+1;
+        if let Some((axis @ (0 | 2), size)) = disk {
+            // Merge adjacent samples along the barrel, not across heights:
+            // separated horizontal strips have different chords and moments.
+            let mut strips = CylinderCut { omega, ..Default::default() };
+            if strips.horizontal_layers(grid, axis, center, size, min, span, lo[1], layers) {
+                return strips.finish(center);
+            }
+        }
         let bins=layers.min(N as i64);
         for ix in 0..N { for iz in 0..N {
             let x=min[0]+ix as f64*span[0];
@@ -1026,6 +1034,53 @@ struct CylinderCut {
 }
 
 impl CylinderCut {
+    // Keep the same upper bound on disk cuts as the 8³ fallback. If the
+    // shoreline is too fragmented, discard this partial sum and use bins.
+    fn horizontal_layers(&mut self, grid: &crate::save_game::terrain::Liquid,
+        axis: usize, center: Vector, size: Vector, min: Vector, span: Vector,
+        bottom: i32, layers: i64) -> bool {
+        if layers > (N * N) as i64 { return false; }
+        let side = 2 - axis;
+        let samples = |dim: usize| -> [i32; N] {
+            std::array::from_fn(|i| ((min[dim] + (i as f64 + 0.5) * span[dim]) / CELL_SIZE).floor() as i32)
+        };
+        let along = samples(axis);
+        let mut budget = N * N * N;
+        for (i, lateral) in samples(side).into_iter().enumerate() {
+            let mut cell = [0; 3];
+            cell[side] = lateral;
+            for k in 0..layers {
+                cell[1] = bottom + k as i32;
+                let mut start = 0;
+                let mut previous = None;
+                for j in 0..=N {
+                    let next = along.get(j).and_then(|&index| {
+                        cell[axis] = index;
+                        grid.cell(cell)
+                    });
+                    if next == previous { continue; }
+                    if let Some([base, top]) = previous {
+                        if budget == 0 { return false; }
+                        budget -= 1;
+                        let mut a = min;
+                        a[axis] += start as f64 * span[axis];
+                        a[side] += i as f64 * span[side];
+                        let mut b = a;
+                        b[axis] = min[axis] + j as f64 * span[axis];
+                        b[side] += span[side];
+                        let level = |v: u8| (f64::from(cell[1]) + f64::from(v) / 255.) * CELL_SIZE;
+                        a[1] = level(base);
+                        b[1] = level(top);
+                        self.add(axis, center, size, a, b, 1.);
+                    }
+                    start = j;
+                    previous = next;
+                }
+            }
+        }
+        true
+    }
+
     // Integrate the disk footprint once, even for separated wet intervals.
     // Horizontal moments are in unit-radius coordinates; vertical moments
     // are already measured in studs relative to the cylinder center.

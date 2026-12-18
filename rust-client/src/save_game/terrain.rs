@@ -1155,6 +1155,35 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_drum_layers_match_short_exact_sections() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
+        let mut lake = Liquid::default();
+        for x in 1..7 { for y in 1..6 { for z in 1..7 {
+            lake.insert_tile([x,y,z],Layer::Uniform([0,128]));
+        }}}
+        assert!(!lake.visit([8;3],[55;3],512,|_,_,_|{}));
+        let w = [1., -2., 3.];
+        for (axis, rot) in [
+            (0, rove_client_core::physics::IDENTITY_ROTATION),
+            (0, [1.,0.,0.,0.,0.8,-0.6,0.,0.6,0.8]),
+            (2, [0.,0.,1.,0.,1.,0.,-1.,0.,0.]),
+        ] {
+            let sample = |length| received_with_budget(
+                &lake,2,[128.;3],&rot,[length,192.,192.],512,Some(w));
+            // Same disk, but only two tiles along the axis: 2*6*40 < 512.
+            let exact = sample(32.);
+            let wet = sample(192.);
+            assert!((wet.fraction - exact.fraction).abs() < 1e-9, "{wet:?} vs {exact:?}");
+            assert!((wet.gradient - exact.gradient).abs() < 1e-9);
+            for i in 0..3 {
+                assert!((wet.center[i] - exact.center[i]).abs() < 1e-8);
+                let extra = if i == axis { 0. } else { w[i]*(192.*192.-32.*32.)/12. };
+                assert!((wet.spin_load.unwrap()[i] - exact.spin_load.unwrap()[i] - extra).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
     fn upright_drum_preserves_layer_spacing_and_end_pressure_while_rolling() {
         use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
         let mut lake = Liquid::default();
