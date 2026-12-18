@@ -586,9 +586,10 @@ impl Collider {
         let travel = length(horizontal);
         if travel <= EPS { return None; }
         let dir = scale(horizontal, 1. / travel);
-        let low = (linear[1] + bend).min(0.);
         let peak = (-linear[1] / (2. * bend)).clamp(0., 1.);
-        let high = (linear[1] + bend * peak) * peak;
+        let extreme = (linear[1] + bend * peak) * peak;
+        let low = (linear[1] + bend).min(0.).min(extreme);
+        let high = (linear[1] + bend).max(0.).max(extreme);
         let mut origin = bottom;
         origin[1] += low;
         let (distance, normal, _) = self.capsule_impact(origin, height + high - low, dir, radius, travel)?;
@@ -1571,6 +1572,15 @@ impl CollisionWorld {
     }
 
     pub(crate) fn moving_head(shape: &Collider, start: Vec3, linear: Vec3, bend: f64, radius: f64) -> Option<(f64, RayHit)> {
+        if bend > 0. {
+            let low = (-linear[1] / (2. * bend)).max(0.);
+            if low >= 1. { return None; }
+            let mut origin = std::array::from_fn(|i| start[i] + linear[i] * low);
+            origin[1] += bend * low * low;
+            return Self::arc_hits(origin, [linear[0], linear[1].max(0.), linear[2]], bend, radius,
+                1. - low, |n| n[1] < -1e-6, std::iter::once((0, shape)))
+                .map(|(t, hit)| (low + t, hit));
+        }
         if linear[1] <= 0. { return None; }
         let limit = (-linear[1] / (2. * bend)).min(1.);
         Self::arc_hits(start, linear, bend, radius, limit, |n| n[1] < -1e-6, std::iter::once((0, shape)))
@@ -1591,7 +1601,8 @@ impl CollisionWorld {
                 |n| n[1] >= slope, std::iter::once((0, shape)))
                 .map(|(t, hit)| (peak + t, hit));
         }
-        Self::arc_hits(start, linear, bend, 0., 1., |n| n[1] >= slope, std::iter::once((0, shape)))
+        let limit = if bend > 0. { (-linear[1] / (2. * bend)).min(1.) } else { 1. };
+        Self::arc_hits(start, linear, bend, 0., limit, |n| n[1] >= slope, std::iter::once((0, shape)))
     }
 
     fn arc_hits<'a>(start: Vec3, linear: Vec3, bend: f64, radius: f64, mut limit: f64,

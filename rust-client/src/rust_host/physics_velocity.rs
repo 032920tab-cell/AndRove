@@ -295,6 +295,12 @@ impl OwnedLinear {
 }
 
 impl Drive {
+    pub(super) fn vertical_lift(&self) -> bool {
+        self.dimensions == 1 && !self.frame.follows_self && !self.frame.has_reference()
+            && self.frame.axes[3].abs() == 1. && self.frame.axes[3] * self.target[0] > 0.
+            && matches!(self.limit, Limit::Magnitude(cap) if cap.is_finite())
+    }
+
     pub(super) fn resting_brake(&self, angular: bool) -> bool {
         // Attachment1 adds its own motion even at a zero target. A rotating
         // Attachment0 can tilt a linear brake into the gravity axis.

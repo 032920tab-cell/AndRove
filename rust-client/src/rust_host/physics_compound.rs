@@ -350,7 +350,8 @@ impl BodyHit {
         if let Some(frame) = frame {
             frame.swept_pair(rider, object, &rider.root_id, id, time, summaries::Face {
                 point, normal, area: 0., length: 0.,
-            }, rotating.map(|(_, velocity)| velocity), shared_fall(object));
+            }, rotating.map(|(_, velocity)| velocity), shared_fall(object)
+                && rider.walk.as_ref().is_some_and(|w| w.arc_bend < 0.));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
         if matches!(coupled, Some((0., _))) { return; }
@@ -371,7 +372,7 @@ impl BodyHit {
         if rider.grounded { response[1] = 0.; }
         let inverse = 1. / object.mass + dot3(normal, response);
         let push = scale3(normal, -1. / object.mass);
-        let ballistic = arc_bend < 0. && substep > 0.;
+        let ballistic = arc_bend != 0. && substep > 0.;
         let mut incoming = rider.lin_vel;
         if ballistic {
             incoming[1] -= 2. * arc_bend * (1. - time) / substep;
@@ -632,7 +633,7 @@ impl Shapes {
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
             for (x,z) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)) {
                 let offset = [x,0.,z];
-                let (time, point, n) = if bend < 0. {
+                let (time, point, n) = if bend != 0. {
                     let origin = add3(sub3(end, travel), offset);
                     if let Some((time, hit)) = crate::collision_world::CollisionWorld::moving_foot(
                         &c, origin, linear, bend, slope,
@@ -696,7 +697,7 @@ impl Shapes {
         if sweep { area = area.swept(scale3(relative, -1.)); }
         // Gravity cancels in the relative frame when both bodies fall
         // freely. A driven roof, on the other hand, can hold its speed.
-        let gravity = rider.walk.as_ref()?.arc_bend.min(0.);
+        let gravity = rider.walk.as_ref()?.arc_bend;
         let free = gravity < 0. && shared_fall(object) && substep > 0.;
         let mut head_end = center;
         let mut head_path = relative;
@@ -717,6 +718,10 @@ impl Shapes {
         if curve < 0. && linear[1] > 0. {
             let peak = (-linear[1] / (2. * curve)).min(1.);
             area.max[1] = area.max[1].max(start[1] + radius + peak * (linear[1] + curve * peak));
+        } else if curve > 0. {
+            let low = (-linear[1] / (2. * curve)).clamp(0., 1.);
+            let height = if sideways { center[1] - rider.pos[1] + rider.collision_half()[1] } else { radius };
+            area.min[1] = area.min[1].min(start[1] - height + low * (linear[1] + curve * low));
         }
         if spin::traced(object) && object.walk_target {
             let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
@@ -749,7 +754,7 @@ impl Shapes {
             let pose = precise::piece(object, piece.index);
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
-            if sideways && curve < 0. && !spin::traced(object) {
+            if sideways && curve != 0. && !spin::traced(object) {
                 let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
                 let height = (center[1] - bottom).max(0.);
                 let mut origin = start;
@@ -784,7 +789,7 @@ impl Shapes {
                     }
                 }
             }
-            if curve < 0. && !spin::traced(object) {
+            if curve != 0. && !spin::traced(object) {
                 if let Some((t, hit)) = crate::collision_world::CollisionWorld::moving_head(&c, start, linear, curve, radius) {
                     let time = since + (1. - since) * t;
                     if best.is_none_or(|old: BodyHit| time < old.time) {

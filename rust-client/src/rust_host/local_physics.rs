@@ -4865,7 +4865,8 @@ fn run_simulation(
             character_id = scan.characters.get(cid.as_str()).copied();
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
-                && combined_movers.is_empty()
+                && (combined_movers.is_empty() || (water.is_none()
+                    && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)] if d.vertical_lift())))
                 && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
@@ -6380,7 +6381,7 @@ impl<'a> SweepContacts<'a> {
 
 fn accumulate_forces(ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64, readings: &mut loads::Readings) {
     // The walking controller integrates gravity and horizontal speed itself.
-    if asm.walk.is_some() {
+    if asm.walk.is_some() && asm.movers.is_empty() {
         return;
     }
     let mut has_horiz_mover = false;

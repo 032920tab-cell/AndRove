@@ -768,6 +768,18 @@ impl Nearby<'_> {
         // the forward input that controls climbing speed. Re-aim before
         // computing swept bounds so they cover the faster approach.
         let walk = asm.walk.as_mut().unwrap();
+        // The constraint solver already spent the force budget and recorded
+        // the load. Reconstruct its velocity change for the capsule sweep,
+        // without applying the same impulse a second time.
+        if !asm.movers.is_empty() && h > 0. {
+            let initial = asm.freefall_y + walk.params.gravity * h;
+            let target = asm.lin_vel[1];
+            let force = (target - asm.freefall_y) / h;
+            asm.lin_vel[1] = initial;
+            walk.input.mover_velocity = Some([0., target, 0.]);
+            walk.input.mover_axes = motion::MoverAxes::Line([0., 1., 0.]);
+            walk.input.mover_max_accel = Some(motion::MoverLimit::Magnitude(force.abs()));
+        }
         if let Some(target) = walk.destination.filter(|_| !walk.goal_swimming) {
             let delta = sub3(target, asm.pos);
             if walk.climbing_goal || walk_goal_pending(delta[1], walk.goal_feet, false, asm.grounded) {
@@ -792,7 +804,7 @@ impl Nearby<'_> {
         let reach = |transport: f64| r + h * (speed + transport).min(max_speed);
         // A fast stroke can end on dry land. Include the faster dry
         // movement and possible floor transport after crossing the bank.
-        let stroke = walk.input.mover_velocity;
+        let stroke = walk.input.mover_velocity.filter(|_| asm.movers.is_empty());
         let radius = motion::body_radius(&dims);
         // A fixed goal can turn a level walk into a dive (or vice versa)
         // during the inner steps. Cover both directions in the query.
@@ -810,6 +822,13 @@ impl Nearby<'_> {
         let mut area =
             Aabb3::from_center_extents(asm.pos, [horizontal, dims.root_half[1], horizontal])
                 .swept(scale3(travel, h));
+        if !asm.movers.is_empty() {
+            if let Some(target) = walk.input.mover_velocity {
+                let y = asm.pos[1] + target[1] * h;
+                area.max[1] = area.max[1].max(y + dims.root_half[1]);
+                area.min[1] = area.min[1].min(y - dims.root_half[1]);
+            }
+        }
         area.min[1] -= dims.leg + motion::GROUND_SNAP + walk.params.gravity * h * h;
         // On entry a downward stroke may exceed the current fall speed.
         // The sweep already includes travel down to the old velocity.
@@ -1028,10 +1047,12 @@ impl Nearby<'_> {
         let m = &walk.motion;
         // Only an uninterrupted ballistic step can be rewound as one arc.
         // A roof, stroke, speed cap or landing may have changed the path.
-        let bend = -0.5 * walk.params.gravity * h * h;
+        let lift = walk.input.mover_max_accel.is_some() && m.velocity[1] > asm.lin_vel[1];
+        let bend = if lift { 0.5 * (m.velocity[1] - asm.lin_vel[1]) * h }
+            else { -0.5 * walk.params.gravity * h * h };
         walk.arc_bend = if !m.grounded
             && (m.position[1] - start[1] - (asm.lin_vel[1] * h + bend)).abs() < 1e-8
-            && (m.velocity[1] - asm.lin_vel[1] + walk.params.gravity * h).abs() < 1e-8
+            && (lift || (m.velocity[1] - asm.lin_vel[1] + walk.params.gravity * h).abs() < 1e-8)
         { bend } else { 0. };
         if m.state == motion::CLIMBING {
             walk.base = [0.; 3];

@@ -2650,6 +2650,36 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn moving_ceiling_measures_lift_speed_at_impact() {
+    run_after(r#"
+        workspace.Gravity=0
+        local roof=block(0,22.225,0,10,.2,10)
+        roof.Anchored=false
+        roof.AssemblyLinearVelocity=v(3,0,0)
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=Vector3.zero
+        local lift=Instance.new("LinearVelocity",root)
+        lift.Attachment0=Instance.new("Attachment",root)
+        lift.RelativeTo=Enum.ActuatorRelativeTo.World
+        lift.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+        lift.LineDirection=Vector3.yAxis
+        lift.LineVelocity=200
+        lift.ForceLimitsEnabled=true
+        lift.MaxForce=3600*root.AssemblyMass
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==roof then impact=impact or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(impact,"missing lift impact")
+        assert(math.abs(impact.Time-1/120)<.00001,tostring(impact.Time))
+        assert(math.abs(impact.Point.Y-22.125)<.001,tostring(impact.Point))
+        assert(math.abs(impact.RelativeVelocity.Y+30)<.01,tostring(impact.RelativeVelocity))
+    "#);
+}
+
+#[test]
 fn moving_ceiling_reports_contact_before_the_jump_slows() {
     run_after(r#"
         workspace.Gravity=3600
