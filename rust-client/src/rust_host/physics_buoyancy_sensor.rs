@@ -47,6 +47,11 @@ fn probe(ctx: &world::WorldRef, id: &str) -> Option<[bool; 2]> {
 }
 
 fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<[bool; 2]> {
+    // Reads and explicit Sense calls share one sample. Terrain edits,
+    // reparenting and mode changes all invalidate the world stamp.
+    if let Some(outputs) = SensorHistory::<[bool; 2]>::get(lua, ctx, id) {
+        return Ok(outputs);
+    }
     if read_enum_val(ctx, id, "UpdateType") == Some(1) {
         return Ok(OUTPUTS.map(|key| read_bool(ctx, id, key).unwrap_or(false)));
     }
@@ -77,9 +82,6 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<[bool; 2]>
 
 fn get(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     let i = usize::from(key == OUTPUTS[1]);
-    if let Some(outputs) = SensorHistory::<[bool; 2]>::get(lua, ctx, id) {
-        return Ok(Some(Value::Boolean(outputs[i])));
-    }
     Ok(Some(Value::Boolean(update(lua, ctx, id)?[i])))
 }
 
@@ -101,4 +103,35 @@ fn set(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str, value: Value) -> m
 fn sense(lua: &Lua, ctx: &world::WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     update(lua, ctx, id)?;
     Ok(MultiValue::new())
+}
+
+#[test]
+fn repeated_sense_reuses_reads_until_terrain_or_mode_changes() {
+    let (lua, _, _) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        p.Position = Vector3.new(2,22,2)
+        s = Instance.new("BuoyancySensor", p)
+        assert(not s.FullySubmerged)
+    "#).exec().unwrap();
+    PROBES.with(|n| n.set(0));
+    lua.load(r#"
+        for i=1,32 do s:Sense() end
+        assert(not s.TouchingSurface)
+    "#).exec().unwrap();
+    assert_eq!(PROBES.with(|n| n.get()), 0);
+    lua.load(r#"
+        workspace.Terrain:FillBlock(CFrame.new(2,22,2), Vector3.one*12, Enum.Material.Water)
+        s:Sense()
+        assert(s.TouchingSurface and s.FullySubmerged)
+        s.UpdateType = Enum.SensorUpdateType.Manual
+        workspace.Terrain:Clear()
+        s:Sense()
+        assert(s.FullySubmerged)
+        s.UpdateType = Enum.SensorUpdateType.OnRead
+        s:Sense()
+        assert(not s.TouchingSurface and not s.FullySubmerged)
+    "#).exec().unwrap();
+    assert_eq!(PROBES.with(|n| n.get()), 2);
 }
