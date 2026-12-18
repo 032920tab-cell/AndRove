@@ -12181,6 +12181,43 @@ fn sleeping_chain_remeasures_every_span_after_payload_mass_changes() {
 }
 
 #[test]
+fn sleeping_pivots_wake_for_small_resolved_gravity_arms() {
+    for class in ["RopeConstraint","RodConstraint","HingeConstraint","BallSocketConstraint",
+                  "CylindricalConstraint","PlaneConstraint"] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.globals().set("kind",class).unwrap();
+        lua.load(r#"
+            workspace.Gravity=60
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            p.Position=Vector3.new(0,50,0)
+            q=Instance.new("Part",workspace)
+            q.Size,q.CanCollide=Vector3.one*2,false
+            q.Position=p.Position
+            a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            local j=Instance.new(kind,workspace)
+            if kind=="RopeConstraint" or kind=="RodConstraint" then
+                j.Length=4
+                q.Position=Vector3.new(0,46,0)
+            elseif kind=="PlaneConstraint" then
+                a.Axis=Vector3.yAxis
+            end
+            j.Attachment0,j.Attachment1=a,b
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+        lua.load(r#"
+            assert(q.AssemblyAngularVelocity.Magnitude==0,kind)
+            a.Position,b.Position=Vector3.new(0,0,-.00005),Vector3.new(0,0,-.00005)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load(r#"
+            local spin=q.AssemblyAngularVelocity.X
+            assert(spin>.00005,kind.." spin "..spin)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn sleeping_mesh_support_tracks_collision_volume_and_center_edits() {
     let (lua,ctx,sched)=tests::setup_world(vec![json!({
         "id":"load","class_name":"MeshPart","name":"Load","parent":"ws","server_owned":true,

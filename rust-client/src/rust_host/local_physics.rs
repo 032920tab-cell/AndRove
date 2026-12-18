@@ -2901,7 +2901,7 @@ fn active_mechanical_constraint_parts(
                     return None;
                 }
                 let arm = sub3(geometry::assembly_center_for_motion(ctx, tip)?, pivot);
-                if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= 1e-4 {
+                if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= GRAVITY_ARM_EPS {
                     pins.record_support(ctx, cid, tip);
                     return None;
                 }
@@ -3226,6 +3226,10 @@ fn balanced_spring(distance: f64, lo: f64, hi: f64, free: f64, stiffness: f64,
             && residual.abs() <= (weight.abs() * 1e-9).min(stiffness * 1e-9))
 }
 
+// An offset weight applies torque even when the joint has no position
+// error. Reject projection noise, not the larger positional solve slop.
+const GRAVITY_ARM_EPS: f64 = 1e-9;
+
 // Remove the components of gravity supported by the distance stops and
 // the fixed rod cone. Even a fully supported pivot may have an offset load.
 fn distance_gravity_load(
@@ -3294,7 +3298,7 @@ fn distance_gravity_load(
             torque = sub3(torque, scale3(blocked, dot3(torque, blocked)));
         }
     }
-    len3(torque) > 1e-4
+    len3(torque) > GRAVITY_ARM_EPS
 }
 
 // Gravity acts at the assembly center, which may be far from a welded hub.
@@ -3313,7 +3317,7 @@ fn pivot_gravity_load(
         // not through the arbitrary origin of the plane.
         if normal[0].hypot(normal[2]) > 1e-6 { return true; }
         return geometry::assembly_center_for_motion(ctx, part)
-            .is_some_and(|center| len3(cross3(sub3(center, q), normal)) > 1e-4);
+            .is_some_and(|center| len3(cross3(sub3(center, q), normal)) > GRAVITY_ARM_EPS);
     }
     if matches!(class, "SpringConstraint" | "RopeConstraint" | "RodConstraint") {
         let fixed = usize::from(reversed);
@@ -3340,10 +3344,10 @@ fn pivot_gravity_load(
     let pivot = if reversed && !cylinder { p } else { q };
     let arm = if reversed { sub3(pivot, center) } else { sub3(center, pivot) };
     let torque = [arm[2], 0., -arm[0]];
-    if len3(torque) <= 1e-4 { return false; }
+    if len3(torque) <= GRAVITY_ARM_EPS { return false; }
     if cylinder || class == "HingeConstraint" {
         let drive = dot3(col0(&b), torque);
-        if drive.abs() <= 1e-4 { return false; }
+        if drive.abs() <= GRAVITY_ARM_EPS { return false; }
         let spin = if cylinder { cylinder::Spin::read(ctx, id) } else { cylinder::Spin::hinge(ctx, id) };
         return !spin.angular_stop(&a, &b).is_some_and(|stop| stop.blocks(drive));
     }

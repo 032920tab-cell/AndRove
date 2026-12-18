@@ -502,7 +502,7 @@ impl Socket {
         }
         if let Some(max) = self.cone {
             if max == 0. {
-                return !self.universal && dot3(torque, primary).abs() > 1e-4;
+                return !self.universal && dot3(torque, primary).abs() > GRAVITY_ARM_EPS;
             }
             let (axis, angle) = swing(a, b);
             if max < std::f64::consts::PI && angle >= max - 1e-7 {
@@ -511,7 +511,7 @@ impl Socket {
                 torque = sub3(torque, scale3(axis, dot3(torque, axis).max(0.)));
             }
         }
-        len3(torque) > 1e-4
+        len3(torque) > GRAVITY_ARM_EPS
     }
 
     pub(super) fn spin_load(self, a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> bool {
