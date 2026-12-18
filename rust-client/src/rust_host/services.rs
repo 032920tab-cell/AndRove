@@ -241,8 +241,14 @@ struct TeleportServiceState {
     options_data: HashMap<String, Json>,
 }
 
+#[derive(Default)]
+struct TeleportSlot {
+    state: Option<TeleportServiceState>,
+    pending: Option<crate::live_runtime::TeleportPayload>,
+}
+
 type TeleportServiceStates =
-    Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, TeleportServiceState)>>>;
+    Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, TeleportSlot)>>>;
 
 struct WorkspaceRuntimeState {
     base_instant: Instant,
@@ -571,6 +577,20 @@ fn with_teleport_service_state<R>(
     ctx: &WorldRef,
     f: impl FnOnce(&mut TeleportServiceState) -> R,
 ) -> R {
+    with_teleport_slot(lua, ctx, |slot| {
+        let state = slot.state.get_or_insert_with(|| TeleportServiceState::from_arrival(lua, ctx));
+        if let Some(payload) = slot.pending.take() {
+            state.merge_handoff(payload);
+        }
+        f(state)
+    })
+}
+
+fn with_teleport_slot<R>(
+    lua: &Lua,
+    ctx: &WorldRef,
+    f: impl FnOnce(&mut TeleportSlot) -> R,
+) -> R {
     if lua.app_data_ref::<TeleportServiceStates>().is_none() {
         lua.set_app_data(TeleportServiceStates::default());
     }
@@ -590,7 +610,7 @@ fn with_teleport_service_state<R>(
     }
     let (_, state) = states
         .entry(key)
-        .or_insert_with(|| (weak, TeleportServiceState::from_arrival(lua, ctx)));
+        .or_insert_with(|| (weak, TeleportSlot::default()));
     f(state)
 }
 

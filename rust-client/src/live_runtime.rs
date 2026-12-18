@@ -4319,6 +4319,42 @@ mod tests {
 
     #[test]
     #[cfg(feature = "rust-host")]
+    fn teleport_settings_are_scoped_without_masking_destination_provider() {
+        use crate::rust_host::client_data::{Provider, Query};
+        struct Arrival;
+        impl Provider for Arrival {
+            fn lookup(&self, query: Query<'_>) -> Option<Value> {
+                (query.topic == "teleportArrival").then(|| json!({
+                    "data":{"level":7},"settings":{"route":"destination"}
+                }))
+            }
+        }
+        let mut config = RuntimeConfig::owned_fixture("").with_teleport_settings(TeleportSettings::default());
+        config.bind_teleport_scope(7, 123);
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        )).unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        let mut source = config.create_vm(snapshot.clone(), None).unwrap();
+        successful(&source.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            local ts = game:GetService("TeleportService")
+            ts:SetTeleportSetting("route","source")
+            ts:SetTeleportSetting("volume",0.5)
+        "#})).unwrap()).unwrap();
+        config.save_teleport_settings(&mut source);
+        let mut target = config.create_vm(snapshot, None).unwrap();
+        target.set_client_data_provider(Some(Box::new(Arrival))).unwrap();
+        let reply = target.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            local ts = game:GetService("TeleportService")
+            local data = ts:GetLocalPlayerTeleportData()
+            return data and data.level, ts:GetTeleportSetting("route"), ts:GetTeleportSetting("volume")
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        assert_eq!(reply["values"], json!([7.0,"destination",0.5]));
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
     fn teleport_settings_are_scoped_even_for_empty_arrivals() {
         let mut config = RuntimeConfig::owned_fixture("").with_teleport_settings(TeleportSettings::default());
         config.bind_teleport_scope(7, 123);

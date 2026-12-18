@@ -91,6 +91,22 @@ pub(super) fn track(
     });
 }
 
+impl TeleportServiceState {
+    pub(super) fn merge_handoff(&mut self, payload: TeleportPayload) {
+        self.arrival_data.get_or_insert(Json::Null);
+        if self.arriving_gui.is_none() && self.arriving_screen.is_none() {
+            if let Some(bytes) = payload.screen {
+                self.arriving_screen = serde_json::from_slice(&bytes).ok();
+            }
+        }
+        let target = Rc::make_mut(&mut self.settings);
+        for (key, value) in payload.settings {
+            if target.len() >= MAX_TELEPORT_SETTINGS { break; }
+            target.entry(key).or_insert_with(|| Rc::new(value));
+        }
+    }
+}
+
 impl Runtime {
     pub(crate) fn export_teleport_settings(&mut self) -> Result<Option<TeleportPayload>, String> {
         self.with_host_world(|lua, ctx| {
@@ -109,22 +125,11 @@ impl Runtime {
 
     pub(crate) fn import_teleport_settings(&mut self, payload: TeleportPayload) -> Result<(), String> {
         self.with_host_world(|lua, ctx| {
-            with_teleport_service_state(lua, ctx, |state| {
-                state.arrival_data.get_or_insert(Json::Null);
-                if state.arriving_gui.is_none() && state.arriving_screen.is_none() {
-                    if let Some(bytes) = payload.screen {
-                        state.arriving_screen = serde_json::from_slice(&bytes).ok();
-                    }
-                }
-                let target = Rc::make_mut(&mut state.settings);
-                for (key, value) in payload.settings {
-                    if target.len() >= MAX_TELEPORT_SETTINGS { break; }
-                    target.entry(key).or_insert_with(|| Rc::new(value));
-                }
-            });
+            // The owner installs the destination provider after VM creation.
+            // Don't consume its one-shot arrival lookup during handoff.
+            with_teleport_slot(lua, ctx, |slot| slot.pending = Some(payload));
             Ok(())
-        })?;
-        Ok(())
+        })?.ok_or_else(|| "Client closed".to_owned())
     }
 
     /// Consume an accepted local request. Pass the returned record to the
