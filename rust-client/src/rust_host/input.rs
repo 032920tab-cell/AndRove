@@ -907,7 +907,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             controller,
         ));
     }
-    for (event, input_type, key, state_name, controller) in parsed {
+    for (mut event, input_type, key, state_name, controller) in parsed {
         if matches!(state_name.as_str(), "connect" | "disconnect") {
             let standard=crate::input_bridge::standard_pad(&event)
                 .map(|(buttons,sticks,rumble)| (buttons,sticks,rumble && !playback && !synthetic));
@@ -976,9 +976,12 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                     (0..MAX_HELD).find(|i| !s.contacts.values().any(|c|c.touch_slot==Some(*i)))
                 });
             }
+            let mut pad_position = [0.;3];
             let existing = if let Some((slot, code)) = controller {
                 connected = !s.gamepads.contains_key(&slot);
-                s.gamepads.get(&slot).and_then(|p| p.inputs.get(&code)).cloned()
+                let previous = s.gamepads.get(&slot).and_then(|p| p.inputs.get(&code));
+                pad_position = gamepads::sample(&mut event,previous,&state_name,stick);
+                previous.map(|sample| sample.id.clone())
             } else if continuous {
                 s.continuous.get(&input_type).cloned()
             } else {
@@ -994,7 +997,8 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             if let Some((slot, code)) = controller {
                 let pad = s.gamepads.entry(slot).or_default();
                 pad.observed |= 1 << (code-1000);
-                pad.inputs.entry(code).or_insert_with(|| id.clone());
+                pad.inputs.entry(code).and_modify(|s| s.position=pad_position)
+                    .or_insert_with(|| gamepads::Sample { id:id.clone(), position:pad_position });
                 if stick {
                     pad.playback_sticks[(code-1016) as usize] = playback
                         && !matches!(state_name.as_str(),"End"|"Cancel");

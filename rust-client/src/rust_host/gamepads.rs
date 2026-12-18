@@ -4,9 +4,37 @@ use super::*;
 use crate::rust_host::{arg_cast, enums};
 use mlua::Result;
 
+pub(super) struct Sample {
+    pub id: String,
+    pub position: [f32;3],
+}
+
+// Compare the samples actually delivered to the VM, not intermediate
+// browser polls or a script's edits to the public InputObject.
+pub(super) fn sample(event: &mut Json, previous: Option<&Sample>, phase: &str, stick: bool) -> [f32;3] {
+    let old = previous.map_or([0.;3], |s| s.position);
+    let position = if matches!(phase,"End"|"Cancel") {
+        [0.;3]
+    } else if let Some(v) = event.get("position") {
+        [0,1,2].map(|i| v[i].as_f64().unwrap_or_default() as f32)
+    } else if phase == "Begin" && !stick {
+        [0.,0.,1.]
+    } else {
+        old
+    };
+    if event.get("position").is_none() || matches!(phase,"End"|"Cancel") {
+        event["position"] = json!(position);
+    }
+    if event.get("delta").is_none() {
+        let delta = [0,1,2].map(|i| (position[i]-old[i]).clamp(f32::MIN,f32::MAX));
+        event["delta"] = json!(delta);
+    }
+    position
+}
+
 #[derive(Default)]
 pub(super) struct Pad {
-    pub inputs: BTreeMap<i32, String>,
+    pub inputs: BTreeMap<i32, Sample>,
     // Cached idle InputObjects don't constitute evidence of a real input.
     pub observed: u32,
     pub sticks: [[f64;2];2],
@@ -305,8 +333,8 @@ pub(super) fn query(
                     && (p.observed | declared_keys(ctx,slot)) & (1 << (key-1000)) != 0);
                 return ret(Value::Boolean(yes));
             }
-            let yes = pad.and_then(|p| p.inputs.get(&key)).is_some_and(|id|
-                state.contacts.values().any(|contact| &contact.id == id));
+            let yes = pad.and_then(|p| p.inputs.get(&key)).is_some_and(|sample|
+                state.contacts.values().any(|contact| contact.id == sample.id));
             ret(Value::Boolean(yes))
         }
         _ => {
@@ -316,7 +344,7 @@ pub(super) fn query(
                 for key in 1000..=1017 {
                     if keys & (1 << (key-1000)) == 0 { continue; }
                     if method == "GetGamepadState" {
-                        let id=match pad.inputs.entry(key) {
+                        let sample=match pad.inputs.entry(key) {
                             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                             std::collections::btree_map::Entry::Vacant(e) => {
                                 let Some(name)=enums::catalog_name("KeyCode",i64::from(key)) else { continue };
@@ -325,10 +353,10 @@ pub(super) fn query(
                                 write_input_object(lua,ctx,&id,
                                     enum_json_lua(lua,"UserInputType",&format!("Gamepad{}",slot+1))?,
                                     enum_json_lua(lua,"KeyCode",name)?,"None",&Json::Null)?;
-                                e.insert(id)
+                                e.insert(Sample { id, position: [0.;3] })
                             }
                         };
-                        list.raw_push(world::instance(lua, ctx, id)?)?;
+                        list.raw_push(world::instance(lua, ctx, &sample.id)?)?;
                     } else if let Some(item) = enums::enum_item_by_value(lua, "KeyCode", key)? {
                         list.raw_push(item)?;
                     }

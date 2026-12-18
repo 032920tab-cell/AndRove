@@ -37,6 +37,46 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn gamepad_deltas_follow_delivered_samples_per_control_and_slot() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let _scheduler=install(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"change","input_type":"Gamepad1","key_code":"Thumbstick1","position":[0.25,-0.5,0]},
+        {"phase":"change","input_type":"Gamepad2","key_code":"Thumbstick1","position":[1,0,0]},
+        {"phase":"begin","input_type":"Gamepad1","key_code":"ButtonR2","position":[0,0,0.5]}
+    ]))?;
+    lua.load(r#"
+        v=vector.create
+        local all=uis:GetGamepadState("Gamepad1")
+        trigger,stick=all[1],all[2]
+        other=uis:GetGamepadState("Gamepad2")[1]
+        assert(stick.Delta==v(.25,-.5,0) and trigger.Delta==v(0,0,.5))
+        assert(other.Delta==v(1,0,0))
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"change","input_type":"Gamepad1","key_code":"Thumbstick1","position":[-0.5,0.25,0]},
+        {"phase":"change","input_type":"Gamepad1","key_code":"ButtonR2","position":[0,0,0.75],"delta":[0,0,0.125]}
+    ]))?;
+    lua.load(r#"
+        assert(stick.Delta==v(-.75,.75,0) and trigger.Delta==v(0,0,.125))
+        assert(other.Delta==v(1,0,0))
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([{"phase":"disconnect","input_type":"Gamepad1"}]))?;
+    lua.load(r#"
+        assert(stick.Position==v(0,0,0) and stick.Delta==v(.5,-.25,0))
+        assert(trigger.Position==v(0,0,0) and trigger.Delta==v(0,0,-.75))
+        assert(other.Position==v(1,0,0))
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"change","input_type":"Gamepad1","key_code":"Thumbstick1","position":[0.5,0,0]}
+    ]))?;
+    lua.load("assert(uis:GetGamepadState('Gamepad1')[1].Delta==v(.5,0,0))").exec()
+}
+
+#[test]
 fn gamepad_declared_keys_expose_idle_state_without_synthesizing_presses() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();
