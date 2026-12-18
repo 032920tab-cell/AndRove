@@ -6630,6 +6630,7 @@ fn hierarchy_changed(
 }
 
 fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
+    super::services::forget_debris(lua, ctx, id);
     super::engine_methods::forget(lua,id);
     super::player_lifecycle::forget(lua, ctx, id);
     super::gui::forget_selection(lua, ctx, id);

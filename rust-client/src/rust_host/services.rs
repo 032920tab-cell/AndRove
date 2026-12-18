@@ -76,7 +76,26 @@ struct ScheduledDebris {
     deadline: Instant,
 }
 
-type DebrisQueues = Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, VecDeque<ScheduledDebris>)>>>;
+#[derive(Default)]
+struct DebrisQueue {
+    items: VecDeque<ScheduledDebris>,
+    // An eviction or cancellation may leave an earlier wakeup, never a later one.
+    next: Option<Instant>,
+}
+
+type DebrisQueues = Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, DebrisQueue)>>>;
+
+pub(super) fn forget_debris(lua: &Lua, ctx: &WorldRef, id: &str) {
+    let Some(queues) = lua.app_data_ref::<DebrisQueues>() else { return };
+    let mut queues = queues.borrow_mut();
+    let key = world_key(ctx);
+    if let Some((_, queue)) = queues.get_mut(&key) {
+        queue.items.retain(|item| item.instance_id != id);
+        if queue.items.is_empty() {
+            queues.remove(&key);
+        }
+    }
+}
 type PlayerMouseCache = Rc<RefCell<HashMap<(usize, String), String>>>;
 
 struct RunServiceState {
@@ -739,20 +758,26 @@ pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             return Ok(());
         }
         let now = Instant::now();
+        if queue.next.is_some_and(|deadline| deadline > now) {
+            return Ok(());
+        }
         let world_ref = ctx.borrow();
         let mut due = Vec::new();
-        queue.retain(|item| {
+        let mut next = None;
+        queue.items.retain(|item| {
             if !world_ref.nodes.is_live(&item.instance_id) {
                 false
             } else if item.deadline <= now {
                 due.push(item.instance_id.clone());
                 false
             } else {
+                next = Some(item.deadline.min(next.unwrap_or(item.deadline)));
                 true
             }
         });
+        queue.next = next;
         drop(world_ref);
-        if queue.is_empty() {
+        if queue.items.is_empty() {
             queues.remove(&key);
         }
         due
@@ -1233,19 +1258,21 @@ fn debris_add_item(
         }
         let (_, queue) = queues
             .entry(key)
-            .or_insert_with(|| (weak_ctx, VecDeque::new()));
-        {
+            .or_insert_with(|| (weak_ctx, DebrisQueue::default()));
+        if queue.items.len() >= MAX_DEBRIS_ITEMS {
             let world_ref = ctx.borrow();
-            queue.retain(|queued| world_ref.nodes.is_live(&queued.instance_id));
+            queue.items.retain(|queued| world_ref.nodes.is_live(&queued.instance_id));
         }
-        let evicted = if queue.len() >= MAX_DEBRIS_ITEMS {
-            queue.pop_front()
+        let evicted = if queue.items.len() >= MAX_DEBRIS_ITEMS {
+            queue.items.pop_front()
         } else {
             None
         };
-        queue.push_back(ScheduledDebris {
+        let deadline = Instant::now() + delay;
+        queue.next = Some(deadline.min(queue.next.unwrap_or(deadline)));
+        queue.items.push_back(ScheduledDebris {
             instance_id: item_id,
-            deadline: Instant::now() + delay,
+            deadline,
         });
         evicted
     };

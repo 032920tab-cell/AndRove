@@ -485,6 +485,38 @@ fn debris_overflow_uses_full_destruction_and_keeps_new_items_queued() {
 }
 
 #[test]
+fn debris_earlier_deadline_wakes_an_idle_queue() -> mlua::Result<()> {
+    let (lua, world) = setup();
+    lua.load("d=game:GetService('Debris'); slow=Instance.new('Folder',game); d:AddItem(slow,60)").exec()?;
+    services::tick(&lua, &world)?;
+    for _ in 0..2 {
+        lua.load("fast=Instance.new('Folder',game); d:AddItem(fast,0)").exec()?;
+        services::tick(&lua, &world)?;
+        lua.load("assert(fast.Parent==nil and slow.Parent==game)").exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn debris_timer_does_not_follow_a_reused_replication_id() -> mlua::Result<()> {
+    let (lua, world) = setup();
+    lua.load("game:GetService('Debris'):AddItem(game.TaggedPart, 0)").exec()?;
+    world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"remove","sequence":2,"id":"part"}
+        ]}), None)?;
+    world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"create","sequence":3,"node":{"id":"part","class_name":"Part",
+                "name":"Replacement","parent":"game","server_owned":true}}
+        ]}), None)?;
+    assert!(world.borrow().nodes.is_live("part"));
+    services::tick(&lua, &world)?;
+    assert!(world.borrow().nodes.is_live("part"), "old timer destroyed replacement");
+    Ok(())
+}
+
+#[test]
 fn debris_zero_lifetime_destroys_the_local_item_on_tick() {
     let (lua, world) = setup();
     lua.load(
