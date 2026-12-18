@@ -328,12 +328,15 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         let purchases = crate::purchases::PurchasePolicy::from_env()?;
                         crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
                             user_id, allocation.place_id, None, None);
-                        let mut live = crate::live_session::run_with_options(
+                        let result = crate::live_session::run_with_options(
                             &allocation,
                             seconds,
                             runtime_config,
                             physics,
-                        )?;
+                        );
+                        let mut purchase_report = purchases.as_ref().map(|_| crate::purchases::status());
+                        crate::purchases::clear();
+                        let mut live = result?;
                         drop(resolver);
                         // Follow the game server's teleports, as a real client
                         // does, while the requested time lasts (at most 4 hops).
@@ -363,8 +366,10 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                         session.fork().map_err(safe_session_error)?, user_id, budget.token(&cancellation));
                                     crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
                                         user_id, next.place_id, None, None);
-                                    let previous = std::mem::replace(&mut live,
-                                        crate::live_session::run_with_options(&next, left, config, physics)?);
+                                    let result = crate::live_session::run_with_options(&next, left, config, physics);
+                                    purchase_report = purchases.as_ref().map(|_| crate::purchases::status());
+                                    crate::purchases::clear();
+                                    let previous = std::mem::replace(&mut live, result?);
                                     drop(resolver);
                                     hop["previous_session_ok"] = previous["ok"].clone();
                                     hops.push(hop);
@@ -383,10 +388,9 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         if !hops.is_empty() {
                             ready["teleports"] = json!(hops);
                         }
-                        if purchases.is_some() {
-                            ready["purchases"] = crate::purchases::status();
+                        if let Some(status) = purchase_report {
+                            ready["purchases"] = status;
                         }
-                        crate::purchases::clear();
                         finish_session(&mut ready, live, destination_end);
                     }
                     ready
