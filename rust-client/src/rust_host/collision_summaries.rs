@@ -81,7 +81,7 @@ pub(super) fn bind(
         let state = ensure_state(lua);
         let mut state = state.borrow_mut();
         state.ensure_world(ctx);
-        if !state.sleeping.contains_key(part) {
+        if !state.sleeping_part(part) {
             state.active_roots.insert(part.to_owned());
             state.paused_activity = false;
         }

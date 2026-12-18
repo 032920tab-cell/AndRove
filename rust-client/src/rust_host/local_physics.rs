@@ -13595,6 +13595,70 @@ mod tests {
     }
 
     #[test]
+    fn collision_summary_subscription_does_not_wake_a_sleeping_weld_member() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function block(x)
+                local part = Instance.new("Part", workspace)
+                part.Size = Vector3.one * 2
+                part.Position = Vector3.new(x, 3, 0)
+                return part
+            end
+            root, child = block(0), block(4)
+            root.RootPriority = 100
+            local weld = Instance.new("WeldConstraint", root)
+            weld.Part0, weld.Part1 = root, child
+            root.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 50, 1./60.);
+        let id = world::instance_id(&lua.globals().get::<Value>("child").unwrap()).unwrap();
+        let state = ensure_state(&lua);
+        assert!(state.borrow().sleeping_groups.contains_member(&id));
+        let before = simulation_runs(&lua);
+        lua.load("child:BindToCollisionSummaries(function() hit = true end)").exec().unwrap();
+        assert!(!state.borrow().active_roots.contains(&id));
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        assert_eq!(simulation_runs(&lua), before);
+        lua.load("root.AssemblyLinearVelocity = -Vector3.yAxis * 3").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("assert(hit)").exec().unwrap();
+    }
+
+    #[test]
+    fn welded_platform_summary_uses_contact_member_and_root_motion() {
+        let (lua, _, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            pin = Instance.new("Part", workspace)
+            pin.Anchored = true
+            pin.Position = v(10,10,0)
+            pin.AssemblyLinearVelocity = v(5,0,0)
+            pad = Instance.new("Part", workspace)
+            pad.Size = v(6,2,6)
+            pad.Position = v(0,10,0)
+            local link = Instance.new("WeldConstraint", pin)
+            link.Part0, link.Part1 = pin, pad
+            box = Instance.new("Part", workspace)
+            box.Size = v(2,2,2)
+            box.Position = v(0,12,0)
+            box.CanTouch = false
+            expected = pad:GetVelocityAtPosition(v(0,11,0))
+            assert(expected.X == 5, tostring(expected))
+            pin:BindToCollisionSummaries(function() error("pin did not collide") end)
+            pad:BindToCollisionSummaries(function(rows) reaction = rows[1] end)
+            box:BindToCollisionSummaries(function(rows) impact = rows[1] end)
+            workspace:StepPhysics(1/60, {box})
+        "#).exec().unwrap();
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        lua.load(r#"
+            assert(impact.Part1 == pad and reaction.Part1 == box)
+            assert(impact.RelativeVelocity == -reaction.RelativeVelocity)
+            assert(math.abs(impact.RelativeVelocity.X - expected.X) < .001, tostring(impact.RelativeVelocity))
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn collision_summaries_follow_nested_world_membership_and_clock() {
         let (lua, _, sched) = setup_world(vec![]);
         lua.load(r#"
