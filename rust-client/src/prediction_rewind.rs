@@ -538,12 +538,9 @@ impl Rewind {
         // receipt. Limit the last stride without clipping external motion.
         let goal = entry.and_then(|entry| entry.goal)
             .filter(|goal| ahead(step, goal.last_step) <= 0).map(|goal| goal.position);
-        if let Some([x, _, z]) = goal {
-            let dx = x - simulator.state.center[0];
-            let dz = z - simulator.state.center[2];
+        if let Some(target) = goal {
             let stride = simulator.walk_speed * simulator.stepper.step_seconds;
-            let scale = dx.hypot(dz).max(stride);
-            input.direction = if scale > 1e-9 { [dx / scale, 0., dz / scale] } else { [0.; 3] };
+            input.direction = crate::movement_math::walk_steering(simulator.state.center, target, stride);
         }
         // Live commands have already changed the body. On replay, apply
         // their one-time effects only at the original transition step.

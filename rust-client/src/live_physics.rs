@@ -898,17 +898,7 @@ impl LivePhysicsSimulator {
         let cutoff = (steering_seconds < capped_delta).then(||
             self.stepper.clone().advance(steering_seconds).fixed_steps);
         let clock = self.stepper.advance(capped_delta);
-        // A single steering decision drives every fixed step in this frame.
-        // Don't walk through a nearby destination and reverse on every tick.
-        // Only limit the commanded walk, never an impulse or a mover.
-        if let Some(remaining) = walk.as_ref().map(|w| w.remaining) {
-            let travel = self.walk_speed * cutoff.unwrap_or(clock.fixed_steps) as f64 * self.stepper.step_seconds;
-            if travel > remaining {
-                let scale = remaining / travel;
-                input.move_dir[0] *= scale;
-                input.move_dir[2] *= scale;
-            }
-        }
+        let stride = self.walk_speed * self.stepper.step_seconds;
         let dims = self.dimensions();
         let params = self.motion_params();
         self.sync_motion_from_body();
@@ -926,6 +916,9 @@ impl LivePhysicsSimulator {
             }
             let active = cutoff.is_none_or(|end| step < end);
             let goal = walk.as_ref().filter(|_| active).map(|w| w.goal);
+            if let Some(target) = goal {
+                input.move_dir = crate::movement_math::walk_steering(self.motion.position, target, stride);
+            }
             self.step_motion(&dims, &params, &input, if active { swim_y } else { 0. }, goal);
             if let Some(target) = self.motor_spin {
                 let before = self.rotation;
@@ -3879,7 +3872,6 @@ fn jump_speed(settings: &serde_json::Value, gravity: f64) -> Option<f64> {
 
 struct WalkWindow {
     goal: [f64; 3],
-    remaining: f64,
     deadline: f64,
     at_deadline: Option<[f64; 3]>,
 }
@@ -5472,7 +5464,7 @@ impl LocalPrediction {
                 let distance = direction[0].hypot(direction[2]);
                 if pose.is_none() && (distance > 1.0 || !server_authority || simulator.has_water()) {
                     walk_window = Some(WalkWindow {
-                        goal, remaining: distance, deadline: target.started_at + 8., at_deadline: None,
+                        goal, deadline: target.started_at + 8., at_deadline: None,
                     });
                 }
                 self.intent = MovementIntent {
@@ -7173,6 +7165,25 @@ mod tests {
             assert!((frame.position[0] - 2.).abs() < 1e-6, "{:?}", frame.position);
             assert_eq!(p.move_to_result, Some((1, true)));
         }
+    }
+
+    #[test]
+    fn coarse_walk_corrects_for_sideways_conveyor_during_the_frame() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:7","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[0,0,6]}}}
+        ]})).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        let walk = json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[2,0,0]});
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[walk], 1.).unwrap();
+        let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.25).unwrap().unwrap();
+        assert!((frame.position[0] - 2.).hypot(frame.position[2]) < 0.1, "{:?}", frame.position);
+        assert_eq!(p.move_to_result, Some((1, true)));
+        let next = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.35).unwrap().unwrap();
+        assert!((next.position[2] - frame.position[2] - 0.6).abs() < 1e-5);
     }
 
     #[test]
