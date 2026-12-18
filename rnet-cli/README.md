@@ -27,7 +27,17 @@ strip rnet-cli/build/rnet
 
 Supported triples are whichever `prebuilt/<triple>/` directories are present
 (x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin,
-x86_64-pc-windows-msvc). CI builds all of them in `.github/workflows/rnet.yml`.
+x86_64-pc-windows-msvc, aarch64-linux-android). CI builds all of them in
+`.github/workflows/rnet.yml`.
+
+For **Android ARM64** cross-compile with the NDK CMake toolchain:
+
+```
+cmake -S rnet-cli -B rnet-cli/build -DRBXNET_TRIPLE=aarch64-linux-android \
+  -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release
+cmake --build rnet-cli/build --config Release
+```
 
 ## Usage
 

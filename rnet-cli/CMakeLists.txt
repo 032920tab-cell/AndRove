@@ -34,6 +34,10 @@ if(WIN32)
 elseif(APPLE)
   # libSystem covers pthread/dl; the rest are pulled by the bundled archive.
   target_link_libraries(rnet PRIVATE "-framework CoreFoundation" "-framework Security")
+elseif(ANDROID OR RBXNET_TRIPLE MATCHES "android")
+  # bionic: pthread and dl are part of libc (no separate -lpthread); liblog is
+  # available for any logging the bundled archive pulls in.
+  target_link_libraries(rnet PRIVATE m log)
 else()
   target_link_libraries(rnet PRIVATE pthread dl m)
 endif()
