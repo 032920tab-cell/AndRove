@@ -485,6 +485,30 @@ fn debris_overflow_uses_full_destruction_and_keeps_new_items_queued() {
 }
 
 #[test]
+fn actor_debris_overflow_reaches_objects_missing_from_its_fork() -> mlua::Result<()> {
+    let (lua, root) = setup();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let peer = Lua::new();
+    world::install(&peer, &actor)?;
+    signals::install(&peer, &actor)?;
+    services::install(&peer, &actor)?;
+    lua.load(r#"
+        local d = game:GetService("Debris")
+        oldest = Instance.new("Folder", game)
+        second = Instance.new("Folder", game)
+        d:AddItem(oldest, 60)
+        d:AddItem(second, 60)
+        for i = 1, 998 do d:AddItem(game.TaggedPart, 60) end
+    "#).exec()?;
+    peer.load("game:GetService('Debris'):AddItem(game.TaggedPart, 60)").exec()?;
+    drop(peer);
+    drop(actor);
+    services::tick(&lua, &root)?;
+    lua.load("assert(oldest.Parent == nil and second.Parent == game and game.TaggedPart)").exec()?;
+    Ok(())
+}
+
+#[test]
 fn actor_debris_survives_vm_exit_and_only_ticks_in_its_root_world() -> mlua::Result<()> {
     let (lua, root) = setup();
     let (other_lua, other) = setup();

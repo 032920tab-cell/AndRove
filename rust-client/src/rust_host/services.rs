@@ -79,6 +79,9 @@ struct ScheduledDebris {
 #[derive(Default)]
 struct DebrisQueue {
     items: VecDeque<ScheduledDebris>,
+    // Actor overflow can evict objects absent from its private graph.
+    // The root consumes these in FIFO order even if the Actor exits.
+    evicted: Vec<String>,
     // An eviction or cancellation may leave an earlier wakeup, never a later one.
     next: Option<Instant>,
 }
@@ -100,7 +103,8 @@ impl Debris {
         if self.actor { return; }
         let mut queue = self.queue.borrow_mut();
         queue.items.retain(|item| item.instance_id != id);
-        if queue.items.is_empty() {
+        queue.evicted.retain(|pending| pending != id);
+        if queue.items.is_empty() && queue.evicted.is_empty() {
             *queue = DebrisQueue::default();
         }
     }
@@ -746,27 +750,27 @@ pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         let world_ref = ctx.borrow();
         if world_ref.debris.actor { return Ok(()); }
         let mut queue = world_ref.debris.queue.borrow_mut();
-        let Some(deadline) = queue.next else { return Ok(()) };
-        let now = Instant::now();
-        if deadline > now {
-            return Ok(());
-        }
-        let mut due = Vec::new();
-        let mut next = None;
-        queue.items.retain(|item| {
-            if !world_ref.nodes.is_live(&item.instance_id) {
-                false
-            } else if item.deadline <= now {
-                due.push(item.instance_id.clone());
-                false
-            } else {
-                next = Some(item.deadline.min(next.unwrap_or(item.deadline)));
-                true
+        let mut due = std::mem::take(&mut queue.evicted);
+        if let Some(deadline) = queue.next {
+            let now = Instant::now();
+            if deadline <= now {
+                let mut next = None;
+                queue.items.retain(|item| {
+                    if !world_ref.nodes.is_live(&item.instance_id) {
+                        false
+                    } else if item.deadline <= now {
+                        due.push(item.instance_id.clone());
+                        false
+                    } else {
+                        next = Some(item.deadline.min(next.unwrap_or(item.deadline)));
+                        true
+                    }
+                });
+                queue.next = next;
+                if queue.items.is_empty() {
+                    *queue = DebrisQueue::default();
+                }
             }
-        });
-        queue.next = next;
-        if queue.items.is_empty() {
-            *queue = DebrisQueue::default();
         }
         due
     };
@@ -1239,7 +1243,16 @@ fn debris_add_item(
             queue.items.retain(|queued| world_ref.nodes.is_live(&queued.instance_id));
         }
         let evicted = if queue.items.len() >= MAX_DEBRIS_ITEMS {
-            queue.items.pop_front()
+            if world_ref.debris.actor && queue.evicted.len() >= MAX_DEBRIS_ITEMS {
+                return Err(mlua::Error::RuntimeError("Debris overflow pending root cleanup".into()));
+            }
+            let oldest = queue.items.pop_front().unwrap();
+            if world_ref.debris.actor {
+                queue.evicted.push(oldest.instance_id);
+                None
+            } else {
+                Some(oldest)
+            }
         } else {
             None
         };
