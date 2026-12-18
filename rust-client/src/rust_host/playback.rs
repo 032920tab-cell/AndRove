@@ -4356,6 +4356,69 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     Ok(())
 }
 
+// Bound event replay independently of elapsed time. A long frame must not
+// terminate an animation just because a script subscribed to its markers.
+fn advance_plain_clip(
+    lua: &Lua, t: &mut TrackState, clip: &animation_clip::Clip, length: f64,
+    delta: f64, forward: bool, watched: bool, work: &mut usize,
+) -> mlua::Result<()> {
+    let distance = if forward { length - t.position } else { t.position };
+    let crossed = delta >= distance;
+    let restart = if forward { 0. } else { length };
+    let limit = if forward { length } else { 0. };
+    let end = if !crossed {
+        t.position + if forward { delta } else { -delta }
+    } else if t.looped {
+        let offset = (delta - distance).rem_euclid(length);
+        if forward { offset } else { length - offset }
+    } else {
+        limit
+    };
+    if watched {
+        let interest = super::signals::timeline_interest(lua, &t.world, &t.id);
+        let wraps = if crossed && t.looped {
+            (((delta - distance) / length).floor() as usize).saturating_add(1)
+        } else {
+            0
+        };
+        if interest.frames || (interest.loops && wraps > 0) {
+            let mut from = t.position;
+            let mut include = t.start_pending;
+            // Preserve chronological order and the incoming boundary marker.
+            for segment in 0..=wraps.min(1024) {
+                if *work >= 100_000 { break; }
+                if interest.frames {
+                    let to = if segment == wraps { end } else { limit };
+                    for frame in crossed_frames(clip.keyframes(), from, to, forward, include) {
+                        if *work >= 100_000 { break; }
+                        if let Err(e) = fire_animation_frame(lua, &t.world, t, frame, work) {
+                            if *work <= 100_000 { return Err(e); }
+                            break;
+                        }
+                    }
+                }
+                if segment == wraps || segment == 1024 || *work >= 100_000 { break; }
+                if interest.loops {
+                    *work += 1;
+                    playback_event(lua, &t.world, &t.id, "DidLoop", vec![])?;
+                }
+                from = restart;
+                include = true;
+            }
+        }
+    }
+    t.position = end;
+    t.start_pending = false;
+    if crossed {
+        if t.looped {
+            t.wrapped = true;
+        } else {
+            t.finish(lua)?;
+        }
+    }
+    Ok(())
+}
+
 fn advance_tracks(
     lua: &Lua, ctx: &WorldRef, store: &Store, elapsed: f64, only: Option<&str>,
 ) -> mlua::Result<Vec<Rc<RefCell<TrackState>>>> {
@@ -4423,27 +4486,8 @@ fn advance_tracks(
         let mut remaining = elapsed * rate.abs();
         let forward = rate > 0.;
         if t.graph_source.is_none() && remaining.is_finite() {
-            let distance = if forward { length - t.position } else { t.position };
-            if !t.looped {
-                // Even a very large step can cross at most one clip here.
-                remaining = remaining.min(distance.max(0.));
-            }
-            // Plain clips without observers have no per-keyframe work. Skip
-            // whole loops arithmetically, preserving the reverse endpoint.
-            if !watched {
-                t.start_pending = false;
-                if remaining < distance {
-                    t.position += if forward { remaining } else { -remaining };
-                } else if t.looped {
-                    let offset = (remaining - distance).rem_euclid(length);
-                    t.position = if forward { offset } else { length - offset };
-                    t.wrapped = true;
-                } else {
-                    t.position = if forward { length } else { 0. };
-                    t.finish(lua)?;
-                }
-                continue;
-            }
+            advance_plain_clip(lua, &mut t, clip, length, remaining, forward, watched, &mut animation_work)?;
+            finish_track!();
         }
         // The graph stays active until stopped, even after its only input
         // has stopped advancing. Do not synthesize extra root loop events.
@@ -4520,17 +4564,6 @@ fn advance_tracks(
                 t.start_pending = true;
             }
             if remaining <= 0. && !pending {
-                // A plain loop has already moved to the incoming endpoint.
-                // Deliver its markers now, not on the next nonzero step.
-                if t.graph_source.is_none() {
-                    t.start_pending = false;
-                    if fire_animation_frames(
-                        lua, ctx, &t, clip, clips, length, t.position, t.position,
-                        forward, true, &mut animation_work,
-                    ).is_err() {
-                        t.finish(lua)?;
-                    }
-                }
                 break;
             }
         }

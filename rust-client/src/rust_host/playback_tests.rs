@@ -1446,6 +1446,16 @@ fn plain_clip_loop_boundaries_and_large_clock_steps() -> mlua::Result<()> {
         fast = newTrack(1000)
         back = newTrack(-1000)
         back.TimePosition = 1
+        observed = newTrack(1000)
+        positions = 0
+        observed:GetPropertyChangedSignal("TimePosition"):Connect(function() positions += 1 end)
+        observed.Stopped:Connect(function() positions = -100 end)
+        counted = newTrack(-300)
+        counted.TimePosition = 1
+        count = 0
+        counted.DidLoop:Connect(function() count += 1 end)
+        extreme = newTrack(100000)
+        extreme:GetMarkerReachedSignal("hit"):Once(function(v) firstHit = v end)
         once = newTrack(1000)
         once.Looped = false
         hits = watch(once)
@@ -1455,6 +1465,11 @@ fn plain_clip_loop_boundaries_and_large_clock_steps() -> mlua::Result<()> {
     lua.load(r#"
         assert(fast.IsPlaying and math.abs(fast.TimePosition - .25) < .00001)
         assert(back.IsPlaying and math.abs(back.TimePosition - .75) < .00001)
+        assert(observed.IsPlaying and observed.TimePosition == fast.TimePosition and positions == 1)
+        assert(counted.IsPlaying and math.abs(counted.TimePosition - .925) < .00001)
+        assert(count == 300, tostring(count))
+        assert(extreme.IsPlaying and firstHit == "a")
+        assert(math.abs(extreme.TimePosition) < .00001 or math.abs(extreme.TimePosition - 1) < .00001)
         assert(not once.IsPlaying and once.TimePosition == 1 and table.concat(hits, ",") == "a,b")
     "#).exec()
 }

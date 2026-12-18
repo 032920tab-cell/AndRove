@@ -103,7 +103,7 @@ pub struct SignalHub {
     /// `cleanup_instance` (a superset: keys removed elsewhere leave theirs here).
     /// An instance not listed has no keys, so destroying it skips the walk over
     /// every connection in the game.
-    keyed_instances: RawHashMap<ClosedKey, (), foldhash::fast::RandomState>,
+    keyed_instances: RawHashMap<ClosedKey, TimelineInterest, foldhash::fast::RandomState>,
     /// For each signal name, every (world, instance) that has had a key of that name
     /// in `signals` since its last `cleanup_instance` (a superset, like
     /// `keyed_instances`): `observed_ids` reads these instead of every connection.
@@ -248,9 +248,12 @@ impl SignalHub {
     }
 
     fn records_mut(&mut self, key: &SignalKey) -> &mut Vec<ConnectionRecord> {
-        if !self.keyed_instances.contains_key(&ClosedKeyRef(key.0, &key.1)) {
-            self.keyed_instances.insert((key.0, key.1.clone()), ());
-        }
+        let interest = match self.keyed_instances.get_mut(&ClosedKeyRef(key.0, &key.1)) {
+            Some(interest) => interest,
+            None => self.keyed_instances.entry((key.0, key.1.clone())).or_default(),
+        };
+        interest.loops |= key.2.as_ref() == "DidLoop";
+        interest.frames |= key.2.as_ref() == "KeyframeReached" || key.2.starts_with("marker:");
         let named = match self.keys_by_name.get_mut(key.2.as_ref()) {
             Some(named) => named,
             None => self
@@ -534,6 +537,20 @@ pub(super) fn may_observe_touches(lua: &Lua) -> bool {
     state.keys_by_name.contains_key("Touched") || state.keys_by_name.contains_key("TouchEnded")
 }
 
+/// Conservative like keyed_instances: a disconnected listener may still
+/// request traversal, but a property listener alone never needs keyframes.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TimelineInterest {
+    pub loops: bool,
+    pub frames: bool,
+}
+
+pub(super) fn timeline_interest(lua: &Lua, ctx: &WorldRef, id: &str) -> TimelineInterest {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return TimelineInterest::default() };
+    let state = hub.borrow();
+    state.keyed_instances.get(&ClosedKeyRef(world_key(ctx), id)).copied().unwrap_or_default()
+}
+
 /// Conservative batch check: any signal on an instance (even stale keys)
 /// sends its batch down the ordinary notification path.
 pub(super) fn none_keyed<'a>(
@@ -591,7 +608,7 @@ pub(crate) fn storage_bytes(lua: &Lua) -> usize {
     let Ok(hub) = hub.try_borrow() else { return 0 };
     hub.signals.capacity() * size_of::<(SignalKey, Vec<ConnectionRecord>)>()
         + hub.signals.values().map(|v| v.capacity()).sum::<usize>() * size_of::<ConnectionRecord>()
-        + hub.keyed_instances.capacity() * size_of::<ClosedKey>()
+        + hub.keyed_instances.capacity() * size_of::<(ClosedKey, TimelineInterest)>()
         + hub.closed_instances.capacity() * size_of::<(ClosedKey, ClosedEntry)>()
         + hub.closed_order.capacity() * size_of::<ClosedKey>()
 }
