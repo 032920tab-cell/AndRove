@@ -3396,14 +3396,14 @@ fn mechanical_constraint_wants_wake(
             let axis0 = normalize3(col0(&r0));
             let s = dot3(delta, axis0);
             let perp = sub3(delta, scale3(axis0, s));
-            if len3(perp) > 1.0e-3 {
+            if len3(perp) > Rail::REST_DISTANCE {
                 return true;
             }
             let stop = if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
                 let a = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
                 let b = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
                 let (lo, hi) = (a.min(b), a.max(b));
-                if s < lo - 1.0e-3 || s > hi + 1.0e-3 {
+                if s < lo - Rail::REST_DISTANCE || s > hi + Rail::REST_DISTANCE {
                     return true;
                 }
                 slider::Stop::at(s, lo, hi)
@@ -3426,7 +3426,8 @@ fn mechanical_constraint_wants_wake(
                     .unwrap_or(0.0)
                     .max(0.0);
                 let target = read_number(ctx, id, "TargetPosition").unwrap_or(0.0);
-                if max_f > 0.0 && (target - s).abs() > 1.0e-3 && stop.permits(target - s)
+                let error = Rail::servo_error(target, s);
+                if max_f > 0.0 && error != 0. && stop.permits(error)
                     && read_number_allow_inf(ctx, id, "Speed").unwrap_or(0.) > 0.
                     && read_number(ctx, id, "LinearResponsiveness").unwrap_or(Rail::DEFAULT_RESPONSE) > 0.
                 {

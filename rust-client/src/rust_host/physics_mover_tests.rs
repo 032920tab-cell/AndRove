@@ -12264,6 +12264,46 @@ fn fractional_distance_support_sleeps_until_length_changes() {
 }
 
 #[test]
+fn automatic_rails_correct_small_stop_servo_and_alignment_edits() {
+    for class in ["PrismaticConstraint", "CylindricalConstraint"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("class", class).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            local function body(x)
+                local p = Instance.new("Part", workspace)
+                p.CanCollide = false
+                p.Position = Vector3.new(x,0,0)
+                return p, Instance.new("Attachment",p)
+            end
+            local anchor,a = body(0)
+            anchor.Anchored = true
+            q,b = body(1)
+            rail = Instance.new(class, workspace)
+            rail.Attachment0,rail.Attachment1 = a,b
+            rail.LimitsEnabled,rail.LowerLimit,rail.UpperLimit = true,0,1
+            step = 1/4096
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        for (edit, expected) in [
+            ("rail.UpperLimit = 1-step", "Vector3.new(1-step,0,0)"),
+            ("rail.LowerLimit = 1-step/2; rail.UpperLimit = 1", "Vector3.new(1-step/2,0,0)"),
+            ("b.Position = Vector3.new(0,step,0)", "Vector3.new(1-step/2,-step,0)"),
+            ("rail.ActuatorType = Enum.ActuatorType.Servo; rail.Speed = 1; rail.ServoMaxForce = 10000; rail.TargetPosition = 1-step/4", "Vector3.new(1-step/4,-step,0)"),
+        ] {
+            lua.load(edit).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            let error = lua.load(format!("return (q.Position-{expected}).Magnitude")).eval::<f64>().unwrap();
+            assert!(error < 1e-6, "{class} {edit}: error {error}");
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            assert_eq!(state.borrow().runs, before, "{class} kept stepping after {edit}");
+        }
+    }
+}
+
+#[test]
 fn automatic_distance_stops_follow_small_length_edits_without_pushing_slack_ropes() {
     for class in ["RodConstraint", "RopeConstraint"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());

@@ -11,6 +11,12 @@ impl std::fmt::Debug for Rail {
 
 impl Rail {
     pub(super) const DEFAULT_RESPONSE: f64 = 45.;
+    pub(super) const REST_DISTANCE: f64 = 1e-9;
+
+    pub(super) fn servo_error(target: f64, station: f64) -> f64 {
+        let error = target - station;
+        if error.abs() <= Self::REST_DISTANCE { 0. } else { error }
+    }
 
     pub(super) fn local(ctx: &world::WorldRef, id: &str, cylinder: bool) -> Self {
         Self::from_fields(
@@ -408,7 +414,7 @@ pub(super) fn drive_limits(kind: &ConstraintKind, station: f64, h: f64) -> Optio
     let (target, max_change, max_impulse) = match actuator_type {
         1 if motor_max_force > 0. => (velocity, motor_max_accel * h, motor_max_force * h),
         2 if servo_max_force > 0. => {
-            let request = (target_position - station) * responsiveness.min(1. / h);
+            let request = Rail::servo_error(target_position, station) * responsiveness.min(1. / h);
             (
                 request.clamp(-speed, speed),
                 f64::INFINITY,
