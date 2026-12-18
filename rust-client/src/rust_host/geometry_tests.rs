@@ -1664,6 +1664,33 @@ fn are_parts_touching_others_handles_flush_contacts_tolerance_and_part_list() ->
 }
 
 #[test]
+fn unknown_group_queries_do_not_use_the_default_mask_or_register_names() -> mlua::Result<()> {
+    let (lua, ctx) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local phys = game:GetService("PhysicsService")
+        local model = Instance.new("WorldModel")
+        model.UseWorkspaceCollisionGroups = true
+        for _, api in {workspace, model, phys} do
+            assert(not api:CollisionGroupsAreCollidable("Ghost", "Default"))
+            assert(api:CollisionGroupsAreCollidable("Ghost", "Missing"))
+            assert(api:CollisionGroupsAreCollidable("Missing", "Ghost"))
+            assert(api:CollisionGroupsAreCollidable("Missing", "Other"))
+            assert(not api:IsCollisionGroupRegistered("Missing"))
+        end
+        assert(not pcall(function() phys:CollisionGroupSetCollidable("Ghost","Missing",false) end))
+    "#).exec()?;
+    let before = ctx.borrow().nodes.epoch();
+    lua.load(r#"
+        local phys = game:GetService("PhysicsService")
+        phys:RenameCollisionGroup("Missing","Ghost")
+        assert(not phys:IsCollisionGroupRegistered("Missing"))
+        assert(#phys:GetRegisteredCollisionGroups() == 2)
+    "#).exec()?;
+    assert_eq!(ctx.borrow().nodes.epoch(), before);
+    Ok(())
+}
+
+#[test]
 fn world_model_switches_group_source_without_losing_local_matrix() -> mlua::Result<()> {
     let (lua, ctx) = spatial_test_world(vec![json!({
         "id":"model","class_name":"WorldModel","name":"View","parent":"ws",

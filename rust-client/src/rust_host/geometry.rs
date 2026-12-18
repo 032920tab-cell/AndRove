@@ -5777,6 +5777,16 @@ pub(super) struct GroupTable {
     pub(super) complete: bool,
 }
 
+// Direct API queries use an all-ones fallback for missing names, not the
+// mutable mask of the registered group named "Default".
+pub(super) fn named_groups_collidable(rows: &[GroupRow], first: &str, second: &str) -> bool {
+    let row = |name: &str| rows.iter().find(|r| r.name == name);
+    match (row(first), row(second)) {
+        (Some(a), Some(b)) => a.mask & (1 << b.id) != 0 && b.mask & (1 << a.id) != 0,
+        _ => true,
+    }
+}
+
 impl GroupTable {
     pub(super) fn collidable(&self, first: &str, second: &str) -> bool {
         // The decoder requires Default and sorts by numeric ID.
@@ -6269,14 +6279,11 @@ fn collision_api(
         "CollisionGroupsAreCollidable" => {
             let a = name(0)?;
             let b = name(1)?;
-            if !t.complete && (a != "Default" || b != "Default") {
-                return Err(err("collision group matrix is unavailable"));
-            }
-            Value::Boolean(t.collidable(&a,&b))
+            Value::Boolean(named_groups_collidable(&t.rows, &a, &b))
         }
         "IsCollisionGroupRegistered" | "GetCollisionGroupId" => {
             let n = name(0)?;
-            if n != "Default" && !t.complete {
+            if method == "GetCollisionGroupId" && n != "Default" && !t.complete {
                 return Err(err("collision group definitions are unavailable"));
             }
             let r = t.rows.iter().find(|r| r.name == n);

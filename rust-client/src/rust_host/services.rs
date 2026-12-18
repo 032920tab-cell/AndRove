@@ -9055,20 +9055,20 @@ fn physics_service_method(
             }
             let snapshot_rows =
                 with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
+                    let Some(index) = state.rows.iter().position(|r| r.name == from) else {
+                        return Ok(None);
+                    };
                     if from != to && state.rows.iter().any(|r| r.name == to) {
                         return Err(mlua::Error::RuntimeError(format!(
                             "collision group '{to}' is already registered"
                         )));
                     }
-                    let Some(row) = state.rows.iter_mut().find(|r| r.name == from) else {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "collision group '{from}' is not registered"
-                        )));
-                    };
-                    row.name = to;
-                    Ok(state.rows.clone())
+                    state.rows[index].name = to;
+                    Ok(Some(state.rows.clone()))
                 })?;
-            sync_workspace_collision_groups(ctx, &snapshot_rows);
+            if let Some(rows) = snapshot_rows {
+                sync_workspace_collision_groups(ctx, &rows);
+            }
         }
         "IsCollisionGroupRegistered" => {
             if values.len() != 1 {
@@ -9161,29 +9161,9 @@ fn physics_service_method(
             }
             let name1 = validate_collision_group_name(values.first(), method)?;
             let name2 = validate_collision_group_name(values.get(1), method)?;
-            let collidable =
-                with_physics_service_state(lua, ctx, |state| -> mlua::Result<bool> {
-                    let row1 = state
-                        .rows
-                        .iter()
-                        .find(|r| r.name == name1)
-                        .ok_or_else(|| {
-                            mlua::Error::RuntimeError(format!(
-                                "collision group '{name1}' is not registered"
-                            ))
-                        })?;
-                    let row2 = state
-                        .rows
-                        .iter()
-                        .find(|r| r.name == name2)
-                        .ok_or_else(|| {
-                            mlua::Error::RuntimeError(format!(
-                                "collision group '{name2}' is not registered"
-                            ))
-                        })?;
-                    Ok((row1.mask & (1u32 << row2.id)) != 0
-                        && (row2.mask & (1u32 << row1.id)) != 0)
-                })?;
+            let collidable = with_physics_service_state(lua, ctx, |state| {
+                super::geometry::named_groups_collidable(&state.rows, &name1, &name2)
+            });
             out.push_back(Value::Boolean(collidable));
         }
         _ => return Err(expected("PhysicsService", method)),
