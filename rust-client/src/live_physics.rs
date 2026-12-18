@@ -461,6 +461,9 @@ pub struct LivePhysicsSimulator {
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     sampled_support: Option<SupportSample>,
     replay_support: Option<SupportSample>,
+    // Horizontal floor velocity at the end of the last simulated step.
+    // The live motion map and character dimensions may already be newer.
+    running_base: [f64; 2],
     /// The Humanoid controller's state machine and floor contact.
     motion: humanoid_motion::Motion,
     /// Hip height below the root (HipHeight; R6 adds its leg length).
@@ -550,6 +553,7 @@ impl LivePhysicsSimulator {
             floor_motion: Arc::default(),
             sampled_support: None,
             replay_support: None,
+            running_base: [0.; 2],
             motion,
             leg_height: 0.0,
             max_slope_angle: humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE,
@@ -654,6 +658,17 @@ impl LivePhysicsSimulator {
                 let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
                 (base, 0., [0.; 2])
             }, |_, _| {});
+        self.running_base = [0.; 2];
+        if let Some(floor) = self.motion.floor {
+            // A motor may suppress transport, but running speed is still
+            // relative to the floor. Record that contact for replay too.
+            let contact = SupportSample::resolve(floor.collider, moving, replay);
+            *sampled = Some(contact);
+            if let Some(m) = contact.motion {
+                let [vx, _, vz] = m.at(floor.support_point(self.motion.position, dims.root_half));
+                self.running_base = [vx, vz];
+            }
+        }
         if self.motion.grounded || self.motion.state == humanoid_motion::CLIMBING {
             self.launch_drift = [0.; 2];
         }
@@ -5512,18 +5527,14 @@ impl LocalPrediction {
             humanoid_state_name(u64::from(code)).unwrap_or("Running"),
             i32::from(code),
         );
-        let base = self.simulator.as_ref().and_then(|sim| {
-            let floor = sim.motion.floor.filter(|_| frame.grounded)?;
-            let m = sim.floor_motion.get(&floor.collider)?;
-            // Velocity is physical, but frame.position may include a visual
-            // correction offset. Use the same footprint as the controller.
-            Some(m.at(floor.support_point(sim.state.center, sim.dimensions().root_half)))
-        }).unwrap_or([0.; 3]);
+        let [base_x, base_z] = self.simulator.as_ref()
+            .filter(|sim| frame.grounded && sim.motion.floor.is_some())
+            .map_or([0.; 2], |sim| sim.running_base);
         let mut feedback = serde_json::json!({
             "humanoid_id":humanoid,
             "state":{"name":state_name,"value":state_val},
             "state_transitions":self.state_log.iter().map(|(sequence, state)| serde_json::json!([sequence, state])).collect::<Vec<_>>(),
-            "running_speed":if self.seated_on.is_some() { 0. } else { (frame.velocity[0]-base[0]).hypot(frame.velocity[2]-base[2]) },
+            "running_speed":if self.seated_on.is_some() { 0. } else { (frame.velocity[0]-base_x).hypot(frame.velocity[2]-base_z) },
             "move_input":crate::movement_math::horizontal_input(self.intent.direction),
             "move_sequence":self.cursor,
             "motion":{"root_id":root,"linear_velocity":frame.velocity},
@@ -7832,6 +7843,36 @@ mod tests {
         let [vx,vy,vz] = jumping.state.velocity;
         assert!((vx-0.9).abs()<1e-7 && (vz+0.9).abs()<1e-7);
         assert!((vy-(51.8-jumping.gravity*jumping.stepper.step_seconds)).abs()<1e-7);
+    }
+
+    #[test]
+    fn running_feedback_uses_the_simulated_belt_until_the_next_step() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        let belt = |speed| Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[speed,0.,0.], spin:[0.;3], center:[0.;3],
+        })]));
+        sim.floor_motion = belt(6.);
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,108,None,0.,|_,_|{}).unwrap();
+        sim.floor_motion = belt(-12.);
+        let mut prediction = LocalPrediction::default();
+        prediction.humanoid = Some("1:5".into());
+        for (step,pose,expected) in [
+            (108,None,6.),
+            (108,Some(server_pose(100,[0.,0.5,1.],0.)),6.),
+            (109,None,-12.),
+        ] {
+            rewind.advance(&mut sim,step,pose,0.,|_,_|{}).unwrap();
+            assert_eq!(sim.state.velocity[0],expected);
+            prediction.frame = Some(sim.current_frame());
+            prediction.simulator = Some(sim.clone());
+            assert_eq!(prediction.feedback().unwrap()["running_speed"],0.);
+        }
     }
 
     #[test]
