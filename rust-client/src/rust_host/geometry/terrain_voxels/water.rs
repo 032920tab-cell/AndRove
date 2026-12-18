@@ -432,23 +432,30 @@ pub(super) fn layer(voxel: Voxel) -> Option<(f64, f64)> {
 // scratch space and the retained result; memoize fragmented grids too.
 fn local_slabs(grid: &TerrainGrid) -> Option<&[box_cut::Slab]> {
     grid.water.slabs.get_or_init(|| {
-        let mut runs = Vec::new();
-        for (&[x, y, z], &voxel) in &grid.cells {
-            let Some((base, top)) = layer(voxel) else { continue };
-            let same = |k| grid.cells.get(&[x, y, k]).copied().and_then(layer) == Some((base, top));
-            if z.checked_sub(1).is_some_and(same) { continue; }
-            if runs.len() == 8192 { return None; }
-            let mut end = z;
-            while let Some(next) = end.checked_add(1).filter(|&k| same(k)) {
-                end = next;
-            }
-            let [a, b, c] = [x, y, z].map(|v| f64::from(v) * CELL_SIZE);
-            runs.push(([a, b + base, c],
-                [a + CELL_SIZE, b + top, (f64::from(end) + 1.) * CELL_SIZE], 1.));
-        }
-        box_cut::merge_slabs(&mut runs, 1);
+        let runs = local_runs(grid, |_, _| true)?;
         (runs.len() <= 512).then(|| runs.into_boxed_slice())
     }).as_deref()
+}
+
+fn local_runs(grid: &TerrainGrid, include: impl Fn(Vector, Vector) -> bool) -> Option<Vec<box_cut::Slab>> {
+    let mut runs = Vec::new();
+    for (&[x, y, z], &voxel) in &grid.cells {
+        let Some((base, top)) = layer(voxel) else { continue };
+        let same = |k| grid.cells.get(&[x, y, k]).copied().and_then(layer) == Some((base, top));
+        if z.checked_sub(1).is_some_and(same) { continue; }
+        let mut end = z;
+        while let Some(next) = end.checked_add(1).filter(|&k| same(k)) {
+            end = next;
+        }
+        let [a, b, c] = [x, y, z].map(|v| f64::from(v) * CELL_SIZE);
+        let low = [a, b + base, c];
+        let high = [a + CELL_SIZE, b + top, (f64::from(end) + 1.) * CELL_SIZE];
+        if !include(low, high) { continue; }
+        if runs.len() == 8192 { return None; }
+        runs.push((low, high, 1.));
+    }
+    box_cut::merge_slabs(&mut runs, 1);
+    Some(runs)
 }
 
 // The sensor includes a touching face and needs a whole voxel above the
@@ -797,11 +804,29 @@ pub(crate) fn sample_bounds(
         // Shape sensors also need the compact view: a dry bounding-box
         // corner says nothing about coverage of the actual silhouette.
         let needs_shape = !sensor || !simple_box;
+        let circular = sphere.is_some() || cylinder_axis == Some(1);
+        let overlaps_disk = |a: Vector, b: Vector| {
+            let x = min[0] + size[0] * 0.5;
+            let z = min[2] + size[2] * 0.5;
+            let radius = size[0].max(size[2]) * 0.5 + pad;
+            let dx = (a[0] - x).max(x - b[0]).max(0.);
+            let dz = (a[2] - z).max(z - b[2]).max(0.);
+            dx*dx + dz*dz <= radius*radius
+        };
         let local = if needs_shape && lake.is_none() && tanks.is_empty() && cost > 4096 {
             grid.and_then(local_slabs)
         } else { None };
         if let Some(slabs) = local {
             cost = slabs.len() as u64;
+        } else if sensor && circular && cost > 4096 && lake.is_none() && tanks.is_empty() {
+            // The whole grid may be too fragmented to cache. Merge only
+            // runs inside this query, retaining no extra per-grid storage.
+            if let Some(grid) = grid {
+                compact = local_runs(grid, |a,b| {
+                    (0..3).all(|i| b[i] >= low[i] && a[i] <= high[i]) && overlaps_disk(a,b)
+                });
+                if let Some(slabs) = &compact { cost = slabs.len() as u64; }
+            }
         } else if (mesh.is_some() || (needs_shape && cost > direct_limit))
             && (sensor || cost > 512)
             && (2..=limit).contains(&cost)
@@ -842,15 +867,8 @@ pub(crate) fn sample_bounds(
                 // single pool into hundreds of irrelevant pieces. Cull only
                 // disjoint slabs before charging the shape-clipping budget.
                 // Keep tangencies for face-only sensor contacts.
-                if slabs.len() > 512 && (sphere.is_some() || cylinder_axis == Some(1)) {
-                    let x = min[0] + size[0] * 0.5;
-                    let z = min[2] + size[2] * 0.5;
-                    let radius = size[0].max(size[2]) * 0.5 + pad;
-                    slabs.retain(|(a,b,_)| {
-                        let dx = (a[0] - x).max(x - b[0]).max(0.);
-                        let dz = (a[2] - z).max(z - b[2]).max(0.);
-                        dx*dx + dz*dz <= radius*radius
-                    });
+                if slabs.len() > 512 && circular {
+                    slabs.retain(|&(a,b,_)| overlaps_disk(a,b));
                 }
                 cost = slabs.len() as u64;
             }

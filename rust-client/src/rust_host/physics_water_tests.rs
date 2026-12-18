@@ -1204,6 +1204,12 @@ fn overhead_coverage_follows_rotated_polyhedron_footprints() {
 
 #[test]
 fn fragmented_pool_sensor_ignores_water_outside_round_footprint() {
+    for scripted in [false, true] {
+        check_fragmented_sensor(scripted);
+    }
+}
+
+fn check_fragmented_sensor(scripted: bool) {
     let mut cells = Vec::new();
     for x in -16_i32..16 {
         for y in 0..9 {
@@ -1222,6 +1228,24 @@ fn fragmented_pool_sensor_ignores_water_outside_round_footprint() {
             "material":{"$enum":{"type":"Material","value":2048}}
         }}
     })]);
+    if scripted {
+        lua.load(format!("{SETUP}\n{}", r#"
+            t:Clear()
+            t:FillBlock(cf(0,26,0),v(128,36,128),Enum.Material.Water)
+            for x=-16,15 do
+                for z=-16,15 do
+                    local dx,dz=math.max(x,-x-1),math.max(z,-z-1)
+                    if dx*dx+dz*dz>=256 then
+                        for y=0,8 do
+                            if (x+y+z)%2~=0 then
+                                t:FillBlock(cf(4*x+2,4*y+10,4*z+2),v(4,4,4),Enum.Material.Air)
+                            end
+                        end
+                    end
+                end
+            end
+        "#)).exec().unwrap();
+    }
     lua.load(format!("{SETUP}\n{}", r#"
         local p,s=part(0,24,1)
         p.Anchored=true
