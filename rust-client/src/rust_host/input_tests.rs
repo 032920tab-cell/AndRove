@@ -37,6 +37,52 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn gamepad_haptics_follow_connected_slots_and_emit_final_levels() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let _scheduler=install(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    let patch=|devices| {
+        let data=json!({"haptics":devices});
+        ctx.borrow_mut().snapshot.patch_client_data(data.as_object().unwrap().clone());
+        input::refresh_haptics(&lua,&ctx);
+    };
+    patch(json!({"Gamepad1":["Large","Small"],"Gamepad3":["LeftTrigger"]}));
+    lua.load(r#"
+        h=game:GetService("HapticService")
+        a,b=Enum.UserInputType.Gamepad1,Enum.UserInputType.Gamepad3
+        l=Enum.VibrationMotor.Large
+        assert(not h:IsVibrationSupported(a))
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"phase":"connect","input_type":"Gamepad1"},
+        {"phase":"connect","input_type":"Gamepad3"}
+    ]))?;
+    lua.load(r#"
+        assert(h:IsVibrationSupported(a) and h:IsMotorSupported(a,l))
+        assert(not h:IsMotorSupported(b,l) and not h:IsVibrationSupported("Keyboard"))
+        h:SetMotor(a,l,.25)
+        h:SetMotor("Gamepad1","Large",.75)
+        h:SetMotor(b,l,1)
+        h:SetMotor(b,"LeftTrigger",.5)
+        assert(h:GetMotor(a,l)==.75 and h:GetMotor(b,l)==0)
+        assert(not pcall(h.SetMotor,h,a,l,0/0))
+    "#).exec()?;
+    let take=|| ctx.borrow_mut().take_all_effects().remove("haptic_motors");
+    assert_eq!(take(),Some(json!({"Gamepad1":{"Large":0.75},"Gamepad3":{"LeftTrigger":0.5}})));
+    patch(json!({"Gamepad1":["Small"],"Gamepad3":["LeftTrigger"]}));
+    assert_eq!(take(),Some(json!({"Gamepad1":{"Large":0.0}})));
+    input::action(&lua,&ctx,&json!([{"phase":"disconnect","input_type":"Gamepad3"}]))?;
+    assert_eq!(take(),Some(json!({"Gamepad3":{"LeftTrigger":0.0}})));
+    lua.load("assert(not h:IsVibrationSupported(b)); h:SetMotor(a,'Small',1)").exec()?;
+    input::action(&lua,&ctx,&json!([{"phase":"end","input_type":"Focus"}]))?;
+    assert_eq!(take(),Some(json!({"Gamepad1":{"Small":0.0}})));
+    lua.load("h:SetMotor(a,'Small',1); assert(h:GetMotor(a,'Small')==0)").exec()?;
+    assert_eq!(take(),None);
+    Ok(())
+}
+
+#[test]
 fn gamepad_disconnect_cancels_only_one_slot_and_roundtrips_recording() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();

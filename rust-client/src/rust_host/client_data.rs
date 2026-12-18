@@ -1440,6 +1440,9 @@ impl Runtime {
     /// The sensors topic accepts right-handed [x,y,z] samples: RotationRate
     /// (rad/s), Gravity and LinearAcceleration (m/s², gravity excluded from
     /// linear acceleration). Supply any legacy UIS records in the same patch.
+    /// haptics maps connected controller slots to supported VibrationMotor
+    /// names, e.g. {"Gamepad1":["Large","Small"]}. Frame haptic_motors
+    /// effects carry changed levels keyed by slot and then motor name.
     /// This is a trusted host operation, never a script command.
     pub fn patch_client_data(&mut self, patch: Value) -> Result<(), String> {
         let Value::Object(patch) = patch else {
@@ -1472,8 +1475,12 @@ impl Runtime {
             w.note_snapshot_write();
             let video_changed = patch.contains_key("video");
             let workspace_changed = patch.contains_key("workspaceSettings");
+            let haptics_changed = patch.contains_key("haptics");
             w.snapshot.patch_client_data(patch);
             drop(w);
+            if haptics_changed {
+                crate::rust_host::input::refresh_haptics(lua,world);
+            }
             if workspace_changed {
                 services::player_stream::refresh_requests(lua, world);
             }

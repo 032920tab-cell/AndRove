@@ -10,7 +10,71 @@ pub(super) struct Pad {
     pub sticks: [[f64;2];2],
     pub playback_sticks: [bool; 2],
     pub driving: bool,
+    motors: [f32;6],
     stick: Option<&'static str>,
+}
+
+const MOTORS: [&str;6] = ["Large","Small","LeftTrigger","RightTrigger","LeftHand","RightHand"];
+
+fn supported(ctx: &WorldRef, slot: u8) -> u8 {
+    let w = ctx.borrow();
+    let Some(devices) = w.snapshot["client_api"].get("haptics") else { return 0 };
+    let key = format!("Gamepad{}",slot+1);
+    let Some(names) = devices.get(&key).and_then(Json::as_array).filter(|a| a.len()<=6)
+        else { return 0 };
+    names.iter().fold(0,|bits,name| {
+        MOTORS.iter().position(|&motor| name.as_str()==Some(motor))
+            .map_or(bits,|i| bits | (1<<i))
+    })
+}
+
+// At most one final level per slot and motor per frame. Explicit zeroes
+// stop a previously active motor even when the controller goes away.
+fn set_level(ctx: &WorldRef, slot: u8, pad: &mut Pad, motor: usize, level: f32) {
+    if pad.motors[motor]==level { return; }
+    pad.motors[motor]=level;
+    let mut w=ctx.borrow_mut();
+    let output=w.effects.entry("haptic_motors").or_insert_with(|| json!({}));
+    output[format!("Gamepad{}",slot+1)][MOTORS[motor]]=json!(level);
+}
+
+pub(super) fn stop(ctx: &WorldRef, slot: u8, pad: &mut Pad, keep: u8) {
+    for i in 0..MOTORS.len() {
+        if keep & (1<<i)==0 { set_level(ctx,slot,pad,i,0.); }
+    }
+}
+
+pub(super) fn refresh(lua: &Lua,ctx: &WorldRef) {
+    let Ok(data)=state(lua) else { return };
+    for (&slot,pad) in &mut data.borrow_mut().gamepads {
+        stop(ctx,slot,pad,supported(ctx,slot));
+    }
+}
+
+pub(super) fn haptic(lua: &Lua,ctx: &WorldRef,args: &MultiValue,method: &str) -> Result<MultiValue> {
+    let input=enums::cast_enum_arg(lua,"UserInputType",args.front(),1)?;
+    let slot=if (12..=19).contains(&input) { (input-12) as u8 } else { 255 };
+    let data=state(lua)?;
+    let mut state=data.borrow_mut();
+    let focused=state.window_focused;
+    let pad=state.gamepads.get_mut(&slot);
+    let mask=if pad.is_some() { supported(ctx,slot) } else { 0 };
+    let ret=|value| Ok(MultiValue::from_vec(vec![value]));
+    if method=="IsVibrationSupported" { return ret(Value::Boolean(mask!=0)); }
+    let motor=enums::cast_enum_arg(lua,"VibrationMotor",args.get(1),2)? as usize;
+    let enabled=motor<MOTORS.len() && mask & (1<<motor)!=0;
+    match method {
+        "IsMotorSupported" => ret(Value::Boolean(enabled)),
+        "GetMotor" => ret(Value::Number(pad.filter(|_| enabled).map_or(0.,|p| p.motors[motor] as f64))),
+        _ => {
+            if let Some(pad)=pad.filter(|_| enabled && focused) {
+                let level=arg_cast::check_number(lua,args,2,method)?;
+                if !level.is_finite() { return Err(mlua::Error::runtime("Expected finite motor intensity")); }
+                set_level(ctx,slot,pad,motor,level.clamp(0.,1.) as f32);
+            }
+            Ok(MultiValue::new())
+        }
+    }
 }
 
 impl Pad {
@@ -78,7 +142,9 @@ pub(super) fn connection(
             disconnect_all(lua, ctx, service)?;
             return update_vehicle(lua, ctx);
         }
-        data.borrow_mut().gamepads.remove(&index);
+        if let Some(mut pad)=data.borrow_mut().gamepads.remove(&index) {
+            stop(ctx,index,&mut pad,0);
+        }
     }
     update_vehicle(lua, ctx)?;
     crate::rust_host::signals::fire(
@@ -90,7 +156,7 @@ pub(super) fn connection(
 
 pub(super) fn disconnect_all(lua: &Lua, ctx: &WorldRef, service: &str) -> Result<()> {
     let data = state(lua)?;
-    let (disconnected, preferred_changed) = {
+    let (mut disconnected, preferred_changed) = {
         let mut state = data.borrow_mut();
         let changed = state.preferred == "Gamepad";
         if changed {
@@ -105,6 +171,7 @@ pub(super) fn disconnect_all(lua: &Lua, ctx: &WorldRef, service: &str) -> Result
         }
         (std::mem::take(&mut state.gamepads), changed)
     };
+    for (&slot,pad) in &mut disconnected { stop(ctx,slot,pad,0); }
     if preferred_changed {
         crate::rust_host::styling::query::preferred(ctx, &data.borrow().preferred);
         world::emit_property_changed(lua, ctx, service, "PreferredInput")?;

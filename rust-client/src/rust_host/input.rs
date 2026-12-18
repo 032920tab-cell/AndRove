@@ -1005,6 +1005,9 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 s.continuous.insert(input_type.clone(), id.clone());
                 if input_type == "Focus" {
                     s.window_focused = state_name == "Begin";
+                    if !s.window_focused {
+                        for (&slot,pad) in &mut s.gamepads { gamepads::stop(ctx,slot,pad,0); }
+                    }
                 }
             } else if stick || state_name == "End" || state_name == "Cancel" {
                 s.contacts.remove(&identity);
@@ -4187,7 +4190,16 @@ fn mouse_property(lua: &Lua, c: &WorldRef, i: &str, k: &str) -> mlua::Result<Opt
     player_mouse_getter(lua, c, i, k)
 }
 
+pub(super) fn refresh_haptics(lua: &Lua,ctx: &WorldRef) {
+    gamepads::refresh(lua,ctx);
+}
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    for method in ["GetMotor","SetMotor","IsMotorSupported","IsVibrationSupported"] {
+        world::register_method_closure(ctx,"HapticService",method,move |lua,ctx,_,args| {
+            gamepads::haptic(lua,ctx,&args,method)
+        });
+    }
     for method in ["BindButton", "bindButton", "GetButton", "getButton", "UnbindButton"] {
         world::register_method_closure(ctx, "Controller", method, move |lua, _, id, args| {
             controller_method(lua, id, args, method)
