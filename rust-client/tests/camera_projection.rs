@@ -66,6 +66,27 @@ fn projects_center_depth_edges_and_points_behind_the_camera() {
 }
 
 #[test]
+fn zoom_to_extents_keeps_distant_corners_inside_the_view_after_rounding() {
+    let mut r = setup();
+    execute(&mut r, r#"
+        local box=CFrame.new(900000,-850000,700000)*CFrame.Angles(.8,.7,-.9)
+        local size=Vector3.new(6,19,8)
+        for _,kind in {Enum.ProjectionType.Perspective,Enum.ProjectionType.Orthographic} do
+            for i=0,12 do
+                c.CFrame=CFrame.Angles(.3,-.2,.5+i*.1)
+                c.FieldOfView=42
+                c.ProjectionType=kind
+                c:ZoomToExtents(box,size)
+                for x=-1,1,2 do for y=-1,1,2 do for z=-1,1,2 do
+                    local p,visible=c:WorldToViewportPoint(box*(Vector3.new(x,y,z)*size*.5))
+                    assert(visible and p.Z>=-c.NearPlaneZ-.0001,tostring(kind).." "..tostring(p))
+                end end end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn perspective_math_uses_camera_rotation_and_translation() {
     let mut r = setup();
     execute(

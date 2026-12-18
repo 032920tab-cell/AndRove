@@ -1360,13 +1360,19 @@ fn zoom_to_extents(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     }
     // Hold the viewing axes fixed. Each corner is distance - z studs
     // ahead of the lens; solve both screen inequalities at that depth.
+    // Both the camera and a projected corner round to float32 in world
+    // space. Bound their combined translation error on each viewing axis;
+    // a relative margin on the box alone misses distant, small objects.
+    let rounding = mul_transpose(cf.rotation.map(f64::abs),
+        bounds.position.map(|p| p.abs() * f32::EPSILON as f64));
     let mut distance = 0_f64;
     let mut fraction = 0_f64;
     for bits in 0..8 {
         let corner = std::array::from_fn(|i| if bits & (1 << i) == 0 { half[i] } else { -half[i] });
         let [x, y, z] = mul_transpose(cf.rotation, rotate(bounds.rotation, corner));
-        let dx = x.abs() / x_room;
-        let dy = y.abs() / y_room;
+        let dx = (x.abs() + rounding[0]) / x_room;
+        let dy = (y.abs() + rounding[1]) / y_room;
+        let z = z + rounding[2];
         distance = distance.max(z + near);
         match lens {
             Lens::Perspective([fx, fy]) => distance = distance.max(z + (dx * fx).max(dy * fy)),
