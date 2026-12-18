@@ -4908,9 +4908,10 @@ fn advance_tracks(
         // The graph stays active until stopped, even after its only input
         // has stopped advancing. Do not synthesize extra root loop events.
         let once = t.graph_source.as_ref().is_some_and(|g| g.single_once());
-        if once && forward {
-            if t.position >= length { finish_track!(); }
-            remaining = remaining.min(length - t.position);
+        if once {
+            let distance = if forward { length - t.position } else { t.position };
+            if distance <= 0. { finish_track!(); }
+            remaining = remaining.min(distance);
         }
         let skippable = t.graph_source.as_ref().is_some_and(|g| g.can_skip_cycles());
         if !remaining.is_finite() || (!skippable && remaining / length > 256.) {
@@ -4957,8 +4958,8 @@ fn advance_tracks(
                 if remaining > 0. || pending { continue; }
                 break;
             }
-            if once && forward {
-                t.position = length;
+            if once {
+                t.position = if forward { length } else { 0. };
                 break;
             }
             if !t.looped {

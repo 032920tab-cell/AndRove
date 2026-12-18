@@ -2498,6 +2498,44 @@ fn ping_pong_clip_turns_once_at_each_boundary() {
 }
 
 #[test]
+fn once_graph_rewinds_to_start_without_wrapping_or_stopping() {
+    for player in [false, true] {
+        for mode in ["OnceAndHold", "OnceAndReset"] {
+            for looped in [false, true] {
+                let (lua, ctx) = reverse_graph(player, mode);
+                lua.globals().set("looped", looped).unwrap();
+                lua.load(r#"
+                    if usePlayer then
+                        m.Loop = looped
+                    else
+                        m.Looped = looped
+                        m.DidLoop:Connect(function() table.insert(marks,"L") end)
+                    end
+                "#).exec().unwrap();
+                step(&lua, &ctx, 0.5);
+                lua.load("if usePlayer then m.Speed = -1 else m:AdjustSpeed(-1) end").exec().unwrap();
+                step(&lua, &ctx, 0.75);
+                step(&lua, &ctx, 0.25);
+                let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+                assert!(report.errors.is_empty());
+                lua.load(r#"
+                    assert(m.TimePosition == 0, tostring(m.TimePosition))
+                    assert(math.abs(joint.Transform.X - 6) < .001, tostring(joint.Transform.X))
+                    if usePlayer then m.Speed = 1 else
+                        assert(m.IsPlaying)
+                        assert(table.concat(marks,",") == "3,2,2,3", table.concat(marks,","))
+                        m:AdjustSpeed(1)
+                    end
+                "#).exec().unwrap();
+                step(&lua, &ctx, 0.25);
+                lua.load("assert(m.TimePosition == .25 and math.abs(joint.Transform.X - 5) < .001)").exec().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn once_nonlooping_graph_retains_pose_until_stopped() {
     for player in [false,true] {
         let (lua,ctx)=reverse_graph(player,"OnceAndHold");

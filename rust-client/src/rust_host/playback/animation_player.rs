@@ -461,8 +461,8 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                     }
                 }
                 if next.is_finite() && delta != 0. {
-                    if delta > 0. && p.graph.as_ref().is_some_and(|g| g.single_once()) {
-                        position = next.min(length);
+                    if p.graph.as_ref().is_some_and(|g| g.single_once()) {
+                        position = next.clamp(0., length);
                     } else if flag(ctx, &id, "Loop", true) {
                         position = next.rem_euclid(length);
                         if let Some(offset) = offset {
