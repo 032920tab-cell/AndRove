@@ -60,6 +60,12 @@ type ObservedProperty = (String, &'static str, Value);
 fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<Value> {
     match key {
         "PartyId" => Some(Value::String(party_id(lua, ctx, id))),
+        // Compare the same effective values as the solver, including
+        // received properties and script overrides ahead of host defaults.
+        "Gravity" | "AirDensity" | "AirTurbulenceIntensity" | "GlobalWind"
+        | "FallHeightEnabled" | "FallenPartsDestroyHeight" | "TouchesUseCollisionGroups" => {
+            world::get_property(ctx, id, key).ok()
+        }
         _ if services::is_game_preference(key) =>
             services::game_preference(lua, ctx, id, key),
         "CreatorId" | "CreatorType" => {
@@ -77,7 +83,15 @@ fn observed_properties(
 ) -> Vec<ObservedProperty> {
     let settings = changed("clientSettings");
     let products = changed("productInfo");
+    let workspace = changed("workspaceSettings");
     let fields = [
+        ("Workspace", "Gravity", "property:Gravity", workspace),
+        ("Workspace", "AirDensity", "property:AirDensity", workspace),
+        ("Workspace", "AirTurbulenceIntensity", "property:AirTurbulenceIntensity", workspace),
+        ("Workspace", "GlobalWind", "property:GlobalWind", workspace),
+        ("Workspace", "FallHeightEnabled", "property:FallHeightEnabled", workspace),
+        ("Workspace", "FallenPartsDestroyHeight", "property:FallenPartsDestroyHeight", workspace),
+        ("Workspace", "TouchesUseCollisionGroups", "property:TouchesUseCollisionGroups", workspace),
         ("DataModel", "CreatorId", "property:CreatorId", products),
         ("DataModel", "CreatorType", "property:CreatorType", products),
         ("Player", "PartyId", "property:PartyId", changed("partyId") || changed("initialPartyId")),
@@ -153,6 +167,50 @@ fn notify_properties(
 }
 
 const SUBSCRIPTION_EVENT: &str = "UserSubscriptionStatusChanged";
+
+#[cfg(test)]
+#[test]
+fn workspace_physics_patches_notify_effective_values_once() {
+    use serde_json::json;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "services":{"Workspace":"ws"},
+        "client_api":{"workspaceSettings":{"Gravity":30,"GlobalWind":[0,0,0],"FallHeightEnabled":true}},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game",
+             "properties":{"AirDensity":0.01}}
+        ]
+    }),32).unwrap();
+    let setup = vm.execute_control(r#"
+        workspace.FallenPartsDestroyHeight = -200
+        changes, gravity = {}, {}
+        workspace.Changed:Connect(function(key)
+            if key == "Gravity" or key == "GlobalWind" or key == "FallHeightEnabled"
+                or key == "AirDensity" or key == "FallenPartsDestroyHeight" then
+                table.insert(changes,key)
+            end
+        end)
+        workspace:GetPropertyChangedSignal("Gravity"):Connect(function()
+            table.insert(gravity,workspace.Gravity + workspace.GlobalWind.X)
+        end)
+        return workspace.Gravity
+    "#.into(),500).unwrap();
+    assert_eq!(setup["values"], json!([30.]));
+    let patch = json!({"workspaceSettings":{"Gravity":60,"GlobalWind":[5,0,0],
+        "FallHeightEnabled":false,"AirDensity":0.1,"FallenPartsDestroyHeight":-100}});
+    for _ in 0..2 {
+        vm.patch_client_data(patch.clone()).unwrap();
+        vm.step_frame().unwrap();
+    }
+    let read = "table.sort(changes); return table.concat(changes,','), #gravity, gravity[1]";
+    let report = vm.execute_control(read.into(),500).unwrap();
+    assert_eq!(report["values"],json!(["FallHeightEnabled,GlobalWind,Gravity",1.,65.]));
+    vm.patch_client_data(json!({"workspaceSettings":null})).unwrap();
+    vm.step_frame().unwrap();
+    let report = vm.execute_control("return #gravity, gravity[2] == workspace.Gravity, #changes".into(),500).unwrap();
+    assert_eq!(report["values"],json!([2.,true,6.]));
+}
 
 fn subscription_status(
     provider: Option<&dyn Provider>, data: Option<&Value>, user: i64, key: &str, plan: &str,
