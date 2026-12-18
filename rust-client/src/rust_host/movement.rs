@@ -97,6 +97,9 @@ pub(crate) fn joint_pose_changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str)
     }
     Ok(())
 }
+pub(crate) fn refresh_movers(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    character_velocity::sync_movers(lua, ctx, false)
+}
 pub(crate) fn refresh_attachments(lua: &Lua) -> mlua::Result<()> {
     pivots::attachments::refresh(lua)?;
     let ctx_opt = lua
@@ -3027,6 +3030,35 @@ mod wave9_teleport_mover_tests {
             assert_eq!(intents[1]["velocity"], json!([0.,15.,0.]));
             assert_eq!(intents[1]["mover_axes"], json!({"Line":[0.,1.,0.]}));
             assert_eq!(intents[2]["velocity"], Json::Null);
+        }
+
+        world.borrow_mut().effects.remove("movement_intents");
+        lua.load(r#"
+            local torso = game:GetService("Players").LocalPlayer.Character.Torso
+            local belt = Instance.new("BodyVelocity")
+            belt.MaxForce = Vector3.new(100, 0, 100)
+            belt.Velocity = Vector3.new(4, 0, 6)
+            belt.Parent = torso
+            local lift = Instance.new("LinearVelocity")
+            lift.Attachment0 = Instance.new("Attachment", torso)
+            lift.VelocityConstraintMode = Enum.VelocityConstraintMode.Line
+            lift.LineDirection = Vector3.yAxis
+            lift.LineVelocity = 8
+            lift.ForceLimitsEnabled = false
+            lift.Parent = torso
+            lift.Enabled = false
+            lift:Destroy()
+            belt:Destroy()
+        "#).exec().unwrap();
+        {
+            let w = world.borrow();
+            let intents = w.effects["movement_intents"].as_array().unwrap();
+            assert_eq!(intents.len(), 4, "{intents:?}");
+            assert_eq!(intents[1]["velocity"], json!([4.,8.,6.]));
+            assert_eq!(intents[1]["mover_axes"], "Full");
+            assert_eq!(intents[2]["velocity"], json!([4.,0.,6.]));
+            assert_eq!(intents[2]["mover_axes"], json!({"Plane":[0.,1.,0.]}));
+            assert_eq!(intents[3]["velocity"], Json::Null);
         }
 
         // Humanoid EquipTool, UnequipTools, TakeDamage (with ForceField), and FloorMaterial

@@ -9249,8 +9249,10 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     let mut sockets = std::collections::HashSet::new();
     let mut received_sockets = std::collections::HashSet::new();
     let mut rigid_graph = None;
+    let mut removes_mover = false;
     for id in &selected {
         let w = ctx.borrow();
+        removes_mover |= matches!(w.nodes.class_name(id), Some("LinearVelocity" | "BodyVelocity"));
         if matches!(w.nodes.class_name(id), Some("Attachment"|"Bone")) {
             if w.nodes.server_owned(id) == Some(true) {
                 received_sockets.insert(id.clone());
@@ -9348,6 +9350,10 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     }
     resolve_instance_handle_waiters(lua, ctx)?;
     super::movement::joint_pose_changed(lua, ctx, root_id, "Parent")?;
+    // The old parent is no longer reachable by a character ancestry check.
+    if removes_mover || !sockets.is_empty() || !received_sockets.is_empty() {
+        super::movement::refresh_movers(lua, ctx)?;
+    }
     for motion in splits {
         motion.apply(lua, ctx)?;
     }

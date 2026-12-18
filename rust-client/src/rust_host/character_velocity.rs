@@ -178,6 +178,73 @@ pub(super) fn set(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Re
 
 use crate::humanoid_motion::MoverAxes;
 type MoverTarget = ([f64; 3], MoverAxes);
+
+// Preserve the existing priority for conflicts, but let lower-priority
+// drives constrain the remaining degrees of freedom. All axes are unit
+// world vectors. No per-mover matrix or iteration buffer is needed.
+fn combine_mover(current: Option<MoverTarget>, next: MoverTarget) -> MoverTarget {
+    use MoverAxes::*;
+    let Some((v, axes)) = current else { return next };
+    let (w, other) = next;
+    let dot = |a: [f64;3], b: [f64;3]| a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    let add = |a: [f64;3], b: [f64;3], k: f64| std::array::from_fn(|i| a[i] + k*b[i]);
+    let delta = add(w, v, -1.);
+    const EPS: f64 = 1e-6;
+    let candidate = match (axes, other) {
+        (Full, _) => return (v, axes),
+        (_, Full) => (axes.apply(w, v), Full),
+        (Line(a), Line(b)) => {
+            let free = add(b, a, -dot(a, b));
+            let norm = dot(free, free);
+            if norm < EPS*EPS { return (v, axes); }
+            let normal = [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+            let Some(plane) = Plane(normal).normalized() else { return (v, axes) };
+            (add(v, free, dot(delta, b)/norm), plane)
+        }
+        (Line(a), Plane(n)) => {
+            let alignment = dot(a, n);
+            if alignment.abs() < EPS {
+                // The line lies in the plane. Keep the normal free.
+                (axes.apply(w, v), Plane(n))
+            } else {
+                (add(w, n, -dot(delta, a)/alignment), Full)
+            }
+        }
+        (Plane(n), _) => {
+            // Along the sole free direction n, solve the remaining
+            // projected target in least squares, including skew planes.
+            let projected = other.apply([0.;3], n);
+            let norm = dot(projected, projected);
+            if norm < EPS*EPS { return (v, axes); }
+            (add(v, n, dot(delta, projected)/norm), Full)
+        }
+    };
+    if candidate.0.iter().all(|x| x.is_finite() && x.abs() <= 1e6) {
+        candidate
+    } else {
+        (v, axes)
+    }
+}
+
+#[test]
+fn character_mover_composition_respects_oblique_and_conflicting_targets() {
+    use MoverAxes::*;
+    let x = ([3.,0.,0.], Line([1.,0.,0.]));
+    let diagonal = ([5.,5.,0.], Line([1.,1.,0.]).normalized().unwrap());
+    let xy = combine_mover(Some(x), diagonal);
+    assert_eq!(xy.1, Plane([0.,0.,1.]));
+    assert!((xy.0[0]-3.).abs() < 1e-9 && (xy.0[1]-7.).abs() < 1e-9);
+    assert_eq!(combine_mover(Some(x), ([8.,0.,0.], x.1)), x);
+    let yz = ([0.,2.,8.], Plane([1.,0.,0.]));
+    for (first, second) in [(x,yz),(yz,x)] {
+        assert_eq!(combine_mover(Some(first),second), ([3.,2.,8.],Full));
+    }
+    let plane = ([3.,7.,0.], Plane([0.,0.,1.]));
+    assert_eq!(combine_mover(Some(plane), yz), ([3.,7.,8.],Full));
+    assert_eq!(combine_mover(Some(x), ([9.,7.,0.],plane.1)), plane);
+    assert_eq!(combine_mover(Some(plane), ([9.,0.,8.],Full)), ([3.,7.,8.],Full));
+}
+
 #[derive(Clone, Default)]
 struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<MoverTarget>)>>>);
 
@@ -284,6 +351,7 @@ fn active_character_mover_velocity(
         }
     };
 
+    let mut combined = None;
     // Check LinearVelocity constraints first (newest wins).
     // Like all Roblox constraints, LinearVelocity is inactive while Parent is nil.
     for id in lv_ids.iter().rev() {
@@ -295,7 +363,9 @@ fn active_character_mover_velocity(
         let Some(part) = mover_part(ctx, id) else { continue };
         if !part_belongs_to_character(ctx, &part, character, root) { continue; }
         if let Some(velocity) = crate::rust_host::frame_phases::local_physics::character_target(ctx, id, &part) {
-            return Some(velocity);
+            let target = combine_mover(combined, velocity);
+            combined = Some(target);
+            if target.1 == MoverAxes::Full { return combined; }
         }
     }
 
@@ -321,10 +391,12 @@ fn active_character_mover_velocity(
             .ok()
             .and_then(|v| json_finite_vec3(&v))
             .unwrap_or_default();
-        return Some((axes.apply([0.; 3], vel), axes));
+        let target = combine_mover(combined, (axes.apply([0.; 3], vel), axes));
+        combined = Some(target);
+        if target.1 == MoverAxes::Full { return combined; }
     }
 
-    None
+    combined
 }
 
 pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua::Result<()> {
