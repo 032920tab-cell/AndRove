@@ -478,6 +478,11 @@ fn finish_session(ready: &mut Value, live: Value, destination_end: Option<Value>
         for key in ["ok", "stage", "game_authentication_attempted", "player_spawned"] {
             ready[key] = live[key].clone();
         }
+        if live["stage"] == "connection_rejected" {
+            for key in ["error", "connect_http_status", "join_ready_seen"] {
+                ready[key] = live[key].clone();
+            }
+        }
         ready["live_session"] = live;
     }
 }
@@ -523,6 +528,21 @@ fn usage() -> String {
 mod tests {
     use super::{parse, Command};
     use std::path::PathBuf;
+
+    #[test]
+    fn allocation_is_not_a_successful_game_connection() {
+        use super::finish_session;
+        use serde_json::json;
+        let mut ready = json!({"ok":true,"allocation_issued":true,"account_authenticated":true});
+        finish_session(&mut ready, json!({"ok":false,"stage":"connection_rejected",
+            "game_authentication_attempted":false,"player_spawned":false,
+            "connect_http_status":403,"error":"denied","join_ready_seen":false}), None);
+        assert_eq!(ready["allocation_issued"], true);
+        assert_eq!(ready["ok"], false);
+        assert_eq!(ready["game_authentication_attempted"], false);
+        assert_eq!(ready["connect_http_status"], 403);
+        assert_eq!(ready["error"], "denied");
+    }
 
     #[test]
     fn failed_destination_does_not_report_lobby_as_current_session() {

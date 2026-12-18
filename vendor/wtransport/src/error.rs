@@ -92,6 +92,10 @@ pub enum ConnectingError {
     #[error("server rejected WebTransport session request")]
     SessionRejected,
 
+    /// HTTP status of a rejected WebTransport CONNECT response.
+    #[error("WebTransport session request rejected (HTTP {0})")]
+    SessionStatus(u16),
+
     /// The expected server capability header was missing, malformed, or did
     /// not match the exact value sent by the client.
     #[error("server capability response did not match the request")]

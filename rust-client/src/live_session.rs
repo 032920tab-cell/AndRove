@@ -4697,9 +4697,21 @@ pub fn run_with_options(
         let started=Instant::now();
         let delivery=Arc::new(rove_client_core::transport::delivery::DatagramDelivery::default());
         let mut isr_clock=crate::isr_clock::IsrClock::default();
-        let (endpoint,connection,socket)=tokio::time::timeout(Duration::from_secs(20),
+        let handshake=tokio::time::timeout(Duration::from_secs(20),
             rove_client_core::transport::connect_webtransport_with_delivery(&allocation,Some(delivery.clone()))).await
-            .map_err(|_| "connection-timeout")?.map_err(|cause| format!("connection-failed: {cause}"))?;
+            .map_err(|_| "connection-timeout")?;
+        let (endpoint,connection,socket) = match handshake {
+            Ok(connected) => connected,
+            Err(rove_client_core::transport::TransportError::SessionStatus(status)) => {
+                return Ok(json!({
+                    "ok":false, "stage":"connection_rejected", "connect_http_status":status,
+                    "error":format!("Game connection rejected (HTTP {status}) before replication."),
+                    "elapsed_seconds":started.elapsed().as_secs_f64(), "join_ready_seen":false,
+                    "game_authentication_attempted":false, "player_spawned":false
+                }));
+            }
+            Err(cause) => return Err(format!("connection-failed: {cause}")),
+        };
         let caps=connection.capability_negotiation().ok_or("capability-negotiation-missing")?;
         if caps.negotiated() & BYTECODE_RANGE_CAPABILITY == 0 {
             connection.close(0u32.into(),b"bytecode range unsupported");

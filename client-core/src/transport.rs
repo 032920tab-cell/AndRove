@@ -32,6 +32,7 @@ pub enum TransportError {
     DatagramTooLarge,
     TrafficLimit,
     SessionRejected,
+    SessionStatus(u16),
     HandshakeTimeout,
     HandshakePeerClosed,
     HandshakeLocalClosed,
@@ -73,6 +74,7 @@ impl std::fmt::Display for TransportError {
             Self::DatagramTooLarge => f.write_str("UDP datagram exceeds configured bound"),
             Self::TrafficLimit => f.write_str("transport session traffic limit reached"),
             Self::SessionRejected => f.write_str("WebTransport session request rejected"),
+            Self::SessionStatus(status) => write!(f, "WebTransport session request rejected (HTTP {status})"),
             Self::HandshakeTimeout => f.write_str("WebTransport handshake timed out"),
             Self::HandshakePeerClosed => f.write_str("peer closed the connection during handshake"),
             Self::HandshakeLocalClosed => f.write_str("local endpoint closed during handshake"),
@@ -780,6 +782,7 @@ fn classify_connect_error(error: wtransport::error::ConnectingError) -> Transpor
     match error {
         Connect::ServerCapabilitiesMismatch => TransportError::InvalidServerCapabilities,
         Connect::SessionRejected => TransportError::SessionRejected,
+        Connect::SessionStatus(status) => TransportError::SessionStatus(status),
         Connect::ConnectionError(reason) => match reason {
             Conn::TimedOut => TransportError::HandshakeTimeout,
             Conn::ConnectionClosed(_) | Conn::ApplicationClosed(_) => TransportError::HandshakePeerClosed,
@@ -1408,7 +1411,7 @@ mod tests {
     async fn loopback_http_rejection_is_not_a_capability_error() {
         assert_eq!(
             rejection_fixture(Rejection::Forbidden).await,
-            Err(TransportError::SessionRejected)
+            Err(TransportError::SessionStatus(403))
         );
     }
 

@@ -435,7 +435,7 @@ impl Endpoint<endpoint_side::Client> {
             && session_response.code() != wtransport_proto::ids::StatusCode::OK
         {
             quic_connection.close(varint_w2q(ErrorCode::RequestRejected.to_code()), b"");
-            return Err(ConnectingError::SessionRejected);
+            return Err(ConnectingError::SessionStatus(session_response.code().into_inner()));
         }
         let capability_negotiation = if let Some(client_offer) = capability_offer {
             let server_mask = parse_capability_mask(session_response.headers().get("x-rbx-capabilities"));

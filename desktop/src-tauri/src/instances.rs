@@ -1047,7 +1047,9 @@ impl Manager {
                 inst.end_reason = Some(reason.clone());
                 // A fresh worker would reset the hop/session budget and
                 // turn a bounded teleport chain into another lobby join.
-                if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used")) {
+                if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used"))
+                    || stop_connect_retries(report)
+                {
                     inst.spec.options.auto_rejoin = false;
                 }
                 if stopped && inst.stopping.is_none() {
@@ -1674,6 +1676,13 @@ fn check_legacy_join(report: &mut Value, readiness: &JoinReadiness) {
     }
 }
 
+// Don't repeat an access denial or rate-limited CONNECT on the short
+// disconnect retry timer. A missing server or temporary outage can recover.
+fn stop_connect_retries(report: &Value) -> bool {
+    report["stage"] == "connection_rejected"
+        && matches!(report["connect_http_status"].as_u64(), Some(401 | 403 | 429))
+}
+
 /// Whether the game kicked the client: a server kick (packet 152, Player:Kick
 /// on the server), Roblox's DisconnectLuaKick close code 267, or the local
 /// player kicked by a client script. Network drops, timeouts and server
@@ -1739,6 +1748,17 @@ mod tests {
         assert_eq!(marks, vec!["@@rove-api@@ j1 ok number:1".to_owned()], "the same line twice is one result");
         // Only at the start of a line.
         assert!(take_api_marks(&json!({"output": "say @@rove-api@@ x"})).1.is_empty());
+    }
+
+    #[test]
+    fn access_denial_and_throttling_stop_connect_retries() {
+        for (status, stop) in [(401,true), (403,true), (429,true), (404,false), (503,false)] {
+            assert_eq!(stop_connect_retries(&json!({
+                "stage":"connection_rejected", "connect_http_status":status
+            })), stop);
+        }
+        assert!(!stop_connect_retries(&json!({"stage":"connection_rejected"})));
+        assert!(!stop_connect_retries(&json!({"stage":"world", "connect_http_status":403})));
     }
 
     #[test]

@@ -663,6 +663,13 @@ fn join_session(
 
 #[cfg(any(feature = "embedded-worker", test))]
 fn add_join_outcome(report: &Value, public: &mut Value) {
+    if report["stage"] == "connection_rejected" {
+        if let Some(status @ 100..=599) = report["connect_http_status"].as_u64() {
+            public["connect_http_status"] = json!(status);
+            public["join_ready_seen"] = json!(false);
+        }
+        return;
+    }
     // Retain the replication boundary, even on an early VM exit. Only
     // forward flags and counters, never payloads or raw decode messages.
     for key in ["schema_received", "globals_received", "initial_world_tag_received"] {
@@ -772,6 +779,20 @@ fn runtime_error(engine: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_connection_forwards_only_a_numeric_status() {
+        for status in [json!(403), json!(503), json!(700), json!("private")] {
+            let report = json!({"stage":"connection_rejected","connect_http_status":status});
+            let mut public = json!({});
+            add_join_outcome(&report, &mut public);
+            if matches!(status.as_u64(), Some(403 | 503)) {
+                assert_eq!(public, json!({"connect_http_status":status,"join_ready_seen":false}));
+            } else {
+                assert_eq!(public, json!({}));
+            }
+        }
+    }
+
     #[test]
     fn failed_join_distinguishes_missing_schema_from_rejected_world_data() {
         let mut report = json!({"ok":true,"stage":"receive_duration_complete",
