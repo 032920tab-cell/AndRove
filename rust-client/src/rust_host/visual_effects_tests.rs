@@ -204,6 +204,53 @@ fn dormant_beam_offsets_never_starve_visible_beams_or_new_bursts() -> Result<()>
 }
 
 #[test]
+fn nested_effects_follow_animated_bones_without_changing_attachment_rest_frames() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    lua.load(ATTACHMENTS).exec()?;
+    lua.load(r#"
+        bone=Instance.new("Bone",base)
+        mount=Instance.new("Attachment",bone)
+        mount.Position=Vector3.yAxis
+        a.Parent=mount
+        b.Parent=mount
+        beam=Instance.new("Beam",workspace)
+        beam.Attachment0=a; beam.Attachment1=b; beam.Segments=1
+        path=Instance.new("Trail",workspace)
+        path.Attachment0=a; path.Attachment1=b; path.Lifetime=2
+        Instance.new("PointLight",a)
+        source=Instance.new("ParticleEmitter",b)
+        source.Enabled=false
+        source.Texture=""
+        source.Speed=NumberRange.new(4)
+        source.Lifetime=NumberRange.new(2)
+    "#).exec()?;
+    let initial = gui::render(&ctx)?;
+    close(n(&data(&initial, "beam"), 0), -1.);
+    lua.load(r#"
+        bone.Transform=CFrame.new(5,3,0)*CFrame.Angles(0,0,math.pi/2)
+        assert(a.WorldPosition==Vector3.new(-1,1,0))
+        source:Emit(1)
+    "#).exec()?;
+    tick(&ctx, 0.25);
+    let frame = gui::render(&ctx)?;
+    let beam = data(&frame, "beam");
+    close(n(&beam, 0), 4.);
+    close(n(&beam, 4), 2.);
+    close(n(&beam, 32), 4.);
+    close(n(&beam, 36), 4.);
+    let trail = data(&frame, "trail");
+    close(n(&trail, 32), 4.);
+    close(n(&trail, 36), 3.);
+    let particles = data(&frame, "particles");
+    close(n(&particles, 0), 3.);
+    close(n(&particles, 4), 4.);
+    let light = &frame["lights"][0]["at"];
+    close(light[0].as_f64().unwrap() as f32, 4.);
+    close(light[1].as_f64().unwrap() as f32, 2.);
+    Ok(())
+}
+
+#[test]
 fn textured_beam_bends_through_rotated_attachment_axes_and_wraps_offset() -> Result<()> {
     let (lua, ctx) = setup()?;
     lua.load(ATTACHMENTS).exec()?;

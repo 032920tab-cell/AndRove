@@ -49,7 +49,7 @@ pub(crate) fn finish_local_walk(ctx: &WorldRef, id: &str, sequence: u64) -> mlua
 #[path = "model_pivots.rs"]
 mod pivots;
 pub(super) use pivots::attachments::animated_frame;
-pub(super) use pivots::{bone_world_frame, spatial_frame};
+pub(super) use pivots::{spatial_frame, visual_frame};
 #[path = "tool_grip.rs"]
 mod tool_grip;
 pub(crate) use pivots::scaling::scale_or_one as model_scale_or_one;

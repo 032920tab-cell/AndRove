@@ -746,9 +746,18 @@ fn writes(records: &[Record]) -> Vec<world::PoseWrite> {
         })
         .collect()
 }
-pub(crate) fn bone_world_frame(ctx:&WorldRef,id:&str)->Option<CFrameValue>{
-    let raw=attachments::value(ctx,id,"TransformedWorldCFrame").ok()?;
-    Frame::decode(&raw).ok().map(Frame::value)
+/// Visual sources follow the animated skeleton even through ordinary
+/// attachments. Keep script-visible WorldCFrame in its rest space.
+pub(crate) fn visual_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
+    if world::is_a(ctx, id, "Attachment") {
+        if !ctx.borrow().nodes.is_live(id) {
+            return None;
+        }
+        return attachments::animated_frame(ctx, id, |node| {
+            frame(ctx, node, "Transform").ok().map(Frame::value)
+        });
+    }
+    spatial_frame(ctx, id)
 }
 
 /// World-space pose for spatial objects. A part's PivotOffset moves its
