@@ -815,6 +815,24 @@ fn run_as_game_script(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) 
 // first, pcall costs a level too: 198 nested wraps under a pcall call
 // through and 199 don't (199 and 200 before getfenv).
 #[test]
+fn coroutine_wrap_overflow_is_catchable_and_does_not_poison_the_next_resume() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        local function chain(n)
+            local f = function() return 7 end
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        for _ = 1, 3 do
+            local ok, msg = chain(199)
+            assert(not ok and msg == "C stack overflow", tostring(msg))
+            local resumed, result = chain(198)
+            assert(resumed and result == 7, tostring(result))
+        end
+    "#);
+}
+
+#[test]
 fn nested_coroutine_wrap_overflows_the_c_stack_at_200() {
     let (lua, _ctx, sched) = setup();
     run_as_game_script(
