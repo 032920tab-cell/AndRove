@@ -1217,6 +1217,18 @@ mod tests {
         let wet=sample(&lake,[0.,64.,128.],[512.,128.,256.]);
         assert!((wet.fraction-128./255.).abs()<1e-7,"{wet:?}");
         assert!((wet.center[1]-(62.+2.*128./255.)).abs()<1e-7,"{wet:?}");
+        // The bottom face is wet and the top face is dry. Separate liquid
+        // layers also resist spin more than one slab at their mean height.
+        let spinning = crate::rust_host::geometry::terrain_voxels::water::received_with_budget(
+            &lake, 1, [0.,64.,128.], &rot, [512.,128.,256.], 512, Some([1.,2.,3.]));
+        assert!((wet.gradient - 1./128.).abs() < 1e-10, "{wet:?}");
+        assert!((spinning.gradient - wet.gradient).abs() < 1e-10);
+        let x = 512_f64.powi(2) / 12.;
+        let y = (16. * (32.*32. - 1.) + (4_f64 * 128. / 255.).powi(2)) / 12.;
+        let z = 256_f64.powi(2) / 12.;
+        for (value, expected) in spinning.spin_load.unwrap().into_iter().zip([y+z, 2.*(x+z), 3.*(x+y)]) {
+            assert!((value-expected).abs() < 1e-6, "{value} != {expected}");
+        }
         // Separate shallow bands between the old vertical sample points.
         for x in [-1i8,0] {
             let mut raw=vec![6,x as u8,0,0,0];

@@ -524,8 +524,8 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
         let min=sub3(center,ext);
         let max=add3(center,ext);
         // Keep horizontal resolution at shorelines. Within each of the
-        // eight vertical bins integrate actual liquid intervals, replacing
-        // separated layers with one slab of equal depth and first moment.
+        // eight vertical bins integrate actual liquid intervals. Only
+        // non-aligned shapes need an equivalent slab for further clipping.
         // A single interval (including a thin surface) remains exact.
         let span=scale3(ext,2./N as f64);
         let layers=i64::from(hi[1])-i64::from(lo[1])+1;
@@ -535,6 +535,7 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
             let z=min[2]+iz as f64*span[2];
             let cx=((x+0.5*span[0])/CELL_SIZE).floor() as i32;
             let cz=((z+0.5*span[2])/CELL_SIZE).floor() as i32;
+            let mut column = box_cut::Column::default();
             for iy in 0..bins {
                 let start=i64::from(lo[1])+iy*layers/bins;
                 let end=i64::from(lo[1])+(iy+1)*layers/bins;
@@ -552,6 +553,10 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
                     let low=level(base).max(min[1]);
                     let high=level(top).min(max[1]);
                     if high>low {
+                        if aligned {
+                            column.include(low, high, center[1], min[1], max[1], omega.is_some());
+                            continue;
+                        }
                         depth+=high-low;
                         moment+=(high-low)*(low+high)*0.5;
                     }
@@ -561,6 +566,12 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
                 let a=[x,mid-depth*0.5,z];
                 let b=[x+span[0],mid+depth*0.5,z+span[2]];
                 add(&mut ball,&mut drum,&mut poly,a,b);
+            }
+            if aligned {
+                poly.add_column(column, span, [
+                    (ix as f64 + 0.5) * span[0] - ext[0],
+                    (iz as f64 + 0.5) * span[2] - ext[2],
+                ]);
             }
         }}
     }

@@ -175,7 +175,50 @@ pub(super) struct Cut {
     load: V,
 }
 
+// Vertical integrals about the body center for a sampled rectangular column.
+// Gaps affect the second moment and which faces touch water, not just depth.
+#[derive(Default)]
+pub(super) struct Column {
+    depth: f64,
+    first: f64,
+    second: f64,
+    slope: f64,
+}
+
+impl Column {
+    pub(super) fn include(&mut self, low: f64, high: f64, center: f64, bottom: f64, top: f64, spin: bool) {
+        let depth = high - low;
+        let mid = (low - center) + depth * 0.5;
+        self.depth += depth;
+        self.first += depth * mid;
+        if spin {
+            self.second += depth * (mid * mid + depth * depth / 12.);
+        }
+        if low == bottom { self.slope += 1.; }
+        if high == top { self.slope -= 1.; }
+    }
+}
+
 impl Cut {
+    pub(super) fn add_column(&mut self, column: Column, [dx, _, dz]: V, [x, z]: [f64; 2]) {
+        if column.depth <= 0. { return; }
+        let area = dx * dz;
+        let volume = area * column.depth;
+        self.volume += volume;
+        self.slope += area * column.slope;
+        self.moment = add3(self.moment, [x * volume, area * column.first, z * volume]);
+        if let Some(w) = self.omega {
+            let y = column.first / column.depth;
+            let vx = dx * dx / 12.;
+            let vy = (column.second / column.depth - y * y).max(0.);
+            let vz = dz * dz / 12.;
+            let intrinsic = [(vy+vz)*w[0], (vx+vz)*w[1], (vx+vy)*w[2]];
+            let mid = [x, y, z];
+            let shift = cross(mid, cross(w, mid));
+            self.load = add3(self.load, scale3(add3(intrinsic, shift), volume));
+        }
+    }
+
     pub(super) fn with_spin(omega: Option<V>) -> Self {
         Self { omega, ..Self::default() }
     }
