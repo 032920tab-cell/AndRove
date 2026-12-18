@@ -5399,10 +5399,14 @@ fn run_simulation(
         let cap = (budget / count / count).min(regular_steps * 16);
         for body in &assemblies {
             if regular_steps + boundaries.len() >= cap { break; }
-            if body.walk.is_none() { continue; }
+            let Some(walk) = &body.walk else { continue };
+            if body.movers.is_empty() { continue; }
+            let drive_gravity = if walk.can_swim && water.as_ref().is_some_and(|w| {
+                physics_water::deep_enough(walk.motion.state as i32, w.depth(ctx, body.pos, body.half_size))
+            }) { 0. } else { gravity };
             for mover in &body.movers {
                 let MoverSpec::LinearVelocity(d) = mover else { continue };
-                d.ramp_times(body, &assemblies, gravity, |time| {
+                d.ramp_times(body, &assemblies, drive_gravity, |time| {
                     if time > TIME_EPS && time < dt - TIME_EPS && regular_steps + boundaries.len() < cap {
                         boundaries.push(time);
                     }

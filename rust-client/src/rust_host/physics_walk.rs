@@ -749,7 +749,11 @@ impl Walk {
     }
 
     pub(super) fn resting_in_water(&self) -> bool {
-        self.input.forced == Some(motion::SWIMMING) && self.input.mover_velocity == Some([0.; 3])
+        self.swimming() && self.input.mover_velocity == Some([0.; 3])
+    }
+
+    pub(super) fn swimming(&self) -> bool {
+        self.input.forced == Some(motion::SWIMMING)
     }
 }
 

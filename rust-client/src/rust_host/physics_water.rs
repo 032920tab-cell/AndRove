@@ -697,9 +697,17 @@ impl<'a> Water<'a> {
                 if let Some(gait) = &mut body.walk {
                     if gait.can_swim {
                         gait.water(self.depth(ctx, body.pos, body.half_size), body.pos, h);
+                        // Driven walkers received gravity in the force pass.
+                        // The swim controller supports their weight, so the
+                        // velocity solver must see the same gravity-free
+                        // baseline as the subsequent capsule integration.
+                        if gait.swimming() && !body.movers.is_empty() {
+                            body.lin_vel[1] += gravity * h;
+                            body.freefall_y = gait.motion.velocity[1];
+                        }
                         // Same terrain support journal as a buoy. Movement
                         // and a pending goal still keep the controller awake.
-                        if gait.resting_in_water() {
+                        if body.movers.is_empty() && gait.resting_in_water() {
                             self.mark_resting(index);
                         }
                     }

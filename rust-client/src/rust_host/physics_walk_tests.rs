@@ -2650,6 +2650,42 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn submerged_vertical_drives_spend_force_on_motion_not_weight() {
+    for legacy in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=240
+            workspace.Terrain:FillBlock(CFrame.new(0,12,0),v(64,16,64),Enum.Material.Water)
+            root.CFrame=CFrame.new(0,10,0)
+            local drive
+            if {legacy} then
+                drive=Instance.new("BodyVelocity",root)
+                drive.P=10000*root.AssemblyMass
+                drive.MaxForce=Vector3.yAxis*120*root.AssemblyMass
+                drive.Velocity=Vector3.yAxis*9
+            else
+                drive=Instance.new("LinearVelocity",root)
+                drive.Attachment0=Instance.new("Attachment",root)
+                drive.RelativeTo=Enum.ActuatorRelativeTo.World
+                drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                drive.LineDirection=Vector3.yAxis
+                drive.LineVelocity=9
+                drive.ForceLimitsEnabled=true
+                drive.MaxForce=120*root.AssemblyMass
+            end
+            walk()
+            steps(12)
+            local expected=v(2.8,10+9*(.2-.075/2),0)
+            assert((root.Position-expected).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(14,9,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            assert(h:GetState()==Enum.HumanoidStateType.Swimming)
+            workspace.Terrain:Clear()
+            steps(1)
+            assert(math.abs(root.AssemblyLinearVelocity.Y-7)<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
 fn line_drive_preserves_dry_walking_and_swimming_across_water_edges() {
     run(r#"
         workspace.Terrain:FillBlock(CFrame.new(12,4,0),v(16,8,64),Enum.Material.Water)
