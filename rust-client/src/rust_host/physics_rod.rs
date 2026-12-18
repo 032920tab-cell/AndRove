@@ -35,6 +35,20 @@ fn roots(c: &[f64], out: &mut [f64; 4]) -> usize {
         if t > 0. && t < 1. { out[0] = t; return 1; }
         return 0;
     }
+    if degree == 2 {
+        let disc = c[1]*c[1] - 4.*c[2]*c[0];
+        if disc <= 0. { return 0; }
+        let q = -0.5 * (c[1] + disc.sqrt().copysign(c[1]));
+        let (a, b) = (q / c[2], c[0] / q);
+        let mut count = 0;
+        for t in [a.min(b), a.max(b)] {
+            if t > 0. && t < 1. {
+                out[count] = t;
+                count += 1;
+            }
+        }
+        return count;
+    }
     let mut derivative = [0.; 4];
     for i in 1..=degree { derivative[i-1] = c[i] * i as f64; }
     let mut cuts = [0.; 4];
@@ -48,12 +62,29 @@ fn roots(c: &[f64], out: &mut [f64; 4]) -> usize {
         let last = value(right);
         if (first < 0. && last > 0.) || (first > 0. && last < 0.) {
             let (mut lo, mut hi) = (left, right);
-            for _ in 0..48 {
-                let mid = (lo + hi) * 0.5;
-                if (value(mid) < 0.) == (first < 0.) { lo = mid; } else { hi = mid; }
+            // Try Newton inside the bracket. Keep a bounded bisection
+            // fallback for flat derivatives and nearly grazing contacts.
+            let mut t = (lo + hi) * 0.5;
+            for iteration in 0..60 {
+                let error = value(t);
+                if error == 0. { hi = t; break; }
+                if (error < 0.) == (first < 0.) { lo = t; } else { hi = t; }
+                if iteration < 12 {
+                    let slope = derivative[..degree].iter().rev().fold(0., |v, a| v*t+a);
+                    let next = t - error / slope;
+                    if next == t { hi = t; break; }
+                    if next > lo && next < hi {
+                        t = next;
+                        continue;
+                    }
+                }
+                t = (lo + hi) * 0.5;
             }
             out[count] = hi;
             count += 1;
+            // Only the top-level distance polynomial needs a hit time.
+            // Its derivatives must still supply every turning point.
+            if degree == 4 { return count; }
         }
         left = right;
     }
@@ -107,6 +138,16 @@ fn accelerated_stop(delta: [f64;3], velocity: [f64;3], drop: f64, dt: f64,
         (Some(a), Some(b)) => Some(a.min(b)),
         _ => outer.or(inner),
     }
+}
+
+#[test]
+fn diagonal_crossing_uses_first_of_multiple_hits() {
+    // At t=1/4 the point is (3,4,0), moving outward through radius 5.
+    // At t=1 it is back inside, so endpoint tests alone miss both hits.
+    let start = [2.75, 1., 0.];
+    let speed = [1., 16., 0.];
+    let hit = accelerated_stop(start, speed, -16., 1., 0., 5.).unwrap();
+    assert!((hit - 0.25).abs() < 1e-12);
 }
 
 #[test]
