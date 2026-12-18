@@ -1245,6 +1245,71 @@ fn tween_service_get_value_evaluates_real_curves_and_validates_inputs() {
 }
 
 #[test]
+fn sound_regions_play_intro_loop_and_release_to_trimmed_end() {
+    let snapshot = json!({
+        "version": 1, "sequence": 0, "services": {"Workspace":"workspace"},
+        "nodes": [
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"clip","class_name":"Sound","name":"Clip","parent":"workspace",
+             "properties":{"TimeLength": 4.0, "SoundId":"rbxassetid://9001"}},
+            {"id":"preset","class_name":"Sound","name":"Preset","parent":"workspace",
+             "properties":{"TimeLength": 4.0, "SoundId":"rbxassetid://9002",
+                "PlaybackRegionsEnabled":true, "PlaybackRegion":{"$number_range":[1,5]},
+                "Looped":true, "LoopRegion":{"$number_range":[0,2]}}}
+        ]
+    });
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    super::super::install_bindings(&lua, &ctx).unwrap();
+    lua.load(r#"
+        s = workspace.Clip
+        preset = workspace.Preset
+        preset:Play()
+        assert(preset.TimePosition == 1)
+        assert(not pcall(function() s.LoopRegion = 1 end))
+        s.PlaybackRegionsEnabled = 1
+        assert(s.PlaybackRegionsEnabled == true)
+        s.PlaybackRegionsEnabled = false
+        s.PlaybackRegion = NumberRange.new(.5, 3)
+        s.LoopRegion = NumberRange.new(1, 2)
+        s.Looped = true
+        s:Play()
+        assert(s.TimePosition == 0)
+        s.PlaybackRegionsEnabled = true
+        s:Play()
+        assert(s.TimePosition == .5)
+        s.DidLoop:Connect(function(_, n) loops = n end)
+        s.Ended:Connect(function() ended = true end)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 2.75).unwrap();
+    lua.load("assert(preset.TimePosition == 1.75); preset:Stop()").exec().unwrap();
+    let pump = || assert!(super::super::scheduler::step(
+        &lua, &sched, Instant::now(), Duration::from_millis(50)
+    ).errors.is_empty());
+    pump();
+    lua.load("assert(s.TimePosition == 1.25 and loops == 2); s:Pause()").exec().unwrap();
+    step(&lua, &ctx, 1.).unwrap();
+    lua.load("s:Resume(); assert(s.TimePosition == 1.25); s.Looped = false").exec().unwrap();
+    step(&lua, &ctx, 1.75).unwrap();
+    pump();
+    lua.load(r#"
+        assert(ended and not s.IsPlaying and s.TimePosition == 0)
+        s.PlaybackRegion = NumberRange.new(1, 2)
+        s.LoopRegion = NumberRange.new(1.5)
+        s.Looped = true
+        s:Play()
+        assert(s.TimePosition == 1)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 1.25).unwrap();
+    lua.load("assert(s.TimePosition == 1.25); s.PlaybackRegionsEnabled = false").exec().unwrap();
+    step(&lua, &ctx, 1.).unwrap();
+    lua.load("assert(s.TimePosition == 2.25)").exec().unwrap();
+}
+
+#[test]
 fn sound_session_playback_advances_time_and_fires_all_lifecycle_signals() {
     let snapshot = json!({
         "version": 1,

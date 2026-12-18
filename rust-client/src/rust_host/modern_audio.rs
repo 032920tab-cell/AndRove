@@ -48,7 +48,7 @@ fn flag(ctx: &WorldRef, id: &str, key: &str, fallback: bool) -> bool {
         .and_then(|v| v.as_bool())
         .unwrap_or(fallback)
 }
-fn region(ctx: &WorldRef, id: &str, key: &str) -> [f64; 2] {
+pub(super) fn region(ctx: &WorldRef, id: &str, key: &str) -> [f64; 2] {
     world::get_property(ctx, id, key)
         .ok()
         .and_then(|v| parse_number_range_payload(&v["$number_range"]))
@@ -205,15 +205,7 @@ impl Player {
         self.loop_range = region(ctx, id, "LoopRegion");
     }
     fn bounds(&self, len: f64) -> ([f64; 2], [f64; 2]) {
-        let mut playback = self.play_range.map(|v| v.clamp(0., len));
-        if playback[0] >= playback[1] {
-            playback = [0., len];
-        }
-        let mut repeat = self.loop_range.map(|v| v.clamp(playback[0], playback[1]));
-        if repeat[1] <= repeat[0] {
-            repeat = playback;
-        }
-        (playback, repeat)
+        playback_bounds(self.play_range, self.loop_range, len)
     }
     fn command(&mut self, play: bool, len: f64) {
         self.playing = play;

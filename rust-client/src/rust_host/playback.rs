@@ -243,6 +243,7 @@ pub(super) fn sound_bytes(lua: &Lua) -> usize {
         bytes += store.sounds.capacity() * std::mem::size_of::<SoundState>();
         for sound in &store.sounds {
             bytes += sound.id.capacity() + sound.asset.capacity()
+                + sound.regions.as_deref().map_or(0, std::mem::size_of_val)
                 + sound.pending_action.as_ref().map_or(0, String::capacity);
         }
     }
@@ -1166,7 +1167,44 @@ fn world_key(ctx: &WorldRef) -> usize {
     Rc::as_ptr(ctx) as usize
 }
 
+fn playback_bounds(play: [f64; 2], repeat: [f64; 2], len: f64) -> ([f64; 2], [f64; 2]) {
+    let mut playback = play.map(|v| v.clamp(0., len));
+    if playback[0] >= playback[1] {
+        playback = [0., len];
+    }
+    let mut repeat = repeat.map(|v| v.clamp(playback[0], playback[1]));
+    if repeat[1] <= repeat[0] {
+        repeat = playback;
+    }
+    (playback, repeat)
+}
+
+struct SoundRegions {
+    play: [f64; 2],
+    repeat: [f64; 2],
+}
+
+impl SoundRegions {
+    fn read(ctx: &WorldRef, id: &str) -> Box<Self> {
+        Box::new(Self {
+            play: modern_audio::region(ctx, id, "PlaybackRegion"),
+            repeat: modern_audio::region(ctx, id, "LoopRegion"),
+        })
+    }
+}
+
+impl SoundState {
+    fn bounds(&self) -> ([f64; 2], [f64; 2]) {
+        let len = self.duration.unwrap_or(86400.).max(0.);
+        match &self.regions {
+            Some(r) => playback_bounds(r.play, r.repeat, len),
+            None => ([0., len], [0., len]),
+        }
+    }
+}
+
 struct SoundState {
+    regions: Option<Box<SoundRegions>>,
     world_key: usize,
     world: std::rc::Weak<RefCell<world::World>>,
     id: String,
@@ -1340,6 +1378,8 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
     store.sounds.push(SoundState {
+        regions: (world::get_property(ctx, id, "PlaybackRegionsEnabled").ok() == Some(json!(true)))
+            .then(|| SoundRegions::read(ctx, id)),
         world_key: wk,
         world: Rc::downgrade(ctx),
         id: id.into(),
@@ -1756,6 +1796,7 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
             let (wk, weak_world, looped, speed, volume) =
                 (s.world_key, s.world.clone(), s.looped, s.speed, s.volume);
             *s = SoundState {
+                regions: s.regions.take(),
                 world_key: wk,
                 world: weak_world,
                 id: id.into(),
@@ -1877,6 +1918,12 @@ fn sound_action(
                 Some("Stopped")
             }
         };
+        if matches!(action, "Play" | "Resume") && sound.regions.is_some() {
+            let ([start, end], _) = sound.bounds();
+            if sound.position < start || sound.position >= end {
+                sound.position = start;
+            }
+        }
         let playing_update = (sound.playing != prev_playing).then_some(sound.playing);
         let pos_update = ((sound.position - prev_pos).abs() > f64::EPSILON).then_some(sound.position);
         (signal, sound.asset.clone(), playing_update, pos_update)
@@ -2237,6 +2284,42 @@ sound_setter_adapter!(set_sound_speed, "PlaybackSpeed");
 sound_setter_adapter!(set_sound_volume, "Volume");
 sound_setter_adapter!(set_sound_playing, "Playing");
 sound_setter_adapter!(set_sound_looped, "Looped");
+fn set_sound_region(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<bool> {
+    if !world::is_a(ctx, id, "Sound") {
+        return Ok(false);
+    }
+    let raw = values::to_json(lua, &value)?;
+    let wk = world_key(ctx);
+    {
+        let mut store = ensure_store(lua);
+        let sound = store.sounds.iter_mut().find(|s| s.world_key == wk && s.id == id);
+        if key == "PlaybackRegionsEnabled" {
+            let enabled = raw.as_bool().ok_or_else(|| err("expected boolean"))?;
+            if let Some(s) = sound {
+                s.regions = enabled.then(|| SoundRegions::read(ctx, id));
+            }
+        } else {
+            let range = parse_number_range_payload(&raw["$number_range"])
+                .ok_or_else(|| err("expected NumberRange"))?;
+            if let Some(r) = sound.and_then(|s| s.regions.as_mut()) {
+                if key == "PlaybackRegion" {
+                    r.play = range;
+                } else {
+                    r.repeat = range;
+                }
+            }
+        }
+    }
+    world::set_property(lua, ctx, id, key, raw)?;
+    Ok(true)
+}
+
 fn set_sound_readonly(
     lua: &Lua,
     ctx: &WorldRef,
@@ -3685,6 +3768,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_setter(ctx, key, setter);
     }
+    for key in ["PlaybackRegionsEnabled", "PlaybackRegion", "LoopRegion"] {
+        world::register_keyed_setter(ctx, key, set_sound_region);
+    }
     for key in ["IsLoaded", "TimeLength", "IsPlaying", "isPlaying", "IsPaused"] {
         world::register_keyed_setter(ctx, key, set_sound_readonly);
     }
@@ -3826,6 +3912,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         if !ctx.borrow().nodes.is_live(&sound.id) {
             sound.id = String::new();
             sound.asset = String::new();
+            sound.regions = None;
             sound.pending = None;
             sound.pending_action = None;
             continue;
@@ -3881,9 +3968,11 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             continue;
         }
         let prev_pos = sound.position;
-        sound.position = (sound.position + elapsed * sound.speed).min(86400. * 1024.);
-        if let Some(duration) = sound.duration {
-            if duration <= 0. {
+        let ([start, end], [lo, hi]) = sound.bounds();
+        let from = sound.position.max(start);
+        sound.position = (from + elapsed * sound.speed).min(86400. * 1024.);
+        if sound.duration.is_some() || sound.regions.is_some() {
+            if end <= start {
                 sound.position = 0.;
                 sound.requested_position = 0.;
                 sound.playing = false;
@@ -3897,11 +3986,13 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 ));
                 continue;
             }
-            if sound.position >= duration {
+            let boundary = if sound.looped && from < hi { hi } else { end };
+            if sound.position >= boundary {
                 if sound.looped {
-                    let count = (sound.position / duration).floor().max(1.) as u64;
+                    let overflow = sound.position - boundary;
+                    let count = ((overflow / (hi - lo)).floor() as u64).saturating_add(1);
                     sound.loops = sound.loops.saturating_add(count);
-                    sound.position %= duration;
+                    sound.position = lo + overflow.rem_euclid(hi - lo);
                     sound_events.push((
                         sound.id.clone(),
                         "DidLoop",
