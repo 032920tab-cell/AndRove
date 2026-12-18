@@ -14,6 +14,7 @@ fn test_world() -> WorldRef {
 
 fn local_tween(ctx: &WorldRef, info: TweenInfo) -> Rc<RefCell<TweenState>> {
     Rc::new(RefCell::new(TweenState {
+        attributes: None,
         id: "tween-test".into(),
         target: "part".into(),
         world: ctx.clone(),
@@ -1204,6 +1205,52 @@ fn animation_player_parameters_are_typed_isolated_and_released() -> mlua::Result
 }
 
 #[test]
+fn playback_attributes_survive_handle_gc_and_notify_only_on_change() -> mlua::Result<()> {
+    let (lua, _ctx) = animation_content_test_world("", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        events = {}
+        function exercise(obj, prefix)
+            obj.AttributeChanged:Connect(function(name)
+                table.insert(events, prefix .. name)
+            end)
+            obj:GetAttributeChangedSignal("Tint"):Connect(function(...)
+                assert(select('#', ...) == 0)
+                table.insert(events, prefix .. "specific")
+            end)
+            assert(next(obj:GetAttributes()) == nil)
+            assert(not pcall(obj.SetAttribute, obj, "bad name", true))
+            assert(not pcall(obj.SetAttribute, obj, "RBXHidden", true))
+            assert(not pcall(obj.SetAttribute, obj, "bad", {}))
+            obj:SetAttribute("Tint", Color3.new(1, 0, 0))
+            obj:SetAttribute("Tint", Color3.new(1, 0, 0))
+            local copy = obj:GetAttributes()
+            copy.Tint = false
+            assert(obj:GetAttribute("Tint") == Color3.new(1, 0, 0))
+            obj:SetAttribute("Tint", nil)
+            obj:SetAttribute("Tint", nil)
+            obj:SetAttribute("Saved", 42)
+        end
+        tween = game:GetService("TweenService"):Create(workspace, TweenInfo.new(), {})
+        exercise(tween, "tw")
+        local track = animator:LoadAnimation(workspace.IncomingAnimation)
+        exercise(track, "tr")
+        track:Play(0)
+    "#).exec()?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        assert(animator:GetPlayingAnimationTracks()[1]:GetAttribute("Saved") == 42)
+        assert(tween:GetAttribute("Saved") == 42)
+        assert(table.concat(events, ",") ==
+            "twTint,twspecific,twTint,twspecific,twSaved,trTint,trspecific,trTint,trspecific,trSaved",
+            table.concat(events, ","))
+    "#).exec()
+}
+
+#[test]
 fn animation_track_parameters_are_per_track_and_independent_from_attributes() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
     lua.load(
@@ -1372,6 +1419,7 @@ fn animation_response_drives_keyframe_and_marker_signals() {
     ]});
     complete_animation_requests(&lua, &json!([{"reference":reference,"clip":clip}])).unwrap();
     let track = Rc::new(RefCell::new(TrackState {
+        attributes: None,
         emote: false,
         id: "track-test".into(),
         parameters: None,

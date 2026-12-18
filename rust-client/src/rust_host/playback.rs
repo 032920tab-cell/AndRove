@@ -182,6 +182,7 @@ type RetiredSignals = Rc<RefCell<Vec<(std::rc::Weak<RefCell<world::World>>, Stri
 
 #[derive(Clone)]
 struct TweenState {
+    attributes: PlaybackAttributes,
     id: String,
     target: String,
     world: WorldRef,
@@ -328,6 +329,62 @@ fn drain_retired_signals(lua: &Lua) {
 struct TweenHandle {
     state: Rc<RefCell<TweenState>>,
 }
+type PlaybackAttributes = Option<Rc<HashMap<String, Json>>>;
+
+macro_rules! playback_attribute_methods {
+    ($m:ident) => {
+        $m.add_method("GetAttributeChangedSignal", |lua, this, key: String| {
+            let s = this.state.borrow();
+            super::signals::signal(lua, &s.world, &s.id, &format!("attribute:{key}"))
+        });
+        $m.add_method("GetAttribute", |lua, this, key: String| {
+            let s = this.state.borrow();
+            match s.attributes.as_ref().and_then(|a| a.get(&key)) {
+                Some(v) => world::value_from_json(lua, &s.world, v),
+                None => Ok(Value::Nil),
+            }
+        });
+        $m.add_method("GetAttributes", |lua, this, ()| {
+            let s = this.state.borrow();
+            let out = lua.create_table()?;
+            if let Some(attrs) = &s.attributes {
+                for (key, v) in attrs.iter() {
+                    out.raw_set(key.as_str(), world::value_from_json(lua, &s.world, v)?)?;
+                }
+            }
+            Ok(out)
+        });
+        $m.add_method("SetAttribute", |lua, this, (key, value): (String, Value)| {
+            world::require_serial(lua, &this.state.borrow().world, "SetAttribute")?;
+            let Some((value, json)) = world::checked_attribute(lua, &key, value)? else {
+                return Ok(());
+            };
+            let mut s = this.state.borrow_mut();
+            let attrs = s.attributes.as_deref();
+            let old = attrs.and_then(|a| a.get(&key));
+            let next = (!value.is_nil()).then_some(&json);
+            crate::engine_attributes::validate_local_write(
+                &key, next, old.is_some(), true, attrs.map_or(0, HashMap::len),
+            ).map_err(|e| err(e.to_string()))?;
+            match (old, next) {
+                (None, None) => return Ok(()),
+                (Some(a), Some(b)) if super::property_events::property_equal("Value", a, b) => return Ok(()),
+                (_, Some(_)) => {
+                    Rc::make_mut(s.attributes.get_or_insert_with(Default::default)).insert(key.clone(), json);
+                }
+                (Some(_), None) => {
+                    let attrs = Rc::make_mut(s.attributes.as_mut().unwrap());
+                    attrs.remove(&key);
+                    if attrs.is_empty() { s.attributes = None; }
+                }
+            }
+            let (ctx, id) = (s.world.clone(), s.id.clone());
+            drop(s);
+            world::fire_attribute_changed(lua, &ctx, &id, &key)
+        });
+    };
+}
+
 impl UserData for TweenHandle {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         // Roblox (checked): typeof(tween) is "Instance" and tostring(tween) is
@@ -335,6 +392,10 @@ impl UserData for TweenHandle {
         f.add_meta_field("__type", "Instance");
         f.add_field_method_get("PlaybackState", |lua, this| {
             enum_value(lua, "PlaybackState", this.state.borrow().state)
+        });
+        f.add_field_method_get("AttributeChanged", |lua, this| {
+            let s = this.state.borrow();
+            super::signals::signal(lua, &s.world, &s.id, "AttributeChanged")
         });
         f.add_field_method_get("Completed", |lua, this| {
             let s = this.state.borrow();
@@ -364,6 +425,7 @@ impl UserData for TweenHandle {
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        playback_attribute_methods!(m);
         m.add_method("GetPropertyChangedSignal", |lua, this, key: String| {
             if super::reflection::property("Tween", &key).is_none() {
                 return Err(err(format!("{key} is not a valid property name.")));
@@ -658,6 +720,7 @@ fn tween_create(
         let tween_id = format!("local-tween-{}", store.next_tween_id);
         let retired = Rc::downgrade(&store.retired_signals);
         let state = Rc::new(RefCell::new(TweenState {
+            attributes: None,
             id: tween_id,
             target,
             world: ctx.clone(),
@@ -1260,6 +1323,7 @@ struct SoundState {
 }
 #[derive(Clone)]
 struct TrackState {
+    attributes: PlaybackAttributes,
     emote: bool,
     id: String,
     parameters: Option<Rc<mlua::Table>>,
@@ -2791,14 +2855,6 @@ fn track_userdata(lua: &Lua, state: &Rc<RefCell<TrackState>>) -> mlua::Result<An
     cache.raw_set(key, &ud)?;
     Ok(ud)
 }
-fn track_attributes(lua: &Lua, ud: &AnyUserData) -> mlua::Result<mlua::Table> {
-    if let Some(t) = ud.named_user_value::<Option<mlua::Table>>("attributes")? {
-        return Ok(t);
-    }
-    let t = lua.create_table()?;
-    ud.set_named_user_value("attributes", &t)?;
-    Ok(t)
-}
 fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()> {
     let mut t = s.state.borrow_mut();
     let fade = fade.unwrap_or(0.1);
@@ -2836,6 +2892,10 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
 impl UserData for TrackHandle {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         // AnimationTrack is an Instance in Roblox: typeof says "Instance".
+        f.add_field_method_get("AttributeChanged", |lua, this| {
+            let s = this.state.borrow();
+            super::signals::signal(lua, &s.world, &s.id, "AttributeChanged")
+        });
         f.add_meta_field("__type", "Instance");
         f.add_field_method_get("Name", |_, s| Ok(s.state.borrow().name.clone()));
         f.add_field_method_get("Changed", |lua, s| {
@@ -3074,7 +3134,7 @@ impl UserData for TrackHandle {
         m.add_method("Destroy", |lua, s, ()| stop_track(lua, s, Some(0.)));
         m.add_method("Stop", |lua, s, fade: Option<f64>| stop_track(lua, s, fade));
         // The Instance side of AnimationTrack. A track has no parent and no
-        // children; attributes live on the (cached, unique) userdata itself.
+        // children; attributes survive replacement of its weakly cached handle.
         m.add_meta_method(MetaMethod::ToString, |_, s, ()| Ok(s.state.borrow().name.clone()));
         m.add_method("IsA", |_, _, class: String| {
             Ok(matches!(class.as_str(), "AnimationTrack" | "Instance"))
@@ -3099,20 +3159,7 @@ impl UserData for TrackHandle {
         m.add_method("IsAncestorOf", |_, _, _: MultiValue| Ok(false));
         m.add_method("ClearAllChildren", |_, _, ()| Ok(()));
         m.add_method("Destroy", |lua, s, ()| stop_track(lua, s, Some(0.)));
-        m.add_function("GetAttribute", |lua, (ud, key): (AnyUserData, String)| {
-            track_attributes(lua, &ud)?.raw_get::<Value>(key)
-        });
-        m.add_function("SetAttribute", |lua, (ud, key, value): (AnyUserData, String, Value)| {
-            track_attributes(lua, &ud)?.raw_set(key, value)
-        });
-        m.add_function("GetAttributes", |lua, ud: AnyUserData| {
-            let out = lua.create_table()?;
-            for pair in track_attributes(lua, &ud)?.pairs::<Value, Value>() {
-                let (k, v) = pair?;
-                out.raw_set(k, v)?;
-            }
-            Ok(out)
-        });
+        playback_attribute_methods!(m);
         m.add_method("AdjustSpeed", |lua, s, speed: Option<f64>| {
             let speed = speed.unwrap_or(1.);
             if !speed.is_finite() || speed.abs() > 1e6 {
@@ -3417,6 +3464,7 @@ fn animator_load(
     );
     let name = ctx.borrow().nodes.peek(&animation).map(|n| n.name.to_string()).unwrap_or_else(|| "Animation".into());
     let state = Rc::new(RefCell::new(TrackState {
+        attributes: None,
         emote: false,
         id: track_id,
         parameters: None,

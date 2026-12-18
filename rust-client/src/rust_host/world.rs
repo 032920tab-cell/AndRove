@@ -10509,80 +10509,10 @@ impl UserData for InstanceHandle {
             |lua, this, (name, value): (RString, Value)| {
                 require_serial(lua, &this.ctx()?, "SetAttribute")?;
                 let name = name.text(lua, 1)?;
-                // Roblox (checked): clearing an attribute (nil, or a value
-                // read as nil) under a name no attribute can have is a no-op;
-                // only the RBX prefix still errors.
-                let clears = match &value {
-                    Value::Nil | Value::Thread(_) => true,
-                    Value::UserData(_) | Value::LightUserData(_) => {
-                        matches!(luau_typeof(lua, &value).as_str(), "Enum" | "Enums" | "userdata")
-                    }
-                    _ => false,
-                };
-                if clears
-                    && !name.starts_with("RBX")
-                    && (name.is_empty()
-                        || name.len() > 100
-                        || name.chars().any(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(c))))
-                {
+                let Some((value, json)) = checked_attribute(lua, &name, value)? else {
                     return Ok(());
-                }
-                // Roblox's own messages (checked on a live server).
-                if name.is_empty() {
-                    return Err(mlua::Error::RuntimeError("Attribute name cannot be empty (\"\")".into()));
-                }
-                if name.len() > 100 {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Attribute name exceeds 100 character limit (\"{name}\")"
-                    )));
-                }
-                if let Some(bad) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(*c))) {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Attribute name contains illegal character '{bad}' (\"{name}\")"
-                    )));
-                }
-                if name.starts_with("RBX") {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Attempt to assign attribute {name}. CoreScript permission required"
-                    )));
-                }
-                // Roblox (checked on a server, every datatype): these types
-                // are stored; a thread, the Enum/Enums objects and a newproxy
-                // clear the attribute like nil; anything else is "<T> is not a
-                // supported attribute type".
-                let mut value = value;
-                let unsupported = match &value {
-                    Value::Table(_) => Some(super::arg_cast::cast_source_name(lua, &value)),
-                    Value::Function(_) => Some("Function".to_owned()),
-                    Value::Buffer(_) => Some("buffer".to_owned()),
-                    Value::Thread(_) => {
-                        value = Value::Nil;
-                        None
-                    }
-                    Value::UserData(_) | Value::LightUserData(_) => match luau_typeof(lua, &value).as_str() {
-                        "Instance" | "Vector3" | "Vector2" | "CFrame" | "Color3" | "BrickColor" | "UDim"
-                        | "UDim2" | "Rect" | "NumberRange" | "NumberSequence" | "ColorSequence" | "Font"
-                        | "EnumItem" | "TweenInfo" => None,
-                        "Enum" | "Enums" | "userdata" => {
-                            value = Value::Nil;
-                            None
-                        }
-                        "RBXScriptSignal" => Some("EventInstance".to_owned()),
-                        "RBXScriptConnection" => Some("Connection".to_owned()),
-                        other => Some(other.to_owned()),
-                    },
-                    _ => None,
                 };
-                if let Some(kind) = unsupported {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "{kind} is not a supported attribute type"
-                    )));
-                }
                 let ctx = this.ctx()?;
-                let mut json = super::values::to_json(lua, &value)?;
-                if let Some(id) = instance_id(&value) {
-                    json = json!({"$instance_handle":id});
-                }
                 let mut world = ctx.borrow_mut();
                 let actor_internal_revision = world.local_namespace.starts_with("local:actor:");
                 let node = world.nodes.get_mut(&this.id).ok_or_else(|| {
@@ -10633,6 +10563,85 @@ impl UserData for InstanceHandle {
             },
         );
     }
+}
+
+/// Shared by world instances and engine-owned playback objects. None means
+/// a no-op clear; a nil value in the returned pair means remove the key.
+pub(super) fn checked_attribute(lua: &Lua, name: &str, value: Value) -> mlua::Result<Option<(Value, Json)>> {
+    // Roblox (checked): clearing an attribute (nil, or a value
+    // read as nil) under a name no attribute can have is a no-op;
+    // only the RBX prefix still errors.
+    let clears = match &value {
+        Value::Nil | Value::Thread(_) => true,
+        Value::UserData(_) | Value::LightUserData(_) => {
+            matches!(luau_typeof(lua, &value).as_str(), "Enum" | "Enums" | "userdata")
+        }
+        _ => false,
+    };
+    if clears
+        && !name.starts_with("RBX")
+        && (name.is_empty()
+            || name.len() > 100
+            || name.chars().any(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(c))))
+    {
+        return Ok(None);
+    }
+    // Roblox's own messages (checked on a live server).
+    if name.is_empty() {
+        return Err(mlua::Error::RuntimeError("Attribute name cannot be empty (\"\")".into()));
+    }
+    if name.len() > 100 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Attribute name exceeds 100 character limit (\"{name}\")"
+        )));
+    }
+    if let Some(bad) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(*c))) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Attribute name contains illegal character '{bad}' (\"{name}\")"
+        )));
+    }
+    if name.starts_with("RBX") {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Attempt to assign attribute {name}. CoreScript permission required"
+        )));
+    }
+    // Roblox (checked on a server, every datatype): these types
+    // are stored; a thread, the Enum/Enums objects and a newproxy
+    // clear the attribute like nil; anything else is "<T> is not a
+    // supported attribute type".
+    let mut value = value;
+    let unsupported = match &value {
+        Value::Table(_) => Some(super::arg_cast::cast_source_name(lua, &value)),
+        Value::Function(_) => Some("Function".to_owned()),
+        Value::Buffer(_) => Some("buffer".to_owned()),
+        Value::Thread(_) => {
+            value = Value::Nil;
+            None
+        }
+        Value::UserData(_) | Value::LightUserData(_) => match luau_typeof(lua, &value).as_str() {
+            "Instance" | "Vector3" | "Vector2" | "CFrame" | "Color3" | "BrickColor" | "UDim"
+            | "UDim2" | "Rect" | "NumberRange" | "NumberSequence" | "ColorSequence" | "Font"
+            | "EnumItem" | "TweenInfo" => None,
+            "Enum" | "Enums" | "userdata" => {
+                value = Value::Nil;
+                None
+            }
+            "RBXScriptSignal" => Some("EventInstance".to_owned()),
+            "RBXScriptConnection" => Some("Connection".to_owned()),
+            other => Some(other.to_owned()),
+        },
+        _ => None,
+    };
+    if let Some(kind) = unsupported {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{kind} is not a supported attribute type"
+        )));
+    }
+    let mut json = super::values::to_json(lua, &value)?;
+    if let Some(id) = instance_id(&value) {
+        json = json!({"$instance_handle":id});
+    }
+    Ok(Some((value, json)))
 }
 
 /// True when the class declares this property as an Enum in the schema.
