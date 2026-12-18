@@ -639,7 +639,7 @@ impl LivePhysicsSimulator {
     }
 
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
-        input: &humanoid_motion::Input, swim_y: f64) {
+        input: &humanoid_motion::Input, swim_y: f64, goal: Option<[f64; 3]>) {
         use crate::rust_host::frame_phases::local_physics::{deep_enough, SWIM_SPEED};
         let mut input = *input;
         let swimming = self.surfaces.water.is_some() && input.forced.is_none()
@@ -648,12 +648,21 @@ impl LivePhysicsSimulator {
             && deep_enough(self.motion.state.into(),
                 self.surfaces.immersion(self.motion.position, dims.root_half, &mut self.scratch));
         if swimming {
-            let [x, _, z] = input.move_dir;
+            // Re-aim in three dimensions on every wet step, including
+            // the first step inside water and steps replayed after a correction.
+            let [x, y, z] = if let Some(target) = goal {
+                let d = [0,1,2].map(|i| target[i] - self.motion.position[i]);
+                let stride = params.walk_speed * SWIM_SPEED * self.stepper.step_seconds;
+                let scale = d[0].hypot(d[2]).hypot(d[1]).max(stride);
+                if scale > 1e-9 { d.map(|v| v / scale) } else { [0.;3] }
+            } else {
+                [input.move_dir[0], swim_y, input.move_dir[2]]
+            };
             let speed = if input.may_walk {
-                params.walk_speed * SWIM_SPEED / x.hypot(z).hypot(swim_y).max(1.)
+                params.walk_speed * SWIM_SPEED / x.hypot(z).hypot(y).max(1.)
             } else { 0. };
             input.forced = Some(humanoid_motion::SWIMMING);
-            input.mover_velocity = Some([x * speed, swim_y * speed, z * speed]);
+            input.mover_velocity = Some([x * speed, y * speed, z * speed]);
             input.mover_axes = humanoid_motion::MoverAxes::Full;
             input.mover_max_accel = None;
             input.floor_hint = None;
@@ -868,8 +877,9 @@ impl LivePhysicsSimulator {
                 }
                 input.move_dir = [0.; 3];
             }
-            let vertical = if cutoff.is_some_and(|end| step >= end) { 0. } else { swim_y };
-            self.step_motion(&dims, &params, &input, vertical);
+            let active = cutoff.is_none_or(|end| step < end);
+            let goal = walk.as_ref().filter(|_| active).map(|w| w.goal);
+            self.step_motion(&dims, &params, &input, if active { swim_y } else { 0. }, goal);
             if let Some(target) = self.motor_spin {
                 let before = self.rotation;
                 self.advance_motor(target, self.stepper.step_seconds);
@@ -935,6 +945,11 @@ impl LivePhysicsSimulator {
         Ok(frame)
     }
 
+    fn step_once(&mut self, direction: [f64; 3], jump: Option<f64>, floor: Option<(f64, [f64; 2])>)
+        -> Result<bool, LivePhysicsError> {
+        self.step_once_to(direction, jump, floor, None)
+    }
+
     /// One fixed simulation step (1/240 s) of server-authority prediction
     /// (`prediction_rewind`), driven by a step's input instead of wall time.
     ///
@@ -946,11 +961,12 @@ impl LivePhysicsSimulator {
     /// colliders have none (meshes, terrain) or where the server's controller
     /// stands higher (Crossroads: 0.4-0.5 studs). Returns true when the step
     /// jumped.
-    fn step_once(
+    fn step_once_to(
         &mut self,
         direction: [f64; 3],
         jump: Option<f64>,
         floor: Option<(f64, [f64; 2])>,
+        goal: Option<[f64; 3]>,
     ) -> Result<bool, LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
@@ -1007,7 +1023,7 @@ impl LivePhysicsSimulator {
         let dims = self.dimensions();
         let params = self.motion_params();
         let [x, y, z] = direction;
-        self.step_motion(&dims, &params, &input, y / x.hypot(z).max(1.));
+        self.step_motion(&dims, &params, &input, y / x.hypot(z).max(1.), goal);
         self.state.center = self.motion.position;
         self.state.velocity = self.motion.velocity;
         self.state.grounded = self.motion.grounded && !self.flying;
@@ -3689,6 +3705,7 @@ fn jump_speed(settings: &serde_json::Value, gravity: f64) -> Option<f64> {
 }
 
 struct WalkWindow {
+    goal: [f64; 3],
     remaining: f64,
     deadline: f64,
     at_deadline: Option<[f64; 3]>,
@@ -5251,9 +5268,9 @@ impl LocalPrediction {
                     goal[2] - position[2],
                 ];
                 let distance = direction[0].hypot(direction[2]);
-                if pose.is_none() && (distance > 1.0 || !server_authority) {
+                if pose.is_none() && (distance > 1.0 || !server_authority || simulator.surfaces.water.is_some()) {
                     walk_window = Some(WalkWindow {
-                        remaining: distance, deadline: target.started_at + 8., at_deadline: None,
+                        goal, remaining: distance, deadline: target.started_at + 8., at_deadline: None,
                     });
                 }
                 self.intent = MovementIntent {
@@ -5459,7 +5476,18 @@ impl LocalPrediction {
         if let Some((sequence, goal)) = walk_goal.filter(|_| self.seated_on.is_none()) {
             let position = server_arrival.or_else(|| walk_window.and_then(|window| window.at_deadline))
                 .unwrap_or_else(|| simulator.position());
-            if (goal[0] - position[0]).hypot(goal[2] - position[2]) <= 1.0 {
+            let horizontal = (goal[0] - position[0]).hypot(goal[2] - position[2]);
+            // A newly received body can have a zero-step first frame.
+            // Detect immersion before declaring a vertical goal reached.
+            let wet_spawn = frame.fixed_steps == 0 && simulator.surfaces.water.is_some()
+                && simulator.motion.allows_state(humanoid_motion::SWIMMING)
+                && crate::rust_host::frame_phases::local_physics::deep_enough(
+                    simulator.motion.state.into(), simulator.surfaces.immersion(
+                        position, simulator.dimensions().root_half, &mut simulator.scratch));
+            let vertical = if simulator.motion.state == humanoid_motion::SWIMMING || wet_spawn {
+                goal[1] - position[1]
+            } else { 0. };
+            if horizontal.hypot(vertical) <= 1.0 {
                 self.move_to = None;
                 self.intent = MovementIntent { direction: [0.; 3] };
                 self.completed_move_to = self.completed_move_to.saturating_add(1);
@@ -9384,6 +9412,46 @@ mod tests {
                 assert!(collision.raycast([5.,6.,3.],[0.,-1.,0.],10.,&mut scratch).is_none());
             }
         }
+    }
+
+    #[test]
+    fn swim_move_to_keeps_vertical_goal_across_spawn_and_replay() {
+        use serde_json::json;
+        use prediction_rewind::{Rewind, StepInput};
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-8,-6,-8],
+                "cell_size":[16,16,16],"dimensions":[1,1,1],
+                "occupancy":[true],"materials":[2048]}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let target = json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5",
+            "vector":[0,5,0],"relative_to_camera":false});
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[target],1.).unwrap().unwrap();
+        assert!(p.move_to.is_some());
+        let mut sim = p.simulator.clone().unwrap();
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.1).unwrap().unwrap();
+        assert!((frame.position[1]-3.4).abs()<1e-7, "{frame:?}");
+        assert!(p.move_to.is_some());
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.3).unwrap().unwrap();
+        assert_eq!(frame.position,[0.,5.,0.]);
+        assert_eq!(frame.velocity,[0.;3]);
+        assert_eq!(p.move_to_result,Some((1,true)));
+
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.record_input(1,101,StepInput::default());
+        rewind.record_walk_goal([0.,5.,0.],200);
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        assert!((sim.position()[1]-3.4).abs()<1e-7);
+        rewind.advance(&mut sim,124,Some(server_pose(100,[1.,2.,0.],0.)),0.,|_,_|{}).unwrap();
+        assert!(sim.position()[0] < 1. && sim.position()[0] > 0.);
+        rewind.advance(&mut sim,168,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.position(),[0.,5.,0.]);
+        assert_eq!(sim.state.velocity,[0.;3]);
     }
 
     #[test]

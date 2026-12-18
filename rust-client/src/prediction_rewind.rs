@@ -130,7 +130,7 @@ struct RecordedInput {
 
 #[derive(Clone, Copy, Debug)]
 struct WalkGoal {
-    xz: [f64; 2],
+    position: [f64; 3],
     last_step: u32,
 }
 
@@ -326,7 +326,7 @@ impl Rewind {
 
     pub fn record_walk_goal(&mut self, goal: [f64; 3], last_step: u32) {
         if let Some(entry) = self.inputs.back_mut() {
-            entry.goal = Some(WalkGoal { xz: [goal[0], goal[2]], last_step });
+            entry.goal = Some(WalkGoal { position: goal, last_step });
         }
     }
 
@@ -468,8 +468,9 @@ impl Rewind {
         }
         // Recompute steering from the replayed position, not the position at
         // receipt. Limit the last stride without clipping external motion.
-        if let Some([x, z]) = entry.and_then(|entry| entry.goal)
-            .filter(|goal| ahead(step, goal.last_step) <= 0).map(|goal| goal.xz) {
+        let goal = entry.and_then(|entry| entry.goal)
+            .filter(|goal| ahead(step, goal.last_step) <= 0).map(|goal| goal.position);
+        if let Some([x, _, z]) = goal {
             let dx = x - simulator.state.center[0];
             let dz = z - simulator.state.center[2];
             let stride = simulator.walk_speed * simulator.stepper.step_seconds;
@@ -498,7 +499,7 @@ impl Rewind {
             simulator.step_once(input.direction, None, hint)?;
             release
         } else {
-            simulator.step_once(input.direction, input.jump, hint)?
+            simulator.step_once_to(input.direction, input.jump, hint, goal)?
         };
         if jumped {
             self.consumed_jump = entry.map(|e| e.tick);
