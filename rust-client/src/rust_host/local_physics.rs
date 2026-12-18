@@ -327,6 +327,7 @@ struct LocalPhysicsState {
     // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
+    sleep_revision: u64,
     suspended: HashMap<Arc<str>, Arc<str>>,
     chain_parents: HashMap<Arc<str>, Arc<str>>,
     sleeping_groups: compound::SleepingGroups,
@@ -1036,6 +1037,7 @@ impl LocalPhysicsState {
         self.auto_cursor = 0;
         self.auto_throttle = None;
         self.sleeping.clear();
+        self.sleep_revision = self.sleep_revision.wrapping_add(1);
         self.suspended.clear();
         self.chain_parents.clear();
         self.sleeping_groups = compound::SleepingGroups::default();
@@ -1705,6 +1707,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     for root in wake {
         let Some(body) = state.sleeping.remove(&root) else { continue };
+        state.sleep_revision = state.sleep_revision.wrapping_add(1);
         state.sleeping_groups.forget(&root);
         if w.nodes.is_live(&root)
             && in_world_root(&w, &root, workspace)
@@ -5531,7 +5534,9 @@ fn run_simulation(
         let mut st = state_rc.borrow_mut();
         for id in &fallen {
             st.active_roots.remove(id);
-            st.sleeping.remove(id);
+            if st.sleeping.remove(id).is_some() {
+                st.sleep_revision = st.sleep_revision.wrapping_add(1);
+            }
             st.sleeping_groups.forget(id);
         }
         if let Some(contacts) = st.active_touches.get_mut(world_root_id) {
@@ -5666,6 +5671,7 @@ fn run_simulation(
                     old.bounds = bounds;
                     old.other_supports = other_supports;
                 } else {
+                    st.sleep_revision = st.sleep_revision.wrapping_add(1);
                     st.sleeping.insert(asm.root_id.to_string(), SleepingBody {
                         support: support.into(),
                         other_supports,
@@ -5674,7 +5680,9 @@ fn run_simulation(
                     });
                 }
             } else {
-                st.sleeping.remove(asm.root_id.as_ref());
+                if st.sleeping.remove(asm.root_id.as_ref()).is_some() {
+                    st.sleep_revision = st.sleep_revision.wrapping_add(1);
+                }
             }
         }
     }
@@ -8154,7 +8162,59 @@ pub(crate) fn moving_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &st
     active_part_count(lua, ctx, workspace, true)
 }
 
+// Keep only one root per VM. Stats reads must not initialize a solver scene
+// or pin the graph, parts or preview worlds that produced the counts.
+struct ActivityCounts {
+    root: Box<str>,
+    stamp: [u64; 5],
+    values: [Option<i64>; 2],
+}
+
 fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_only: bool) -> i64 {
+    let slot = usize::from(moving_only);
+    let stamp = {
+        let w = ctx.borrow();
+        let mut sleep = 0;
+        if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
+            let Ok(st) = state.0.try_borrow() else {
+                drop(state);
+                drop(w);
+                return scan_active_parts(lua, ctx, workspace, moving_only);
+            };
+            if st.world_uid == w.uid {
+                sleep = st.sleep_revision;
+            }
+        }
+        [w.uid, w.nodes.epoch(), w.snapshot_revision, w.joint_topology_revision, sleep]
+    };
+    if let Some(cache) = lua.app_data_ref::<ActivityCounts>() {
+        if cache.stamp == stamp && cache.root.as_ref() == workspace {
+            if let Some(value) = cache.values[slot] {
+                return value;
+            }
+        }
+    }
+    let value = scan_active_parts(lua, ctx, workspace, moving_only);
+    if let Some(mut cache) = lua.app_data_mut::<ActivityCounts>() {
+        if cache.root.as_ref() != workspace {
+            cache.root = workspace.into();
+            cache.values = [None; 2];
+        }
+        if cache.stamp != stamp {
+            cache.stamp = stamp;
+            cache.values = [None; 2];
+        }
+        cache.values[slot] = Some(value);
+        return value;
+    }
+    let mut values = [None; 2];
+    values[slot] = Some(value);
+    // A callback may already hold another VM data guard; caching is optional.
+    let _ = lua.try_set_app_data(ActivityCounts { root: workspace.into(), stamp, values });
+    value
+}
+
+fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_only: bool) -> i64 {
     let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok();
     let w = ctx.borrow();
     let state = lua.app_data_ref::<LocalPhysicsRef>();
@@ -10720,6 +10780,35 @@ mod tests {
             }
             eprintln!("moving count, 1000 local parts: {:?}/query", start.elapsed() / 100);
         }
+    }
+
+    #[test]
+    fn motion_counts_follow_root_and_velocity_changes_without_stepping() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            preview = Instance.new("WorldModel", workspace)
+            p = Instance.new("Part", workspace)
+            p.AssemblyLinearVelocity = Vector3.xAxis
+            Instance.new("Part", preview)
+        "#).exec().unwrap();
+        let preview = ctx.borrow().nodes.matching_class_ids(|c| c == "WorldModel")
+            .next().unwrap().to_string();
+        lua.set_app_data(42_u32);
+        let guard = lua.app_data_ref::<u32>().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 1);
+        drop(guard);
+        for _ in 0..2 {
+            assert_eq!(moving_part_count(&lua, &ctx, "ws"), 1);
+            assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1);
+        }
+        assert_eq!(moving_part_count(&lua, &ctx, &preview), 0);
+        assert_eq!(awake_part_count(&lua, &ctx, &preview), 1);
+        lua.load("p.Parent = preview").exec().unwrap();
+        assert_eq!(awake_part_count(&lua, &ctx, &preview), 2);
+        assert_eq!(moving_part_count(&lua, &ctx, &preview), 1);
+        lua.load("p.AssemblyLinearVelocity = Vector3.zero").exec().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, &preview), 0);
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 0);
     }
 
     #[test]
