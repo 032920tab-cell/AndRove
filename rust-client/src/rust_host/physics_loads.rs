@@ -278,12 +278,13 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
                                 kept_ancestor(&w, &edits, socket, part, joint_graph::attachment_boundary))
                         }))
             });
-            for (id, record) in &mut st.positions {
-                // Keep the arrival latch, but never reuse a force from another body.
+            st.positions.retain(|id, record| {
                 if edits.contains_key(id.as_str()) || !stayed_in_world(&record.part, &record.root) {
-                    record.force = [0.; 3];
+                    return record.retain_displaced();
                 }
-            }
+                true
+            });
+            position::trim(&mut st.positions);
         }
     }
     let Some(mut st) = local else { return };

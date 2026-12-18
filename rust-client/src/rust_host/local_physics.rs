@@ -1262,8 +1262,9 @@ pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previou
         retire_displaced_loads(ctx, &mut st);
         return;
     }
-    if let Some(record) = st.positions.get_mut(id) {
-        record.force = [0.; 3];
+    if st.positions.get_mut(id).is_some_and(|r| !r.retain_displaced()) {
+        st.positions.remove(id);
+        position::trim(&mut st.positions);
     }
     if st.loads.get(id).is_some_and(|reading| !reading.matches(ctx, id)) {
         st.loads.remove(id);
@@ -1335,11 +1336,11 @@ fn retire_displaced_loads(ctx: &world::WorldRef, state: &mut LocalPhysicsState) 
         if w.nodes.live_parent_str(id).as_deref() != Some(record.part.as_ref())
             || !in_world_root(&w, id, &record.root)
         {
-            // Preserve the arrival latch for an unchanged target.
-            record.force = [0.; 3];
+            return record.retain_displaced();
         }
         true
     });
+    position::trim(&mut state.positions);
 }
 
 fn step_physics_method(
@@ -14519,6 +14520,44 @@ mod tests {
         }
         let events:String=lua.load("return table.concat(events,',')").eval().unwrap();
         assert_eq!(events,"enter,exit,enter");
+    }
+
+    #[test]
+    fn detached_servos_release_unreached_samples_but_keep_arrivals() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            folder = Instance.new("Folder", workspace)
+            arrivals = 0
+            for i = 1, 128 do
+                local p = Instance.new("Part", folder)
+                p.Position = Vector3.new(i*10, 30, 0)
+                local m = Instance.new("BodyPosition", p)
+                m.Position = p.Position + Vector3.yAxis * (if i == 1 then 0 else 20)
+                if i == 1 then
+                    m.ReachedTarget:Connect(function() arrivals += 1 end)
+                else
+                    last = m
+                end
+            end
+            workspace:StepPhysics(.01)
+            assert(last:GetLastForce().Magnitude > 0)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        assert_eq!(state.borrow().positions.len(), 128);
+        lua.load("folder.Parent = nil").exec().unwrap();
+        assert_eq!(state.borrow().positions.len(), 1);
+        assert!(state.borrow().positions.capacity() <= 16);
+        lua.load(r#"
+            folder.Parent = workspace
+            assert(last:GetLastForce() == Vector3.zero)
+            workspace:StepPhysics(.01)
+            assert(last:GetLastForce().Magnitude > 0)
+            last.Parent = nil
+        "#).exec().unwrap();
+        assert_eq!(state.borrow().positions.len(), 127);
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load("assert(arrivals == 1, arrivals)").exec().unwrap();
     }
 
     #[test]

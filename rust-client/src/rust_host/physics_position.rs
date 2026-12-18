@@ -22,6 +22,21 @@ pub(super) struct Record {
     pub force: [f64; 3],
 }
 
+impl Record {
+    // A displaced servo has no last force. Only a completed goal carries
+    // information across reattachment (suppressing duplicate ReachedTarget).
+    pub(super) fn retain_displaced(&mut self) -> bool {
+        self.force = [0.; 3];
+        self.goal.is_some()
+    }
+}
+
+pub(super) fn trim(records: &mut HashMap<String, Record>) {
+    if records.capacity() > 64 && records.len() < records.capacity() / 4 {
+        records.shrink_to(records.len() * 2);
+    }
+}
+
 impl Servo {
     pub(super) fn powered(&self) -> bool {
         (self.p > 0. || self.d > 0.) && self.limits.iter().any(|&v| v > 0.)
