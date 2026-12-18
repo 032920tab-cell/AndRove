@@ -5314,7 +5314,7 @@ fn run_simulation(
             }
             if !matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Rope { .. }) {
                 loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
-                    |b| apply_constraint_actuators(mc, b, h));
+                    |b| apply_constraint_actuators(mc, b, h, gravity));
             }
         }
         if drive_count != 0 {
@@ -7237,6 +7237,7 @@ fn apply_constraint_actuators(
     mc: &MechanicalConstraintSpec,
     assemblies: &mut [SimulatedAssembly],
     h: f64,
+    gravity: f64,
 ) {
     if let ConstraintKind::Torsion(spring) = mc.kind {
         spring.apply(mc, assemblies, h);
@@ -7324,7 +7325,8 @@ fn apply_constraint_actuators(
                 }
                 return;
             }
-            let applied_dv = drive.applied_change(vs, inv_sum);
+            let kick = slider::relative_gravity(inv_m0, inv_m1, axis[1], gravity * h);
+            let applied_dv = drive.applied_change(vs, inv_sum, kick);
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = sub3(
                     assemblies[asm_idx].lin_vel,

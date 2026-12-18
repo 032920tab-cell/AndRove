@@ -101,7 +101,7 @@ impl Stop {
     }
 }
 
-fn relative_gravity(ma: f64, mb: f64, axis_y: f64, gravity: f64) -> f64 {
+pub(super) fn relative_gravity(ma: f64, mb: f64, axis_y: f64, gravity: f64) -> f64 {
     match (ma > 0., mb > 0.) {
         (false, true) => -gravity * axis_y,
         (true, false) => gravity * axis_y,
@@ -132,7 +132,7 @@ pub(super) fn crossings(
     let driven_rate = |h| {
         let incoming = initial + acceleration * h;
         drive_limits(&mc.kind, station, h).map_or(incoming, |drive| {
-            incoming + drive.applied_change(incoming, ma + mb)
+            incoming + drive.applied_change(incoming, ma + mb, acceleration * h)
         })
     };
     let rate = driven_rate(dt);
@@ -333,15 +333,21 @@ pub(super) struct Drive {
 }
 
 impl Drive {
-    pub(super) fn applied_change(&self, speed: f64, inverse_mass: f64) -> f64 {
+    pub(super) fn applied_change(&self, speed: f64, inverse_mass: f64, kick: f64) -> f64 {
         let cap = self.max_impulse * inverse_mass;
-        self.change(speed).clamp(-cap, cap)
+        self.change_under_load(speed, kick).clamp(-cap, cap)
     }
 
     pub(super) fn change(&self, speed: f64) -> f64 {
+        self.change_under_load(speed, 0.)
+    }
+
+    pub(super) fn change_under_load(&self, speed: f64, kick: f64) -> f64 {
         // Resolve an existing impact before any motor command, even a
         // zero-speed brake. Separating motion can still be braked to rest.
-        if !self.stop.permits(speed) {
+        // Gravity alone is not an impact. Keep it in the requested
+        // change so lifting still costs the full supporting impulse.
+        if !self.stop.permits(speed) && !self.stop.permits(speed - kick) {
             return 0.;
         }
         let target = if self.stop.permits(self.target) { self.target } else { 0. };

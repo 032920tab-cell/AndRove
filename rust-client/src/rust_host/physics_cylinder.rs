@@ -544,7 +544,8 @@ impl Spin {
             .flatten();
         if let Some(drive) = drive {
             let slide = center_speed - lever * speed;
-            let ds = drive.change(slide);
+            let kick = if body.humanoid_flying { 0. } else { -sign * rail[1] * (gravity * h) };
+            let ds = drive.change_under_load(slide, kick);
             let (j, delta) = slider::coupled_drive(
                 1. / body.mass,
                 inertia,

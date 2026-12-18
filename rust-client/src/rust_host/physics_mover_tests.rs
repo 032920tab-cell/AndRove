@@ -2733,6 +2733,46 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn vertical_rail_drive_must_overcome_weight_to_leave_stop() {
+    run(r#"
+        workspace.Gravity=60
+        p.Anchored=true
+        local q,b=body(0)
+        a.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        b.CFrame=a.CFrame
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,.75
+            j.LowerLimit,j.UpperLimit=0,5
+            j.MotorMaxAcceleration,j.Speed=1000,10
+            for _,mode in {Enum.ActuatorType.Motor,Enum.ActuatorType.Servo} do
+                j.ActuatorType=mode
+                for _,rev in {false,true} do
+                    j.Attachment0,j.Attachment1=if rev then b else a,if rev then a else b
+                    local sign=if rev then -1 else 1
+                    j.LowerLimit,j.UpperLimit=math.min(0,5*sign),math.max(0,5*sign)
+                    j.Velocity,j.TargetPosition=10*sign,4*sign
+                    q.Position=p.Position
+                    q.AssemblyLinearVelocity=Vector3.zero
+                    j.MotorMaxForce,j.ServoMaxForce=240,240
+                    step()
+                    near(q.AssemblyLinearVelocity,Vector3.zero,"underpowered")
+                    j.MotorMaxForce,j.ServoMaxForce=960,960
+                    step()
+                    near(q.AssemblyLinearVelocity,v(0,1,0),cls.." lift")
+                    near(q.Position,p.Position+v(0,1/60,0),"lift travel")
+                    q.CFrame=p.CFrame
+                    q.AssemblyLinearVelocity=v(0,-8,0)
+                    step()
+                    near(q.AssemblyLinearVelocity,v(0,6,0),cls.." impact before drive")
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn resting_rail_supports_gravity_without_repeated_restitution() {
     run(r#"
         workspace.Gravity=196.2
