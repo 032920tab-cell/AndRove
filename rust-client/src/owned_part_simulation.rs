@@ -295,6 +295,9 @@ impl Simulation {
         self.active=updated;
         output
     }
+    pub(super) fn water_grid(&self) -> Option<&Arc<crate::save_game::terrain::Liquid>> {
+        self.scene.water.as_ref().filter(|grid| !grid.empty())
+    }
     pub(super) fn receive_water(&mut self,packet:&[u8]) {
         let water=self.scene.water.get_or_insert_with(Default::default);
         if let Some(grid)=Arc::get_mut(water) { grid.receive(packet); }

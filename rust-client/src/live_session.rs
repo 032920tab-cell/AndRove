@@ -2176,7 +2176,8 @@ impl ReceivedWorld {
             .unwrap_or(false);
         let stage = Instant::now();
         self.prediction.terrain_voxels_received = self.received_cluster_packets > 0;
-        let frame = match self.prediction.advance(
+        let frame = match self.prediction.advance_with_water(
+            self.owned_parts.water_grid(),
             &view,
             &self.rpc_class_parents,
             &player,

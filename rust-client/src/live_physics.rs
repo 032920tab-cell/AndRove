@@ -459,6 +459,7 @@ pub struct LivePhysicsSimulator {
     /// Collision geometry (oriented primitive shapes in a spatial grid).
     surfaces: Arc<CollisionWorld>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
+    streamed_water: Option<Arc<crate::save_game::terrain::Liquid>>,
     sampled_support: Option<SupportSample>,
     replay_support: Option<SupportSample>,
     // Horizontal floor velocity at the end of the last simulated step.
@@ -551,6 +552,7 @@ impl LivePhysicsSimulator {
             walk_speed,
             surfaces,
             floor_motion: Arc::default(),
+            streamed_water: None,
             sampled_support: None,
             replay_support: None,
             running_base: [0.; 2],
@@ -638,15 +640,31 @@ impl LivePhysicsSimulator {
         params
     }
 
+    fn has_water(&self) -> bool {
+        self.streamed_water.is_some() || self.surfaces.water.is_some()
+    }
+
+    fn immersion(&mut self, position: [f64; 3], half: [f64; 3]) -> f64 {
+        let snapshot = self.surfaces.immersion(position, half, &mut self.scratch);
+        let Some(grid) = &self.streamed_water else { return snapshot };
+        let lo = [0,1,2].map(|i| position[i] - half[i]);
+        let hi = [0,1,2].map(|i| position[i] + half[i]);
+        if snapshot >= 1. || !grid.may_overlap(lo, hi) { return snapshot; }
+        // The same pool can be present in both sources. Never count it twice.
+        let water = crate::rust_host::geometry::terrain_voxels::water::received(
+            grid, 1, position, &rove_client_core::physics::IDENTITY_ROTATION, half.map(|v| 2.*v));
+        snapshot.max(water.fraction)
+    }
+
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
         input: &humanoid_motion::Input, swim_y: f64, goal: Option<[f64; 3]>) {
         use crate::rust_host::frame_phases::local_physics::{deep_enough, SWIM_SPEED};
         let mut input = *input;
-        let swimming = self.surfaces.water.is_some() && input.forced.is_none()
+        let swimming = self.has_water() && input.forced.is_none()
             && !input.keep_velocity && input.mover_velocity.is_none()
             && self.motion.allows_state(humanoid_motion::SWIMMING)
             && deep_enough(self.motion.state.into(),
-                self.surfaces.immersion(self.motion.position, dims.root_half, &mut self.scratch));
+                self.immersion(self.motion.position, dims.root_half));
         if swimming {
             // Re-aim in three dimensions on every wet step, including
             // the first step inside water and steps replayed after a correction.
@@ -4040,17 +4058,18 @@ impl LocalPrediction {
     /// No character: after a while drop the collision geometry and the
     /// per-part memo (every part in the world), which only a body uses.
     fn release_colliders_while_bodiless(&mut self, now: f64) {
+        let has_geometry = self.geometry.len() != 0 || self.geometry.water.is_some();
         let since = *self.bodiless_since.get_or_insert(now);
         if !(now - since >= BODILESS_RELEASE_SECONDS)
             || (self.collider_memo.parts.capacity() == 0
                 && self.cached_colliders.is_none()
-                && self.geometry.len() == 0)
+                && !has_geometry)
         {
             return;
         }
         self.collider_memo = ColliderMemo::default();
         self.cached_colliders = None;
-        if self.geometry.len() != 0 {
+        if has_geometry {
             self.geometry = Arc::new(CollisionWorld::default());
         }
     }
@@ -4406,6 +4425,30 @@ impl LocalPrediction {
         streaming_region_confirmed: bool,
         intents: &[serde_json::Value],
         now_monotonic: f64,
+    ) -> Result<Option<PredictionFrame>, LivePhysicsError> {
+        self.advance_with_water(None,view,class_parents,player_id,user_id,client_scope,
+            streaming_region_confirmed,intents,now_monotonic)
+    }
+
+    pub(crate) fn advance_with_water(
+        &mut self, water: Option<&Arc<crate::save_game::terrain::Liquid>>,
+        view: &WorldView, class_parents: &HashMap<String, String>, player_id: &str,
+        user_id: u64, client_scope: u64, streaming_region_confirmed: bool,
+        intents: &[serde_json::Value], now_monotonic: f64,
+    ) -> Result<Option<PredictionFrame>, LivePhysicsError> {
+        let result = self.advance_frame(water,view,class_parents,player_id,user_id,client_scope,
+            streaming_region_confirmed,intents,now_monotonic);
+        // The packet receiver needs exclusive access between frames, even
+        // after a failed prediction. Don't pin or duplicate the tile cache.
+        if let Some(sim) = self.simulator.as_mut() { sim.streamed_water = None; }
+        result
+    }
+
+    fn advance_frame(
+        &mut self, water: Option<&Arc<crate::save_game::terrain::Liquid>>,
+        view: &WorldView, class_parents: &HashMap<String, String>, player_id: &str,
+        user_id: u64, client_scope: u64, streaming_region_confirmed: bool,
+        intents: &[serde_json::Value], now_monotonic: f64,
     ) -> Result<Option<PredictionFrame>, LivePhysicsError> {
         if intents.len() > crate::movement_queue::BATCH_LIMIT {
             return Err(LivePhysicsError::InvalidIntent);
@@ -5121,6 +5164,7 @@ impl LocalPrediction {
         self.last_received_pose = Some(received_pose);
         self.last_received_velocity = Some(received_velocity);
         let simulator = self.simulator.as_mut().unwrap();
+        simulator.streamed_water = water.cloned();
         self.collider_memo.refresh_floors(view, simulator);
         if !self.collider_memo.floor_motion.is_empty()
             && !Arc::ptr_eq(&simulator.floor_motion, &self.collider_memo.floor_motion)
@@ -5346,7 +5390,7 @@ impl LocalPrediction {
                     goal[2] - position[2],
                 ];
                 let distance = direction[0].hypot(direction[2]);
-                if pose.is_none() && (distance > 1.0 || !server_authority || simulator.surfaces.water.is_some()) {
+                if pose.is_none() && (distance > 1.0 || !server_authority || simulator.has_water()) {
                     walk_window = Some(WalkWindow {
                         goal, remaining: distance, deadline: target.started_at + 8., at_deadline: None,
                     });
@@ -5557,11 +5601,10 @@ impl LocalPrediction {
             let horizontal = (goal[0] - position[0]).hypot(goal[2] - position[2]);
             // A newly received body can have a zero-step first frame.
             // Detect immersion before declaring a vertical goal reached.
-            let wet_spawn = frame.fixed_steps == 0 && simulator.surfaces.water.is_some()
+            let wet_spawn = frame.fixed_steps == 0 && simulator.has_water()
                 && simulator.motion.allows_state(humanoid_motion::SWIMMING)
                 && crate::rust_host::frame_phases::local_physics::deep_enough(
-                    simulator.motion.state.into(), simulator.surfaces.immersion(
-                        position, simulator.dimensions().root_half, &mut simulator.scratch));
+                    simulator.motion.state.into(), simulator.immersion(position, simulator.dimensions().root_half));
             let vertical = if simulator.motion.state == humanoid_motion::SWIMMING || wet_spawn {
                 goal[1] - position[1]
             } else { 0. };
@@ -9599,6 +9642,42 @@ mod tests {
     }
 
     #[test]
+    fn streamed_water_is_shared_for_one_frame_and_drains_on_next_packet() {
+        use serde_json::json;
+        let packet = |raw: &[u8]| {
+            let compressed = zstd::bulk::compress(raw,1).unwrap();
+            let mut bytes = vec![141,1,1,0,0,0];
+            bytes.extend((compressed.len() as u32).to_le_bytes());
+            bytes.extend((raw.len() as u32).to_le_bytes());
+            bytes.extend(compressed);
+            bytes
+        };
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]
+            = json!({"position":[4,4,4],"rotation_id":2});
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let mut owner = crate::owned_part_poses::OwnedPartPoses::default();
+        owner.receive_water(&packet(&[1,0,0,0,0,129,7,0]));
+        for t in [1.,1.02] {
+            p.advance_with_water(owner.water_grid(),&world.view(),&parents,"1:2",42,7,true,&[],t).unwrap().unwrap();
+            assert_eq!(Arc::strong_count(owner.water_grid().unwrap()),1);
+        }
+        let frame = p.last_frame().unwrap();
+        assert_eq!(frame.humanoid_state,humanoid_motion::SWIMMING);
+        assert_eq!(frame.velocity,[0.;3]);
+        owner.receive_water(&packet(&[1,0,0,0,1,0]));
+        assert!(owner.water_grid().is_none());
+        let dry = p.advance_with_water(owner.water_grid(),&world.view(),&parents,"1:2",42,7,true,&[],1.04)
+            .unwrap().unwrap();
+        assert_eq!(dry.humanoid_state,humanoid_motion::FREEFALL);
+        assert!(dry.velocity[1]<0.);
+    }
+
+    #[test]
     fn received_water_swims_in_both_predictors_and_drains() {
         use serde_json::json;
         let mut source = received_world(7.).to_snapshot();
@@ -9619,6 +9698,12 @@ mod tests {
         assert_eq!(sim.motion.state, humanoid_motion::SWIMMING);
         assert!(!sim.state.grounded);
         assert_eq!(sim.state.velocity,[0.;3]);
+        assert_eq!(p.geometry.len(),0);
+        let mut idle = LocalPrediction::default();
+        idle.geometry = p.geometry.clone();
+        idle.release_colliders_while_bodiless(1.);
+        idle.release_colliders_while_bodiless(1. + BODILESS_RELEASE_SECONDS);
+        assert!(idle.geometry.water.is_none());
         let mut server = sim.clone();
         let mut local = sim.clone();
         let direction = [3.,4.,0.];

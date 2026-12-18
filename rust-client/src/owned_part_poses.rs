@@ -140,6 +140,9 @@ fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
 }
 
 impl OwnedPartPoses {
+    pub(crate) fn water_grid(&self) -> Option<&Arc<crate::save_game::terrain::Liquid>> {
+        self.simulation.water_grid()
+    }
     pub(crate) fn receive_water(&mut self,packet:&[u8]) {
         self.simulation.receive_water(packet);
     }
