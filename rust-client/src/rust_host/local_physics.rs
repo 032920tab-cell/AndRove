@@ -2252,9 +2252,9 @@ fn harvest_activity(
         let w = ctx.borrow();
         let rewired = topology_rev != state.idle_topology_revision;
         let mut edited = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
-        let known = !rewired && state.sleep_cursor.is_some_and(|cursor| {
-            w.nodes.physics_changes_with_pose_since(cursor, |id, pose_only| {
-                if !pose_only && w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")) {
+        let journal = state.sleep_cursor.is_some_and(|cursor| {
+            w.nodes.physics_changes_since(cursor, |id, _| {
+                if !edited.contains(id) && w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")) {
                     if let Some(id) = w.nodes.shared_id(id) { edited.insert(id); }
                 }
             })
@@ -2262,21 +2262,29 @@ fn harvest_activity(
         // Expand each edited rigid component once, not once per joint.
         let mut members = HashSet::<&str, foldhash::fast::RandomState>::default();
         let mut scratch = Vec::new();
-        let known = known && (edited.is_empty() || pins.graph.get().and_then(Option::as_ref)
+        let known = journal && (edited.is_empty() || pins.graph.get().and_then(Option::as_ref)
             .is_some_and(|graph| edited.iter().all(|id|
                 graph.connected_into(id, &mut members, &mut scratch).is_ok())));
         for (joint, part) in &pins.held {
             if excluded_root == Some(part.as_ref()) { continue; }
             let Some(reading) = state.loads.get(joint).filter(|r| r.root.as_ref() == workspace_id)
                 else { continue };
+            let changed = |id: &Arc<str>| !known || edited.contains(id) || members.contains(id.as_ref());
             let mass_changed = || {
-                if known && !edited.contains(part) && !members.contains(part.as_ref()) { return false; }
+                if !rewired && !changed(part) { return false; }
                 let mut work = 0;
                 geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
                     .ok().and_then(|m| m.as_f64()).is_some_and(|mass|
                         (reading.mass - mass).abs() > mass.abs() * 1e-6)
             };
-            if reading.gravity != gravity || mass_changed() {
+            // A fixed endpoint can shift relative to its center even when
+            // its attachment stays put. Recompute the reaction moment.
+            let anchor_changed = if part == &reading.first {
+                reading.second.as_ref().is_some_and(changed)
+            } else {
+                changed(&reading.first)
+            };
+            if anchor_changed || reading.gravity != gravity || mass_changed() {
                 state.active_roots.insert(part.to_string());
             }
         }

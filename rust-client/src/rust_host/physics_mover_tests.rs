@@ -10744,6 +10744,60 @@ fn check_stationary_guides(impulse: bool) {
 }
 
 #[test]
+fn stationary_rope_reacts_to_anchor_lever_changes_in_both_orders() {
+    for reverse in [false, true] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(format!(r#"
+            workspace.Gravity=60
+            p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            p.Position=Vector3.new(0,50,0)
+            q=Instance.new("Part",workspace)
+            q.CanCollide,q.Size=false,Vector3.one*2
+            q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            q.Position=Vector3.new(0,46,0)
+            a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            rope=Instance.new("RopeConstraint",workspace)
+            rope.Length=4
+            rope.Attachment0,rope.Attachment1=a,b
+            side=0
+            if {reverse} then rope.Attachment0,rope.Attachment1=b,a; side=1 end
+            function check(z)
+                local torque=rope:GetDebugAppliedTorque(side)
+                assert(math.abs(torque.Z-z)<.01,tostring(torque).." expected "..z)
+                assert(math.abs(rope:GetDebugAppliedForce(side).Y+480)<.01)
+                assert(q.Position.Y==46)
+            end
+            workspace:StepPhysics(1/60)
+            check(0)
+        "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+        for offset in [2, -1, 0] {
+            lua.load(format!(r#"
+                a.Position=Vector3.new({offset},0,0)
+                p.Position=Vector3.new(0,50,0)-a.Position
+            "#)).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load(format!("check({})", -480*offset)).exec().unwrap();
+        }
+        lua.load(r#"
+            bracket=Instance.new("Part",workspace)
+            bracket.CanCollide=false
+            bracket.Position=p.Position
+            weld=Instance.new("WeldConstraint",workspace)
+            weld.Part0,weld.Part1=p,bracket
+            a.Parent=bracket
+            workspace:StepPhysics(1/60)
+            check(0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("p.Position+=Vector3.xAxis*2").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("check(960)").exec().unwrap();
+    }
+}
+
+#[test]
 fn sleeping_support_keeps_its_last_load_during_unrelated_automatic_steps() {
     for class in ["RopeConstraint", "RodConstraint", "SpringConstraint"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
