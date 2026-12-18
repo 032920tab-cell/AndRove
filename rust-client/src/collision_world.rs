@@ -1520,6 +1520,15 @@ impl CollisionWorld {
         self.nearest(origin, dir, max, scratch.iter().copied(), None)
     }
 
+    /// Horizontal ray within a previously queried vertical strip.
+    pub(crate) fn strip_ray(&self, origin: Vec3, dir: Vec3, max: f64, ids: &[u32]) -> Option<RayHit> {
+        let rows = ids.iter().copied().filter(|&i| {
+            let c = &self.colliders[i as usize];
+            c.minimum[1] <= origin[1] && origin[1] <= c.maximum[1]
+        });
+        self.nearest(origin, dir, max, rows, None)
+    }
+
     fn nearest(&self, origin: Vec3, dir: Vec3, max: f64, ids: impl Iterator<Item = u32>, mut best: Option<RayHit>) -> Option<RayHit> {
         for i in ids {
             let c = &self.colliders[i as usize];

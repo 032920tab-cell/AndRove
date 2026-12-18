@@ -1645,16 +1645,42 @@ pub(crate) fn ladder_profile(world: &CollisionWorld, p: Vec3, dims: &Dimensions,
     let reach = body_radius(dims) + 0.75;
     let foot = p[1] - dims.root_half[1] - dims.leg;
     let top = p[1] + dims.root_half[1] + HEAD_ABOVE_ROOT;
-    let count = (((top - foot) / LADDER_RAY_SPACING).floor() as usize).clamp(2, 64);
+    // All rays share the same horizontal extent. Query the grid once,
+    // including the whole body even for tall avatars.
+    let x = p[0] + dir[0] * reach;
+    let z = p[2] + dir[2] * reach;
+    world.query([p[0].min(x), foot, p[2].min(z)], [p[0].max(x), top, p[2].max(z)], scratch);
+    if scratch.is_empty() { return (None, None, None); }
+    let count = (((top - foot) / LADDER_RAY_SPACING).ceil() as usize).clamp(2, 64);
+    let mut cuts = [0.; 129];
+    for (i, y) in cuts[..=count].iter_mut().enumerate() {
+        *y = foot + (top - foot) * i as f64 / count as f64;
+    }
+    // Preserve regular samples for curved faces, but split intervals at
+    // collider edges so thin rungs cannot disappear between samples.
+    let mut n = count + 1;
+    for &id in scratch.iter() {
+        let c = world.collider(id);
+        for y in [c.minimum[1], c.maximum[1]] {
+            if y > foot && y < top && n < cuts.len() {
+                cuts[n] = y;
+                n += 1;
+            }
+        }
+        if n == cuts.len() { break; }
+    }
+    let cuts = &mut cuts[..n];
+    if n > count + 1 { cuts.sort_unstable_by(f64::total_cmp); }
     let mut truss = None;
     let mut surface = None;
     let mut seen_hit = false;
     let mut gap_start: Option<f64> = None;
     let mut min_gap: Option<f64> = None;
-    for i in 0..count {
-        let y = foot + LADDER_RAY_SPACING * (i as f64 + 0.5);
+    for pair in cuts.windows(2) {
+        if pair[1] - pair[0] <= 1e-9 { continue; }
+        let y = (pair[0] + pair[1]) * 0.5;
         let hit = world
-            .raycast([p[0], y, p[2]], dir, reach, scratch)
+            .strip_ray([p[0], y, p[2]], dir, reach, scratch)
             .filter(|hit| hit.normal[1].abs() < 0.5);
         match hit {
             Some(hit) => {
@@ -1662,7 +1688,7 @@ pub(crate) fn ladder_profile(world: &CollisionWorld, p: Vec3, dims: &Dimensions,
                     truss.get_or_insert(hit.normal);
                 }
                 if let Some(start) = gap_start.take() {
-                    let gap = y - start;
+                    let gap = pair[0] - start;
                     if gap > LADDER_MIN_GAP {
                         min_gap = Some(min_gap.map_or(gap, |g: f64| g.min(gap)));
                     }
@@ -1672,7 +1698,7 @@ pub(crate) fn ladder_profile(world: &CollisionWorld, p: Vec3, dims: &Dimensions,
             }
             None => {
                 if seen_hit && gap_start.is_none() {
-                    gap_start = Some(y);
+                    gap_start = Some(pair[0]);
                 }
             }
         }
@@ -2733,6 +2759,29 @@ mod tests {
         // At the bottom it stands and walks away.
         let states = run(&world, &mut m, input([0.0, 0.0, 1.0]), 1.0);
         assert!(states.contains(&RUNNING) && m.position[2] > 5.0, "{states:?} {:?}", m.position);
+    }
+
+    #[test]
+    fn thin_ladder_rungs_survive_motion_and_respect_gap_limits() {
+        let forward = [0., 0., -1.];
+        let rung = |y| block([0., y, -1.75], [3., 0.0625, 1.]);
+        for gap in [0.25, 0.3125, 1., 2., 2.0625] {
+            let world = floor_world(vec![rung(1.), rung(1.0625 + gap)]);
+            for y in [3., 3.07, 3.125, 3.23] {
+                let hit = ladder_ahead(&world, [0., y, 0.], &r15(), forward, &mut vec![]);
+                assert_eq!(hit.is_some(), gap > 0.3 && gap <= 2., "gap={gap}, y={y}");
+            }
+        }
+        let mut rungs: Vec<_> = (1..20).map(|i| rung(i as f64)).collect();
+        let wall = block([0., 10., -1.], [4., 20., 0.25]);
+        rungs.push(wall);
+        let covered = floor_world(rungs.clone());
+        assert!(ladder_ahead(&covered, [0.,3.,0.], &r15(), forward, &mut vec![]).is_none());
+        rungs.pop();
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        let states = run(&floor_world(rungs), &mut m, input(forward), 1.);
+        assert_eq!(states.first(), Some(&CLIMBING), "{states:?}");
+        assert!(m.position[1] > 10., "{:?}", m.position);
     }
 
     #[test]
