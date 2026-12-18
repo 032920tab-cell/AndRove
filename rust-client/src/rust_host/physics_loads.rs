@@ -176,6 +176,49 @@ pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsSta
     state.load_topology = Some(topology);
 }
 
+// Replay binding edits only after commit. Comparing the final graph alone
+// misses a detach/rebind or disable/enable pair in the same receipt.
+pub(crate) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, actions: &[Json], previous: u64) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    if st.loads.is_empty() || st.world_uid != ctx.borrow().uid { return; }
+    let w = ctx.borrow();
+    for row in actions {
+        if st.loads.is_empty() { break; }
+        let Some(id) = row["id"].as_str() else { continue };
+        let Some(reading) = st.loads.get_mut(id) else { continue };
+        if row["sequence"].as_u64().unwrap_or(0) <= previous
+            || !matches!(row["kind"].as_str(), Some("set" | "set_property")) { continue; }
+        let single = row["property"].as_str().or_else(|| row["key"].as_str());
+        let field = |key: &str| {
+            if single == Some(key) { row.get("value") } else { row["fields"].get(key) }
+        };
+        let displaced = |side: usize, key| reading.sockets[side].as_deref().is_some_and(|socket| {
+            field(key).is_some_and(|v| v.as_str().or_else(|| v["$ref"].as_str()) != Some(socket))
+        });
+        let class = w.nodes.class_name(id).unwrap_or_default();
+        let number = |v: &Json| v.as_i64().or_else(|| v["$enum"]["value"].as_i64());
+        let switched = match class {
+            "LinearVelocity" | "AngularVelocity" | "VectorForce" | "Torque" =>
+                field("RelativeTo").and_then(number).is_some_and(|v| (v == 1) != reading.second.is_some()),
+            "AlignPosition" | "AlignOrientation" =>
+                field("Mode").and_then(number).is_some_and(|v| (v != 0) != reading.second.is_some()),
+            _ => false,
+        };
+        if field("Enabled") == Some(&Json::Bool(false)) || switched
+            || displaced(0, "Attachment0") || displaced(1, "Attachment1")
+        {
+            st.loads.remove(id);
+        } else if match class {
+            "LinearVelocity" | "AlignPosition" | "LineForce" => field("ReactionForceEnabled"),
+            "AngularVelocity" | "AlignOrientation" => field("ReactionTorqueEnabled"),
+            _ => None,
+        } == Some(&Json::Bool(false)) {
+            reading.sample.reaction = false;
+        }
+    }
+}
+
 // Invalidate on the write, not just when queried: a script can restore
 // the original binding before the next read or solver step.
 pub(crate) fn binding_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) {

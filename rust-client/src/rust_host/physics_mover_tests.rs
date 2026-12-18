@@ -5619,6 +5619,53 @@ fn disabling_reaction_hides_only_the_second_body_load() {
 }
 
 #[test]
+fn received_socket_round_trip_retires_only_displaced_loads() {
+    let (lua, ctx, _) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        p=Instance.new("Part",workspace)
+        p.Position=Vector3.new(0,50,0)
+        a=Instance.new("Attachment",p)
+        b=Instance.new("Attachment",p)
+        f=Instance.new("VectorForce",p)
+        f.RelativeTo=Enum.ActuatorRelativeTo.World
+        f.Attachment0=a
+        f.Force=Vector3.xAxis*8
+        workspace:StepPhysics(1/60)
+        assert(f:GetDebugAppliedForce(0).X==8)
+    "#).exec().unwrap();
+    let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+    let (f,a,b) = (id("f"),id("a"),id("b"));
+    let start = ctx.borrow().sequence;
+    assert!(world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":start+2,"actions":[
+            {"kind":"set","id":f,"sequence":start+1,"fields":{"Enabled":false}},
+            {"kind":"set","id":f,"sequence":start+2,"fields":{"archivable":123}}
+        ]
+    }),None).is_err());
+    lua.load("assert(f:GetDebugAppliedForce(0).X==8,'rolled back edit')").exec().unwrap();
+    let round_trip = |key: &str, first: Json, last: Json| {
+        let start = ctx.borrow().sequence;
+        world::apply_delta_with_lua(&lua,&ctx,&json!({
+            "version":1,"delta":true,"sequence":start+2,"actions":[
+                {"kind":"set","id":f,"sequence":start+1,"fields":{(key):first}},
+                {"kind":"set_property","id":f,"sequence":start+2,"property":key,"value":last}
+            ]
+        }),None).unwrap();
+    };
+    round_trip("Attachment1",json!({"$ref":b}),Json::Null);
+    lua.load("assert(f:GetDebugAppliedForce(0).X==8,'unused socket')").exec().unwrap();
+    round_trip("Attachment0",json!({"$ref":b}),json!({"$ref":a}));
+    lua.load("assert(f:GetDebugAppliedForce(0)==Vector3.zero,'restored old socket load')").exec().unwrap();
+    lua.load("workspace:StepPhysics(1/60); assert(f:GetDebugAppliedForce(0).X==8)").exec().unwrap();
+    round_trip("Enabled",json!(false),json!(true));
+    lua.load("assert(f:GetDebugAppliedForce(0)==Vector3.zero,'restored disabled load')").exec().unwrap();
+    lua.load("workspace:StepPhysics(1/60); assert(f:GetDebugAppliedForce(0).X==8)").exec().unwrap();
+    round_trip("RelativeTo",json!({"$enum":{"type":"ActuatorRelativeTo","value":1}}),json!(2));
+    lua.load("assert(f:GetDebugAppliedForce(0)==Vector3.zero,'restored reference load')").exec().unwrap();
+}
+
+#[test]
 fn torque_loads_ignore_unused_sockets_and_clear_on_reference_changes() {
     run(r#"
         local q,b=body(10)

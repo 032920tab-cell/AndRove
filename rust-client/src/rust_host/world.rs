@@ -3063,6 +3063,7 @@ pub fn apply_delta_with_lua(
     ctx.borrow_mut()
         .apply_delta_tracking_goals(delta, shared, Some(&mut position_goals))
         .map_err(mlua::Error::RuntimeError)?;
+    super::frame_phases::local_physics::received_bindings(lua, ctx, actions, starting_sequence);
     if !position_goals.is_empty() {
         super::frame_phases::local_physics::received_position_goals(lua,ctx,&position_goals);
     }
