@@ -11004,6 +11004,38 @@ fn fast_orbit_transfers_momentum_to_crossing_ball() {
 }
 
 #[test]
+fn slack_rope_checks_the_arc_and_not_the_unconstrained_path() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Shape=Enum.PartType.Ball
+        q.Size=v(.25,.25,.25)
+        q.CanCollide=true
+        local post=body(0)
+        post.Anchored=true
+        post.Size=v(.25,4,.25)
+        post.CanCollide=true
+        local j=Instance.new("RopeConstraint",workspace)
+        j.Length,j.Restitution=4,0
+        j.Attachment0,j.Attachment1=a,b
+        -- After 1/240 s the rope goes taut at (4,0), then swings 1.5 radians.
+        q.Position=p.Position+v(3,0,-2)
+        q.AssemblyLinearVelocity=v(240,0,480)
+        post.Position=p.Position+v(4*math.cos(.75),0,4*math.sin(.75))
+        step()
+        local d=q.Position-p.Position
+        assert(math.atan2(d.Z,d.X)<.75,"missed post on arc: "..tostring(d))
+        -- An obstacle just beyond the limit cannot be hit by a radial launch.
+        q.Position=p.Position+v(3,0,0)
+        q.AssemblyLinearVelocity=v(240,0,0)
+        post.Position=p.Position+v(4.32,0,0)
+        step()
+        near(q.Position-p.Position,v(4,0,0),"false impact past rope")
+        near(q.AssemblyLinearVelocity,Vector3.zero)
+    "#);
+}
+
+#[test]
 fn fast_orbit_hits_a_post_on_the_arc_outside_the_endpoint_chord() {
     run(r#"
         p.Anchored=true

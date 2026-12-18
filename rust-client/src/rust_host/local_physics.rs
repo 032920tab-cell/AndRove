@@ -5164,6 +5164,7 @@ fn run_simulation(
     let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, drive_count);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let mut regular_steps = substep_count(dt);
+    let mut boundaries = Vec::new();
     if !pendulums.is_empty() && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
         // Bound additional pair work by the same budget as automatic stepping.
@@ -5171,9 +5172,10 @@ fn run_simulation(
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
         let cap = (budget / count / count).min(regular_steps * 16);
         for &index in &pendulums {
-            if regular_steps >= cap { break; }
-            let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders, sensors, dt, gravity);
-            regular_steps = regular_steps.max(required.min(cap));
+            if regular_steps + boundaries.len() >= cap { break; }
+            let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders,
+                sensors, dt, gravity, &mut boundaries);
+            regular_steps = regular_steps.max(required.min(cap - boundaries.len()));
         }
     }
     let regular_h = dt / regular_steps as f64;
@@ -5181,20 +5183,17 @@ fn run_simulation(
     // alone would still count a belt or moving target's post-timeout travel.
     // Keep the common no-deadline path allocation-free and at constant dt.
     const TIME_EPS: f64 = 1e-9;
-    let mut boundaries = Vec::new();
-    if !deadlines.is_empty() {
+    if !deadlines.is_empty() || !boundaries.is_empty() {
         deadlines.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        for &(_, time) in &deadlines {
+        boundaries.extend(deadlines.iter().map(|&(_, time)| time));
+        boundaries.retain(|&time| {
             let nearest = (time / regular_h).round() * regular_h;
-            if (time - nearest).abs() > TIME_EPS
-                && boundaries.last().is_none_or(|&last| time - last > TIME_EPS)
-            {
-                boundaries.push(time);
-            }
-        }
+            (time - nearest).abs() > TIME_EPS
+        });
         if !boundaries.is_empty() {
             boundaries.extend((1..=regular_steps).map(|i| i as f64 * regular_h));
             boundaries.sort_unstable_by(f64::total_cmp);
+            boundaries.dedup_by(|a,b| (*a - *b).abs() <= TIME_EPS);
         }
     }
     let substeps = regular_steps.max(boundaries.len());

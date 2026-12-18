@@ -24,7 +24,7 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
 // Bound its sagitta by a fraction of the bob's smallest half extent.
 pub(super) fn sweep_steps(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>,
-    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64,
+    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>,
 ) -> usize {
     let ends = [mc.ep0.body(), mc.ep1.body()];
     let active = |b: &SimulatedAssembly| b.can_collide || (sensors.is_some() && b.can_touch);
@@ -38,10 +38,19 @@ pub(super) fn sweep_steps(
     let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
     if ma + mb <= 0. { return 1; }
     let delta = sub3(q, p);
-    if (len3(delta) - length).abs() > (length * 1e-5).min(1e-5) { return 1; }
-    let angle = len3(cross3(delta, sub3(u, v))) * dt / (length * length);
+    let gap = length - len3(delta);
+    let mut speed = sub3(u, v);
+    let mut catch = None;
+    if gap.abs() > (length * 1e-5).min(1e-5) {
+        if gap < 0. || !matches!(mc.kind, ConstraintKind::Rope { .. }) { return 1; }
+        if ma == 0. { speed[1] -= gravity * dt * 0.5; }
+        if mb == 0. { speed[1] += gravity * dt * 0.5; }
+        let Some((time, _)) = crossing(delta, speed, length, dt) else { return 1 };
+        catch = Some(time);
+    }
+    let angle = len3(cross3(delta, speed)) * dt / (length * length);
     let drift = scale3(add3(scale3(v, mb), scale3(u, ma)), dt / (ma + mb));
-    let mut required = 1;
+    let mut required = 0;
     for (end, inverse) in ends.into_iter().zip([ma, mb]) {
         let Some(i) = end else { continue };
         let bob = &bodies[i];
@@ -50,10 +59,12 @@ pub(super) fn sweep_steps(
         let half = bob.collision_half();
         let tolerance = 0.25 * half[0].min(half[1]).min(half[2]).max(1e-5);
         // R(1 - cos(theta/2)) <= R theta²/8.
-        let steps = (angle * (radius / (8. * tolerance)).sqrt()).ceil() as usize;
-        if steps <= required { continue; }
+        let steps = ((angle * (radius / (8. * tolerance)).sqrt()).ceil() as usize).max(1);
+        if steps <= required || (steps == 1 && catch.is_none()) { continue; }
         let extent = len3(half) + len3(sub3(bob.center(), bob.pos));
-        let reach = angle.min(2.) * radius + extent;
+        let reach = if catch.is_some() {
+            len3(speed) * dt * inverse / (ma + mb)
+        } else { angle.min(2.) * radius } + extent;
         let area = Aabb3::from_center_extents(bob.center(), [reach; 3]).swept(drift);
         // A small anchor inside the orbit should not subdivide the whole
         // world. Keep candidates on the chord: those need subdivision too
@@ -97,7 +108,10 @@ pub(super) fn sweep_steps(
             required = steps;
         }
     }
-    required
+    if required > 0 {
+        if let Some(time) = catch { catches.push(time); }
+    }
+    required.max(1)
 }
 
 pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> Option<f64> {
@@ -129,9 +143,7 @@ pub(super) fn impact(
     extension(delta, speed, length, restitution, h)
 }
 
-pub(super) fn extension(
-    delta: [f64; 3], speed: [f64; 3], length: f64, restitution: f64, h: f64,
-) -> Option<Impact> {
+fn crossing(delta: [f64; 3], speed: [f64; 3], length: f64, h: f64) -> Option<(f64, f64)> {
     let end = add3(delta, scale3(speed, h));
     let slack = length * length - dot3(delta, delta);
     if slack < 0. || dot3(end, end) <= length * length { return None; }
@@ -140,6 +152,14 @@ pub(super) fn extension(
     let root = (b*b + a*slack).sqrt();
     let outward = root / length;
     let time = if b > 0. { slack / (root + b) } else { (root - b) / a };
+    Some((time, outward))
+}
+
+pub(super) fn extension(
+    delta: [f64; 3], speed: [f64; 3], length: f64, restitution: f64, h: f64,
+) -> Option<Impact> {
+    let (time, outward) = crossing(delta, speed, length, h)?;
+    let end = add3(delta, scale3(speed, h));
     let mut point = add3(delta, scale3(speed, time));
     let mut velocity = speed;
     let mut remaining = (h - time).max(0.);
