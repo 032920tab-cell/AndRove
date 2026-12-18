@@ -1407,11 +1407,33 @@ fn isolated_discount_does_not_exhaust_long_walk_search() -> mlua::Result<()> {
         island.Anchored,island.Size,island.Position=true,v(8,2,8),v(-30,15,60)
         island.Material=Enum.Material.Ice
         local path=game:GetService("PathfindingService"):CreatePath({
-            AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=.01}
+            AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=.01,Shuttle=.1}
         })
-        path:ComputeAsync(Vector3.zero,v(480,0,0))
-        assert(path.Status==Enum.PathStatus.Success,tostring(path.Status))
-        assert(#path:GetWaypoints()==2)
+        for _,x in {-30,240,510} do
+            island.Position=v(x,15,60)
+            for _,reverse in {false,true} do
+                local a,b=Vector3.zero,v(480,0,0)
+                if reverse then a,b=b,a end
+                path:ComputeAsync(a,b)
+                assert(path.Status==Enum.PathStatus.Success,tostring(path.Status).." at "..x.." from "..tostring(a))
+                assert(#path:GetWaypoints()==2)
+            end
+        end
+        -- A fare above the island's price is still cheaper than walking.
+        -- Its pickup lies behind the agent, outside the island's bounds.
+        local function stop(x)
+            local a=Instance.new("Attachment",floor)
+            a.Position=v(x-240,1,0)
+            return a
+        end
+        local link=Instance.new("PathfindingLink",workspace)
+        link.Attachment0,link.Attachment1,link.Label=stop(-10),stop(490),"Shuttle"
+        link.IsBidirectional=true
+        for _,x in {0,480} do
+            path:ComputeAsync(v(x,0,0),v(480-x,0,0))
+            local points=path:GetWaypoints()
+            assert(#points==4 and points[2].Label=="Shuttle","missed discounted transfer")
+        end
     "#).exec()
 }
 

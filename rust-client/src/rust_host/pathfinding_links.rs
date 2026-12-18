@@ -169,6 +169,7 @@ pub(super) struct Estimate {
     finish: [f64; 3],
     walk: f32,
     full_price_tail: f32,
+    discount_entries: Option<Bounds>,
     rides: Vec<Ride>,
 }
 
@@ -186,6 +187,7 @@ impl Estimate {
             finish,
             walk: 1.,
             full_price_tail: 0.,
+            discount_entries: None,
             rides: Vec::new(),
         };
         // Discounted walking can beat a direct route even without links.
@@ -196,7 +198,18 @@ impl Estimate {
         // length. Bound that tail by the closest possible landing to the
         // goal. Ignore height so surfaces on other storeys remain eligible.
         let mut tail = f64::INFINITY;
+        let mut entries = Bounds { low: [f64::INFINITY; 3], high: [f64::NEG_INFINITY; 3] };
+        // The destination sets an edge's rate. Allow entry from one full
+        // jump (14 studs) or diagonal drop (6 cells of at most 2 studs).
+        let reach = 14_f64.max(6. * radius.clamp(1., 2.) * std::f64::consts::SQRT_2);
+        let mut extend = |bounds: Bounds, pad: f64| {
+            for i in [0, 2] {
+                entries.low[i] = entries.low[i].min(bounds.low[i] - pad);
+                entries.high[i] = entries.high[i].max(bounds.high[i] + pad);
+            }
+        };
         let mut include = |bounds: Bounds, pad: f64| {
+            extend(bounds, pad + reach);
             let gap = |i: usize| (bounds.low[i] - finish[i])
                 .max(finish[i] - bounds.high[i]).max(0.);
             tail = tail.min((gap(0).hypot(gap(2)) - pad).max(0.));
@@ -219,12 +232,17 @@ impl Estimate {
         if walk < 1. {
             // Even a fare above the cheapest floor can shorten this tail.
             for link in nav.links.iter().filter(|l| l.cost < 1.) {
+                let pickup = link.stops[0].pos;
+                extend(Bounds { low: pickup, high: pickup }, 0.);
                 tail = tail.min(f64::from(distance(link.stops[1].pos, finish)));
                 if link.both {
+                    let pickup = link.stops[1].pos;
+                    extend(Bounds { low: pickup, high: pickup }, 0.);
                     tail = tail.min(f64::from(distance(link.stops[0].pos, finish)));
                 }
             }
             result.full_price_tail = tail as f32;
+            result.discount_entries = Some(entries);
         }
         let rides = &mut result.rides;
         for link in &nav.links {
@@ -276,9 +294,15 @@ impl Estimate {
                 best = best.min(self.walk * distance(p, ride.from) + ride.remaining);
             }
         }
-        // Either there is no discounted edge left (direct), or the route
-        // must pay at least the final stretch from a discounted destination.
-        best.max(direct.min(self.full_price_tail))
+        // The full-price prefix and suffix are disjoint even when the
+        // route uses only one discount. A route with none costs at least
+        // the direct distance. Keep this constant time per search node.
+        if let Some(entries) = self.discount_entries {
+            let gap = |i: usize| (entries.low[i] - p[i]).max(p[i] - entries.high[i]).max(0.);
+            let prefix = gap(0).hypot(gap(2)) as f32;
+            best = best.max(direct.min(prefix + self.full_price_tail));
+        }
+        best
     }
 }
 
