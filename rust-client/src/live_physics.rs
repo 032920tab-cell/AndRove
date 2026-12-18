@@ -407,7 +407,17 @@ pub(crate) struct ContactPoint {
 }
 
 #[derive(Debug)]
+struct RelativeSpin {
+    relative: [f64;3],
+    support: [f64;3],
+    torque: f64,
+    reference: Option<usize>,
+}
+
+#[derive(Debug)]
 struct MotorGroup {
+    relative: Vec<RelativeSpin>,
+    initial_rate: Option<[f64;3]>,
     references: Vec<Option<usize>>,
     initial: Vec<crate::rust_host::frame_phases::local_physics::ReactionState>,
     tensors: Vec<[[f64;3];3]>,
@@ -957,6 +967,13 @@ impl LivePhysicsSimulator {
             self.orientation_rows.clear();
             if self.motor_elapsed == 0. {
                 self.reactions.clone_from(&group.initial);
+                if let Some(rate) = group.initial_rate { self.motor_rate = rate; }
+            }
+            for row in &group.relative {
+                use crate::rust_host::frame_phases::local_physics::OwnedCorrection;
+                self.orientation_rows.push(OwnedCorrection::relative_spin(
+                    &self.rotation, &group.inverse, row.relative, row.support, self.motor_elapsed,
+                    row.torque * seconds, row.reference.map(|k| (k, &self.reactions[k], &group.tensors[k]))));
             }
             for (d, reference) in group.orientations.iter().zip(&group.references) {
                 let row = match *reference {
@@ -1239,6 +1256,19 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
     let mut initial = Vec::new();
     let mut tensors = Vec::new();
     let mut slots = std::collections::HashMap::new();
+    let mut relative_rows = Vec::new();
+    let mut initial_rate = None;
+    let mut reference = |reaction: Option<(String, [[f64;3];3])>, support| {
+        let Some((id, tensor)) = reaction else { return Ok(None) };
+        if id.is_empty() || !(0..3).all(|i| tensor[i][i] > 0.) { return Err(invalid()); }
+        let inv = inverse_wedge_tensor(tensor, 1.).map_err(|_| invalid())?;
+        let k = *slots.entry(id).or_insert_with(|| {
+            tensors.push(inv);
+            initial.push(crate::rust_host::frame_phases::local_physics::ReactionState::new(support));
+            initial.len()-1
+        });
+        Ok(Some(k))
+    };
     for row in rows {
         let command = <SpinRow as serde::Deserialize>::deserialize(row).map_err(|_| invalid())?;
         let valid_speed = |v: [f64; 3]| v.iter().all(|x| x.abs() <= 1e6);
@@ -1249,19 +1279,18 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
                     || !crate::physics_sender::validate_rotation(goal)
                     || gain.is_some_and(|v| v <= 0.) || speed_cap.is_some_and(|v| v < 0.)
                     || torque.is_some_and(|v| v <= 0.) { return Err(invalid()); }
-                references.push(if let Some((id, tensor)) = reaction {
-                    if id.is_empty() || !(0..3).all(|i| tensor[i][i] > 0.) { return Err(invalid()); }
-                    let inv = inverse_wedge_tensor(tensor, 1.).map_err(|_| invalid())?;
-                    let k = *slots.entry(id).or_insert_with(|| {
-                        tensors.push(inv);
-                        initial.push(crate::rust_host::frame_phases::local_physics::ReactionState::new(support));
-                        initial.len()-1
-                    });
-                    Some(k)
-                } else { None });
+                references.push(reference(reaction, support)?);
                 orientations.push(crate::rust_host::frame_phases::local_physics::OwnedOrientation::new(
                     offset, attachment, goal, support, kind, look, gain.unwrap_or(f64::INFINITY),
                     speed_cap.unwrap_or(f64::INFINITY), torque.unwrap_or(f64::INFINITY)));
+                continue;
+            }
+            SpinRow::Relative { relative, support, torque, reaction, initial, resolved } => {
+                if ![relative, support, initial, resolved].into_iter().all(valid_speed)
+                    || torque.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                initial_rate.get_or_insert(initial);
+                relative_rows.push(RelativeSpin { relative, support, torque: torque.unwrap_or(f64::INFINITY),
+                    reference: reference(reaction, support)? });
                 continue;
             }
             SpinRow::Constraint(target, cap) => {
@@ -1280,7 +1309,8 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
         drives.push(AngularDrive { target, gain, limits: limits.map(|v| v.unwrap_or(f64::INFINITY)),
             inverse_moments: [0.; 3] });
     }
-    Ok(Some(Arc::new(MotorGroup { inverse, drives, orientations, references, initial, tensors })))
+    Ok(Some(Arc::new(MotorGroup { inverse, drives, orientations, references, initial, tensors,
+        relative: relative_rows, initial_rate })))
 }
 
 fn motor_cost(intent: &serde_json::Value) -> Result<Option<[[f64; 3]; 3]>, LivePhysicsError> {

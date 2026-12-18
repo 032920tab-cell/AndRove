@@ -80,18 +80,7 @@ impl Target {
 
 impl Drive {
     pub(super) fn prediction_row(&self, ctx: &world::WorldRef) -> Option<SpinRow> {
-        let mut reaction = None;
-        if let Some(part) = self.frame.reaction_part() {
-            let anchored = |id: &str| read_bool(ctx, id, "Anchored") == Some(true);
-            if !anchored(part) {
-                let members = geometry::mass_assembly_members(ctx, part).ok()?;
-                if !members.iter().any(|member| anchored(member)) {
-                    let root = geometry::mass_assembly_root(ctx, &members, part).ok()?;
-                    let tensor = geometry::assembly_inertia::component(ctx, part, &members, &root).ok()?.1.tensor;
-                    reaction = Some((root, tensor));
-                }
-            }
-        }
+        let reaction = self.frame.prediction_reaction(ctx)?;
         let goal = if self.frame.has_reference() { self.frame.basis(&IDENTITY_ROT) } else { self.goal };
         let finite = |v: f64| v.is_finite().then_some(v);
         Some(SpinRow::Align {
@@ -350,6 +339,23 @@ pub(crate) struct OwnedCorrection {
 }
 
 impl OwnedCorrection {
+    pub(crate) fn relative_spin(rot: &[f64;9], inverse: &[[f64;3];3], relative: [f64;3],
+        support: [f64;3], elapsed: f64, cap: f64,
+        reaction: Option<(usize, &ReactionState, &[[f64;3];3])>) -> Self {
+        let spin = physics_angular::spin_response;
+        let (turn, support) = match reaction {
+            Some((_, body, _)) => (body.turn, [0.;3]),
+            None => (spin_rotation(IDENTITY_ROT, support, elapsed, len3(support)), support),
+        };
+        let target = Target::All(mul_mat_vec(&turn, relative));
+        let matrix = target.response_with(|v| {
+            let own = spin(rot, ([0.;3],Some(inverse)), v);
+            reaction.map_or(own, |(_, body, other)|
+                add3(own, spin(&body.turn, ([0.;3],Some(other)), v)))
+        }, |_| unreachable!(), true);
+        Self { target, matrix, cap, support, reaction: reaction.map(|r| r.0) }
+    }
+
     pub(super) fn project(&self, speed: [f64;3], previous: [f64;3], relaxation: f64) -> [f64;3] {
         let delta = self.target.correction(sub3(speed,self.support));
         let impulse = geometry::assembly_inertia::multiply(self.matrix,delta);

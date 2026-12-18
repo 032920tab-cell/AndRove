@@ -9206,6 +9206,8 @@ pub(crate) enum SpinRow {
         reaction: Option<(String, [[f64; 3]; 3])>,
         kind: i64, look: Option<[f64; 3]>, gain: Option<f64>, speed_cap: Option<f64>, torque: Option<f64> },
     Constraint([f64; 3], Option<f64>),
+    Relative { relative: [f64;3], support: [f64;3], torque: Option<f64>,
+        reaction: Option<(String, [[f64;3];3])>, initial: [f64;3], resolved: [f64;3] },
     Speed { speed: [f64; 3], gain: f64, limits: [Option<f64>; 3] },
     Gyro { rotation: [f64; 9], gain: f64, damping: f64, limits: [Option<f64>; 3] },
 }
@@ -9227,8 +9229,7 @@ pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str, 
     let limits = |v: [f64; 3]| v.map(|x| x.is_finite().then_some(x.max(0.)));
     Some(match spec {
         MoverSpec::AlignOrientation(d) => d.prediction_row(ctx),
-        MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &part, &rot)
-            .map(|(omega, max)| SpinRow::Constraint(omega, max.is_finite().then_some(max))),
+        MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &part, &rot),
         MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } =>
             Some(SpinRow::Speed { speed: ang_vel, gain: p, limits: limits(max_torque) }),
         MoverSpec::BodyGyro { target_rot, max_torque, p, d } =>

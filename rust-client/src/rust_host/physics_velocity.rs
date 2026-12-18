@@ -33,28 +33,29 @@ fn reaction_tensor(ctx: &world::WorldRef, part: &str, members: &[String]) -> Opt
 }
 
 impl Drive {
-    pub(super) fn predicted_spin(&self, ctx: &world::WorldRef, driven: &str, rot: &[f64; 9]) -> Option<([f64; 3], f64)> {
+    pub(super) fn predicted_spin(&self, ctx: &world::WorldRef, driven: &str, rot: &[f64; 9]) -> Option<SpinRow> {
         let Limit::Magnitude(max) = self.limit else { return None };
-        let mut target = add3(mul_mat_vec(&self.frame.basis(rot), self.target), self.frame.support_velocity());
-        if let Some(part) = self.frame.reaction_part() {
-            let anchored = |id: &str| read_bool(ctx, id, "Anchored") == Some(true);
-            if !anchored(part) {
-                let other = geometry::mass_assembly_members(ctx, part).ok()?;
-                if !other.iter().any(|member| anchored(member)) {
-                    use geometry::assembly_inertia::{multiply, solve};
-                    let own = geometry::mass_assembly_members(ctx, driven).ok()?;
-                    let a = reaction_tensor(ctx, driven, &own)?;
-                    let b = reaction_tensor(ctx, part, &other)?;
-                    let initial = read_vec3_prop(ctx, driven, "AssemblyAngularVelocity")?;
-                    // Equal and opposite impulses conserve angular momentum.
-                    // (Ia + Ib) wa' = Ia wa + Ib (wb + requested relative spin).
-                    // The existing motor cost caps Ia (wa' - wa), not the sum.
-                    let total = std::array::from_fn(|i| add3(a[i], b[i]));
-                    target = solve(total, add3(multiply(a, initial), multiply(b, target))).ok()?;
-                }
-            }
+        let torque = max.is_finite().then_some(max);
+        let relative = mul_mat_vec(&self.frame.basis(rot), self.target);
+        let support = self.frame.support_velocity();
+        let target = add3(relative, support);
+        if !target.iter().all(|v| v.abs() <= 1e6) { return None; }
+        let reaction = self.frame.prediction_reaction(ctx)?;
+        if reaction.is_none() && cross3(relative, support) == [0.;3] {
+            return Some(SpinRow::Constraint(target, torque));
         }
-        target.iter().all(|v| v.is_finite() && v.abs() <= 1e6).then_some((target, max))
+        let initial = read_vec3_prop(ctx, driven, "AssemblyAngularVelocity").unwrap_or_default();
+        // Keep the initial absolute target for consumers without group support.
+        let resolved = if let Some((_, b)) = &reaction {
+            use geometry::assembly_inertia::{multiply, solve};
+            let own = geometry::mass_assembly_members(ctx, driven).ok()?;
+            let a = reaction_tensor(ctx, driven, &own)?;
+            let total = std::array::from_fn(|i| add3(a[i], b[i]));
+            solve(total, add3(multiply(a, initial), multiply(*b, target))).ok()?
+        } else { target };
+        resolved.iter().all(|v| v.abs() <= 1e6).then_some(SpinRow::Relative {
+            relative, support, torque, reaction, initial, resolved,
+        })
     }
 
     fn motion_target(&self, basis: [f64; 9], mass: impl FnOnce() -> Option<f64>)
@@ -109,6 +110,16 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    pub(super) fn prediction_reaction(&self, ctx: &world::WorldRef) -> Option<Option<(String, [[f64;3];3])>> {
+        let Some(part) = self.reaction_part() else { return Some(None) };
+        let anchored = |id: &str| read_bool(ctx, id, "Anchored") == Some(true);
+        if anchored(part) { return Some(None); }
+        let members = geometry::mass_assembly_members(ctx, part).ok()?;
+        if members.iter().any(|member| anchored(member)) { return Some(None); }
+        let root = geometry::mass_assembly_root(ctx, &members, part).ok()?;
+        let tensor = geometry::assembly_inertia::component(ctx, part, &members, &root).ok()?.1.tensor;
+        Some(Some((root, tensor)))
+    }
     pub(super) fn simple(local: bool) -> Self {
         Self {
             axes: IDENTITY_ROT,

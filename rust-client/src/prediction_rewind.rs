@@ -1284,6 +1284,49 @@ mod tests {
     }
 
     #[test]
+    fn relative_motor_spin_turns_with_support_and_replays() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        sim.motor_spin = Some([6.,2.,0.]);
+        sim.motor_group = super::super::motor_group(&serde_json::json!({
+            "motor_spin":[6.,2.,0.],"motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[{"relative":[6.,0.,0.],"support":[0.,2.,0.],"torque":null,
+                "initial":[0.,0.,0.],"resolved":[6.,2.,0.],"reaction":null}]
+        })).unwrap();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        let mut center = sim.state.center;
+        center[2] += 3.;
+        let pose = ServerPose { step: Some(112), center, velocity: sim.state.velocity, rotation: Some(sim.rotation) };
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let angle = 2_f64 * 23. / 240.;
+        let before = sim.motor_rate;
+        assert!((before[0]-6.*angle.cos()).abs()<1e-7,"{before:?}");
+        assert!((before[1]-2.).abs()<1e-7);
+        assert!((before[2]+6.*angle.sin()).abs()<1e-7);
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,12);
+        assert_eq!(sim.motor_rate,before);
+    }
+
+    #[test]
+    fn relative_motor_spin_caps_each_impulse_and_preserves_momentum() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.motor_group = super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,14./3.,0.],"motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[{"relative":[0.,6.,0.],"support":[0.,2.,0.],"torque":24.,
+                "initial":[0.,-2.,0.],"resolved":[0.,14./3.,0.],
+                "reaction":["support",[[2.,0.,0.],[0.,2.,0.],[0.,0.,2.]]]}]
+        })).unwrap();
+        for step in 1..=80 {
+            sim.advance_motor([0.;3],1./240.);
+            let rate=sim.motor_rate[1];
+            assert!((rate-(-2.+step as f64*0.1).min(14./3.)).abs()<1e-7,"{step}: {rate}");
+            assert!((rate+2.*sim.reactions[0].rate[1]-2.).abs()<1e-7);
+        }
+    }
+
+    #[test]
     fn orientation_prediction_shares_reaction_torque_and_rewinds_both_bodies() {
         let mut sim = test_simulator([0.,100.,0.]);
         let mut rewind = Rewind::default();

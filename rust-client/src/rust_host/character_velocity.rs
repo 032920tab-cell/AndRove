@@ -585,7 +585,11 @@ fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCo
         SpinRow::Constraint(target, cap) => (target, cap),
         _ => {
             if group.is_empty() { group.push(first); }
-            ([0.; 3], None)
+            let target = match group[0] {
+                SpinRow::Relative { resolved, .. } => resolved,
+                _ => [0.;3],
+            };
+            (target, None)
         }
     };
     let scale = if group.is_empty() { cap } else { Some(1.) };

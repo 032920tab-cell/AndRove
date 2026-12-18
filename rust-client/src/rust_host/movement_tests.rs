@@ -198,7 +198,12 @@ fn free_reaction_spin_shares_momentum_and_preserves_torque_budget() {
         let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
         assert!((last["motor_spin"][1].as_f64().unwrap()-speed).abs()<1e-5,"{edit}: {last}");
         if edit.starts_with("other.Size") {
-            assert!((last["motor_cost"][1][1].as_f64().unwrap()-2./3.).abs()<1e-5);
+            let row=&last["motor_group"][0];
+            assert_eq!(row["relative"],json!([0.,6.,0.]));
+            assert_eq!(row["initial"],json!([0.,-2.,0.]));
+            let torque=row["torque"].as_f64().unwrap();
+            assert!((last["motor_cost"][1][1].as_f64().unwrap()/torque-2./3.).abs()<1e-5);
+            assert!((row["reaction"][1][1][1].as_f64().unwrap()/torque-4./3.).abs()<1e-5);
         }
     }
 }
