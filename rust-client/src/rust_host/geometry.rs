@@ -982,24 +982,58 @@ pub(crate) struct FloorGrid {
 }
 
 impl FloorGrid {
-    pub(crate) fn read(data: &Json, range: std::ops::Range<usize>) -> Option<Self> {
+    pub(crate) fn read(data: &Json, range: std::ops::Range<usize>, window: Option<([f64;3],f64)>) -> Option<Self> {
         let g = snapshot_grid(data).ok()?;
+        let ranges = walk_ranges(&g, window);
+        let shape = ranges.each_ref().map(|axis| axis.len());
+        if shape.contains(&0) { return None; }
+        let origin = [0,1,2].map(|i| g.origin[i] + ranges[i].start as f64 * g.cell_size[i]);
         let code = |raw: &Json| material_value(raw).ok().and_then(|n| u16::try_from(n).ok());
         let common = data.get("material").and_then(code).unwrap_or(256);
-        let codes = match g.materials {
-            Some(values) => values.iter().map(|v| code(v).unwrap_or(common)).collect(),
-            None if common != 256 => vec![common],
-            None => return None,
-        };
-        Some(Self { range, origin:g.origin, pitch:g.cell_size, shape:g.shape, codes })
+        // Keep a single code until a second solid material actually occurs.
+        // Empty and liquid cells never supply a floor contact.
+        let mut codes = Vec::new();
+        let mut first = None;
+        if let Some(values) = g.materials {
+            let [xs,ys,zs] = ranges;
+            let count = shape.iter().product();
+            for (x_offset,x) in xs.enumerate() {
+                for (y_offset,y) in ys.clone().enumerate() {
+                    let src = (x*g.shape[1]+y)*g.shape[2];
+                    let dst = (x_offset*shape[1]+y_offset)*shape[2];
+                    for (z_offset,z) in zs.clone().enumerate() {
+                        if g.occupancy[src+z].as_bool() != Some(true) { continue; }
+                        let mat = code(&values[src+z]).unwrap_or(common);
+                        if matches!(i32::from(mat), terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER) {
+                            continue;
+                        }
+                        let base = *first.get_or_insert(mat);
+                        if mat != base {
+                            if codes.is_empty() { codes.resize(count, base); }
+                            codes[dst+z_offset] = mat;
+                        }
+                    }
+                }
+            }
+        }
+        if codes.is_empty() {
+            let base = first.unwrap_or(common);
+            if base == 256 { return None; }
+            codes = vec![base];
+        }
+        Some(Self { range, origin, pitch:g.cell_size, shape, codes })
     }
 
-    pub(crate) fn at(&self, point: [f64;3]) -> u16 {
+    pub(crate) fn at(&self, point: [f64;3], lo: [f64;3], hi: [f64;3]) -> u16 {
         if self.codes.len() == 1 { return self.codes[0]; }
         let [x,y,z] = [0,1,2].map(|i| {
-            let cell = (point[i]-self.origin[i])/self.pitch[i];
-            // A top face belongs to the solid just below the contact.
-            let index = if i == 1 { cell.round()-1. } else { cell.floor() };
+            // An inclusive edge hit must stay inside the supporting run.
+            // Use its top cell even if the controller snapped to the face.
+            let coord = |value: f64| (value-self.origin[i])/self.pitch[i];
+            let last = coord(hi[i]).round()-1.;
+            let index = if i == 1 { last } else {
+                coord(point[i]).floor().max(coord(lo[i]).round()).min(last)
+            };
             (index as usize).min(self.shape[i]-1)
         });
         self.codes[(x*self.shape[1]+y)*self.shape[2]+z]
@@ -1013,15 +1047,19 @@ pub(crate) fn terrain_walk_grid(
     collect_terrain_grid(data, limit, window, |mat| Some(mat == terrain_voxels::MATERIAL_WATER), emit)
 }
 
+fn walk_ranges(grid: &SnapshotGrid<'_>, window: Option<([f64;3],f64)>) -> [std::ops::Range<usize>;3] {
+    query_ranges(grid, window.map(|(p,r)| WorldAabb {
+        low:p.map(|x| x-r), high:p.map(|x| x+r),
+    }))
+}
+
 fn collect_terrain_grid<T: Copy + Ord>(
     data: &Json, limit: usize, window: Option<([f64;3],f64)>,
     group: impl Fn(i32) -> Option<T>, emit: impl FnMut([f64;3], [f64;3], T),
 ) -> bool {
     if data["kind"] != "voxel_grid" { return false; }
     let Ok(grid) = snapshot_grid(data) else { return false };
-    let ranges = query_ranges(&grid,window.map(|(p,r)| WorldAabb {
-        low:p.map(|x| x-r), high:p.map(|x| x+r),
-    }));
+    let ranges = walk_ranges(&grid, window);
     let SnapshotGrid { origin, cell_size, shape, occupancy, materials } = grid;
     let common = data.get("material").and_then(|v| material_value(v).ok()).unwrap_or(256);
     super::terrain_runs::collect_grid(ranges, origin, cell_size,

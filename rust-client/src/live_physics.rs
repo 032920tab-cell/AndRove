@@ -3342,7 +3342,7 @@ fn received_surfaces_near(
                             let code = surface_material(&data["material"]);
                             for i in start..surfaces.len() { record_material(materials, i, code); }
                         } else if surfaces.len() > start {
-                            if let Some(grid) = crate::rust_host::geometry::FloorGrid::read(data,start..surfaces.len()) {
+                            if let Some(grid) = crate::rust_host::geometry::FloorGrid::read(data,start..surfaces.len(),window) {
                                 memo.floor_grids.push(grid);
                             }
                         }
@@ -5693,7 +5693,9 @@ impl LocalPrediction {
                 let floor = sim.motion.floor?;
                 let index = floor.collider as usize;
                 if let Some(grid) = sim.surfaces.floor_grids.iter().find(|g| g.range.contains(&index)) {
-                    return Some(grid.at(floor.support_point(sim.state.center,sim.dimensions().root_half)));
+                    let support = sim.surfaces.collider(floor.collider);
+                    let point = floor.support_point(sim.state.center,sim.dimensions().root_half);
+                    return Some(grid.at(point, support.minimum, support.maximum));
                 }
                 self.collider_memo.floor_materials.get(index).copied()
             }).filter(|&code| crate::rust_host::enums::catalog_name("Material", code.into()).is_some())

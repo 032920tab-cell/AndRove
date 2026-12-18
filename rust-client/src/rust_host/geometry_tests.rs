@@ -14,6 +14,32 @@ fn identity() -> CFrameValue {
 }
 
 #[test]
+fn floor_grid_clips_material_storage_and_looks_inside_support_edges() {
+    let mut data = json!({"kind":"voxel_grid","dimensions":[8,3,6],
+        "origin":[-8,-3,-6],"cell_size":[2,1,2],
+        "occupancy":vec![true;144],"materials":vec![256;144]});
+    let window = Some(([1.,-1.5,1.],1.1));
+    let read = |data: &serde_json::Value| super::FloorGrid::read(data,0..2,window);
+    assert!(read(&data).is_none());
+    data["materials"] = json!(vec![848;144]);
+    let slot = |x:usize,y:usize,z:usize| (x*3+y)*6+z;
+    data["materials"][slot(0,0,0)] = json!(896); // outside window
+    data["materials"][slot(5,1,3)] = json!(2048);
+    data["occupancy"][slot(4,1,4)] = json!(false);
+    data["materials"][slot(4,1,4)] = json!(512);
+    assert_eq!(read(&data).unwrap().codes.len(),1);
+    data["materials"][slot(4,1,3)] = json!(1280);
+    let grid = read(&data).unwrap();
+    assert_eq!(grid.shape,[3,3,3]);
+    assert_eq!(grid.codes.len(),27);
+    let lo = [-2.,-2.,0.];
+    let hi = [2.,-1.,2.];
+    assert_eq!(grid.at([2.,-1.,1.],lo,hi),1280);
+    assert_eq!(grid.at([1.,-1.,2.],lo,hi),1280);
+    assert_eq!(grid.at([-1.,-1.,1.],lo,hi),848);
+}
+
+#[test]
 fn part_shape_follows_received_spelling_changes() {
     let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
         {"id":"p","class_name":"Part","name":"P","properties":{"Shape":1}}
