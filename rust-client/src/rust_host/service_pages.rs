@@ -142,17 +142,20 @@ struct FriendList {
 fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64, fallback: Option<&Vec<Json>>) -> mlua::Result<FriendList> {
     // Project each chunk before releasing it. Do not retain private fields
     // or duplicate the entire host list while resolving missing profiles.
-    let mut rows = Vec::new();
+    let mut rows: Vec<(i64, Option<Json>)> = Vec::new();
+    let mut positions = HashMap::new();
     let mut collect = |row: &Json| {
         if let Some(uid) = friend_id(row).filter(|&uid| uid != id) {
-            let name = row.get("Username").or_else(|| row.get("name"))
-                .and_then(Json::as_str).filter(|s| !s.is_empty());
-            let direct = name.map(|name| {
-                let display = row.get("DisplayName").or_else(|| row.get("displayName")).or_else(|| row.get("display_name"))
-                    .and_then(Json::as_str).filter(|s| !s.is_empty()).unwrap_or(name);
-                json!({"Id":uid,"Username":name,"DisplayName":display})
+            // A later page can supply a profile for an earlier ID-only row.
+            let index = *positions.entry(uid).or_insert_with(|| {
+                rows.push((uid, None));
+                rows.len() - 1
             });
-            rows.push((uid, direct));
+            if rows[index].1.is_none() {
+                rows[index].1 = client_data::profile_fields(row, uid).map(|(name, display, _)| {
+                    json!({"Id":uid,"Username":name,"DisplayName":display})
+                });
+            }
         }
         Ok(true)
     };
@@ -172,17 +175,7 @@ fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64, fallback: Opti
     if !known {
         for row in fallback.into_iter().flatten() { collect(row)?; }
     }
-    let mut direct = HashMap::new();
-    for (uid, item) in &mut rows {
-        if let Some(profile) = item.take() {
-            direct.entry(*uid).or_insert(profile);
-        }
-    }
-    let mut seen = HashSet::new();
-    rows.retain_mut(|(uid, item)| {
-        *item = direct.remove(uid);
-        seen.insert(*uid)
-    });
+    drop(positions);
     let ids = rows.iter().filter_map(|(uid, item)| item.is_none().then_some(*uid));
     let (profiles, missing) = client_data::resolve_profiles(lua, ctx, ids, Some(players));
     Ok(FriendList { known, rows, profiles, missing })

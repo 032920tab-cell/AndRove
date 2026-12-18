@@ -3440,6 +3440,29 @@ fn thumbnail_variants_and_readiness_follow_host_updates() {
 }
 
 #[test]
+fn friend_pages_validate_inline_profiles_and_preserve_first_position() {
+    let mut initial = snapshot();
+    initial["client_api"]["friendPages"] = json!({"4":[
+        7, {"id":8,"username":"Blue","display_name":"Sky","Private":true},
+        {"Id":7,"Username":"Gold","name":"Gold"},
+        {"Id":9,"Username":"Wrong","username":"Other"},
+        {"Id":10,"Username":"Red","DisplayName":"A","displayName":"B"},
+        {"Id":11,"name":"a".repeat(65)},
+        {"Id":12,"name":"Green","displayName":"a".repeat(257)}
+    ]});
+    initial["client_api"]["userInfo"] = json!({"9":{"Username":"Resolved"}});
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local page=game.Players:GetFriendsAsync(4):GetCurrentPage()
+        assert(#page==3,tostring(#page))
+        assert(page[1].Id==7 and page[1].Username=="Gold")
+        assert(page[2].Id==8 and page[2].Username=="Blue")
+        assert(page[2].DisplayName=="Sky" and page[2].Private==nil)
+        assert(page[3].Id==9 and page[3].Username=="Resolved")
+    "#);
+}
+
+#[test]
 fn friend_ids_resolve_public_profiles_without_crossing_players() {
     let mut initial = snapshot();
     initial["friends"] = json!([77, 88, 77, 99, 4, -1, 101]);
