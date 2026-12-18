@@ -111,14 +111,20 @@ pub(super) fn crossings(
         else { return };
     let observe = sensors.is_some();
     if !mc.recipients().any(|i| bodies[i].can_collide || (observe && bodies[i].can_touch)) { return; }
-    let (p, r, v, ..) = eval_endpoint(&mc.ep0, bodies);
-    let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    let (p, r, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
     let axis = normalize3(col0(&r));
-    let rate = dot3(sub3(u, v), axis);
+    let initial = dot3(sub3(u, v), axis);
     let station = dot3(sub3(q, p), axis);
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
-    if rate == 0. || station < lo || station > hi || hi == lo { return; }
-    let mut time = ((if rate > 0. { hi } else { lo }) - station) / rate;
+    if station < lo || station > hi || hi == lo { return; }
+    let driven_rate = |h| drive_limits(&mc.kind, station, h).map_or(initial, |drive| {
+        initial + drive.applied_change(initial, ma + mb)
+    });
+    let rate = driven_rate(dt);
+    if rate == 0. { return; }
+    let travel = (if rate > 0. { hi } else { lo }) - station;
+    let mut time = travel / rate;
     if time >= dt { return; }
     // Include both the unconstrained sweep and possible rebound travel.
     // A free pair can also collide with its other end, so only cull
@@ -127,13 +133,29 @@ pub(super) fn crossings(
     if let [Some(i), None] | [None, Some(i)] = ends {
         let body = &bodies[i];
         let extent = len3(body.collision_half()) + len3(sub3(body.center(), body.pos));
+        let change = if ends[0].is_some() { initial - rate } else { rate - initial };
+        let driven = add3(body.lin_vel, scale3(axis, change));
         let area = Aabb3::from_center_extents(body.center(), [extent; 3])
-            .swept(scale3(body.lin_vel, dt))
-            .swept(scale3(axis, -dot3(body.lin_vel, axis) * dt * (1. + restitution)));
+            .swept(scale3(driven, dt))
+            .swept(scale3(axis, -dot3(driven, axis) * dt * (1. + restitution)));
         if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, area,
             |bounds| area.overlaps(bounds, TOUCH_MARGIN)) { return; }
     }
-    let mut speed = rate.abs();
+    // A shorter step also shortens the acceleration and impulse budgets.
+    // Find the time at which the actual drive first covers the distance.
+    if time > 0. && rate != initial && driven_rate(time) != rate {
+        let (mut left, mut right) = (0., dt);
+        for _ in 0..32 {
+            let mid = (left + right) * 0.5;
+            if driven_rate(mid) * mid * rate.signum() >= travel.abs() {
+                right = mid;
+            } else {
+                left = mid;
+            }
+        }
+        time = right;
+    }
+    let mut speed = if time > 0. { driven_rate(time).abs() } else { rate.abs() };
     while time < dt && times.len() < cap {
         if time > 0. { times.push(time); }
         if speed <= BOUNCE_VELOCITY_THRESHOLD || restitution == 0. { break; }
@@ -281,6 +303,11 @@ pub(super) struct Drive {
 }
 
 impl Drive {
+    pub(super) fn applied_change(&self, speed: f64, inverse_mass: f64) -> f64 {
+        let cap = self.max_impulse * inverse_mass;
+        self.change(speed).clamp(-cap, cap)
+    }
+
     pub(super) fn change(&self, speed: f64) -> f64 {
         // Resolve an existing impact before any motor command, even a
         // zero-speed brake. Separating motion can still be braked to rest.

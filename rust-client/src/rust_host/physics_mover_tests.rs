@@ -2733,6 +2733,43 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn powered_slider_cannot_push_a_post_outside_its_travel() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size=v(.25,.25,.25)
+        q.CanCollide=true
+        local post=body(0)
+        post.Size=v(.25,4,.25)
+        post.CanCollide=true
+        for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.Attachment0,j.Attachment1=a,b
+            j.LimitsEnabled,j.Restitution=true,0
+            j.LowerLimit,j.UpperLimit=-2,2
+            j.MotorMaxForce,j.ServoMaxForce=1e7,1e7
+            j.MotorMaxAcceleration,j.Speed=1e6,120
+            for _,mode in {Enum.ActuatorType.Motor,Enum.ActuatorType.Servo} do
+                j.ActuatorType=mode
+                for _,sign in {-1,1} do
+                    j.MotorMaxAcceleration=if sign<0 then 6000 else 1e6
+                    j.Velocity,j.TargetPosition=120*sign,8*sign
+                    q.Position=p.Position+v(sign,0,0)
+                    q.AssemblyLinearVelocity=Vector3.zero
+                    post.Position=p.Position+v(2.4*sign,0,0)
+                    post.AssemblyLinearVelocity=Vector3.zero
+                    step()
+                    near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post")
+                    near(q.Position,p.Position+v(2*sign,0,0),"powered travel")
+                    near(q.AssemblyLinearVelocity,Vector3.zero,"at stop")
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn isolated_rail_rebounds_do_not_substep_distant_bodies() {
     run(r#"
         workspace.Gravity=72

@@ -7324,8 +7324,7 @@ fn apply_constraint_actuators(
                 }
                 return;
             }
-            let limit_dv = drive.max_impulse * inv_sum;
-            let applied_dv = drive.change(vs).clamp(-limit_dv, limit_dv);
+            let applied_dv = drive.applied_change(vs, inv_sum);
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = sub3(
                     assemblies[asm_idx].lin_vel,
