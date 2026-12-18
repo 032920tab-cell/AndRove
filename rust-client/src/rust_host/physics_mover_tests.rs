@@ -2733,6 +2733,37 @@ fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
 }
 
 #[test]
+fn edge_hinge_rebounds_around_the_pin_with_tangential_velocity() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size=v(6,.25,4)
+        b.Position=v(0,0,-2)
+        local j=Instance.new("HingeConstraint",workspace)
+        j.LimitsEnabled,j.Restitution=true,.5
+        j.LowerAngle,j.UpperAngle=-175,175
+        for _,rev in {false,true} do
+            j.Attachment0,j.Attachment1=if rev then b else a,if rev then a else b
+            for _,sign in {-1,1} do
+                local function pose(angle)
+                    return p.CFrame*CFrame.Angles(math.rad(angle*sign),0,0)*CFrame.new(0,0,2)
+                end
+                q.CFrame=pose(170)
+                local spin=v(math.rad(1200*sign),0,0)
+                q.AssemblyAngularVelocity=spin
+                q.AssemblyLinearVelocity=spin:Cross(q.Position-p.Position)
+                step()
+                local target=pose(167.5)
+                near(q.Position,target.Position,"door swing")
+                near(b.WorldPosition,a.WorldPosition,"pin")
+                near(q.AssemblyAngularVelocity,spin*-.5,"rebound")
+                near(q.AssemblyLinearVelocity,(spin*-.5):Cross(target.Position-p.Position),"tangent")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn socket_swing_keeps_residual_angle_through_multiple_cone_hits() {
     run(r#"
         p.Anchored=true
