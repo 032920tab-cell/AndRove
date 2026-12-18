@@ -148,11 +148,26 @@ impl ServerPose {
     }
 }
 
+type Mover = Option<([f64; 3], crate::humanoid_motion::MoverAxes)>;
+
+fn current_mover(simulator: &LivePhysicsSimulator) -> Mover {
+    simulator.mover_velocity.map(|v| (v, simulator.mover_axes))
+}
+
+fn restore_mover(simulator: &mut LivePhysicsSimulator, mover: Mover) {
+    // A rewind restores the command, not a new velocity write. Leave the
+    // corrected body's unconstrained components and launch drift intact.
+    simulator.mover_velocity = mover.map(|(v, _)| v);
+    simulator.mover_axes = mover.map(|(_, axes)| axes).unwrap_or_default();
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rewind {
     step: Option<u32>,
     inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
+    // Sparse change points on simulation steps, independent of input restamping.
+    movers: VecDeque<(u32, Mover)>,
     /// Ground height and position of the server's last grounded pose.
     floor: Option<(f64, [f64; 2])>,
     /// A matching local collider supplies its own edges, slopes and holes.
@@ -322,6 +337,23 @@ impl Rewind {
         }
     }
 
+    fn mover_at(&self, step: u32) -> Mover {
+        self.movers.iter().rev().find(|(at, _)| ahead(step, *at) >= 0)
+            .and_then(|(_, mover)| *mover)
+    }
+
+    fn clear_history(&mut self) {
+        self.history.clear();
+        self.movers.clear();
+    }
+
+    fn record_mover(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
+        let live = current_mover(simulator);
+        if self.movers.back().and_then(|(_, mover)| *mover) != live {
+            self.movers.push_back((step, live));
+        }
+    }
+
     fn push_history(&mut self, predicted: Predicted) {
         self.history.push_back(predicted);
         while self.history.len() > HISTORY_STEPS {
@@ -329,6 +361,9 @@ impl Rewind {
         }
         // Inputs before the oldest kept step are needed only for that step.
         if let Some(oldest) = self.history.front().map(|p| p.step) {
+            while self.movers.len() > 1 && ahead(oldest, self.movers[1].0) >= 0 {
+                self.movers.pop_front();
+            }
             while self.inputs.len() > 1 && ahead(oldest, self.inputs[1].step) >= 0 {
                 self.inputs.pop_front();
             }
@@ -546,7 +581,7 @@ impl Rewind {
             let rotation = simulator.rotation;
             self.adopt(simulator, &pose, false, rotation);
             on_teleport(pose.center, simulator);
-            self.history.clear();
+            self.clear_history();
             self.floor = None;
             self.mapped_floor = false;
             self.block = None;
@@ -600,7 +635,7 @@ impl Rewind {
                 if jumped {
                     on_teleport(pose.center, simulator);
                 }
-                self.history.clear();
+                self.clear_history();
                 self.step = Some(server_step);
                 self.push_history(self.snapshot(server_step, simulator));
                 self.hard_resets += 1;
@@ -736,7 +771,8 @@ impl Rewind {
         // so replay adds steering exactly once. Never create launch drift
         // on a normal jump or carry it through a landing or teleport.
         if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.launch_drift != [0.; 2]
-            && error <= SMOOTH_LIMIT && simulator.mover_velocity.is_none() && !simulator.free_motion
+            && error <= SMOOTH_LIMIT && self.mover_at(step_at).is_none_or(|(_, axes)| axes.vertical_free())
+            && !simulator.free_motion
         {
             simulator.launch_drift = [0, 2].map(|axis| {
                 let old = f64::from(at_step.launch_drift[axis / 2]);
@@ -751,17 +787,33 @@ impl Rewind {
         }
         if confirmed_teleport {
             on_teleport(pose.center, simulator);
-            self.history.clear();
+            self.clear_history();
+            self.record_mover(step_at, simulator);
         } else {
             self.history.truncate(index);
         }
         self.push_history(self.snapshot(step_at, simulator));
+        let live = current_mover(simulator);
+        let mut change = self.movers.partition_point(|(at, _)| ahead(step_at, *at) >= 0);
+        if !confirmed_teleport {
+            restore_mover(simulator, self.mover_at(step_at));
+        }
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
-            self.simulate(simulator, step)?;
+            if let Some(&(at, mover)) = self.movers.get(change) {
+                if at == step {
+                    restore_mover(simulator, mover);
+                    change += 1;
+                }
+            }
+            if let Err(error) = self.simulate(simulator, step) {
+                restore_mover(simulator, live);
+                return Err(error);
+            }
             self.replayed_steps += 1;
         }
+        restore_mover(simulator, live);
         self.correct_view(before, simulator.state.center);
         Ok(())
     }
@@ -855,11 +907,14 @@ impl Rewind {
             let skip = target.wrapping_sub(MAX_CATCH_UP);
             self.skipped_steps += u64::from(skip.wrapping_sub(current));
             current = skip;
-            self.history.clear();
+            self.clear_history();
             self.push_history(self.snapshot(current, simulator));
         }
         let mut stepped = 0;
         self.jumped = false;
+        if ahead(target, current) > 0 {
+            self.record_mover(current.wrapping_add(1), simulator);
+        }
         while ahead(target, current) > 0 {
             current = current.wrapping_add(1);
             self.jumped |= self.simulate(simulator, current)?;
@@ -913,6 +968,51 @@ impl Rewind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mover_changes_expire_with_history_across_step_wrap() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        for i in 0..(HISTORY_STEPS as u32 + 16) {
+            let step = i.wrapping_sub(20);
+            sim.set_mover_velocity(Some([i as f64,0.,0.])).unwrap();
+            rewind.record_mover(step, &sim);
+            rewind.push_history(rewind.snapshot(step, &sim));
+        }
+        assert_eq!(rewind.movers.len(), HISTORY_STEPS);
+        assert_eq!(rewind.mover_at(u32::MAX).unwrap().0[0], 19.);
+        assert_eq!(rewind.mover_at(0).unwrap().0[0], 20.);
+        rewind.clear_history();
+        assert!(rewind.movers.is_empty());
+    }
+
+    #[test]
+    fn replay_uses_historical_drives_not_the_next_pending_command() {
+        use crate::humanoid_motion::MoverAxes;
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.movers.capacity(), 0);
+        sim.set_mover_velocity(Some([24.,0.,0.])).unwrap();
+        rewind.advance(&mut sim, 110, None, 0., |_, _| {}).unwrap();
+        sim.set_mover_target(Some([0.,0.,48.]), MoverAxes::Line([0.,0.,1.])).unwrap();
+        rewind.advance(&mut sim, 120, None, 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.movers.len(), 2);
+        let before = sim.state;
+        sim.set_mover_velocity(Some([-60.,0.,0.])).unwrap();
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.],
+            velocity: [0.;3], rotation: None };
+        rewind.advance(&mut sim, 120, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 20);
+        assert_eq!(sim.mover_velocity, Some([-60.,0.,0.]));
+        assert_eq!(sim.mover_axes, MoverAxes::Full);
+        assert!((sim.state.center[0] - before.center[0]).abs() < 1e-8);
+        assert!((sim.state.center[2] - before.center[2] - 3.).abs() < 1e-8);
+        assert_eq!(sim.state.velocity, before.velocity);
+        rewind.advance(&mut sim, 121, None, 0., |_, _| {}).unwrap();
+        assert_eq!(sim.state.velocity, [-60.,0.,0.]);
+    }
 
     #[test]
     fn inputs_follow_their_stamped_steps() {
