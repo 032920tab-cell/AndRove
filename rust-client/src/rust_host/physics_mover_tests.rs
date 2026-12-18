@@ -4498,8 +4498,23 @@ fn pinned_members_do_not_spend_manual_work_budget() {
         near(p.Position,v(120,50,0),"free body")
         near(parts[2].Position,v(105,50,0),"pinned body")
         anchor.Anchored = false
-        local ok,msg = pcall(function() workspace:StepPhysics(60,parts) end)
-        assert(not ok and string.find(msg,"work limit"),tostring(msg))
+        anchor.AssemblyLinearVelocity = v(1,0,0)
+        for _,selection in {parts,{parts[2]},{anchor},{anchor,parts[2]},false} do
+            local ok,msg = pcall(function() workspace:StepPhysics(60,selection or nil) end)
+            assert(not ok and string.find(msg,"work limit"),tostring(msg))
+            near(anchor.Position,v(100,50,0),"rejected assembly")
+        end
+        -- A shorter step fits, even when every member is selected.
+        table.insert(parts,anchor)
+        workspace:StepPhysics(30,parts)
+        near(anchor.Position,v(130,50,0),"welded root")
+        near(parts[2].Position,v(135,50,0),"welded member")
+        -- Splitting the selected member must immediately release its budget.
+        parts[2].WeldConstraint:Destroy()
+        parts[2].AssemblyLinearVelocity = v(1,0,0)
+        workspace:StepPhysics(60,{parts[2]})
+        near(parts[2].Position,v(195,50,0),"detached member")
+        near(anchor.Position,v(130,50,0),"unselected assembly")
     "#);
 }
 

@@ -1399,9 +1399,9 @@ fn step_physics_method(
     let limit = MAX_EXPLICIT_PARTS.min(MAX_EXPLICIT_BODY_STEPS / steps)
         .min((MAX_EXPLICIT_PAIR_WORK / steps).isqrt());
     let state_ref = ensure_state(lua);
-    if filter_parts.as_ref().map_or_else(|| ctx.borrow().nodes.len(), HashSet::len) > limit {
-        // Validate before advancing motors or the workspace clock. Each
-        // selected unanchored part can start at most one assembly.
+    if ctx.borrow().nodes.len() > limit && filter_parts.as_ref().is_none_or(|parts| !parts.is_empty()) {
+        // Validate before advancing motors or the workspace clock. Even a
+        // single selected part can pull a large rigid assembly into the solve.
         state_ref.borrow_mut().ensure_world(ctx);
         let scan = workspace_scan(ctx, &state_ref, root_id);
         let count = if scan.parts.len() <= limit {
@@ -1410,9 +1410,26 @@ fn step_physics_method(
             // Use the same dynamic index as the solver so rigidly anchored
             // members do not consume the budget in either selection mode.
             let scene = sample_scene(ctx, &scan, &mut state_ref.borrow_mut());
-            if let Some(parts) = &filter_parts {
-                parts.iter().filter(|id| scene.moving_part(&scan.set, id).is_some())
-                    .take(limit + 1).count()
+            if let Some(parts) = filter_parts.as_ref().filter(|_| scene.dynamic.len() > limit) {
+                let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?;
+                let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+                let mut connected = Vec::new();
+                let mut count = 0;
+                for id in parts {
+                    if covered.contains(id.as_str()) || scene.moving_part(&scan.set, id).is_none() {
+                        continue;
+                    }
+                    count += 1;
+                    // Match the solver's singleton fallback for incomplete
+                    // joints and count each in-world member only once.
+                    if graph.connected_into(id, &mut covered, &mut connected).is_ok() {
+                        count += connected.iter().filter(|m| scene.moving_part(&scan.set, m).is_some()).count();
+                    }
+                    if count > limit {
+                        break;
+                    }
+                }
+                count
             } else {
                 scene.dynamic.len()
             }
