@@ -10894,6 +10894,48 @@ fn vertical_winch_sleeps_at_target_and_wakes_for_added_weight() {
 }
 
 #[test]
+fn springs_sleep_under_weight_and_wake_when_balance_changes() {
+    for (free, limited, cap) in [(3, false, 600), (3, true, 600), (5, true, 600), (1, false, 480)] {
+        for reverse in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.load(format!(r#"
+                workspace.Gravity=60
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide=true,false
+                p.Position=Vector3.new(0,50,0)
+                q=Instance.new("Part",workspace)
+                q.CanCollide,q.Size=false,Vector3.one*2
+                q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                q.Position=Vector3.new(0,46,0)
+                local a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+                if {reverse} then a,b=b,a end
+                s=Instance.new("SpringConstraint",workspace)
+                s.Attachment0,s.Attachment1=a,b
+                s.LimitsEnabled,s.MinLength,s.MaxLength={limited},2,4
+                s.Stiffness,s.Damping,s.FreeLength=480,100,{free}
+                s.MaxForce={cap}
+            "#)).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+            let state = ensure_state(&lua);
+            let runs = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            assert_eq!(state.borrow().runs, runs, "free={free} limited={limited} reverse={reverse}");
+            lua.load(r#"
+                other=Instance.new("Part",workspace)
+                other.Position=Vector3.new(100,50,0)
+                other.AssemblyLinearVelocity=-Vector3.yAxis
+            "#).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            assert!(state.borrow().runs > runs);
+            assert!(state.borrow().sleeping.is_empty(), "unrelated motion stepped a balanced load");
+            lua.load("assert(q.Position.Y==46); s.LimitsEnabled=false; s.MaxForce=200").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("assert(q.Position.Y<46 and q.AssemblyLinearVelocity.Y<0)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn gravity_wakes_preloaded_stops_only_when_weight_exceeds_support() {
     for reverse in [false, true] {
         for upper in [false, true] {

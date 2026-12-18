@@ -2724,6 +2724,15 @@ fn active_mechanical_constraint_parts(
         }) {
             return None;
         }
+    } else if class == "SpringConstraint" && u0 != u1 && read_gravity(ctx, world_root_id) > 0. {
+        let (base, part) = if u0 { (&part1, &part0) } else { (&part0, &part1) };
+        if !moving_support_load(ctx, cid, &class, base, [&att0, &att1], u0, dt, idle_support_dt)
+            && !pivot_gravity_load(ctx, cid, &class, part, [&att0, &att1], u0,
+                read_gravity(ctx, world_root_id), &mut pins.force_limited)
+        {
+            pins.record_support(ctx, cid, part);
+            return None;
+        }
     } else if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0, dt, idle_support_dt))
@@ -2980,6 +2989,16 @@ fn moving_support_load(
     }
 }
 
+// Outward gravity competes with inward spring tension. A stop can
+// absorb a residual force only when it points out of the allowed range.
+fn balanced_spring(distance: f64, lo: f64, hi: f64, free: f64, stiffness: f64,
+    cap: f64, weight: f64) -> bool {
+    if distance < lo || distance > hi { return false; }
+    let tension = ((distance - free) * stiffness).clamp(-cap, cap);
+    let residual = weight - tension;
+    residual == 0. || (distance == lo && residual < 0.) || (distance == hi && residual > 0.)
+}
+
 // Remove the components of gravity supported by the distance stops and
 // the fixed rod cone. Even a fully supported pivot may have an offset load.
 fn distance_gravity_load(
@@ -2990,37 +3009,42 @@ fn distance_gravity_load(
     let delta = sub3(tip, base);
     let distance = len3(delta);
     let (lo, hi) = if class == "SpringConstraint" {
-        if read_bool(ctx, id, "LimitsEnabled") != Some(true) { return true; }
-        let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
-        (lo, read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo))
+        if read_bool(ctx, id, "LimitsEnabled") != Some(true) {
+            (0., f64::INFINITY)
+        } else {
+            let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
+            (lo, read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo))
+        }
     } else {
         let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
         (if class == "RodConstraint" { length } else { 0. }, length)
     };
     let limits = if class == "RodConstraint" && hi > 1e-9 { rod::limits(ctx, id) } else { None };
+    if hi <= 1e-9 && distance > 1e-9 { return true; }
     if hi > 1e-9 {
         if distance <= 1e-9 { return true; }
         let axis = scale3(delta, distance.recip());
         let radial = -axis[1];
-        if lo != hi && ((radial > 1e-6 && distance < hi) || (radial < -1e-6 && distance > lo)) {
-            // A stationary winch or spring preload can support the radial
-            // load. Tangential motion and offset torque still wake below.
-            let support = match class {
-                "RopeConstraint" => physics_winch::Winch::read(ctx, id, hi)
-                    .map_or(0., |motor| motor.holding_force(distance)),
-                "SpringConstraint" if distance == lo || distance == hi => {
-                    let free = read_number(ctx, id, "FreeLength").unwrap_or(1.).max(0.);
-                    let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.).max(0.);
-                    let cap = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY);
-                    ((distance - free) * radial.signum() * stiffness).min(cap)
-                }
-                _ => return true,
+        let spring = class == "SpringConstraint";
+        if spring && delta[0].hypot(delta[2]) > distance * 1e-6 { return true; }
+        if spring || (lo != hi && ((radial > 1e-6 && distance < hi)
+            || (radial < -1e-6 && distance > lo))) {
+            let support = if spring { 0. } else {
+                let Some(motor) = physics_winch::Winch::read(ctx, id, hi) else { return true };
+                motor.holding_force(distance)
             };
-            if support <= 0. { return true; }
+            if !spring && support <= 0. { return true; }
             let mut work = 0;
             let Some(mass) = geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
                 .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.) else { return true };
-            if support < gravity * mass * radial.abs() { return true; }
+            if spring {
+                let free = read_number(ctx, id, "FreeLength").unwrap_or(1.).max(0.);
+                let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.).max(0.);
+                let cap = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY).max(0.);
+                if !balanced_spring(distance, lo, hi, free, stiffness, cap, gravity * mass * radial) {
+                    return true;
+                }
+            } else if support < gravity * mass * radial.abs() { return true; }
             if let Some(id) = ctx.borrow().nodes.shared_id(part) {
                 force_limited.push(id);
             }
@@ -3488,7 +3512,7 @@ impl MechanicalConstraintSpec {
     ) -> Option<usize> {
         use ConstraintEndpoint::{Assembly, Static};
         if !matches!(self.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { limits: None, .. }
-            | ConstraintKind::Hinge(_) | ConstraintKind::Socket(_) | ConstraintKind::Plane
+            | ConstraintKind::Spring { .. } | ConstraintKind::Hinge(_) | ConstraintKind::Socket(_) | ConstraintKind::Plane
             | ConstraintKind::Prismatic { .. }) {
             return None;
         }
@@ -3536,6 +3560,12 @@ impl MechanicalConstraintSpec {
         }
         let distance = delta[1].abs();
         let held = match self.kind {
+            ConstraintKind::Spring { stiffness, free_length, max_force, limits_enabled,
+                min_length, max_length, .. } => {
+                let (lo, hi) = if limits_enabled { (min_length, max_length) } else { (0., f64::INFINITY) };
+                balanced_spring(distance, lo, hi, free_length, stiffness, max_force,
+                    -delta[1].signum() * gravity * body.mass)
+            }
             ConstraintKind::Rod { length, .. } => distance == length,
             ConstraintKind::Rope { length, winch, .. } =>
                 (delta[1] < 0. && distance == length)
@@ -3953,7 +3983,10 @@ fn run_simulation(
             if read_bool(ctx, id, "Enabled") != Some(false) {
                 let Some(joint) = JointInputs::read(ctx, id, cls, &scan) else { continue };
                 if rigid.same_body(ctx,joint.part0,joint.part1) { continue; }
-                if !full_gravity && mechanical_constraint_wants_wake(
+                // The activity scan already checked the spring's net load.
+                // An unrelated awake part must not wake it from extension alone.
+                let balanced = cls == "SpringConstraint" && state_rc.borrow().suspended.contains_key(id);
+                if !full_gravity && !balanced && mechanical_constraint_wants_wake(
                     ctx, id, cls, &joint.att0, &joint.att1,
                 ) {
                     mech_woken_parts.insert(joint.part0.to_owned());
@@ -5305,6 +5338,7 @@ fn run_simulation(
         if !explicit_call && gravity > 0. {
             if let Some(i) = mc.supported_body(&assemblies, gravity) {
                 suspended.insert(i, mc.id.as_str());
+                if matches!(mc.kind, ConstraintKind::Spring { .. }) { continue; }
             }
         }
         if ctx.borrow().nodes.is_live(&mc.id)
