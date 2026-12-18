@@ -60,6 +60,38 @@ fn cleanup_many_instances_preserves_unrelated_and_shared_signal_names() -> mlua:
 }
 
 #[test]
+fn timeline_interest_tracks_large_sets_across_resizes() -> mlua::Result<()> {
+    let (lua, world, _) = fixture();
+    let cb = lua.create_function(|_, ()| Ok(()))?;
+    let add = |name: &str| signals::connect_owned(&lua, &world, "track", name, cb.clone(), "test", false);
+    let remove = |name: &str| signals::disconnect_owned(&lua, &world, "track", name, "test");
+    let check = |frames, loops| {
+        let interest = signals::timeline_interest(&lua, &world, "track");
+        assert_eq!((interest.frames, interest.loops), (frames, loops));
+    };
+    add("DidLoop")?;
+    add("KeyframeReached")?;
+    for i in 0..500 { add(&format!("marker:{i}"))?; }
+    for i in 0..32 { add(&format!("prop:{i}"))?; }
+    let start = Instant::now();
+    for _ in 0..10_000 { check(true, true); }
+    eprintln!("10000 timeline queries: {:?}", start.elapsed());
+    remove("DidLoop")?;
+    for i in 0..500 { remove(&format!("marker:{i}"))?; }
+    check(true, false);
+    remove("KeyframeReached")?;
+    check(false, false);
+    add("DidLoop")?;
+    check(false, true);
+    add("marker:step")?;
+    for i in 0..32 { remove(&format!("prop:{i}"))?; }
+    check(true, true);
+    remove("marker:step")?;
+    check(false, true);
+    Ok(())
+}
+
+#[test]
 fn disconnected_signal_indexes_release_names_without_emptying_hub() -> mlua::Result<()> {
     let (lua, world, sched) = fixture();
     let connect = |id: &str, name: &str, owner: &str| {

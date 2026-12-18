@@ -569,7 +569,7 @@ pub(super) fn may_observe_touches(lua: &Lua) -> bool {
 enum InstanceSignals {
     One(Arc<str>),
     Many(Vec<Arc<str>>),
-    Large(Box<HashSet<Arc<str>>>),
+    Large { names: Box<HashSet<Arc<str>>>, frames: usize, loops: bool },
 }
 
 impl InstanceSignals {
@@ -577,7 +577,7 @@ impl InstanceSignals {
         match self {
             Self::One(name) => visit(name),
             Self::Many(names) => names.iter().for_each(visit),
-            Self::Large(names) => names.iter().for_each(visit),
+            Self::Large { names, .. } => names.iter().for_each(visit),
         }
     }
 
@@ -585,18 +585,32 @@ impl InstanceSignals {
         match self {
             Self::One(first) => *self = Self::Many(vec![first.clone(), name]),
             Self::Many(names) if names.len() == 16 => {
-                *self = Self::Large(Box::new(names.drain(..).chain([name]).collect()));
+                let names: HashSet<_> = names.drain(..).chain([name]).collect();
+                *self = Self::Large {
+                    frames: names.iter().filter(|n| frame_signal(n)).count(),
+                    loops: names.contains("DidLoop"),
+                    names: Box::new(names),
+                };
             }
             Self::Many(names) => names.push(name),
-            Self::Large(names) => { names.insert(name); }
+            Self::Large { names, frames, loops } => {
+                let frame = frame_signal(&name);
+                let did_loop = name.as_ref() == "DidLoop";
+                if names.insert(name) {
+                    *frames += usize::from(frame);
+                    *loops |= did_loop;
+                }
+            }
         }
     }
 
     fn remove(&mut self, name: &str) -> bool {
         match self {
             Self::One(only) => only.as_ref() == name,
-            Self::Large(names) => {
-                names.remove(name);
+            Self::Large { names, frames, loops } => {
+                if !names.remove(name) { return false; }
+                *frames -= usize::from(frame_signal(name));
+                if name == "DidLoop" { *loops = false; }
                 if names.len() <= 8 {
                     *self = Self::Many(names.drain().collect());
                 } else if names.len() * 4 <= names.capacity() {
@@ -632,6 +646,9 @@ pub(super) fn timeline_interest(lua: &Lua, ctx: &WorldRef, id: &str) -> Timeline
     let state = hub.borrow();
     state.keyed_instances.get(&ClosedKeyRef(world_key(ctx), id))
         .map(|entry| {
+            if let InstanceSignals::Large { frames, loops, .. } = entry {
+                return TimelineInterest { frames: *frames != 0, loops: *loops };
+            }
             let mut interest = TimelineInterest::default();
             entry.visit(|name| {
                 interest.frames |= frame_signal(name);
@@ -702,7 +719,7 @@ pub(crate) fn storage_bytes(lua: &Lua) -> usize {
         + hub.keyed_instances.values().map(|entry| match entry {
             InstanceSignals::One(_) => 0,
             InstanceSignals::Many(names) => names.capacity() * size_of::<Arc<str>>(),
-            InstanceSignals::Large(names) => size_of::<HashSet<Arc<str>>>() + names.capacity() * size_of::<Arc<str>>(),
+            InstanceSignals::Large { names, .. } => size_of::<HashSet<Arc<str>>>() + names.capacity() * size_of::<Arc<str>>(),
         }).sum::<usize>()
         + hub.closed_instances.capacity() * size_of::<(ClosedKey, ClosedEntry)>()
         + hub.closed_order.capacity() * size_of::<ClosedKey>()
