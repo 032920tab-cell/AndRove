@@ -24,7 +24,7 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
 // Bound its sagitta by a fraction of the bob's smallest half extent.
 pub(super) fn sweep_steps(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>,
-    sensors: Option<&Passives<'_>>, dt: f64,
+    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64,
 ) -> usize {
     let ends = [mc.ep0.body(), mc.ep1.body()];
     let active = |b: &SimulatedAssembly| b.can_collide || (sensors.is_some() && b.can_touch);
@@ -52,25 +52,46 @@ pub(super) fn sweep_steps(
         // R(1 - cos(theta/2)) <= R theta²/8.
         let steps = (angle * (radius / (8. * tolerance)).sqrt()).ceil() as usize;
         if steps <= required { continue; }
-        let reach = angle.min(2.) * radius + len3(half);
+        let extent = len3(half) + len3(sub3(bob.center(), bob.pos));
+        let reach = angle.min(2.) * radius + extent;
         let area = Aabb3::from_center_extents(bob.center(), [reach; 3]).swept(drift);
+        // A small anchor inside the orbit should not subdivide the whole
+        // world. Keep candidates on the chord: those need subdivision too
+        // to avoid reporting a collision through the empty interior.
+        let inner = if matches!(mc.kind, ConstraintKind::Rod { .. }) {
+            let turn = angle + gravity.abs() * dt * dt / length;
+            radius * (1. - turn * turn / 8.) - extent - TOUCH_MARGIN
+        } else { 0. };
+        let origin = add3(p, scale3(delta, ma / (ma + mb)));
+        let intersects = |bounds: &Aabb3| {
+            if !area.overlaps(bounds, TOUCH_MARGIN) { return false; }
+            if inner <= 0. { return true; }
+            // Bound the farthest corner in the translating orbit frame.
+            let mut far2 = 0.;
+            for k in 0..3 {
+                let lo = bounds.min[k] - origin[k] - drift[k].max(0.);
+                let hi = bounds.max[k] - origin[k] - drift[k].min(0.);
+                far2 += (lo * lo).max(hi * hi);
+            }
+            far2 >= inner * inner
+        };
         let observe = sensors.is_some() && bob.can_touch;
         let relevant = |solid, touch| (bob.can_collide && solid) || (observe && touch);
         let mut passive_hit = false;
         if let Some(passive) = sensors.filter(|_| observe) {
             passive.visit(area, |_, bounds| {
-                passive_hit = area.overlaps(&bounds, TOUCH_MARGIN);
+                passive_hit = intersects(&bounds);
                 !passive_hit
             });
         }
         if passive_hit || colliders.nearby(area).any(|(_, c)|
-                relevant(c.can_collide, c.can_touch) && area.overlaps(&c.bounds, TOUCH_MARGIN))
+                relevant(c.can_collide, c.can_touch) && intersects(&c.bounds))
             || bodies.iter().enumerate().any(|(j, other)| {
                 if !relevant(other.can_collide, other.can_touch) || ends.contains(&Some(j)) { return false; }
                 let extent = len3(other.collision_half()) + len3(sub3(other.center(), other.pos));
                 let path = Aabb3::from_center_extents(other.center(), [extent; 3])
                     .swept(scale3(other.lin_vel, dt));
-                area.overlaps(&path, TOUCH_MARGIN)
+                intersects(&path)
             })
         {
             required = steps;

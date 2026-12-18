@@ -10904,6 +10904,25 @@ fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
 }
 
 #[test]
+fn fast_orbit_empty_interior_does_not_substep_unrelated_fall() {
+    run(r#"
+        workspace.Gravity=72
+        p.Anchored,p.CanCollide=true,true
+        local q,b=body(4)
+        q.Size=v(.3,.3,.3)
+        q.CanCollide=true
+        local j=Instance.new("RodConstraint",workspace)
+        j.Length=4
+        j.Attachment0,j.Attachment1=a,b
+        local falling=body(100)
+        q.AssemblyLinearVelocity=v(0,0,360)
+        step()
+        near(falling.Position,v(100,50-72/3600,0),"unrelated integration")
+        near(falling.AssemblyLinearVelocity,v(0,-1.2,0))
+    "#);
+}
+
+#[test]
 fn fast_orbit_reports_arc_triggers_but_not_chord_triggers() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

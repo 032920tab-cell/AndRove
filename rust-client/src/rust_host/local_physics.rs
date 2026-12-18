@@ -5172,7 +5172,7 @@ fn run_simulation(
         let cap = (budget / count / count).min(regular_steps * 16);
         for &index in &pendulums {
             if regular_steps >= cap { break; }
-            let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders, sensors, dt);
+            let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders, sensors, dt, gravity);
             regular_steps = regular_steps.max(required.min(cap));
         }
     }
