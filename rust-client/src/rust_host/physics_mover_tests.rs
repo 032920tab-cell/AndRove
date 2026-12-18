@@ -35,6 +35,20 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn body_mover_legacy_force_drives_and_stops_the_same_assembly() {
+    run(r#"
+        local force=Instance.new("BodyForce",p)
+        force.force=v(480,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,v(1,0,0))
+        force.Force=v(-480,0,0)
+        step()
+        near(p.AssemblyLinearVelocity,Vector3.zero)
+        assert(not pcall(function() p.position=v(0,0,0) end))
+    "#);
+}
+
+#[test]
 fn welded_feet_balance_across_unequal_rotated_supports() {
     run(r#"
         workspace.Gravity=120

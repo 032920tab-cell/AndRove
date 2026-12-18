@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn body_mover_legacy_properties_share_the_solver_value() {
+    let mut session = Session::new();
+    let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}
+        ]}}));
+    assert_eq!(init["ok"], true, "{init}");
+    session.vm.as_ref().unwrap().lua.load(r#"
+        for class, pairs in {
+            BodyForce={force="Force"},
+            BodyThrust={force="Force",location="Location"},
+            BodyGyro={cframe="CFrame",maxTorque="MaxTorque"},
+            BodyPosition={position="Position",maxForce="MaxForce"},
+            BodyVelocity={velocity="Velocity",maxForce="MaxForce"},
+            BodyAngularVelocity={angularvelocity="AngularVelocity",maxTorque="MaxTorque"},
+        } do
+            local mover=Instance.new(class)
+            for alias, key in pairs do
+                local a=if key=="CFrame" then CFrame.new(1,2,3) else Vector3.new(1,2,3)
+                local b=if key=="CFrame" then CFrame.new(4,5,6) else Vector3.new(4,5,6)
+                assert(mover:GetPropertyChangedSignal(alias)==mover:GetPropertyChangedSignal(key))
+                mover[alias]=a
+                assert(mover[key]==a,class.."."..alias.." write")
+                mover[key]=b
+                assert(mover[alias]==b,class.."."..alias.." read")
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn idle_wake_tracks_actor_timers_across_cancellation_and_removal() {
     use super::super::{actors, shared_tables::SharedTableRegistry};
     let mut session = Session::new();

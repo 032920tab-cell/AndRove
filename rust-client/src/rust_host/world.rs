@@ -3960,6 +3960,20 @@ fn interned_or_owned_class(class: &str) -> std::borrow::Cow<'static, str> {
     std::borrow::Cow::Owned(class.to_owned())
 }
 
+fn mover_property<'a>(class: &str, key: &'a str) -> &'a str {
+    match key {
+        "force" if matches!(class, "BodyForce" | "BodyThrust") => "Force",
+        "location" if class == "BodyThrust" => "Location",
+        "cframe" if class == "BodyGyro" => "CFrame",
+        "maxTorque" if matches!(class, "BodyGyro" | "BodyAngularVelocity") => "MaxTorque",
+        "angularvelocity" if class == "BodyAngularVelocity" => "AngularVelocity",
+        "maxForce" if matches!(class, "BodyPosition" | "BodyVelocity") => "MaxForce",
+        "position" if class == "BodyPosition" => "Position",
+        "velocity" if class == "BodyVelocity" => "Velocity",
+        _ => key,
+    }
+}
+
 fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
     match key {
         "workspace" if class == "DataModel" => "Workspace",
@@ -3989,7 +4003,7 @@ fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
         "GetModelSize" => "GetExtentsSize",
         "GetModelCFrame" => "GetBoundingBox",
         "TextWrap" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => "TextWrapped",
-        _ => key,
+        _ => mover_property(class, key),
     }
 }
 
@@ -10605,15 +10619,16 @@ impl UserData for InstanceHandle {
             // Roblox (checked): an unknown property name errors.
             let ctx = this.ctx()?;
             let class = ctx.borrow().nodes.class_name(&this.id).map(str::to_owned);
-            if let Some(class) = class {
-                if super::reflection::class(&class).is_some()
-                    && super::reflection::property(&class, &property).is_none()
+            if let Some(class) = class.as_deref() {
+                if super::reflection::class(class).is_some()
+                    && super::reflection::property(class, &property).is_none()
                 {
                     return Err(mlua::Error::RuntimeError(format!(
                         "{property} is not a valid property name."
                     )));
                 }
             }
+            let property = mover_property(class.as_deref().unwrap_or_default(), &property);
             super::signals::signal(lua, &ctx, &this.id, &format!("property:{property}"))
         });
         methods.add_method(
