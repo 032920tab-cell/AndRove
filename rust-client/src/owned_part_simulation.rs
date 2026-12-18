@@ -5182,6 +5182,35 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_mesh_missing_volume_uses_solid_platforms_not_gap() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into())]);
+        for (kind,volume) in [(1,32.),(3,24.),(5,26.)] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"m","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[6,2,4]},
+                    "PhysicalConfigData":{"$bytes_hex":platform_hex(kind)},"CollisionFidelity":0,
+                    "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}}
+            ]));
+            let view=store.view();
+            let mut scene=Scene::build(&view,&parents);
+            let mut grid=crate::save_game::terrain::Liquid::default();
+            grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+            scene.water=Some(Arc::new(grid));
+            let size=[6.,2.,4.];
+            let mass=scene.body_mass(&view,"m",size).unwrap();
+            assert!((mass-2.*volume).abs()<1e-6,"kind {kind}: mass {mass}");
+            let loads=scene.loads(&view,"m",size).unwrap();
+            assert!((loads.mesh_volume.unwrap()-volume).abs()<1e-6);
+            let mut p=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            assert!(loads.water_step(scene.water.as_ref().unwrap(),&mut p,size,120.,1./240.,false));
+            assert_eq!(p.angular,[0.;3]);
+        }
+    }
+
+    #[test]
     fn owned_mesh_mass_revisions_and_water_use_scaled_volume() {
         let mut store=created(json!([
             {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},

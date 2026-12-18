@@ -1825,6 +1825,13 @@ impl FixedGeometry {
             })
         }).as_deref()
     }
+    pub(crate) fn solid_volume(&self) -> Option<f64> {
+        // The exterior surface excludes internal faces of overlapping hulls.
+        let volume = self.water_faces()?.iter().map(|&[a,b,c]| dot3(a,cross(b,c)))
+            .sum::<f64>().abs()/6.;
+        (volume.is_finite() && volume > 0.).then_some(volume)
+    }
+
     // Fluid-only consumers do not need to retain the source hull vertices.
     pub(in crate::rust_host) fn into_fluid_faces(self) -> Option<Box<[[V3;3]]>> {
         self.water_faces()?;

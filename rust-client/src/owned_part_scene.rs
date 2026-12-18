@@ -1262,6 +1262,12 @@ pub(crate) struct ReactionDrive {
 }
 
 #[derive(Default)]
+struct MovingMesh {
+    geometry: OnceLock<Option<Arc<crate::rust_host::geometry::FixedGeometry>>>,
+    volume: OnceLock<Option<f64>>,
+}
+
+#[derive(Default)]
 pub(crate) struct Scene {
     pub water: Option<Arc<crate::save_game::terrain::Liquid>>,
     pub disjoint_flight: bool,
@@ -1272,7 +1278,7 @@ pub(crate) struct Scene {
     variants: Vec<Arc<str>>,
     pub colliders: Vec<Item>,
     mesh_pieces: HashMap<Arc<str>,OnceLock<Option<Vec<MeshPiece>>>>,
-    moving_meshes: HashMap<Arc<str>,OnceLock<Option<Arc<crate::rust_host::geometry::FixedGeometry>>>>,
+    moving_meshes: HashMap<Arc<str>,MovingMesh>,
     pub listeners: Vec<Item>,
     pub forces: HashMap<Arc<str>, Vec<Arc<str>>>,
     pub unsupported_forces: HashSet<Arc<str>>,
@@ -1449,7 +1455,7 @@ impl Scene {
             let bounds = node_bounds(view, &n);
             if !anchored && mesh_class(n.class_name()) && n.has_property("PhysicalConfigData")
                 && !explicit_box(&n) && !block_marker(&n) {
-                out.moving_meshes.insert(n.shared_id(),OnceLock::new());
+                out.moving_meshes.insert(n.shared_id(),MovingMesh::default());
             }
             let supported = if anchored && mesh_class(n.class_name()) {
                 explicit_box(&n) || block_marker(&n)
@@ -1713,23 +1719,35 @@ impl Scene {
         self.independent_loads(view,id,size,&[],0.)
     }
 
+    fn moving_geometry<'a>(cache: &'a MovingMesh, view: &WorldView, id: &str, size: [f64;3])
+        -> Option<&'a Arc<crate::rust_host::geometry::FixedGeometry>> {
+        cache.geometry.get_or_init(|| {
+            let hulls=collision_hulls(&view.read_only_node(id)?)?;
+            if (0..3).any(|i|hulls.max[i]-hulls.min[i]<=1e-9) ||
+                hulls.hulls.iter().any(|h|h.len()<4 || h.iter().any(|p|
+                    (0..3).any(|i|p[i]<hulls.min[i] || p[i]>hulls.max[i]))) {
+                return None;
+            }
+            Some(Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(hulls.scaled_to(size))))
+        }).as_ref()
+    }
+
+    fn displacement_volume(&self, view: &WorldView, id: &str, size: [f64;3]) -> Option<f64> {
+        mesh_volume(view,id,size).or_else(|| {
+            let cache = self.moving_meshes.get(id)?;
+            *cache.volume.get_or_init(|| Self::moving_geometry(cache,view,id,size)?.solid_volume())
+        })
+    }
+
     pub fn independent_loads(&self, view: &WorldView, id: &str, size: [f64;3],
         coupled: &[Reaction],start:f64) -> Result<Loads,&'static str> {
         if self.unsupported_forces.contains(id) {
             return Err("force_class_unsupported");
         }
         let shape = moving_shape(view,id).unwrap_or(1);
-        let moving_mesh=if let Some(cache)=self.moving_meshes.get(id) {
-            Some(cache.get_or_init(||{
-                let hulls=collision_hulls(&view.read_only_node(id)?)?;
-                if (0..3).any(|i|hulls.max[i]-hulls.min[i]<=1e-9) ||
-                    hulls.hulls.iter().any(|h|h.len()<4 || h.iter().any(|p|
-                        (0..3).any(|i|p[i]<hulls.min[i] || p[i]>hulls.max[i]))) {
-                    return None;
-                }
-                Some(Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(hulls.scaled_to(size))))
-            }).clone().ok_or("moving_mesh_geometry_unavailable")?)
-        } else {None};
+        let moving_mesh = self.moving_meshes.get(id).map(|cache|
+            Self::moving_geometry(cache,view,id,size).cloned().ok_or("moving_mesh_geometry_unavailable")
+        ).transpose()?;
         let primitive = (shape!=1).then_some(shape);
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
@@ -2030,7 +2048,7 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), hulls:Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            moving_mesh,mesh_tensor:mesh_tensor.map(Box::new),mesh_volume:water.as_ref().and_then(|_|mesh_volume(view,id,size)),
+            moving_mesh,mesh_tensor:mesh_tensor.map(Box::new),mesh_volume:water.as_ref().and_then(|_|self.displacement_volume(view,id,size)),
             water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions, rockets })
     }
 
@@ -2307,7 +2325,7 @@ impl Scene {
 
     pub fn body_mass(&self, view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
         let missing = "body_velocity_mass_unavailable";
-        let volume = || mesh_volume(view,id,size).unwrap_or_else(||
+        let volume = || self.displacement_volume(view,id,size).unwrap_or_else(||
             crate::rust_host::geometry::part_mass_properties::primitive_volume(
                 size,moving_shape(view,id).unwrap_or(1)));
         let mass = match self.physical(view,id,true)? {
