@@ -4577,6 +4577,13 @@ fn advance_tracks(
                 t.start_pending = true;
             }
             if remaining <= 0. && !pending {
+                // Synced inputs restart with the root. Deliver their incoming
+                // boundary now, after DidLoop, even with no time left. Never
+                // save it for a listener that connects on a later tick.
+                if t.start_pending && interest.frames && segments < 1024 && animation_work < 100_000 {
+                    continue;
+                }
+                t.start_pending = false;
                 break;
             }
         }

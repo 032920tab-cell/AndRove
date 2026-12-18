@@ -2380,6 +2380,55 @@ fn blend_inputs_share_clip_but_not_trim_or_direction() {
 }
 
 #[test]
+fn late_blend_listener_does_not_receive_previous_restart() {
+    let (lua, ctx) = setup();
+    start_blend(&lua);
+    for name in ["Idle", "Walk", "Run"] { complete(&lua, name, clip(4.)); }
+    lua.load("movement.Looped = true").exec().unwrap();
+    step(&lua, &ctx, 2.);
+    lua.load("marks = {}; movement.KeyframeReached:Connect(function(v) table.insert(marks,v) end)").exec().unwrap();
+    let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    for (dt, expected) in [(0.125, ""), (1.875, "EndStart")] {
+        step(&lua, &ctx, dt);
+        let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+        assert!(report.errors.is_empty());
+        assert_eq!(lua.load("return table.concat(marks)").eval::<String>().unwrap(), expected);
+    }
+}
+
+#[test]
+fn synced_blend_restarts_markers_on_the_loop_tick() {
+    for reverse in [false, true] {
+        let (lua, ctx) = setup();
+        start_blend(&lua);
+        for name in ["Idle", "Walk", "Run"] {
+            let mut data = clip(4.);
+            for i in [0, 1] {
+                data["keyframes"][i]["markers"] = json!([{"name":"Step","value":i.to_string()}]);
+            }
+            complete(&lua, name, data);
+        }
+        lua.load(r#"
+            movement.Looped = true
+            marks = {}
+            movement:GetMarkerReachedSignal("Step"):Connect(function(v) table.insert(marks,v) end)
+            movement.DidLoop:Connect(function() table.insert(marks,"L") end)
+        "#).exec().unwrap();
+        if reverse {
+            lua.load("movement.TimePosition = 2; movement:AdjustSpeed(-1)").exec().unwrap();
+        }
+        let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        for dt in [4., 0.125] {
+            step(&lua, &ctx, dt);
+            let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+            assert!(report.errors.is_empty());
+            let marks = lua.load("return table.concat(marks)").eval::<String>().unwrap();
+            assert_eq!(marks, if reverse { "0L10L1" } else { "01L01L0" });
+        }
+    }
+}
+
+#[test]
 fn ping_pong_blend_crosses_multiple_turns_without_duplicate_events() {
     for independent in [false,true] {
         let (lua,ctx)=setup();
