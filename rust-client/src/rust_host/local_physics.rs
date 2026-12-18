@@ -2251,7 +2251,7 @@ fn harvest_activity(
         pins.cached = Some((scan.clone(), scene.clone()));
     }
     for mover_id in mover_ids {
-        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins,
+        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins, &state.sleeping,
             state.positions.get(&mover_id).filter(|record|record.root.as_ref()==workspace_id)) {
             if excluded_root != Some(part_id.as_str()) {
                 state.active_roots.insert(part_id);
@@ -2557,6 +2557,7 @@ fn active_mover_target_part(
     mover_id: &str,
     world_root_id: &str,
     pins: &mut WakePins,
+    sleeping: &HashMap<String, SleepingBody>,
     position_record: Option<&position::Record>,
 ) -> Option<String> {
     let (class, server_mover, mover_local_rev) = {
@@ -2598,6 +2599,9 @@ fn active_mover_target_part(
     })?;
     if let Some(other) = spec.relative_body() {
         if pins.same_body(ctx,&part_id,other) { return None; }
+    }
+    if spec.resting_brake() && sleeping.contains_key(&part_id) {
+        return None;
     }
     if let MoverSpec::BodyPosition(s) = spec {
         if !s.needs_sample(ctx,position_record) { return None; }
@@ -3805,6 +3809,19 @@ struct TouchCandidate<'a> {
 }
 
 impl MoverSpec {
+    // At rest these drives cannot start motion. Keep vertical velocity
+    // servos active: a zero target can still counteract gravity.
+    fn resting_brake(&self) -> bool {
+        match self {
+            Self::BodyVelocity { velocity, max_force, .. } => {
+                max_force[1] <= 0. && [0, 2].into_iter().all(|i| max_force[i] <= 0. || velocity[i] == 0.)
+            }
+            Self::BodyAngularVelocity { ang_vel, .. } => *ang_vel == [0.; 3],
+            Self::BodyGyro { p, .. } => *p == 0.,
+            _ => false,
+        }
+    }
+
     // Force and torque references only supply axes; they remain valid
     // even when both attachments belong to the same rigid assembly.
     fn relative_body(&self) -> Option<&str> {
@@ -4239,7 +4256,8 @@ fn run_simulation(
             && (full_gravity
                 || state_rc.borrow().active_roots.contains(id)
                 || movers_by_part.get(id).is_some_and(|movers| movers.iter().any(|m|
-                    !matches!(m,MoverSpec::BodyPosition(s) if !s.powered())))
+                    !matches!(m,MoverSpec::BodyPosition(s) if !s.powered())
+                        && !(m.resting_brake() && state_rc.borrow().sleeping.contains_key(id))))
                 || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
@@ -5714,7 +5732,7 @@ fn run_simulation(
             + asm.ang_vel[2] * asm.ang_vel[2];
         let afloat = water.as_ref().and_then(|w| w.support(asm_idx));
         let hanging = suspended.get(&asm_idx).copied();
-        let awake = !asm.movers.is_empty()
+        let awake = asm.movers.iter().any(|m| !asm.grounded || !m.resting_brake())
             || asm.controller_driven
             // Opposing contacts in a tight gap can cancel. Only the net
             // displacement can bring a new sleeper into the next sweep.
@@ -14667,6 +14685,45 @@ mod tests {
         lua.load("monitor.MaxForce = Vector3.zero").exec().unwrap();
         step_auto(&lua,&ctx,1./60.).unwrap();
         lua.load("assert(monitor:GetLastForce()==Vector3.zero)").exec().unwrap();
+    }
+
+    #[test]
+    fn resting_velocity_brakes_sleep_and_wake_on_legacy_target_edits() {
+        for class in ["BodyVelocity", "BodyAngularVelocity", "BodyGyro"] {
+            let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("motorClass",class).unwrap();
+            lua.load(r#"
+                box=Instance.new("Part",workspace)
+                box.Size=Vector3.one*2
+                box.CFrame=CFrame.new(0,4,0)
+                motor=Instance.new(motorClass,box)
+                if motorClass=="BodyVelocity" then
+                    motor.maxForce=Vector3.new(4000,0,4000)
+                    motor.velocity=Vector3.zero
+                elseif motorClass=="BodyGyro" then
+                    motor.P=0
+                    motor.maxTorque=Vector3.one*4000
+                    motor.cframe=CFrame.Angles(0,1,0)
+                else
+                    motor.angularvelocity=Vector3.zero
+                end
+                workspace:StepPhysics(.5)
+            "#).exec().unwrap();
+            for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            let before = simulation_runs(&lua);
+            for _ in 0..12 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            assert_eq!(simulation_runs(&lua), before, "{class} kept a resting box awake");
+            lua.load(r#"
+                if motorClass=="BodyVelocity" then motor.velocity=Vector3.xAxis*8
+                elseif motorClass=="BodyGyro" then motor.P=2000
+                else motor.angularvelocity=Vector3.yAxis*8 end
+            "#).exec().unwrap();
+            step_auto(&lua,&ctx,1./60.).unwrap();
+            lua.load(r#"
+                if motorClass=="BodyVelocity" then assert(box.AssemblyLinearVelocity.X>0)
+                else assert(box.AssemblyAngularVelocity.Y>0) end
+            "#).exec().unwrap();
+        }
     }
 
     #[test]
