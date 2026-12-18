@@ -1164,7 +1164,6 @@ pub(crate) fn received_mesh(grid:&crate::save_game::terrain::Liquid,
     })
 }
 
-#[cfg(test)]
 pub(crate) fn received(grid:&crate::save_game::terrain::Liquid, shape:u8, center:[f64;3],
     rotation:&[f64;9], size:[f64;3]) -> Immersion {
     received_with_budget(grid,shape,center,rotation,size,16384,None)
