@@ -3006,6 +3006,29 @@ mod wave9_teleport_mover_tests {
             assert_eq!(velocities, [json!([0.,4.,0.]), Json::Null]);
         }
 
+        world.borrow_mut().effects.remove("movement_intents");
+        lua.load(r#"
+            local torso = game:GetService("Players").LocalPlayer.Character.Torso
+            local bv = Instance.new("BodyVelocity")
+            bv.Velocity = Vector3.new(7, 8, 9)
+            bv.MaxForce = Vector3.new(math.huge, 0, 10)
+            bv.Parent = torso
+            bv.Velocity = Vector3.new(7, 15, 9)
+            bv.MaxForce = Vector3.new(0, 10, 0)
+            bv.MaxForce = Vector3.zero
+            bv:Destroy()
+        "#).exec().unwrap();
+        {
+            let w = world.borrow();
+            let intents = w.effects["movement_intents"].as_array().unwrap();
+            assert_eq!(intents.len(), 3);
+            assert_eq!(intents[0]["velocity"], json!([7.,0.,9.]));
+            assert_eq!(intents[0]["mover_axes"], json!({"Plane":[0.,1.,0.]}));
+            assert_eq!(intents[1]["velocity"], json!([0.,15.,0.]));
+            assert_eq!(intents[1]["mover_axes"], json!({"Line":[0.,1.,0.]}));
+            assert_eq!(intents[2]["velocity"], Json::Null);
+        }
+
         // Humanoid EquipTool, UnequipTools, TakeDamage (with ForceField), and FloorMaterial
         lua.load(
             r#"

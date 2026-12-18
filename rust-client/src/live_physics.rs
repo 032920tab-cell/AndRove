@@ -4781,14 +4781,18 @@ impl LocalPrediction {
                         .ok_or(LivePhysicsError::InvalidIntent)?;
                     if raw.is_null() {
                         let had_mover = simulator.mover_velocity.is_some();
+                        let axes = simulator.mover_axes;
                         simulator.set_mover_velocity(None)?;
                         if had_mover && !simulator.free_motion && !simulator.velocity_pending {
                             let h = crate::movement_math::horizontal_input(self.intent.direction);
-                            simulator.state.velocity[0] = h[0] * simulator.walk_speed;
-                            simulator.state.velocity[2] = h[2] * simulator.walk_speed;
-                            if simulator.state.velocity[1] > 0.0 {
-                                simulator.state.velocity[1] = 0.0;
-                            }
+                            // Only release components the mover actually controlled.
+                            let v = simulator.state.velocity;
+                            simulator.state.velocity = axes.apply(v, [
+                                h[0] * simulator.walk_speed,
+                                v[1].min(0.),
+                                h[2] * simulator.walk_speed,
+                            ]);
+                            simulator.sync_motion_from_body();
                         }
                     } else {
                         let v =
@@ -9943,6 +9947,14 @@ mod tests {
         assert!(start.velocity[1] > next.velocity[1] && next.velocity[1] > 0.,
             "{:?} -> {:?}", start.velocity, next.velocity);
         assert!(mover_axes(&serde_json::json!({"mover_axes":{"Plane":[0.,0.,0.]}})).is_err());
+        let release = [serde_json::json!({
+            "sequence":3,"kind":"BodyMoverVelocity","root_id":"1:6",
+            "player_id":"1:2","character_id":"1:3","velocity":null
+        })];
+        let released = partial.advance(&world.view(), &parents, "1:2", 42, 7, true, &release, 1.11)
+            .unwrap().unwrap();
+        assert!(released.velocity[1] > 0. && released.velocity[1] <= next.velocity[1],
+            "horizontal mover release interrupted ascent: {:?}", released.velocity);
 
         // Clearing BodyMoverVelocity with null restores gravity pull immediately.
         let mover_off = [serde_json::json!({

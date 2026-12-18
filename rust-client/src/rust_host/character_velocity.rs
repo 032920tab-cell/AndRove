@@ -188,11 +188,17 @@ fn json_positive_scalar(v: &Json) -> bool {
     v.get("$number").and_then(Json::as_str) == Some("inf")
 }
 
-fn json_positive_vec3(v: &Json) -> bool {
-    let Some(arr) = v.get("$vector3").and_then(Json::as_array) else {
-        return false;
-    };
-    arr.len() == 3 && arr.iter().any(json_positive_scalar)
+fn body_velocity_axes(v: &Json) -> Option<MoverAxes> {
+    let [x, y, z] = v.get("$vector3")?.as_array()?.as_slice() else { return None };
+    let enabled = [x, y, z].map(json_positive_scalar);
+    let count = enabled.iter().filter(|&&on| on).count();
+    // MaxForce uses world axes. A two-axis drive stores the omitted normal.
+    match count {
+        0 => None,
+        1 => Some(MoverAxes::Line(enabled.map(|on| if on { 1. } else { 0. }))),
+        2 => Some(MoverAxes::Plane(enabled.map(|on| if on { 0. } else { 1. }))),
+        _ => Some(MoverAxes::Full),
+    }
 }
 
 fn json_finite_vec3(v: &Json) -> Option<[f64; 3]> {
@@ -308,19 +314,14 @@ fn active_character_mover_velocity(
         if !part_belongs_to_character(ctx, &part_id, character, root) {
             continue;
         }
-        let has_force = world::get_property(ctx, id, "MaxForce")
+        let Some(axes) = world::get_property(ctx, id, "MaxForce")
             .ok()
-            .is_some_and(|v| json_positive_vec3(&v));
-        if !has_force {
-            continue;
-        }
-        if let Some(vel) = world::get_property(ctx, id, "Velocity")
+            .and_then(|v| body_velocity_axes(&v)) else { continue };
+        let vel = world::get_property(ctx, id, "Velocity")
             .ok()
             .and_then(|v| json_finite_vec3(&v))
-            .or(Some([0.0; 3]))
-        {
-            return Some((vel, MoverAxes::Full));
-        }
+            .unwrap_or_default();
+        return Some((axes.apply([0.; 3], vel), axes));
     }
 
     None
