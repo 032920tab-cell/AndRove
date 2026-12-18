@@ -86,6 +86,8 @@ pub(super) struct StepInput {
 
 #[derive(Clone, Debug)]
 struct Predicted {
+    motion_state: u8,
+    sliding: bool,
     reactions: Option<Box<[crate::rust_host::frame_phases::local_physics::ReactionState]>>,
     step: u32,
     motor_rate: [f64; 3],
@@ -381,6 +383,8 @@ impl Rewind {
 
     fn snapshot(&self, step: u32, simulator: &LivePhysicsSimulator) -> Predicted {
         Predicted {
+            motion_state: simulator.motion.state,
+            sliding: simulator.motion.sliding,
             step, body: simulator.state, rotation: simulator.rotation,
             motor_rate: simulator.motor_rate,
             motor_elapsed: simulator.motor_elapsed,
@@ -893,6 +897,11 @@ impl Rewind {
         let live_elapsed = simulator.motor_elapsed;
         let live_reactions = simulator.reactions.clone();
         if !confirmed_teleport {
+            // Replay may start directly on a jump. Its takeoff uses the
+            // state before that input, not the airborne state at receipt.
+            // Keep the floor cleared: the corrected footprint can differ.
+            simulator.motion.state = at_step.motion_state;
+            simulator.motion.sliding = !grounded && at_step.sliding;
             simulator.reactions.clear();
             simulator.reactions.extend_from_slice(at_step.reactions.as_deref().unwrap_or_default());
         }

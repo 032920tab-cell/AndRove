@@ -7878,7 +7878,7 @@ mod tests {
     #[test]
     fn replay_samples_original_conveyor_and_takeoff_motion() {
         use prediction_rewind::{Rewind, StepInput};
-        for stationary in [false,true] {
+        for (stationary, tick) in [(false,100), (true,100), (false,104), (true,104)] {
             let mut body = snapshot();
             body.body.center = [0.,0.5,0.];
             body.body.grounded = true;
@@ -7897,7 +7897,9 @@ mod tests {
             assert_eq!(before.velocity[0],if stationary {0.} else {12.});
             assert!(before.velocity[1]>40.);
             sim.floor_motion = belt(-20.,-5.);
-            rewind.advance(&mut sim,112,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+            // At 104, replay must take off without an intervening walking step.
+            let x = if stationary || tick == 100 { 0. } else { 4. * 6. / 240. };
+            rewind.advance(&mut sim,112,Some(server_pose(tick,[x,0.5,1.],0.)),0.,|_,_|{}).unwrap();
             assert_eq!(sim.state.velocity,before.velocity);
             assert_eq!(sim.state.center[..2],before.center[..2]);
             assert_eq!(sim.state.center[2],1.);
