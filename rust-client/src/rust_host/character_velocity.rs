@@ -480,7 +480,9 @@ fn active_character_mover_velocity(
             continue;
         }
         let Some(part) = mover_part(ctx, id) else { continue };
-        if let Some((velocity, limit)) = crate::rust_host::frame_phases::local_physics::character_target(ctx, id, &part, || assembly.mass()) {
+        if let Some((velocity, limit)) = crate::rust_host::frame_phases::local_physics::character_target(
+            ctx, id, &part, |other| assembly.contains(other), || assembly.mass(),
+        ) {
             let target = combine_mover(combined, velocity);
             max_accel = merge_limit(combined, max_accel, velocity, limit, target);
             combined = Some(target);

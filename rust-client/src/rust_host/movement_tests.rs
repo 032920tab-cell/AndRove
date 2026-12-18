@@ -42,6 +42,48 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn internal_velocity_reference_does_not_mask_drive_or_disable_lift() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        local reference = Instance.new("Part",workspace)
+        reference.Massless = true
+        local a = Instance.new("Attachment",root)
+        local b = Instance.new("Attachment",reference)
+        local older = Instance.new("LinearVelocity",root)
+        older.ForceLimitsEnabled = false
+        older.VectorVelocity = Vector3.xAxis*4
+        older.Attachment0 = a
+        drive = Instance.new("LinearVelocity",root)
+        drive.ForceLimitsEnabled = false
+        drive.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        drive.VectorVelocity = Vector3.xAxis*9
+        drive.Attachment0,drive.Attachment1 = a,b
+        local lift = Instance.new("VectorForce",root)
+        lift.ApplyAtCenterOfMass = true
+        lift.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        lift.Attachment0,lift.Attachment1 = a,b
+        lift.Force = Vector3.yAxis*root.AssemblyMass*100
+        weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root,reference
+    "#).exec().unwrap();
+    for (edit, speed) in [("",4.), ("weld.Enabled=false",9.), ("weld.Enabled=true",4.),
+        ("drive.RelativeTo=Enum.ActuatorRelativeTo.World",9.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["velocity"],json!([speed,0.,0.]),"{edit}");
+        assert!((last["vertical_accel"].as_f64().unwrap()-100.).abs()<1e-4,"{edit}: {last}");
+    }
+}
+
+#[test]
 fn velocity_prediction_uses_rigid_connections_not_character_parentage() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

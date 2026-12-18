@@ -4,7 +4,8 @@ use super::*;
 
 /// Prediction takes a world-space target. Use the solver's attachment frames,
 /// orthonormal plane and support velocity instead of treating local axes as world axes.
-pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str, mass: impl FnOnce() -> Option<f64>)
+pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str,
+    same_body: impl Fn(&str) -> bool, mass: impl FnOnce() -> Option<f64>)
     -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
@@ -19,7 +20,9 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str, mass
         2 => (IDENTITY_ROT, IDENTITY_ROT, None),
         _ => return None,
     };
-    let drive = Drive::read(ctx, id, local, other.as_deref(), &|p| p != part && in_scope(p))?;
+    // A relative velocity between welded parts cannot drive their shared
+    // assembly. Reject it before it can take precedence over another drive.
+    let drive = Drive::read(ctx, id, local, other.as_deref(), &|p| in_scope(p) && !same_body(p))?;
     let basis = drive.frame.basis(&rotation);
     drive.motion_target(basis, mass)
 }
