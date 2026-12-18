@@ -170,6 +170,8 @@ fn restore_mover(simulator: &mut LivePhysicsSimulator, mover: Mover) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Controller {
     facing: super::prediction_facing::Facing,
+    half_size: [f64; 3],
+    leg_height: f64,
     walk_speed: f64,
     gravity: f64,
     max_slope_angle: f64,
@@ -183,6 +185,7 @@ impl Controller {
     fn read(sim: &LivePhysicsSimulator) -> Self {
         Self {
             facing: sim.facing, walk_speed: sim.walk_speed, gravity: sim.stepper.gravity,
+            half_size: sim.state.half_size, leg_height: sim.leg_height,
             max_slope_angle: sim.max_slope_angle, state_enabled: sim.motion.state_enabled,
             active_state: sim.active_state, free_motion: sim.free_motion, flying: sim.flying,
         }
@@ -190,6 +193,8 @@ impl Controller {
 
     fn restore(self, sim: &mut LivePhysicsSimulator) {
         sim.facing = self.facing;
+        sim.state.half_size = self.half_size;
+        sim.leg_height = self.leg_height;
         sim.walk_speed = self.walk_speed;
         sim.stepper.gravity = self.gravity;
         sim.max_slope_angle = self.max_slope_angle;
@@ -784,6 +789,15 @@ impl Rewind {
                 }
             }
         }
+        // Infer the foot position and probe support with the shape at the
+        // server step. Even a matched pose can update the remembered floor.
+        let live_controller = Controller::read(simulator);
+        let mut controller_change = self.controllers.partition_point(|(at, _)| ahead(server_step, *at) >= 0);
+        if !confirmed_teleport {
+            if let Some((_, settings)) = self.controllers.get(controller_change.wrapping_sub(1)) {
+                settings.restore(simulator);
+            }
+        }
         let settled = !self.server_grounded(server_step, &pose) && self.on_floor(&pose, simulator.state.half_size[1]);
         let grounded = settled || self.server_grounded(server_step, &pose);
         self.observe_block(server_step, &pose, grounded, simulator.walk_speed);
@@ -846,6 +860,7 @@ impl Rewind {
             self.trace.pop_front();
         }
         if !correct {
+            live_controller.restore(simulator);
             self.matched += 1;
             return Ok(());
         }
@@ -856,13 +871,6 @@ impl Rewind {
         // would feed the label error back into every later comparison.
         let step_at = server_step;
         let at_step = at_step.clone();
-        let live_controller = Controller::read(simulator);
-        let mut controller_change = self.controllers.partition_point(|(at, _)| ahead(step_at, *at) >= 0);
-        if !confirmed_teleport {
-            if let Some((_, settings)) = self.controllers.get(controller_change.wrapping_sub(1)) {
-                settings.restore(simulator);
-            }
-        }
         self.adopt(simulator, &pose, grounded, at_step.rotation);
         let live_rate = simulator.motor_rate;
         let live_elapsed = simulator.motor_elapsed;
@@ -1299,6 +1307,34 @@ mod tests {
         assert_eq!(rewind.replayed_steps, 5);
         assert_eq!(sim.state.velocity, before.velocity);
         assert_eq!(sim.state.center[1], before.center[1]);
+    }
+
+    #[test]
+    fn resized_character_uses_historical_feet_for_matched_and_corrected_poses() {
+        for shift in [0., 3.] {
+            let mut sim = test_simulator([0.,2.,0.]);
+            sim.leg_height = 1.;
+            let mut rewind = Rewind::default();
+            let pose = |step, x| ServerPose {
+                step: Some(step), center: [x,2.,0.], velocity: [0.;3], rotation: None,
+            };
+            rewind.advance(&mut sim,100,Some(pose(100,0.)),0.,|_,_|{}).unwrap();
+            rewind.advance(&mut sim,108,None,0.,|_,_|{}).unwrap();
+            sim.state.half_size = [1.5,3.,1.5];
+            sim.leg_height = 2.;
+            rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+            // A pending third size must not affect either simulated interval.
+            sim.state.half_size = [2.,4.,2.];
+            sim.leg_height = 2.5;
+            let pending = Controller::read(&sim);
+            rewind.advance(&mut sim,112,Some(pose(104,shift)),0.,|_,_|{}).unwrap();
+            assert_eq!(rewind.floor.unwrap().0,0.);
+            assert_eq!(rewind.replayed_steps,if shift == 0. { 0 } else { 8 });
+            assert_eq!(Controller::read(&sim),pending);
+            for p in &rewind.history {
+                assert_eq!(p.body.half_size, if p.step <= 108 { [1.,2.,1.] } else { [1.5,3.,1.5] });
+            }
+        }
     }
 
     #[test]
