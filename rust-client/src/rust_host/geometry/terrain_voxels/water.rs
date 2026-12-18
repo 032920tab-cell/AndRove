@@ -946,7 +946,7 @@ pub(crate) fn sample(
     max: [f64; 3],
     sensor: bool,
 ) -> Immersion {
-    sample_bounds(ctx, id, min, max, sensor, None, None, None, None, None)
+    sample_bounds(ctx, id, min, max, sensor, None, None, None, None, None, None)
 }
 
 pub(crate) fn slab(start:[i32;3],end:[i32;3],[base,top]:[u8;2])->([f64;3],[f64;3]) {
@@ -1217,6 +1217,7 @@ pub(crate) fn sample_bounds(
     oriented: Option<([f64; 3], [f64; 9], [f64; 3], u8)>,
     mesh: Option<(&str, [f64; 3], [f64; 9], [f64; 3])>,
     omega: Option<[f64; 3]>,
+    primitive_cut: Option<&dyn Fn(Vector,f64) -> Immersion>,
 ) -> Immersion {
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
@@ -1253,6 +1254,16 @@ pub(crate) fn sample_bounds(
             cost = cost.min(grid.len() as u64);
         }
         let local_cost = cost;
+        if let (Some(Pool::Shell(shell)),Some(cut)) = (&pool,primitive_cut) {
+            if cost == 0 {
+                let margin = pad.max(1e-9);
+                let center = scale3(add3(min,max),0.5);
+                if let Some((normal,height)) = shell.single_plane(center,
+                    min.map(|v| v-margin), high.map(|v| v+margin)) {
+                    return cut(normal,height);
+                }
+            }
+        }
         if let (Some(Pool::Shell(shell)),Some((center,r))) = (&pool,sphere) {
             if cost == 0 && r > 0. {
                 let margin = pad.max(1e-9);

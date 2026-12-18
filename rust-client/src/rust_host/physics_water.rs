@@ -81,9 +81,11 @@ fn sample_part(
         && !geometry::assembly_inertia::is_mesh(ctx, id))).then_some((pos, *rot, half, shape));
     let mesh = (shape == 1 && oriented.is_none() && geometry::assembly_inertia::is_mesh(ctx, id))
         .then_some((id, pos, *rot, half));
+    let cut = |normal,height| shore_cut(shape,rot,half,pos,ext[1],sensor,normal,height);
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])), cylinder_axis, oriented, mesh,
-        spin.as_ref().map(|s| s.world));
+        spin.as_ref().map(|s| s.world),
+        (mesh.is_none() && matches!(shape,1..=4)).then_some(&cut));
     if sensor || wet.fraction <= 0. || sphere || wet.shape_clipped { return wet; }
     if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
         plane_cut(ctx, id, shape, &mut wet, pos, rot, half, ext[1], spin);
@@ -114,6 +116,54 @@ fn sample_part(
         wet.gradient = 0.;
         break;
     }
+    wet
+}
+
+// Support distance in an arbitrary world direction. Wedges don't reach
+// every corner of the bounding box, even when the frame is cardinal.
+fn support(shape: u8, rot: &[f64;9], half: [f64;3], dir: [f64;3]) -> f64 {
+    let local = mul_mat_vec(&transpose_mat(rot),dir);
+    let [x,y,z] = std::array::from_fn(|i| local[i]*half[i]);
+    match shape {
+        2 => x.abs()+y.hypot(z),
+        3 => x.abs()+(z.abs()-y).max(y+z),
+        4 => (x.abs()+z.abs()-y).max(x+y-z),
+        _ => x.abs()+y.abs()+z.abs(),
+    }
+}
+
+fn shore_cut(shape: u8, rot: &[f64;9], half: [f64;3], pos: [f64;3], top: f64,
+    sensor: bool, normal: [f64;3], height: f64) -> water::Immersion {
+    let helper = if normal[2].abs() < 0.9 { [0.,0.,1.] } else { [1.,0.,0.] };
+    let x = normalize3(cross3(normal,helper));
+    let z = cross3(x,normal);
+    let frame = [x[0],x[1],x[2],normal[0],normal[1],normal[2],z[0],z[1],z[2]];
+    let basis = mul_mat(&frame,rot);
+    let extent = extents(shape,&basis,half)[1];
+    let mut wet = water::Immersion { shape_clipped:true, ..Default::default() };
+    if extent <= 0. { return wet; }
+    let depth = height+support(shape,rot,half,scale3(normal,-1.));
+    wet.touches = depth >= -1e-7;
+    if depth <= 0. { return wet; }
+    let full = height >= support(shape,rot,half,normal);
+    if sensor && full {
+        let rim = support(shape,rot,half,[normal[0],0.,normal[2]]);
+        wet.submerged = height >= rim+top*normal[1]
+            +geometry::terrain_voxels::CELL_SIZE*normal[1].max(0.);
+    }
+    // Start with a level slab. The existing cap solvers replace it with
+    // the actual primitive and retain the local plane for angular drag.
+    wet.fraction = if full { 1. } else { (0.5+0.5*height/extent).clamp(0.,1.) };
+    wet.center = [0.,-extent*(1.-wet.fraction),0.];
+    if !full { wet.gradient = 0.5/extent; }
+    match shape {
+        1 if !full => box_cap(&mut wet,[0.;3],&basis,half,extent),
+        2 if !full => cylinder_cap(&mut wet,[0.;3],&basis,half,extent),
+        3 | 4 => wedge::apply(&mut wet,shape,[0.;3],&basis,half,extent),
+        _ => {}
+    }
+    wet.center = add3(pos,mul_mat_vec(&transpose_mat(&frame),wet.center));
+    wet.gradient *= normal[1].max(0.);
     wet
 }
 

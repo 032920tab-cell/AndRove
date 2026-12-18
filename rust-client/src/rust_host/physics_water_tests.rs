@@ -978,7 +978,7 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         assert!((a-b).abs()<1e-10,"{wet:?}");
     }
     let ball = |p: [f64;3],sensor| geometry::terrain_voxels::water::sample_bounds(
-        &ctx,"pond",p.map(|v| v-1.),p.map(|v| v+1.),sensor,Some((p,1.)),None,None,None,None);
+        &ctx,"pond",p.map(|v| v-1.),p.map(|v| v+1.),sensor,Some((p,1.)),None,None,None,None,None);
     let h = 0.5_f64.sqrt();
     let cap = ball([0.,12.+h,0.],false);
     assert!((cap.fraction-0.15625).abs()<1e-10,"{cap:?}");
@@ -990,6 +990,24 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     let wall = ball([4.5,11.,0.],false);
     assert!((wall.fraction-0.15625).abs()<1e-10,"{wall:?}");
     assert_eq!(wall.gradient,0.);
+    // Local Y is normal to the water. At the midpoint, the dry half
+    // of a wedge is a similar prism and that of a corner wedge a pyramid.
+    let rot = [h,-h,0.,h,h,0.,0.,0.,1.];
+    let part = |shape,y,sensor| physics_water::immersion(&ctx,"pond","probe",shape,
+        [0.,y,0.],&rot,[1.;3],sensor);
+    for (shape,fraction) in [(1,0.5),(2,0.5),(3,0.75),(4,0.875)] {
+        let cut = part(shape,12.,false);
+        assert!((cut.fraction-fraction).abs()<1e-9,"{shape}: {cut:?}");
+        let slope = (part(shape,11.99999,false).fraction-part(shape,12.00001,false).fraction)/2e-5;
+        assert!((cut.gradient-slope).abs()<1e-6,"{shape}: {cut:?} vs {slope}");
+        assert!(!part(shape,13.6,true).touches,"{shape}");
+        assert!(part(shape,12.,true).touches,"{shape}");
+    }
+    let block = part(1,12.,false);
+    assert!((block.center[0]-0.5*h).abs()<1e-9);
+    assert!((block.center[1]-12.+0.5*h).abs()<1e-9);
+    let barrel = physics_water::immersion(&ctx,"pond","probe",2,[4.,11.,0.],&rot,[1.;3],false);
+    assert!((barrel.fraction-0.5).abs()<1e-9 && barrel.gradient==0.,"{barrel:?}");
     lua.load(format!("{SETUP}\n{}",r#"
         local p,s=part(0,12,.25)
         local _,dry=part(-2,14,1)
