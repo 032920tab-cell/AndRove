@@ -3090,6 +3090,61 @@ mod wave9_teleport_mover_tests {
             assert!(intents.last().unwrap()["velocity"].is_null());
         }
 
+        world.borrow_mut().effects.remove("movement_intents");
+        lua.load(r#"
+            local torso = game:GetService("Players").LocalPlayer.Character.Torso
+            local older = Instance.new("BodyVelocity")
+            older.MaxForce = Vector3.xAxis * 100
+            older.Velocity = Vector3.xAxis * 3
+            older.Parent = torso
+            local newer = Instance.new("BodyVelocity")
+            newer.P = 0
+            newer.MaxForce = older.MaxForce
+            newer.Velocity = Vector3.xAxis * 9
+            newer.Parent = torso
+            newer.P = 500
+            newer.P = 0
+            older.P = 0
+            newer.P = 1250
+            newer:Destroy()
+            older:Destroy()
+        "#).exec().unwrap();
+        {
+            let w = world.borrow();
+            let intents = w.effects["movement_intents"].as_array().unwrap();
+            let speeds: Vec<_> = intents.iter().map(|row| row["velocity"][0].as_f64()).collect();
+            assert_eq!(speeds, [Some(3.), Some(9.), Some(3.), None, Some(9.), None]);
+        }
+
+        world.borrow_mut().effects.remove("movement_intents");
+        lua.load(r#"
+            local torso = game:GetService("Players").LocalPlayer.Character.Torso
+            local support = Instance.new("Part", workspace)
+            support.Anchored = true
+            local a = Instance.new("Attachment", support)
+            a.CFrame = CFrame.fromMatrix(Vector3.zero, Vector3.yAxis, -Vector3.xAxis)
+            local lv = Instance.new("LinearVelocity")
+            lv.Attachment0 = Instance.new("Attachment", torso)
+            lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+            lv.PlaneVelocity = Vector2.new(4, 0)
+            lv.ForceLimitsEnabled = false
+            lv.Parent = torso
+            lv.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+            lv.Attachment1 = a
+            lv.Attachment1 = nil
+            lv.RelativeTo = Enum.ActuatorRelativeTo.World
+            lv.PrimaryTangentAxis = Vector3.zAxis
+            lv:Destroy()
+            support:Destroy()
+        "#).exec().unwrap();
+        {
+            let w = world.borrow();
+            let intents = w.effects["movement_intents"].as_array().unwrap();
+            let velocities: Vec<_> = intents.iter().map(|row| row["velocity"].clone()).collect();
+            assert_eq!(velocities, [json!([4.,0.,0.]), Json::Null, json!([0.,4.,0.]), Json::Null,
+                json!([4.,0.,0.]), json!([0.,0.,4.]), Json::Null]);
+        }
+
         // Humanoid EquipTool, UnequipTools, TakeDamage (with ForceField), and FloorMaterial
         lua.load(
             r#"

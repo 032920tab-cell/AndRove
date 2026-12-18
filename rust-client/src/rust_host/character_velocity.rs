@@ -474,6 +474,11 @@ fn active_character_mover_velocity(
         if !part_belongs_to_character(ctx, &part_id, character, root) {
             continue;
         }
+        // Match the local solver: a disabled legacy servo must not mask
+        // an older drive on the same axis or suppress walking.
+        if world::get_property(ctx, id, "P").ok().and_then(|v| v.as_f64()).is_some_and(|p| p <= 0.) {
+            continue;
+        }
         let Ok(force) = world::get_property(ctx, id, "MaxForce") else { continue };
         let Some(axes) = body_velocity_axes(&force) else { continue };
         let limit = crate::rust_host::geometry::query_mass(ctx, &part_id, "AssemblyMass", &mut 0)
@@ -588,7 +593,7 @@ fn set_mover_property(
     };
 
     let valid_for_class = match (node_class, key) {
-        ("BodyVelocity", "Velocity" | "MaxForce") => true,
+        ("BodyVelocity", "Velocity" | "MaxForce" | "P") => true,
         (
             "LinearVelocity",
             "VectorVelocity"
@@ -602,7 +607,11 @@ fn set_mover_property(
             | "LineVelocity"
             | "PlaneVelocity"
             | "Enabled"
-            | "Attachment0",
+            | "Attachment0"
+            | "Attachment1"
+            | "RelativeTo"
+            | "PrimaryTangentAxis"
+            | "SecondaryTangentAxis",
         ) => true,
         _ => false,
     };
@@ -612,7 +621,8 @@ fn set_mover_property(
 
     // Validate value shapes cleanly (allowing math.huge / 9e9 on MaxForce & MaxAxesForce!).
     let json_val = match (node_class, key) {
-        ("BodyVelocity", "Velocity") | ("LinearVelocity", "VectorVelocity" | "LineDirection") => {
+        ("BodyVelocity", "Velocity") | ("LinearVelocity", "VectorVelocity" | "LineDirection"
+            | "PrimaryTangentAxis" | "SecondaryTangentAxis") => {
             let v = vector(&value, key)?;
             json!({"$vector3": v})
         }
@@ -654,14 +664,23 @@ fn set_mover_property(
             };
             json!(b)
         }
-        ("LinearVelocity", "Attachment0") => match &value {
+        ("BodyVelocity", "P") => {
+            let n = match value {
+                Value::Number(n) => n,
+                Value::Integer(n) => n as f64,
+                _ => return Err(err("P must be a number")),
+            };
+            if !n.is_finite() { return Err(err("P must be finite")); }
+            json!(n)
+        }
+        ("LinearVelocity", "Attachment0" | "Attachment1") => match &value {
             Value::Nil => Json::Null,
             _ => {
                 let target_id = world::instance_id(&value)
                     .filter(|_| world::instance_belongs_to(&value, ctx))
-                    .ok_or_else(|| err("Attachment0 expects an Attachment or nil"))?;
+                    .ok_or_else(|| err(format!("{key} expects an Attachment or nil")))?;
                 if !world::is_a(ctx, &target_id, "Attachment") {
-                    return Err(err("Attachment0 expects an Attachment"));
+                    return Err(err(format!("{key} expects an Attachment")));
                 }
                 json!({"$ref": target_id})
             }
@@ -693,6 +712,7 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) {
         lua.set_app_data(MoverOrder::default());
     }
     for key in [
+        "P",
         "Velocity",
         "MaxForce",
         "MaxAxesForce",
@@ -706,6 +726,10 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) {
         "PlaneVelocity",
         "Enabled",
         "Attachment0",
+        "Attachment1",
+        "RelativeTo",
+        "PrimaryTangentAxis",
+        "SecondaryTangentAxis",
     ] {
         world::register_keyed_setter(ctx, key, set_mover_property);
     }
