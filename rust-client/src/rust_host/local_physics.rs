@@ -2278,15 +2278,25 @@ fn harvest_activity(
     }
     // AssemblyMass includes welds, but not loads transmitted by another
     // moving joint. Leave those to the coupled solver regardless of scan order.
+    let mut checked = HashSet::default();
+    let mut peers = Vec::new();
     for part in &pins.force_limited {
         if pins.mobile.is_empty() { break; }
         if excluded_root == Some(part.as_ref()) { continue; }
-        let linked = pins.mobile.contains(part) || pins.graph.get().and_then(Option::as_ref)
-            .is_some_and(|g| g.incident.contains_key(part.as_ref()) &&
-                g.connected_ids(part, &mut HashSet::default()).map_or(true, |ids|
-                    ids.into_iter().any(|id| pins.mobile.contains(id))));
-        if linked { state.active_roots.insert(part.to_string()); }
+        if !pins.mobile.contains(part) {
+            let Some(graph) = pins.graph.get().and_then(Option::as_ref) else { continue };
+            // A single awake member selects the entire rigid assembly.
+            // Repeated supports on it return no peers. On graph errors
+            // keep the conservative wake and let the solver decide.
+            if graph.connected_into(part, &mut checked, &mut peers).is_ok()
+                && !peers.iter().any(|&id| pins.mobile.contains(id))
+            {
+                continue;
+            }
+        }
+        state.active_roots.insert(part.to_string());
     }
+    drop((checked, peers));
     pins.extend_chains(ctx, state, excluded_root, dt, workspace_id);
     // A new weight changes even a motionless joint's reaction.
     if !pins.held.is_empty() {

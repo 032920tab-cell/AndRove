@@ -12614,7 +12614,15 @@ fn reeled_in_winch_sleeps_and_releases_when_support_disappears() {
 
 #[test]
 fn winch_does_not_sleep_through_a_linked_payload() {
+    for (welded, tandem) in [(false, false), (true, false), (true, true)] {
+        check_linked_winch(welded, tandem);
+    }
+}
+
+fn check_linked_winch(welded: bool, tandem: bool) {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.globals().set("welded", welded).unwrap();
+    lua.globals().set("tandem", tandem).unwrap();
     lua.load(r#"
         workspace.Gravity=60
         local function body(y)
@@ -12628,15 +12636,44 @@ fn winch_does_not_sleep_through_a_linked_payload() {
         p.Anchored=true
         q,b=body(46)
         r,c=body(42)
-        local rope=Instance.new("RopeConstraint",workspace)
+        rope=Instance.new("RopeConstraint",workspace)
         rope.Attachment0,rope.Attachment1=a,b
         rope.Length,rope.WinchTarget,rope.WinchForce=10,4,500
+        rope.WinchSpeed=2
         rope.WinchEnabled=true
-        local rod=Instance.new("RodConstraint",workspace)
+        if tandem then
+            r.CustomPhysicalProperties=PhysicalProperties.new(2,0,0)
+            local mount,d=body(46)
+            mount.Massless=true
+            local joint=Instance.new("WeldConstraint",q)
+            joint.Part0,joint.Part1=q,mount
+            other=rope:Clone()
+            other.Attachment1,other.Parent=d,workspace
+        end
+        if welded then
+            hub,b=body(46)
+            hub.Massless=true
+            weld=Instance.new("WeldConstraint",q)
+            weld.Part0,weld.Part1=q,hub
+        end
+        rod=Instance.new("RodConstraint",workspace)
         rod.Length,rod.Attachment0,rod.Attachment1=4,b,c
     "#).exec().unwrap();
     tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
     lua.load("assert(q.Position.Y<46 and r.Position.Y<42)").exec().unwrap();
+    lua.load("if welded then weld.Enabled=false else rod.Enabled=false end").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 90, 1./60.);
+    lua.load(r#"
+        assert(r.Position.Y<40)
+        assert(math.abs(q.Position.Y-46)<.001,q.Position.Y)
+        local tension=rope:GetDebugAppliedForce(1).Y
+        if tandem then
+            local second=other:GetDebugAppliedForce(1).Y
+            assert(tension>0 and second>0)
+            tension+=second
+        end
+        assert(math.abs(tension-480)<.01,tension)
+    "#).exec().unwrap();
 }
 
 #[test]
