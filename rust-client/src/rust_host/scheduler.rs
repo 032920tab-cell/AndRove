@@ -749,7 +749,10 @@ fn thread_key(thread: &Thread) -> usize {
 pub(super) fn prune_closed_owners(lua: &Lua, owners: &mut std::collections::HashSet<usize>) {
     let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return };
     let Ok(state) = scheduler.try_borrow() else { return };
-    for item in state.ready.iter().chain(&state.late).chain(&state.sleeping) {
+    let suspended = state.suspended.iter().flat_map(|q| {
+        q.ready.iter().chain(&q.late).chain(&q.sleeping)
+    });
+    for item in state.ready.iter().chain(&state.late).chain(&state.sleeping).chain(suspended) {
         let key = thread_key(&item.thread);
         if owners.contains(&key)
             && matches!(item.thread.status(), ThreadStatus::Finished | ThreadStatus::Error)
@@ -1428,20 +1431,21 @@ pub(super) fn destroy_script_owners(lua: &Lua, ids: &[String]) -> Result<std::co
 
 fn retire_closed(lua: &Lua, keys: &[usize]) -> Result<()> {
     if keys.is_empty() { return Ok(()); }
-    for &key in keys {
-        super::web_lookup::cancel_waiter(lua, key);
+    // Share the index across lookup and scheduler queues during script teardown.
+    let closed = (keys.len() > 1).then(|| keys.iter().copied().collect::<HashSet<_>>());
+    if let Some(closed) = &closed {
+        super::web_lookup::cancel_waiters(lua, |owner| closed.contains(&owner));
+    } else {
+        super::web_lookup::cancel_waiter(lua, keys[0]);
     }
     if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
         let mut state = scheduler.borrow_mut();
-        if keys.len() == 1 {
-            state.remove_queued_thread(keys[0]);
-        } else {
-            let queued: HashSet<_> = keys.iter().copied().filter(|key| {
-                state.tasks.get(key).is_some_and(|task| task.queued > 0)
-            }).collect();
-            if !queued.is_empty() {
-                state.unlink_queued(|key| queued.contains(&key));
+        if let Some(closed) = &closed {
+            if keys.iter().any(|key| state.tasks.get(key).is_some_and(|task| task.queued > 0)) {
+                state.unlink_queued(|key| closed.contains(&key));
             }
+        } else {
+            state.remove_queued_thread(keys[0]);
         }
         for &key in keys {
             if state.tasks.contains_key(&key) {
@@ -2337,7 +2341,7 @@ pub(crate) fn step_phase(
     let fire_result = fire();
     let has_phase_work = {
         let state = scheduler.borrow();
-        !state.ready.is_empty() || state.next_wake_at.is_some()
+        !state.ready.is_empty() || !state.late.is_empty() || state.next_wake_at.is_some()
     };
     let result = fire_result.map(|()| {
         if has_phase_work {
@@ -2943,6 +2947,21 @@ fn step_with_limits_for(
 #[cfg(test)]
 mod queue_diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn phase_drains_late_only_wakeups_before_restoring_ordinary_tasks() -> Result<()> {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler)?;
+        lua.load("task.defer(function() ordinary = true end)").exec()?;
+        let thread = lua.create_thread(lua.load("woke = true").into_function()?)?;
+        step_phase(&lua, &scheduler, Duration::from_millis(50), || {
+            resume_late(&lua, thread, MultiValue::new())
+        })?;
+        lua.load("assert(woke and not ordinary)").exec()?;
+        step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+        lua.load("assert(ordinary)").exec()
+    }
 
     #[test]
     fn failed_resume_keeps_the_error_value_and_lua_frames() {
