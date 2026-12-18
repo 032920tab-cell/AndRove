@@ -8293,6 +8293,7 @@ struct ActivityCounts {
     root: Box<str>,
     stamp: [u64; 5],
     values: [Option<i64>; 2],
+    requested: u8,
 }
 
 fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_only: bool) -> i64 {
@@ -8304,7 +8305,7 @@ fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
             let Ok(st) = state.0.try_borrow() else {
                 drop(state);
                 drop(w);
-                return scan_active_parts(lua, ctx, workspace, moving_only);
+                return scan_active_parts(lua, ctx, workspace, 1 << slot)[slot];
             };
             if st.world_uid == w.uid {
                 sleep = st.sleep_revision;
@@ -8312,34 +8313,41 @@ fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
         }
         [w.uid, w.nodes.epoch(), w.snapshot_revision, w.joint_topology_revision, sleep]
     };
-    if let Some(cache) = lua.app_data_ref::<ActivityCounts>() {
-        if cache.stamp == stamp && cache.root.as_ref() == workspace {
-            if let Some(value) = cache.values[slot] {
-                return value;
+    let request = 1 << slot;
+    let mut mask = request;
+    if let Some(mut cache) = lua.app_data_mut::<ActivityCounts>() {
+        if cache.root.as_ref() == workspace {
+            if cache.stamp == stamp {
+                cache.requested |= request;
+                if let Some(value) = cache.values[slot] { return value; }
+            } else if cache.requested == 3 {
+                // Paired stats readers can share a graph walk. Remember
+                // actual reads, not prefetched slots, for the next frame.
+                mask = 3;
             }
         }
     }
-    let value = scan_active_parts(lua, ctx, workspace, moving_only);
+    let counts = scan_active_parts(lua, ctx, workspace, mask);
+    let values = [0, 1].map(|i| (mask & (1 << i) != 0).then_some(counts[i]));
     if let Some(mut cache) = lua.app_data_mut::<ActivityCounts>() {
-        if cache.root.as_ref() != workspace {
-            cache.root = workspace.into();
-            cache.values = [None; 2];
-        }
-        if cache.stamp != stamp {
+        if cache.stamp != stamp || cache.root.as_ref() != workspace {
+            if cache.root.as_ref() != workspace { cache.root = workspace.into(); }
             cache.stamp = stamp;
-            cache.values = [None; 2];
+            cache.values = values;
+            cache.requested = request;
+        } else {
+            cache.values[slot] = values[slot];
         }
-        cache.values[slot] = Some(value);
-        return value;
+        return counts[slot];
     }
-    let mut values = [None; 2];
-    values[slot] = Some(value);
     // A callback may already hold another VM data guard; caching is optional.
-    let _ = lua.try_set_app_data(ActivityCounts { root: workspace.into(), stamp, values });
-    value
+    let _ = lua.try_set_app_data(ActivityCounts { root: workspace.into(), stamp, values, requested: request });
+    counts[slot]
 }
 
-fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_only: bool) -> i64 {
+fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8) -> [i64; 2] {
+    let moving_only = mask == 2;
+    let motion = mask & 2 != 0;
     let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok();
     let w = ctx.borrow();
     let state = lua.app_data_ref::<LocalPhysicsRef>();
@@ -8374,15 +8382,15 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
     let mut component_count = |id: &str| {
         if covered.contains(id) {
-            return 0;
+            return [0; 2];
         }
         if let Some((key, graph)) = graph.as_ref().and_then(|g|
             g.incident.get_key_value(id).map(|(key, _)| (key.as_str(), g))) {
             if let Ok(parts) = graph.connected_ids(key, &mut covered) {
-                return if awake(id) && parts.iter().all(|p| member(p) && awake(p))
-                    && (!moving_only || moving(id) || parts.iter().any(|p| moving(p))) {
-                    1 + parts.len() as i64
-                } else { 0 };
+                if !awake(id) || !parts.iter().all(|p| member(p) && awake(p)) { return [0; 2]; }
+                let n = 1 + parts.len() as i64;
+                let moves = motion && (moving(id) || parts.iter().any(|p| moving(p)));
+                return [n, if moves { n } else { 0 }];
             }
         }
         // An independent local part needs only one node lookup. Check
@@ -8390,27 +8398,34 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
         // need an anchor or sleep lookup. Keep class defaults intact.
         if let Some(node) = w.nodes.standalone_local(id) {
             let sleeping = state.as_ref().is_some_and(|st| st.sleeping.contains_key(id));
-            if (moving_only || sleeping) && !has_velocity(node, false) {
-                return 0;
-            }
+            let moves = (motion || sleeping) && has_velocity(node, false);
+            if (moving_only || sleeping) && !moves { return [0; 2]; }
             if let Some(Json::Bool(anchored)) = node.local_overrides.get("Anchored")
                 .or_else(|| node.properties.get("Anchored"))
             {
-                return i64::from(!*anchored);
+                return [i64::from(!*anchored), i64::from(!*anchored && moves)];
             }
         }
-        i64::from(awake(id) && (!moving_only || moving(id)))
+        if !awake(id) { return [0; 2]; }
+        [1, i64::from(motion && moving(id))]
+    };
+    let mut total = [0; 2];
+    let mut count = |id: &str| {
+        let [awake, moving] = component_count(id);
+        if !moving_only { total[0] += awake; }
+        if motion { total[1] += moving; }
     };
     if let Some(scan) = scan {
         let mut terrain = scan.terrain.iter().copied().peekable();
         scan.parts.iter().enumerate()
             .filter(|(i, _)| terrain.next_if_eq(i).is_none())
-            .map(|(_, id)| component_count(id)).sum()
+            .for_each(|(_, id)| count(id));
     } else {
         w.nodes.matching_class_ids(|cls| {
             cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
-        }).filter(|id| member(id)).map(component_count).sum()
+        }).filter(|id| member(id)).for_each(count);
     }
+    total
 }
 
 /// Retained solver storage, excluding temporary substep scratch and shared
@@ -10905,6 +10920,36 @@ mod tests {
             }
             eprintln!("moving count, 1000 local parts: {:?}/query", start.elapsed() / 100);
         }
+        for mode in ["moving", "awake", "both"] {
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                for _ in 0..30 {
+                    lua.app_data_mut::<ActivityCounts>().unwrap().stamp[1] = u64::MAX;
+                    if mode != "awake" { assert_eq!(moving_part_count(&lua, &ctx, "ws"), 100); }
+                    if mode != "moving" { assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1000); }
+                }
+                eprintln!("{mode} uncached, 1000 local parts: {:?}/sample", start.elapsed() / 30);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_stats_prefetch_tracks_reads_not_cached_slots() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        lua.load("p = Instance.new('Part', workspace)").exec().unwrap();
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1);
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
+        lua.load("p.AssemblyLinearVelocity = Vector3.xAxis").exec().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 1);
+        let cached = || lua.app_data_ref::<ActivityCounts>().unwrap().values;
+        assert_eq!(cached(), [Some(1), Some(1)]);
+        lua.load("p.Anchored = true").exec().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
+        assert_eq!(cached(), [None, Some(0)]);
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 0);
+        lua.load("p.Anchored = false; p.AssemblyLinearVelocity = Vector3.zero").exec().unwrap();
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1);
+        assert_eq!(cached(), [Some(1), Some(0)]);
     }
 
     #[test]
