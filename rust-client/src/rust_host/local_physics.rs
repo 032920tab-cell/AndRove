@@ -11042,6 +11042,44 @@ mod tests {
     }
 
     #[test]
+    fn welding_a_moving_part_wakes_the_combined_stats_before_stepping() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            sleeper = Instance.new("Part",workspace)
+            sleeper.Size = Vector3.one*2
+            sleeper.Position = Vector3.yAxis*3
+            sleeper.CustomPhysicalProperties = PhysicalProperties.new(1,.5,0)
+            sleeper.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        lua.load(r#"
+            local stats = game:GetService("Stats")
+            assert(workspace:GetNumAwakeParts()==0 and stats.MovingPrimitivesCount==0)
+            local driver = Instance.new("Part",workspace)
+            driver.Size = sleeper.Size
+            driver.CustomPhysicalProperties = sleeper.CustomPhysicalProperties
+            driver.Position = sleeper.Position + Vector3.xAxis*6
+            driver.RootPriority = 127
+            driver.AssemblyLinearVelocity = Vector3.yAxis*20
+            assert(workspace:GetNumAwakeParts()==1 and stats.MovingPrimitivesCount==1)
+            local weld = Instance.new("WeldConstraint",driver)
+            weld.Part0,weld.Part1 = driver,sleeper
+            assert(driver.AssemblyRootPart==driver and sleeper.AssemblyRootPart==driver)
+            assert(math.abs(driver.AssemblyLinearVelocity.Y-10)<.001,"merged momentum")
+            assert(workspace:GetNumAwakeParts()==2,"combined awake")
+            assert(stats.MovingPrimitivesCount==2,"combined moving")
+            local expected = driver:GetVelocityAtPosition(sleeper.Position)
+            weld.Enabled=false
+            assert((sleeper.AssemblyLinearVelocity-expected).Magnitude<.001,"split point velocity")
+            assert(workspace:GetNumAwakeParts()==2 and stats.MovingPrimitivesCount==2,"split motion")
+            sleeper.Anchored=true
+            assert(workspace:GetNumAwakeParts()==1 and stats.MovingPrimitivesCount==1,"independent anchor")
+            weld.Enabled=true
+            assert(workspace:GetNumAwakeParts()==0 and stats.MovingPrimitivesCount==0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn awake_count_tracks_sleep_wake_and_rigid_anchors() {
         let (lua, ctx, sched) = setup_world(vec![]);
         lua.load(r#"
