@@ -428,6 +428,19 @@ fn ends(mc: &MechanicalConstraintSpec) -> [Option<usize>; 2] {
     [mc.ep0.body(), mc.ep1.body()]
 }
 
+// Match the individual projections before any neighboring row moves
+// the endpoints: rods use Attachment0's axis, springs use separation.
+pub(super) fn distance_axis(mc: &MechanicalConstraintSpec, frame: &[f64; 9],
+    delta: [f64; 3], dist: f64, relative: [f64; 3], sign: f64) -> [f64; 3] {
+    if dist > 0. {
+        scale3(delta, sign / dist)
+    } else if matches!(mc.kind, ConstraintKind::Rod { .. }) {
+        col0(frame)
+    } else {
+        scale3(separation_axis(delta, dist, relative), sign)
+    }
+}
+
 pub(super) fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winch> {
     match mc.kind {
         ConstraintKind::Rope { winch, .. } => winch,
@@ -688,7 +701,7 @@ impl Chains {
         let mut previous = [None; 2];
         for &i in path {
             let mc = &joints[i];
-            let (p, _, v, _, a, _) = eval_endpoint(&mc.ep0, bodies);
+            let (p, frame, v, _, a, _) = eval_endpoint(&mc.ep0, bodies);
             let (q, _, u, _, b, _) = eval_endpoint(&mc.ep1, bodies);
             let delta = sub3(q, p);
             let dist = len3(delta);
@@ -702,14 +715,7 @@ impl Chains {
             let error = sign * (dist - target);
             // A small gap still determines the direction of the whole
             // span. Sequential projection can flip the next compressed link.
-            if dist == 0. && command.is_none() {
-                break;
-            }
-            let axis = if dist == 0. {
-                separation_axis(delta, dist, sub3(u, v))
-            } else {
-                scale3(delta, sign / dist)
-            };
+            let axis = distance_axis(mc, &frame, delta, dist, sub3(u, v), sign);
             let current = ends(mc);
             // Pose projection translates the centers. Velocity impulses at
             // the actual attachments also rotate each body. Cache I^-1(r×n)

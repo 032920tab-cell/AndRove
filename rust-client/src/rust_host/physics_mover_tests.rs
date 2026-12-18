@@ -10243,6 +10243,38 @@ fn tiny_gap_uses_separation_not_attachment_orientation() {
 }
 
 #[test]
+fn coincident_distance_chains_resolve_all_links_together() {
+    run(r#"
+        p.Anchored=true
+        for _,class in {"RodConstraint","SpringConstraint","Mixed"} do
+            local last,parts=a,{}
+            for i=1,12 do
+                local q,b=body(0)
+                local kind=if class~="Mixed" then class
+                    elseif i%2==0 then "BallSocketConstraint" else "RodConstraint"
+                local j=Instance.new(kind,q)
+                if kind=="SpringConstraint" then
+                    j.MaxLength,j.MinLength=4,2
+                    j.LimitsEnabled,j.Stiffness,j.Damping=true,0,0
+                elseif kind=="RodConstraint" then
+                    j.Length=2
+                end
+                j.Attachment0,j.Attachment1=last,b
+                parts[i],last=q,b
+            end
+            step()
+            for i,q in parts do
+                local n=if class=="Mixed" then math.ceil(i/2) else i
+                local axis=if class=="SpringConstraint" then Vector3.yAxis else Vector3.xAxis
+                near(q.Position-p.Position,axis*(n*2),class.." link "..i)
+                near(q.AssemblyLinearVelocity,Vector3.zero)
+                q:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn compressed_chain_expands_without_flipping_links() {
     run(r#"
         p.Anchored=true
