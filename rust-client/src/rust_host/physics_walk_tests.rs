@@ -2650,6 +2650,43 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn attachment_drive_rotates_powered_and_free_axes_with_character() {
+    for vector in [false, true] {
+        run(&format!(r#"
+            h.AutoRotate=false
+            local a=Instance.new("Attachment",root)
+            a.CFrame=CFrame.Angles(0,-math.pi/2,0)
+            local d=Instance.new("LinearVelocity",root)
+            d.Attachment0=a
+            d.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+            d.ForceLimitsEnabled=true
+            if {vector} then
+                d.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+                d.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+                d.VectorVelocity=v(12,50,50)
+                d.MaxAxesForce=v(120,0,0)*root.AssemblyMass
+            else
+                d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                d.LineDirection=Vector3.xAxis
+                d.LineVelocity=12
+                d.MaxForce=120*root.AssemblyMass
+            end
+            for _,yaw in {{0,math.pi/2,math.pi}} do
+                root.CFrame=CFrame.new(0,3,0)*CFrame.Angles(0,yaw,0)
+                root.AssemblyLinearVelocity=Vector3.zero
+                local axis=a.WorldCFrame.RightVector
+                local free=v(-axis.Z,0,axis.X)
+                h:Move(free,false)
+                steps(12)
+                local goal=v(0,3,0)+axis*1.8+free*3.2
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-axis*12-free*16).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            end
+        "#));
+    }
+}
+
+#[test]
 fn world_vector_drives_only_powered_axes_on_a_character() {
     for (caps, position, velocity) in [
         ("120,0,0", "1.05,3,3.2", "6,0,16"),

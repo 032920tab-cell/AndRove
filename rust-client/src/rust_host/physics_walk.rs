@@ -778,7 +778,7 @@ impl Nearby<'_> {
         // the load. Reconstruct its velocity change for the capsule sweep,
         // without applying the same impulse a second time.
         if let [MoverSpec::LinearVelocity(d)] = asm.movers.as_slice() {
-            let ((_, axes), limit) = d.world_drive(asm.mass).expect("walker requires a world drive");
+            let ((_, axes), limit) = d.walker_drive(&asm.rot, asm.mass).expect("walker requires a local or world drive");
             walk.input.mover_velocity = Some(asm.lin_vel);
             walk.input.mover_axes = axes;
             asm.lin_vel = walk.motion.velocity;

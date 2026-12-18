@@ -301,17 +301,19 @@ impl OwnedLinear {
 }
 
 impl Drive {
-    pub(super) fn world_drive(&self, mass: f64)
+    pub(super) fn walker_drive(&self, rotation: &[f64; 9], mass: f64)
         -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
-        if self.frame.follows_self || self.frame.has_reference() { return None; }
-        self.motion_target(self.frame.axes, || Some(mass))
+        if self.frame.has_reference() { return None; }
+        self.motion_target(self.frame.basis(rotation), || Some(mass))
     }
 
-    pub(super) fn ramp_times(&self, initial: [f64; 3], mass: f64, gravity: f64, mut emit: impl FnMut(f64)) {
-        let mut delta = sub3(self.target, mul_mat_vec(&transpose_mat(&self.frame.axes), initial));
+    pub(super) fn ramp_times(&self, body: &SimulatedAssembly, gravity: f64, mut emit: impl FnMut(f64)) {
+        let mass = body.mass;
+        let basis = self.frame.basis(&body.rot);
+        let mut delta = sub3(self.target, mul_mat_vec(&transpose_mat(&basis), body.lin_vel));
         let mut bias = [0.; 3];
         for i in 0..3 {
-            if i < self.dimensions { bias[i] = gravity * self.frame.axes[3+i]; }
+            if i < self.dimensions { bias[i] = gravity * basis[3+i]; }
             else { delta[i] = 0.; }
         }
         match self.limit {
@@ -1490,7 +1492,7 @@ pub(super) fn solve(
             let sum = inv0 + inv1;
             let (mut delta, horizontal) = d.correction(&basis, sub3(body.lin_vel, reference), h * sum);
             if let Some(walk) = body.walk.as_ref().filter(|_| h > 0. && d.dimensions > 1) {
-                if let Some(((target, axes), Some(limit @ crate::humanoid_motion::MoverLimit::Magnitude(_)))) = d.world_drive(body.mass) {
+                if let Some(((target, axes), Some(limit @ crate::humanoid_motion::MoverLimit::Magnitude(_)))) = d.walker_drive(&body.rot, body.mass) {
                     let mut initial = walk.motion.velocity;
                     let mut accel = scale3(sub3(body.lin_vel, initial), 1. / h);
                     let driven = axes.apply(initial, target);
