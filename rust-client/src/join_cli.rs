@@ -463,6 +463,42 @@ pub fn run(args: &[String]) -> Result<Value, String> {
     }
 }
 
+// A live capture can stay connected for its entire budget without ever
+// receiving a usable world. Preserve that transport result in live_session,
+// but don't count it as a successful join. A character spawn is optional.
+fn incomplete_join(live: &Value) -> Option<(&'static str, &'static str)> {
+    if live["ok"] != true || live["stage"] != "receive_duration_complete"
+        || live["stopped_by_user"] == true || live["error"].is_string()
+        || live["transport_error"].is_string()
+    {
+        return None;
+    }
+    let vm = &live["engine_runtime"];
+    if live["globals_received"] != true {
+        if live["schema_received"] == false {
+            return Some(("schema", "Session ended before the world schema was installed."));
+        }
+        if live["world_packets_rejected"].as_u64().unwrap_or(0) > 0 {
+            return Some(("globals", "World packets were rejected before the initial world was loaded."));
+        }
+        return Some(("globals", "Session ended before the first world data arrived."));
+    }
+    if live["initial_world_tag_received"] != true {
+        return Some(("world", "Session ended before initial world replication finished."));
+    }
+    // Receive-only captures have no VM. A submitted job proves the VM
+    // reached readiness even if the player was removed during teardown.
+    if vm.is_object() && vm["source_submitted"] != true {
+        if vm["initial_replication_complete"] != true {
+            return Some(("runtime", "Luau did not finish applying the initial world."));
+        }
+        if vm["local_player_bound"] != true {
+            return Some(("local_player", "World received, but the local player was not bound."));
+        }
+    }
+    None
+}
+
 fn finish_session(ready: &mut Value, live: Value, destination_end: Option<Value>) {
     if let Some(destination) = destination_end {
         ready["previous_session"] = live;
@@ -482,6 +518,12 @@ fn finish_session(ready: &mut Value, live: Value, destination_end: Option<Value>
             for key in ["error", "connect_http_status", "join_ready_seen"] {
                 ready[key] = live[key].clone();
             }
+        } else if let Some((stage, message)) = incomplete_join(&live) {
+            ready["ok"] = json!(false);
+            ready["stage"] = json!("join_incomplete");
+            ready["load_stage"] = json!(stage);
+            ready["join_ready_seen"] = json!(false);
+            ready["error"] = json!(message);
         }
         ready["live_session"] = live;
     }
@@ -528,6 +570,42 @@ fn usage() -> String {
 mod tests {
     use super::{parse, Command};
     use std::path::PathBuf;
+
+    #[test]
+    fn elapsed_capture_is_not_a_completed_join() {
+        use serde_json::json;
+        let mut live = json!({"ok":true,"stage":"receive_duration_complete",
+            "schema_received":false,"globals_received":false,"initial_world_tag_received":false,
+            "player_spawned":false,"stayed_open_for_requested_duration":true});
+        for (key, stage) in [("schema_received","schema"), ("globals_received","globals"),
+            ("initial_world_tag_received","world")] {
+            let mut ready = json!({});
+            super::finish_session(&mut ready, live.clone(), None);
+            assert_eq!(ready["ok"], false);
+            assert_eq!(ready["stage"], "join_incomplete");
+            assert_eq!(ready["load_stage"], stage);
+            assert_eq!(ready["live_session"], live);
+            live[key] = json!(true);
+        }
+        let mut ready = json!({});
+        super::finish_session(&mut ready, live.clone(), None);
+        assert_eq!(ready["ok"], true);
+        live["engine_runtime"] = json!({"initial_replication_complete":false,"local_player_bound":false});
+        assert_eq!(super::incomplete_join(&live).unwrap().0, "runtime");
+        live["engine_runtime"]["initial_replication_complete"] = json!(true);
+        assert_eq!(super::incomplete_join(&live).unwrap().0, "local_player");
+        live["engine_runtime"]["source_submitted"] = json!(true);
+        assert!(super::incomplete_join(&live).is_none());
+    }
+
+    #[test]
+    fn incomplete_join_does_not_override_other_end_reasons() {
+        use serde_json::json;
+        for stage in ["user_left", "teleport_requested", "receive_session_ended"] {
+            let live = json!({"ok":true,"stage":stage,"globals_received":false});
+            assert!(super::incomplete_join(&live).is_none());
+        }
+    }
 
     #[test]
     fn allocation_is_not_a_successful_game_connection() {
