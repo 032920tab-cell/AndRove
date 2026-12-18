@@ -114,6 +114,7 @@ pub(crate) struct AgentParameters {
     max_step: f64,
     min_surface_up: f64,
     configuration: Option<Rc<str>>,
+    materials: Option<Rc<MaterialFilter>>,
     can_jump: bool,
     can_climb: bool,
     navigation_links: bool,
@@ -130,6 +131,7 @@ impl Default for AgentParameters {
             max_step: MAX_STEP_UP,
             min_surface_up: 0.,
             configuration: None,
+            materials: None,
             can_jump: true,
             can_climb: false,
             navigation_links: false,
@@ -1912,6 +1914,24 @@ fn under_any(
     answer
 }
 
+#[derive(Debug, PartialEq)]
+struct MaterialFilter {
+    source: String,
+    names: BTreeSet<&'static str>,
+}
+
+impl AgentParameters {
+    fn surface_cost(&self, label: &str, material: Option<&str>) -> f64 {
+        if let Some(filter) = &self.materials {
+            if !material.is_some_and(|name| filter.names.contains(name)) {
+                // Keep the geometry solid, including unsupported walls and ceilings.
+                return f64::INFINITY;
+            }
+        }
+        resolve_cost(&self.costs, label, material)
+    }
+}
+
 fn resolve_cost(costs: &HashMap<String, f64>, label: &str, material: Option<&str>) -> f64 {
     let mut mult = 1.0;
     let label_cost = if !label.is_empty() {
@@ -2092,11 +2112,11 @@ impl NavWorld {
                 if !in_workspace_root(&world, id, &workspace_id, &mut ws_memo) {
                     continue;
                 }
-                terrain::collect(ctx, id, &params.costs, expanded_bounds, &mut solids)?;
+                terrain::collect(ctx, id, params, expanded_bounds, &mut solids)?;
                 Self::collect_terrain(
                     ctx,
                     id,
-                    &params.costs,
+                    params,
                     &expanded_bounds,
                     &mut solids,
                 )?;
@@ -2193,8 +2213,10 @@ impl NavWorld {
                 .unwrap_or_default();
             let cost_mult = if mode == ModifierMode::Excluded {
                 f64::INFINITY
-            } else {
+            } else if mode == ModifierMode::PassThrough || (mode == ModifierMode::Legacy && !can_collide) {
                 resolve_cost(&params.costs, &label, mat_name.as_deref())
+            } else {
+                params.surface_cost(&label, mat_name.as_deref())
             };
 
             if matches!(mode, ModifierMode::PassThrough | ModifierMode::Excluded)
@@ -2335,7 +2357,7 @@ impl NavWorld {
     fn collect_terrain(
         ctx: &WorldRef,
         id: &str,
-        costs: &HashMap<String, f64>,
+        params: &AgentParameters,
         expanded_bounds: &Bounds,
         solids: &mut Vec<SolidObstacle>,
     ) -> Option<()> {
@@ -2396,7 +2418,7 @@ impl NavWorld {
                     let name = code.and_then(|n| material_names().get(&slots.snapshot_code(n)))
                         .map(String::as_str).or_else(|| value["$enum"]["name"].as_str());
                     if name == Some("Air") { return None; }
-                    Some(resolve_cost(costs, "", name))
+                    Some(params.surface_cost("", name))
                 };
                 let common_cost = cost(&data["material"]);
 
@@ -2459,7 +2481,7 @@ impl NavWorld {
                 let Ok(verts) = super::geometry::mesh_world_points(
                     ctx, id, verts_json, data["local_scaled"] == true,
                 ) else { return Some(()); };
-                let cost_mult = resolve_cost(costs, "", mat_name);
+                let cost_mult = params.surface_cost("", mat_name);
                 for face in faces_json {
                     let Some(f) = face.as_array().filter(|f| f.len() == 3) else {
                         continue;
@@ -3418,7 +3440,27 @@ impl AgentParameters {
             number("AgentMaxStepHeight", 256., true)?);
         let angle = number("AgentMaxSlopeAngle", 90., true)?;
         let min_up = if angle == 90. { 0. } else { angle.to_radians().cos() };
-        let changed = dimensions != (self.radius, self.height, self.max_step)
+        let raw = read_prop_non_materializing(&w, id, class, "SupportedMaterials");
+        let source = raw.as_ref().and_then(Json::as_str).unwrap_or("").trim();
+        let materials_changed = self.materials.as_ref().map_or("", |f| f.source.as_str()) != source;
+        if materials_changed {
+            self.materials = if source.is_empty() {
+                None
+            } else {
+                if source.len() > 4096 {
+                    return Err(err("NavigationMeshConfiguration.SupportedMaterials is too long"));
+                }
+                let mut names = BTreeSet::new();
+                for item in source.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let key = item.strip_prefix("Enum.Material.").unwrap_or(item);
+                    let name = material_names().values().find(|name| name.as_str() == key)
+                        .ok_or_else(|| err("Invalid NavigationMeshConfiguration.SupportedMaterials"))?;
+                    names.insert(name.as_str());
+                }
+                Some(Rc::new(MaterialFilter { source: source.to_owned(), names }))
+            };
+        }
+        let changed = materials_changed || dimensions != (self.radius, self.height, self.max_step)
             || self.min_surface_up != min_up;
         self.min_surface_up = min_up;
         (self.radius, self.height, self.max_step) = dimensions;

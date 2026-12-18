@@ -2795,6 +2795,33 @@ mod tests {
     }
 
     #[test]
+    fn navigation_material_filters_refresh_routes_on_parts_and_terrain() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local options = {NavigationMeshConfiguration=cfg, AgentCanJump=false}
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,40)
+            floor.Position, floor.Material = Vector3.new(0,-.5,0), Enum.Material.Ice
+            workspace.Terrain:FillBlock(CFrame.new(0,-2,200), Vector3.new(96,4,40), Enum.Material.Grass)
+            for _,z in {0,200} do
+                local a,b = Vector3.new(-20,0,z), Vector3.new(20,0,z)
+                local f = nav:CreatePathFollower(options)
+                f:SetDestination(b)
+                for _,list in {"Ice", "Grass", "Ice, Grass", "Metal", ""} do
+                    cfg.SupportedMaterials = list
+                    local ok = list == "" or string.find(list, z==0 and "Ice" or "Grass") ~= nil
+                    local route = nav:FindPathAsync(a,b,options)
+                    assert((route.status.Name=="Success")==ok, z.." "..list.." "..route.status.Name)
+                    f:Update(a)
+                    assert((f.Status.Name=="TraversingPath")==ok, z.." "..list.." "..f.Status.Name)
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn navigation_modifier_scales_clearance_for_model_walls() {
         let (lua, _) = setup();
         lua.load(r#"

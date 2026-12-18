@@ -39,7 +39,7 @@ pub(super) fn collect_grid(
 pub(super) fn collect(
     ctx: &WorldRef,
     id: &str,
-    costs: &HashMap<String, f64>,
+    params: &AgentParameters,
     bounds: Bounds,
     solids: &mut Vec<SolidObstacle>,
 ) -> Option<()> {
@@ -94,7 +94,7 @@ pub(super) fn collect(
                 half: std::array::from_fn(|i| (high[i] - low[i]) * 0.5),
                 rot_xz: [1., 0., 0., 1.],
             },
-            cost_mult: resolve_cost(costs, "", material),
+            cost_mult: params.surface_cost("", material),
             label: String::new(),
             is_truss: false,
         });
@@ -133,7 +133,7 @@ mod tests {
         NavWorld::collect_terrain(
             &ctx,
             &id,
-            &HashMap::from([("Ice".into(), 9.)]),
+            &AgentParameters { costs: HashMap::from([("Ice".into(), 9.)]), ..Default::default() },
             &Bounds {
                 low: [0.; 3],
                 high: [8., 4., 4.],
@@ -191,12 +191,13 @@ mod tests {
             ("Rock".into(), 3.),
             ("Grass".into(), 2.),
         ]);
+        let params = AgentParameters { costs, ..Default::default() };
         let verify = |expected| {
             let mut solids = Vec::new();
             collect(
                 &ctx,
                 &id,
-                &costs,
+                &params,
                 Bounds {
                     low: [0.; 3],
                     high: [8., 4., 4.],
@@ -250,7 +251,7 @@ mod tests {
         collect(
             &ctx,
             &id,
-            &HashMap::new(),
+            &AgentParameters::default(),
             Bounds {
                 low: [0.; 3],
                 high: [4., 8., 4.],
