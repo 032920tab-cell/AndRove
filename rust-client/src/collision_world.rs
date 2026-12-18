@@ -1655,8 +1655,11 @@ impl CollisionWorld {
                     start, [0., 1., 0.], radius, (linear[1] + bend * limit) * limit,
                 ) else { continue };
                 let speed = (linear[1] * linear[1] + 4. * bend * rise).max(0.).sqrt();
-                if speed * -normal[1] > EPS && accept(normal) {
-                    let t = 2. * rise / (linear[1] + speed);
+                // A lift pressing against a ceiling starts at zero speed
+                // but immediately accelerates into it. Avoid 0/0 here.
+                let resting = rise == 0. && linear[1] == 0. && bend > 0.;
+                if (resting || speed * -normal[1] > EPS) && accept(normal) {
+                    let t = if resting { 0. } else { 2. * rise / (linear[1] + speed) };
                     if t <= limit {
                         limit = t;
                         best = Some((t, RayHit { position: at(t), normal, collider: i, distance: rise }));
@@ -1677,12 +1680,13 @@ impl CollisionWorld {
                 // whether the normal velocity is distinguishable from zero.
                 let noise = 8. * f64::EPSILON * radius.max(1.);
                 if gap <= noise || (gap <= 1e-12 && approach > 1e-4 && gap <= approach * (limit - t)) {
-                    if accept(normal) && approach > EPS && (t > 0. || gap >= -1e-6) {
+                    let resting = radius > 0. && t == 0. && approach == 0. && bend * normal[1] < 0.;
+                    if accept(normal) && (resting || approach > EPS) && (t > 0. || gap >= -1e-6) {
                         // Near a tangent, confirm entry just beyond the
                         // candidate. Large sideways speed alone need not
                         // imply a graze (e.g. a long flat ceiling).
                         let speed = length([linear[0], linear[1] + 2. * bend * t, linear[2]]);
-                        if approach <= speed * 1e-6 && gap >= -noise {
+                        if !resting && approach <= speed * 1e-6 && gap >= -noise {
                             let check = at(t + (gap + 8. * noise) / approach);
                             if shape.surface_distance(check, radius + noise)
                                 .is_none_or(|(_, d)| d >= radius - noise) { break; }

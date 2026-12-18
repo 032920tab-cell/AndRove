@@ -924,7 +924,7 @@ impl Motion {
         let mut turnaround = None;
         if !grounded && (rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
-            let impact = if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && vy != v[1]) {
+            let impact = if let Some(initial) = airborne_vy.filter(|&vy| vy >= 0. && vy != v[1]) {
                 let linear = [p[0] - start[0], initial * dt, p[2] - start[2]];
                 world.jump_head(start, linear, (v[1] - initial) * dt * 0.5, radius, scratch)
             } else {
@@ -945,7 +945,7 @@ impl Motion {
                 }));
                 p[1] = position[1].max(self.position[1]);
                 v[1] = 0.;
-                Some((fraction, position, (-gravity * dt * (1. - fraction)).max(-TERMINAL_SPEED)))
+                Some((fraction, position, (-gravity * dt * (1. - fraction)).clamp(-TERMINAL_SPEED, 0.)))
             } else if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && v[1] < 0.) {
                 // A short jump can cross its own takeoff height again in
                 // this step. Split the speed-limited arc at zero velocity
@@ -2662,6 +2662,31 @@ mod tests {
         inp.forced = Some(DEAD);
         run(&world, &mut m, inp, 0.5);
         assert_eq!(m.state, DEAD);
+    }
+
+    #[test]
+    fn lift_from_rest_hits_ceiling_at_half_time_and_stays_in_contact() {
+        let world = CollisionWorld::new(vec![block([0., 5.375, 0.], [8., 0.5, 8.])]);
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([0., 100., 0.]);
+        cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+        cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 100.));
+        for horizontal in [0., 2.] {
+            let mut m = Motion::new([0., 3., 0.], [horizontal, 0., 0.], false);
+            for (fraction, speed) in [(0.5, 5.), (0., 0.), (0., 0.)] {
+                let mut head = None;
+                m.step_with_contacts(&world, &r15(), &params(), &cmd, 0.1,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, contact| {
+                        if let Some(c) = contact.filter(|c| c.normal[1] < -0.9) {
+                            head = Some((c.fraction, c.velocity[1]));
+                        }
+                    });
+                let (t, vy) = head.expect("lift must contact roof");
+                assert!((t - fraction).abs() < 1e-8 && (vy - speed).abs() < 1e-8, "{t} {vy}");
+                assert!((m.position[1] - 3.125).abs() < 1e-8);
+                assert_eq!(m.velocity[1], 0.);
+            }
+        }
     }
 
     #[test]
