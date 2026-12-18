@@ -6556,6 +6556,7 @@ pub(crate) fn emit_property_changed_value(
         && value.and_then(Json::as_bool).or_else(|| get_property(ctx, id, key).ok()?.as_bool()) == Some(false)
     {
         super::frame_phases::local_physics::disable_touches(lua, ctx, id);
+        super::frame_phases::character_touch::disable_touches(lua, ctx, id);
         super::signals::disable_touches(lua, ctx, id)?;
         let transmitter = ctx.borrow().first_child_of_class(id, "TouchTransmitter");
         if let Some(child) = transmitter {

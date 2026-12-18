@@ -182,6 +182,44 @@ fn a_disabled_connection_is_skipped_and_runs_again_once_enabled() {
 }
 
 #[test]
+fn character_touch_restarts_only_interrupted_pairs_between_frames() {
+    let (lua, ctx, sched) = setup(true);
+    lua.load(r#"
+        root, sensor, events = workspace.Tester.HumanoidRootPart, workspace.Sensor, {}
+        sensor.CFrame = root.CFrame
+        local stable = sensor:Clone()
+        stable.Parent = workspace
+        root.Touched:Connect(function(p)
+            if p == sensor then table.insert(events, "+") end
+        end)
+        root.TouchEnded:Connect(function(p)
+            if p == sensor then table.insert(events, "-") end
+            if p == stable then table.insert(events, "unexpected") end
+        end)
+    "#).exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    lua.load(r#"
+        assert(table.concat(events) == "+")
+        for i = 1,2 do
+            sensor.CanTouch = false
+            assert(not table.find(root:GetTouchingParts(), sensor))
+            sensor.CanTouch = true
+        end
+    "#).exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<String>(&lua, "return table.concat(events)"), "+-+");
+    let start = ctx.borrow().sequence;
+    world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":start+2,"actions":[
+            {"kind":"set","id":"sensor","sequence":start+1,"fields":{"CanTouch":false}},
+            {"kind":"set","id":"sensor","sequence":start+2,"fields":{"CanTouch":true}}
+        ]
+    }), None).unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<String>(&lua, "return table.concat(events)"), "+-+-+");
+}
+
+#[test]
 fn parts_outside_workspace_and_no_touch_parts_never_touch() {
     let (lua, ctx, sched) = setup(true);
     lua.load(

@@ -40,6 +40,7 @@ type ContactPairs = BTreeSet<(Arc<str>, Arc<str>)>;
 struct ActiveContacts {
     world: u64,
     pairs: ContactPairs,
+    departed: Vec<(Arc<str>, Arc<str>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -226,8 +227,17 @@ fn in_workspace(ctx: &world::WorldRef, id: &str, workspace: &str) -> bool {
     false
 }
 
-fn store(lua: &Lua, world: u64, pairs: ContactPairs) {
-    lua.set_app_data(ActiveContacts { world, pairs });
+// Keep a single departure per sampled pair even if both endpoints
+// toggle repeatedly before the next character step.
+pub(crate) fn disable_touches(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    let Some(mut active) = lua.app_data_mut::<ActiveContacts>() else { return };
+    if active.world != ctx.borrow().uid { return; }
+    let ActiveContacts { pairs, departed, .. } = &mut *active;
+    pairs.retain(|(a, b)| {
+        if a.as_ref() != id && b.as_ref() != id { return true; }
+        departed.push((a.clone(), b.clone()));
+        false
+    });
 }
 
 /// A poll is not a subscription. Sample just this endpoint without
@@ -345,10 +355,9 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         return Ok(());
     }
     let world_key = ctx.borrow().uid;
-    let previous = lua
+    let ActiveContacts { pairs: previous, departed, .. } = lua
         .remove_app_data::<ActiveContacts>()
         .filter(|active| active.world == world_key)
-        .map(|active| active.pairs)
         .unwrap_or_default();
     // No new or ending contacts can be delivered without observers or
     // prior pairs. Resolving the character walks its hierarchy and reads
@@ -361,7 +370,10 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     let Some(current) = sample(lua, ctx, &listeners) else { return Ok(()) };
     let began: Vec<_> = current.difference(&previous).cloned().collect();
     let ended: Vec<_> = previous.difference(&current).cloned().collect();
-    store(lua, world_key, current);
+    lua.set_app_data(ActiveContacts { world: world_key, pairs: current, departed: Vec::new() });
+    for (listener, part) in departed {
+        fire_pair(lua, ctx, &listener, &part, "TouchEnded")?;
+    }
     for (listener, part) in began {
         fire_pair(lua, ctx, &listener, &part, "Touched")?;
     }
