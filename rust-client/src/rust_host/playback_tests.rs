@@ -1404,6 +1404,62 @@ fn local_graph_registration_snapshots_typed_parameter_defaults() -> mlua::Result
 }
 
 #[test]
+fn plain_clip_loop_boundaries_and_large_clock_steps() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        function newTrack(speed)
+            local t = animator:LoadAnimation(workspace.IncomingAnimation)
+            t:Play(0, 1, speed)
+            return t
+        end
+        forward = newTrack(1)
+        reverse = newTrack(-1)
+        function watch(track)
+            local events = {}
+            track:GetMarkerReachedSignal("hit"):Connect(function(v) table.insert(events, v) end)
+            track.DidLoop:Connect(function() table.insert(events, "loop") end)
+            return events
+        end
+        f, r = watch(forward), watch(reverse)
+    "#).exec()?;
+    complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://12345","clip":{
+        "version":1,"kind":"KeyframeSequence","length":1.0,"looped":true,"priority":null,
+        "keyframes":[
+            {"time":0.0,"name":"Keyframe","markers":[{"name":"hit","value":"a"}]},
+            {"time":1.0,"name":"Keyframe","markers":[{"name":"hit","value":"b"}]}
+        ]}}]))?;
+    lua.load("reverse.TimePosition = 1").exec()?;
+    step(&lua, &ctx, 2.)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(table.concat(f, ",") == "a,b,loop,a,b,loop,a", table.concat(f, ","))
+        assert(table.concat(r, ",") == "a,loop,b,a,loop,b", table.concat(r, ","))
+    "#).exec()?;
+    step(&lua, &ctx, 0.125)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(#f == 7 and #r == 6)
+        forward:Destroy()
+        reverse:Destroy()
+        fast = newTrack(1000)
+        back = newTrack(-1000)
+        back.TimePosition = 1
+        once = newTrack(1000)
+        once.Looped = false
+        hits = watch(once)
+    "#).exec()?;
+    step(&lua, &ctx, 1.00025)?;
+    super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    lua.load(r#"
+        assert(fast.IsPlaying and math.abs(fast.TimePosition - .25) < .00001)
+        assert(back.IsPlaying and math.abs(back.TimePosition - .75) < .00001)
+        assert(not once.IsPlaying and once.TimePosition == 1 and table.concat(hits, ",") == "a,b")
+    "#).exec()
+}
+
+#[test]
 fn keyframe_ranges_match_linear_crossings_in_both_directions() {
     let rows: Vec<_> = [0., 0., 0.5, 1., 1., 2., 2.].into_iter().enumerate()
         .map(|(i,time)| json!({"name":i.to_string(),"time":time,"poses":[]}))

@@ -4422,6 +4422,29 @@ fn advance_tracks(
         }
         let mut remaining = elapsed * rate.abs();
         let forward = rate > 0.;
+        if t.graph_source.is_none() && remaining.is_finite() {
+            let distance = if forward { length - t.position } else { t.position };
+            if !t.looped {
+                // Even a very large step can cross at most one clip here.
+                remaining = remaining.min(distance.max(0.));
+            }
+            // Plain clips without observers have no per-keyframe work. Skip
+            // whole loops arithmetically, preserving the reverse endpoint.
+            if !watched {
+                t.start_pending = false;
+                if remaining < distance {
+                    t.position += if forward { remaining } else { -remaining };
+                } else if t.looped {
+                    let offset = (remaining - distance).rem_euclid(length);
+                    t.position = if forward { offset } else { length - offset };
+                    t.wrapped = true;
+                } else {
+                    t.position = if forward { length } else { 0. };
+                    t.finish(lua)?;
+                }
+                continue;
+            }
+        }
         // The graph stays active until stopped, even after its only input
         // has stopped advancing. Do not synthesize extra root loop events.
         let once = t.graph_source.as_ref().is_some_and(|g| g.single_once());
@@ -4497,6 +4520,17 @@ fn advance_tracks(
                 t.start_pending = true;
             }
             if remaining <= 0. && !pending {
+                // A plain loop has already moved to the incoming endpoint.
+                // Deliver its markers now, not on the next nonzero step.
+                if t.graph_source.is_none() {
+                    t.start_pending = false;
+                    if fire_animation_frames(
+                        lua, ctx, &t, clip, clips, length, t.position, t.position,
+                        forward, true, &mut animation_work,
+                    ).is_err() {
+                        t.finish(lua)?;
+                    }
+                }
                 break;
             }
         }
