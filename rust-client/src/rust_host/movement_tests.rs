@@ -42,6 +42,40 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn welded_lift_tracks_member_rotation_mass_and_disconnect() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        root.Size = Vector3.new(2,2,1)
+        member = Instance.new("Part", workspace)
+        member.Size = root.Size
+        member.CFrame = CFrame.Angles(0,0,math.pi/2)
+        local base = root.AssemblyMass * 100
+        local lift = Instance.new("VectorForce", workspace)
+        lift.ApplyAtCenterOfMass = true
+        lift.Attachment0 = Instance.new("Attachment",member)
+        lift.Force = Vector3.xAxis * base
+        local extra = Instance.new("BodyForce",member)
+        extra.Force = Vector3.yAxis * base
+        weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root, member
+    "#).exec().unwrap();
+    for (edit, expected) in [("",100.), ("member.Massless=true",200.),
+        ("weld.Enabled=false",0.), ("weld.Enabled=true",200.), ("weld:Destroy()",0.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().expect("missing lift");
+        assert!((last["vertical_accel"].as_f64().unwrap()-expected).abs()<1e-4, "{edit}: {last}");
+    }
+}
+
+#[test]
 fn vertical_force_intents_follow_attachment_edits_and_removal() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();

@@ -522,6 +522,9 @@ fn active_character_mover_velocity(
 }
 
 fn vertical_accel(ctx: &WorldRef, root: &str) -> f64 {
+    use crate::rust_host::geometry::{mass_assembly_members, mass_value_for_members};
+    // Resolve the rigid component at most once for membership and mass.
+    let mut members = None;
     let mut force = 0.;
     for class in ["BodyForce", "VectorForce"] {
         let ids = {
@@ -530,13 +533,17 @@ fn vertical_accel(ctx: &WorldRef, root: &str) -> f64 {
             w.nodes.class_ids_unordered(&[class])
         };
         for id in ids {
-            if let Some(y) = crate::rust_host::frame_phases::local_physics::character_lift(ctx, &id, class, root) {
+            let belongs = |part: &str| part == root ||
+                members.get_or_insert_with(|| mass_assembly_members(ctx, root).ok())
+                    .as_ref().is_some_and(|parts| parts.iter().any(|p| p == part));
+            if let Some(y) = crate::rust_host::frame_phases::local_physics::character_lift(ctx, &id, class, belongs) {
                 force += y;
             }
         }
     }
     if force == 0. { return 0.; }
-    crate::rust_host::geometry::query_mass(ctx, root, "AssemblyMass", &mut 0)
+    let Some(parts) = members.unwrap_or_else(|| mass_assembly_members(ctx, root).ok()) else { return 0.; };
+    mass_value_for_members(ctx, root, "AssemblyMass", &parts)
         .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.)
         .map(|m| force / m).filter(|a| a.is_finite() && a.abs() <= 1e6).unwrap_or(0.)
 }

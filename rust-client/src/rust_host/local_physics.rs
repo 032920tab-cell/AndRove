@@ -9175,14 +9175,15 @@ fn centered_lift(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> Op
     (x.abs() <= tolerance && z.abs() <= tolerance && y.is_finite()).then_some(y)
 }
 
-pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str, root: &str) -> Option<f64> {
+pub(crate) fn character_lift(ctx: &world::WorldRef, id: &str, class: &str,
+    belongs: impl FnOnce(&str) -> bool) -> Option<f64> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
     let (part, spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
-    if part != root { return None; }
+    if !belongs(&part) { return None; }
     let MoverSpec::Force { force, frame, location: None } = spec else { return None };
-    let rot = if frame.fixed_world() { IDENTITY_ROT } else { read_part_frame(ctx, root)?.1 };
+    let rot = if frame.fixed_world() { IDENTITY_ROT } else { read_part_frame(ctx, &part)?.1 };
     centered_lift(&frame, &rot, force)
 }
 

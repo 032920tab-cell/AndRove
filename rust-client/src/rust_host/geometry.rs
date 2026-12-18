@@ -5366,7 +5366,7 @@ fn mass_center_report_current(ctx: &WorldRef, id: &str) -> bool {
         && mesh_center_inputs_current(ctx, id, revision)
 }
 
-fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
+pub(super) fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
     super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?.connected(id, true)
 }
 
@@ -5689,7 +5689,7 @@ pub(super) fn query_mass(
     mass_value_for_members(ctx, id, key, &members)
 }
 
-fn mass_value_for_members(
+pub(super) fn mass_value_for_members(
     ctx: &WorldRef, id: &str, key: &str, members: &[String],
 ) -> mlua::Result<Json> {
     let is_center = key == "AssemblyCenterOfMass";
