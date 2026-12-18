@@ -1065,6 +1065,7 @@ struct ReceivedWorld {
     reader: ReaderId,
     acknowledged: u64,
     initial_tag: bool,
+    world_and_player_seen: bool,
     markers: MarkerQueue,
     pings: PingCounts,
     validated_pings: Vec<PingItem>,
@@ -1209,6 +1210,7 @@ impl ReceivedWorld {
             reader,
             acknowledged: 0,
             initial_tag: false,
+            world_and_player_seen: false,
             markers: MarkerQueue::new(),
             pings: PingCounts::default(),
             validated_pings: Vec::new(),
@@ -1905,9 +1907,13 @@ impl ReceivedWorld {
             .or_default()
             .observe(stage);
         let stage = Instant::now();
-        if self.engine.is_some() {
-            let local_player = self.local_player()?;
-            if let Err(error) = self.engine.as_mut().unwrap().observe(
+        // Track the overlap, not two independent milestones: a player
+        // removed before tag 13 never joined the completed world. Reuse
+        // the VM's lookup and stop looking up receive-only joins once seen.
+        if let Some(engine) = self.engine.as_mut() {
+            let local_player = local_player_id(&view, &self.player_ids, self.user_id)?;
+            self.world_and_player_seen |= self.initial_tag && local_player.is_some();
+            if let Err(error) = engine.observe(
                 &self.core,
                 previous,
                 &entry.value,
@@ -1920,6 +1926,8 @@ impl ReceivedWorld {
                 self.engine_error = Some(error);
             }
             self.flush_remote_physics_poses();
+        } else if self.initial_tag && !self.world_and_player_seen {
+            self.world_and_player_seen = local_player_id(&view, &self.player_ids, self.user_id)?.is_some();
         }
         self.stage_timings
             .entry("vm_enqueue")
@@ -2965,6 +2973,7 @@ impl ReceivedWorld {
             "remote_rpc_pending":self.rpc.as_ref().map_or(0,RpcSession::pending_len),
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
+        report["world_and_player_seen"] = json!(self.world_and_player_seen);
         report["streaming"] = self.streaming.report();
         report["character_contacts_dropped"] = json!(self.character_contacts_dropped);
         // The own root as received: which part, its owner and pose fields.
@@ -7451,6 +7460,27 @@ mod runtime_tests {
         assert_eq!(p["world_packets_committed"], 1);
         assert_eq!(p["world_nodes"], 2);
         assert_eq!(p["initial_world_tag_received"], false);
+    }
+
+    #[test]
+    fn receive_only_join_requires_world_and_player_to_overlap() {
+        for player_first in [false, true] {
+            let mut world = engine_world();
+            assert!(world.engine.is_none());
+            world.ingest(&fixture_globals()).unwrap();
+            let player = fixture_create(3, 2, &42f64.to_le_bytes(), 2);
+            let tag = [131, 16, 13, 0, 0, 0, 0];
+            let remove = [131, 1, 1, 3, 0, 0, 0, 0];
+            world.ingest(if player_first { &player } else { &tag }).unwrap();
+            assert_eq!(world.summary()["world_and_player_seen"], false);
+            world.ingest(if player_first { &tag } else { &player }).unwrap();
+            assert_eq!(world.summary()["world_and_player_seen"], true);
+            // Losing the issued player remains a terminal RPC identity
+            // failure, but must not erase evidence of the earlier join.
+            assert_eq!(world.ingest(&remove).unwrap_err(), "remote-request-rejected");
+            assert_eq!(world.local_player().unwrap(), None);
+            assert_eq!(world.summary()["world_and_player_seen"], true);
+        }
     }
 
     #[test]

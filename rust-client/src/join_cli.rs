@@ -490,6 +490,9 @@ fn incomplete_join(live: &Value) -> Option<(&'static str, &'static str)> {
     if live["initial_world_tag_received"] != true {
         return Some(("world", "Session ended before initial world replication finished."));
     }
+    if live["world_and_player_seen"] == false {
+        return Some(("local_player", "The completed world never contained a unique local player."));
+    }
     // Receive-only captures have no VM. A submitted job proves the VM
     // reached readiness even if the player was removed during teardown.
     if vm.is_object() && vm["source_submitted"] != true {
@@ -592,6 +595,9 @@ mod tests {
             live[key] = json!(true);
         }
         let mut ready = json!({});
+        live["world_and_player_seen"] = json!(false);
+        assert_eq!(super::incomplete_join(&live).unwrap().0, "local_player");
+        live["world_and_player_seen"] = json!(true);
         super::finish_session(&mut ready, live.clone(), None);
         assert_eq!(ready["ok"], true);
         live["engine_runtime"] = json!({"initial_replication_complete":false,"local_player_bound":false});
