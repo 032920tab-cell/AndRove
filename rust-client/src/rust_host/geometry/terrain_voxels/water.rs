@@ -476,17 +476,69 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
     let top = max[1] + CELL_SIZE + 1e-7;
     let mut cache = grid.water.disk.borrow_mut();
     if let Some(old) = cache.as_ref() {
-        if old.center == center && old.radius == radius && old.bottom == bottom && old.top == top {
-            return old.slabs.clone();
+        if old.slabs.is_some() {
+            let clearance = old.radius - radius;
+            let dx = center[0] - old.center[0];
+            let dz = center[1] - old.center[1];
+            if bottom >= old.bottom && top <= old.top && clearance >= 0.
+                && dx*dx + dz*dz <= clearance*clearance
+            {
+                return old.slabs.clone();
+            }
+        } else if old.center == center && old.radius == radius && old.bottom == bottom && old.top == top {
+            return None;
         }
     }
-    let slabs = local_runs(grid, |a,b| {
+    // Cache nearby cells too, but still clip against the exact current
+    // body at use time. Never let padding alone exhaust the slab budget.
+    let collect = |margin: f64| local_runs(grid, |a,b| {
         let dx = (a[0]-center[0]).max(center[0]-b[0]).max(0.);
         let dz = (a[2]-center[1]).max(center[1]-b[2]).max(0.);
-        b[1] >= bottom && a[1] <= top && dx*dx + dz*dz <= radius*radius
-    }).filter(|runs| runs.len() <= 512).map(std::rc::Rc::from);
-    *cache = Some(Box::new(DiskRegion { center, radius, bottom, top, slabs: slabs.clone() }));
+        b[1] >= bottom - margin && a[1] <= top + margin
+            && dx*dx + dz*dz <= (radius + margin).powi(2)
+    }).filter(|runs| runs.len() <= 512);
+    let mut margin = CELL_SIZE * 0.25;
+    let slabs = collect(margin).or_else(|| {
+        margin = 0.;
+        collect(0.)
+    }).map(std::rc::Rc::from);
+    *cache = Some(Box::new(DiskRegion {
+        center, radius: radius + margin, bottom: bottom - margin, top: top + margin, slabs: slabs.clone(),
+    }));
     slabs
+}
+
+#[test]
+fn moving_disk_reuses_covered_water_and_refreshes_on_exit_or_edit() {
+    use std::rc::Rc;
+    let mut grid = TerrainGrid::default();
+    for x in -16..16 {
+        for y in 0..9 {
+            for z in -16..16 {
+                if (x+y+z)%2 == 0 || x*x+z*z < 13*13 {
+                    grid.set_voxel([x,y,z], MATERIAL_WATER, 255).unwrap();
+                }
+            }
+        }
+    }
+    assert!(local_slabs(&grid).is_none());
+    let sample = |grid: &TerrainGrid, dx, dy, dz| disk_slabs(grid,
+        [dx-44., dy, dz-44.], [dx+44., dy+32., dz+44.]).unwrap();
+    let first = sample(&grid, 0., 0., 0.);
+    for frame in 1..=60 {
+        let t = frame as f64 / 60.;
+        let moved = sample(&grid, 0.6*t, -0.5*t, 0.4*t);
+        assert!(Rc::ptr_eq(&first, &moved), "rebuilt at frame {frame}");
+    }
+    let outside = sample(&grid, 5., 0., 0.);
+    assert!(!Rc::ptr_eq(&first, &outside));
+    grid.set_voxel([0,1,0], MATERIAL_AIR, 0).unwrap();
+    let edited = sample(&grid, 5., 0., 0.);
+    assert!(!Rc::ptr_eq(&outside, &edited));
+    assert!(!edited.iter().any(|(lo,hi,_)| (0..3).all(|i| {
+        let point = [2.,6.,2.][i];
+        lo[i] <= point && point < hi[i]
+    })));
 }
 
 // The sensor includes a touching face and needs a whole voxel above the
