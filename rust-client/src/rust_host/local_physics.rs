@@ -9213,22 +9213,26 @@ pub(crate) enum SpinRow {
     Gyro { rotation: [f64; 9], gain: f64, damping: f64, limits: [Option<f64>; 3] },
 }
 
-pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str, root: &str,
-    belongs: impl Fn(&str) -> bool) -> Option<Option<SpinRow>> {
+pub(crate) fn character_spin_drive(ctx: &world::WorldRef, id: &str, class: &str, root: &str,
+    belongs: impl Fn(&str) -> bool) -> Option<(bool, Option<SpinRow>)> {
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
     let (part, mut spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
     if !belongs(&part) || spec.relative_body().is_some_and(belongs) { return None; }
     let (pos, rot) = read_part_frame(ctx, &part)?;
-    if !drives_yaw(&spec, pos, &rot) { return None; }
+    let locks_yaw = drives_yaw(&spec, pos, &rot);
+    if matches!(&spec, MoverSpec::BodyGyro { max_torque, .. }
+        | MoverSpec::BodyAngularVelocity { max_torque, .. } if max_torque.iter().all(|v| *v <= 0.)) {
+        return None;
+    }
     if part != root && matches!(spec, MoverSpec::BodyGyro { .. } | MoverSpec::AlignOrientation(_)) {
         let (root_pos, root_rot) = read_part_frame(ctx, root)?;
         let inv = transpose_mat(&root_rot);
         spec.rebase(mul_mat_vec(&inv, sub3(pos, root_pos)), mul_mat(&inv, &rot));
     }
     let limits = |v: [f64; 3]| v.map(|x| x.is_finite().then_some(x.max(0.)));
-    Some(match spec {
+    Some((locks_yaw, match spec {
         MoverSpec::AlignOrientation(d) => d.prediction_row(ctx),
         MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &part, &rot, root),
         MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } =>
@@ -9236,7 +9240,7 @@ pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str, 
         MoverSpec::BodyGyro { target_rot, max_torque, p, d } =>
             Some(SpinRow::Gyro { rotation: target_rot, gain: p, damping: d, limits: limits(max_torque) }),
         _ => None,
-    })
+    }))
 }
 
 // Store I / MaxTorque in root coordinates. Its product with a requested

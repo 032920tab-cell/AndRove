@@ -416,6 +416,7 @@ struct RelativeSpin {
 
 #[derive(Debug)]
 struct MotorGroup {
+    free_yaw: bool,
     direct_local: Option<[f64;3]>,
     relative: Vec<RelativeSpin>,
     initial_rate: Option<[f64;3]>,
@@ -822,7 +823,12 @@ impl LivePhysicsSimulator {
             if let Some(target) = self.motor_spin {
                 let before = self.rotation;
                 self.advance_motor(target, self.stepper.step_seconds);
-                if self.motor_rate[0] == 0. && self.motor_rate[2] == 0. {
+                let free_yaw = self.motor_group.as_ref().is_some_and(|g| g.free_yaw);
+                if free_yaw {
+                    self.rotation = self.facing.turn(self.rotation, input.move_dir, self.stepper.step_seconds,
+                        self.active_state.or(Some(self.motion.state)), self.free_motion);
+                }
+                if !free_yaw && self.motor_rate[0] == 0. && self.motor_rate[2] == 0. {
                     swept_yaw += self.motor_rate[1] * self.stepper.step_seconds;
                 } else if let (Some(a), Some(b)) = (prediction_facing::yaw_of(before), prediction_facing::yaw_of(self.rotation)) {
                     swept_yaw += (b-a).sin().atan2((b-a).cos());
@@ -956,6 +962,8 @@ impl LivePhysicsSimulator {
             self.advance_motor(omega, self.stepper.step_seconds);
         } else {
             self.motor_rate = [0.; 3];
+        }
+        if self.motor_spin.is_none() || self.motor_group.as_ref().is_some_and(|g| g.free_yaw) {
             self.rotation = self.facing.turn(self.rotation, direction, self.stepper.step_seconds,
                 self.active_state.or(Some(self.motion.state)), self.free_motion);
         }
@@ -1326,7 +1334,12 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
     let inverse = if direct_local.is_some() { [[0.;3];3] } else {
         inverse_wedge_tensor(inertia.ok_or_else(invalid)?, 1.).map_err(|_| invalid())?
     };
-    Ok(Some(Arc::new(MotorGroup { direct_local, inverse, drives, orientations, references, initial, tensors,
+    let free_yaw = intent["yaw_driven"] == false;
+    if free_yaw && (direct_local.is_some() || !relative_rows.is_empty()
+        || drives.iter().any(|d| matches!(d.target, AngularTarget::Constraint { .. }) || d.limits[1] > 0.)) {
+        return Err(invalid());
+    }
+    Ok(Some(Arc::new(MotorGroup { free_yaw, direct_local, inverse, drives, orientations, references, initial, tensors,
         relative: relative_rows, initial_rate })))
 }
 
@@ -1346,7 +1359,8 @@ fn motor_spin(intent: &serde_json::Value) -> Result<Option<[f64; 3]>, LivePhysic
     let locked = intent["yaw_driven"] == true;
     if intent["motor_spin"].is_null() { return Ok(locked.then_some([0.; 3])); }
     let spin = received_vector_ref(intent.get("motor_spin")).ok_or(LivePhysicsError::InvalidIntent)?;
-    if !locked || spin.iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
+    let tilt_only = intent["yaw_driven"] == false && intent["motor_group"].is_array() && spin == [0.;3];
+    if (!locked && !tilt_only) || spin.iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
         return Err(LivePhysicsError::InvalidIntent);
     }
     Ok(Some(spin))

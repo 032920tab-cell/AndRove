@@ -333,6 +333,33 @@ fn motor_spin_intent_resolves_attachment_and_torque_limit() {
 }
 
 #[test]
+fn tilt_only_motor_is_forwarded_without_claiming_yaw() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        motor=Instance.new("BodyAngularVelocity",root)
+        motor.AngularVelocity=Vector3.zAxis*3
+        motor.MaxTorque=Vector3.zAxis*60
+        gyro=Instance.new("BodyGyro",root)
+        gyro.MaxTorque=Vector3.xAxis*80
+    "#).exec().unwrap();
+    for (edit,locked,count) in [("",false,2),("gyro.MaxTorque=Vector3.yAxis*30",true,2),
+        ("gyro:Destroy()",false,1),("motor:Destroy()",false,0)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua,&world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["yaw_driven"],locked,"{edit}: {last}");
+        assert_eq!(last["motor_group"].as_array().map_or(0,Vec::len),count,"{edit}: {last}");
+    }
+}
+
+#[test]
 fn yaw_drive_prediction_respects_free_twist_and_disabled_motors() {
     let (lua, world) = runtime();
     lua.load(r#"

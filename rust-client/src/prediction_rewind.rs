@@ -784,7 +784,7 @@ impl Rewind {
             delta > 8. * (0.5_f64.to_radians().sin()).powi(2)
                 && crate::physics_sender::validate_rotation(r)
                 && self.movers.iter().rev().find(|(at, ..)| ahead(server_step, *at) >= 0)
-                    .is_some_and(|row| row.3.is_some())
+                    .is_some_and(|row| row.3.is_some() && !row.5.as_ref().is_some_and(|g| g.free_yaw))
         });
         let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch || motor_mismatch;
         let r = |v: [f64; 3]| v.map(|x| (x * 100.0).round() / 100.0);
@@ -1058,6 +1058,37 @@ impl Rewind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilt_only_motor_preserves_walking_yaw_in_both_prediction_paths() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let intent = serde_json::json!({
+            "yaw_driven":false, "motor_spin":[0.,0.,0.],
+            "motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[{"speed":[0.,0.,3.],"gain":1000.,"limits":[0.,0.,60.]}]
+        });
+        sim.motor_spin = super::super::motor_spin(&intent).unwrap();
+        sim.motor_group = super::super::motor_group(&intent).unwrap();
+        let mut local = sim.clone();
+        let direction = [1.,0.,0.];
+        let walk = super::super::MovementIntent { direction };
+        local.advance(0.,walk).unwrap();
+        let frame = local.advance(0.05,walk).unwrap();
+        assert_eq!(frame.fixed_steps,12);
+        let mut rewind = Rewind::default();
+        rewind.record_input(1,100,StepInput { direction, jump: None });
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        for body in [&sim,&local] {
+            assert!(body.rotation[2] < -0.4,"missing yaw {:?}",body.rotation);
+            assert!(body.rotation[3] > 0.03,"missing tilt {:?}",body.rotation);
+        }
+        let before = sim.rotation;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: None };
+        rewind.advance(&mut sim,112,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,12);
+        assert_eq!(sim.rotation,before);
+    }
 
     #[test]
     fn motor_spin_replay_reverses_and_restores_pending_speed() {

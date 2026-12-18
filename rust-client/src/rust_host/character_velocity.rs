@@ -250,6 +250,7 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<LimitedTarget>, f64, Option<SpinCommand>)>>>);
 #[derive(Default, PartialEq)]
 struct SpinCommand {
+    locks_yaw: bool,
     target: [f64; 3],
     cost: Option<[[f64; 3]; 3]>,
     // For multiple drives, cost is the unscaled inertia tensor and each
@@ -560,7 +561,8 @@ fn vertical_accel(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> f64 {
 
 const ANGULAR_CLASSES: [&str; 4] = ["AngularVelocity", "BodyAngularVelocity", "AlignOrientation", "BodyGyro"];
 
-fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCommand> {
+fn spin_command(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCommand> {
+    let mut locks_yaw = false;
     let mut first = None;
     let mut group = Vec::new();
     for class in ANGULAR_CLASSES {
@@ -570,10 +572,14 @@ fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCo
             w.nodes.class_ids_unordered(&[class])
         };
         for id in ids {
-            let Some(target) = crate::rust_host::frame_phases::local_physics::character_yaw_drive(
+            let Some((locks, target)) = crate::rust_host::frame_phases::local_physics::character_spin_drive(
                 ctx, &id, class, assembly.root, |part| assembly.contains(part),
             ) else { continue };
-            let Some(row) = target else { return Some(SpinCommand::default()); };
+            locks_yaw |= locks;
+            let Some(row) = target else {
+                if locks { return Some(SpinCommand { locks_yaw: true, ..Default::default() }); }
+                continue;
+            };
             if let Some(initial) = &first {
                 if group.is_empty() { group.push(SpinRow::clone(initial)); }
                 group.push(row);
@@ -599,10 +605,10 @@ fn yaw_driven(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<SpinCo
     let cost = if let Some(max) = scale {
         let Some(tensor) = assembly.parts().and_then(|parts|
             crate::rust_host::frame_phases::local_physics::motor_cost(ctx, assembly.root, parts, max))
-        else { return Some(SpinCommand::default()); };
+        else { return locks_yaw.then(|| SpinCommand { locks_yaw, ..Default::default() }); };
         Some(tensor)
     } else { None };
-    Some(SpinCommand { target, cost, group })
+    Some(SpinCommand { locks_yaw, target, cost, group })
 }
 
 pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua::Result<()> {
@@ -636,7 +642,7 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     let assembly = CharacterAssembly { ctx, root: &root, members: Default::default(), mass: Default::default() };
     let desired = active_character_mover_velocity(lua, ctx, &assembly);
     let lift = vertical_accel(ctx, &assembly);
-    let yaw = yaw_driven(ctx, &assembly);
+    let yaw = spin_command(ctx, &assembly);
     let unchanged = {
         let guard = state.borrow();
         match guard.get(&world_key) {
@@ -659,7 +665,7 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         json!({
             "kind": "BodyMoverVelocity",
             "vertical_accel": lift,
-            "yaw_driven": yaw.is_some(),
+            "yaw_driven": yaw.as_ref().is_some_and(|s| s.locks_yaw),
             "motor_spin": yaw.as_ref().map(|s| s.target),
             "motor_cost": yaw.as_ref().and_then(|s| s.cost),
             "motor_group": yaw.as_ref().filter(|s| !s.group.is_empty()).map(|s| &s.group),
