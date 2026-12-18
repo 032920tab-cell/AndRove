@@ -12228,6 +12228,40 @@ fn vertical_distance_supports_sleep_then_release_under_gravity() {
 }
 
 #[test]
+fn fractional_winch_target_sleeps_without_ignoring_a_force_cut() {
+    for reverse in [false, true] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("reverse", reverse).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 60
+            local function body(y)
+                local p = Instance.new("Part", workspace)
+                p.CanCollide, p.Size = false, Vector3.one*2
+                p.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+                p.Position = Vector3.new(0,y,0)
+                return p, Instance.new("Attachment",p)
+            end
+            local anchor,a = body(50)
+            anchor.Anchored = true
+            q,b = body(44)
+            rope = Instance.new("RopeConstraint",workspace)
+            rope.Attachment0,rope.Attachment1 = if reverse then b else a, if reverse then a else b
+            rope.Length,rope.WinchTarget,rope.WinchForce = 10,4.1,500
+            rope.WinchSpeed,rope.WinchEnabled = 12,true
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 90, 1./60.);
+        lua.load("assert(math.abs(q.Position.Y-45.9)<.0001)").exec().unwrap();
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        assert_eq!(state.borrow().runs, before, "fractional target kept stepping");
+        lua.load("rope.WinchForce=470").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(q.AssemblyLinearVelocity.Y < 0 and q.Position.Y < 45.9)").exec().unwrap();
+    }
+}
+
+#[test]
 fn reeled_in_winch_sleeps_and_releases_when_support_disappears() {
     for release in [
         "rope:Destroy()", "rope.Enabled=false", "b:Destroy()", "p:Destroy()",

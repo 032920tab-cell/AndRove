@@ -33,7 +33,14 @@ impl Winch {
         })
     }
     pub(super) fn holding_force(self, distance: f64) -> f64 {
-        if self.target == distance { self.force } else { 0. }
+        if self.error(distance) == 0. { self.force } else { 0. }
+    }
+
+    fn error(self, distance: f64) -> f64 {
+        // Subtracting two world positions can leave a fractional target a
+        // few ulps away. Do not keep commanding a residual reel velocity.
+        let error = self.target - distance;
+        if error.abs() <= 1e-9 { 0. } else { error }
     }
 
     pub(super) fn wants_wake(self, distance: f64) -> bool {
@@ -42,7 +49,7 @@ impl Winch {
 
     pub(super) fn command(self, distance: f64, h: f64) -> (f64, f64) {
         let desired =
-            ((self.target - distance) * self.response.min(1. / h)).clamp(-self.speed, self.speed);
+            (self.error(distance) * self.response.min(1. / h)).clamp(-self.speed, self.speed);
         (desired, self.force * h)
     }
 
