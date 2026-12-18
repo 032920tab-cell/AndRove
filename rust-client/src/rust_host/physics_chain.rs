@@ -452,48 +452,51 @@ pub(super) fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winc
 }
 
 impl Chains {
-    // Walk a solved path from its fixed end. Commit the whole path or
-    // none: a moving tail must still transmit its load to the top.
+    // A vertical tree has one incoming support per body. Count the
+    // outgoing links too: an unexamined joint may still drive the group.
+    // Strict descent rules out cycles regardless of solver row order.
     pub(super) fn resting<'a>(&self, joints: &'a [MechanicalConstraintSpec],
         bodies: &[SimulatedAssembly], held: &mut HashMap<usize, &'a str>) {
-        let mut pending = Vec::new();
-        'path: for path in &self.paths {
-            pending.clear();
-            let fixed = |i: usize| ends(&joints[i]).contains(&None);
-            let forward = fixed(path[0]);
-            if forward == fixed(*path.last().unwrap()) { continue; }
-            let mut parent = None;
-            for n in 0..path.len() {
-                let index = path[if forward { n } else { path.len()-1-n }];
+        let mut nodes = HashMap::<usize, (usize, Option<&str>), foldhash::fast::RandomState>::default();
+        'group: for group in self.paths.iter().chain(&self.branches) {
+            nodes.clear();
+            let mut anchored = false;
+            for &index in group {
+                if !self.solved(index) { continue 'group; }
                 let joint = &joints[index];
                 let length = match joint.kind {
                     ConstraintKind::Rod { length, limits: None }
                     | ConstraintKind::Rope { length, winch: None, .. } => length,
-                    _ => continue 'path,
+                    _ => continue 'group,
                 };
-                let (top, bottom) = if joint.ep0.body() == parent {
-                    (&joint.ep0, &joint.ep1)
-                } else {
-                    (&joint.ep1, &joint.ep0)
-                };
-                let Some(i) = bottom.body() else { continue 'path };
-                let body = &bodies[i];
-                if !self.solved(index) || body.joint_count != if n+1 == path.len() { 1 } else { 2 }
-                    || body.grounded || body.controller_driven || body.humanoid_id.is_some()
-                    || !body.movers.is_empty() || body.shifted_by_contact
-                    || len3(body.lin_vel) > 1e-12 || len3(body.ang_vel) > 1e-12
-                { continue 'path; }
-                let (p, _, v, w, ..) = eval_endpoint(top, bodies);
-                let (q, ..) = eval_endpoint(bottom, bodies);
-                if length <= 0. || len3(v) > 1e-12 || len3(w) > 1e-12
-                    || p[0] != q[0] || p[2] != q[2] || (p[1]-q[1]-length).abs() > 1e-9
-                    || len3(sub3(q, body.center())) > 1e-9
-                    || parent.is_some_and(|j: usize| len3(sub3(p, bodies[j].center())) > 1e-9)
-                { continue 'path; }
-                pending.push((i, joint.id.as_str()));
-                parent = Some(i);
+                let (p, _, v, w, ..) = eval_endpoint(&joint.ep0, bodies);
+                let (q, _, u, spin, ..) = eval_endpoint(&joint.ep1, bodies);
+                if p[0] != q[0] || p[2] != q[2] || p[1] == q[1]
+                    || ((p[1] - q[1]).abs() - length).abs() > 1e-9
+                    || len3(v) > 1e-12 || len3(w) > 1e-12
+                    || len3(u) > 1e-12 || len3(spin) > 1e-12
+                { continue 'group; }
+                for (ep, point, lower) in [(&joint.ep0, p, p[1] < q[1]), (&joint.ep1, q, q[1] < p[1])] {
+                    let Some(i) = ep.body() else {
+                        if lower || anchored { continue 'group; }
+                        anchored = true;
+                        continue;
+                    };
+                    let body = &bodies[i];
+                    if body.grounded || body.controller_driven || body.humanoid_id.is_some()
+                        || !body.movers.is_empty() || body.shifted_by_contact
+                        || len3(sub3(point, body.center())) > 1e-9
+                    { continue 'group; }
+                    let (degree, support) = nodes.entry(i).or_default();
+                    *degree += 1;
+                    if lower && support.replace(joint.id.as_str()).is_some() { continue 'group; }
+                }
             }
-            held.extend(pending.drain(..));
+            if anchored && nodes.iter().all(|(&i, (degree, support))|
+                support.is_some() && *degree == usize::from(bodies[i].joint_count))
+            {
+                held.extend(nodes.drain().filter_map(|(i, (_, support))| Some((i, support?))));
+            }
         }
     }
 

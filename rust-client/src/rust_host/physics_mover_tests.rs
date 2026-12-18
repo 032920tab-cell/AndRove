@@ -10744,6 +10744,53 @@ fn check_stationary_guides(impulse: bool) {
 }
 
 #[test]
+fn branched_support_sleeps_and_rebalances_after_one_branch_detaches() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=60
+        local function body(y)
+            local p=Instance.new("Part",workspace)
+            p.CanCollide,p.Size=false,Vector3.one*2
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            p.Position=Vector3.new(0,y,0)
+            return Instance.new("Attachment",p)
+        end
+        local function link(class,a,b)
+            local j=Instance.new(class,workspace)
+            j.Length=math.abs(a.WorldPosition.Y-b.WorldPosition.Y)
+            j.Attachment0,j.Attachment1=a,b
+            return j
+        end
+        anchor,hub,a,b,c=body(60),body(56),body(52),body(48),body(44)
+        anchor.Parent.Anchored=true
+        left=link("RopeConstraint",a,hub)
+        middle=link("RodConstraint",hub,b)
+        right=link("RopeConstraint",hub,c)
+        top=link("RopeConstraint",hub,anchor)
+        function check(count)
+            local force=top:GetDebugAppliedForce(0).Y
+            assert(math.abs(force-480*count)<.01,force)
+            assert(math.abs(left:GetDebugAppliedForce(0).Y-480)<.01)
+            assert(math.abs(right:GetDebugAppliedForce(1).Y-480)<.01)
+            assert(hub.Parent.Position.Y==56 and a.Parent.Position.Y==52 and c.Parent.Position.Y==44)
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
+    lua.load("check(4)").exec().unwrap();
+    let state = ensure_state(&lua);
+    let before = state.borrow().runs;
+    tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+    assert_eq!(state.borrow().runs, before, "stationary branches kept stepping");
+    lua.load("middle.Enabled=false").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+    lua.load("check(3); assert(b.Parent.Position.Y<48); b.Parent:Destroy()").exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+    let after = state.borrow().runs;
+    tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+    assert_eq!(state.borrow().runs, after, "remaining branches kept stepping");
+}
+
+#[test]
 fn hanging_chain_sleeps_as_a_unit_and_releases_below_a_cut() {
     for class in ["RopeConstraint", "RodConstraint"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
