@@ -778,12 +778,11 @@ impl Nearby<'_> {
         // the load. Reconstruct its velocity change for the capsule sweep,
         // without applying the same impulse a second time.
         if let [MoverSpec::LinearVelocity(d)] = asm.movers.as_slice() {
-            let (axis, _, force) = d.world_line().expect("walker requires a world line drive");
-            let cap = force / asm.mass;
+            let ((_, axes), limit) = d.world_drive(asm.mass).expect("walker requires a world drive");
             walk.input.mover_velocity = Some(asm.lin_vel);
-            walk.input.mover_axes = motion::MoverAxes::Line(axis);
+            walk.input.mover_axes = axes;
             asm.lin_vel = walk.motion.velocity;
-            walk.input.mover_max_accel = cap.is_finite().then_some(motion::MoverLimit::Magnitude(cap));
+            walk.input.mover_max_accel = limit;
         }
         if let Some(target) = walk.destination.filter(|_| !walk.goal_swimming) {
             let delta = sub3(target, asm.pos);

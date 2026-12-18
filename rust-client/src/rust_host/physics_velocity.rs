@@ -6,7 +6,6 @@ use super::*;
 /// orthonormal plane and support velocity instead of treating local axes as world axes.
 pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
     -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
-    use crate::humanoid_motion::{MoverAxes, MoverLimit};
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) || !in_scope(part) { return None; }
@@ -22,31 +21,38 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
     };
     let drive = Drive::read(ctx, id, local, other.as_deref(), &|p| p != part && in_scope(p))?;
     let basis = drive.frame.basis(&rotation);
-    let target = add3(drive.frame.support_velocity(), mul_mat_vec(&basis, drive.target));
-    let mut directions = (0..drive.dimensions)
-        .filter(|&i| !matches!(drive.limit, Limit::Axes(f) if f[i] <= 0.))
-        .map(|i| [basis[i], basis[i+3], basis[i+6]]);
-    let axes = match (directions.next(), directions.next(), directions.next()) {
-        (Some(a), None, _) => MoverAxes::Line(a),
-        (Some(a), Some(b), None) => MoverAxes::Plane(cross3(a, b)),
-        (Some(_), Some(_), Some(_)) => MoverAxes::Full,
-        _ => return None,
-    };
-    let mass = || geometry::query_mass(ctx, part, "AssemblyMass", &mut 0).ok()
-        .and_then(|v| v.as_f64()).filter(|mass| *mass > 0.);
-    let max_accel = match drive.limit {
-        Limit::Magnitude(force) if force.is_finite() => mass()
-            .map(|m| force / m).filter(|a| a.is_finite()).map(MoverLimit::Magnitude),
-        Limit::Axes(forces) if forces.iter().any(|f| *f > 0. && f.is_finite()) => {
-            mass().map(|m| MoverLimit::Axes {
-                basis: std::array::from_fn(|i| [basis[i], basis[i+3], basis[i+6]]),
-                caps: forces.map(|f| (f/m).is_finite().then_some(f/m)),
-            })
-        }
-        _ => None,
-    };
-    target.iter().all(|x| x.is_finite() && x.abs() <= 1e6)
-        .then_some(((target, axes.normalized()?), max_accel))
+    drive.motion_target(basis, || geometry::query_mass(ctx, part, "AssemblyMass", &mut 0).ok()
+        .and_then(|v| v.as_f64()).filter(|mass| *mass > 0.))
+}
+
+impl Drive {
+    fn motion_target(&self, basis: [f64; 9], mass: impl FnOnce() -> Option<f64>)
+        -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
+        use crate::humanoid_motion::{MoverAxes, MoverLimit};
+        let target = add3(self.frame.support_velocity(), mul_mat_vec(&basis, self.target));
+        let mut directions = (0..self.dimensions)
+            .filter(|&i| !matches!(self.limit, Limit::Axes(f) if f[i] <= 0.))
+            .map(|i| [basis[i], basis[i+3], basis[i+6]]);
+        let axes = match (directions.next(), directions.next(), directions.next()) {
+            (Some(a), None, _) => MoverAxes::Line(a),
+            (Some(a), Some(b), None) => MoverAxes::Plane(cross3(a, b)),
+            (Some(_), Some(_), Some(_)) => MoverAxes::Full,
+            _ => return None,
+        };
+        let max_accel = match self.limit {
+            Limit::Magnitude(force) if force.is_finite() => mass()
+                .map(|m| force / m).filter(|a| a.is_finite()).map(MoverLimit::Magnitude),
+            Limit::Axes(forces) if forces.iter().any(|f| *f > 0. && f.is_finite()) => {
+                mass().map(|m| MoverLimit::Axes {
+                    basis: std::array::from_fn(|i| [basis[i], basis[i+3], basis[i+6]]),
+                    caps: forces.map(|f| (f/m).is_finite().then_some(f/m)),
+                })
+            }
+            _ => None,
+        };
+        target.iter().all(|x| x.is_finite() && x.abs() <= 1e6)
+            .then_some(((target, axes.normalized()?), max_accel))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -295,12 +301,40 @@ impl OwnedLinear {
 }
 
 impl Drive {
-    pub(super) fn world_line(&self) -> Option<([f64; 3], f64, f64)> {
-        let Limit::Magnitude(cap) = self.limit else { return None };
-        let axis = [self.frame.axes[0], self.frame.axes[3], self.frame.axes[6]];
-        (self.dimensions == 1 && !self.frame.follows_self && !self.frame.has_reference()
-            && self.target[0].is_finite())
-            .then_some((axis, self.target[0], cap))
+    pub(super) fn world_drive(&self, mass: f64)
+        -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
+        if self.dimensions > 2 || self.frame.follows_self || self.frame.has_reference() { return None; }
+        self.motion_target(self.frame.axes, || Some(mass))
+    }
+
+    pub(super) fn ramp_times(&self, initial: [f64; 3], mass: f64, gravity: f64, mut emit: impl FnMut(f64)) {
+        let mut delta = sub3(self.target, mul_mat_vec(&transpose_mat(&self.frame.axes), initial));
+        let mut bias = [0.; 3];
+        for i in 0..3 {
+            if i < self.dimensions { bias[i] = gravity * self.frame.axes[3+i]; }
+            else { delta[i] = 0.; }
+        }
+        match self.limit {
+            Limit::Axes(forces) => {
+                for i in 0..self.dimensions {
+                    if forces[i] > 0. {
+                        emit(delta[i] / ((forces[i] / mass).copysign(delta[i]) - bias[i]));
+                    }
+                }
+            }
+            Limit::Magnitude(force) if force.is_finite() => {
+                // The plane shares one budget: |delta/t + bias| = force/mass.
+                let spare = (force / mass).powi(2) - dot3(bias, bias);
+                let cross = dot3(delta, bias);
+                let dist = dot3(delta, delta);
+                let disc = cross*cross + spare*dist;
+                if disc >= 0. {
+                    if cross < 0. { emit(dist / (disc.sqrt() - cross)); }
+                    else if spare > 0. { emit((cross + disc.sqrt()) / spare); }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn resting_brake(&self, angular: bool) -> bool {

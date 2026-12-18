@@ -2650,6 +2650,38 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn world_plane_preserves_free_motion_and_respects_force_budgets() {
+    for vertical in [false, true] {
+        for separate in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=if {vertical} then 0 else 100
+                root.CFrame=CFrame.new(0,4,0)
+                local drive=Instance.new("LinearVelocity",root)
+                drive.Attachment0=Instance.new("Attachment",root)
+                drive.RelativeTo=Enum.ActuatorRelativeTo.World
+                drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Plane
+                drive.PrimaryTangentAxis=Vector3.xAxis
+                drive.SecondaryTangentAxis=if {vertical} then Vector3.yAxis else Vector3.zAxis
+                drive.PlaneVelocity=Vector2.new(6,8)
+                drive.ForceLimitsEnabled=true
+                drive.MaxForce=100*root.AssemblyMass
+                if {separate} then
+                    drive.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+                    drive.MaxPlanarAxesForce=Vector2.new(120,80)*root.AssemblyMass
+                end
+                h:Move(Vector3.zAxis,false)
+                steps(12)
+                local x=if {separate} then 1.05 else .9
+                local goal=if {vertical} then v(x,5.2,3.2) else v(x,3,1.2)
+                local speed=if {vertical} then v(6,8,16) else v(6,0,8)
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-speed).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
 fn world_line_preserves_cross_axis_walking_and_floor_height() {
     for limited in [false, true] {
         for diagonal in [false, true] {
