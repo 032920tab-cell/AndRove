@@ -411,16 +411,25 @@ impl Drive {
         if !matches!(mode, Mode::Swim { .. }) {
             facing = normalize3(plane(facing, up));
         }
+        let mut input = bounded(read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(), 1.);
+        if matches!(mode, Mode::Air { .. } | Mode::Ground { .. }) {
+            // Up is constant through the solve. A vertical command must
+            // select coast/brake even if projection leaves roundoff. Scale
+            // the tolerance by input magnitude to retain tiny analog moves.
+            let lateral = plane(input, up);
+            input = if dot3(lateral, lateral) <= dot3(input, input) * (8. * f64::EPSILON).powi(2) {
+                [0.; 3]
+            } else {
+                lateral
+            };
+        }
         Ok(Some(Self {
             root,
             arc: None,
             sensor: automatic.map(|(id, mount)| Probe { id, mount, filter: None }),
             mode,
             up,
-            input: bounded(
-                read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(),
-                1.,
-            ),
+            input,
             facing,
             turn: if climbing {
                 if rigid {
@@ -588,7 +597,7 @@ impl Drive {
 
     fn translate(&mut self, b: &mut SimulatedAssembly, pos: V, h: f64, gravity: f64) {
         let up = self.up;
-        let desired = scale3(plane(self.input, up), self.speed);
+        let desired = scale3(self.input, self.speed);
         match self.mode {
             Mode::Climb { contact, force } => {
                 let Some(Contact { normal, base, spin, point, transport }) = contact else {
@@ -608,7 +617,7 @@ impl Drive {
                 }
             }
             Mode::Swim { .. } => {
-                b.lin_vel = scale3(self.input, self.speed);
+                b.lin_vel = desired;
             }
             Mode::Air { force, coast, .. } => {
                 if !coast || desired != [0.; 3] {
@@ -1505,6 +1514,55 @@ mod checks {
         "#)).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
         lua.load("assert(changes==1,tostring(changes))").exec().unwrap();
+    }
+
+    #[test]
+    fn air_controller_vertical_input_preserves_lateral_momentum() {
+        run(r#"
+            workspace.Gravity=0
+            m.ActiveController=a
+            m.UpDirection=v(0,1,1)
+            m.FacingDirection=Vector3.xAxis
+            p.CFrame=CFrame.lookAt(v(0,12,0),v(1,12,0),m.UpDirection)
+            a.MaintainLinearMomentum=true
+            for _, sign in {-1,1} do
+                m.MovingDirection=m.UpDirection*sign
+                p.AssemblyLinearVelocity=v(4,0,0)
+                workspace:StepPhysics(.1)
+                assert(math.abs(p.AssemblyLinearVelocity.X-4)<.001,tostring(p.AssemblyLinearVelocity))
+            end
+            m.MovingDirection=v(.0001,0,0)
+            workspace:StepPhysics(.1)
+            assert(math.abs(p.AssemblyLinearVelocity.X-.0012)<.0001)
+        "#)
+    }
+
+    #[test]
+    fn air_controller_vertical_facing_does_not_command_yaw() {
+        run(r#"
+            workspace.Gravity=0
+            m.ActiveController=a
+            m.MovingDirection=Vector3.zero
+            a.TurnMaxTorque=10000
+            for _, up in {Vector3.yAxis, Vector3.xAxis, v(0,.6,.8)} do
+                m.UpDirection=up
+                local look=up:Cross(Vector3.zAxis).Unit
+                for _, sign in {-1,1} do
+                    p.CFrame=CFrame.lookAt(v(0,12,0),v(0,12,0)+look,up)
+                    m.FacingDirection=up*sign
+                    p.AssemblyAngularVelocity=up*3
+                    a.MaintainAngularMomentum=true
+                    workspace:StepPhysics(.1)
+                    assert((p.AssemblyAngularVelocity-up*3).Magnitude<.001,tostring(p.AssemblyAngularVelocity))
+                    a.MaintainAngularMomentum=false
+                    workspace:StepPhysics(.1)
+                    assert(p.AssemblyAngularVelocity.Magnitude<.001,tostring(p.AssemblyAngularVelocity))
+                    m.FacingDirection=look+up
+                    workspace:StepPhysics(.2)
+                    assert(p.CFrame.LookVector:Dot(look)>.999)
+                end
+            end
+        "#)
     }
 
     #[test]
