@@ -274,6 +274,7 @@ enum Shape {
     Scalar,
     Vector3,
     Vector2,
+    AttachmentFrame,
     LocalFrame,
     WorldFrame,
     Range,
@@ -462,7 +463,7 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
             Field::new("Velocity", Vector3),
         ]
     } else if world::is_a(ctx, id, "Attachment") {
-        let mut f = vec![Field::new("CFrame", LocalFrame).required()];
+        let mut f = vec![Field::new("CFrame", AttachmentFrame).required()];
         if class == "Bone" {
             f.push(Field::new("Transform", LocalFrame));
         }
@@ -595,6 +596,20 @@ fn scaled(base: &Json, field: &Field, ratio: f64, origin: Option<[f64; 3]>) -> m
     use Shape::*;
     match field.shape {
         Scalar => component(base),
+        AttachmentFrame => {
+            // A streamed attachment can have a known offset before its
+            // orientation arrives. Scale only the translation and retain
+            // the original rotation encoding (including absent rotation).
+            let mut next = base.clone();
+            let position = next["$cframe"]["position"]
+                .as_array_mut()
+                .filter(|p| p.len() == 3)
+                .ok_or_else(|| err("invalid attachment position"))?;
+            for value in position {
+                *value = component(value)?;
+            }
+            Ok(next)
+        }
         LocalFrame | WorldFrame => {
             let mut cf = Frame::decode(base)?;
             if ratio == 1. {
@@ -780,7 +795,11 @@ fn apply(
             {
                 return Err(err("scaled part Size must be positive"));
             }
-            if field.name == "CFrame" {
+            if field.shape == Shape::AttachmentFrame {
+                if next["$cframe"]["position"] != value["$cframe"]["position"] {
+                    after.insert("Position".into(), json!({"$vector3":next["$cframe"]["position"]}));
+                }
+            } else if field.name == "CFrame" {
                 let frame = Frame::decode(&next)?;
                 for (key, value) in part_fields(&frame.value()) {
                     if world::get_property(ctx, id, key).as_ref().ok() != Some(&value) {
@@ -796,7 +815,7 @@ fn apply(
             let invariant = match field.shape {
                 Shape::Vector3 => zero(&base["$vector3"]),
                 Shape::Vector2 => zero(&base["$vector2"]),
-                Shape::LocalFrame => zero(&base["$cframe"]["position"]),
+                Shape::AttachmentFrame | Shape::LocalFrame => zero(&base["$cframe"]["position"]),
                 Shape::Scalar => base.as_f64() == Some(0.),
                 _ => false,
             };

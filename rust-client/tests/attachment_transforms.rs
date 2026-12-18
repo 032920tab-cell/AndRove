@@ -105,6 +105,47 @@ fn compact_attachment_rotation_survives_clone_and_position_edits() {
 }
 
 #[test]
+fn scaling_received_attachment_positions_does_not_require_or_invent_rotation() {
+    for rotation in [Value::Null, json!(18), json!(17)] {
+        let mut frame = json!({"position":[1,2,3]});
+        if !rotation.is_null() {
+            frame["rotation_id"] = rotation.clone();
+        }
+        let mut r = received(json!({"CFrame":{"$cframe":frame}}), "part");
+        execute(&mut r, &format!(r#"
+            local a=workspace.Point
+            local m=Instance.new("Model",workspace)
+            m.WorldPivot=CFrame.new()
+            local p=Instance.new("Part",m)
+            p.Anchored=true
+            p.CFrame=CFrame.new(10,0,0)
+            a.Parent=p
+            local axisChanges=0
+            a:GetPropertyChangedSignal("Axis"):Connect(function() axisChanges+=1 end)
+            local function check(scale)
+                vec(a.Position,Vector3.new(1,2,3)*scale)
+                vec(a.WorldPosition,Vector3.new(11,2,3)*scale)
+                if {} then
+                    vec(a.Axis,Vector3.zAxis)
+                else
+                    assert(not pcall(function() return a.Orientation end))
+                    assert(not pcall(function() return a.WorldCFrame end))
+                end
+            end
+            check(1)
+            m:ScaleTo(2);check(2)
+            m:ScaleTo(.25);check(.25)
+            m:ScaleTo(1);check(1)
+            task.wait()
+            assert(axisChanges==0)
+            a.Orientation=Vector3.new(0,90,0)
+            m:ScaleTo(2)
+            vec(a.Axis,-Vector3.zAxis)
+        "#, rotation == 17));
+    }
+}
+
+#[test]
 fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
     let mut r = received(
         // ID 18 puts right and up on the same axis and cannot form a basis.
