@@ -1529,7 +1529,7 @@ pub struct LiveRuntime {
     remote_server: Arc<Mutex<RemoteServerState>>,
     integrity: Arc<Mutex<Option<SessionIntegrityObserver>>>,
     session_rtt: SessionRtt,
-    pub(crate) teleport_failures: std::sync::mpsc::SyncSender<crate::session_control::TeleportFailure>,
+    pub(crate) teleport_failures: tokio::sync::mpsc::Sender<crate::session_control::TeleportFailure>,
     last_session_stats: Option<Value>,
     private_server: Option<Value>,
     pub(crate) session_place: Option<Value>,
@@ -1619,7 +1619,7 @@ impl LiveRuntime {
         let remote_server = Arc::new(Mutex::new(RemoteServerState::default()));
         let server_for_vm = remote_server.clone();
         let load_dashboard = config.dashboard.clone();
-        let (teleport_failures, teleport_rx) = std::sync::mpsc::sync_channel(8);
+        let (teleport_failures, teleport_rx) = tokio::sync::mpsc::channel(8);
         if let Some(control) = &load_dashboard {
             control.update(json!({"load_stage":"globals"}));
         }
@@ -2761,7 +2761,7 @@ fn vm_loop(
     input_actions: &Arc<Mutex<Option<Value>>>,
     physics_feedback: &Arc<Mutex<PhysicsFeedbackQueue>>,
     remote_server: &Arc<Mutex<RemoteServerState>>,
-    teleport_rx: std::sync::mpsc::Receiver<crate::session_control::TeleportFailure>,
+    mut teleport_rx: tokio::sync::mpsc::Receiver<crate::session_control::TeleportFailure>,
 ) -> Value {
     // A yielded authored job resumes inside update/poll requests. Keep its
     // execution slice consistent with submission; a 5 ms maintenance request
@@ -2828,11 +2828,8 @@ fn vm_loop(
                     }
                 }
                 #[cfg(feature = "rust-host")]
-                if ready && bound {
-                    while let Ok(failure) = teleport_rx.try_recv() {
-                        vm.report_server_teleport_failure(failure)?;
-                        afk.wake("teleport_failed", Instant::now(), &mut pacing, vm.idle_poll_interval());
-                    }
+                if ready && bound && !teleport_rx.is_empty() && vm.drain_server_teleport_failures(&mut teleport_rx)? {
+                    afk.wake("teleport_failed", Instant::now(), &mut pacing, vm.idle_poll_interval());
                 }
                 if let Some(dashboard) = dashboard.as_mut() {
                     dashboard.poll(vm, ready && bound)?;
@@ -4447,6 +4444,15 @@ mod tests {
             42, Ok(answer))).unwrap();
         control.execute("task.wait(); task.wait(); return _G.readRefusal()".into()).unwrap();
         wait("rate limit", &|| observed(json!([2.0,1.0,1.0])));
+        // More than both the network channel and the host feedback queue.
+        for _ in 0..72 {
+            wait("VM feedback capacity", &|| engine.teleport_failures.capacity() > 0);
+            engine.teleport_failures.try_send(crate::session_control::TeleportFailure {
+                place: 42, result: "GameFull", message: "full".into(),
+            }).unwrap();
+        }
+        control.execute("while select(1, _G.readRefusal()) < 74 do task.wait() end; task.wait(); return _G.readRefusal()".into()).unwrap();
+        wait("burst", &|| observed(json!([74.0,73.0,1.0])));
         assert!(control.ready());
         assert_eq!(engine.finish()["ok"], true);
     }

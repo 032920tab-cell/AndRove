@@ -4921,15 +4921,20 @@ pub fn run_with_options(
                             // Stay in this server while the destination's join is
                             // being requested, as a Roblox client does (bounded),
                             // and keep playing here when it is refused.
-                            match crate::session_control::teleport_step() {
+                            // Reserve before taking a refusal; never block the network tick
+                            // or discard a failure while the VM is catching up.
+                            let permit = teleport_tx.as_ref().map(|tx| tx.try_reserve());
+                            let full = cfg!(feature = "rust-host")
+                                && matches!(permit, Some(Err(mpsc::error::TrySendError::Full(_))));
+                            match crate::session_control::teleport_step_with_capacity(!full) {
                                 crate::session_control::TeleportStep::Leave => { teleporting=true; return Ok(()); }
                                 crate::session_control::TeleportStep::Stay(failure) => {
                                     if let Some(control) = &dashboard {
                                         control.emit(json!({"kind":"notice","message":failure.message}));
                                     }
                                     if teleport_failures.len()<8 { teleport_failures.push(failure.message.clone()); }
-                                    if let Some(tx) = &teleport_tx {
-                                        let _ = tx.try_send(failure);
+                                    if let Some(Ok(permit)) = permit {
+                                        permit.send(failure);
                                     }
                                 }
                                 crate::session_control::TeleportStep::Wait => {}

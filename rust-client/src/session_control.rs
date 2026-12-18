@@ -317,6 +317,10 @@ impl TeleportSlot {
         }
     }
 
+    fn can_step(&self, can_report: bool) -> bool {
+        can_report || matches!(self.answer, Some(Ok(crate::join_coordinator::JoinOutcome::Ready { .. })))
+    }
+
     fn expire(&mut self, now: Instant) -> Option<TeleportFailure> {
         if self.answer.is_some() || now < self.deadline? {
             return None;
@@ -448,10 +452,17 @@ impl TeleportFailure {
 }
 
 pub fn teleport_step() -> TeleportStep {
+    teleport_step_with_capacity(true)
+}
+
+pub(crate) fn teleport_step_with_capacity(can_report: bool) -> TeleportStep {
     if !TELEPORT_RESOLVER.load(std::sync::atomic::Ordering::SeqCst) {
         return TeleportStep::Leave;
     }
     let mut slot = TELEPORT.lock().unwrap();
+    if !slot.can_step(can_report) {
+        return TeleportStep::Wait;
+    }
     if let Some(failure) = slot.expire(Instant::now()) {
         TELEPORT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         return TeleportStep::Stay(failure);
@@ -517,6 +528,22 @@ mod teleport_tests {
             assert!(!super::teleport_pending());
             assert!(super::take_teleport_pair().is_none());
         }
+    }
+
+    #[test]
+    fn full_teleport_channel_defers_refusals_but_not_ready_destinations() {
+        let mut slot = super::TeleportSlot::default();
+        let request = TeleportRequest::from_info(42, &json!([])).unwrap();
+        slot.replace(request.clone());
+        slot.publish(slot.generation, Err("refused".into()));
+        assert!(!slot.can_step(false));
+        assert!(slot.can_step(true));
+        assert!(matches!(slot.take(), Some((_, Some(Err(_))))));
+        slot.replace(request);
+        slot.publish(slot.generation, Ok(crate::join_coordinator::JoinOutcome::Ready {
+            allocation: crate::allocation::test_issued_allocation(), attempts: 1,
+        }));
+        assert!(slot.can_step(false));
     }
 
     #[test]

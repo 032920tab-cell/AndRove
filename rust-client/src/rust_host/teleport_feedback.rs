@@ -230,24 +230,28 @@ impl Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn report_server_teleport_failure(
-        &mut self, failure: crate::session_control::TeleportFailure,
-    ) -> Result<(), String> {
+    pub(crate) fn drain_server_teleport_failures(
+        &mut self, rx: &mut tokio::sync::mpsc::Receiver<crate::session_control::TeleportFailure>,
+    ) -> Result<bool, String> {
         self.with_host_world(|lua, ctx| {
-            let Some(player) = resolve_teleport_local_player_id(ctx) else { return Ok(()) };
-            let Ok(place) = i64::try_from(failure.place) else { return Ok(()) };
+            let Some(player) = resolve_teleport_local_player_id(ctx) else { return Ok(false) };
+            let user = player_user_id(ctx, &player);
             let mut reports = lua.remove_app_data::<Reports>().unwrap_or_default();
-            if reports.0.len() < MAX_TELEPORT_REQUESTS {
+            // Leave excess events in the bounded channel until the next world tick.
+            let before = reports.0.len();
+            while reports.0.len() < MAX_TELEPORT_REQUESTS {
+                let Ok(failure) = rx.try_recv() else { break };
+                let Ok(place) = i64::try_from(failure.place) else { continue };
                 reports.0.push_back(Failure {
-                    user: player_user_id(ctx, &player), player, place,
+                    user, player: player.clone(), place,
                     spawn: String::new(), instance: None, data: None,
                     result: failure.result.into(), message: failure.message,
                 });
             }
+            let added = reports.0.len() > before;
             lua.set_app_data(reports);
-            Ok(())
-        })?;
-        Ok(())
+            Ok(added)
+        }).map(|added| added.unwrap_or(false))
     }
 }
 
