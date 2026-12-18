@@ -682,6 +682,18 @@ fn navigation_remove(
     Ok(MultiValue::new())
 }
 
+pub(super) fn clone_navigation_generator(
+    lua: &Lua, source: &str, target: &str, ids: &std::collections::HashMap<String, String>,
+) {
+    let Some(s) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
+    let mut state = s.borrow_mut();
+    let Some(configs) = state.navigation_configs.get(source) else { return };
+    // Registrations are stored outside the ordinary Instance properties.
+    // Remap references inside this clone, retaining external configurations.
+    let copied = configs.iter().map(|id| ids.get(id).unwrap_or(id).clone()).collect();
+    state.navigation_configs.insert(target.to_owned(), copied);
+}
+
 pub(super) fn forget_navigation_object(lua: &Lua, id: &str) {
     let Some(s) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
     s.borrow_mut().navigation_configs.retain(|generator, configs| {
@@ -2974,6 +2986,43 @@ mod tests {
             f:Update(start)
             assert(f.Status.Name == "Failed" and not f:GetNextPosition())
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_generator_clones_remap_local_configs_and_keep_external_ones() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,40)
+            local model = Instance.new("Model", workspace)
+            local g = Instance.new("NavigationGenerator", model)
+            local cfg = Instance.new("NavigationMeshConfiguration", model)
+            local external = Instance.new("NavigationMeshConfiguration")
+            g:AddNavigationMeshConfiguration(cfg)
+            g:AddNavigationMeshConfiguration(external)
+            local copy = model:Clone()
+            local copiedCfg = copy.NavigationMeshConfiguration
+            local function available(config)
+                return nav:ProjectToNavMesh(Vector3.new(0,.5,0), {
+                    NavigationMeshConfiguration=config, AutoGenerateNavigation=false
+                }) ~= nil
+            end
+            assert(available(cfg) and available(external) and not available(copiedCfg))
+            copy.Parent = workspace
+            assert(available(copiedCfg))
+            copy.NavigationGenerator:RemoveNavigationMeshConfiguration(external)
+            assert(available(external))
+            copy.NavigationGenerator:AddNavigationMeshConfiguration(external)
+            model.Parent = nil
+            assert(not available(cfg) and available(copiedCfg) and available(external))
+            model:Destroy()
+            assert(available(copiedCfg) and available(external))
+            external:Destroy()
+            assert(available(copiedCfg))
+            copy:Destroy()
+        "#).exec().unwrap();
+        assert!(state(&lua).borrow().navigation_configs.is_empty());
     }
 
     #[test]
