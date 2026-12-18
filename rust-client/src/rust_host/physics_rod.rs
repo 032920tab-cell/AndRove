@@ -195,7 +195,7 @@ pub(super) fn project(
     length: f64,
     limits: Option<[f64; 2]>,
 ) -> bool {
-    if length <= 1e-9 {
+    if length == 0. {
         return physics_socket::pin(mc, bodies);
     }
     let (a, b) = (&mc.ep0, &mc.ep1);
@@ -234,7 +234,8 @@ pub(super) fn project(
     }
     let (p, _, v, ..) = eval_endpoint(a, bodies);
     let (q, _, u, ..) = eval_endpoint(b, bodies);
-    let dir = normalize3(sub3(q, p));
+    let delta = sub3(q, p);
+    let dir = separation_axis(delta, len3(delta), sub3(u, v));
     let speed = dot3(sub3(u, v), dir);
     constrain(a, b, bodies, q, dir, speed);
     changed || speed.abs() > 1e-8

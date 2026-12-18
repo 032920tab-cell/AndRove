@@ -397,14 +397,14 @@ pub(super) fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
     match mc.kind {
         // Cone limits constrain transverse motion, not axial support.
         // The linked settling pass projects both cones after this solve.
-        ConstraintKind::Rod { length, .. } if length > 1e-6 => Some((length, length)),
-        ConstraintKind::Rope { length, .. } if length > 1e-6 => Some((0., length)),
+        ConstraintKind::Rod { length, .. } if length > 0. => Some((length, length)),
+        ConstraintKind::Rope { length, .. } if length > 0. => Some((0., length)),
         ConstraintKind::Spring {
             limits_enabled: true,
             min_length,
             max_length,
             ..
-        } if max_length > 1e-6 => Some((min_length, max_length)),
+        } if max_length > 0. => Some((min_length, max_length)),
         _ => None,
     }
 }
@@ -413,11 +413,14 @@ pub(super) fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
 // pulls at a maximum and pushes at a minimum. Locked stops allow both.
 pub(super) fn stop(mc: &MechanicalConstraintSpec, distance: f64) -> Option<(f64, f64, bool)> {
     let (lo, hi) = bounds(mc)?;
+    // A fixed tolerance can cover an entire short rope or both ends
+    // of a narrow spring range. Leave the interior unconstrained.
+    let tolerance = 1e-10_f64.min((hi - lo) * 1e-6);
     if lo == hi {
         Some((hi, 1., false))
-    } else if distance >= hi - 1e-10 {
+    } else if distance >= hi - tolerance {
         Some((hi, 1., true))
-    } else if lo > 0. && distance <= lo + 1e-10 {
+    } else if lo > 0. && distance <= lo + tolerance {
         Some((lo, -1., true))
     } else {
         None

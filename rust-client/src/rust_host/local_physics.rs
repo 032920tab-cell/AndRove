@@ -6815,7 +6815,7 @@ fn project_distance_constraint(
     let dist = len3(delta);
     // At the stop, relative speed can violate the limit even when the
     // position needs no correction. A zero lower bound cannot be crossed.
-    if only_when_greater && dist + 1e-12 < target_len {
+    if only_when_greater && dist + 1e-12_f64.min(target_len * 1e-6) < target_len {
         return false;
     }
     if only_when_less && (target_len == 0. || dist > target_len) {

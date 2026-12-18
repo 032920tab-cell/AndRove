@@ -10223,6 +10223,57 @@ fn taut_rope_releases_without_unloading_the_supporting_chain() {
 }
 
 #[test]
+fn positive_subnanostud_rods_retain_length_and_slack_ropes_stay_slack() {
+    run(r#"
+        p.Anchored=true
+        local length=2^-35
+        local q,b=body(length)
+        local rod=Instance.new("RodConstraint",q)
+        rod.Length=length
+        rod.Attachment0,rod.Attachment1=a,b
+        local r,c=body(length*1.5)
+        local rope=Instance.new("RopeConstraint",r)
+        rope.Length=length
+        rope.Attachment0,rope.Attachment1=b,c
+        local before=q.Position.X
+        step()
+        assert(math.abs(q.Position.X-length)<length*.01,
+            string.format("rod length=%g before=%g after=%g rope=%g",rod.Length,before,q.Position.X,r.Position.X))
+        assert(math.abs(r.Position.X-length*1.5)<length*.01,"slack rope extended")
+    "#)
+}
+
+#[test]
+fn short_distance_links_transmit_load_without_becoming_pins() {
+    run(r#"
+        p.Anchored=true
+        for _,class in {"RodConstraint","RopeConstraint","SpringConstraint"} do
+            local last,parts=a,{}
+            local length=2^-21
+            for i=1,16 do
+                local q,b=body(i*length)
+                local j=Instance.new(class,q)
+                if class=="SpringConstraint" then
+                    j.MaxLength,j.MinLength=length,0
+                    j.LimitsEnabled,j.Stiffness,j.Damping=true,0,0
+                else
+                    j.Length=length
+                end
+                j.Attachment0,j.Attachment1=last,b
+                q.AssemblyLinearVelocity=v(1,0,0)
+                parts[i],last=q,b
+            end
+            step()
+            for i,q in parts do
+                near(q.AssemblyLinearVelocity,Vector3.zero,class.." velocity "..i)
+                assert(math.abs(q.Position.X-i*length)<length*.05,class.." position "..i..": "..q.Position.X)
+                q:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn tiny_gap_uses_separation_not_attachment_orientation() {
     run(r#"
         p.Anchored=true
