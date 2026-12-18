@@ -6752,6 +6752,8 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
         let _ = super::remotes::cleanup_instance(lua, ctx, id);
     } else if ctx.borrow().nodes.class_name(id) == Some("Path") {
         super::pathfinding::forget(lua, ctx, id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("Path2D") {
+        let _ = super::compat_members::forget_path(lua, id);
     } else if ctx.borrow().nodes.class_name(id) == Some("NavigationPathFollower") {
         super::client_0751::forget_follower(lua, id);
     } else if matches!(ctx.borrow().nodes.class_name(id), Some("NavigationGenerator" | "NavigationMeshConfiguration")) {
@@ -8902,6 +8904,7 @@ pub fn clone_instance_tree(
     }
     let mut clones = Vec::with_capacity(selected.len());
     let mut path_copies = Vec::new();
+    let mut path2d_copies = Vec::new();
     for source_id in &selected {
         // A copy of the source, without expanding an untouched received
         // template into a cached full node: templates (StarterGui,
@@ -9000,6 +9003,8 @@ pub fn clone_instance_tree(
         };
         if original.class_name == "Path" {
             path_copies.push((source_id.as_str(),id_map[source_id].as_str()));
+        } else if original.class_name == "Path2D" {
+            path2d_copies.push((source_id.as_str(), id_map[source_id].as_str()));
         }
         let clone_id = id_map[source_id].clone();
         let collection_tags = original
@@ -9051,6 +9056,7 @@ pub fn clone_instance_tree(
     let curve_state = super::curves::clone_state(ctx, &id_map)?;
     world_model_scale::check_actor_clone_journal(ctx, &clones, &scale_state, &curve_state)?;
     super::pathfinding::clone_paths(lua,ctx,&path_copies)?;
+    super::compat_members::clone_paths(lua, &path2d_copies)?;
     // Journal creation must see the pre-style state. Share each inserted
     // entry until export, so only entries changed during registration
     // need a second Node (via the map's existing copy-on-write path).

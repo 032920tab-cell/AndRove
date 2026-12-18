@@ -116,13 +116,9 @@ local paths = {}
 M.paths = paths
 local MAX_POINTS = 100 -- Path2D:GetMaxControlPoints()
 
+local empty = table.freeze({})
 local function points(id)
-    local list = paths[id]
-    if not list then
-        list = {}
-        paths[id] = list
-    end
-    return list
+    return paths[id] or empty
 end
 
 local function checkPoint(point)
@@ -161,7 +157,7 @@ function M.Path2DSetControlPoints(id, list)
         end
         copy[i] = checkPoint(point)
     end
-    paths[id] = copy
+    paths[id] = if #copy > 0 then copy else nil
     if #list > MAX_POINTS then
         error(string.format("Path2D:SetControlPoints() only supports %d control points.", MAX_POINTS), 0)
     end
@@ -178,11 +174,16 @@ function M.Path2DInsertControlPoint(path, id, index, point)
     end
     checkPoint(point)
     drawingParent(path)
+    if list == empty then
+        list = {}
+        paths[id] = list
+    end
     table.insert(list, index, point)
 end
 function M.Path2DRemoveControlPoint(id, index)
     local list = points(id)
     table.remove(list, checkIndex("RemoveControlPoint", index, #list))
+    if #list == 0 then paths[id] = nil end
 end
 function M.Path2DUpdateControlPoint(path, id, index, point)
     local list = points(id)
@@ -564,21 +565,81 @@ macro_rules! path_method {
         }
     };
 }
-// Read the same private list as the geometry helpers. An untouched path
-// needs neither a retained empty list nor a nested call to the Luau module.
-fn path_get_control_points(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    let list = match lua.named_registry_value::<Option<Table>>(COMPAT_KEY)? {
-        Some(module) => module.raw_get::<Table>("paths")?
-            .raw_get_existing_str::<Option<Table>>(id.as_bytes())?,
-        None => None,
-    };
-    let len = list.as_ref().map_or(0, Table::raw_len);
+#[cfg(test)]
+#[test]
+fn path2d_tree_clones_keep_independent_lists_and_release_them() -> mlua::Result<()> {
+    let (lua, _ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        frame = Instance.new("Frame")
+        original = Instance.new("Path2D", frame)
+        point = Path2DControlPoint.new(UDim2.fromOffset(2,4))
+        original:InsertControlPoint(1, point)
+        original:InsertControlPoint(2, Path2DControlPoint.new(UDim2.fromOffset(5,8)))
+        copy = frame:Clone()
+        assert(#copy.Path2D:GetControlPoints() == 2)
+        assert(copy.Path2D:GetLength() == 5)
+        original:RemoveControlPoint(2)
+        assert(copy.Path2D:GetLength() == 5)
+        copy.Path2D:UpdateControlPoint(1, Path2DControlPoint.new(UDim2.fromOffset(9,9)))
+        assert(original:GetControlPoint(1).Position == point.Position)
+        frame:Destroy()
+        assert(#copy.Path2D:GetControlPoints() == 2)
+    "#).exec()?;
+    let paths = path_lists(&lua)?.unwrap();
+    let count = || paths.clone().pairs::<String, Table>().count();
+    assert_eq!(count(), 1);
+    lua.load("copy.Path2D:SetControlPoints({})").exec()?;
+    assert_eq!(count(), 0);
+    lua.load("copy.Path2D:InsertControlPoint(1, point); copy.Path2D:RemoveControlPoint(1)").exec()?;
+    assert_eq!(count(), 0);
+    lua.load("copy.Path2D:SetControlPoints({point}); copy:Destroy()").exec()?;
+    assert_eq!(count(), 0);
+    Ok(())
+}
+
+fn path_lists(lua: &Lua) -> mlua::Result<Option<Table>> {
+    lua.named_registry_value::<Option<Table>>(COMPAT_KEY)?
+        .map(|module| module.raw_get("paths")).transpose()
+}
+
+fn copy_points(lua: &Lua, list: Table) -> mlua::Result<Table> {
+    let len = list.raw_len();
     let copy = lua.create_table_with_capacity(len, 0)?;
-    if let Some(list) = list {
-        for i in 1..=len {
-            copy.raw_set(i, list.raw_get::<Value>(i)?)?;
+    for i in 1..=len {
+        copy.raw_set(i, list.raw_get::<Value>(i)?)?;
+    }
+    Ok(copy)
+}
+
+pub(super) fn clone_paths(lua: &Lua, pairs: &[(&str, &str)]) -> mlua::Result<()> {
+    if pairs.is_empty() { return Ok(()); }
+    let Some(paths) = path_lists(lua)? else { return Ok(()) };
+    for &(source, target) in pairs {
+        if let Some(list) = paths.raw_get_existing_str::<Option<Table>>(source.as_bytes())? {
+            paths.raw_set(target, copy_points(lua, list)?)?;
         }
     }
+    Ok(())
+}
+
+pub(super) fn forget_path(lua: &Lua, id: &str) -> mlua::Result<()> {
+    if let Some(paths) = path_lists(lua)? {
+        if paths.raw_get_existing_str::<Option<Table>>(id.as_bytes())?.is_some() {
+            paths.raw_set(id, Value::Nil)?;
+        }
+    }
+    Ok(())
+}
+
+fn path_get_control_points(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    let list = match path_lists(lua)? {
+        Some(paths) => paths.raw_get_existing_str::<Option<Table>>(id.as_bytes())?,
+        None => None,
+    };
+    let copy = match list {
+        Some(list) => copy_points(lua, list)?,
+        None => lua.create_table()?,
+    };
     Ok(MultiValue::from_vec(vec![Value::Table(copy)]))
 }
 
