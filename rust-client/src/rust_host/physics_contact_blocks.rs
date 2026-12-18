@@ -318,7 +318,7 @@ mod tests {
                 &mut blocks,
                 1. / 60.,
                 bodies.iter().any(SimulatedAssembly::has_sensor),
-                None,
+                &Default::default(),
                 false,
                 None,
             );

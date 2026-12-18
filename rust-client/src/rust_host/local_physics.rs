@@ -5173,8 +5173,8 @@ fn run_simulation(
     }
 
     let mut flights = round::Sweep::default();
-    let touch_groups = if no_collide.filter_touches { None } else { no_collide.groups.as_ref() };
-    let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
+    let moving_sensor = (!no_collide.filter_touches && no_collide.groups.is_some())
+        || !no_collide.pairs.is_empty() || assemblies.iter().any(SimulatedAssembly::has_sensor);
     let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
     let track_visits = trace && signals::may_observe_touches(lua);
@@ -5444,7 +5444,7 @@ fn run_simulation(
         }
         let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
         swept_trigger_contacts(
-            ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, touch_groups,
+            ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, &no_collide,
             visits.check_resting, track_visits.then_some(&mut visits.runs),
         );
         if track_visits {
@@ -5855,7 +5855,7 @@ fn swept_trigger_contacts(
     blocks: &mut ContactBlocks,
     h: f64,
     triggers: bool,
-    touch_groups: Option<&geometry::PhysicsGroups>,
+    filter: &CollisionFilter,
     check_resting: bool,
     mut runs: Option<&mut HashMap<TouchPair,(usize,bool,bool)>>,
 ) {
@@ -5880,13 +5880,17 @@ fn swept_trigger_contacts(
         }
         let delta = sub3(body.pos, body.step_start);
         for member in body.parts().filter(|m| m.can_touch) {
-            if member.can_collide && touch_groups.is_none()
+            // Solid pairs skipped by the impulse solver can still touch.
+            // Only trace members with a relevant exclusion; the final
+            // contact pass still suppresses group-filtered events.
+            let excluded = filter.get(member.id).filter(|e| e.pairs.is_some() || !filter.filter_touches);
+            if member.can_collide && excluded.is_none()
                 && (!moved || (!colliders.has_triggers() && passive.is_empty())) {
                 continue;
             }
             let start = swept_member_bounds(body, member);
             let area=spin::sensor_bounds(body,member).unwrap_or_else(||start.swept(delta));
-            if (!member.can_collide || touch_groups.is_some()) && relative_motion {
+            if (!member.can_collide || excluded.is_some()) && relative_motion {
                 // Compare moving triggers in the other body's reference
                 // frame. Crossing the same spot at different times is a miss.
                 let first = if has_solids && !member.can_collide { 0 } else { index + 1 };
@@ -5895,9 +5899,9 @@ fn swept_trigger_contacts(
                         continue;
                     }
                     // Mixed pairs are initiated by the sensor. For two solids
-                    // the solver handles touches unless the matrix blocked it.
+                    // the solver handles touches unless a rule blocked it.
                     let targets = other.parts().filter(|m| m.can_touch && if member.can_collide {
-                        m.can_collide && touch_groups.is_some_and(|g| g.excludes(member.id,m.id))
+                        m.can_collide && excluded.is_some_and(|e| e.contains(m.id))
                     } else { m.can_collide || j > index });
                     let relative = sub3(delta, sub3(other.pos, other.step_start));
                     if rotating || spin::traced(other) {
@@ -5939,7 +5943,7 @@ fn swept_trigger_contacts(
             let mut test = |col: &StaticCollider, meshes: &RefCell<precise::MeshCache>,
                             contacts: &mut BTreeSet<TouchPair>| {
                 if member.can_collide && col.can_collide
-                    && !touch_groups.is_some_and(|g|g.excludes(member.id,&col.id)) {
+                    && !excluded.is_some_and(|e| e.contains(&col.id)) {
                     return;
                 }
                 if rotating && col.shape & precise::MESH != 0 {
@@ -5997,7 +6001,7 @@ fn swept_trigger_contacts(
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
-            if member.can_collide && touch_groups.is_none() {
+            if member.can_collide && excluded.is_none() {
                 scene.visit_triggers(area, |col| test(col,&scene.meshes,contacts));
                 if colliders.terrain_triggers {
                     for col in colliders.terrain.iter().filter(|c| !c.can_collide) {
@@ -13981,6 +13985,37 @@ mod tests {
         lua.load("sensor.Position=Vector3.yAxis").exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(table.concat(events,',')=='enter,exit,enter',table.concat(events,','))").exec().unwrap();
+    }
+
+    #[test]
+    fn no_collision_pairs_report_transient_touches_without_impulses() {
+        for anchored in [true, false] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.globals().set("fixed", anchored).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                local function part(x)
+                    local p = Instance.new("Part", workspace)
+                    p.Size = Vector3.one * .5
+                    p.Position = Vector3.new(x, 40, 0)
+                    return p
+                end
+                local a, b = part(-1), part(0)
+                b.Anchored = fixed
+                local ignore = Instance.new("NoCollisionConstraint", workspace)
+                ignore.Part0, ignore.Part1 = b, a
+                events = ""
+                a.Touched:Connect(function(p) if p == b then events ..= "+" end end)
+                a.TouchEnded:Connect(function(p) if p == b then events ..= "-" end end)
+                a.AssemblyLinearVelocity = Vector3.xAxis * 480
+                workspace:StepPhysics(1/240)
+                assert(math.abs(a.Position.X - 1) < .001)
+                assert(#a:GetTouchingParts() == 0)
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 2, 0.01);
+            let events: String = lua.globals().get("events").unwrap();
+            assert_eq!(events, "+-", "anchored={anchored}");
+        }
     }
 
     #[test]
