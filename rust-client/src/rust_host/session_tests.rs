@@ -696,6 +696,46 @@ fn place_reassignment_notifies_only_changed_session_metadata() {
 }
 
 #[test]
+fn player_host_properties_follow_identity_binding_and_locale_service() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"services":{"LocalizationService":"loc"},
+        "client_api":{"clientSettings":{"RobloxLocaleId":"fr-FR"},
+            "playerLocales":{"8":"de-DE"},"partyId":{"8":"blue"},"initialPartyId":{"7":"red"}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"loc","class_name":"LocalizationService","name":"LocalizationService","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":7}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        p=game.Tester
+        locales,parties=0,0
+        p:GetPropertyChangedSignal("LocaleId"):Connect(function() locales+=1 end)
+        p:GetPropertyChangedSignal("PartyId"):Connect(function() parties+=1 end)
+        return p.LocaleId,p.PartyId
+    "#}));
+    assert_eq!(setup["values"],json!(["en-us","red"]),"{setup}");
+    for (seq,id,fields,binding,locale,party,l,p) in [
+        (1,"p",json!({}),Some("p"),"fr-fr","red",1.,0.),
+        (2,"loc",json!({"RobloxLocaleId":"ja-JP"}),Some("p"),"ja-jp","red",2.,0.),
+        (3,"p",json!({"UserId":8}),Some("p"),"de-de","blue",3.,1.),
+        (4,"p",json!({"PartyId":"other","LocaleId":"de-de"}),None,"de-de","blue",3.,1.),
+        (5,"p",json!({"UserId":7}),None,"de-de","other",3.,2.),
+        (6,"p",json!({"PartyId":""}),None,"de-de","",3.,3.),
+    ] {
+        let actions = if seq==1 { json!([]) } else {
+            json!([{"kind":"set","id":id,"sequence":seq,"fields":fields}])
+        };
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"local_player":binding,"actions":actions}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return p.LocaleId,p.PartyId,locales,parties"}));
+        assert_eq!(result["values"],json!([locale,party,l,p]),"step {seq}: {result}");
+    }
+}
+
+#[test]
 fn received_user_id_refreshes_appearance_and_local_session_defaults() {
     let mut session = Session::new();
     command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{

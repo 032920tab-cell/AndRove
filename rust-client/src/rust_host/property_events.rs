@@ -308,7 +308,7 @@ pub(super) fn prepare_received<'a>(
 /// through `world::emit_property_changed_value` even when no script listens.
 const ENGINE_OBSERVED_KEYS: &[&str] = &[
     "Parent", "Anchored", "Enabled", "Part0", "Part1", "Attachment0", "Attachment1", "Mode",
-    "RelativeTo", "Transform",
+    "RelativeTo", "Transform", "RobloxLocaleId",
 ];
 
 /// `prepare` for an Actor VM refreshing from root: a property row is planned only
@@ -510,6 +510,16 @@ fn prepare_where<'a>(
             if received && is_basepart && physics_silent(action, key) {
                 values.insert(key.to_owned(), Some(Cow::Borrowed(value)));
                 continue;
+            }
+            // A host record can mask a received party or locale, and a
+            // simultaneous identity change may select a different record.
+            // Compare the resolved values once the transaction is applied.
+            if class == "Player" && matches!(key, "PartyId" | "LocaleId") && !created.contains_key(id) {
+                receipt.1.push(id);
+                continue;
+            }
+            if class == "LocalizationService" && key == "RobloxLocaleId" {
+                receipt.1.push(id);
             }
             let creator = class == "DataModel" && matches!(key, "CreatorId" | "CreatorType");
             // Even a matching explicit owner field disables the product

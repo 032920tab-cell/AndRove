@@ -3484,6 +3484,15 @@ pub(super) fn visible_creator(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) ->
     get_property(ctx, id, key).ok()
 }
 
+fn player_host_property(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    match key {
+        "PartyId" => Some(Json::String(super::client_data::party_id(lua, ctx, id))),
+        "LocaleId" => super::services::host_locale(lua, ctx, id, key).map(Json::String)
+            .or_else(|| get_property(ctx, id, key).ok()),
+        _ => None,
+    }
+}
+
 fn binding_defaults(lua: &Lua, ctx: &WorldRef, next: Option<&str>, changed: &[&str]) -> Vec<BindingDefault> {
     let world = &*ctx.borrow();
     let mut before = Vec::new();
@@ -3491,7 +3500,7 @@ fn binding_defaults(lua: &Lua, ctx: &WorldRef, next: Option<&str>, changed: &[&s
     if current == next && changed.is_empty() { return before; }
     let properties = world.snapshot.get("session_player").and_then(|s| s.get("properties"));
     let mut ids = changed.to_vec();
-    if current != next && properties.is_some() {
+    if current != next || changed.iter().any(|id| world.nodes.class_name(id) == Some("LocalizationService")) {
         ids.extend([current, next].into_iter().flatten());
     }
     ids.sort_unstable();
@@ -3515,6 +3524,9 @@ fn binding_defaults(lua: &Lua, ctx: &WorldRef, next: Option<&str>, changed: &[&s
             _ => continue,
         }
         let session = Some(id) == current || Some(id) == next;
+        for key in ["LocaleId", "PartyId"] {
+            before.push((id.to_owned(), key, player_host_property(lua, ctx, id, key)));
+        }
         for &key in SESSION_PLAYER_KEYS {
             if key == "CharacterAppearanceId" || (session && properties.is_some_and(|p| p.get(key).is_some())) {
                 before.push((id.to_owned(), key, get_property_from_world(world, id, key).ok()));
@@ -3531,9 +3543,12 @@ fn publish_binding_defaults(lua: &Lua, ctx: &WorldRef, before: Vec<BindingDefaul
             // Received fields (including wire aliases) have their own ordered events.
             let present = |name| !matches!(stored_parts(&world, &id, name), (None, None));
             let Some(class) = world.nodes.live_class_name(&id) else { continue };
-            if present(key) || super::world_aliases::wire_key(class, key).is_some_and(present)
+            let host_player = class == "Player" && matches!(key, "LocaleId" | "PartyId");
+            if !host_player && (present(key) || super::world_aliases::wire_key(class, key).is_some_and(present))
             { continue; }
-            let new = if matches!(key, "CreatorId" | "CreatorType") {
+            let new = if host_player {
+                player_host_property(lua, ctx, &id, key)
+            } else if matches!(key, "CreatorId" | "CreatorType") {
                 visible_creator(lua, ctx, &id, key)
             } else {
                 get_property_from_world(&world, &id, key).ok()
