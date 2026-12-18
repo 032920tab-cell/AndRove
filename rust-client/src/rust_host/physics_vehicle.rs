@@ -81,8 +81,15 @@ impl Vehicles {
             _ => return passive(),
         };
         let control = self.controls[index];
-        let Some(((pivot, axle), _)) = physics_joints::rotate_frames(ctx, joint, a, b) else {
+        let Some((frame_a, frame_b)) = physics_joints::rotate_frames(ctx, joint, a, b) else {
             return passive();
+        };
+        // Before the hinge settles its two frames can disagree. Steering
+        // follows the chassis mount; tire geometry follows the moving hub.
+        let ((pivot, axle), (hub, spindle)) = if wheel == b {
+            (frame_a, frame_b)
+        } else {
+            (frame_b, frame_a)
         };
         let alignment = dot3(col0(&axle), control.right);
         if alignment.abs() < 1e-5 {
@@ -114,7 +121,7 @@ impl Vehicles {
         if let Some(body) = bodies.and_then(|(lookup, bodies)| {
             lookup.get(wheel).map(|&(i, _)| &bodies[i])
         }).filter(|body| !body.members.is_empty()) {
-            let direction = col0(&axle);
+            let direction = col0(&spindle);
             // Keep the endpoint as a fallback for visual-only wheels, but
             // don't let a decorative hub override a smaller physical tire.
             let mut physical_radius = 0_f64;
@@ -133,7 +140,7 @@ impl Vehicles {
                 let half = geometry::collision_half(part.half_size, part.shape.into());
                 // Only coaxial round members are tires. Ignore counterweights,
                 // crossbars and decorative parts attached to the wheel.
-                if len3(cross3(sub3(center, pivot), direction)) > half[1] * 1e-4 {
+                if len3(cross3(sub3(center, hub), direction)) > half[1] * 1e-4 {
                     continue;
                 }
                 if part.shape == 2 {

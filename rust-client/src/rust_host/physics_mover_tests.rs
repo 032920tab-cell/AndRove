@@ -9724,6 +9724,49 @@ fn vehicle_drive_uses_coaxial_welded_tire_until_detached() {
 }
 
 #[test]
+fn vehicle_steering_uses_chassis_mount_before_the_axle_settles() {
+    run(r#"
+        local seat=Instance.new("VehicleSeat",workspace)
+        seat.Anchored,seat.CanCollide=true,false
+        seat.CFrame=p.CFrame*CFrame.new(-5,0,0)
+        seat.MaxSpeed,seat.Torque,seat.TurnSpeed=20,100000,2
+        seat.ThrottleFloat,seat.SteerFloat=.5,.5
+        local basis=CFrame.Angles(0,math.pi/2,0)
+        for _,reverse in {false,true} do
+            local wheel=body(0)
+            local axle=Instance.new("Rotate",seat)
+            local mount=CFrame.new(3,0,0)*basis
+            if reverse then
+                axle.Part0,axle.Part1=wheel,seat
+                axle.C0,axle.C1=basis,mount
+            else
+                axle.Part0,axle.Part1=seat,wheel
+                axle.C0,axle.C1=mount,basis
+            end
+            workspace:StepPhysics(1/60,{wheel})
+            -- The mount is three studs from the seat even though the wheel
+            -- starts five studs away. Both joint orders drive at 10-3.
+            near(wheel.AssemblyAngularVelocity,v(-7,0,0),"mount steering "..tostring(reverse))
+            -- Displace the hub across the axle. A welded tire is still
+            -- concentric with the wheel even before the hinge corrects it.
+            wheel.CFrame=CFrame.new(0,51,0)
+            local tire=body(0)
+            tire.CanCollide=true
+            tire.Shape=Enum.PartType.Cylinder
+            tire.Size=v(1,4,4)
+            tire.CFrame=wheel.CFrame
+            local weld=Instance.new("WeldConstraint",wheel)
+            weld.Part0,weld.Part1=wheel,tire
+            workspace:StepPhysics(1/60,{tire})
+            near(wheel.AssemblyAngularVelocity,v(-3.5,0,0),"offset tire "..tostring(reverse))
+            tire:Destroy()
+            wheel:Destroy()
+            axle:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn vehicle_seat_drives_mirrored_legacy_axles_through_a_weld() {
     let (lua,ctx,sched)=tests::setup_world(Vec::new());
     lua.load(r#"
