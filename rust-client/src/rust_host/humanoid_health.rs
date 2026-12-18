@@ -139,6 +139,14 @@ fn get_death_collision(
     Ok(MultiValue::from_vec(vec![Value::Boolean(value)]))
 }
 
+#[derive(Clone, Copy, Default)]
+enum DeathState {
+    Disabled,
+    #[default]
+    Enter,
+    Superseded(i32),
+}
+
 fn fire(
     lua: &Lua,
     ctx: &WorldRef,
@@ -146,15 +154,15 @@ fn fire(
     health: f64,
     died: bool,
     local: bool,
-    superseded_death: Option<i32>,
+    state: DeathState,
 ) -> mlua::Result<()> {
     if died
         && ctx.borrow().nodes.is_live(id)
-        && world::get_property(ctx, id, "EvaluateStateMachine").ok() != Some(Json::Bool(false))
+        && !matches!(state, DeathState::Disabled)
     {
         // A later received state has already been committed. Report the
         // intermediate transition without overwriting that final state.
-        if let Some(old) = superseded_death {
+        if let DeathState::Superseded(old) = state {
             super::humanoid_state::notify(lua, ctx, id, Some(old), 15)?;
         } else {
             let old = super::humanoid_state::observed(ctx, id)?.or(Some(8));
@@ -438,7 +446,12 @@ fn set_humanoid_health(
                 row["_humanoid_died"] = json!(died);
             }
         }
-        fire(lua, ctx, id, next, died, true, None)?;
+        let state = if died && !super::humanoid_state::evaluates(ctx, id) {
+            DeathState::Disabled
+        } else {
+            DeathState::Enter
+        };
+        fire(lua, ctx, id, next, died, true, state)?;
     }
     Ok(true)
 }
@@ -523,25 +536,27 @@ pub(super) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "Humanoid", "GetCanCollideOnDeath", get_death_collision);
 }
 #[derive(Default)]
-pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>, HashMap<usize, i32>);
+pub(super) struct Receipt(HashMap<usize, (String, f64, bool)>, HashMap<usize, DeathState>);
 impl Receipt {
-    pub(super) fn died_at(&self, index: usize) -> bool {
+    pub(super) fn enters_dead(&self, index: usize) -> bool {
         self.0.get(&index).is_some_and(|event| event.2)
+            && !matches!(self.1.get(&index), Some(DeathState::Disabled))
     }
 
     pub(super) fn supersede_death(&mut self, index: usize, old: i32) {
-        self.1.insert(index, old);
+        self.1.insert(index, DeathState::Superseded(old));
     }
 
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         if let Some((id, health, died)) = self.0.remove(&index) {
-            fire(lua, ctx, &id, health, died, false, self.1.remove(&index))?;
+            fire(lua, ctx, &id, health, died, false, self.1.remove(&index).unwrap_or_default())?;
         }
         Ok(())
     }
 }
 #[derive(Default)]
 struct Health {
+    evaluates: bool,
     value: Option<f64>,
     // Received public Health takes precedence over Health_XML, unlike a
     // local override which an incoming update clears.
@@ -592,6 +607,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                     state.insert(
                         id.to_owned(),
                         Health {
+                            evaluates: field("EvaluateStateMachine") != Some(&Json::Bool(false)),
                             value: initial("Health", field("Health").or_else(|| field("Health_XML"))),
                             public: field("Health").cloned(),
                             max: initial("MaxHealth", field("MaxHealth")),
@@ -623,7 +639,8 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
         let local = previous.is_none() && a["sequence"].as_u64().is_none();
         let health_changed = fields.contains_key("Health")
             || (!local && fields.contains_key("Health_XML"));
-        if !health_changed && !fields.contains_key("MaxHealth") {
+        let evaluation = fields.get("EvaluateStateMachine").and_then(|v| v.as_bool());
+        if !health_changed && !fields.contains_key("MaxHealth") && evaluation.is_none() {
             continue;
         }
         if !classes.get(id).map_or_else(
@@ -633,10 +650,14 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
             continue;
         }
         let h = state.entry(id.to_owned()).or_insert_with(|| Health {
+            evaluates: super::humanoid_state::evaluates(ctx, id),
             value: known(ctx, id, "Health").ok(),
             public: world::stored_parts(&ctx.borrow(), id, "Health").1,
             max: known(ctx, id, "MaxHealth").ok(),
         });
+        if let Some(enabled) = evaluation {
+            h.evaluates = enabled;
+        }
         let old = h.value;
         let old_max = h.max;
         if let Some(value) = fields.get("MaxHealth") {
@@ -670,6 +691,9 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
                     None
                 })
                 .unwrap_or_else(|| death_allowed(ctx, id, &parents, &classes));
+            if died && !h.evaluates {
+                receipt.1.insert(index, DeathState::Disabled);
+            }
             receipt.0.insert(index, (id.to_owned(), next, died));
         }
     }
@@ -719,7 +743,7 @@ mod tests {
     #[test]
     fn received_health_uses_precreation_values_and_parent() {
         let rows = [
-            json!({"kind":"set","sequence":1,"id":"hum","fields":{"Health_XML":75,"MaxHealth":100,"Parent":"ws"}}),
+            json!({"kind":"set","sequence":1,"id":"hum","fields":{"Health_XML":75,"MaxHealth":100,"Parent":"ws","EvaluateStateMachine":false}}),
             json!({"kind":"create","sequence":2,"node":{"id":"hum","class_name":"Humanoid"}}),
             json!({"kind":"set","sequence":3,"id":"hum","fields":{"Health_XML":75,"MaxHealth":100}}),
             json!({"kind":"set","sequence":4,"id":"hum","fields":{"Health_XML":0}})
@@ -739,6 +763,7 @@ mod tests {
                 &Lua::new(), &ctx, &rows, previous, &mut early).unwrap();
             let result = prepare(&ctx, &rows, previous, &early, &hierarchy);
             assert_eq!(result.0, HashMap::from([(3, ("hum".into(), 0., true))]), "split {split}");
+            assert!(!result.enters_dead(3), "split {split}");
         }
     }
 

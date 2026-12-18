@@ -92,11 +92,7 @@ fn active_event(value: i32) -> Option<&'static str> {
     }
 }
 pub(super) fn evaluates(ctx: &WorldRef, id: &str) -> bool {
-    let w = ctx.borrow();
-    w.nodes.get(id).and_then(|node| {
-        node.local_overrides.get("EvaluateStateMachine")
-            .or_else(|| node.properties.get("EvaluateStateMachine"))
-    }).and_then(Json::as_bool) != Some(false)
+    world::stored_property(ctx, id, "EvaluateStateMachine") != Some(Json::Bool(false))
 }
 
 pub(super) fn emit(
@@ -196,7 +192,6 @@ pub(super) fn prepare(
     }
     let mut states = HashMap::<String, Option<i32>>::new();
     let mut pending_deaths = HashMap::new();
-    let mut evaluation = HashMap::new();
     let mut created = HashMap::<&str, &str>::new();
     for (index, a) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
         if matches!(a["kind"].as_str(), Some("remove" | "destroy")) {
@@ -206,7 +201,6 @@ pub(super) fn prepare(
             {
                 created.insert(id, "");
                 pending_deaths.remove(id);
-                evaluation.remove(id);
                 states.remove(id);
             }
             continue;
@@ -218,7 +212,6 @@ pub(super) fn prepare(
                 pending_deaths.remove(id);
                 states.remove(id);
                 if class == "Humanoid" {
-                    evaluation.insert(id, node["properties"]["EvaluateStateMachine"] != false);
                     states.insert(
                         id.into(),
                         node["properties"]
@@ -244,12 +237,9 @@ pub(super) fn prepare(
             continue;
         }
         let fields = property_events::fields(a);
-        if let Some(enabled) = fields.get("EvaluateStateMachine").and_then(|v| v.as_bool()) {
-            evaluation.insert(id, enabled);
-        }
         // Health reaches zero before Died is delivered. Include this edge
         // when computing the predecessor of the next server state.
-        if health.died_at(index) && evaluation.get(id).copied().unwrap_or_else(|| evaluates(ctx, id)) {
+        if health.enters_dead(index) {
             let old = match states.insert(id.into(), Some(15)) {
                 Some(state) => state,
                 None => visible(ctx, id)?,

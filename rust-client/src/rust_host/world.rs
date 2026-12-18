@@ -403,15 +403,15 @@ pub(super) struct EarlyFields {
 /// Borrow the values until creation, including explicitly supplied nil.
 #[derive(Default)]
 pub(super) struct EarlyPlanner<'a> {
-    pending: HashMap<&'a str, [Option<&'a Json>; 8]>,
+    pending: HashMap<&'a str, [Option<&'a Json>; 9]>,
     consumed: std::collections::HashSet<String>,
 }
 
 impl<'a> EarlyPlanner<'a> {
     pub(super) fn observe(&mut self, world: &World, i: usize, row: &'a Json,
         live: impl Fn(&str) -> bool, result: &mut EarlyFields) {
-        const FIELDS: [&str; 8] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad",
-            "Health", "Health_XML", "MaxHealth", "HumanoidStateType"];
+        const FIELDS: [&str; 9] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad",
+            "Health", "Health_XML", "MaxHealth", "HumanoidStateType", "EvaluateStateMachine"];
         let Self { pending, consumed } = self;
         match row["kind"].as_str() {
             Some("set" | "set_property") => {
@@ -453,7 +453,7 @@ impl<'a> EarlyPlanner<'a> {
                 }
                 let (slots, output) = match node["class_name"].as_str() {
                     Some("Player") => (1..4, &mut result.players),
-                    Some("Humanoid") => (4..8, &mut result.humanoids),
+                    Some("Humanoid") => (4..FIELDS.len(), &mut result.humanoids),
                     _ => return,
                 };
                 for slot in slots {
