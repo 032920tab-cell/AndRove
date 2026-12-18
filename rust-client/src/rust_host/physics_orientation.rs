@@ -79,6 +79,23 @@ impl Target {
 }
 
 impl Drive {
+    pub(super) fn prediction_row(&self, ctx: &world::WorldRef) -> Option<SpinRow> {
+        if let Some(part) = self.frame.reaction_part() {
+            let anchored = |id: &str| read_bool(ctx, id, "Anchored") == Some(true);
+            if !anchored(part) && !geometry::mass_assembly_members(ctx, part).ok()?
+                .iter().any(|member| anchored(member)) {
+                return None;
+            }
+        }
+        let goal = if self.frame.has_reference() { self.frame.basis(&IDENTITY_ROT) } else { self.goal };
+        let finite = |v: f64| v.is_finite().then_some(v);
+        Some(SpinRow::Align {
+            offset: self.offset, attachment: self.rotation, goal, support: self.frame.support_velocity(),
+            kind: self.kind, look: self.look, gain: finite(self.gain), speed_cap: finite(self.speed),
+            torque: finite(self.torque),
+        })
+    }
+
     pub(super) fn read(
         ctx: &world::WorldRef,
         id: &str,
@@ -288,6 +305,7 @@ impl OwnedOrientation {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct OwnedCorrection {
     target: Target,
     matrix: [[f64;3];3],

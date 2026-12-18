@@ -88,6 +88,7 @@ pub(super) struct StepInput {
 struct Predicted {
     step: u32,
     motor_rate: [f64; 3],
+    motor_elapsed: f64,
     body: rove_client_core::physics::BodyState,
     rotation: [f64; 9],
     /// Horizontal launch contribution, separate from walking input.
@@ -336,6 +337,7 @@ impl Rewind {
         Predicted {
             step, body: simulator.state, rotation: simulator.rotation,
             motor_rate: simulator.motor_rate,
+            motor_elapsed: simulator.motor_elapsed,
             launch_drift: simulator.launch_drift.map(|v| v as f32),
         }
     }
@@ -792,6 +794,8 @@ impl Rewind {
         let step_at = server_step;
         self.adopt(simulator, &pose, grounded, at_step.rotation);
         let live_rate = simulator.motor_rate;
+        let live_elapsed = simulator.motor_elapsed;
+        if !confirmed_teleport { simulator.motor_elapsed = at_step.motor_elapsed; }
         if !confirmed_teleport { simulator.motor_rate = at_step.motor_rate; }
         // A correction after launch won't replay the release input. Remove
         // the walking contribution from that step (not the current input)
@@ -843,7 +847,10 @@ impl Rewind {
                     simulator.vertical_accel = lift;
                     simulator.motor_spin = yaw;
                     simulator.motor_cost = cost;
-                    simulator.motor_group = group.clone();
+                    if simulator.motor_group.as_ref().map(std::sync::Arc::as_ptr) != group.as_ref().map(std::sync::Arc::as_ptr) {
+                        simulator.motor_elapsed = 0.;
+                        simulator.motor_group = group.clone();
+                    }
                     if mover != current_mover(simulator) { transition = Some(mover); }
                     change += 1;
                 }
@@ -854,6 +861,7 @@ impl Rewind {
                 simulator.motor_cost = live_cost;
                 simulator.motor_group = live_group;
                 simulator.motor_rate = live_rate;
+                simulator.motor_elapsed = live_elapsed;
                 restore_mover(simulator, live);
                 return Err(error);
             }
@@ -866,6 +874,7 @@ impl Rewind {
         simulator.motor_spin = live_yaw;
         simulator.motor_cost = live_cost;
         simulator.motor_group = live_group;
+        simulator.motor_elapsed = live_elapsed;
         if live.is_none() && simulator.mover_velocity.is_some() {
             simulator.release_mover(self.input_at(current.wrapping_add(1)).direction)?;
         } else {
@@ -1259,6 +1268,32 @@ mod tests {
         rewind.record_input(4, 116, walk);
         rewind.record_input(4, 116, stop);
         assert_eq!(rewind.input_at(200), stop);
+    }
+
+    #[test]
+    fn orientation_prediction_tracks_rotating_reference_across_replay() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        sim.motor_spin = Some([0.;3]);
+        sim.motor_group = super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,0.,0.],"motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[{"offset":[0.,0.,0.],"attachment":start,"goal":start,
+                "support":[0.,3.,0.],"kind":5,"look":null,"gain":null,"speed_cap":null,"torque":null}]
+        })).unwrap();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        let mut center = sim.state.center;
+        center[2] += 3.;
+        let pose = ServerPose { step: Some(112), center, velocity: sim.state.velocity, rotation: Some(sim.rotation) };
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let before = sim.rotation;
+        assert!((before[2]-0.3_f64.sin()).abs()<1e-6,"{before:?}");
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,12);
+        assert_eq!(sim.rotation,before);
+        rewind.advance(&mut sim,132,None,0.,|_,_|{}).unwrap();
+        assert!((sim.rotation[2]-0.4_f64.sin()).abs()<1e-6);
     }
 
     #[test]

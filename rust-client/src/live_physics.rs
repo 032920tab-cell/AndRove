@@ -409,6 +409,7 @@ pub(crate) struct ContactPoint {
 #[derive(Debug)]
 struct MotorGroup {
     inverse: [[f64; 3]; 3],
+    orientations: Vec<crate::rust_host::frame_phases::local_physics::OwnedOrientation>,
     drives: Vec<crate::rust_host::frame_phases::local_physics::AngularDrive>,
 }
 
@@ -433,6 +434,8 @@ pub struct LivePhysicsSimulator {
     motor_rate: [f64; 3],
     motor_group: Option<Arc<MotorGroup>>,
     motor_impulses: Vec<[f64; 3]>,
+    motor_elapsed: f64,
+    orientation_rows: Vec<crate::rust_host::frame_phases::local_physics::OwnedCorrection>,
     velocity_pending: bool,
     launch_drift: [f64; 2],
     gravity: f64,
@@ -518,6 +521,8 @@ impl LivePhysicsSimulator {
             motor_rate: [0.; 3],
             motor_group: None,
             motor_impulses: Vec::new(),
+            motor_elapsed: 0.,
+            orientation_rows: Vec::new(),
             velocity_pending: false,
             launch_drift: [0.; 2],
             gravity,
@@ -944,9 +949,18 @@ impl LivePhysicsSimulator {
 
     fn advance_motor(&mut self, omega: [f64; 3], seconds: f64) {
         let omega = if let Some(group) = &self.motor_group {
+            self.orientation_rows.clear();
+            for d in &group.orientations {
+                if let Some(row) = d.prepare(self.motion.position, &self.rotation, seconds,
+                    self.motor_elapsed, ([0.; 3], Some(&group.inverse))) {
+                    self.orientation_rows.push(row);
+                }
+            }
+            self.motor_elapsed += seconds;
             crate::rust_host::frame_phases::local_physics::aligned_spin(
                 &self.rotation, self.motor_rate, [0.; 3], Some(&group.inverse), seconds,
-                &[], group.drives.first(), &group.drives[1..], &mut self.motor_impulses,
+                &self.orientation_rows, group.drives.first(), group.drives.get(1..).unwrap_or_default(),
+                &mut self.motor_impulses,
             ).unwrap_or(self.motor_rate)
         } else { self.motor_cost.map_or(omega, |cost|
             crate::rust_host::frame_phases::local_physics::limited_spin(
@@ -1205,10 +1219,22 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
     let inertia = motor_cost(intent)?.ok_or_else(invalid)?;
     let inverse = inverse_wedge_tensor(inertia, 1.).map_err(|_| invalid())?;
     let mut drives = Vec::with_capacity(rows.len());
+    let mut orientations = Vec::new();
     for row in rows {
         let command = <SpinRow as serde::Deserialize>::deserialize(row).map_err(|_| invalid())?;
         let valid_speed = |v: [f64; 3]| v.iter().all(|x| x.abs() <= 1e6);
         let (target, gain, limits) = match command {
+            SpinRow::Align { offset, attachment, goal, support, kind, look, gain, speed_cap, torque } => {
+                if !(0..=5).contains(&kind) || !valid_speed(support)
+                    || !crate::physics_sender::validate_rotation(attachment)
+                    || !crate::physics_sender::validate_rotation(goal)
+                    || gain.is_some_and(|v| v <= 0.) || speed_cap.is_some_and(|v| v < 0.)
+                    || torque.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                orientations.push(crate::rust_host::frame_phases::local_physics::OwnedOrientation::new(
+                    offset, attachment, goal, support, kind, look, gain.unwrap_or(f64::INFINITY),
+                    speed_cap.unwrap_or(f64::INFINITY), torque.unwrap_or(f64::INFINITY)));
+                continue;
+            }
             SpinRow::Constraint(target, cap) => {
                 if !valid_speed(target) || cap.is_some_and(|v| v <= 0.) { return Err(invalid()); }
                 (AngularTarget::Constraint { target, local: false, max_torque: cap.unwrap_or(f64::INFINITY),
@@ -1225,7 +1251,7 @@ fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, Li
         drives.push(AngularDrive { target, gain, limits: limits.map(|v| v.unwrap_or(f64::INFINITY)),
             inverse_moments: [0.; 3] });
     }
-    Ok(Some(Arc::new(MotorGroup { inverse, drives })))
+    Ok(Some(Arc::new(MotorGroup { inverse, drives, orientations })))
 }
 
 fn motor_cost(intent: &serde_json::Value) -> Result<Option<[[f64; 3]; 3]>, LivePhysicsError> {
@@ -4955,6 +4981,7 @@ impl LocalPrediction {
                     simulator.motor_spin = motor_spin(control)?;
                     simulator.motor_cost = motor_cost(control)?;
                     simulator.motor_group = motor_group(control)?;
+                    simulator.motor_elapsed = 0.;
                     self.accepted_velocities += 1;
                 }
                 Some("SetStateEnabled") => {

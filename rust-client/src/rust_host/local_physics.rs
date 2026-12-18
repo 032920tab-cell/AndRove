@@ -44,7 +44,7 @@ pub(crate) use physics_socket::Socket;
 pub(crate) use physics_winch::Winch;
 #[path = "physics_orientation.rs"]
 mod orientation;
-pub(crate) use orientation::OwnedOrientation;
+pub(crate) use orientation::{OwnedOrientation, OwnedCorrection};
 pub(crate) use physics_angular::{aligned_spin,pair_spin};
 #[path = "physics_line.rs"]
 mod physics_line;
@@ -9200,6 +9200,8 @@ fn drives_yaw(spec: &MoverSpec, pos: [f64; 3], rot: &[f64; 9]) -> bool {
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub(crate) enum SpinRow {
+    Align { offset: [f64; 3], attachment: [f64; 9], goal: [f64; 9], support: [f64; 3],
+        kind: i64, look: Option<[f64; 3]>, gain: Option<f64>, speed_cap: Option<f64>, torque: Option<f64> },
     Constraint([f64; 3], Option<f64>),
     Speed { speed: [f64; 3], gain: f64, limits: [Option<f64>; 3] },
     Gyro { rotation: [f64; 9], gain: f64, damping: f64, limits: [Option<f64>; 3] },
@@ -9214,12 +9216,14 @@ pub(crate) fn character_yaw_drive(ctx: &world::WorldRef, id: &str, class: &str, 
     if !belongs(&part) || spec.relative_body().is_some_and(belongs) { return None; }
     let (pos, rot) = read_part_frame(ctx, &part)?;
     if !drives_yaw(&spec, pos, &rot) { return None; }
-    if part != root && matches!(spec, MoverSpec::BodyGyro { .. }) {
-        let (_, root_rot) = read_part_frame(ctx, root)?;
-        spec.rebase([0.; 3], mul_mat(&transpose_mat(&root_rot), &rot));
+    if part != root && matches!(spec, MoverSpec::BodyGyro { .. } | MoverSpec::AlignOrientation(_)) {
+        let (root_pos, root_rot) = read_part_frame(ctx, root)?;
+        let inv = transpose_mat(&root_rot);
+        spec.rebase(mul_mat_vec(&inv, sub3(pos, root_pos)), mul_mat(&inv, &rot));
     }
     let limits = |v: [f64; 3]| v.map(|x| x.is_finite().then_some(x.max(0.)));
     Some(match spec {
+        MoverSpec::AlignOrientation(d) => d.prediction_row(ctx),
         MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &part, &rot)
             .map(|(omega, max)| SpinRow::Constraint(omega, max.is_finite().then_some(max))),
         MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } =>

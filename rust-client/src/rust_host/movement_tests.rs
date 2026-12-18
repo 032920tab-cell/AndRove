@@ -42,6 +42,47 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn orientation_prediction_rebases_welded_attachment_and_switches_reference() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        local side=Instance.new("Part",workspace)
+        side.CFrame=CFrame.new(4,0,0)*CFrame.Angles(0,math.pi/2,0)
+        local weld=Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1=root,side
+        hold=Instance.new("AlignOrientation",side)
+        hold.Attachment0=Instance.new("Attachment",side)
+        hold.Attachment0.Position=Vector3.yAxis
+        hold.Mode=Enum.OrientationAlignmentMode.OneAttachment
+        hold.MaxTorque=75
+        hold.MaxAngularVelocity=3
+        hold.Responsiveness=20
+        local support=Instance.new("Part",workspace)
+        support.Anchored=true
+        support.AssemblyAngularVelocity=Vector3.yAxis*2
+        hold.Attachment1=Instance.new("Attachment",support)
+    "#).exec().unwrap();
+    for (edit, rate) in [("",0.),("hold.Mode=Enum.OrientationAlignmentMode.TwoAttachment",2.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua,&world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        let row=&last["motor_group"][0];
+        assert_eq!(row["offset"],json!([4.,1.,0.]));
+        assert!((row["attachment"][2].as_f64().unwrap()-1.).abs()<1e-6);
+        assert_eq!(row["support"],json!([0.,rate,0.]));
+        assert_eq!(row["gain"],10.);
+        assert_eq!(row["speed_cap"],3.);
+        assert_eq!(row["torque"],75.);
+    }
+}
+
+#[test]
 fn legacy_motor_intents_rebase_welded_gyro_and_keep_speed_limits() {
     let (lua, world) = runtime();
     crate::rust_host::geometry::install(&lua, &world).unwrap();
