@@ -144,12 +144,28 @@ struct Chain<'a> {
     joints: Vec<Segment<'a>>,
     nodes: Vec<Pose>,
 }
-fn socket_offset(ctx: &WorldRef, id: String, driving: bool) -> Option<(String, Pose)> {
+// The pose batch has not been committed yet. Include this frame's animation
+// and pending releases, but preserve intervening script edits.
+fn pending_pose(ctx: &WorldRef, id: &str, store: &Store, desired: &Poses) -> Option<Pose> {
+    if let Some(v) = desired.get(id) {
+        return Some(v.clone());
+    }
+    let prev = &store.animation_poses;
+    if prev.owned.binary_search_by(|(key, _)| key.as_str().cmp(id))
+        .is_ok_and(|i| current_is(ctx, id, &prev.owned[i].1))
+    {
+        return Some(prev.ik.rest(id).unwrap_or_else(identity));
+    }
+    read(ctx, id, "Transform")
+}
+
+fn socket_offset(ctx: &WorldRef, id: String, driven: Option<(&Store, &Poses)>) -> Option<(String, Pose)> {
     let mut offset = identity();
-    let owner = socket_endpoint(ctx, id, driving, |node, bone| {
+    let owner = socket_endpoint(ctx, id, driven.is_none(), |node, bone| {
         let mut frame = read(ctx, node, "CFrame")?;
         if bone {
-            frame = mul(&frame, &read(ctx, node, "Transform")?);
+            let (store, desired) = driven?;
+            frame = mul(&frame, &pending_pose(ctx, node, store, desired)?);
         }
         offset = mul(&frame, &offset);
         valid(&offset).then_some(())
@@ -162,7 +178,7 @@ fn part_pose(ctx: &WorldRef, id: &str) -> Option<Pose> {
         return movement::bone_world_frame(ctx, id);
     }
     if world::is_a(ctx, id, "Attachment") {
-        if let Some((owner, offset)) = socket_offset(ctx, id.to_owned(), true) {
+        if let Some((owner, offset)) = socket_offset(ctx, id.to_owned(), None) {
             let pose = mul(&part_pose(ctx, &owner)?, &offset);
             return valid(&pose).then_some(pose);
         }
@@ -178,21 +194,13 @@ impl<'a> Segment<'a> {
         let (c0, c1) = if link.bone {
             (read(ctx, id, "CFrame")?, identity())
         } else if link.socket {
-            let (_, c0) = socket_offset(ctx, reference(ctx, id, "Attachment0")?, true)?;
-            let (_, c1) = socket_offset(ctx, reference(ctx, id, "Attachment1")?, false)?;
+            let (_, c0) = socket_offset(ctx, reference(ctx, id, "Attachment0")?, None)?;
+            let (_, c1) = socket_offset(ctx, reference(ctx, id, "Attachment1")?, Some((store, desired)))?;
             (c0, c1)
         } else {
             (read(ctx, id, "C0")?, read(ctx, id, "C1")?)
         };
-        let prev = &store.animation_poses;
-        let base = if let Some(v) = desired.get(id) {
-            v.clone()
-        } else if prev.owned.binary_search_by(|(key, _)| key.as_str().cmp(id))
-            .is_ok_and(|i| current_is(ctx, id, &prev.owned[i].1)) {
-            prev.ik.rest(id).unwrap_or_else(identity)
-        } else {
-            read(ctx, id, "Transform").unwrap_or_else(identity)
-        };
+        let base = pending_pose(ctx, id, store, desired).unwrap_or_else(identity);
         Some(Self { link, c0, c1, base })
     }
     fn relative(&self) -> Pose {
@@ -219,7 +227,7 @@ fn resolve<'a>(
     let mut current = end.clone();
     let mut grip = read(ctx, id, "EndEffectorOffset").unwrap_or_else(identity);
     if world::is_a(ctx, &end, "Attachment") && !world::is_a(ctx, &end, "Bone") {
-        let (owner, offset) = socket_offset(ctx, current, true)?;
+        let (owner, offset) = socket_offset(ctx, current, None)?;
         current = owner;
         grip = mul(&offset, &grip);
     } else if world::is_a(ctx, &end, "Motor6D") {

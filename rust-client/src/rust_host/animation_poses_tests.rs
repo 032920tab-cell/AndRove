@@ -3498,6 +3498,41 @@ fn ik_nested_grip_and_target_include_rotated_attachment_offsets() {
 }
 
 #[test]
+fn ik_uses_driven_socket_animation_and_release_in_the_same_frame() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        wrist:Destroy()
+        socket=Instance.new("Bone",hand)
+        socket.Name="Socket"
+        link=Instance.new("AnimationConstraint",arm)
+        link.Attachment0=Instance.new("Attachment",arm)
+        link.Attachment0.Position=Vector3.new(3,0,0)
+        link.Attachment1=Instance.new("Attachment",socket)
+        link.IsKinematic=true
+        goal.Position=Vector3.new(4,2,0)
+        ik.Enabled=true
+    "#).exec().unwrap();
+    let mut data = clip(4.);
+    for (i, frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
+        frame["poses"] = json!([pose(&["Hand","Socket"], i as f64)]);
+    }
+    complete(&lua, "test", data);
+    lua.load("track:Play(0)").exec().unwrap();
+    for (action, x) in [("", 0.25), ("", 0.5), ("track:Stop(0)", 0.0),
+                        ("socket.Transform=CFrame.new(-0.25,0,0)", -0.25)] {
+        lua.load(action).exec().unwrap();
+        step(&lua, &ctx, 0.5);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            assert(socket.Transform.X=={x}, tostring(socket.Transform))
+            assert(math.abs(ik:GetChainLength()-(7-({x})))<.001, tostring(ik:GetChainLength()))
+            assert((hand.Position-goal.Position).Magnitude<.001, tostring(hand.Position))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_constraint_follows_bone_and_reads_live_socket_offsets() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
