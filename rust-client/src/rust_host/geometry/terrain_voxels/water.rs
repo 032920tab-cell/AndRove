@@ -427,6 +427,23 @@ pub(in crate::rust_host::geometry) fn edited_shell(ctx: &WorldRef,id: &str) -> O
 }
 
 impl PoolMesh {
+    pub(in crate::rust_host::geometry) fn sweep_edits(&self,ctx: &WorldRef,id: &str,
+        low: Vector,high: Vector) -> Vec<[i32;3]> {
+        let Some((lo,hi)) = aabb_cell_bounds(low,high) else { return Vec::new() };
+        let mut cells: Vec<_> = self.drains(lo,hi).collect();
+        with_grid(ctx,id,|grid| {
+            if let Some(grid) = grid {
+                for_each_cell_in_grid_aabb(grid,low,high,|cell,_| {
+                    cells.push(cell);
+                    true
+                });
+            }
+        });
+        cells.sort_unstable();
+        cells.dedup();
+        cells
+    }
+
     pub(in crate::rust_host::geometry) fn ray(&self,ctx: &WorldRef,id: &str,o: Vector,d: Vector,
         limit: f64,blocked: Option<&mut bool>,work: &mut usize) -> mlua::Result<Option<(f64,Vector)>> {
         // Clip the ray to each replaced cell, then merge adjacent cuts.

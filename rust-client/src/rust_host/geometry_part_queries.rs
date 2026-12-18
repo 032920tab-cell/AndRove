@@ -1123,6 +1123,119 @@ fn sweep_pair(
     Err(err("shape sweep did not converge"))
 }
 
+// Split a convex volume along an edit boundary. Keep face loops while
+// cutting so newly exposed caps can themselves be split by later cells.
+type WaterSolid = Vec<Vec<V3>>;
+
+fn split_water(solid: WaterSolid, axis: usize, level: f64, work: &mut usize)
+    -> mlua::Result<[WaterSolid;2]> {
+    let mut sides = [Vec::new(),Vec::new()];
+    let mut rim = Vec::new();
+    for face in solid {
+        charge(work,face.len())?;
+        let mut parts = [Vec::new(),Vec::new()];
+        let mut prev = *face.last().unwrap();
+        for point in face {
+            let a = prev[axis]-level;
+            let b = point[axis]-level;
+            if (a<0. && b>0.) || (a>0. && b<0.) {
+                let mut p = add3(prev,scale3(sub3(point,prev),a/(a-b)));
+                p[axis]=level;
+                rim.push(p);
+                for part in &mut parts { part.push(p); }
+            }
+            if b==0. { rim.push(point); }
+            if b<=0. { parts[0].push(point); }
+            if b>=0. { parts[1].push(point); }
+            prev=point;
+        }
+        for (side,part) in sides.iter_mut().zip(parts) {
+            if part.len()>=3 { side.push(part); }
+        }
+    }
+    if rim.len()>=3 {
+        let center=scale3(rim.iter().copied().fold([0.;3],add3),1./rim.len() as f64);
+        let (u,v)=((axis+1)%3,(axis+2)%3);
+        let angle=|p: &V3| (p[v]-center[v]).atan2(p[u]-center[u]);
+        rim.sort_unstable_by(|a,b| angle(a).total_cmp(&angle(b)));
+        rim.dedup();
+        if rim.len()>=3 {
+            sides[0].push(rim.clone());
+            sides[1].push(rim);
+        }
+    }
+    Ok(sides)
+}
+
+fn subtract_water_cells(target: &mut Body,cells: &[[i32;3]],work: &mut usize) -> mlua::Result<bool> {
+    if cells.is_empty() { return Ok(true); }
+    let Geometry::Mesh(mesh) = &target.geometry else { return Ok(true) };
+    // Hull support is valid only if every triangle is a supporting plane.
+    // Never bridge a concavity or fill a disconnected pool.
+    if mesh.faces.len().saturating_mul(mesh.vertices.len()) > WORK_LIMIT/2 { return Ok(true); }
+    let mut solid = Vec::new();
+    for face in mesh.faces.iter() {
+        charge(work,mesh.vertices.len())?;
+        let [p,q,r]=face.map(|i| mesh.vertices[i]);
+        let a=sub3(q,p);
+        let b=sub3(r,p);
+        let n=[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+        let eps=length3(n)*CONTACT_EPS;
+        let (mut above,mut below)=(false,false);
+        for &v in &mesh.vertices {
+            let d=dot3(n,sub3(v,p));
+            above |= d>eps;
+            below |= d< -eps;
+            if above && below { return Ok(true); }
+        }
+        solid.push(vec![p,q,r]);
+    }
+    let mut pieces=vec![solid];
+    for &cell in cells {
+        let lo=cell.map(|c| f64::from(c)*terrain_voxels::CELL_SIZE);
+        let hi=lo.map(|x| x+terrain_voxels::CELL_SIZE);
+        let mut next=Vec::new();
+        'piece: for mut piece in pieces {
+            charge(work,piece.iter().map(Vec::len).sum())?;
+            let bounds=vertex_bounds(piece.iter().flatten());
+            if (0..3).any(|i| bounds.high[i]<=lo[i] || bounds.low[i]>=hi[i]) {
+                next.push(piece);
+                continue;
+            }
+            // Keep the exterior at each plane; only the remaining interior
+            // can be removed by this cell.
+            for axis in 0..3 {
+                charge(work,piece.iter().map(Vec::len).sum())?;
+                let bounds=vertex_bounds(piece.iter().flatten());
+                if bounds.high[axis]<=lo[axis] || bounds.low[axis]>=hi[axis] {
+                    next.push(piece);
+                    continue 'piece;
+                }
+                if bounds.low[axis]<lo[axis] {
+                    let [outside,inside]=split_water(piece,axis,lo[axis],work)?;
+                    next.push(outside);
+                    piece=inside;
+                }
+                if bounds.high[axis]>hi[axis] {
+                    let [inside,outside]=split_water(piece,axis,hi[axis],work)?;
+                    next.push(outside);
+                    piece=inside;
+                }
+            }
+        }
+        pieces=next;
+    }
+    if pieces.is_empty() { return Ok(false); }
+    target.geometry=Geometry::Hulls(pieces.into_iter().map(|piece| {
+        let mut vertices: Vec<_>=piece.into_iter().flatten().collect();
+        vertices.sort_unstable_by(|a,b| a[0].total_cmp(&b[0])
+            .then_with(|| a[1].total_cmp(&b[1])).then_with(|| a[2].total_cmp(&b[2])));
+        vertices.dedup();
+        vertices
+    }).collect());
+    Ok(true)
+}
+
 fn sweep(
     a: &Body,
     b: &Body,
@@ -3603,7 +3716,15 @@ fn sweep_world(
                                     if skip_terrain_mesh(&data, cf.ignore_water) {
                                         continue;
                                     }
-                                    let target = Body::terrain_mesh(ctx, candidate, &data, &mut work)?;
+                                    let mut target = Body::terrain_mesh(ctx, candidate, &data, &mut work)?;
+                                    if data.get("material").and_then(|v| material_value(v).ok()) == Some(2048)
+                                        && (data.get("__DrainedWaterCells").is_some() || terrain_has_sparse_voxels(ctx,candidate))
+                                    {
+                                        if let Some(shell) = terrain_voxels::water::edited_shell(ctx,candidate) {
+                                            let edits = shell.sweep_edits(ctx,candidate,swept_aabb.low,swept_aabb.high);
+                                            if !subtract_water_cells(&mut target,&edits,&mut work)? { continue; }
+                                        }
+                                    }
                                     if let Some(hit) =
                                         sweep(source, &target, motion, cur_limit, &mut work)?
                                     {

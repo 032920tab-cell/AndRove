@@ -1050,7 +1050,31 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         assert(wall and wall.Material==Enum.Material.Water)
         near(wall.Position.Z,0)
         near(wall.Normal.Z,1)
+        for _,cast in ipairs({
+            function(o,d) return workspace:Spherecast(o,.25,d,params) end,
+            function(o,d) return workspace:Blockcast(cf(o),v(.5,.5,.5),d,params) end
+        }) do
+            assert(not cast(v(2,6,2),v(0,5,0)),"removed bottom face")
+            local ceiling=cast(v(2,6,2),v(0,10,0))
+            assert(ceiling and ceiling.Material==Enum.Material.Water)
+            near(ceiling.Distance,5.75)
+            near(ceiling.Normal.Y,-1)
+            local side=cast(v(2,10,2),v(0,0,-6))
+            assert(side and side.Material==Enum.Material.Water)
+            near(side.Distance,1.75)
+            near(side.Normal.Z,1)
+            params.IgnoreWater=true
+            assert(not cast(v(2,10,2),v(0,0,-6)))
+            params.IgnoreWater=false
+        end
         near(ray(v(2,20,2),v(0,-15,0)).Position.Y,14)
+        local slope=workspace:Spherecast(v(2,20,2),.25,v(0,-15,0),params)
+        near(slope.Distance,6-.25*math.sqrt(2))
+        near(slope.Normal.Y,math.sqrt(.5))
+        near(slope.Normal.X,-math.sqrt(.5))
+        local box=workspace:Blockcast(cf(2,20,2),v(.5,.5,.5),v(0,-15,0),params)
+        near(box.Distance,5.5)
+        near(box.Normal.Y,math.sqrt(.5))
         params.IgnoreWater=true
         assert(not ray(v(2,10,2),v(0,0,-6)))
         params.IgnoreWater=false
@@ -1069,6 +1093,8 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         params.FilterType=Enum.RaycastFilterType.Include
         params.FilterDescendantsInstances={t}
         assert(not workspace:Raycast(v(2,10,2),v(0,0,-8),params),"phantom seam between drains")
+        assert(not workspace:Spherecast(v(2,10,2),.25,v(0,0,-8),params),"sphere hit drain seam")
+        assert(not workspace:Blockcast(cf(2,10,2),v(.5,.5,.5),v(0,0,-8),params),"box hit drain seam")
         local hit=workspace:Raycast(v(2,10,2),v(-5,0,0),params)
         assert(hit and hit.Material==Enum.Material.Water)
         near(hit.Position.X,0)
