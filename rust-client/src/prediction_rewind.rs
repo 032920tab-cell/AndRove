@@ -371,7 +371,8 @@ impl Rewind {
     }
 
     /// Simulate one step with its input; true when it jumped.
-    fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32) -> Result<bool, LivePhysicsError> {
+    fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32,
+        transition: Option<Mover>) -> Result<bool, LivePhysicsError> {
         let entry = self.inputs.iter().rev().find(|entry| ahead(step, entry.step) >= 0);
         let mut input = entry.map(|entry| entry.at(step)).unwrap_or_default();
         // Recompute steering from the replayed position, not the position at
@@ -383,6 +384,13 @@ impl Rewind {
             let stride = simulator.walk_speed * simulator.stepper.step_seconds;
             let scale = dx.hypot(dz).max(stride);
             input.direction = if scale > 1e-9 { [dx / scale, 0., dz / scale] } else { [0.; 3] };
+        }
+        // Live commands have already changed the body. On replay, apply
+        // their one-time effects only at the original transition step.
+        match transition {
+            Some(Some((velocity, axes))) => simulator.set_mover_target(Some(velocity), axes)?,
+            Some(None) => simulator.release_mover(input.direction)?,
+            None => {}
         }
         let hint = if self.mapped_floor { None } else { self.floor };
         let jumped = if let Some(RecordedInput { step: at, launch: Some(sample), .. }) = entry {
@@ -801,13 +809,10 @@ impl Rewind {
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
-            if let Some(&(at, mover)) = self.movers.get(change) {
-                if at == step {
-                    restore_mover(simulator, mover);
-                    change += 1;
-                }
-            }
-            if let Err(error) = self.simulate(simulator, step) {
+            let transition = self.movers.get(change)
+                .filter(|(at, _)| *at == step).map(|(_, mover)| *mover);
+            change += usize::from(transition.is_some());
+            if let Err(error) = self.simulate(simulator, step, transition) {
                 restore_mover(simulator, live);
                 return Err(error);
             }
@@ -917,7 +922,7 @@ impl Rewind {
         }
         while ahead(target, current) > 0 {
             current = current.wrapping_add(1);
-            self.jumped |= self.simulate(simulator, current)?;
+            self.jumped |= self.simulate(simulator, current, None)?;
             stepped += 1;
         }
         self.predicted_steps += stepped as u64;
@@ -984,6 +989,27 @@ mod tests {
         assert_eq!(rewind.mover_at(0).unwrap().0[0], 20.);
         rewind.clear_history();
         assert!(rewind.movers.is_empty());
+    }
+
+    #[test]
+    fn replay_releases_vertical_drive_at_the_original_step() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        sim.set_mover_velocity(Some([0.,48.,0.])).unwrap();
+        rewind.advance(&mut sim, 110, None, 0., |_, _| {}).unwrap();
+        sim.release_mover([0.;3]).unwrap();
+        rewind.advance(&mut sim, 120, None, 0., |_, _| {}).unwrap();
+        let before = sim.state;
+        assert!(before.velocity[1] < 0.);
+        let pose = ServerPose { step: Some(105), center: [0.,101.,3.],
+            velocity: [0.,48.,0.], rotation: None };
+        rewind.advance(&mut sim, 120, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 15);
+        assert_eq!(sim.mover_velocity, None);
+        assert!((sim.state.center[1] - before.center[1]).abs() < 1e-8);
+        assert_eq!(sim.state.velocity, before.velocity);
     }
 
     #[test]

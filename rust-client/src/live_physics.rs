@@ -1026,6 +1026,24 @@ impl LivePhysicsSimulator {
         self.set_mover_target(velocity, humanoid_motion::MoverAxes::Full)
     }
 
+    fn release_mover(&mut self, direction: [f64; 3]) -> Result<(), LivePhysicsError> {
+        let had_mover = self.mover_velocity.is_some();
+        let axes = self.mover_axes;
+        self.set_mover_velocity(None)?;
+        if had_mover && !self.free_motion && !self.velocity_pending {
+            let h = crate::movement_math::horizontal_input(direction);
+            // Only release components the mover actually controlled.
+            let v = self.state.velocity;
+            self.state.velocity = axes.apply(v, [
+                h[0] * self.walk_speed,
+                v[1].min(0.),
+                h[2] * self.walk_speed,
+            ]);
+            self.sync_motion_from_body();
+        }
+        Ok(())
+    }
+
     fn set_mover_target(
         &mut self,
         velocity: Option<[f64; 3]>,
@@ -4784,20 +4802,7 @@ impl LocalPrediction {
                         .or_else(|| control.get("vector"))
                         .ok_or(LivePhysicsError::InvalidIntent)?;
                     if raw.is_null() {
-                        let had_mover = simulator.mover_velocity.is_some();
-                        let axes = simulator.mover_axes;
-                        simulator.set_mover_velocity(None)?;
-                        if had_mover && !simulator.free_motion && !simulator.velocity_pending {
-                            let h = crate::movement_math::horizontal_input(self.intent.direction);
-                            // Only release components the mover actually controlled.
-                            let v = simulator.state.velocity;
-                            simulator.state.velocity = axes.apply(v, [
-                                h[0] * simulator.walk_speed,
-                                v[1].min(0.),
-                                h[2] * simulator.walk_speed,
-                            ]);
-                            simulator.sync_motion_from_body();
-                        }
+                        simulator.release_mover(self.intent.direction)?;
                     } else {
                         let v =
                             received_vector_ref(Some(raw)).ok_or(LivePhysicsError::InvalidIntent)?;
