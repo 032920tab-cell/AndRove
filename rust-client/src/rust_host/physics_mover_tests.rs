@@ -10625,6 +10625,50 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
 }
 
 #[test]
+fn vertical_distance_supports_sleep_then_release_under_gravity() {
+    for class in ["RopeConstraint", "RodConstraint"] {
+        for (initial, release) in [
+            (4, "joint:Destroy()"), (2, "joint:Destroy()"),
+            (4, "joint.Enabled=false"), (4, "joint.Attachment0=replacement"),
+        ] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.load(format!(r#"
+                workspace.Gravity = 60
+                local p = Instance.new("Part",workspace)
+                p.Anchored,p.CanCollide = true,false
+                p.Position = Vector3.new(0,50,0)
+                q = Instance.new("Part",workspace)
+                q.CanCollide = false
+                q.Position = p.Position - Vector3.yAxis*{initial}
+                joint = Instance.new("{class}",workspace)
+                joint.Length = 4
+                other = q:Clone()
+                other.Parent = workspace
+                replacement = Instance.new("Attachment",other)
+                local a,b = Instance.new("Attachment",p),Instance.new("Attachment",q)
+                if {initial} == 4 then a,b=b,a end
+                joint.Attachment0,joint.Attachment1 = a,b
+            "#)).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 60, 1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            let y: f64 = lua.load("return q.Position.Y").eval().unwrap();
+            assert!((y - 46.).abs() < 1e-4, "{class} {initial} height {y}");
+            assert_eq!(before, state.borrow().runs, "{class} {initial} still running");
+            lua.load(release).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            assert!(lua.load("return q.Position.Y < 46 and q.AssemblyLinearVelocity.Y < 0")
+                .eval::<bool>().unwrap(), "{class} {initial} stayed frozen after {release}");
+            if release.contains("replacement") {
+                lua.load("assert(other.Position.Y == 46 and other.AssemblyLinearVelocity.Y == 0)")
+                    .exec().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn reeled_in_winch_sleeps_and_releases_when_support_disappears() {
     for release in [
         "rope:Destroy()", "rope.Enabled=false", "b:Destroy()", "p:Destroy()",
@@ -10655,10 +10699,10 @@ fn reeled_in_winch_sleeps_and_releases_when_support_disappears() {
         let before = state.borrow().runs;
         tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
         assert_eq!(state.borrow().runs, before, "settled winch still active");
-        assert_eq!(state.borrow().suspended_roots.len(), 1);
+        assert_eq!(state.borrow().suspended.len(), 1);
         lua.load(release).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
-        assert!(state.borrow().suspended_roots.is_empty(), "{release}");
+        assert!(state.borrow().suspended.is_empty(), "{release}");
         assert!(lua.load("return q.Position.Y<46 and q.AssemblyLinearVelocity.Y<0").eval::<bool>().unwrap(),"{release}");
     }
 }
