@@ -359,6 +359,13 @@ impl Air {
         Some(len3(local.wind))
     }
     fn read(ctx: &world::WorldRef, root: &str) -> Self {
+        // WorldModels have independent bodies, but the atmosphere is a
+        // Workspace setting shared with FluidForceSensor:EvaluateAsync.
+        let w = ctx.borrow();
+        let workspace = w.services.get("Workspace").map_or(root, String::as_str);
+        Self::read_settings(ctx, workspace)
+    }
+    fn read_settings(ctx: &world::WorldRef, root: &str) -> Self {
         let wind = read_vec3_prop(ctx, root, "GlobalWind").unwrap_or_default();
         Self::new(wind,read_number(ctx,root,"AirDensity").unwrap_or(0.0012),
             read_number(ctx,root,"AirTurbulenceIntensity").unwrap_or_default())
@@ -379,10 +386,12 @@ impl Air {
         }
     }
     pub(super) fn simulation(ctx: &world::WorldRef, root: &str) -> Option<Self> {
-        if read_enum_val(ctx, root, "FluidForces") != Some(1) {
+        let w = ctx.borrow();
+        let workspace = w.services.get("Workspace").map_or(root, String::as_str);
+        if read_enum_val(ctx, workspace, "FluidForces") != Some(1) {
             return None;
         }
-        let air = Self::read(ctx, root);
+        let air = Self::read_settings(ctx, workspace);
         (air.density > 0.).then_some(air)
     }
     // Smooth deterministic local field. A time-based sample keeps the results
@@ -589,7 +598,7 @@ fn evaluate(
     load.sample(
         ctx,
         &part,
-        &Air::read(ctx, &ws).at(pos, time(lua)),
+        &Air::read_settings(ctx, &ws).at(pos, time(lua)),
         geometry::simulation_shape(&ctx.borrow(), &part),
         half,
         rot,
@@ -1701,6 +1710,39 @@ mod checks {
             near(f.Torque,v(-36,0,0)*(.5*density*40^2))
             workspace:StepPhysics(1/240,{p})
             assert(p.AssemblyAngularVelocity.X<0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn world_model_air_matches_workspace_sensors_and_motion() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx, "ws", "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            workspace.GlobalWind = Vector3.xAxis * 25
+            workspace.AirDensity = 0.01
+            local preview = Instance.new("WorldModel")
+            local function sample(root)
+                local part = Instance.new("Part", root)
+                part.Position = Vector3.yAxis * 100
+                part.Size = Vector3.one * 2
+                return part, Instance.new("AtmosphereSensor", part), Instance.new("FluidForceSensor", part)
+            end
+            local a, weather, fluid = sample(workspace)
+            local b, localWeather, localFluid = sample(preview)
+            assert(weather.RelativeWindVelocity == workspace.GlobalWind)
+            assert(localWeather.RelativeWindVelocity == weather.RelativeWindVelocity, "wind")
+            assert(localWeather.AirDensity == weather.AirDensity, "density")
+            assert(fluid.Force.X > 0 and localFluid.Force == fluid.Force, "load")
+            preview:StepPhysics(1/60, {b})
+            assert(a.AssemblyLinearVelocity == Vector3.zero, "cross-world motion")
+            workspace:StepPhysics(1/60, {a})
+            assert(b.AssemblyLinearVelocity.X > 0 and b.AssemblyLinearVelocity == a.AssemblyLinearVelocity)
+            workspace.AirDensity = 0
+            assert(localFluid.Force == Vector3.zero)
+            workspace.GlobalWind = -Vector3.zAxis * 10
+            assert((localWeather.RelativeWindVelocity + b.AssemblyLinearVelocity - workspace.GlobalWind).Magnitude < 0.001)
         "#).exec().unwrap();
     }
 
