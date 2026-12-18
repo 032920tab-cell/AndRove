@@ -445,6 +445,11 @@ impl Motion {
         }
     }
 
+    pub(crate) fn drain_transitions(&mut self) -> std::vec::Drain<'_, (u8, f32)> {
+        self.transitions.drain(..)
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_transitions(&mut self) -> Vec<u8> {
         self.transitions.drain(..).map(|(state, _)| state).collect()
     }

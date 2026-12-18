@@ -1837,6 +1837,18 @@ fn physics_feedback_swimming_and_climbing_speeds_follow_root_motion() {
     send(8,"Running",0.,0.);
     let events: String = lua.load("return table.concat(seen, ',')").eval().unwrap();
     assert_eq!(events,"swim:5,swim:0,climb:-2,climb:0,swim:0,run:0");
+    lua.load("seen = {}").exec().unwrap();
+    let mut batch = json!({"humanoid_id":"hum","state":{"name":"Running","value":8},
+        "state_transitions":[[1,4,7.5],[2,12,-3.],[3,8]],"running_speed":0.,
+        "motion":{"root_id":"root","linear_velocity":[0.,0.,0.]}});
+    for _ in 0..2 {
+        super::apply_physics_feedback(&lua,&world,&batch).unwrap();
+    }
+    batch["state_transitions"] = json!([[4,4,-2.]]);
+    assert!(super::apply_physics_feedback(&lua,&world,&batch).is_err());
+    super::super::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    let events: String = lua.load("return table.concat(seen, ',')").eval().unwrap();
+    assert_eq!(events,"swim:7.5,climb:-3,run:0");
 }
 
 #[test]

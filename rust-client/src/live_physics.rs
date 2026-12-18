@@ -675,6 +675,7 @@ impl LivePhysicsSimulator {
         let moving = &self.floor_motion;
         let sampled = &mut self.sampled_support;
         let replay = self.replay_support;
+        let previous_state = self.motion.state;
         self.motion.step_with_contacts(&self.surfaces, dims, params, &input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |floor| {
                 if let Some(f) = floor {
@@ -702,6 +703,9 @@ impl LivePhysicsSimulator {
                 self.running_base = [vx, vz];
             }
         }
+        if self.motion.state != previous_state {
+            self.motion.record_entry_speed(self.gait_speed());
+        }
         if self.motion.grounded || self.motion.state == humanoid_motion::CLIMBING {
             self.launch_drift = [0.; 2];
         }
@@ -712,9 +716,13 @@ impl LivePhysicsSimulator {
         self.motion.state
     }
 
-    /// The controller's state changes since the last call, oldest first.
-    pub(crate) fn take_state_transitions(&mut self) -> Vec<u8> {
-        self.motion.take_transitions()
+    fn gait_speed(&self) -> f64 {
+        let [x, y, z] = self.motion.velocity;
+        match self.motion.state {
+            humanoid_motion::SWIMMING => x.hypot(z).hypot(y),
+            humanoid_motion::CLIMBING => y,
+            _ => 0.,
+        }
     }
 
     /// Reconcile only a newer received pose with the same own-character binding.
@@ -3886,7 +3894,7 @@ pub struct LocalPrediction {
     /// The controller's Humanoid state changes, numbered, newest last. Each
     /// feedback carries the recent ones so Lua and the server see every state
     /// in order even when feedback frames are coalesced.
-    state_log: std::collections::VecDeque<(u64, u8)>,
+    state_log: std::collections::VecDeque<(u64, u8, f32)>,
     state_sequence: u64,
     rejected_jumps: u64,
     move_to: Option<MoveToState>,
@@ -5053,7 +5061,7 @@ impl LocalPrediction {
         // Rebuilding a body is not a Humanoid transition. Keep the last
         // accepted state if the constructor's default cannot be entered.
         if rebuilding && !simulator.motion.allows_state(simulator.motion.state) {
-            if let Some(&(_, prior)) = self.state_log.back() {
+            if let Some(&(_, prior, _)) = self.state_log.back() {
                 if simulator.motion.allows_state(prior) {
                     simulator.motion.state = prior;
                 }
@@ -5502,16 +5510,16 @@ impl LocalPrediction {
             .ground_contacts
             .saturating_add(frame.ground_contacts as u64);
         self.last_reason = "active";
-        let mut transitions = simulator.take_state_transitions();
+        let mut transitions: Vec<_> = simulator.motion.drain_transitions().collect();
         if server_authority {
             // Reconciles replay steps, and their state changes, again and again:
             // report the presented timeline instead (a jump this tick, a
             // landing, the current state).
             let now = simulator.humanoid_state();
-            let mut last = self.state_log.back().map(|(_, state)| *state);
+            let mut last = self.state_log.back().map(|(_, state, _)| *state);
             transitions.clear();
             if self.rewind.jumped && !matches!(last, Some(humanoid_motion::JUMPING | humanoid_motion::FREEFALL)) {
-                transitions.push(humanoid_motion::JUMPING);
+                transitions.push((humanoid_motion::JUMPING, 0.));
                 last = Some(humanoid_motion::JUMPING);
             }
             if last != Some(now) {
@@ -5519,21 +5527,21 @@ impl LocalPrediction {
                     && simulator.motion.allows_state(humanoid_motion::LANDED)
                     && matches!(last, Some(humanoid_motion::FREEFALL | humanoid_motion::JUMPING))
                 {
-                    transitions.push(humanoid_motion::LANDED);
+                    transitions.push((humanoid_motion::LANDED, 0.));
                 }
-                transitions.push(now);
+                transitions.push((now, simulator.gait_speed() as f32));
             }
         }
         frame.humanoid_state = simulator.humanoid_state();
-        frame.passed_state = transitions.iter().rev().copied()
+        frame.passed_state = transitions.iter().rev().map(|&(state, _)| state)
             .find(|state| matches!(*state, humanoid_motion::JUMPING | humanoid_motion::LANDED))
             .filter(|state| *state != frame.humanoid_state);
-        for state in transitions {
+        for (state, speed) in transitions {
             self.state_sequence += 1;
             if self.state_log.len() >= STATE_LOG_LEN {
                 self.state_log.pop_front();
             }
-            self.state_log.push_back((self.state_sequence, state));
+            self.state_log.push_back((self.state_sequence, state, speed));
         }
         self.frame = Some(frame);
         self.expire_walk(now_monotonic);
@@ -5603,7 +5611,11 @@ impl LocalPrediction {
         let mut feedback = serde_json::json!({
             "humanoid_id":humanoid,
             "state":{"name":state_name,"value":state_val},
-            "state_transitions":self.state_log.iter().map(|(sequence, state)| serde_json::json!([sequence, state])).collect::<Vec<_>>(),
+            "state_transitions":self.state_log.iter().map(|&(sequence, state, speed)| {
+                if matches!(state, humanoid_motion::SWIMMING | humanoid_motion::CLIMBING) {
+                    serde_json::json!([sequence, state, speed])
+                } else { serde_json::json!([sequence, state]) }
+            }).collect::<Vec<_>>(),
             "running_speed":if self.seated_on.is_some() { 0. } else { (frame.velocity[0]-base_x).hypot(frame.velocity[2]-base_z) },
             "move_input":crate::movement_math::horizontal_input(self.intent.direction),
             "move_sequence":self.cursor,
@@ -6634,7 +6646,7 @@ mod tests {
         ];
         p.advance(&world.view(), &parents, "1:2", 42, 7, true, &actions, 1.2).unwrap().unwrap();
         assert!(p.move_to.is_some());
-        assert!(p.state_log.iter().any(|&(_, s)| s == humanoid_motion::JUMPING));
+        assert!(p.state_log.iter().any(|&(_, s, _)| s == humanoid_motion::JUMPING));
         let prior_sequence = p.state_sequence;
         world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
             {"kind":"remove","sequence":11,"id":"1:5"},
@@ -6646,7 +6658,7 @@ mod tests {
         assert_eq!(feedback["humanoid_id"], "1:8");
         assert!(p.move_to.is_none());
         assert_eq!(p.intent.direction, [0.; 3]);
-        assert!(p.state_log.iter().all(|&(seq, _)| seq > prior_sequence));
+        assert!(p.state_log.iter().all(|&(seq, _, _)| seq > prior_sequence));
     }
 
     #[test]
@@ -6674,7 +6686,7 @@ mod tests {
                 assert_ne!(frame.wire_humanoid_state(), disabled, "{name}");
             }
             assert!(p.last_frame().unwrap().grounded);
-            assert_eq!(p.state_log.iter().map(|&(_, s)| s).collect::<Vec<_>>(), expected, "{name}");
+            assert_eq!(p.state_log.iter().map(|&(_, s, _)| s).collect::<Vec<_>>(), expected, "{name}");
             p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[toggle(3, true)], 2.02).unwrap();
             assert_eq!(p.feedback().unwrap()["state"]["value"], 8);
         }
@@ -9435,6 +9447,7 @@ mod tests {
         let mut sim = p.simulator.clone().unwrap();
         let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.1).unwrap().unwrap();
         assert!((frame.position[1]-3.4).abs()<1e-7, "{frame:?}");
+        assert_eq!(p.feedback().unwrap()["state_transitions"][0][2], 14.);
         assert!(p.move_to.is_some());
         let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.3).unwrap().unwrap();
         assert_eq!(frame.position,[0.,5.,0.]);
@@ -10392,7 +10405,7 @@ mod tests {
             assert_ne!(frame.humanoid_state, 8);
             assert!(p.seated_on.is_none());
             p.advance(&free.view(), &parents, "1:2", 42, 7, true, &[toggle(2, true)], 1.04).unwrap();
-            assert_eq!(p.state_log.iter().map(|&(_, state)| state).collect::<Vec<_>>(), [13, 8]);
+            assert_eq!(p.state_log.iter().map(|&(_, state, _)| state).collect::<Vec<_>>(), [13, 8]);
         }
     }
 
