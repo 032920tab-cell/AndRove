@@ -2220,6 +2220,8 @@ fn harvest_activity(
             }
         }
     }
+    pins.track_loads = constraint_ids.len() > 1 && read_gravity(ctx, workspace_id) > 0.
+        && ctx.borrow().nodes.static_class_count(&["SpringConstraint", "RopeConstraint"]) != 0;
     for cid in constraint_ids {
         if let Some(parts) = active_mechanical_constraint_parts(ctx, &cid, workspace_id, dt, &mut state.idle_support_dt, &mut pins) {
             for part_id in parts.into_iter().flatten() {
@@ -2228,6 +2230,17 @@ fn harvest_activity(
                 }
             }
         }
+    }
+    // AssemblyMass includes welds, but not loads transmitted by another
+    // moving joint. Leave those to the coupled solver regardless of scan order.
+    for part in &pins.held {
+        if pins.mobile.is_empty() { break; }
+        if excluded_root == Some(part.as_str()) { continue; }
+        let linked = pins.mobile.contains(part.as_str()) || pins.graph.get().and_then(Option::as_ref)
+            .is_some_and(|g| g.incident.contains_key(part.as_str()) &&
+                g.connected_ids(part, &mut HashSet::default()).map_or(true, |ids|
+                    ids.into_iter().any(|id| pins.mobile.contains(id))));
+        if linked { state.active_roots.insert(part.clone()); }
     }
 
     // 3. Check Humanoids for active local intents (`MoveDirection`, `Jump`).
@@ -2490,6 +2503,9 @@ fn active_mover_target_part(
 // when possible; after rewiring, visit only queried rigid components.
 #[derive(Default)]
 struct WakePins {
+    held: Vec<String>,
+    track_loads: bool,
+    mobile: HashSet<Arc<str>, foldhash::fast::RandomState>,
     vehicles: std::cell::OnceCell<vehicle::Vehicles>,
     cached: Option<(Rc<WorkspaceScan>, Rc<Scene>)>,
     graph: std::cell::OnceCell<Option<Rc<joint_graph::Graph>>>,
@@ -2625,6 +2641,10 @@ fn active_mechanical_constraint_parts(
         return None;
     }
     if pins.same_body(ctx,&part0,&part1) { return None; }
+    if u0 && u1 && pins.track_loads {
+        let w = ctx.borrow();
+        pins.mobile.extend([&part0, &part1].into_iter().filter_map(|id| w.nodes.shared_id(id)));
+    }
     if legacy {
         let ((p,r),(q,s)) = physics_joints::rotate_frames(ctx, cid, &part0, &part1)?;
         let spin = if class == "Rotate" {
@@ -2689,7 +2709,7 @@ fn active_mechanical_constraint_parts(
             && {
                 let gravity = read_gravity(ctx, world_root_id);
                 gravity > 0. && pivot_gravity_load(ctx, cid, &class,
-                    if u0 { &part0 } else { &part1 }, [&att0, &att1], u0, gravity)
+                    if u0 { &part0 } else { &part1 }, [&att0, &att1], u0, gravity, &mut pins.held)
             }) {
         return None;
     }
@@ -2936,6 +2956,7 @@ fn moving_support_load(
 fn distance_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str,
     (base, frame): ([f64; 3], [f64; 9]), (tip, end): ([f64; 3], [f64; 9]), fixed: usize, gravity: f64,
+    held: &mut Vec<String>,
 ) -> bool {
     let delta = sub3(tip, base);
     let distance = len3(delta);
@@ -2953,21 +2974,25 @@ fn distance_gravity_load(
         let axis = scale3(delta, distance.recip());
         let radial = -axis[1];
         if lo != hi && ((radial > 1e-6 && distance < hi) || (radial < -1e-6 && distance > lo)) {
-            // Gravity can pull a loaded spring off a stop only if it
-            // overcomes the preload. Tangential and offset loads still
-            // need the ordinary checks below.
-            if class != "SpringConstraint" || (distance != lo && distance != hi) {
-                return true;
-            }
-            let free = read_number(ctx, id, "FreeLength").unwrap_or(1.).max(0.);
-            let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.).max(0.);
-            let cap = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY);
-            let support = ((distance - free) * radial.signum() * stiffness).min(cap);
+            // A stationary winch or spring preload can support the radial
+            // load. Tangential motion and offset torque still wake below.
+            let support = match class {
+                "RopeConstraint" => physics_winch::Winch::read(ctx, id, hi)
+                    .map_or(0., |motor| motor.holding_force(distance)),
+                "SpringConstraint" if distance == lo || distance == hi => {
+                    let free = read_number(ctx, id, "FreeLength").unwrap_or(1.).max(0.);
+                    let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.).max(0.);
+                    let cap = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY);
+                    ((distance - free) * radial.signum() * stiffness).min(cap)
+                }
+                _ => return true,
+            };
             if support <= 0. { return true; }
             let mut work = 0;
             let Some(mass) = geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
                 .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.) else { return true };
             if support < gravity * mass * radial.abs() { return true; }
+            held.push(part.to_owned());
         }
         let mut tangent = sub3([0., -1., 0.], scale3(axis, radial));
         if let Some(angles) = limits {
@@ -2995,6 +3020,7 @@ fn distance_gravity_load(
 fn pivot_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
     gravity: f64,
+    held: &mut Vec<String>,
 ) -> bool {
     let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
     let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
@@ -3010,7 +3036,7 @@ fn pivot_gravity_load(
     if matches!(class, "SpringConstraint" | "RopeConstraint" | "RodConstraint") {
         let fixed = usize::from(reversed);
         let ends = [(p, a), (q, b)];
-        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed, gravity);
+        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed, gravity, held);
     }
     let cylinder = class == "CylindricalConstraint";
     if cylinder || class == "PrismaticConstraint" {

@@ -10625,6 +10625,73 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
 }
 
 #[test]
+fn winch_does_not_sleep_through_a_linked_payload() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=60
+        local function body(y)
+            local q=Instance.new("Part",workspace)
+            q.CanCollide,q.Size=false,Vector3.one*2
+            q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            q.Position=Vector3.new(0,y,0)
+            return q,Instance.new("Attachment",q)
+        end
+        local p,a=body(50)
+        p.Anchored=true
+        q,b=body(46)
+        r,c=body(42)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1=a,b
+        rope.Length,rope.WinchTarget,rope.WinchForce=10,4,500
+        rope.WinchEnabled=true
+        local rod=Instance.new("RodConstraint",workspace)
+        rod.Length,rod.Attachment0,rod.Attachment1=4,b,c
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    lua.load("assert(q.Position.Y<46 and r.Position.Y<42)").exec().unwrap();
+}
+
+#[test]
+fn vertical_winch_sleeps_at_target_and_wakes_for_added_weight() {
+    for reverse in [false,true] {
+        for change in ["workspace.Gravity=70", "weight.Massless=false", "rope.WinchEnabled=false"] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("reverse",reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity=60
+                local function body(y)
+                    local q=Instance.new("Part",workspace)
+                    q.CanCollide,q.Size=false,Vector3.one*2
+                    q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                    q.Position=Vector3.new(0,y,0)
+                    return q,Instance.new("Attachment",q)
+                end
+                local p,a=body(50)
+                p.Anchored=true
+                q,b=body(46)
+                weight=body(44)
+                weight.Massless=true
+                local weld=Instance.new("WeldConstraint",q)
+                weld.Part0,weld.Part1=q,weight
+                rope=Instance.new("RopeConstraint",workspace)
+                rope.Attachment0,rope.Attachment1=if reverse then b else a,if reverse then a else b
+                rope.Length,rope.WinchTarget,rope.WinchForce=10,4,500
+                rope.WinchEnabled=true
+            "#).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+            assert_eq!(state.borrow().runs, before, "supported winch kept stepping");
+            lua.load("assert(q.Position.Y==46)").exec().unwrap();
+            lua.load(change).exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+            lua.load("assert(q.AssemblyLinearVelocity.Y<0 and q.Position.Y<46)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn gravity_wakes_preloaded_stops_only_when_weight_exceeds_support() {
     for reverse in [false, true] {
         for upper in [false, true] {

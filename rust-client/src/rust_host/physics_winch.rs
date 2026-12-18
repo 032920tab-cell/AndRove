@@ -32,6 +32,10 @@ impl Winch {
             response,
         })
     }
+    pub(super) fn holding_force(self, distance: f64) -> f64 {
+        if self.target == distance { self.force } else { 0. }
+    }
+
     pub(super) fn wants_wake(self, distance: f64) -> bool {
         (distance - self.target).abs() > 1e-4
     }
