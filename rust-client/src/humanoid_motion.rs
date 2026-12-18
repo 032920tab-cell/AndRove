@@ -155,6 +155,7 @@ pub(crate) struct Input {
     /// A velocity set by a body mover, restricted to its driven axes.
     pub mover_velocity: Option<Vec3>,
     pub mover_axes: MoverAxes,
+    pub mover_max_accel: Option<f64>,
     /// Flying: no gravity.
     pub no_gravity: bool,
     /// Physics state / velocity written by a script: keep the velocity this step.
@@ -396,8 +397,22 @@ impl Motion {
         let mut acceleration = [0., if input.no_gravity { 0. } else { -params.gravity }, 0.];
         let mut v = self.velocity;
         if let Some(target) = input.mover_velocity {
-            v = input.mover_axes.apply(v, target);
-            acceleration = input.mover_axes.apply(acceleration, [0.; 3]);
+            let driven = input.mover_axes.apply(v, target);
+            let free = input.mover_axes.apply(acceleration, [0.; 3]);
+            if let Some(limit) = input.mover_max_accel {
+                // Budget one impulse for both target tracking and gravity compensation.
+                let impulse: Vec3 = std::array::from_fn(|i|
+                    driven[i] - v[i] + (free[i] - acceleration[i]) * dt);
+                let length = impulse[0].hypot(impulse[1]).hypot(impulse[2]);
+                let scale = if length > limit * dt { limit * dt / length } else { 1. };
+                for i in 0..3 {
+                    v[i] += (driven[i] - v[i]) * scale;
+                    acceleration[i] += (free[i] - acceleration[i]) * scale;
+                }
+            } else {
+                v = driven;
+                acceleration = free;
+            }
         }
         let gravity = -acceleration[1];
         let was_grounded = self.grounded && !(input.mover_velocity.is_some() && v[1] > 1e-6);
@@ -1517,7 +1532,7 @@ mod tests {
         Params::new(16.0, 196.2, DEFAULT_MAX_SLOPE_ANGLE)
     }
     fn input(dir: Vec3) -> Input {
-        Input { move_dir: dir, may_walk: true, forced: None, mover_velocity: None, mover_axes: MoverAxes::Full, no_gravity: false, keep_velocity: false, facing: [0.0, -1.0], floor_hint: None }
+        Input { move_dir: dir, may_walk: true, forced: None, mover_velocity: None, mover_axes: MoverAxes::Full, mover_max_accel: None, no_gravity: false, keep_velocity: false, facing: [0.0, -1.0], floor_hint: None }
     }
     fn block(center: Vec3, size: Vec3) -> Collider {
         Collider::new(ShapeKind::Block, center, I, size, false).unwrap()

@@ -5,7 +5,7 @@ use super::*;
 /// Prediction takes a world-space target. Use the solver's attachment frames,
 /// orthonormal plane and support velocity instead of treating local axes as world axes.
 pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
-    -> Option<([f64; 3], crate::humanoid_motion::MoverAxes)> {
+    -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<f64>)> {
     use crate::humanoid_motion::MoverAxes;
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
@@ -32,7 +32,17 @@ pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str)
         (Some(_), Some(_), Some(_)) => MoverAxes::Full,
         _ => return None,
     };
-    target.iter().all(|x| x.is_finite() && x.abs() <= 1e6).then_some((target, axes.normalized()?))
+    let max_accel = match drive.limit {
+        Limit::Magnitude(force) if force.is_finite() => {
+            let mut work = 0;
+            geometry::query_mass(ctx, part, "AssemblyMass", &mut work).ok()
+                .and_then(|v| v.as_f64()).filter(|mass| *mass > 0.)
+                .map(|mass| force / mass).filter(|a| a.is_finite())
+        }
+        _ => None,
+    };
+    target.iter().all(|x| x.is_finite() && x.abs() <= 1e6)
+        .then_some(((target, axes.normalized()?), max_accel))
 }
 
 #[derive(Clone, Copy, Debug)]

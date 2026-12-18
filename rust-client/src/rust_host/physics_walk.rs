@@ -587,6 +587,7 @@ impl Walk {
             forced: None,
             mover_velocity: None,
             mover_axes: motion::MoverAxes::Full,
+            mover_max_accel: None,
             no_gravity: false,
             keep_velocity: false,
             facing: [0., -1.],

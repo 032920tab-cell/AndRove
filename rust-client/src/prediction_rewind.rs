@@ -148,17 +148,18 @@ impl ServerPose {
     }
 }
 
-type Mover = Option<([f64; 3], crate::humanoid_motion::MoverAxes)>;
+type Mover = Option<([f64; 3], crate::humanoid_motion::MoverAxes, Option<f64>)>;
 
 fn current_mover(simulator: &LivePhysicsSimulator) -> Mover {
-    simulator.mover_velocity.map(|v| (v, simulator.mover_axes))
+    simulator.mover_velocity.map(|v| (v, simulator.mover_axes, simulator.mover_max_accel))
 }
 
 fn restore_mover(simulator: &mut LivePhysicsSimulator, mover: Mover) {
     // A rewind restores the command, not a new velocity write. Leave the
     // corrected body's unconstrained components and launch drift intact.
-    simulator.mover_velocity = mover.map(|(v, _)| v);
-    simulator.mover_axes = mover.map(|(_, axes)| axes).unwrap_or_default();
+    simulator.mover_velocity = mover.map(|(v, _, _)| v);
+    simulator.mover_axes = mover.map(|(_, axes, _)| axes).unwrap_or_default();
+    simulator.mover_max_accel = mover.and_then(|(_, _, limit)| limit);
 }
 
 #[derive(Debug, Default)]
@@ -388,7 +389,7 @@ impl Rewind {
         // Live commands have already changed the body. On replay, apply
         // their one-time effects only at the original transition step.
         match transition {
-            Some(Some((velocity, axes))) => simulator.set_mover_target(Some(velocity), axes)?,
+            Some(Some((velocity, axes, limit))) => simulator.set_limited_mover(Some(velocity), axes, limit)?,
             Some(None) => simulator.release_mover(input.direction)?,
             None => {}
         }
@@ -779,7 +780,7 @@ impl Rewind {
         // so replay adds steering exactly once. Never create launch drift
         // on a normal jump or carry it through a landing or teleport.
         if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.launch_drift != [0.; 2]
-            && error <= SMOOTH_LIMIT && self.mover_at(step_at).is_none_or(|(_, axes)| axes.vertical_free())
+            && error <= SMOOTH_LIMIT && self.mover_at(step_at).is_none_or(|(_, axes, _)| axes.vertical_free())
             && !simulator.free_motion
         {
             simulator.launch_drift = [0, 2].map(|axis| {

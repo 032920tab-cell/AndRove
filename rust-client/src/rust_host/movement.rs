@@ -2897,6 +2897,8 @@ mod wave9_teleport_mover_tests {
                 {"id": "hum", "class_name": "Humanoid", "name": "Humanoid", "parent": "r6", "properties": {"Health": 100, "MaxHealth": 100}},
                 {"id": "torso", "class_name": "Part", "name": "Torso", "parent": "r6", "properties": {
                     "Anchored": false,
+                    "AssemblyMass": 4.0,
+                    "Mass": 4.0,
                     "Size": {"$vector3": [2, 2, 1]},
                     "PivotOffset": {"$cframe": {"position": [0, 0, 0], "rotation_id": 2}},
                     "CFrame": {"$cframe": {"position": [0, 4, 0], "rotation_id": 2}}
@@ -2985,6 +2987,7 @@ mod wave9_teleport_mover_tests {
             let velocities: Vec<_> = intents.iter().map(|row| row["velocity"].clone()).collect();
             assert_eq!(velocities, [json!([7.,0.,0.]), Json::Null, json!([2.,3.,0.]), Json::Null]);
             assert_eq!(intents[0]["mover_axes"], json!({"Line":[1.,0.,0.]}));
+            assert_eq!(intents[0]["mover_max_accel"], json!(25.0));
             assert_eq!(intents[2]["mover_axes"], json!({"Plane":[0.,0.,1.]}));
         }
 

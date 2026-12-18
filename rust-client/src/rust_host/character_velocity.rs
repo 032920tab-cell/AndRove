@@ -246,7 +246,7 @@ fn character_mover_composition_respects_oblique_and_conflicting_targets() {
 }
 
 #[derive(Clone, Default)]
-struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<MoverTarget>)>>>);
+struct MoverState(Rc<RefCell<HashMap<usize, (String, Option<(MoverTarget, Option<f64>)>)>>>);
 
 // Only competing movers need ordering. Cache their distance from the start
 // of the receipt list; unrelated appends and hash-table growth leave it valid.
@@ -337,7 +337,7 @@ fn active_character_mover_velocity(
     ctx: &WorldRef,
     character: &str,
     root: &str,
-) -> Option<MoverTarget> {
+) -> Option<(MoverTarget, Option<f64>)> {
     {
         let w = ctx.borrow();
         // Usually there are none: the per-class "first live" cache survives
@@ -382,6 +382,7 @@ fn active_character_mover_velocity(
     };
 
     let mut combined = None;
+    let mut max_accel = None;
     // Check LinearVelocity constraints first (newest wins).
     // Like all Roblox constraints, LinearVelocity is inactive while Parent is nil.
     for id in lv_ids.iter().rev() {
@@ -392,10 +393,13 @@ fn active_character_mover_velocity(
         }
         let Some(part) = mover_part(ctx, id) else { continue };
         if !part_belongs_to_character(ctx, &part, character, root) { continue; }
-        if let Some(velocity) = crate::rust_host::frame_phases::local_physics::character_target(ctx, id, &part) {
+        if let Some((velocity, limit)) = crate::rust_host::frame_phases::local_physics::character_target(ctx, id, &part) {
             let target = combine_mover(combined, velocity);
+            // A single magnitude budget belongs to its original drive only.
+            if combined.is_none() { max_accel = limit; }
+            else if combined != Some(target) { max_accel = None; }
             combined = Some(target);
-            if target.1 == MoverAxes::Full { return combined; }
+            if target.1 == MoverAxes::Full { return Some((target, max_accel)); }
         }
     }
 
@@ -422,11 +426,12 @@ fn active_character_mover_velocity(
             .and_then(|v| json_finite_vec3(&v))
             .unwrap_or_default();
         let target = combine_mover(combined, (axes.apply([0.; 3], vel), axes));
+        if combined != Some(target) { max_accel = None; }
         combined = Some(target);
-        if target.1 == MoverAxes::Full { return combined; }
+        if target.1 == MoverAxes::Full { return Some((target, max_accel)); }
     }
 
-    combined
+    combined.map(|target| (target, max_accel))
 }
 
 pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua::Result<()> {
@@ -477,8 +482,9 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
             "root_id": root,
             "player_id": player,
             "character_id": character,
-            "velocity": desired.map(|(v, _)| v),
-            "mover_axes": desired.map(|(_, axes)| axes),
+            "velocity": desired.map(|((v, _), _)| v),
+            "mover_axes": desired.map(|((_, axes), _)| axes),
+            "mover_max_accel": desired.and_then(|(_, limit)| limit),
         }),
     )?;
 
