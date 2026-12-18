@@ -94,6 +94,23 @@ impl KeyframeMeta {
     pub fn markers(&self) -> &[Json] {
         self.field("markers").and_then(Json::as_array).map_or(&[], Vec::as_slice)
     }
+    /// Compilation already checked paths, values, easing and weights. Duplicate
+    /// keys at the same time force raw storage, so only raw rows can contain
+    /// the same channel twice within one frame.
+    pub fn preview_number_count(&self) -> mlua::Result<usize> {
+        if let Some(channels) = &self.numbers {
+            return Ok(channels.len());
+        }
+        let Some(rows) = self.field("number_poses") else { return Ok(0) };
+        let rows = rows.as_array().ok_or_else(|| err("invalid animation number_poses"))?;
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            if !seen.insert(&row["path"]) {
+                return Err(err("unsupported or duplicate number pose path"));
+            }
+        }
+        Ok(rows.len())
+    }
     /// The tree builder advances one node per step. Decode just its current row.
     pub fn number_row(&self, numbers: &[NumberChannel], row: usize) -> Option<Json> {
         let Some(channels) = &self.numbers else {
@@ -111,6 +128,7 @@ impl KeyframeMeta {
         Some(Json::Object(out))
     }
     /// The keyframe as its clip JSON had it, without `poses`.
+    #[cfg(test)]
     fn json(&self, numbers: &[NumberChannel]) -> Json {
         let mut out = self.rest.as_deref().cloned().unwrap_or_default();
         if let Some(channels) = &self.numbers {
@@ -815,6 +833,7 @@ impl Clip {
         Some(self.preview_keys[index].1.clone())
     }
     /// Keyframe `index` as the clip JSON had it, without `poses`.
+    #[cfg(test)]
     pub fn keyframe_json(&self, index: usize) -> Option<Json> {
         let frame = self.keyframes.get(index)?;
         Some(match frame.numbers {

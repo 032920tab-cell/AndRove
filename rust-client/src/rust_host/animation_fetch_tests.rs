@@ -492,6 +492,36 @@ fn sparse_facial_tracks_rebuild_shared_zero_weight_parents_per_frame() {
 }
 
 #[test]
+fn facial_folder_does_not_merge_with_a_same_named_body_pose() {
+    let (lua, ctx, scheduler) = setup();
+    let mut clip = fixture();
+    clip["keyframes"][0]["poses"] = json!([{
+        "path":["Head","FaceControls"],"position":[3,0,0],"rotation":[1,0,0,0,1,0,0,0,1]
+    }]);
+    clip["keyframes"][0]["number_poses"] = json!([
+        {"path":["Head","FaceControls","JawDrop"],"value":0.5}
+    ]);
+    start(&lua, &scheduler, r#"
+        local provider = game:GetService("AnimationClipProvider")
+        local function check(seq)
+            local head = seq:GetKeyframes()[1].Head
+            local body = head:FindFirstChildOfClass("Pose")
+            local folder = head:FindFirstChildOfClass("Folder")
+            assert(body and body.Name == "FaceControls" and body.CFrame.X == 3)
+            assert(folder and folder.Name == "FaceControls" and folder.JawDrop.Value == .5)
+            assert(#body:GetChildren() == 0 and #head:GetChildren() == 2)
+        end
+        local seq = provider:GetAnimationClipAsync("asset")
+        check(seq)
+        check(provider:GetAnimationClipAsync(provider:RegisterActiveAnimationClip(seq)))
+        completed = true
+    "#);
+    complete(&lua, clip);
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn authored_rig_survives_local_preview_roundtrip() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"

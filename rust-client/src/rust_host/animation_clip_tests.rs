@@ -152,9 +152,15 @@ fn number_channels_interpolate_clamp_and_validate() {
     }));
     let compiled = Clip::compile(&duplicate).unwrap();
     for i in 0..2 {
+        assert_eq!(compiled.keyframes()[i].preview_number_count().unwrap(), 1);
         assert_eq!(compiled.keyframe_json(i).unwrap()["number_poses"], duplicate["keyframes"][i]["number_poses"]);
     }
     assert!(compiled.keyframes()[2].numbers.is_some());
+    assert_eq!(compiled.keyframes()[2].preview_number_count().unwrap(), 3);
+    let repeated = duplicate["keyframes"][2]["number_poses"][0].clone();
+    duplicate["keyframes"][2]["number_poses"].as_array_mut().unwrap().push(repeated);
+    let repeated = Clip::compile(&duplicate).unwrap();
+    assert!(repeated.keyframes()[2].preview_number_count().is_err());
     assert!(compiled.keyframes()[2].field("number_poses").is_none());
     let third = compiled.keyframe_json(2).unwrap();
     for i in 0..3 {

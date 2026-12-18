@@ -12,6 +12,7 @@ pub(super) struct Builder {
     number: usize,
     marker: usize,
     paths: HashMap<Vec<String>, String>,
+    face_folders: HashMap<Vec<String>, String>,
 }
 
 fn object(value: Json) -> serde_json::Map<String, Json> {
@@ -52,13 +53,6 @@ fn path(value: &Json) -> mlua::Result<Vec<String>> {
         })
         .collect()
 }
-fn optional_array<'a>(value: &'a Json, key: &str) -> mlua::Result<&'a [Json]> {
-    match value.get(key) {
-        None => Ok(&[]),
-        Some(Json::Array(rows)) => Ok(rows),
-        _ => Err(err(format!("invalid animation {key}"))),
-    }
-}
 
 impl Builder {
     pub fn new(clip: Rc<animation_clip::Clip>) -> mlua::Result<Self> {
@@ -79,27 +73,10 @@ impl Builder {
                 if count > 65_536 { return Err(err("animation rig joint limit exceeded")); }
             }
         }
-        for frame in (0..clip.keyframes().len()).filter_map(|index| clip.keyframe_json(index)) {
-            let frame = &frame;
-            let mut seen = HashSet::new();
-            for number in optional_array(frame, "number_poses")? {
-                count += 1;
-                let p = path(&number["path"])?;
-                if count > 65_536
-                    || p.len() < 3
-                    || p[p.len() - 2] != "FaceControls"
-                    || p[p.len() - 3] != "Head"
-                    || !seen.insert(p)
-                {
-                    return Err(err("unsupported or duplicate number pose path"));
-                }
-                finite(&number["value"], 0.)?;
-                let weight = finite(&number["weight"], 1.)?;
-                if !(0. ..=1.).contains(&weight) {
-                    return Err(err("invalid number pose weight"));
-                }
-                easing(&number["easing_style"], 5)?;
-                easing(&number["easing_direction"], 2)?;
+        for frame in clip.keyframes() {
+            count += frame.preview_number_count()?;
+            if count > 65_536 {
+                return Err(err("animation number pose limit exceeded"));
             }
         }
         Ok(Self {
@@ -113,6 +90,7 @@ impl Builder {
             number: 0,
             marker: 0,
             paths: HashMap::new(),
+            face_folders: HashMap::new(),
         })
     }
 
@@ -220,13 +198,15 @@ impl Builder {
             if let Some(number) = frame.number_row(&poses.numbers, self.number) {
                 let path = path(&number["path"])?;
                 let folder_path = &path[..path.len() - 1];
-                let Some(folder) = self.paths.get(folder_path).cloned() else {
+                // A body joint may also be named FaceControls. It cannot
+                // substitute for the sibling folder holding facial values.
+                let Some(folder) = self.face_folders.get(folder_path).cloned() else {
                     let Some(parent) = self.pose_parent(lua, ctx, &frame_id, &path[..path.len() - 2])? else {
                         return Ok(false);
                     };
                     let id =
                         self.create(lua, ctx, "Folder", "FaceControls", Some(&parent), json!({}))?;
-                    self.paths.insert(folder_path.to_vec(), id);
+                    self.face_folders.insert(folder_path.to_vec(), id);
                     return Ok(false);
                 };
                 self.create(lua, ctx, "NumberPose", path.last().unwrap(), Some(&folder),
@@ -254,6 +234,7 @@ impl Builder {
             self.number = 0;
             self.marker = 0;
             self.paths.clear();
+            self.face_folders.clear();
         }
     }
 
