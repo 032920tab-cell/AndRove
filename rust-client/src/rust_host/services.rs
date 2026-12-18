@@ -7382,19 +7382,10 @@ fn workspace_method(
     Ok(out)
 }
 
-pub(super) fn distributed_time(lua: &Lua, ctx: &WorldRef) -> f64 {
-    let workspace = {
-        let w = ctx.borrow();
-        w.services.get("Workspace").cloned().or_else(|| w.nodes.first_live_id_of_class("Workspace"))
-    };
-    workspace_time(lua, ctx, workspace.as_deref())
-}
-
-fn workspace_time(lua: &Lua, ctx: &WorldRef, workspace: Option<&str>) -> f64 {
+fn workspace_time(lua: &Lua, ctx: &WorldRef, workspace: &str) -> f64 {
     // Explicit clocks pin legacy surface motors. A class default is not an
     // override: the normal clock follows simulation time, including in Actors.
-    if let Some(value) = workspace
-        .and_then(|id| world::stored_property(ctx, id, "DistributedGameTime"))
+    if let Some(value) = world::stored_property(ctx, workspace, "DistributedGameTime")
         .and_then(|value| value.as_f64())
         .filter(|value| value.is_finite())
     {
@@ -7425,7 +7416,7 @@ fn workspace_property_getter(
         return Ok(None);
     }
     match key {
-        "DistributedGameTime" => Ok(Some(Value::Number(workspace_time(lua, ctx, Some(id))))),
+        "DistributedGameTime" => Ok(Some(Value::Number(workspace_time(lua, ctx, id)))),
         "FallenPartsDestroyHeight" => {
             if let Ok(val) = world::get_property(ctx, id, "FallenPartsDestroyHeight") {
                 if let Some(num) = val.as_f64().filter(|n| n.is_finite()) {

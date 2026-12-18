@@ -5224,14 +5224,14 @@ fn run_simulation(
                     if let Some(t) = world::stored_property(ctx, world_root_id, "DistributedGameTime")
                         .and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
                         (t, true)
-                    } else if explicit_call {
-                        (start_time + dt, false)
                     } else {
-                        (super::super::services::distributed_time(lua, ctx), false)
+                        // Manual steps also advance this root's physics clock.
+                        // Returning to frame time would replay past motion.
+                        (start_time + dt, false)
                     }
                 });
                 if !pinned && may_substep && amplitude != 0. && frequency != 0. {
-                    oscillators.push((mech_constraints.len(), amplitude, frequency, base, end - dt));
+                    oscillators.push((mech_constraints.len(), amplitude, frequency, base));
                 }
                 end
             };
@@ -5507,10 +5507,10 @@ fn run_simulation(
         elapsed = end;
         // Velocity and position drives sample the end of each solver step.
         // Keep the authored base angle, not the previous sampled target.
-        for &(index, amplitude, frequency, base, start) in &oscillators {
+        for &(index, amplitude, frequency, base) in &oscillators {
             let mc = &mut mech_constraints[index];
             if let ConstraintKind::Hinge(spin) = &mut mc.kind {
-                let input = amplitude * ((start + end) * frequency).sin();
+                let input = amplitude * ((start_time + end) * frequency).sin();
                 **spin = cylinder::Spin::surface_input(&mc.class, input, base);
             }
         }

@@ -9424,7 +9424,7 @@ fn make_joints_model_snap_glue_weld_rejects_edges_and_gaps() {
 
 #[test]
 fn surface_motor_integrates_the_same_phase_across_frame_sizes() {
-    let simulate = |kind: &str, manual: bool, count: usize| {
+    let simulate = |kind: &str, pattern: &[bool], count: usize| {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
         lua.globals().set("kind", kind).unwrap();
         lua.load(r#"
@@ -9442,31 +9442,69 @@ fn surface_motor_integrates_the_same_phase_across_frame_sizes() {
             p.TopSurfaceInput=Enum.InputType.Sin
         "#).exec().unwrap();
         let dt = 0.25 / count as f64;
-        if manual {
-            lua.globals().set("dt", dt).unwrap();
-            for _ in 0..count {
+        lua.globals().set("dt", dt).unwrap();
+        for &manual in pattern.iter().cycle().take(count) {
+            if manual {
                 lua.load("workspace:StepPhysics(dt)").exec().unwrap();
+            } else {
+                tests::pump_frames(&lua, &ctx, &sched, 1, dt);
             }
-        } else {
-            tests::pump_frames(&lua, &ctx, &sched, count, dt);
         }
         lua.load("return q.AssemblyAngularVelocity.Y, q.CFrame.RightVector.X, q.CFrame.RightVector.Z")
             .eval::<(f64, f64, f64)>().unwrap()
     };
     for kind in ["RotateV", "RotateP"] {
-        let expected = simulate(kind, false, 15);
+        let expected = simulate(kind, &[false], 15);
         if kind == "RotateV" {
             assert!((expected.0 - 6.).abs() < 1e-4, "{expected:?}");
         } else {
             assert!(expected.2.abs() > 0.2, "{expected:?}");
         }
-        for (manual, count) in [(false, 1), (true, 1), (true, 15)] {
-            let actual = simulate(kind, manual, count);
+        for (pattern, count) in [
+            (&[false][..], 1), (&[true], 1), (&[true], 15),
+            (&[true, false], 15), (&[false, true], 15),
+        ] {
+            let actual = simulate(kind, pattern, count);
             assert!((actual.0 - expected.0).abs() < 1e-4 &&
                 (actual.1 - expected.1).hypot(actual.2 - expected.2) < 1e-4,
-                "{kind} manual={manual} count={count}: {actual:?} vs {expected:?}");
+                "{kind} pattern={pattern:?} count={count}: {actual:?} vs {expected:?}");
         }
     }
+}
+
+#[test]
+fn preview_motor_clocks_ignore_other_roots_and_workspace_overrides() {
+    let (lua, _ctx, _sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        local function motor()
+            local model = Instance.new("WorldModel")
+            local pin = Instance.new("Part", model)
+            pin.Anchored, pin.CanCollide = true, false
+            local rotor = Instance.new("Part", model)
+            rotor.CanCollide = false
+            local joint = Instance.new("RotateV", pin)
+            joint.Part0, joint.Part1 = pin, rotor
+            joint.C0 = CFrame.Angles(-math.pi/2, 0, 0)
+            joint.C1 = joint.C0
+            pin.TopParamA, pin.TopParamB = .1, 2 * math.pi
+            pin.TopSurfaceInput = Enum.InputType.Sin
+            return model, rotor
+        end
+        local a, first = motor()
+        local b, second = motor()
+        workspace.DistributedGameTime = 0
+        a:StepPhysics(.25)
+        assert(math.abs(first.AssemblyAngularVelocity.Y - 6) < .001)
+        local orientation = first.CFrame.RightVector
+        workspace:StepPhysics(.125)
+        for i=1,15 do b:StepPhysics(1/60) end
+        assert((orientation - second.CFrame.RightVector).Magnitude < .001)
+        assert(first.CFrame.RightVector == orientation)
+        a:StepPhysics(.25)
+        assert(first.AssemblyAngularVelocity.Magnitude < .001)
+        assert(math.abs(second.AssemblyAngularVelocity.Y - 6) < .001)
+        assert(workspace.DistributedGameTime == 0 and time() == 0)
+    "#).exec().unwrap();
 }
 
 #[test]
