@@ -5579,11 +5579,13 @@ fn session_property(world: &World, class_name: &str, key: &str) -> Option<Json> 
                 "RenderGPUFrameTime" => Some("gpuFrameMs"),
                 "SceneDrawcallCount" => Some("drawCalls"),
                 "SceneTriangleCount" => Some("triangles"),
+                "ShadowsDrawcallCount" => Some("shadowDrawCalls"),
+                "ShadowsTriangleCount" => Some("shadowTriangles"),
                 _ => None,
             };
             if let Some(field) = render_field {
                 let observed = world.snapshot.get("session_stats")?.get("render_observed")?.get(field)?;
-                return if matches!(field, "drawCalls" | "triangles") {
+                return if matches!(field, "drawCalls" | "triangles" | "shadowDrawCalls" | "shadowTriangles") {
                     observed.as_u64().map(Json::from)
                 } else {
                     observed.as_f64().filter(|x| x.is_finite() && *x >= 0.).map(Json::from)

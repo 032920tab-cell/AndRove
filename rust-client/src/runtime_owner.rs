@@ -834,11 +834,11 @@ impl Runtime {
         let (at, sample, projection) = self.render_cache.as_ref().unwrap();
         if after == Some(*sample) {
             return Ok(
-                json!({"ok":true,"unchanged":true,"sample":sample,"age_ms":at.elapsed().as_millis()}),
+                json!({"ok":true,"unchanged":true,"sample":sample,"age_ms":at.elapsed().as_millis(),"shadowMetrics":true}),
             );
         }
         Ok(
-            json!({"ok":true,"frame":projection.frame(),"sample":sample,"age_ms":at.elapsed().as_millis()}),
+            json!({"ok":true,"frame":projection.frame(),"sample":sample,"age_ms":at.elapsed().as_millis(),"shadowMetrics":true}),
         )
     }
 

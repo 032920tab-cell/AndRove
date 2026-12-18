@@ -686,14 +686,14 @@ mod tests {
         }
         let events = vm.events(before);
         assert!(events.to_string().contains("preview clicked"), "{events}");
-        ui.submit("ui_render", json!({"id":4,"parts":false,"metrics":{"backend":"webgl","cpuFrameMs":4.5,"gpuFrameMs":2.25,"drawCalls":19,"triangles":345}}), true);
+        ui.submit("ui_render", json!({"id":4,"parts":false,"metrics":{"backend":"webgl","cpuFrameMs":4.5,"gpuFrameMs":2.25,"drawCalls":19,"triangles":345,"shadowDrawCalls":7,"shadowTriangles":128}}), true);
         ui.poll(&mut vm, true);
         let stats = vm.execute_control("local s=game:GetService('Stats'); return s.RenderCPUFrameTime,s.RenderGPUFrameTime,s.SceneDrawcallCount,s.SceneTriangleCount".into(), 100).unwrap();
         assert_eq!(stats["values"], json!([4.5,2.25,19.0,345.0]));
         let sequence = vm.with_host_world(|_, world| Ok(world.borrow().sequence)).unwrap().unwrap();
         successful(&vm.call(json!({"op":"update","timeout_ms":100,"delta":{"version":1,"delta":true,"sequence":sequence,"actions":[],"session_stats":{"network_rtt_ms":27.5}}})).unwrap()).unwrap();
-        let merged = vm.execute_control("local s=game:GetService('Stats'); return s.RenderCPUFrameTime,s.SceneDrawcallCount,s.Network.ServerStatsItem['Data Ping']:GetValue()".into(), 100).unwrap();
-        assert_eq!(merged["values"], json!([4.5,19.0,27.5]));
+        let merged = vm.execute_control("local s=game:GetService('Stats'); return s.RenderCPUFrameTime,s.SceneDrawcallCount,s.Network.ServerStatsItem['Data Ping']:GetValue(),s.ShadowsDrawcallCount,s.ShadowsTriangleCount".into(), 100).unwrap();
+        assert_eq!(merged["values"], json!([4.5,19.0,27.5,7.0,128.0]));
 
         let capture_id = vm.with_host_world(|lua, world| {
             use crate::rust_host::lua_api::{MultiValue, Value};
@@ -711,6 +711,7 @@ mod tests {
         ui.submit("ui_render", json!({"id":5,"parts":false}), true);
         ui.poll(&mut vm, true);
         assert!(lines.lock().unwrap()[0]["data"].get("screenshotRequests").is_none());
+        assert_eq!(lines.lock().unwrap()[0]["data"]["shadowMetrics"], true);
         ui.submit("ui_render", json!({"id":6,"parts":true}), true);
         ui.poll(&mut vm, true);
         assert_eq!(lines.lock().unwrap()[1]["data"]["screenshotRequests"], json!([{"id":capture_id}]));

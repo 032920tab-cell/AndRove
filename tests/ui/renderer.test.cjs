@@ -5,7 +5,29 @@ const Module=require('node:module');
 const esbuild=require('../../ui/node_modules/esbuild');
 const root=path.resolve(__dirname,'../../ui');
 function load(source){const result=esbuild.buildSync({entryPoints:[path.join(root,source)],bundle:true,platform:'node',format:'cjs',write:false,logLevel:'silent'});const module=new Module(path.join(root,'renderer-test.cjs'));module.filename=path.join(root,'renderer-test.cjs');module.paths=Module._nodeModulePaths(root);module._compile(result.outputFiles[0].text,module.filename);return module.exports;}
-const {createWorldRenderer}=load('world-renderer-factory.js');
+const {createWorldRenderer,shadowCounter}=load('world-renderer-factory.js');
+test('shadow pass counters split scene work and reset when shadows stop',()=>{
+    const render={calls:1,triangles:10};
+    const original=function(calls,triangles){
+        assert.equal(this.enabled,true);
+        render.calls+=calls;
+        render.triangles+=triangles;
+        return calls;
+    };
+    const shadowMap={enabled:true,render:original};
+    const counter=shadowCounter({roveBackend:'webgl',shadowMap,info:{render}});
+    assert.equal(shadowMap.render(3,120),3);
+    render.calls+=6;
+    render.triangles+=200;
+    assert.deepEqual(counter.counts(),{drawCalls:7,triangles:210,shadowDrawCalls:3,shadowTriangles:120});
+    render.calls=0;render.triangles=0;
+    shadowMap.render(0,0);
+    render.calls=2;render.triangles=45;
+    assert.deepEqual(counter.counts(),{drawCalls:2,triangles:45,shadowDrawCalls:0,shadowTriangles:0});
+    counter.dispose();
+    assert.equal(shadowMap.render,original);
+    assert.equal(shadowCounter({roveBackend:'software'}),null);
+});
 const {gpuTimer}=load('world-gpu-timer.js');
 
 test('GPU timing never waits for a result, bounds queries, and discards disjoint samples',()=>{
