@@ -667,23 +667,27 @@ impl Drive {
                 let accel = acceleration_limit.min(grip_rate);
                 let brake = braking_limit.min(grip_rate);
                 let delta = sub3(desired, current);
-                let limit = if accel == brake {
-                    accel * h
-                } else if dot3(current, desired) < 0. {
-                    // Split the turn at the minimum speed along the velocity
-                    // change. A reversal can brake to zero mid-substep.
-                    let distance = -dot3(current, delta) / len3(delta);
-                    if distance >= brake * h {
-                        brake * h
-                    } else {
-                        distance + accel * (h - distance / brake)
+                let distance = len3(delta);
+                let mut limit = accel * h;
+                if accel != brake && distance > 0. {
+                    // Along current + t*delta the speed falls until the
+                    // velocity is perpendicular to delta. This can happen
+                    // inside a turn even when both endpoints have equal speed.
+                    let projection = -dot3(current, delta);
+                    if projection > 0. {
+                        let slowing = projection / distance;
+                        limit = if slowing >= distance || slowing >= brake * h {
+                            brake * h
+                        } else {
+                            slowing + accel * (h - slowing / brake)
+                        };
                     }
-                } else if dot3(current, current) > dot3(desired, desired) {
-                    brake * h
+                }
+                let mut change = if distance > limit {
+                    scale3(delta, limit / distance)
                 } else {
-                    accel * h
+                    delta
                 };
-                let mut change = bounded(delta, limit);
                 if gap < -tolerance {
                     // The solver advances position using the updated velocity.
                     // Only the post-contact fraction contributes belt travel.
@@ -1037,6 +1041,35 @@ mod checks {
             p.AssemblyLinearVelocity=v(-3,0,0)
             workspace:StepPhysics(.1)
             assert(math.abs(p.AssemblyLinearVelocity.X+3)<.001)
+        "#)
+    }
+
+    #[test]
+    fn right_angle_ground_turn_changes_rate_at_minimum_relative_speed() {
+        run(r#"
+            m.ActiveController=g
+            g.AccelerationTime=1
+            g.DecelerationTime=.25
+            m.MovingDirection=Vector3.zAxis
+            local belt=v(2,0,-3)
+            workspace.Baseplate.AssemblyLinearVelocity=belt
+            local start=v(6,0,0)
+            local delta=v(-6,0,6)
+            local half=delta.Magnitude/2
+            local function check(t)
+                local travelled=math.min(t*24,half)+math.max(0,t-half/24)*6
+                local expected=belt+start+delta.Unit*travelled
+                assert((p.AssemblyLinearVelocity-expected).Magnitude<.002,
+                    tostring(p.AssemblyLinearVelocity).." vs "..tostring(expected))
+            end
+            p.AssemblyLinearVelocity=belt+start
+            workspace:StepPhysics(.1)
+            check(.1)
+            workspace:StepPhysics(.15)
+            check(.25)
+            p.AssemblyLinearVelocity=belt+start
+            workspace:StepPhysics(.25)
+            check(.25)
         "#)
     }
 
