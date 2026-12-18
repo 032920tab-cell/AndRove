@@ -134,6 +134,72 @@ fn workspace_host_physics_drives_motion_and_respects_overrides() {
 }
 
 #[test]
+fn streaming_receipts_reconfigure_or_release_pending_lua_requests() {
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+        "version":1,"sequence":0,"local_player":"a","services":{"Players":"p","Workspace":"w"},
+        "nodes":[
+            {"id":"game","name":"game","class_name":"DataModel"},
+            {"id":"w","name":"Workspace","class_name":"Workspace","parent":"game",
+             "properties":{"StreamingEnabled":true,"StreamingMinRadius":64}},
+            {"id":"p","name":"Players","class_name":"Players","parent":"game"},
+            {"id":"a","name":"A","class_name":"Player","parent":"p","properties":{"UserId":1}}
+        ]
+    }),None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    super::install_bindings(&lua, &ctx).unwrap();
+    let queue = Arc::new(Prefetch::default());
+    lua.set_app_data(queue.clone());
+    let now = Instant::now();
+    let tick = |ms| {
+        let report = scheduler::step(&lua,&sched,now + Duration::from_millis(ms),Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    lua.load(r#"
+        done = 0
+        function request()
+            task.spawn(function()
+                game.Players.LocalPlayer:RequestStreamAroundAsync(Vector3.zero)
+                done += 1
+            end)
+        end
+        request()
+    "#).exec().unwrap();
+    tick(0);
+    assert!(queue.active());
+    let apply = |delta| world::apply_delta_with_lua(&lua,&ctx,&delta,None).unwrap();
+    // An invalid receipt must not wake the waiter or alter its range.
+    let invalid = json!({"version":1,"delta":true,"sequence":1,"local_player":null,"actions":[
+        {"kind":"set","sequence":1,"id":"w","property":"StreamingEnabled","value":false},
+        {"kind":"invalid","sequence":2}
+    ]});
+    assert!(world::apply_delta_with_lua(&lua, &ctx, &invalid, None).is_err());
+    assert!(queue.active());
+    apply(json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"set","sequence":1,"id":"w","fields":{"StreamingMinRadius":192}}
+    ]}));
+    assert_eq!(queue.service(now,false,false, |_| false),
+        Some(rove_client_core::replication_out::stream_prefetch_request([0.;3],192.,0.).unwrap()));
+    apply(json!({"version":1,"delta":true,"sequence":2,"actions":[
+        {"kind":"set","sequence":2,"id":"w","property":"StreamingEnabled","value":false}
+    ]}));
+    assert!(!queue.active());
+    tick(100);
+    lua.load("assert(done == 1)").exec().unwrap();
+    apply(json!({"version":1,"delta":true,"sequence":3,"actions":[
+        {"kind":"set","sequence":3,"id":"w","property":"StreamingEnabled","value":true}
+    ]}));
+    lua.load("request()").exec().unwrap();
+    tick(200);
+    assert!(queue.active());
+    apply(json!({"version":1,"delta":true,"sequence":4,"local_player":null,"actions":[]}));
+    assert!(!queue.active());
+    tick(300);
+    lua.load("assert(done == 2)").exec().unwrap();
+}
+
+#[test]
 fn stream_prefetch_host_updates_resume_waiters_without_listeners() {
     use crate::runtime_owner::Runtime;
     let mut vm = Runtime::new(json!({

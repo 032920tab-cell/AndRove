@@ -103,16 +103,26 @@ impl Prefetch {
         self.active.load(Ordering::Acquire)
     }
 
+    pub(crate) fn cancel_all(&self) {
+        let Ok(mut state) = self.state.lock() else { return };
+        for entry in state.queued.drain(..) {
+            if let Some(ticket) = entry.ticket.upgrade() {
+                ticket.done.store(true, Ordering::Release);
+            }
+        }
+        state.next_check = None;
+        self.active.store(false, Ordering::Release);
+    }
+
     /// Apply a settings replacement without extending any caller's deadline
     /// or bypassing the receive owner's existing send interval.
     pub(crate) fn refresh_settings(&self, enabled: Option<bool>, radius: f64) {
+        if enabled == Some(false) {
+            return self.cancel_all();
+        }
         let Ok(mut state) = self.state.lock() else { return };
         state.queued.retain_mut(|entry| {
-            let Some(ticket) = entry.ticket.upgrade() else { return false };
-            if enabled == Some(false) {
-                ticket.done.store(true, Ordering::Release);
-                return false;
-            }
+            if entry.ticket.strong_count() == 0 { return false; }
             entry.enabled_at_request = enabled == Some(true);
             if entry.radius != radius {
                 entry.radius = radius;

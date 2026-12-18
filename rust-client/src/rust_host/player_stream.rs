@@ -64,6 +64,36 @@ pub(in crate::rust_host) fn refresh_requests(lua: &Lua, ctx: &WorldRef) {
     }
 }
 
+pub(in crate::rust_host) fn received_settings(
+    lua: &Lua, ctx: &WorldRef, delta: &Json, actions: &[Json],
+    starting_sequence: u64, previous_player: Option<&str>,
+) {
+    let Some(queue) = lua.app_data_ref::<Arc<Prefetch>>().map(|q| q.clone()) else { return };
+    if !queue.active() { return; }
+    let w = ctx.borrow();
+    if super::live_local_player(&w) != previous_player {
+        // Requests are scoped to the player that started the yielding call.
+        queue.cancel_all();
+        return;
+    }
+    let workspace = w.services.get("Workspace").map(String::as_str);
+    let affected = delta.get("services").and_then(|s| s.get("Workspace")).is_some()
+        || delta.get("client_api").is_some()
+        || actions.iter().any(|action| {
+            if action["sequence"].as_u64().unwrap_or(0) <= starting_sequence { return false; }
+            let id = action["id"].as_str().or_else(|| action["node"]["id"].as_str());
+            if id.is_none() || id != workspace { return false; }
+            action["kind"] != "set" || ["StreamingEnabled", "StreamingMinRadius"].iter().any(|key| {
+                action["property"].as_str() == Some(*key) || action["fields"].get(*key).is_some()
+            })
+        });
+    drop(w);
+    if affected {
+        let (enabled, range) = streaming_settings(lua, ctx);
+        queue.refresh_settings(enabled, range);
+    }
+}
+
 fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     // Let ordinary property decoding handle any received or locally written value.
     if world::stored_property(ctx, id, key).is_some() {

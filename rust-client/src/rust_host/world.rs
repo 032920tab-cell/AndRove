@@ -3091,6 +3091,9 @@ pub fn apply_delta_with_lua(
     ctx.borrow_mut()
         .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
+    super::services::player_stream::received_settings(
+        lua, ctx, delta, actions, starting_sequence, previous_player.as_deref(),
+    );
     adopted.retain(|id| !ctx.borrow().nodes.live_parent_str(id)
         .is_some_and(|p| hierarchy_events.finish_service_move(id, &p)));
     super::frame_phases::local_physics::received_bindings(lua, ctx, actions, starting_sequence, &hierarchy_events);
