@@ -41,6 +41,7 @@ enum FFlagValue {
 
 #[derive(Default)]
 struct LocalState {
+    file_revision: u64,
     files: HashMap<String, Vec<u8>>,
     folders: HashSet<String>,
     assets: HashMap<String, String>,
@@ -288,6 +289,9 @@ fn sync_disk(state: &mut LocalState) {
         }
         total += bytes.len();
         files.insert(rel.clone(), bytes);
+    }
+    if disk.stamps != seen {
+        state.file_revision = state.file_revision.wrapping_add(1);
     }
     disk.stamps = seen;
     state.files = files;
@@ -752,6 +756,11 @@ pub fn resolve_workspace_asset(lua: &Lua, uri: &str) -> Option<Vec<u8>> {
     with_workspace_asset(lua, uri, <[u8]>::to_vec)
 }
 
+pub(super) fn workspace_revision(lua: &Lua) -> u64 {
+    lua.app_data_ref::<Rc<RefCell<LocalState>>>()
+        .map_or(0, |state| state.borrow().file_revision)
+}
+
 pub(super) fn with_workspace_asset<T>(lua: &Lua, uri: &str, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
     lua.app_data_ref::<Rc<RefCell<LocalState>>>()
         .and_then(|state| {
@@ -878,6 +887,7 @@ fn store_workspace_file(state: &mut LocalState, raw_path: &str, data: Vec<u8>) -
     }
     insert_dirs(state, &parent_path)?;
     state.files.insert(path.clone(), data);
+    state.file_revision = state.file_revision.wrapping_add(1);
     if state.files.len() + state.folders.len() > MAX_ENTRIES {
         return Err(err("workspace entry limit exceeded"));
     }
@@ -903,6 +913,7 @@ fn append_workspace_file(state: &mut LocalState, raw_path: &str, data: &[u8]) ->
     }
     if let Some(file) = state.files.get_mut(&path) {
         file.extend_from_slice(data);
+        state.file_revision = state.file_revision.wrapping_add(1);
     }
     disk_append(state, &path, existing, data);
     Ok(())
@@ -3828,6 +3839,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                 .files
                 .remove(&path)
                 .ok_or_else(|| err("file does not exist"))?;
+            state.file_revision = state.file_revision.wrapping_add(1);
             disk_remove(&mut state, &path, false);
             Ok(())
         })?,
@@ -3847,6 +3859,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                 return Err(err("folder does not exist"));
             }
             state.files.retain(|p, _| !p.starts_with(&prefix));
+            state.file_revision = state.file_revision.wrapping_add(1);
             state
                 .folders
                 .retain(|p| p != &path && !p.starts_with(&prefix));

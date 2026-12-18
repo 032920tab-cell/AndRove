@@ -278,6 +278,11 @@ fn workspace_sound_waits_for_decoder_capacity() -> mlua::Result<()> {
         clips[4]:Destroy()
     "#).exec()?;
     step(&lua, &ctx, 1.)?;
+    {
+        let store = ensure_store(&lua);
+        let job = store.sounds[0].pending.as_ref().unwrap();
+        assert_eq!(Rc::strong_count(job), 18, "one job shared by all remaining consumers");
+    }
     lua.load(r#"
         assert(cp.RequestQueueSize==1)
         assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.Loading)
@@ -1087,7 +1092,7 @@ fn sound_asset_aliases_clear_paused_state_and_cancel_old_decoder() -> mlua::Resu
         let (tx, rx) = mpsc::channel();
         let mut store = ensure_store(&lua);
         store.sounds[index].attempted = true;
-        store.sounds[index].pending = Some(rx);
+        store.sounds[index].pending = Some(WorkspaceDecode::new(0, Ok(rx)));
         tx
     };
     let pump = || super::super::scheduler::step(
@@ -1154,7 +1159,7 @@ fn sound_deferred_play_obeys_latest_intent_and_decoder_failure() -> mlua::Result
         let (tx, rx) = mpsc::channel();
         let mut store = ensure_store(&lua);
         store.sounds[index].attempted = true;
-        store.sounds[index].pending = Some(rx);
+        store.sounds[index].pending = Some(WorkspaceDecode::new(0, Ok(rx)));
         decoders.push(tx);
     }
     lua.load(r#"
@@ -1204,7 +1209,7 @@ fn workspace_sound_results_survive_voice_reclamation() -> mlua::Result<()> {
         assert_eq!(store.sounds.len(), 512);
         for (i, sound) in store.sounds.iter_mut().enumerate() {
             let (tx, rx) = mpsc::channel();
-            sound.pending = Some(rx);
+            sound.pending = Some(WorkspaceDecode::new(0, Ok(rx)));
             tx.send((i % 2 == 0).then_some(0.5)).unwrap();
         }
     }
@@ -1252,7 +1257,7 @@ fn content_status_shares_audio_result_across_sounds() -> mlua::Result<()> {
         let value: Value = lua.load(format!("return workspace.{name}")).eval()?;
         let index = sound_state(&lua, &ctx, &world::instance_id(&value).unwrap())?;
         let (tx, rx) = mpsc::channel();
-        ensure_store(&lua).sounds[index].pending = Some(rx);
+        ensure_store(&lua).sounds[index].pending = Some(WorkspaceDecode::new(0, Ok(rx)));
         senders.push(tx);
     }
     lua.load("assert(provider.RequestQueueSize == 1)").exec()?;

@@ -215,6 +215,7 @@ struct Store {
     mixer: Option<Box<modern_audio::Mixer>>,
     tweens: Vec<Rc<RefCell<TweenState>>>,
     sounds: Vec<SoundState>,
+    decode_tick: u64,
     sound_scan: Option<(usize, u64)>,
     waiting_for_sound_slot: bool,
     tracks: Vec<Rc<RefCell<TrackState>>>,
@@ -1286,7 +1287,6 @@ impl SoundState {
         self.playing = false;
         self.loops = 0;
         self.mixer_pending = false;
-        self.waiting_decode = false;
         self.pending = None;
         self.pending_action = None;
     }
@@ -1323,9 +1323,8 @@ struct SoundState {
     speed: f64,
     volume: f64,
     loops: u64,
-    pending: Option<Receiver<Option<f64>>>,
+    pending: Option<Rc<RefCell<WorkspaceDecode>>>,
     mixer_pending: bool,
-    waiting_decode: bool,
     pending_action: Option<PendingSoundStart>,
 }
 #[derive(Clone)]
@@ -1454,7 +1453,6 @@ fn prune_sounds(sounds: &mut Vec<SoundState>) {
         // decoder status. Only transport state needs a voice.
         if !s.playing
             && !s.mixer_pending
-            && !s.waiting_decode
             && s.pending.is_none()
             && s.pending_action.is_none()
             && s.position == 0.
@@ -1598,7 +1596,6 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
         volume,
         loops: 0,
         mixer_pending: false,
-        waiting_decode: false,
         pending: None,
         pending_action: None,
     });
@@ -1926,6 +1923,39 @@ enum DecodeError { Busy, Unavailable }
 #[cfg(test)]
 struct BusyDecoder;
 
+struct WorkspaceDecode {
+    revision: u64,
+    last_poll: Option<u64>,
+    state: Result<Receiver<Option<f64>>, DecodeError>,
+    result: Option<Option<f64>>,
+}
+
+impl WorkspaceDecode {
+    fn new(revision: u64, state: Result<Receiver<Option<f64>>, DecodeError>) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self { revision, last_poll: None, state, result: None }))
+    }
+
+    fn poll(&mut self, lua: &Lua, uri: &str, tick: u64) -> Result<Option<f64>, mpsc::TryRecvError> {
+        if let Some(result) = self.result { return Ok(result); }
+        if self.last_poll == Some(tick) { return Err(mpsc::TryRecvError::Empty); }
+        self.last_poll = Some(tick);
+        if matches!(self.state, Err(DecodeError::Busy)) {
+            self.state = workspace_decode(lua, uri).unwrap_or(Err(DecodeError::Unavailable));
+        }
+        let result = match &self.state {
+            Err(DecodeError::Busy) => return Err(mpsc::TryRecvError::Empty),
+            Err(DecodeError::Unavailable) => None,
+            Ok(rx) => match rx.try_recv() {
+                Ok(value) => value,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(e) => return Err(e),
+            }
+        };
+        self.result = Some(result);
+        Ok(result)
+    }
+}
+
 fn workspace_decode(lua: &Lua, uri: &str) -> Option<Result<Receiver<Option<f64>>, DecodeError>> {
     #[cfg(test)]
     if lua.app_data_ref::<BusyDecoder>().is_some() { return Some(Err(DecodeError::Busy)); }
@@ -2041,19 +2071,21 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
         }
         return Ok(false);
     }
+    let revision = super::source_helpers::workspace_revision(lua);
+    let existing = ensure_store(lua).sounds.iter()
+        .filter(|s| s.world_key == world_key(ctx) && s.asset == uri)
+        .filter_map(|s| s.pending.as_ref())
+        .find(|job| job.borrow().revision == revision)
+        .cloned();
+    if let Some(job) = existing {
+        ensure_store(lua).sounds[index].pending = Some(job);
+        return Ok(false);
+    }
     let Some(result) = workspace_decode(lua, &uri) else {
         return Ok(false);
     };
     let previous = content_status::get(lua, ctx, &uri);
-    match result {
-        Ok(rx) => ensure_store(lua).sounds[index].pending = Some(rx),
-        Err(DecodeError::Busy) => ensure_store(lua).sounds[index].waiting_decode = true,
-        Err(DecodeError::Unavailable) => {
-            let (tx, rx) = mpsc::channel();
-            drop(tx);
-            ensure_store(lua).sounds[index].pending = Some(rx);
-        }
-    }
+    ensure_store(lua).sounds[index].pending = Some(WorkspaceDecode::new(revision, result));
     if matches!(previous, content_status::Status::None | content_status::Status::Failure) {
         content_status::publish(lua, ctx, &uri, content_status::Status::Loading)?;
     }
@@ -2106,7 +2138,7 @@ fn sound_action(
                 sound.position = sound.requested_position;
                 sound.requested_position = 0.;
                 sound.loops = 0;
-                if !sound.loaded && (sound.pending.is_some() || sound.waiting_decode || sound.mixer_pending) {
+                if !sound.loaded && (sound.pending.is_some() || sound.mixer_pending) {
                     sound.playing = false;
                     sound.pending_action = Some(PendingSoundStart::Play);
                     None
@@ -2117,7 +2149,7 @@ fn sound_action(
                 }
             }
             "Resume" => {
-                if !sound.loaded && (sound.pending.is_some() || sound.waiting_decode || sound.mixer_pending) {
+                if !sound.loaded && (sound.pending.is_some() || sound.mixer_pending) {
                     sound.playing = false;
                     sound.pending_action = Some(PendingSoundStart::Resume);
                     None
@@ -4289,6 +4321,8 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     let mut sound_events: Vec<(String, &'static str, Vec<Value>, Option<bool>, Option<f64>, Option<f64>)> =
         Vec::new();
     let mut decoded_assets = Vec::new();
+    store.decode_tick = store.decode_tick.wrapping_add(1);
+    let tick = store.decode_tick;
     let Store { sounds, mixer, preloaded, preload_order, .. } = &mut *store;
     for sound in sounds {
         if sound.world_key != wk {
@@ -4306,18 +4340,10 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             continue;
         }
         let shared = sound.mixer_pending;
-        if sound.waiting_decode {
-            match workspace_decode(lua, &sound.asset) {
-                Some(Err(DecodeError::Busy)) => continue,
-                Some(Ok(rx)) => sound.pending = Some(rx),
-                _ => sound.pending = Some(mpsc::channel().1),
-            }
-            sound.waiting_decode = false;
-        }
         let decoded = if shared {
             Some(mixer.as_ref().map_or(Ok(None), |m| m.sound_duration(&sound.asset)))
         } else {
-            sound.pending.as_ref().map(|rx| rx.try_recv())
+            sound.pending.as_ref().map(|job| job.borrow_mut().poll(lua, &sound.asset, tick))
         };
         if shared && !matches!(decoded, Some(Err(mpsc::TryRecvError::Empty))) {
             if let Some(m) = mixer.as_mut() { m.prune = true; }
