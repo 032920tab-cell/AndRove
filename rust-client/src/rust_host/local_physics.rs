@@ -1012,6 +1012,10 @@ fn workspace_scan(
 }
 
 impl LocalPhysicsState {
+    fn sleeping_part(&self, id: &str) -> bool {
+        self.sleeping.contains_key(id) || self.sleeping_groups.contains_member(id)
+    }
+
     fn ensure_world(&mut self, ctx: &world::WorldRef) {
         let uid = ctx.borrow().uid;
         if self.world_uid == uid {
@@ -2251,7 +2255,7 @@ fn harvest_activity(
         pins.cached = Some((scan.clone(), scene.clone()));
     }
     for mover_id in mover_ids {
-        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins, &state.sleeping,
+        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins, state,
             state.positions.get(&mover_id).filter(|record|record.root.as_ref()==workspace_id)) {
             if excluded_root != Some(part_id.as_str()) {
                 state.active_roots.insert(part_id);
@@ -2557,7 +2561,7 @@ fn active_mover_target_part(
     mover_id: &str,
     world_root_id: &str,
     pins: &mut WakePins,
-    sleeping: &HashMap<String, SleepingBody>,
+    state: &LocalPhysicsState,
     position_record: Option<&position::Record>,
 ) -> Option<String> {
     let (class, server_mover, mover_local_rev) = {
@@ -2600,7 +2604,7 @@ fn active_mover_target_part(
     if let Some(other) = spec.relative_body() {
         if pins.same_body(ctx,&part_id,other) { return None; }
     }
-    if spec.resting_brake() && sleeping.contains_key(&part_id) {
+    if spec.resting_brake() && state.sleeping_part(&part_id) {
         return None;
     }
     if let MoverSpec::BodyPosition(s) = spec {
@@ -4257,7 +4261,7 @@ fn run_simulation(
                 || state_rc.borrow().active_roots.contains(id)
                 || movers_by_part.get(id).is_some_and(|movers| movers.iter().any(|m|
                     !matches!(m,MoverSpec::BodyPosition(s) if !s.powered())
-                        && !(m.resting_brake() && state_rc.borrow().sleeping.contains_key(id))))
+                        && !(m.resting_brake() && state_rc.borrow().sleeping_part(id))))
                 || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
@@ -14689,14 +14693,29 @@ mod tests {
 
     #[test]
     fn resting_velocity_brakes_sleep_and_wake_on_legacy_target_edits() {
-        for class in ["BodyVelocity", "BodyAngularVelocity", "BodyGyro"] {
+        for (welded, class) in [false, true].into_iter().flat_map(|welded|
+            ["BodyVelocity", "BodyAngularVelocity", "BodyGyro"].map(|class| (welded, class)))
+        {
             let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("welded",welded).unwrap();
             lua.globals().set("motorClass",class).unwrap();
             lua.load(r#"
                 box=Instance.new("Part",workspace)
                 box.Size=Vector3.one*2
                 box.CFrame=CFrame.new(0,4,0)
-                motor=Instance.new(motorClass,box)
+                local mount=box
+                if welded then
+                    box.RootPriority=127
+                    mount=Instance.new("Part",workspace)
+                    mount.Size=Vector3.one
+                    mount.CFrame=box.CFrame
+                    mount.Massless=true
+                    mount.CanCollide=false
+                    local joint=Instance.new("WeldConstraint",box)
+                    joint.Part0,joint.Part1=box,mount
+                    assert(mount.AssemblyRootPart==box)
+                end
+                motor=Instance.new(motorClass,mount)
                 if motorClass=="BodyVelocity" then
                     motor.maxForce=Vector3.new(4000,0,4000)
                     motor.velocity=Vector3.zero
@@ -14711,8 +14730,12 @@ mod tests {
             "#).exec().unwrap();
             for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
             let before = simulation_runs(&lua);
-            for _ in 0..12 { step_auto(&lua,&ctx,1./60.).unwrap(); }
-            assert_eq!(simulation_runs(&lua), before, "{class} kept a resting box awake");
+            for tick in 0..12 {
+                lua.globals().set("tickNumber",tick).unwrap();
+                lua.load("workspace:SetAttribute('tickNumber',tickNumber)").exec().unwrap();
+                step_auto(&lua,&ctx,1./60.).unwrap();
+            }
+            assert_eq!(simulation_runs(&lua), before, "{class} welded={welded} kept a resting box awake");
             lua.load(r#"
                 if motorClass=="BodyVelocity" then motor.velocity=Vector3.xAxis*8
                 elseif motorClass=="BodyGyro" then motor.P=2000

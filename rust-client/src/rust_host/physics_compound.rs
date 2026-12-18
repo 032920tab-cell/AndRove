@@ -1623,6 +1623,8 @@ impl TerrainSweep<'_> {
 #[derive(Default)]
 pub(super) struct SleepingGroups {
     members: HashMap<Arc<str>, Box<[Arc<str>]>>,
+    // Build only when a passive mover needs a non-root membership check.
+    mounts: std::cell::OnceCell<HashSet<Arc<str>, foldhash::fast::RandomState>>,
     topology: u64,
     cursor: Option<(u64, u64)>,
 }
@@ -1687,7 +1689,19 @@ impl SleepingGroups {
     }
 
     pub(super) fn forget(&mut self, id: &str) {
-        self.members.remove(id);
+        if let Some(children) = self.members.remove(id) {
+            if let Some(mounts) = self.mounts.get_mut() {
+                for child in children.iter() {
+                    mounts.remove(child);
+                }
+            }
+        }
+    }
+
+    pub(super) fn contains_member(&self, id: &str) -> bool {
+        !self.members.is_empty() && self.mounts.get_or_init(|| {
+            self.members.values().flat_map(|ids| ids.iter().cloned()).collect()
+        }).contains(id)
     }
 
     pub(super) fn record(
@@ -1708,6 +1722,9 @@ impl SleepingGroups {
                 bounds.include(part.relative_box(body.rot).offset(body.pos));
             }
             children.push(part.id.clone());
+        }
+        if let Some(mounts) = self.mounts.get_mut() {
+            mounts.extend(children.iter().cloned());
         }
         self.members
             .insert(body.root_id.clone(), children.into_boxed_slice());
