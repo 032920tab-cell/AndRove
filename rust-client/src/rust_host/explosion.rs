@@ -237,11 +237,16 @@ fn detonate(lua: &Lua, ctx: &WorldRef, id: &str, root: &str, local: bool) -> mlu
             if distance > radius {
                 continue;
             }
-            let Ok(frame) = world::get_property(ctx, part, "CFrame").and_then(|cf| read_frame(&cf))
-            else {
-                continue;
+            // Hit notifications need only the surface distance. Only local
+            // impulses use the part center.
+            let position = if pressure > 0. {
+                let Ok(frame) = world::get_property(ctx, part, "CFrame").and_then(|cf| read_frame(&cf))
+                else { continue };
+                frame.position
+            } else {
+                center
             };
-            hits.push((part.to_owned(), distance, frame.position));
+            hits.push((part.to_owned(), distance, position));
         }
         hits
     };

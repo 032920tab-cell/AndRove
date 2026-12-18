@@ -5263,24 +5263,37 @@ fn closest_point(
 }
 
 fn nearest_part_point(ctx:&WorldRef,id:&str,p:[f64;3])->mlua::Result<[f64;3]> {
-    let class = ctx
-        .borrow()
-        .nodes
-        .get(id)
-        .map(|n| n.class_name.clone())
-        .unwrap_or_default();
     if !world::is_a(ctx, id, "BasePart") {
         return Err(err("GetClosestPointOnSurface requires a BasePart"));
     }
-    if part_class_info(&class) == PartClass::TriangleMesh {
+    let (part_class, projected) = {
+        let world = ctx.borrow();
+        let class = world.nodes.class_name(id).unwrap_or_default();
+        let kind = part_class_info(class);
+        let projected = if matches!(kind, PartClass::Primitive(_) | PartClass::Part)
+            && !world.nodes.is_materialized(id)
+        {
+            world.nodes.projected(id).and_then(|proj| {
+                read_projected_size_and_frame(&world, proj, class, world.nodes.server_owned(id).unwrap_or(true))
+            })
+        } else {
+            None
+        };
+        (kind, projected)
+    };
+    if part_class == PartClass::TriangleMesh {
         if let Some(hit) = FixedGeometry::closest_point(ctx,id,p)? {
             return Ok(hit);
         }
     }
-    let size = point(&world::get_property(ctx, id, "Size")?)?;
-    let shape = read_part_shape_fast(&ctx.borrow(), id, part_class_info(&class), ShapeMode::Strict)
+    let shape = read_part_shape_fast(&ctx.borrow(), id, part_class, ShapeMode::Strict)
         .ok_or_else(|| err("unsupported primitive Shape"))?;
-    let frame = read_frame(&world::get_property(ctx, id, "CFrame")?)?;
+    let (size, frame) = if let Some((size, pos, rot, _)) = projected {
+        (size, CFrameValue::new(pos, orthonormal_rotation(rot)))
+    } else {
+        (point(&world::get_property(ctx, id, "Size")?)?,
+         read_frame(&world::get_property(ctx, id, "CFrame")?)?)
+    };
     let d = [
         p[0] - frame.position[0],
         p[1] - frame.position[1],
@@ -8804,6 +8817,8 @@ mod spatial_broadphase_tests {
                 r#"
                 local r = workspace:Raycast(Vector3.zero, Vector3.new(100, 0, 0))
                 assert(r ~= nil and r.Instance.Name == "NearA" and math.abs(r.Distance - 7.0) < 1e-6)
+                assert(r.Instance:GetClosestPointOnSurface(Vector3.zero) == Vector3.new(7, 0, 0))
+                assert(r.Instance:GetClosestPointOnSurface(Vector3.new(8, 1, 0)) == Vector3.new(8, 1, 0))
 
                 local b = workspace:Blockcast(CFrame.identity, Vector3.new(2, 2, 2), Vector3.new(100, 0, 0))
                 assert(b ~= nil and b.Instance.Name == "NearA" and math.abs(b.Distance - 6.0) < 1e-6)
@@ -8829,6 +8844,10 @@ mod spatial_broadphase_tests {
 
         // Neither the 2,500 culled parts nor the 2 hit projected parts should
         // be permanently expanded into resident Node wrappers!
+        for i in 0..2500 {
+            let expected = [199. + (i % 50) as f64 * 10., 0., 199. + (i / 50) as f64 * 10.];
+            assert_eq!(super::nearest_part_point(&world, &format!("far_{i:04}"), [0.; 3])?, expected);
+        }
         assert_eq!(
             world.borrow().nodes.materialized_count(),
             materialized_before,
