@@ -1419,6 +1419,14 @@ fn isolated_discount_does_not_exhaust_long_walk_search() -> mlua::Result<()> {
                 assert(#path:GetWaypoints()==2)
             end
         end
+        local second=island:Clone()
+        second.Position=v(-30,15,-60)
+        second.Parent=workspace
+        for _,x in {0,480} do
+            path:ComputeAsync(v(x,0,0),v(480-x,0,0))
+            assert(path.Status==Enum.PathStatus.Success,"separate discounts hid the full-price gap")
+            assert(#path:GetWaypoints()==2)
+        end
         -- A fare above the island's price is still cheaper than walking.
         -- Its pickup lies behind the agent, outside the island's bounds.
         local function stop(x)

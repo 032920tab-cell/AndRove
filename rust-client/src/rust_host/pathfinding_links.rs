@@ -170,7 +170,44 @@ pub(super) struct Estimate {
     walk: f32,
     full_price_tail: f32,
     discount_entries: Option<Bounds>,
+    gaps: [PaidAxis; 2],
     rides: Vec<Ride>,
+}
+
+// Collapse each discounted interval to zero length. The remaining X/Z
+// distance cannot exceed the full-price travel: discounted edges move
+// nowhere in this coordinate system, and other edges only get shorter.
+#[derive(Default)]
+struct PaidAxis {
+    spans: Vec<(f64, f64)>,
+    goal: f64,
+}
+
+impl PaidAxis {
+    fn prepare(&mut self, goal: f64) {
+        self.spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        self.spans.dedup_by(|next, prior| {
+            if next.0 > prior.1 { return false; }
+            prior.1 = prior.1.max(next.1);
+            true
+        });
+        // Store each interval's collapsed position and original end.
+        let mut removed = 0.;
+        for (low, high) in &mut self.spans {
+            *low -= removed;
+            removed = *high - *low;
+        }
+        self.goal = self.project(goal);
+    }
+
+    fn project(&self, p: f64) -> f64 {
+        let index = self.spans.partition_point(|&(_, end)| end < p);
+        let mapped = if index == 0 { p } else {
+            let (flat, end) = self.spans[index - 1];
+            flat + (p - end)
+        };
+        self.spans.get(index).map_or(mapped, |&(flat, _)| mapped.min(flat))
+    }
 }
 
 struct Ride {
@@ -188,6 +225,7 @@ impl Estimate {
             walk: 1.,
             full_price_tail: 0.,
             discount_entries: None,
+            gaps: Default::default(),
             rides: Vec::new(),
         };
         // Discounted walking can beat a direct route even without links.
@@ -210,6 +248,9 @@ impl Estimate {
         };
         let mut include = |bounds: Bounds, pad: f64| {
             extend(bounds, pad + reach);
+            for (axis, i) in result.gaps.iter_mut().zip([0, 2]) {
+                axis.spans.push((bounds.low[i] - pad - reach, bounds.high[i] + pad + reach));
+            }
             let gap = |i: usize| (bounds.low[i] - finish[i])
                 .max(finish[i] - bounds.high[i]).max(0.);
             tail = tail.min((gap(0).hypot(gap(2)) - pad).max(0.));
@@ -233,6 +274,10 @@ impl Estimate {
             // Even a fare above the cheapest floor can shorten this tail.
             for link in nav.links.iter().filter(|l| l.cost < 1.) {
                 let pickup = link.stops[0].pos;
+                let arrival = link.stops[1].pos;
+                for (axis, i) in result.gaps.iter_mut().zip([0, 2]) {
+                    axis.spans.push((pickup[i].min(arrival[i]), pickup[i].max(arrival[i])));
+                }
                 extend(Bounds { low: pickup, high: pickup }, 0.);
                 tail = tail.min(f64::from(distance(link.stops[1].pos, finish)));
                 if link.both {
@@ -243,6 +288,9 @@ impl Estimate {
             }
             result.full_price_tail = tail as f32;
             result.discount_entries = Some(entries);
+            for (axis, i) in result.gaps.iter_mut().zip([0, 2]) {
+                axis.prepare(finish[i]);
+            }
         }
         let rides = &mut result.rides;
         for link in &nav.links {
@@ -296,11 +344,16 @@ impl Estimate {
         }
         // The full-price prefix and suffix are disjoint even when the
         // route uses only one discount. A route with none costs at least
-        // the direct distance. Keep this constant time per search node.
+        // the direct distance.
         if let Some(entries) = self.discount_entries {
             let gap = |i: usize| (entries.low[i] - p[i]).max(p[i] - entries.high[i]).max(0.);
             let prefix = gap(0).hypot(gap(2)) as f32;
             best = best.max(direct.min(prefix + self.full_price_tail));
+            if best < direct && self.gaps.iter().any(|axis| axis.spans.len() > 1) {
+                let [x, z] = &self.gaps;
+                let paid = (x.project(p[0]) - x.goal).hypot(z.project(p[2]) - z.goal);
+                best = best.max(direct.min(paid as f32));
+            }
         }
         best
     }
