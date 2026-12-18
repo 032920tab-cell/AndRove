@@ -2135,6 +2135,27 @@ fn thin_low_density_boards_settle_instead_of_skipping_across_the_surface() {
 }
 
 #[test]
+fn distant_raft_lift_is_independent_of_world_origin() {
+    for origin in [0., 100_000., -100_000., 1_000_000.] {
+        let (_, ctx, _) = tests::setup_world(vec![json!({
+            "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+            "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid", "origin":[origin,36.,origin], "cell_size":[4,4,4],
+                "dimensions":[63,1,63], "occupancy":vec![true;3969],
+                "material":{"$enum":{"type":"Material","value":2048}}
+            }}
+        })]);
+        let wet = geometry::terrain_voxels::water::sample(
+            &ctx, "lake", [origin,39.7,origin], [origin+252.,41.7,origin+252.], false);
+        assert!((wet.fraction - 0.15).abs() < 1e-11, "{wet:?}");
+        for axis in [0, 2] {
+            let arm = wet.center[axis] - (origin + 126.);
+            assert!(arm.abs() < 1e-9, "origin {origin}, axis {axis}: false lift arm {arm}");
+        }
+    }
+}
+
+#[test]
 fn broad_raft_resolves_one_cell_wide_drain_between_sample_columns() {
     for snapshot in [false, true] {
         let terrain = json!({

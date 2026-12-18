@@ -567,11 +567,11 @@ pub(crate) fn received_with_budget(grid:&crate::save_game::terrain::Liquid, shap
                             continue;
                         }
                         depth+=high-low;
-                        moment+=(high-low)*(low+high)*0.5;
+                        moment+=(high-low)*((low-center[1])+(high-center[1]))*0.5;
                     }
                 }
                 if depth<=0. {continue;}
-                let mid=moment/depth;
+                let mid=center[1]+moment/depth;
                 let a=[x,mid-depth*0.5,z];
                 let b=[x+span[0],mid+depth*0.5,z+span[2]];
                 add(&mut ball,&mut drum,&mut poly,a,b);
@@ -823,6 +823,9 @@ pub(crate) fn sample_bounds(
         let mut volume = 0.;
         let mut above = 0.;
         let mut contact = [0.; 2];
+        // Accumulate moments relative to the body, not the world origin.
+        // Otherwise summing many cells can turn a symmetric raft off-center.
+        let p: [f64; 3] = std::array::from_fn(|i| min[i] + size[i] * 0.5);
         // Keep box moments intact for the analytic plane cuts. Separately
         // reject water confined to empty corners of the bounding cube.
         let mut intersects = sphere.is_none();
@@ -893,7 +896,7 @@ pub(crate) fn sample_bounds(
                 }
                 let part = area * (y1 - y0);
                 volume += part;
-                let mid = [x0 + x1, y0 + y1, z0 + z1];
+                let mid = [(x0-p[0]) + (x1-p[0]), (y0-p[1]) + (y1-p[1]), (z0-p[2]) + (z1-p[2])];
                 for (m, c) in wet.center.iter_mut().zip(mid) {
                     *m += c * 0.5 * part;
                 }
@@ -911,9 +914,8 @@ pub(crate) fn sample_bounds(
         if volume > 0. {
             wet.fraction = (volume / total).min(1.);
             wet.gradient = (wet.gradient / total).max(0.);
-            wet.center = wet.center.map(|v| v / volume);
+            wet.center = std::array::from_fn(|i| p[i] + wet.center[i] / volume);
             const FULL: f64 = 1. - 1e-9;
-            let p = std::array::from_fn(|i| min[i] + size[i] * 0.5);
             let shaped = cylinder_axis.is_some() || oriented.is_some() || mesh.is_some();
             let clip_cells = || {
                 if let Some((part, center, rotation, half)) = mesh {
@@ -1291,6 +1293,7 @@ fn stratified(
     let mut depth = 0.;
     let mut slope = 0.;
     let mut center = [0.; 3];
+    let origin: [f64; 3] = std::array::from_fn(|i| min[i] + size[i] * 0.5);
     for ix in 0..N {
         for iz in 0..N {
             let x = point(0, ix);
@@ -1348,8 +1351,8 @@ fn stratified(
                     continue;
                 };
                 depth += height;
-                for (sum, value) in center.iter_mut().zip([x, mid, z]) {
-                    *sum += value * height;
+                for (i, value) in [x, mid, z].into_iter().enumerate() {
+                    center[i] += (value - origin[i]) * height;
                 }
             }
         }
@@ -1364,7 +1367,7 @@ fn stratified(
         shape_clipped: false,
         fraction: (depth * scale).min(1.),
         gradient: (slope * scale).max(0.),
-        center: center.map(|x| x / depth),
+        center: std::array::from_fn(|i| origin[i] + center[i] / depth),
         touches: true,
         submerged: false,
     }
