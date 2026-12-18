@@ -10625,6 +10625,44 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
 }
 
 #[test]
+fn spring_preload_against_a_hard_stop_sleeps_until_released() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    let joint = lua.load(r#"
+        workspace.Gravity=0
+        p=Instance.new("Part",workspace)
+        p.Anchored,p.CanCollide=true,false
+        p.Position=Vector3.new(0,50,0)
+        q=Instance.new("Part",workspace)
+        q.CanCollide=false
+        q.Position=p.Position+Vector3.xAxis*4
+        s=Instance.new("SpringConstraint",workspace)
+        s.Attachment0,s.Attachment1=Instance.new("Attachment",p),Instance.new("Attachment",q)
+        s.LimitsEnabled,s.MinLength,s.MaxLength=true,2,4
+        s.Stiffness,s.Damping,s.FreeLength=500,0,6
+        return s
+    "#).eval::<Value>().unwrap();
+    let id = world::instance_id(&joint).unwrap();
+    let awake = || mechanical_constraint_wants_wake(&ctx, &id, "SpringConstraint",
+        &read_ref(&ctx,&id,"Attachment0").unwrap(), &read_ref(&ctx,&id,"Attachment1").unwrap());
+    assert!(!awake(), "blocked by maximum");
+    lua.load("s.FreeLength=1").exec().unwrap();
+    assert!(awake(), "can retract");
+    lua.load("q.Position=p.Position+Vector3.xAxis*2").exec().unwrap();
+    assert!(!awake(), "blocked by minimum");
+    lua.load("s.MaxLength=2; s.FreeLength=6").exec().unwrap();
+    assert!(!awake(), "locked");
+    tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+    let state = ensure_state(&lua);
+    let before = state.borrow().runs;
+    tests::pump_frames(&lua, &ctx, &sched, 20, 1./60.);
+    assert_eq!(state.borrow().runs, before, "blocked spring kept stepping");
+    lua.load("assert(q.Position.X==2); s.MaxLength=5").exec().unwrap();
+    assert!(awake(), "released");
+    tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+    lua.load("assert(q.Position.X>2 and q.AssemblyLinearVelocity.X>0)").exec().unwrap();
+}
+
+#[test]
 fn gravity_starts_pendulums_slack_ropes_and_unloaded_springs() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

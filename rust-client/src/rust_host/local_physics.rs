@@ -3063,7 +3063,11 @@ fn mechanical_constraint_wants_wake(
             let limits = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
             let min_len = read_number(ctx, id, "MinLength").unwrap_or(0.0).max(0.0);
             let max_len = read_number(ctx, id, "MaxLength").unwrap_or(5.0).max(min_len);
-            (stiffness > 0.0 && max_force > 0.0 && (dist - free_len).abs() > 1.0e-3)
+            // A preloaded spring at a hard stop cannot move itself farther.
+            // Keep the real free length in the force solver for external
+            // loads, but only request a wake for reachable travel.
+            let reachable = if limits { free_len.clamp(min_len, max_len) } else { free_len };
+            (stiffness > 0.0 && max_force > 0.0 && (dist - reachable).abs() > 1.0e-3)
                 || (limits && (dist < min_len - 1.0e-3 || dist > max_len + 1.0e-3))
         }
         "RopeConstraint" => {
