@@ -2996,7 +2996,12 @@ fn balanced_spring(distance: f64, lo: f64, hi: f64, free: f64, stiffness: f64,
     if distance < lo || distance > hi { return false; }
     let tension = ((distance - free) * stiffness).clamp(-cap, cap);
     let residual = weight - tension;
+    // Iterated integration need not land on the exact equilibrium bit.
+    // Bound both relative force error and remaining travel. Never forgive
+    // a force deficit beyond the cap: that load cannot come to rest.
     residual == 0. || (distance == lo && residual < 0.) || (distance == hi && residual > 0.)
+        || (weight.abs() <= cap && stiffness > 0.
+            && residual.abs() <= (weight.abs() * 1e-9).min(stiffness * 1e-9))
 }
 
 // Remove the components of gravity supported by the distance stops and
@@ -5236,6 +5241,20 @@ fn run_simulation(
             water.settle(&mut assemblies);
         }
     }
+    let mut suspended = HashMap::new();
+    if !explicit_call && gravity > 0. {
+        for mc in &mech_constraints {
+            let Some(i) = mc.supported_body(&assemblies, gravity) else { continue };
+            let body = &mut assemblies[i];
+            if !body.movers.is_empty() || body.controller_driven { continue; }
+            let spring = matches!(mc.kind, ConstraintKind::Spring { .. });
+            // Publish a stopped load, not its last sub-threshold drift.
+            if spring && !full_gravity && !body.shifted_by_contact {
+                body.lin_vel[1] = 0.;
+            }
+            suspended.insert(i, mc.id.as_str());
+        }
+    }
     let destroy_height = read_fallen_parts_destroy_height(ctx, world_root_id);
     let mut fallen_to_destroy = Vec::<String>::new();
 
@@ -5333,13 +5352,11 @@ fn run_simulation(
     }
 
     let mut constraint_awake_asm = HashSet::<usize>::new();
-    let mut suspended = HashMap::new();
     for mc in &mech_constraints {
-        if !explicit_call && gravity > 0. {
-            if let Some(i) = mc.supported_body(&assemblies, gravity) {
-                suspended.insert(i, mc.id.as_str());
-                if matches!(mc.kind, ConstraintKind::Spring { .. }) { continue; }
-            }
+        if matches!(mc.kind, ConstraintKind::Spring { .. })
+            && mc.ep0.body().or(mc.ep1.body()).and_then(|i| suspended.get(&i)).copied() == Some(mc.id.as_str())
+        {
+            continue;
         }
         if ctx.borrow().nodes.is_live(&mc.id)
             && mechanical_constraint_wants_wake(ctx, &mc.id, &mc.class, &mc.att0_id, &mc.att1_id)

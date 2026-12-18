@@ -10894,7 +10894,40 @@ fn vertical_winch_sleeps_at_target_and_wakes_for_added_weight() {
 }
 
 #[test]
+fn damped_spring_settles_from_motion_and_wakes_for_gravity_change() {
+    for gravity in [60., 61.] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(format!(r#"
+            workspace.Gravity={gravity}
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            p.Position=Vector3.new(0,50,0)
+            q=Instance.new("Part",workspace)
+            q.CanCollide,q.Size=false,Vector3.one*2
+            q.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            q.Position=Vector3.new(0,47,0)
+            s=Instance.new("SpringConstraint",workspace)
+            s.Attachment0,s.Attachment1=Instance.new("Attachment",p),Instance.new("Attachment",q)
+            s.Stiffness,s.Damping,s.FreeLength=480,120,3
+        "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 240, 1./60.);
+        let (y, speed): (f64, f64) = lua.load("return q.Position.Y,q.AssemblyLinearVelocity.Y").eval().unwrap();
+        let expected = 47. - gravity / 60.;
+        assert!((y-expected).abs() < 1e-4 && speed.abs() < 1e-4, "y={y} speed={speed}");
+        let state = ensure_state(&lua);
+        let runs = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        assert_eq!(state.borrow().runs, runs, "gravity={gravity} y={y} speed={speed}");
+        assert_eq!(speed, 0.);
+        lua.load("workspace.Gravity+=1").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(q.AssemblyLinearVelocity.Y<0)").exec().unwrap();
+    }
+}
+
+#[test]
 fn springs_sleep_under_weight_and_wake_when_balance_changes() {
+    assert!(!balanced_spring(4., 0., f64::INFINITY, 1., 480., 480. - 1e-8, 480.));
     for (free, limited, cap) in [(3, false, 600), (3, true, 600), (5, true, 600), (1, false, 480)] {
         for reverse in [false, true] {
             let (lua, ctx, sched) = tests::setup_world(Vec::new());
