@@ -2156,6 +2156,32 @@ fn distant_raft_lift_is_independent_of_world_origin() {
 }
 
 #[test]
+fn wide_scripted_pool_keeps_shores_and_refreshes_after_edits() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+        "server_owned":true, "properties":{"CanCollide":true}
+    })]);
+    lua.load(format!("{SETUP}\nt:FillBlock(cf(192,38,192),v(384,4,384),Enum.Material.Water)"))
+        .exec().unwrap();
+    let check = |dry: f64| {
+        for _ in 0..2 {
+            let wet = geometry::terrain_voxels::water::sample(
+                &ctx, "lake", [-4.,39.,0.], [380.,41.,384.], false);
+            let fraction = (384. - dry) / 768.;
+            assert!((wet.fraction - fraction).abs() < 1e-10, "dry {dry}: {wet:?}");
+            assert!((wet.gradient - fraction).abs() < 1e-10);
+            assert!((wet.center[0] - (188. + dry * 0.5)).abs() < 1e-9);
+        }
+    };
+    check(4.);
+    for (material, dry) in [("Rock", 8.), ("Water", 4.), ("Air", 8.), ("Water", 4.)] {
+        lua.load(format!("{SETUP}\nt:FillBlock(cf(2,38,192),v(4,4,384),Enum.Material.{material})"))
+            .exec().unwrap();
+        check(dry);
+    }
+}
+
+#[test]
 fn wide_raft_keeps_narrow_snapshot_shore_and_local_edits() {
     for pitch in [4, 3] {
         let n = 384 / pitch;

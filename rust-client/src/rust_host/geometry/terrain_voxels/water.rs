@@ -1,5 +1,5 @@
 //! Read sparse edits and snapshot cells in-place. Water is not a solid contact.
-//! Keep just two counters per terrain, not another map of voxel positions.
+//! Large scripted pools lazily cache merged water slabs, not a second voxel map.
 use super::*;
 mod sphere;
 mod box_cut;
@@ -99,15 +99,18 @@ impl Brush {
 pub(super) struct Counts {
     liquid: u32,
     pure: u32,
+    slabs: std::cell::OnceCell<Option<Box<[box_cut::Slab]>>>,
 }
 
 impl Counts {
     pub(super) fn add(&mut self, v: Voxel) {
+        if layer(v).is_some() { self.slabs.take(); }
         self.liquid += u32::from(v.material == MATERIAL_WATER || v.liquid != 0);
         self.pure += u32::from(v.material == MATERIAL_WATER);
     }
 
     pub(super) fn remove(&mut self, v: Voxel) {
+        if layer(v).is_some() { self.slabs.take(); }
         self.liquid -= u32::from(v.material == MATERIAL_WATER || v.liquid != 0);
         self.pure -= u32::from(v.material == MATERIAL_WATER);
     }
@@ -423,6 +426,29 @@ pub(super) fn layer(voxel: Voxel) -> Option<(f64, f64)> {
     };
     let unit = CELL_SIZE / 255.;
     (amount != 0).then_some((f64::from(base) * unit, f64::from(base + amount) * unit))
+}
+
+// Walk each equal-height Z run once, from its first cell. Bound both
+// scratch space and the retained result; memoize fragmented grids too.
+fn local_slabs(grid: &TerrainGrid) -> Option<&[box_cut::Slab]> {
+    grid.water.slabs.get_or_init(|| {
+        let mut runs = Vec::new();
+        for (&[x, y, z], &voxel) in &grid.cells {
+            let Some((base, top)) = layer(voxel) else { continue };
+            let same = |k| grid.cells.get(&[x, y, k]).copied().and_then(layer) == Some((base, top));
+            if z.checked_sub(1).is_some_and(same) { continue; }
+            if runs.len() == 8192 { return None; }
+            let mut end = z;
+            while let Some(next) = end.checked_add(1).filter(|&k| same(k)) {
+                end = next;
+            }
+            let [a, b, c] = [x, y, z].map(|v| f64::from(v) * CELL_SIZE);
+            runs.push(([a, b + base, c],
+                [a + CELL_SIZE, b + top, (f64::from(end) + 1.) * CELL_SIZE], 1.));
+        }
+        box_cut::merge_slabs(&mut runs, 1);
+        (runs.len() <= 512).then(|| runs.into_boxed_slice())
+    }).as_deref()
 }
 
 // The sensor includes a touching face and needs a whole voxel above the
@@ -768,7 +794,12 @@ pub(crate) fn sample_bounds(
         let simple_box = sphere.is_none() && cylinder_axis.is_none()
             && oriented.is_none() && mesh.is_none() && omega.is_none();
         let direct_limit = if simple_box { 4096 } else { 512 };
-        if (mesh.is_some() || (!sensor && cost > direct_limit))
+        let local = if !sensor && lake.is_none() && tanks.is_empty() && cost > 4096 {
+            grid.and_then(local_slabs)
+        } else { None };
+        if let Some(slabs) = local {
+            cost = slabs.len() as u64;
+        } else if (mesh.is_some() || (!sensor && cost > direct_limit))
             && (sensor || cost > 512)
             && (2..=limit).contains(&cost)
             && tanks.is_empty()
@@ -808,8 +839,10 @@ pub(crate) fn sample_bounds(
             }
         }
         let visit = |add: &mut dyn FnMut([f64;3],[f64;3],f64)| {
-            if let Some(slabs) = &compact {
-                for &(a,b,sign) in slabs { add(a,b,sign); }
+            if let Some(slabs) = local.or(compact.as_deref()) {
+                for &(a,b,sign) in slabs {
+                    if (0..3).all(|i| b[i] >= low[i] && a[i] <= high[i]) { add(a,b,sign); }
+                }
             } else {
                 raw_visit(add);
             }
