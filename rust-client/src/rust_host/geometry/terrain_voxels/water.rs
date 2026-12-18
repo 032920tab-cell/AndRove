@@ -794,12 +794,15 @@ pub(crate) fn sample_bounds(
         let simple_box = sphere.is_none() && cylinder_axis.is_none()
             && oriented.is_none() && mesh.is_none() && omega.is_none();
         let direct_limit = if simple_box { 4096 } else { 512 };
-        let local = if !sensor && lake.is_none() && tanks.is_empty() && cost > 4096 {
+        // Shape sensors also need the compact view: a dry bounding-box
+        // corner says nothing about coverage of the actual silhouette.
+        let needs_shape = !sensor || !simple_box;
+        let local = if needs_shape && lake.is_none() && tanks.is_empty() && cost > 4096 {
             grid.and_then(local_slabs)
         } else { None };
         if let Some(slabs) = local {
             cost = slabs.len() as u64;
-        } else if (mesh.is_some() || (!sensor && cost > direct_limit))
+        } else if (mesh.is_some() || (needs_shape && cost > direct_limit))
             && (sensor || cost > 512)
             && (2..=limit).contains(&cost)
             && tanks.is_empty()

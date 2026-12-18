@@ -1203,6 +1203,48 @@ fn overhead_coverage_follows_rotated_polyhedron_footprints() {
 }
 
 #[test]
+fn large_round_sensor_checks_actual_rim_across_dense_water() {
+    for snapshot in [false, true] {
+        let (lua, _, _) = tests::setup_world(vec![json!({
+            "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+            "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid", "origin":[-48,8,-48], "cell_size":[4,4,4],
+                "dimensions":[24,25,24], "occupancy":vec![true;14400],
+                "material":{"$enum":{"type":"Material","value":2048}}
+            }}
+        })]);
+        if !snapshot {
+            lua.load(format!("{SETUP}\nt:Clear(); t:FillBlock(cf(0,58,0),v(96,100,96),Enum.Material.Water)"))
+                .exec().unwrap();
+        }
+        lua.load(format!("{SETUP}\n{}", r#"
+            local p,s=part(0,56,1)
+            p.Anchored=true
+            p.Size=v(96,96,96)
+            local function cell(x,y,z,mat)
+                t:FillBlock(cf(x,y,z),v(4,4,4),mat)
+            end
+            for _,shape in {Enum.PartType.Ball,Enum.PartType.Cylinder} do
+                p.Shape=shape
+                p.CFrame=cf(0,56,0)*CFrame.Angles(0,0,math.pi/2)
+                cell(46,58,46,Enum.Material.Rock)
+                cell(46,106,46,Enum.Material.Rock)
+                assert(s.FullySubmerged,"dry corner outside circular footprint")
+                cell(46,106,2,Enum.Material.Rock)
+                assert(not s.FullySubmerged,"overhead gap above rim")
+                cell(46,106,2,Enum.Material.Water)
+                assert(s.FullySubmerged,"overhead repaired")
+                cell(46,58,2,Enum.Material.Rock)
+                assert(not s.FullySubmerged,"gap inside rim")
+                cell(46,58,2,Enum.Material.Water)
+            end
+            p.Shape=Enum.PartType.Block
+            assert(not s.FullySubmerged,"dry corner inside box")
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn round_submersion_ignores_dry_corners_but_requires_water_over_the_rim() {
     run(r#"
         fill()
