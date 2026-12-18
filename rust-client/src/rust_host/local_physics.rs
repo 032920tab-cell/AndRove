@@ -2245,14 +2245,13 @@ fn harvest_activity(
                     ids.into_iter().any(|id| pins.mobile.contains(id))));
         if linked { state.active_roots.insert(part.to_string()); }
     }
-    // A new weight changes even a motionless joint's reaction. Resample
-    // only previously measured supports, not every passive snapshot part.
-    if !state.loads.is_empty() && !pins.held.is_empty() {
+    // A new weight changes even a motionless joint's reaction.
+    if !pins.held.is_empty() {
         let gravity = read_gravity(ctx, workspace_id);
         let w = ctx.borrow();
         let rewired = topology_rev != state.idle_topology_revision;
         let mut edited = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
-        let journal = state.sleep_cursor.is_some_and(|cursor| {
+        let journal = !state.loads.is_empty() && state.sleep_cursor.is_some_and(|cursor| {
             w.nodes.physics_changes_since(cursor, |id, _| {
                 if !edited.contains(id) && w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")) {
                     if let Some(id) = w.nodes.shared_id(id) { edited.insert(id); }
@@ -2267,8 +2266,14 @@ fn harvest_activity(
                 graph.connected_into(id, &mut members, &mut scratch).is_ok())));
         for (joint, part) in &pins.held {
             if excluded_root == Some(part.as_ref()) { continue; }
-            let Some(reading) = state.loads.get(joint).filter(|r| r.root.as_ref() == workspace_id)
-                else { continue };
+            let Some(reading) = state.loads.get(joint).filter(|r| r.root.as_ref() == workspace_id) else {
+                // A balanced local support has no velocity to wake it.
+                // Measure its first reaction when gravity starts acting.
+                if gravity > 0. && w.nodes.class_name(joint).is_some_and(|class| !legacy_axis(class)) {
+                    state.active_roots.insert(part.to_string());
+                }
+                continue;
+            };
             let changed = |id: &Arc<str>| !known || edited.contains(id) || members.contains(id.as_ref());
             let mass_changed = || {
                 if !rewired && !changed(part) { return false; }
@@ -5331,10 +5336,12 @@ fn run_simulation(
             if !body.movers.is_empty() || body.controller_driven { continue; }
             let spring = matches!(mc.kind, ConstraintKind::Spring { .. });
             // Publish a stopped load, not its last sub-threshold drift.
-            if spring && !full_gravity && !body.shifted_by_contact {
-                if gravity == 0. {
+            if !full_gravity && !body.shifted_by_contact {
+                if spring && gravity == 0. {
                     body.lin_vel = [0.; 3];
-                } else {
+                } else if spring || (gravity > 0. && body.lin_vel[1].abs() <= 1e-12
+                    && matches!(mc.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { .. }))
+                {
                     body.lin_vel[1] = 0.;
                 }
             }

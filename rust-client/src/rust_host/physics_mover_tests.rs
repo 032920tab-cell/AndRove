@@ -10768,10 +10768,12 @@ fn stationary_rope_reacts_to_anchor_lever_changes_in_both_orders() {
                 assert(math.abs(rope:GetDebugAppliedForce(side).Y+480)<.01)
                 assert(q.Position.Y==46)
             end
-            workspace:StepPhysics(1/60)
-            check(0)
+            workspace.Gravity=0
         "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(rope:GetDebugAppliedForce(side).Magnitude==0); workspace.Gravity=60").exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+        lua.load("check(0)").exec().unwrap();
         for offset in [2, -1, 0] {
             lua.load(format!(r#"
                 a.Position=Vector3.new({offset},0,0)
@@ -10817,15 +10819,19 @@ fn sleeping_support_keeps_its_last_load_during_unrelated_automatic_steps() {
             else
                 j.Length=4
             end
-            workspace:StepPhysics(1/60)
             function check(force)
                 local observed=j:GetDebugAppliedForce(1)
                 assert(math.abs(observed.Y-force)<.01, tostring(observed).." expected "..force)
                 assert((observed+j:GetDebugAppliedForce(0)).Magnitude<.01)
             end
-            check(480)
+            check(0)
         "#)).exec().unwrap();
-        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load("check(480)").exec().unwrap();
+        let state = ensure_state(&lua);
+        let runs = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        assert_eq!(state.borrow().runs, runs, "{class} repeated initial solve");
         lua.load(r#"
             check(480)
             other=Instance.new("Part",workspace)
@@ -10905,8 +10911,9 @@ fn vertical_distance_supports_sleep_then_release_under_gravity() {
             assert!(lua.load("return q.Position.Y < 46 and q.AssemblyLinearVelocity.Y < 0")
                 .eval::<bool>().unwrap(), "{class} {initial} stayed frozen after {release}");
             if release.contains("replacement") {
-                lua.load("assert(other.Position.Y == 46 and other.AssemblyLinearVelocity.Y == 0)")
-                    .exec().unwrap();
+                let (height, speed): (f64, f64) = lua.load("return other.Position.Y, other.AssemblyLinearVelocity.Y")
+                    .eval().unwrap();
+                assert!(height == 46. && speed == 0., "{class} height={height} speed={speed}");
             }
         }
     }
@@ -11165,7 +11172,9 @@ fn springs_sleep_under_weight_and_wake_when_balance_changes() {
             "#).exec().unwrap();
             tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
             assert!(state.borrow().runs > runs);
-            assert!(state.borrow().sleeping.is_empty(), "unrelated motion stepped a balanced load");
+            assert_eq!(state.borrow().sleeping.len(), 1, "balanced load lost its sleep record");
+            let side = if reverse { 0 } else { 1 };
+            lua.load(format!("assert(math.abs(s:GetDebugAppliedForce({side}).Y-480)<.01)")).exec().unwrap();
             lua.load("assert(q.Position.Y==46); s.LimitsEnabled=false; s.MaxForce=200").exec().unwrap();
             tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
             lua.load("assert(q.Position.Y<46 and q.AssemblyLinearVelocity.Y<0)").exec().unwrap();
