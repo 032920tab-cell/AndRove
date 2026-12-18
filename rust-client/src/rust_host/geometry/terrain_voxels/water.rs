@@ -112,14 +112,32 @@ pub(super) struct Counts {
 }
 
 impl Counts {
-    pub(super) fn add(&mut self, v: Voxel) {
-        if layer(v).is_some() { self.slabs.take(); self.disks.get_mut().clear(); }
+    pub(super) fn change(&mut self, cell: [i32; 3], old: Option<Voxel>, new: Option<Voxel>) {
+        if old == new { return; }
+        if let Some(v) = old { self.remove(v); }
+        if let Some(v) = new { self.add(v); }
+        if old.and_then(layer) == new.and_then(layer) { return; }
+        self.slabs.take();
+        let disks = self.disks.get_mut();
+        if disks.is_empty() { return; }
+        // Test the entire edited cell, including any previously wet
+        // portion, against each cached footprint and its overhead.
+        let [x,y,z] = cell.map(|n| f64::from(n) * CELL_SIZE);
+        disks.retain(|region| {
+            if y > region.top || y + CELL_SIZE < region.bottom { return true; }
+            let distance = |a: f64, c: f64| (a-c).max(c-(a+CELL_SIZE)).max(0.);
+            let dx = distance(x, region.center[0]);
+            let dz = distance(z, region.center[1]);
+            dx*dx + dz*dz > region.radius*region.radius
+        });
+    }
+
+    fn add(&mut self, v: Voxel) {
         self.liquid += u32::from(v.material == MATERIAL_WATER || v.liquid != 0);
         self.pure += u32::from(v.material == MATERIAL_WATER);
     }
 
-    pub(super) fn remove(&mut self, v: Voxel) {
-        if layer(v).is_some() { self.slabs.take(); self.disks.get_mut().clear(); }
+    fn remove(&mut self, v: Voxel) {
         self.liquid -= u32::from(v.material == MATERIAL_WATER || v.liquid != 0);
         self.pure -= u32::from(v.material == MATERIAL_WATER);
     }
@@ -526,6 +544,31 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
         center, radius: radius + margin, bottom: bottom - margin, top: top + margin, slabs: slabs.clone(),
     });
     slabs
+}
+
+#[test]
+fn water_edits_only_retire_intersecting_cached_regions() {
+    use std::rc::Rc;
+    let mut grid = TerrainGrid::default();
+    for x in [-32, 0, 32] {
+        grid.set_voxel([x, 1, 0], MATERIAL_WATER, 255).unwrap();
+    }
+    let sample = |g: &TerrainGrid, x: f64| disk_slabs(g, [x-44.,0.,-44.], [x+44.,32.,44.]).unwrap();
+    let centers = [-128., 0., 128.];
+    let initial = centers.map(|x| sample(&grid,x));
+    grid.set_voxel([0, 1, 0], MATERIAL_WATER, 128).unwrap();
+    for (i, x) in centers.iter().enumerate() {
+        let current = sample(&grid, *x);
+        assert_eq!(Rc::ptr_eq(&initial[i], &current), i != 1, "region {i}");
+    }
+    let middle = sample(&grid, 0.);
+    grid.set_voxel([0, 1, 0], MATERIAL_WATER, 128).unwrap();
+    grid.set_voxel([0, 11, 0], MATERIAL_WATER, 255).unwrap();
+    grid.set_voxel([10, 1, 10], MATERIAL_WATER, 255).unwrap();
+    assert!(Rc::ptr_eq(&middle, &sample(&grid, 0.)));
+    // The cached margin and overhead are part of the coverage guarantee.
+    grid.set_voxel([11, 8, 0], MATERIAL_WATER, 255).unwrap();
+    assert!(!Rc::ptr_eq(&middle, &sample(&grid, 0.)));
 }
 
 #[test]

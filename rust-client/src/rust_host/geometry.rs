@@ -6489,7 +6489,7 @@ pub(crate) mod terrain_voxels {
             }
             if voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
                 if let Some(old) = self.cells.remove(&cell) {
-                    self.water.remove(old);
+                    self.water.change(cell, Some(old), None);
                     if self.cells.is_empty() {
                         self.bounds_min = [0; 3];
                         self.bounds_max = [0; 3];
@@ -6504,15 +6504,14 @@ pub(crate) mod terrain_voxels {
             }
             let was_empty = self.cells.is_empty();
             if let Some(existing) = self.cells.get_mut(&cell) {
-                self.water.remove(*existing);
-                self.water.add(voxel);
+                self.water.change(cell, Some(*existing), Some(voxel));
                 *existing = voxel;
                 return Ok(());
             }
             if self.cells.len() >= MAX_TERRAIN_CELLS {
                 return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
             }
-            self.water.add(voxel);
+            self.water.change(cell, None, Some(voxel));
             self.cells.insert(cell, voxel);
             if was_empty {
                 self.bounds_min = cell;
@@ -8160,14 +8159,13 @@ pub(crate) mod terrain_voxels {
         let volume = (0..3).map(|i| (c_max_excl[i] - c_min[i]) as usize).product::<usize>();
         mutate_grid(ctx, id, false, |grid| {
             grid.edited = Some([c_min, c_max_excl.map(|v| v - 1)]);
-            let replace = |voxel: &mut Voxel, water: &mut water::Counts| {
+            let replace = |cell, voxel: &mut Voxel, water: &mut water::Counts| {
                 let Some(next) = transform(*voxel) else { return true };
-                water.remove(*voxel);
+                water.change(cell, Some(*voxel), (next.occupancy != 0).then_some(next));
                 if next.occupancy == 0 {
                     return false;
                 }
                 *voxel = next;
-                water.add(next);
                 true
             };
             if volume <= grid.len() {
@@ -8176,7 +8174,7 @@ pub(crate) mod terrain_voxels {
                         for z in c_min[2]..c_max_excl[2] {
                             let pos = [x, y, z];
                             if let Some(v) = grid.cells.get_mut(&pos) {
-                                if !replace(v, &mut grid.water) {
+                                if !replace(pos, v, &mut grid.water) {
                                     grid.cells.remove(&pos);
                                     grid.bounds_dirty = true;
                                 }
@@ -8188,7 +8186,7 @@ pub(crate) mod terrain_voxels {
                 let before = grid.len();
                 grid.cells.retain(|cell, v| {
                     (0..3).any(|i| cell[i] < c_min[i] || cell[i] >= c_max_excl[i])
-                        || replace(v, &mut grid.water)
+                        || replace(*cell, v, &mut grid.water)
                 });
                 grid.bounds_dirty |= grid.len() != before;
             }
