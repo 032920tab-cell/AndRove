@@ -102,6 +102,36 @@ fn pump(lua: &Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn legacy_sound_loudness_tracks_real_audio_and_releases_samples() {
+    let (lua, ctx, _) = setup();
+    lua.load(r#"
+        sound=Instance.new("Sound",audio)
+        sound.SoundId="rbxassetid://1500"
+        assert(sound.PlaybackLoudness==0)
+        sound:Play()
+        sound.TimePosition=.25
+    "#).exec().unwrap();
+    let baseline = super::super::sound_bytes(&lua);
+    let mut level = 0.;
+    for _ in 0..300 {
+        level = lua.load("return sound.PlaybackLoudness").eval::<f64>().unwrap();
+        if level > 0. { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!((352.0..355.0).contains(&level), "half-scale sine: {level}");
+    lua.load(r#"
+        sound:Pause()
+        assert(sound.PlaybackLoudness==0)
+        sound:Resume()
+        assert(sound.PlaybackLoudness>350)
+        sound:Stop()
+        assert(sound.PlaybackLoudness==0)
+    "#).exec().unwrap();
+    super::super::step(&lua, &ctx, 0.).unwrap();
+    assert!(super::super::sound_bytes(&lua) <= baseline);
+}
+
+#[test]
 fn luau_transport_regions_cancel_and_asset_replacement() {
     let (lua, ctx, s) = setup();
     lua.load(

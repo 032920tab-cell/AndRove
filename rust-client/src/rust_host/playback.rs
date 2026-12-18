@@ -246,6 +246,7 @@ pub(super) fn sound_bytes(lua: &Lua) -> usize {
         bytes += store.sounds.capacity() * std::mem::size_of::<SoundState>();
         for sound in &store.sounds {
             bytes += sound.id.capacity() + sound.asset.capacity()
+                + sound.meter.as_deref().map_or(0, modern_audio::SoundMeter::bytes)
                 + sound.regions.as_deref().map_or(0, std::mem::size_of_val);
         }
     }
@@ -1274,6 +1275,7 @@ impl SoundRegions {
 
 impl SoundState {
     fn replace_asset(&mut self, asset: String) {
+        self.meter = None;
         self.asset = asset;
         self.position = 0.;
         self.requested_position = 0.;
@@ -1302,6 +1304,7 @@ enum PendingSoundStart {
 }
 
 struct SoundState {
+    meter: Option<Box<modern_audio::SoundMeter>>,
     regions: Option<Box<SoundRegions>>,
     world_key: usize,
     world: std::rc::Weak<RefCell<world::World>>,
@@ -1567,6 +1570,7 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
     store.sounds.push(SoundState {
+        meter: None,
         regions: (world::get_property(ctx, id, "PlaybackRegionsEnabled").ok() == Some(json!(true)))
             .then(|| SoundRegions::read(ctx, id)),
         world_key: wk,
@@ -2082,6 +2086,7 @@ fn sound_action(
             }
             _ => {
                 sound.playing = false;
+                sound.meter = None;
                 sound.position = 0.;
                 sound.requested_position = 0.;
                 sound.loops = 0;
@@ -2158,6 +2163,7 @@ fn sound_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<
                 "IsPlaying" | "Playing" | "isPlaying" => Ok(Some(Value::Boolean(playing))),
                 "IsPaused" => Ok(Some(Value::Boolean(!playing))),
                 "TimeLength" => Ok(Some(Value::Number(duration.unwrap_or(0.)))),
+                "PlaybackLoudness" => Ok(Some(Value::Number(0.))),
                 "TimePosition" => {
                     let pos = world::get_property(ctx, id, "TimePosition")
                         .ok()
@@ -2201,7 +2207,14 @@ fn sound_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<
         None => sound_state(lua, ctx, id)?,
     };
     let _ = sound_load(lua, ctx, id, index)?;
-    let store = ensure_store(lua);
+    let mut store = ensure_store(lua);
+    if key == "PlaybackLoudness" {
+        let s = &mut store.sounds[index];
+        let level = if s.playing && s.speed > 0. && ctx.borrow().nodes.is_live(id) {
+            s.meter.get_or_insert_with(Default::default).read(lua, &s.asset, s.position)
+        } else { 0. };
+        return Ok(Some(Value::Number(level)));
+    }
     let s = &store.sounds[index];
     match key {
         "SoundId" => Ok(Some(Value::String(lua.create_string(&s.asset)?))),
@@ -2231,6 +2244,7 @@ sound_getter_adapter!(get_sound_time_length, "TimeLength");
 sound_getter_adapter!(get_sound_time_position, "TimePosition");
 sound_getter_adapter!(get_sound_speed, "PlaybackSpeed");
 sound_getter_adapter!(get_sound_volume, "Volume");
+sound_getter_adapter!(get_sound_loudness, "PlaybackLoudness");
 sound_getter_adapter!(get_sound_looped, "Looped");
 sound_getter_adapter!(get_sound_is_paused, "IsPaused");
 sound_getter_adapter!(get_sound_is_playing_legacy, "isPlaying");
@@ -3996,6 +4010,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("TimePosition", get_sound_time_position),
         ("PlaybackSpeed", get_sound_speed),
         ("Volume", get_sound_volume),
+        ("PlaybackLoudness", get_sound_loudness),
         ("Looped", get_sound_looped),
         ("IsPaused", get_sound_is_paused),
         ("isPlaying", get_sound_is_playing_legacy),
@@ -4259,6 +4274,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 sound.position = 0.;
                 sound.requested_position = 0.;
                 sound.playing = false;
+                sound.meter = None;
                 sound_events.push((
                     sound.id.clone(),
                     "Ended",
@@ -4292,6 +4308,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                     sound.position = 0.;
                     sound.requested_position = 0.;
                     sound.playing = false;
+                    sound.meter = None;
                     sound_events.push((
                         sound.id.clone(),
                         "Ended",

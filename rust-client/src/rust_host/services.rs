@@ -5874,7 +5874,7 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
 
 pub(super) fn is_game_preference(key: &str) -> bool {
     matches!(key, "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity"
-        | "SavedQualityLevel" | "Fullscreen")
+        | "SavedQualityLevel" | "Fullscreen" | "MasterVolume")
 }
 
 /// Script writes take priority over host preferences, which take priority
@@ -5885,6 +5885,8 @@ pub(super) fn game_preference(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) ->
     let raw = super::client_data::keyed_record(lua, ctx, "clientSettings", key);
     let preference = raw.and_then(|v| match key {
         "CameraYInverted" | "Fullscreen" => v.as_bool().map(Json::Bool),
+        "MasterVolume" => v.as_f64().filter(|n| (0.0..=1.0).contains(n))
+            .map(|n| json!(n as f32 as f64)),
         "MouseSensitivity" | "GamepadCameraSensitivity" => v.as_f64()
             .filter(|n| *n >= 0. && *n <= if key == "MouseSensitivity" { 4. } else { f32::MAX as f64 })
             .map(|n| json!(n as f32 as f64)),

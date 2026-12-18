@@ -3297,6 +3297,30 @@ fn fullscreen_changes_reach_event_only_listeners_and_follow_host_state() {
 }
 
 #[test]
+fn master_volume_follows_host_until_overridden() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    run(&mut vm,r#"
+        gs=UserSettings().GameSettings
+        assert(gs.MasterVolume==1)
+        changes=0
+        gs:GetPropertyChangedSignal("MasterVolume"):Connect(function() changes+=1 end)
+    "#);
+    for volume in [0.25, 0.25, 2.0, 0.5] {
+        vm.patch_client_data(json!({"clientSettings":{"MasterVolume":volume}})).unwrap();
+    }
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs.MasterVolume==.5 and changes==3,tostring(gs.MasterVolume)..":"..changes)
+        gs.MasterVolume=.5
+    "#);
+    vm.patch_client_data(json!({"clientSettings":{"MasterVolume":0}})).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs.MasterVolume==.5 and changes==3)
+    "#);
+}
+
+#[test]
 fn camera_and_graphics_preferences_follow_effective_host_changes() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     run(&mut vm,r#"

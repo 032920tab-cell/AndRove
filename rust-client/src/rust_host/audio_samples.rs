@@ -72,6 +72,13 @@ impl Pcm {
     pub(super) fn frames(&self) -> usize {
         self.samples.len() / self.layout.count_ones() as usize
     }
+    // Average channel energy, not amplitude: opposite-phase stereo isn't silent.
+    pub(super) fn loudness(&self, end: usize) -> f64 {
+        let width = self.layout.count_ones() as usize;
+        let window = &self.samples[end.saturating_sub(1024) * width..end * width];
+        let energy: i64 = window.iter().map(|&x| i64::from(x).pow(2)).sum();
+        (energy as f64 / window.len() as f64).sqrt() * (1000. / 32768.)
+    }
     pub(super) fn channel(&self, pin: Option<&str>) -> Option<usize> {
         use symphonia::core::audio::Channels as C;
         if self.layout.count_ones() == 1 {

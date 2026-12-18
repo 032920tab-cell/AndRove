@@ -89,6 +89,7 @@ fn observed_properties(
         ("UserGameSettings", "GamepadCameraSensitivity", "property:GamepadCameraSensitivity", settings),
         ("UserGameSettings", "SavedQualityLevel", "property:SavedQualityLevel", settings),
         ("UserGameSettings", "Fullscreen", "property:Fullscreen", settings),
+        ("UserGameSettings", "MasterVolume", "property:MasterVolume", settings),
     ];
     let mut names: Vec<_> = fields.iter().filter(|f| f.3).map(|f| f.2).collect();
     if names.is_empty() {
@@ -475,7 +476,7 @@ pub trait Provider: 'static {
     /// `clientSettings.CorescriptLocalizations` lists world node IDs of
     /// public core LocalizationTables in lookup order (at most 4096).
     /// The same topic accepts Fullscreen and CameraYInverted (bool), MouseSensitivity
-    /// and GamepadCameraSensitivity (numbers), and SavedQualityLevel
+    /// and GamepadCameraSensitivity (numbers), MasterVolume (0–1), and SavedQualityLevel
     /// (SavedQualitySetting code, 0 for automatic). Local edits win.
     /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
     /// return ordered online friend IDs or presence records with VisitorId.

@@ -29,6 +29,50 @@ pub(super) use recording::record;
 #[path = "modern_audio_tests.rs"]
 mod tests;
 const RATE: f64 = 48000.;
+// Legacy Sound only needs source levels when a script reads its meter.
+// Keep decoding off the VM thread and share the AudioPlayer memory budget.
+#[derive(Default)]
+pub(super) struct SoundMeter {
+    pending: Option<Receiver<Option<audio_samples::Loaded>>>,
+    pcm: Option<audio_samples::Pcm>,
+    failed: bool,
+    last: Option<(usize, f64)>,
+}
+
+impl SoundMeter {
+    pub(super) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.pcm.as_ref().map_or(0, |p| p.samples.capacity() * 2)
+    }
+
+    pub(super) fn read(&mut self, lua: &Lua, uri: &str, time: f64) -> f64 {
+        if self.failed { return 0.; }
+        if self.pcm.is_none() && self.pending.is_none() {
+            match audio_samples::load(lua, uri, true) {
+                Ok(rx) => self.pending = Some(rx),
+                Err(audio_samples::LoadError::Busy) => return 0.,
+                Err(audio_samples::LoadError::Unavailable) => self.failed = true,
+            }
+        }
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return 0.,
+                Ok(Some(loaded)) => self.pcm = loaded.pcm,
+                _ => {}
+            }
+            self.pending = None;
+            self.failed = self.pcm.is_none();
+        }
+        let Some(pcm) = &self.pcm else { return 0. };
+        let end = (time * pcm.rate as f64) as usize;
+        if end == 0 || end > pcm.frames() { return 0.; }
+        if let Some((frame, level)) = self.last {
+            if frame == end { return level; }
+        }
+        let level = pcm.loudness(end);
+        self.last = Some((end, level));
+        level
+    }
+}
 const PLAYER: &str = "AudioPlayer";
 const ANALYZER: &str = "AudioAnalyzer";
 
