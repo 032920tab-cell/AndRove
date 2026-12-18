@@ -13447,6 +13447,45 @@ mod tests {
     }
 
     #[test]
+    fn touch_interest_is_shared_by_listeners_and_recreated_after_disable() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            p = Instance.new("Part",workspace)
+            local decoy = Instance.new("Folder",p)
+            decoy.Name = "TouchInterest"
+            local saved = p.TouchEnded
+            assert(not p:FindFirstChildOfClass("TouchTransmitter"))
+            added, removed = 0, 0
+            p.ChildAdded:Connect(function(child)
+                assert(child.Name == "TouchInterest")
+                added += 1
+            end)
+            p.ChildRemoved:Connect(function(child)
+                assert(child:IsA("TouchTransmitter"))
+                removed += 1
+            end)
+            local ending = saved:Once(function() end)
+            local first = p:FindFirstChildOfClass("TouchTransmitter")
+            assert(first and first.Name == "TouchInterest", "missing touch interest")
+            local begin = p.Touched:Connect(function() end)
+            assert(#p:GetChildren() == 2)
+            ending:Disconnect()
+            assert(first.Parent == p)
+            p.CanTouch = false
+            assert(first.Parent == nil and not begin.Connected and decoy.Parent == p)
+            assert(not pcall(function() saved:Connect(function() end) end))
+            assert(#p:GetChildren() == 1)
+            p.CanTouch = true
+            assert(#p:GetChildren() == 1)
+            p.Touched:Connect(function() end)
+            local second = p:FindFirstChildOfClass("TouchTransmitter")
+            assert(second and second ~= first and #p:GetChildren() == 2)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load("assert(added == 2 and removed == 1)").exec().unwrap();
+    }
+
+    #[test]
     fn disabling_touch_disconnects_only_that_part_and_resets_overlap() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         lua.load(r#"

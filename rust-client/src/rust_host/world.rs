@@ -6557,6 +6557,13 @@ pub(crate) fn emit_property_changed_value(
     {
         super::frame_phases::local_physics::disable_touches(lua, ctx, id);
         super::signals::disable_touches(lua, ctx, id)?;
+        let transmitter = ctx.borrow().first_child_of_class(id, "TouchTransmitter");
+        if let Some(child) = transmitter {
+            // A received transmitter belongs to the server's hierarchy.
+            if ctx.borrow().nodes.server_owned(&child) == Some(false) {
+                destroy_instance(lua, ctx, &child)?;
+            }
+        }
     }
     if matches!(key, "Playing" | "Video" | "VideoContent")
         && ctx.borrow().nodes.class_name(id) == Some("VideoFrame")
@@ -7380,10 +7387,18 @@ pub(crate) fn watch_property_signal(
     id: &str,
     key: &str,
 ) -> mlua::Result<()> {
-    if matches!(key, "Touched" | "TouchEnded") && is_a(ctx, id, "BasePart")
-        && get_property(ctx, id, "CanTouch").is_ok_and(|v| v.as_bool() == Some(false))
-    {
-        return Err(mlua::Error::RuntimeError(format!("Cannot connect {key} when CanTouch is false")));
+    if matches!(key, "Touched" | "TouchEnded") && is_a(ctx, id, "BasePart") {
+        if get_property(ctx, id, "CanTouch").is_ok_and(|v| v.as_bool() == Some(false)) {
+            return Err(mlua::Error::RuntimeError(format!("Cannot connect {key} when CanTouch is false")));
+        }
+        // Both events share one child. Give it its public name before
+        // publishing ChildAdded, without exposing an Instance.new constructor.
+        if ctx.borrow().nodes.is_live(id)
+            && ctx.borrow().first_child_of_class(id, "TouchTransmitter").is_none()
+        {
+            create_described(lua, ctx, "TouchTransmitter", Some(id),
+                Some(("TouchInterest", JsonMap::new())), None, &[], &Json::Null)?;
+        }
     }
     super::movement::watch_attachment_signal(lua, ctx, id, key)?;
     super::styling::query::watch(lua, ctx, id, key)?;

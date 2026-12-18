@@ -189,9 +189,15 @@ fn parts_outside_workspace_and_no_touch_parts_never_touch() {
         hits = 0
         game.Store.Stored.Touched:Connect(function() hits += 1 end)
         local sensor = workspace.Sensor
+        local root = workspace.Tester.HumanoidRootPart
+        root.Touched:Connect(function(part)
+            if part == sensor then hits += 1 end
+        end)
+        local connection = sensor.Touched:Connect(function() hits += 1 end)
         sensor.CanTouch = false
-        sensor.Touched:Connect(function() hits += 1 end)
-        sensor.CFrame = workspace.Tester.HumanoidRootPart.CFrame
+        assert(not connection.Connected)
+        assert(not pcall(function() sensor.Touched:Connect(function() end) end))
+        sensor.CFrame = root.CFrame
     "#,
     )
     .exec()
