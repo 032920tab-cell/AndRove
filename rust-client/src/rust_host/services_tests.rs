@@ -3442,6 +3442,12 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
         dgt2 > dgt1,
         "DistributedGameTime must advance with VM uptime: {dgt2} <= {dgt1}"
     );
+    super::frame_phases::step(&lua, &world, &sched, Instant::now(), dgt2 * 0.5, Duration::from_millis(50)).unwrap();
+    let first = lua.load("return workspace.DistributedGameTime").eval::<f64>().unwrap();
+    assert!(first >= dgt2);
+    super::frame_phases::step(&lua, &world, &sched, Instant::now(), dgt2, Duration::from_millis(50)).unwrap();
+    let second = lua.load("return workspace.DistributedGameTime").eval::<f64>().unwrap();
+    assert!((second - dgt2 * 1.5).abs() < 1e-8);
 
     let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
     assert!(report.errors.is_empty(), "{:?}", report.errors);

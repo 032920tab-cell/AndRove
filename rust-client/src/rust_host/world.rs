@@ -490,6 +490,7 @@ fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields 
 pub(super) struct FrameClock {
     pub number: std::cell::Cell<i64>,
     pub seconds: std::cell::Cell<f64>,
+    pub startup_time: std::cell::Cell<f64>,
 }
 
 pub struct World {

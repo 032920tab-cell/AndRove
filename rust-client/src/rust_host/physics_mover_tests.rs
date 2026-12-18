@@ -9423,6 +9423,35 @@ fn make_joints_model_snap_glue_weld_rejects_edges_and_gaps() {
 }
 
 #[test]
+fn surface_rotate_samples_the_admitted_game_clock_without_an_override() {
+    let (lua, ctx, sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        local p=Instance.new("Part",workspace)
+        p.Anchored,p.CanCollide=true,false
+        q=Instance.new("Part",workspace)
+        q.CanCollide=false
+        local j=Instance.new("RotateV",p)
+        j.Part0,j.Part1=p,q
+        j.C0=CFrame.Angles(-math.pi/2,0,0)
+        j.C1=j.C0
+        p.TopParamA,p.TopParamB=.1,math.pi/2
+        p.TopSurfaceInput=Enum.InputType.Sin
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,60,1./60.);
+    lua.load(r#"
+        assert(math.abs(workspace.DistributedGameTime-1)<1e-8, tostring(workspace.DistributedGameTime))
+        assert(math.abs(q.AssemblyAngularVelocity.Y-6)<.001, tostring(q.AssemblyAngularVelocity))
+        workspace.DistributedGameTime=3
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+    lua.load(r#"
+        assert(workspace.DistributedGameTime==3 and time()>1 and time()<2)
+        assert(math.abs(q.AssemblyAngularVelocity.Y+6)<.001, tostring(q.AssemblyAngularVelocity))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn surface_rotate_wakes_on_input_after_idle_and_zero_crossing() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

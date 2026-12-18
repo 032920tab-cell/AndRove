@@ -427,8 +427,9 @@ mod tests {
         let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
         scheduler::install(&lua, &scheduler).unwrap();
         let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
-            "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+            "version":1,"sequence":0,"services":{"RunService":"run","Workspace":"ws"},"nodes":[
                 {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
                 {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
             ]
         }), None).unwrap()));
@@ -448,13 +449,13 @@ mod tests {
         let actor = Lua::new();
         let fork = Rc::new(RefCell::new(ctx.borrow().fork_for_actor("late")));
         super::super::install_bindings(&actor, &fork).unwrap();
-        actor.load("assert(time() == .25)").exec().unwrap();
+        actor.load("assert(time() == .25 and workspace.DistributedGameTime == time())").exec().unwrap();
         lua.load("setfpscap(20)").exec().unwrap();
         pump(0.015625);
         lua.load("assert(time() == .25)").exec().unwrap();
         pump(0.0625);
         lua.load("assert(time() == .328125 and stamp == time() and delta == .078125)").exec().unwrap();
-        actor.load("assert(time() == .328125)").exec().unwrap();
+        actor.load("assert(time() == .328125 and workspace.DistributedGameTime == time())").exec().unwrap();
     }
 
     #[test]

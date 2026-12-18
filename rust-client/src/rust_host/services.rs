@@ -7391,9 +7391,28 @@ pub(super) fn distributed_time(lua: &Lua, ctx: &WorldRef) -> f64 {
 }
 
 fn workspace_time(lua: &Lua, ctx: &WorldRef, workspace: Option<&str>) -> f64 {
-    workspace.and_then(|id| world::get_property(ctx, id, "DistributedGameTime").ok()?.as_f64())
-        .filter(|n| n.is_finite())
-        .unwrap_or_else(|| with_workspace_runtime_state(lua, ctx, |s| s.base_instant.elapsed().as_secs_f64()))
+    // Explicit clocks pin legacy surface motors. A class default is not an
+    // override: the normal clock follows simulation time, including in Actors.
+    if let Some(value) = workspace
+        .and_then(|id| world::stored_property(ctx, id, "DistributedGameTime"))
+        .and_then(|value| value.as_f64())
+        .filter(|value| value.is_finite())
+    {
+        return value;
+    }
+    let world = ctx.borrow();
+    let clock = &world.frame_clock;
+    if clock.seconds.get() > 0. {
+        return clock.seconds.get().max(clock.startup_time.get());
+    }
+    let clock = clock.clone();
+    drop(world);
+    // Standalone VMs can read uptime without ever pumping a frame. Do not
+    // move backwards if the first frame is shorter than the startup wait.
+    let uptime = with_workspace_runtime_state(lua, ctx, |s| s.base_instant.elapsed().as_secs_f64());
+    let observed = uptime.max(clock.startup_time.get());
+    clock.startup_time.set(observed);
+    observed
 }
 
 fn workspace_property_getter(
