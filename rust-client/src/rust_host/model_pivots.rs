@@ -766,7 +766,9 @@ pub(crate) fn spatial_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
     if !ctx.borrow().nodes.is_live(id) || world::is_a(ctx, id, "WorldRoot") {
         return None;
     }
-    if world::is_a(ctx, id, "Attachment") {
+    if world::is_a(ctx, id, "Attachment")
+        || ctx.borrow().nodes.live_class_name(id) == Some("NavigationGenerator")
+    {
         let raw = attachments::value(ctx, id, "WorldCFrame").ok()?;
         return Frame::decode(&raw).ok().map(Frame::value);
     }

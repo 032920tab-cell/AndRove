@@ -879,12 +879,23 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     let auto_generate = world::get_property(ctx, id, "AutoGenerateNavigation")?.as_bool().unwrap_or(true);
     let position = args.front().ok_or_else(|| mlua::Error::RuntimeError("Update expects a Vector3".into())).and_then(|value| vec3(lua, value))?;
     let state = state(lua);
-    let (previous, compute) = {
+    let (previous, compute, can_generate) = {
         let mut state = state.borrow_mut();
-        let State { followers, navigation_monitor, .. } = &mut *state;
+        let State { followers, navigation_monitor, navigation_configs, .. } = &mut *state;
         let follower = followers.get_mut(id).ok_or_else(|| mlua::Error::RuntimeError("Missing follower".into()))?;
         let previous = follower.position.replace(position);
-        let compute = follower.destination.filter(|_| auto_generate).and_then(|destination| {
+        let can_generate = auto_generate || follower.destination.is_some_and(|goal| {
+            navigation_configs.iter().any(|(id, configs)| {
+                follower.agent.generator_covers(ctx, id, configs, position, goal)
+            })
+        });
+        if !can_generate && follower.checked.is_some() {
+            follower.checked = None;
+            follower.waypoints = Rc::default();
+            follower.link_start = None;
+            follower.index = 0;
+        }
+        let compute = follower.destination.filter(|_| can_generate).and_then(|destination| {
             match follower.agent.refresh_configuration(ctx) {
                 Ok(true) => follower.checked = None,
                 Ok(false) => {}
@@ -918,7 +929,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
                 (follower.agent.clone(), start, destination, revision)
             })
         });
-        (previous, compute)
+        (previous, compute, can_generate)
     };
     let computed = compute.map(|(agent, start, destination, revision)| {
         let shared = {
@@ -986,7 +997,7 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         if follower.destination.is_none() {
             0
         } else if follower.waypoints.is_empty() {
-            if auto_generate { 5 } else { 1 }
+            if can_generate { 5 } else { 1 }
         } else {
             follower.advance_walk(sweep_start, position);
             follower.route_status()
@@ -2948,6 +2959,47 @@ mod tests {
             cfg:Destroy()
             f:Update(start)
             assert(f.Status.Name == "Failed" and not f:GetNextPosition())
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_manual_follower_tracks_registered_generator_coverage() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,20)
+            local g = Instance.new("NavigationGenerator", floor)
+            local c = Instance.new("NavigationMeshConfiguration")
+            local f = game:GetService("NavigationService"):CreatePathFollower({
+                NavigationMeshConfiguration=c, AutoGenerateNavigation=false
+            })
+            f:SetDestination(Vector3.new(20,.5,0))
+            local function check(expected)
+                f:Update(Vector3.new(-10,.5,0))
+                assert(f.Status.Name==expected, f.Status.Name.." expected "..expected)
+                if expected=="Waiting" then assert(not f:GetNextPosition()) end
+            end
+            g:AddNavigationMeshConfiguration(Instance.new("NavigationMeshConfiguration"))
+            check("Waiting")
+            g:AddNavigationMeshConfiguration(c)
+            check("TraversingPath")
+            g.Radius = 15
+            check("Waiting")
+            g.Radius = 30
+            check("TraversingPath")
+            g.Enabled = false
+            check("Waiting")
+            g.Enabled = true
+            g.Position = Vector3.new(100,0,0)
+            check("Waiting")
+            g.Position = Vector3.zero
+            check("TraversingPath")
+            g:RemoveNavigationMeshConfiguration(c)
+            check("Waiting")
+            g:AddNavigationMeshConfiguration(c)
+            check("TraversingPath")
+            g:Destroy()
+            check("Waiting")
         "#).exec().unwrap();
     }
 

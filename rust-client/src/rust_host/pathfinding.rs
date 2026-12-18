@@ -3423,6 +3423,27 @@ pub(crate) struct NavigationWaypoint {
 }
 
 impl AgentParameters {
+    pub(super) fn generator_covers(
+        &self, ctx: &WorldRef, generator: &str, configs: &BTreeSet<String>,
+        start: [f64; 3], goal: [f64; 3],
+    ) -> bool {
+        let Some(config) = self.configuration.as_deref() else { return false };
+        if !configs.contains(config) { return false; }
+        let radius = {
+            let w = ctx.borrow();
+            let Some(workspace) = w.services.get("Workspace") else { return false };
+            if !in_workspace_root(&w, generator, workspace, &mut HashMap::new()) { return false; }
+            let prop = |key| read_prop_non_materializing(&w, generator, "NavigationGenerator", key);
+            if prop("Enabled").and_then(|v| v.as_bool()) != Some(true) { return false; }
+            prop("Radius").and_then(|v| v.as_f64()).unwrap_or(0.)
+        };
+        if radius <= 0. { return false; }
+        let Some(frame) = super::movement::spatial_frame(ctx, generator) else { return false };
+        [start, goal].iter().all(|p| {
+            (0..3).map(|i| (p[i] - frame.position[i]).powi(2)).sum::<f64>() <= radius * radius
+        })
+    }
+
     pub(super) fn refresh_configuration(&mut self, ctx: &WorldRef) -> mlua::Result<bool> {
         let Some(id) = self.configuration.as_deref() else { return Ok(false) };
         let w = ctx.borrow();
