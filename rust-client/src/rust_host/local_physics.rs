@@ -4867,10 +4867,8 @@ fn run_simulation(
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
                 && (combined_movers.is_empty() || (water.is_none()
                     && matches!(combined_movers.as_slice(), [MoverSpec::LinearVelocity(d)]
-                        if d.frame.reference_part().is_none_or(|part| {
-                            !component().any(|m| m == part)
-                                && (d.frame.reaction_part().is_none() || read_bool(ctx, part, "Anchored") == Some(true))
-                        }) && d.walker_drive(&root_rot, mass).is_some())))
+                        if d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
+                            && d.walker_drive(&root_rot, mass).is_some())))
                 && settings.enabled && !settings.stopped;
             let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
@@ -5403,7 +5401,7 @@ fn run_simulation(
             if regular_steps + boundaries.len() >= cap { break; }
             if body.walk.is_none() { continue; }
             let [MoverSpec::LinearVelocity(d)] = body.movers.as_slice() else { continue };
-            d.ramp_times(body, gravity, |time| {
+            d.ramp_times(body, &assemblies, gravity, |time| {
                 if time > TIME_EPS && time < dt - TIME_EPS && regular_steps + boundaries.len() < cap {
                     boundaries.push(time);
                 }

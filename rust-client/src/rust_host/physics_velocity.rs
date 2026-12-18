@@ -306,10 +306,18 @@ impl Drive {
         self.motion_target(self.frame.basis(rotation), || Some(mass))
     }
 
-    pub(super) fn ramp_times(&self, body: &SimulatedAssembly, gravity: f64, mut emit: impl FnMut(f64)) {
-        let mass = body.mass;
+    pub(super) fn ramp_times(&self, body: &SimulatedAssembly, bodies: &[SimulatedAssembly],
+        gravity: f64, mut emit: impl FnMut(f64)) {
+        // A two-way drive reaches its relative target through both bodies'
+        // velocity changes. A one-way reference contributes only motion.
+        let reference = self.frame.bound_body().map(|j| &bodies[j]);
+        let reaction = reference.filter(|_| self.frame.reaction_part().is_some());
+        let mass = reaction.map_or(body.mass, |other| (body.mass.recip() + other.mass.recip()).recip());
+        let gravity = if reference.is_some_and(|other| !other.grounded && !other.humanoid_flying) {
+            0.
+        } else { gravity };
         let basis = self.frame.basis(&body.rot);
-        let relative = sub3(body.lin_vel, self.frame.support_velocity());
+        let relative = sub3(body.lin_vel, reference.map_or_else(|| self.frame.support_velocity(), |other| other.lin_vel));
         let mut delta = sub3(self.target, mul_mat_vec(&transpose_mat(&basis), relative));
         let mut bias = [0.; 3];
         for i in 0..3 {
@@ -1491,7 +1499,7 @@ pub(super) fn solve(
             let inv1 = other.map_or(0., |j| 1. / bodies[j].mass);
             let sum = inv0 + inv1;
             let (mut delta, horizontal) = d.correction(&basis, sub3(body.lin_vel, reference), h * sum);
-            if let Some(walk) = body.walk.as_ref().filter(|_| h > 0. && d.dimensions > 1) {
+            if let Some(walk) = body.walk.as_ref().filter(|_| other.is_none() && h > 0. && d.dimensions > 1) {
                 if let Some(((target, axes), Some(limit @ crate::humanoid_motion::MoverLimit::Magnitude(_)))) = d.walker_drive(&body.rot, body.mass) {
                     let mut initial = walk.motion.velocity;
                     let mut accel = scale3(sub3(body.lin_vel, initial), 1. / h);

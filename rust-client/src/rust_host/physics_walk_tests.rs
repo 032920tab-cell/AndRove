@@ -2650,6 +2650,49 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn two_way_drive_shares_impulse_without_overriding_walking() {
+    for depth in [1, 2] {
+        for vector in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                h.AutoRotate=false
+                local support=block(40,20,0,2,2,{depth})
+                support.Anchored=false
+                local d=Instance.new("LinearVelocity",root)
+                d.Attachment0=Instance.new("Attachment",root)
+                d.Attachment1=Instance.new("Attachment",support)
+                d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                d.ReactionForceEnabled=true
+                d.ForceLimitsEnabled=true
+                d.MaxForce=120*root.AssemblyMass
+                if {vector} then
+                    d.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+                    d.VectorVelocity=v(9,0,12)
+                    h:Move(Vector3.zero,false)
+                else
+                    d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                    d.LineDirection=Vector3.xAxis
+                    d.LineVelocity=15
+                    h:Move(Vector3.zAxis,false)
+                end
+                local axis=if {vector} then v(.6,0,.8) else Vector3.xAxis
+                local free=if {vector} then Vector3.zero else Vector3.zAxis*16
+                local mass=root.AssemblyMass
+                local other=support.AssemblyMass
+                local speed=15*other/(mass+other)
+                steps(12)
+                local u=root.AssemblyLinearVelocity-free
+                local w=support.AssemblyLinearVelocity
+                assert((u-w-axis*15).Magnitude<.001,tostring(u-w))
+                assert((u*mass+w*other).Magnitude<.001,tostring(u*mass+w*other))
+                local goal=v(0,3,0)+axis*speed*(.2-speed/240)+free*.2
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+            "#));
+        }
+    }
+}
+
+#[test]
 fn reference_drive_tracks_support_velocity_and_attachment_rotation() {
     for anchored in [true, false] {
         run(&format!(r#"
