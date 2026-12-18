@@ -2683,7 +2683,10 @@ fn active_mechanical_constraint_parts(
                 support_point_moves(ctx, base, v, w, dt, idle_support_dt) || spin.spin_load(&r,&s,w)
             };
             if !moving {
-                if read_gravity(ctx, world_root_id) == 0. { return None; }
+                if read_gravity(ctx, world_root_id) == 0. {
+                    pins.record_support(ctx, cid, tip);
+                    return None;
+                }
                 let arm = sub3(geometry::assembly_center_for_motion(ctx, tip)?, pivot);
                 if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= 1e-4 {
                     pins.record_support(ctx, cid, tip);
@@ -2750,7 +2753,7 @@ fn active_mechanical_constraint_parts(
                 let part = if u0 { &part0 } else { &part1 };
                 let moving = gravity > 0. && pivot_gravity_load(ctx, cid, &class,
                     part, [&att0, &att1], u0, gravity, &mut pins.force_limited);
-                if gravity > 0. && !moving {
+                if !moving {
                     pins.record_support(ctx, cid, part);
                 }
                 moving
@@ -3547,7 +3550,11 @@ impl MechanicalConstraintSpec {
         let arm = sub3(point, body.center());
         if gravity == 0. {
             let ConstraintKind::Spring { stiffness, damping, free_length, max_force,
-                limits_enabled, min_length, max_length } = self.kind else { return None };
+                limits_enabled, min_length, max_length } = self.kind else {
+                // No weight to support. The post-step wake check still
+                // rejects drive commands and unsatisfied joint limits.
+                return (len3(body.lin_vel) <= 1e-12 && len3(body.ang_vel) <= 1e-12).then_some(i);
+            };
             if damping <= 0. || stiffness <= 0. || max_force <= 0. || len3(arm) > 1e-9 {
                 return None;
             }
@@ -5266,7 +5273,6 @@ fn run_simulation(
     let mut suspended = HashMap::new();
     if !explicit_call {
         for mc in &mech_constraints {
-            if gravity == 0. && !matches!(mc.kind, ConstraintKind::Spring { .. }) { continue; }
             let Some(i) = mc.supported_body(&assemblies, gravity) else { continue };
             let body = &mut assemblies[i];
             if !body.movers.is_empty() || body.controller_driven { continue; }

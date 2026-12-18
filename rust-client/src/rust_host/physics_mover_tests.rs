@@ -10894,6 +10894,51 @@ fn vertical_winch_sleeps_at_target_and_wakes_for_added_weight() {
 }
 
 #[test]
+fn weightless_joints_idle_after_an_impulse_and_wake_when_gravity_returns() {
+    for class in ["RodConstraint", "RopeConstraint", "HingeConstraint", "BallSocketConstraint",
+        "PrismaticConstraint", "CylindricalConstraint", "PlaneConstraint", "Rotate"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(format!(r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide=true,false
+            p.Position=Vector3.new(0,50,0)
+            q=Instance.new("Part",workspace)
+            q.CanCollide,q.Position=false,p.Position
+            local joint=Instance.new("{class}",workspace)
+            if joint:IsA("JointInstance") then
+                joint.Part0,joint.Part1=p,q
+            else
+                local a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+                if joint:IsA("RodConstraint") or joint:IsA("RopeConstraint") then
+                    joint.Length=4
+                    q.Position+=Vector3.xAxis*4
+                elseif joint:IsA("PrismaticConstraint") or joint:IsA("CylindricalConstraint") then
+                    a.Axis,b.Axis=Vector3.yAxis,Vector3.yAxis
+                end
+                joint.Attachment0,joint.Attachment1=a,b
+            end
+            q.AssemblyLinearVelocity=Vector3.xAxis*3
+        "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 12, 1./60.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        let speed: f64 = lua.load("return q.AssemblyLinearVelocity.Magnitude").eval().unwrap();
+        assert!(before > 0 && speed < 1e-8, "{class} speed={speed}");
+        assert_eq!(before, state.borrow().runs, "{class} kept stepping");
+        lua.load("workspace.Gravity=60").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        let y: f64 = lua.load("return q.Position.Y").eval().unwrap();
+        if matches!(class, "HingeConstraint" | "BallSocketConstraint" | "Rotate") {
+            assert_eq!(y, 50., "{class}");
+        } else {
+            assert!(y < 50., "{class} did not fall");
+        }
+    }
+}
+
+#[test]
 fn weightless_springs_settle_then_follow_length_and_gravity_changes() {
     for axis in ["Vector3.xAxis", "Vector3.yAxis", "Vector3.new(3,4,0).Unit"] {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
