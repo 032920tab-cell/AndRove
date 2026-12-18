@@ -4989,9 +4989,16 @@ fn run_simulation(
                     ctrl.grounded = initially_grounded;
                 }
                 was_grounded = ctrl.grounded;
-                let swim_goal = can_swim && ctrl.move_to.is_some() && water.as_ref().is_some_and(|w| {
-                    physics_water::deep_enough(cur_state, w.depth(ctx, root_pos, root_half))
-                });
+                // Share the current immersion sample with MoveTo. A stale
+                // Swimming state cannot launch a jump after a drain, and
+                // deep water still turns Jump into an upward swim stroke.
+                let swim_jump = settings.jump && cur_state == 4;
+                let depth = if can_swim && (ctrl.move_to.is_some() || swim_jump) {
+                    water.as_ref().map_or(0., |w| w.depth(ctx, root_pos, root_half))
+                } else { 0. };
+                let swimming = physics_water::deep_enough(cur_state, depth);
+                let swim_goal = ctrl.move_to.is_some() && swimming;
+                let surface_jump = swim_jump && swimming && !physics_water::deep_enough(3, depth);
                 let remaining = ctrl.move_to.as_ref().map_or(dt, |goal|
                     (MOVE_TO_TIMEOUT_SECONDS - goal.elapsed).clamp(0., dt));
                 // Resolve once per frame: scripts may move or re-anchor a
@@ -5010,7 +5017,7 @@ fn run_simulation(
                     root_half[1] + foot_clearance,
                     gravity,
                     dt,
-                    initially_grounded || climbing,
+                    initially_grounded || climbing || surface_jump,
                     climbing,
                     swim_goal,
                     walking && remaining > 0.,
@@ -5020,7 +5027,7 @@ fn run_simulation(
                 jumped = jump_v.is_some();
                 if let Some(jv) = jump_v {
                     // Jump power is relative to the current supporting surface.
-                    // A climbing jump without a floor must not reuse an old lift.
+                    // Off-floor jumps must not reuse an old lift.
                     adj_lin_vel[1] = jv + if initially_grounded { ctrl.floor_velocity[1] } else { 0. };
                     ctrl.grounded = false;
                     was_grounded = false;

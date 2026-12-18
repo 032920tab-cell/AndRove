@@ -2128,6 +2128,48 @@ fn swimming_uses_documented_speed_and_three_axis_controls_then_returns_to_land()
 }
 
 #[test]
+fn local_swim_jump_requires_live_surface_contact() {
+    run(&format!(r#"{RIG}
+        h:Move(Vector3.zero)
+        workspace:StepPhysics(.05)
+        state(states.Swimming)
+        h.Jump=true
+        workspace:StepPhysics(1/60)
+        state(states.Swimming)
+        near(root.AssemblyLinearVelocity.Y,14)
+    "#));
+    for (change, launch) in [
+        ("", true),
+        ("t:Clear()", false),
+        ("h:SetStateEnabled(states.Swimming,false)", false),
+        ("h:SetStateEnabled(states.Jumping,false)", false),
+        ("root.CFrame=cf(0,41.5,0)", false),
+    ] {
+        run(&format!(r#"{RIG}
+            h:Move(Vector3.zero)
+            workspace:StepPhysics(.05)
+            state(states.Swimming)
+            root.CFrame=cf(0,40,0)
+            workspace:StepPhysics(1/60)
+            state(states.Swimming)
+            {change}
+            h.UseJumpPower,h.JumpPower=true,40
+            h.Jump=true
+            workspace:StepPhysics(1/60)
+            local vy=root.AssemblyLinearVelocity.Y
+            assert((vy>30)=={launch}, tostring(vy).." "..h:GetState().Name)
+            if {launch} then
+                near(vy,40-workspace.Gravity/60,.05)
+                assert(root.Position.Y>40.5)
+                h.Jump=true
+                workspace:StepPhysics(1/60)
+                assert(root.AssemblyLinearVelocity.Y<vy,"repeat boost")
+            end
+        "#));
+    }
+}
+
+#[test]
 fn drained_swimmer_lands_even_when_freefall_is_disabled() {
     run(&format!("{RIG}\n{}", r#"
         h:Move(Vector3.zero)
