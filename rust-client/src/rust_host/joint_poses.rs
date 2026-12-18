@@ -536,9 +536,9 @@ pub(crate) fn rebase(
     // UpperTorso.Position, not the root, moves only the UpperTorso).
     let carried = carried_by_socket_constraints(ctx, &graph, id)?;
     if !carried.is_empty() {
-        let delta = next.mul(frame(ctx, id, "CFrame")?.inv())?;
+        let relocate = next.move_from(frame(ctx, id, "CFrame")?)?;
         for part in &carried {
-            if let Some(write) = solver::part_write(ctx, part, delta.mul(frame(ctx, part, "CFrame")?)?) {
+            if let Some(write) = solver::part_write(ctx, part, relocate(frame(ctx, part, "CFrame")?)?) {
                 writes.push(write);
             }
             members.insert(part.clone());

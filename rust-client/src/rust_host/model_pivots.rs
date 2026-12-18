@@ -98,6 +98,13 @@ impl Frame {
     fn relative_to(self, origin: [f64; 3]) -> Self {
         Self { p: std::array::from_fn(|i| self.p[i] - origin[i]), ..self }
     }
+
+    // Subtract the source anchor before float32 composition. Otherwise a
+    // large inverse translation can erase the spacing between nearby parts.
+    fn move_from(self, source: Self) -> mlua::Result<impl Fn(Frame) -> mlua::Result<Frame>> {
+        let delta = self.mul(Frame { p: [0.; 3], ..source }.inv())?;
+        Ok(move |member: Frame| delta.mul(member.relative_to(source.p)))
+    }
 }
 fn frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
     Frame::decode_shorthand(&world::get_property(ctx, id, key)?)
@@ -1036,7 +1043,7 @@ pub(super) fn move_model_parts_with_root(
 ) -> mlua::Result<()> {
     let target_frame = Frame::from_cf(target)?;
     let old_root = frame(ctx, anchor_id, "CFrame")?;
-    let delta = target_frame.mul(old_root.inv())?;
+    let relocate = target_frame.move_from(old_root)?;
     let ids = descendants(ctx, model_id)?;
     let mut batch_writes = Vec::new();
     for part_id in &ids {
@@ -1049,7 +1056,7 @@ pub(super) fn move_model_parts_with_root(
             let Ok(part_cf) = frame(ctx, part_id, "CFrame") else {
                 continue;
             };
-            delta.mul(part_cf)?
+            relocate(part_cf)?
         };
         let fields = part_fields(&next_frame.value())
             .into_iter()

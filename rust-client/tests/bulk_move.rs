@@ -280,22 +280,57 @@ fn received_missing_constraint_mode_and_rotation_are_not_defaulted() {
     let reply=r.call(json!({"op":"update","delta":{"version":1,"delta":true,"sequence":4,"actions":[
         {"kind":"create","sequence":2,"node":{"id":"at","class_name":"Attachment","name":"Point","parent":"c","properties":{}}},
         {"kind":"create","sequence":3,"node":{"id":"vf","class_name":"VectorForce","name":"Force","parent":"c","properties":{"Attachment0":{"$ref":"at"},"Attachment1":null,"Enabled":true}}},
-        {"kind":"set","sequence":4,"id":"c","fields":{"CFrame":{"$cframe":{"position":[20,0,0],"rotation_id":17}}}}
+        {"kind":"set","sequence":4,"id":"c","fields":{"CFrame":{"$cframe":{"position":[20,0,0],"rotation_id":18}}}}
     ]}})).unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
     execute(
         &mut r,
         r#"
-        assert(not pcall(function()return workspace.C.Force.Active end))
-        assert(not pcall(function()return workspace.C:GetJoints()end))
+        assert(not pcall(function()return workspace.C.Force.Active end),"missing RelativeTo")
+        assert(not pcall(function()return workspace.C:GetJoints()end),"unknown constraint mode")
         assert(workspace.C.Position.X==20)
-        assert(not pcall(function()return workspace.C.Orientation end))
+        assert(not pcall(function()return workspace.C.Orientation end),"parallel basis axes")
         workspace.C.Force.RelativeTo=Enum.ActuatorRelativeTo.World
         assert(workspace.C.Force.Active)
         workspace:BulkMoveTo({workspace.C},{CFrame.new(60,0,0)})
         assert(workspace.C.Position.X==60)
     "#,
     );
+}
+#[test]
+fn bulk_move_preserves_weld_spacing_when_rotating_at_large_coordinates() {
+    run(r#"
+        local a=Instance.new("Part",workspace)
+        local b=Instance.new("Part",workspace)
+        a.CFrame=CFrame.new(100000000,100000000,100000000)
+        b.CFrame=CFrame.new(100000008,100000000,100000000)
+        local weld=Instance.new("WeldConstraint",a)
+        weld.Part0,weld.Part1=a,b
+        local target=CFrame.new(1,2,3)*CFrame.Angles(.3,.5,.7)
+        workspace:BulkMoveTo({a},{target})
+        frame(a.CFrame,target)
+        frame(b.CFrame,target*CFrame.new(8,0,0))
+    "#);
+}
+
+#[test]
+fn bulk_move_uses_compact_rotation_for_welded_partner() {
+    let mut r = received_rig();
+    let response = r.call(json!({"op":"update","delta":{"version":1,"delta":true,"sequence":2,
+        "actions":[{"kind":"set","sequence":2,"id":"b","fields":{
+            "CFrame":{"$cframe":{"position":[4,0,0],"rotation_id":17}}
+        }}]}})).unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+    execute(&mut r, r#"
+        local a,b=workspace.A,workspace.B
+        local basis=CFrame.fromMatrix(Vector3.new(4,0,0),Vector3.zAxis,-Vector3.yAxis,Vector3.xAxis)
+        frame(b.CFrame,basis)
+        local x,y,z=basis:ToOrientation()
+        vec(b.Orientation,Vector3.new(math.deg(x),math.deg(y),math.deg(z)))
+        local target=CFrame.new(2,3,4)*CFrame.Angles(.1,.2,.3)
+        workspace:BulkMoveTo({a},{target})
+        frame(b.CFrame,target*basis)
+    "#);
 }
 const HELPERS: &str = r###"
 local function near(a,b) assert(math.abs(a-b)<2e-5, tostring(a).." != "..tostring(b)) end
