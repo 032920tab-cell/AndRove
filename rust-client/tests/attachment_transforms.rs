@@ -85,9 +85,30 @@ fn update(r: &mut Runtime, sequence: u64, id: &str, fields: Value) -> Value {
 }
 
 #[test]
-fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
+fn compact_attachment_rotation_survives_clone_and_position_edits() {
     let mut r = received(
         json!({"CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":17}},
+        "WorldCFrame":pose([99.,99.,99.]),"Axis":{"$vector3":[1,0,0]}}),
+        "part",
+    );
+    execute(&mut r, r#"
+        local a=workspace.Point
+        -- Compact ID 17 encodes right = +Z, up = -Y, back = +X.
+        local rot=CFrame.fromMatrix(Vector3.zero,Vector3.zAxis,-Vector3.yAxis,Vector3.xAxis)
+        frame(a.WorldCFrame,CFrame.new(11,2,3)*rot)
+        vec(a.Axis,Vector3.zAxis)
+        local clone=a:Clone()
+        frame(clone.CFrame,CFrame.new(1,2,3)*rot)
+        a.WorldPosition=Vector3.new(14,5,6)
+        frame(a.WorldCFrame,CFrame.new(14,5,6)*rot)
+    "#);
+}
+
+#[test]
+fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
+    let mut r = received(
+        // ID 18 puts right and up on the same axis and cannot form a basis.
+        json!({"CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":18}},
         "WorldCFrame":pose([99.,99.,99.]),"Axis":{"$vector3":[1,0,0]}}),
         "part",
     );
@@ -100,6 +121,9 @@ fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
         assert(not pcall(function()return a.Axis end))
         assert(client.propertyOrigin(a,"WorldCFrame")=="unavailable")
         local clone=a:Clone();vec(clone.Position,a.Position)
+        assert(not pcall(function()return clone.Orientation end))
+        clone.Position=Vector3.new(7,8,9)
+        vec(clone.Position,Vector3.new(7,8,9))
         assert(not pcall(function()return clone.Orientation end))
         a.WorldPosition=Vector3.new(14,5,6);vec(a.Position,Vector3.new(4,5,6))
         assert(not pcall(function()return a.Orientation end))

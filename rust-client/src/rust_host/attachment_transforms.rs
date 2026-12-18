@@ -610,6 +610,17 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
         if generator {
             Map::from_iter([("CFrame".into(), next)])
         } else {
+            // A translation can be authored even if the received compact
+            // rotation is undecodable. Preserve that uncertainty as a
+            // position-only frame, not an invalid selector or an identity.
+            let next = if matches!(key, "Position" | "WorldPosition")
+                && next["$cframe"].get("rotation_id").is_some()
+                && Frame::decode(&next).is_err()
+            {
+                json!({"$cframe":{"position":position(&next)?}})
+            } else {
+                next
+            };
             local_fields(&next)?
         }
     };
