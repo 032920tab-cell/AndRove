@@ -2677,32 +2677,36 @@ fn vertical_lift_coasts_after_reaching_speed_in_either_direction() {
 
 #[test]
 fn moving_ceiling_measures_lift_speed_at_impact() {
-    run_after(r#"
-        workspace.Gravity=0
-        local roof=block(0,22.225,0,10,.2,10)
-        roof.Anchored=false
-        roof.AssemblyLinearVelocity=v(3,0,0)
-        root.CFrame=CFrame.new(0,20,0)
-        root.AssemblyLinearVelocity=Vector3.zero
-        local lift=Instance.new("LinearVelocity",root)
-        lift.Attachment0=Instance.new("Attachment",root)
-        lift.RelativeTo=Enum.ActuatorRelativeTo.World
-        lift.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
-        lift.LineDirection=Vector3.yAxis
-        lift.LineVelocity=200
-        lift.ForceLimitsEnabled=true
-        lift.MaxForce=3600*root.AssemblyMass
-        h:Move(Vector3.zero,false)
-        root:BindToCollisionSummaries(function(rows)
-            for _,p in rows do if p.Part1==roof then impact=impact or p end end
-        end)
-        steps(1)
-    "#,r#"
-        assert(impact,"missing lift impact")
-        assert(math.abs(impact.Time-1/120)<.00001,tostring(impact.Time))
-        assert(math.abs(impact.Point.Y-22.125)<.001,tostring(impact.Point))
-        assert(math.abs(impact.RelativeVelocity.Y+30)<.01,tostring(impact.RelativeVelocity))
-    "#);
+    // Both trajectories reach the roof at 1/120 s. The roof is
+    // free to fall, but only the character experiences the drive.
+    for (initial, target, rise, speed) in [(0, 200, 0.125, 30), (90, 30, 0.625, 60)] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local roof=block(0,22.1+{rise},0,10,.2,10)
+            roof.Anchored=false
+            roof.AssemblyLinearVelocity=v(3,0,0)
+            root.CFrame=CFrame.new(0,20,0)
+            root.AssemblyLinearVelocity=v(0,{initial},0)
+            local lift=Instance.new("LinearVelocity",root)
+            lift.Attachment0=Instance.new("Attachment",root)
+            lift.RelativeTo=Enum.ActuatorRelativeTo.World
+            lift.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            lift.LineDirection=Vector3.yAxis
+            lift.LineVelocity={target}
+            lift.ForceLimitsEnabled=true
+            lift.MaxForce=3600*root.AssemblyMass
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==roof then impact=impact or p end end
+            end)
+            steps(1)
+        "#),&format!(r#"
+            assert(impact,"missing lift impact")
+            assert(math.abs(impact.Time-1/120)<.00001,tostring(impact.Time))
+            assert(math.abs(impact.Point.Y-(22+{rise}))<.001,tostring(impact.Point))
+            assert(math.abs(impact.RelativeVelocity.Y+{speed})<.01,tostring(impact.RelativeVelocity))
+        "#));
+    }
 }
 
 #[test]

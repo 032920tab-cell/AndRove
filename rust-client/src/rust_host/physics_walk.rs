@@ -566,6 +566,12 @@ impl Settings {
 }
 
 impl Walk {
+    // A braking motor curves the path downward too, but its acceleration
+    // does not cancel against gravity on a freely falling obstacle.
+    pub(super) fn gravity_arc(&self) -> bool {
+        self.arc_bend < 0. && self.input.mover_max_accel.is_none()
+    }
+
     pub(super) fn new(
         params: Params,
         vel: [f64; 2],
@@ -1047,7 +1053,7 @@ impl Nearby<'_> {
         let m = &walk.motion;
         // Only an uninterrupted ballistic step can be rewound as one arc.
         // A roof, stroke, speed cap or landing may have changed the path.
-        let lift = walk.input.mover_max_accel.is_some() && m.velocity[1] > asm.lin_vel[1];
+        let lift = walk.input.mover_max_accel.is_some();
         let bend = if lift { 0.5 * (m.velocity[1] - asm.lin_vel[1]) * h }
             else { -0.5 * walk.params.gravity * h * h };
         walk.arc_bend = if !m.grounded

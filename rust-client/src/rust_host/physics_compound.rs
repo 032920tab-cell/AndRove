@@ -186,7 +186,7 @@ impl BodyHit {
     ) -> [f64; 3] {
         let travel = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
         let mut arm = sub3(sub3(point, object.center()), scale3(travel, 1. - time));
-        if shared_fall(object) && rider.walk.as_ref().is_some_and(|w| w.arc_bend < 0.) {
+        if shared_fall(object) && rider.walk.as_ref().is_some_and(|w| w.gravity_arc()) {
             arm[1] += ((rider.lin_vel[1] - object.lin_vel[1]) * substep - travel[1]) * time;
         }
         arm
@@ -351,7 +351,7 @@ impl BodyHit {
             frame.swept_pair(rider, object, &rider.root_id, id, time, summaries::Face {
                 point, normal, area: 0., length: 0.,
             }, rotating.map(|(_, velocity)| velocity), shared_fall(object)
-                && rider.walk.as_ref().is_some_and(|w| w.arc_bend < 0.));
+                && rider.walk.as_ref().is_some_and(|w| w.gravity_arc()));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
         if matches!(coupled, Some((0., _))) { return; }
@@ -598,7 +598,7 @@ impl Shapes {
     ) -> Option<Landing> {
         use crate::collision_world::{Collider, ShapeKind};
         let walk = rider.walk.as_ref()?;
-        let shared_fall = walk.arc_bend < 0. && shared_fall(deck) && substep > 0.;
+        let shared_fall = walk.gravity_arc() && shared_fall(deck) && substep > 0.;
         let half = rider.collision_half();
         let mut end = rider.pos;
         end[1] -= half[1] + rider.foot_clearance;
@@ -697,8 +697,8 @@ impl Shapes {
         if sweep { area = area.swept(scale3(relative, -1.)); }
         // Gravity cancels in the relative frame when both bodies fall
         // freely. A driven roof, on the other hand, can hold its speed.
-        let gravity = rider.walk.as_ref()?.arc_bend;
-        let free = gravity < 0. && shared_fall(object) && substep > 0.;
+        let walk = rider.walk.as_ref()?;
+        let free = walk.gravity_arc() && shared_fall(object) && substep > 0.;
         let mut head_end = center;
         let mut head_path = relative;
         if free {
@@ -709,7 +709,7 @@ impl Shapes {
             if sideways { capsule.min[1] = rider.pos[1] - rider.collision_half()[1] + rise - displacement[1]; }
             area.include(capsule.swept(scale3(head_path, -1.)));
         }
-        let bend = if free { 0. } else { gravity };
+        let bend = if free { 0. } else { walk.arc_bend };
         let mut start = sub3(center, relative);
         start[1] -= bend * since * (1. - since);
         let curve = bend * (1. - since).powi(2);
