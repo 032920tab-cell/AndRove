@@ -69,6 +69,16 @@ pub(super) fn observed(ctx: &WorldRef, id: &str) -> mlua::Result<Option<i32>> {
         .map(|v| decode(&v))
         .transpose()
 }
+// Keep raw physics observations distinct from the state visible to scripts.
+// A strict partial snapshot has no known starting state.
+pub(super) fn visible(ctx: &WorldRef, id: &str) -> mlua::Result<Option<i32>> {
+    Ok(observed(ctx, id)?.or_else(|| {
+        let w = ctx.borrow();
+        (w.tolerate_unknown_sets || w.nodes.server_owned(id) == Some(false)
+            || world::received_creation_complete(ctx, id)).then_some(8)
+    }))
+}
+
 fn active_event(value: i32) -> Option<&'static str> {
     match value {
         0 => Some("FallingDown"),
@@ -208,7 +218,9 @@ pub(super) fn prepare(
                             .get("HumanoidStateType")
                             .or_else(|| early.humanoids.get(&index)?.get("HumanoidStateType"))
                             .map(decode)
-                            .transpose()?,
+                            .transpose()?
+                            .or_else(|| (node["received_creation_complete"] == true
+                                || ctx.borrow().tolerate_unknown_sets).then_some(8)),
                     );
                 }
             }
@@ -230,7 +242,7 @@ pub(super) fn prepare(
         };
         let next = decode(value)?;
         if !states.contains_key(id) {
-            states.insert(id.into(), observed(ctx, id)?);
+            states.insert(id.into(), visible(ctx, id)?);
         }
         let old = states.insert(id.into(), Some(next)).flatten();
         if old.is_some_and(|old| old != next) {
@@ -244,6 +256,35 @@ pub(super) fn prepare(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn first_jump_uses_the_same_running_default_as_get_state() {
+        use std::{cell::RefCell, rc::Rc};
+        for (complete, permissive) in [(true, false), (false, false), (false, true)] {
+            let rows = [
+                json!({"kind":"create","sequence":1,"node":{"id":"hum","class_name":"Humanoid",
+                    "parent":"ws","received_creation_complete":complete}}),
+                json!({"kind":"set","sequence":2,"id":"hum","fields":{"HumanoidStateType":3}}),
+                json!({"kind":"set","sequence":3,"id":"hum","fields":{"HumanoidStateType":5}}),
+            ];
+            for split in [0, 1] {
+                let mut w = world::World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+                    {"id":"ws","class_name":"Workspace","name":"Workspace"}
+                ]}), None).unwrap();
+                w.tolerate_unknown_sets = permissive;
+                if split == 1 {
+                    w.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":&rows[..1]}), None).unwrap();
+                }
+                let ctx = Rc::new(RefCell::new(w));
+                let receipt = prepare(&ctx, &rows, Some(split), &Default::default(), &Default::default()).unwrap();
+                let mut expected = HashMap::from([(2, ("hum".into(), Some(3), 5))]);
+                if complete || permissive {
+                    expected.insert(1, ("hum".into(), Some(8), 3));
+                }
+                assert_eq!(receipt.0, expected, "complete={complete} permissive={permissive} split={split}");
+            }
+        }
+    }
+
     #[test]
     fn first_received_transition_uses_queued_state_unless_create_overrides_it() {
         use std::{cell::RefCell, rc::Rc};

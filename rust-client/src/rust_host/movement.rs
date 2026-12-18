@@ -888,28 +888,9 @@ fn humanoid_get_state(
     if class(ctx, id)? != "Humanoid" {
         return Err(err("Humanoid receiver required"));
     }
-    // The engine's resting state is Running; use it when no state has been
-    // received yet on complete/client humanoids or permissive game snapshots
-    // so PlayerModule's frame loop does not fault on spawn.
-    let value = match super::humanoid_state::observed(ctx, id)? {
-        Some(value) => value,
-        None => {
-            let default_allowed = {
-                let w = ctx.borrow();
-                w.tolerate_unknown_sets
-                    || w.nodes
-                        .get(id)
-                        .is_some_and(|n| n.received_creation_complete || !n.server_owned)
-            };
-            if default_allowed {
-                8
-            } else {
-                return Err(err(
-                    "Humanoid state is unavailable until received state or local physics feedback exists",
-                ));
-            }
-        }
-    };
+    let value = super::humanoid_state::visible(ctx, id)?.ok_or_else(|| err(
+        "Humanoid state is unavailable until received state or local physics feedback exists",
+    ))?;
     let mut out = MultiValue::new();
     out.push_back(state_item(lua, value)?);
     Ok(out)
