@@ -17,7 +17,7 @@ pub(super) fn install(ctx: &world::WorldRef) {
         };
         let active = world::is_a(ctx, &parent, "ControllerManager")
             && read_ref(ctx, &parent, "ActiveController").as_deref() == Some(id)
-            && Drive::read(lua, ctx, &parent)?.is_some_and(|d| d.active());
+            && Drive::read(lua, ctx, &parent)?.is_some_and(|d| d.active_now(lua, ctx));
         Ok(Some(Value::Boolean(active)))
     });
 }
@@ -87,7 +87,7 @@ pub(super) fn publish(
             match joint_graph::world_root(ctx, &manager) {
                 Some(root) if root != scene => continue,
                 Some(_) if read_ref(ctx, &manager, "ActiveController").as_deref() == Some(&id) => {
-                    active = Drive::read(lua, ctx, &manager)?.is_some_and(|d| d.active());
+                    active = Drive::read(lua, ctx, &manager)?.is_some_and(|d| d.active_now(lua, ctx));
                 }
                 _ => {}
             }
@@ -249,6 +249,33 @@ pub(super) fn sensor_scene<'a>(
 }
 
 impl Drive {
+    // Script reads and notifications happen outside the substep loop. Use
+    // the same contact normal as the solver without resampling the sensor.
+    fn active_now(&self, lua: &Lua, ctx: &world::WorldRef) -> bool {
+        let Some((sensor, floor)) = &self.manual_support else { return self.active() };
+        let contact = match self.mode {
+            Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact,
+            _ => return self.active(),
+        };
+        let Some(c) = contact else { return false };
+        let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return true };
+        let Ok(state) = state.0.try_borrow() else { return true };
+        let Some(sample) = state.manual_samples.get(sensor) else { return true };
+        if state.world_uid != ctx.borrow().uid || sample.support != *floor
+            || sample.point != c.point || sample.normal != c.normal
+            || !in_world_root(&ctx.borrow(), floor, &sample.scene)
+        {
+            return true;
+        }
+        let Some((_, rot)) = read_part_frame(ctx, floor) else { return true };
+        let normal = normalize3(mul_mat_vec(&rot, sample.local.normal));
+        match self.mode {
+            Mode::Ground { .. } => dot3(normal, self.up) > 1e-6,
+            Mode::Climb { .. } => normalize3(plane(normal, self.up)) != [0.; 3],
+            _ => true,
+        }
+    }
+
     pub(super) fn needs_probe(&self) -> bool {
         self.sensor.is_some()
     }
@@ -1959,6 +1986,44 @@ mod checks {
                 assert(controller.Active,"destroyed weld")
             "#))
         }
+    }
+
+    #[test]
+    fn manual_floor_active_tracks_tilt_without_consuming_notifications() {
+        let (lua, _, sched) = tests::setup_world(vec![]);
+        lua.load(format!("{SETUP}\n{}", r#"
+            workspace.Gravity=0
+            floor=Instance.new("Part",workspace)
+            floor.Size=v(4,1,4)
+            floor.Position=v(0,10,0)
+            p.Position=v(0,13.5,0)
+            s.UpdateType=Enum.SensorUpdateType.Manual
+            s.SensedPart=floor
+            s.HitFrame=CFrame.new(0,10.5,0)
+            s.HitNormal=Vector3.yAxis
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            workspace:StepPhysics(.01)
+            assert(g.Active)
+            ground=g
+            readings={}
+            g:GetPropertyChangedSignal("Active"):Connect(function()
+                table.insert(readings,tostring(g.Active))
+            end)
+        "#)).exec().unwrap();
+        for angle in [180, 180, 0] {
+            lua.load(format!(r#"
+                floor.CFrame=CFrame.new(0,10,0)*CFrame.Angles(0,0,math.rad({angle}))
+                assert(ground.Active==({angle}==0),"stale support normal")
+                workspace:StepPhysics(.01)
+                assert(ground.Active==({angle}==0))
+            "#)).exec().unwrap();
+            let report = crate::rust_host::scheduler::step(
+                &lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100),
+            );
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        }
+        lua.load("assert(table.concat(readings,',')=='false,true',table.concat(readings,','))").exec().unwrap();
     }
 
     #[test]
