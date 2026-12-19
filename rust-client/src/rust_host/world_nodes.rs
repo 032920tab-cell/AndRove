@@ -2101,6 +2101,18 @@ impl NodeMap {
             .filter(move |entry| entry.class_name() == class)
             .map(|entry| entry.node())
     }
+    /// Scan without expanding projected records or looking a local node
+    /// back up by ID. The optional node has standalone_local semantics.
+    pub(crate) fn matching_live_locals<'a>(
+        &'a self,
+        predicate: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a Node>)> + 'a {
+        self.records.iter().filter_map(move |entry| {
+            if !predicate(entry.class_name()) || entry.destroyed() { return None; }
+            let local = entry.full_node().filter(|n| !n.server_owned && entry.projected().is_none());
+            Some((entry.id(), entry.parent_ref(), local))
+        })
+    }
     pub fn matching_class_ids<'a>(
         &'a self,
         predicate: impl Fn(&str) -> bool + 'a,

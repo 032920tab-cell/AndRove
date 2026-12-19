@@ -8752,7 +8752,7 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
         |s| s.set.contains_key(id),
     );
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
-    let mut component_count = |id: &str| {
+    let mut component_count = |id: &str, local: Option<&world::Node>| {
         if covered.contains(id) {
             return [0; 2];
         }
@@ -8768,7 +8768,7 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
         // An independent local part needs only one node lookup. Check
         // velocity first for motion queries so stationary parts never
         // need an anchor or sleep lookup. Keep class defaults intact.
-        if let Some(node) = w.nodes.standalone_local(id) {
+        if let Some(node) = local {
             let sleeping = state.as_ref().is_some_and(|st| st.sleeping.contains_key(id));
             let moves = (motion || sleeping) && has_velocity(node, false);
             if (moving_only || sleeping) && !moves { return [0; 2]; }
@@ -8782,8 +8782,8 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
         [1, i64::from(motion && moving(id))]
     };
     let mut total = [0; 2];
-    let mut count = |id: &str| {
-        let [awake, moving] = component_count(id);
+    let mut count = |id: &str, local: Option<&world::Node>| {
+        let [awake, moving] = component_count(id, local);
         if !moving_only { total[0] += awake; }
         if motion { total[1] += moving; }
     };
@@ -8791,11 +8791,15 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
         let mut terrain = scan.terrain.iter().copied().peekable();
         scan.parts.iter().enumerate()
             .filter(|(i, _)| terrain.next_if_eq(i).is_none())
-            .for_each(|(_, id)| count(id));
+            .for_each(|(_, id)| count(id, w.nodes.standalone_local(id)));
     } else {
-        w.nodes.matching_class_ids(|cls| {
+        for (id, parent, local) in w.nodes.matching_live_locals(|cls| {
             cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
-        }).filter(|id| member(id)).for_each(count);
+        }) {
+            if parent.is_some_and(|p| p == workspace || in_world_root(&w, p, workspace)) {
+                count(id, local);
+            }
+        }
     }
     total
 }
