@@ -270,6 +270,12 @@ impl PoolBranch {
     }
 }
 
+enum Boundary {
+    Uniform(bool),
+    Plane(Vector,f64),
+    Multiple,
+}
+
 impl PoolMesh {
     pub(crate) fn from_shell(shell: &FixedGeometry) -> Option<Self> {
         if !shell.closed_shell() || shell.navigation_pieces().len() > 16_384 { return None; }
@@ -316,7 +322,8 @@ impl PoolMesh {
 
     // Only use the cap formula when all boundaries in the padded query
     // box agree. At seams, opposite walls or a bend, keep the mesh solver.
-    fn single_plane(&self, center: Vector, lo: Vector, hi: Vector) -> Option<(Vector,f64)> {
+    fn boundary(&self, center: Vector, lo: Vector, hi: Vector) -> Boundary {
+        if !self.overlaps(lo,hi) { return Boundary::Uniform(false); }
         let mut plane: Option<(Vector,f64)> = None;
         for &[p,q,r] in self.candidates(lo,hi) {
             if (0..3).any(|i| p[i].min(q[i]).min(r[i]) > hi[i]
@@ -334,12 +341,18 @@ impl PoolMesh {
             let normal = scale3(n,self.winding/length);
             let height = dot3(normal,sub3(p,center));
             if let Some((prev,d)) = plane {
-                if dot3(prev,normal) < 1.-1e-12 || (d-height).abs() > 1e-9 { return None; }
+                if dot3(prev,normal) < 1.-1e-12 || (d-height).abs() > 1e-9 { return Boundary::Multiple; }
             } else {
                 plane = Some((normal,height));
             }
         }
-        plane
+        match plane {
+            Some((normal,height)) => Boundary::Plane(normal,height),
+            // Without any boundary in this box, a closed shell either
+            // fills all of it or none. The vertical integral also handles
+            // disconnected pools and enclosed dry cavities.
+            None => Boundary::Uniform(self.fraction(lo,hi)>0.5),
+        }
     }
 
     fn candidates(&self, lo: [f64;3], hi: [f64;3]) -> impl Iterator<Item=&[[f64;3];3]> {
@@ -408,7 +421,14 @@ impl PoolMesh {
             }) {return None;}
         }
         if !streamed {
-            if let Some((normal,height))=self.single_plane(center,lo,hi) {
+            let boundary=self.boundary(center,lo,hi);
+            if let Boundary::Uniform(full)=boundary {
+                return Some(if full {
+                    crate::rust_host::frame_phases::local_physics::owned_shore_cut(
+                        shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega)
+                } else { Immersion::default() });
+            }
+            if let Boundary::Plane(normal,height)=boundary {
                 if let Some(faces)=mesh.and_then(|m|m.water_faces()).filter(|f|f.len()<=16384) {
                     let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
                     return box_cut::mesh_plane(center,faces.iter().map(|t|t.map(rotate)),normal,height,hi[1],omega);
@@ -1142,6 +1162,29 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
 }
 
 #[test]
+#[ignore = "manual CPU benchmark"]
+fn measure_uniform_shoreline_queries() {
+    let points=vec![[-4.,0.,0.],[4.,0.,0.],[4.,8.,0.],[-4.,0.,8.],[4.,0.,8.],[4.,8.,8.]];
+    let shell=FixedGeometry::from_received_points(points,&json!({
+        "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]
+    })).unwrap();
+    let pool=PoolMesh::from_shell(&shell).unwrap();
+    let grid=Default::default();
+    for (center,expected) in [([2.,2.,4.],1.),([-2.,6.,4.],0.)] {
+        for _ in 0..3 {
+            let start=std::time::Instant::now();
+            for _ in 0..200 {
+                let wet=pool.owned(&grid,2,std::hint::black_box(center),&IDENTITY_ROT,[2.;3],
+                    None,Some([1.;3])).unwrap_or_default();
+                assert!((wet.fraction-expected).abs()<1e-6,"{wet:?}");
+                std::hint::black_box(wet);
+            }
+            eprintln!("uniform {expected}: {:?}/query",start.elapsed()/200);
+        }
+    }
+}
+
+#[test]
 fn curved_water_index_matches_full_scan() {
     let n = 256;
     let step = std::f64::consts::TAU / n as f64;
@@ -1630,23 +1673,31 @@ pub(crate) fn sample_bounds(
             }
         }
         if let Some(Pool::Shell(shell)) = &pool {
-            let plane_cut = |upper: Vector| {
+            let plane_cut = |upper: Vector, headroom:bool| {
                 let margin = pad.max(1e-9);
                 let lower = min.map(|v| v-margin);
                 let upper = upper.map(|v| v+margin);
+                let center = scale3(add3(min,max),0.5);
+                let (normal,height) = match shell.boundary(center,lower,upper) {
+                    Boundary::Multiple => return None,
+                    Boundary::Plane(n,h) => (n,h),
+                    Boundary::Uniform(false) => return Some(Immersion::default()),
+                    Boundary::Uniform(true) => {
+                        // Leave shape_clipped false so the part solver
+                        // applies the full-volume wedge or mesh centroid.
+                        return Some(Immersion {fraction:1.,center,touches:true,
+                            submerged:sensor && headroom,..Default::default()});
+                    }
+                };
                 if let Some(cut) = primitive_cut {
-                    let center = scale3(add3(min,max),0.5);
-                    let (normal,height) = shell.single_plane(center,lower,upper)?;
                     return Some(cut(normal,height));
                 }
                 if let Some((part,center,rotation,half)) = mesh {
-                    let (normal,height) = shell.single_plane(center,lower,upper)?;
                     return box_cut::MeshProbe::new(&w,part,center,rotation,half,1)?
                         .plane(normal,height,max[1],omega);
                 }
                 let (center,r) = sphere?;
                 if r <= 0. { return None; }
-                let (normal,height) = shell.single_plane(center,lower,upper)?;
                 let f = (0.5+0.5*height/r).clamp(0.,1.);
                 let mut cap = Immersion {
                     fraction: f*f*(3.-2.*f),
@@ -1666,7 +1717,7 @@ pub(crate) fn sample_bounds(
                 Some(cap)
             };
             if cost == 0 {
-                if let Some(cut) = plane_cut(high) { return cut; }
+                if let Some(cut) = plane_cut(high,true) { return cut; }
                 if !sensor {
                     if let Some((center,r))=sphere {
                         if let Some(wet)=sphere::shell(shell,center,r,omega) { return wet; }
@@ -1710,7 +1761,7 @@ pub(crate) fn sample_bounds(
                     }
                 }
                 if clear {
-                    if let Some(cut) = plane_cut(top) {
+                    if let Some(cut) = plane_cut(top,false) {
                         if cut.fraction < 1. { return cut; }
                     }
                 }

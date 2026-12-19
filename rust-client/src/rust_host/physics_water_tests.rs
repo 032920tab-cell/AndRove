@@ -1109,6 +1109,12 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         &ctx,"pond",p.map(|v| v-1.),p.map(|v| v+1.),sensor,Some((p,1.)),None,None,None,None,None);
     let h = 0.5_f64.sqrt();
     let cap = ball([0.,12.+h,0.],false);
+    let underwater = ball([2.,10.,0.],true);
+    assert!(underwater.touches && !underwater.submerged,"{underwater:?}");
+    let deep = geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",[3.,9.,-0.25],[3.5,9.5,0.25],true,
+        Some(([3.25,9.25,0.],0.25)),None,None,None,None,None);
+    assert!(deep.touches && deep.submerged,"{deep:?}");
     assert!((cap.fraction-0.15625).abs()<1e-10,"{cap:?}");
     assert!((cap.gradient-0.5625*h).abs()<1e-10,"{cap:?}");
     assert!((cap.center[0]-0.675*h).abs()<1e-10,"{cap:?}");

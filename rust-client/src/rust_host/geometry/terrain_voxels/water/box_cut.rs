@@ -882,6 +882,26 @@ fn mesh_result(mut cut: Cut, center: V, total: f64) -> Option<Immersion> {
 }
 
 #[test]
+fn uniform_water_bounds_respect_cavities_and_crossing_faces() {
+    let mut pool = PoolMesh {
+        low:[-10.;3], high:[10.;3], winding:1., drained:vec![], index:vec![], faces:vec![],
+    };
+    for radius in [10.,2.] {
+        let points = Bounds::cell([-radius;3],[radius;3]).corners();
+        for face in Bounds::BOX_FACES {
+            let [a,b,c,d] = face.map(|i|points[i]);
+            if radius==10. { pool.faces.extend([[a,b,c],[a,c,d]]); }
+            else { pool.faces.extend([[a,c,b],[a,d,c]]); }
+        }
+    }
+    let region = |p:V|pool.boundary(p,sub3(p,[0.5;3]),add3(p,[0.5;3]));
+    assert!(matches!(region([0.;3]),Boundary::Uniform(false)));
+    assert!(matches!(region([0.,-5.,0.]),Boundary::Uniform(true)));
+    assert!(matches!(region([0.,2.,0.]),Boundary::Plane(_, _)));
+    assert!(matches!(region([2.,2.,0.]),Boundary::Multiple));
+}
+
+#[test]
 fn shoreline_corners_match_box_intersections_in_both_windings() {
     let lo = [-2.,-3.,-4.];
     let hi = [2.,3.,4.];
