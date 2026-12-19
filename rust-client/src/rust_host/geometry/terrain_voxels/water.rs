@@ -167,15 +167,26 @@ pub(crate) struct PoolMesh {
 pub(crate) struct ReplayShell {
     vertices: Box<[Vector]>,
     triangles: Box<[[u8;3]]>,
-    winding: f64,
+    // Signed exclusive triangle ends: sign preserves each shell's winding,
+    // zero marks unused slots. Same footprint as a single f64 winding.
+    ends: [i8; 8],
 }
 
 impl ReplayShell {
-    pub(crate) fn capture(pool: &PoolMesh) -> Option<Self> {
-        if pool.faces.len() > 32 || !pool.drained.is_empty() { return None; }
+    pub(crate) fn capture(pools: &[PoolMesh]) -> Option<Self> {
+        let mut ends = [0; 8];
+        if pools.len() > ends.len() { return None; }
+        let total = pools.iter().map(|pool| pool.faces.len()).sum::<usize>();
+        if total > 32 { return None; }
         let mut vertices = Vec::new();
-        let mut triangles = Vec::with_capacity(pool.faces.len());
-        for face in &pool.faces {
+        let mut triangles = Vec::with_capacity(total);
+        let mut end = 0;
+        for (slot, pool) in ends.iter_mut().zip(pools) {
+            if pool.faces.is_empty() || !pool.drained.is_empty() { return None; }
+            end += pool.faces.len() as i8;
+            *slot = if pool.winding < 0. { -end } else { end };
+        }
+        for face in pools.iter().flat_map(|pool| &pool.faces) {
             let mut indices = [0;3];
             for (slot, point) in indices.iter_mut().zip(face) {
                 let index = vertices.iter().position(|v| v == point).unwrap_or_else(|| {
@@ -188,20 +199,27 @@ impl ReplayShell {
             triangles.push(indices);
         }
         Some(Self { vertices: vertices.into_boxed_slice(),
-            triangles: triangles.into_boxed_slice(), winding: pool.winding })
+            triangles: triangles.into_boxed_slice(), ends })
     }
 
-    pub(crate) fn restore(&self) -> PoolMesh {
-        let mut low = [f64::INFINITY;3];
-        let mut high = [f64::NEG_INFINITY;3];
-        for v in &self.vertices {
-            for i in 0..3 {
-                low[i] = low[i].min(v[i]);
-                high[i] = high[i].max(v[i]);
-            }
-        }
-        let faces = self.triangles.iter().map(|t| t.map(|i| self.vertices[i as usize])).collect();
-        PoolMesh { low, high, faces, winding: self.winding, drained: Vec::new(), index: Vec::new() }
+    pub(crate) fn restore(&self) -> Vec<PoolMesh> {
+        let mut start = 0;
+        self.ends.iter().copied().take_while(|&end| end != 0).map(|signed_end| {
+            let end = signed_end.unsigned_abs() as usize;
+            let winding = f64::from(signed_end.signum());
+            let mut low = [f64::INFINITY;3];
+            let mut high = [f64::NEG_INFINITY;3];
+            let faces = self.triangles[start..end].iter().map(|t| t.map(|index| {
+                let v = self.vertices[index as usize];
+                for i in 0..3 {
+                    low[i] = low[i].min(v[i]);
+                    high[i] = high[i].max(v[i]);
+                }
+                v
+            })).collect();
+            start = end;
+            PoolMesh { low, high, faces, winding, drained: Vec::new(), index: Vec::new() }
+        }).collect()
     }
 }
 

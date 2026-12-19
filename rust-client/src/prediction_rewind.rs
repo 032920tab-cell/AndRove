@@ -275,7 +275,7 @@ impl PoolFrame {
         // Bound both the work per eviction and the retained history size.
         // Only merge complete coincident faces: never bridge a dry channel
         // or turn a stepped shoreline into a solid rectangular pool.
-        if index.pools.len() > 1 || index.len() > 256 {
+        if index.pools.len() > 8 || index.len() > 256 {
             return Self::Expired;
         }
         let mut boxes = index.aabbs();
@@ -304,9 +304,9 @@ impl PoolFrame {
         }
         if boxes.len() > 8 { return Self::Expired; }
         let bounds = boxes.into_boxed_slice();
-        if let Some(pool) = index.pools.first() {
+        if !index.pools.is_empty() {
             use crate::rust_host::geometry::terrain_voxels::water::ReplayShell;
-            let Some(shell) = ReplayShell::capture(pool) else { return Self::Expired };
+            let Some(shell) = ReplayShell::capture(&index.pools) else { return Self::Expired };
             return Self::Mixed(Box::new((bounds, shell)));
         }
         Self::Tanks(bounds)
@@ -318,7 +318,7 @@ impl PoolFrame {
             Self::Index(pool) => Some(Some(pool.clone())),
             Self::Mixed(scene) => {
                 let mut water = crate::collision_world::CollisionWorld::from_aabbs(&scene.0);
-                water.pools.push(scene.1.restore());
+                water.pools = scene.1.restore();
                 Some(Some(std::sync::Arc::new(water)))
             }
             Self::Tanks(bounds) => Some(Some(std::sync::Arc::new(
@@ -1656,11 +1656,24 @@ mod tests {
         let shell = received_water_shell(&data, None).unwrap();
         let mut water = CollisionWorld::from_aabbs(&[Aabb::new([8.,0.,0.],[12.,4.,4.]).unwrap()]);
         water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+        // A second, oppositely wound shell shares the frame's geometry
+        // budget. Its slope must not cancel the first pool's volume.
+        let mut other = data.clone();
+        for point in other["vertices"].as_array_mut().unwrap() {
+            point[0] = serde_json::json!(point[0].as_i64().unwrap() - 16);
+        }
+        for face in other["triangles"].as_array_mut().unwrap() {
+            face.as_array_mut().unwrap().swap(0, 1);
+        }
+        let second = received_water_shell(&other, None).unwrap();
+        water.pools.push(PoolMesh::from_shell(&second).unwrap());
         let original = Arc::new(water);
         let frame = PoolFrame::compact(&original);
         assert_eq!(Arc::strong_count(&original), 1);
         let restored = frame.restore().expect("lost sloped pool").unwrap();
+        assert_eq!(restored.pools.len(), 2);
         for (p, expected) in [([0.,2.,0.],0.5), ([0.,3.,0.],0.125),
+            ([-16.,2.,0.],0.5), ([-16.,3.,0.],0.125), ([-8.,2.,0.],0.),
             ([0.,1.,0.],0.875), ([6.,2.,2.],0.), ([10.,2.,2.],1.)] {
             let (fraction, _) = restored.water_fraction(p, [1.;3], &mut Vec::new());
             assert!((fraction - expected).abs() < 1e-9, "{p:?}: {fraction}");
