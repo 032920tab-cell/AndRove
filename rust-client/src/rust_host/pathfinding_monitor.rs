@@ -835,10 +835,18 @@ fn check_route(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize, batch: bo
             })
         } else { None };
         let shared_result = shared.is_some();
-        let Some(now) = shared.or_else(|| {
+        // A segment and its destination share an event index. Before
+        // clearing a previously blocked boundary, verify the incoming
+        // segment too, but don't report it as part of the suffix query.
+        let check_incoming = start > 1 && record.occluded.iter()
+            .any(|block| block.first <= start && start <= block.last);
+        let Some((now, first)) = shared.map(|blocks| {
+            let first = blocks.first().map(|block| block.first);
+            (blocks, first)
+        }).or_else(|| {
             #[cfg(test)]
             { monitor.route_scans += 1; }
-            blocked_indices(ctx, &record.params, &record.waypoints, start)
+            blocked_indices(ctx, &record.params, &record.waypoints, start, check_incoming)
         }) else {
             return Ok(-1);
         };
@@ -850,7 +858,6 @@ fn check_route(lua: &Lua, ctx: &WorldRef, key: &PathKey, start: usize, batch: bo
         if start == 1 {
             record.checked = revision;
         }
-        let first = now.first().map(|b| b.first);
         let (blocked, cleared) = Block::update(&mut record.occluded, start, now);
         (first, blocked, cleared)
     };

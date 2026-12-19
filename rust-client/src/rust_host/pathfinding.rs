@@ -5216,15 +5216,17 @@ fn blocked_indices(
     params: &AgentParameters,
     waypoints: &[ComputedWaypoint],
     start_index: usize,
-) -> Option<Vec<monitor::Block>> {
-    let bounds = occlusion_bounds(params, &waypoints[(start_index - 1)..]);
+    check_incoming: bool,
+) -> Option<(Vec<monitor::Block>, Option<usize>)> {
+    let begin = start_index - usize::from(check_incoming);
+    let bounds = occlusion_bounds(params, &waypoints[(begin - 1)..]);
     let Some(nav) = NavWorld::build(ctx, params, bounds) else {
         return None;
     };
 
     let mut currently_blocked = Vec::new();
-    let mut block = |index| monitor::Block::record(&mut currently_blocked, index);
-    for i in start_index..=waypoints.len() {
+    let mut first = None;
+    for i in begin..=waypoints.len() {
         let cur = &waypoints[i - 1];
         let tight_endpoint = cur.action == LEAVE_COLUMN
             || (i > 1 && waypoints[i - 2].action == ENTER_COLUMN);
@@ -5234,7 +5236,10 @@ fn blocked_indices(
             )
             .is_none()
         {
-            block(i);
+            if i >= start_index {
+                first.get_or_insert(i);
+                monitor::Block::record(&mut currently_blocked, i);
+            }
             continue;
         }
         if i < waypoints.len() {
@@ -5254,12 +5259,13 @@ fn blocked_indices(
                 _ => check_walk_step(&nav, params, cur.position, next.position),
             };
             if !segment_ok {
-                block(i + 1);
+                if i >= start_index { first.get_or_insert(i + 1); }
+                monitor::Block::record(&mut currently_blocked, i + 1);
             }
         }
     }
 
-    Some(currently_blocked)
+    Some((currently_blocked, first))
 }
 
 fn path_status_getter(

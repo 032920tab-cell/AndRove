@@ -1552,6 +1552,51 @@ fn pathfinding_discounted_dead_end_does_not_exhaust_the_search_budget() -> mlua:
 }
 
 #[test]
+fn pathfinding_suffix_does_not_clear_an_unchecked_incoming_door() -> mlua::Result<()> {
+    let (lua, world, sched) = setup();
+    let tick = || -> mlua::Result<()> {
+        super::pathfinding::refresh(&lua, &world, 0.15)?;
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        Ok(())
+    };
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=v(64,2,20)
+        floor.Position=v(0,-1,0)
+        local doors=Instance.new("Model",workspace)
+        pass=Instance.new("PathfindingModifier",doors)
+        pass.PassThrough=true
+        local parent=doors
+        for i=1,48 do parent=Instance.new("Folder",parent) end
+        local wall=Instance.new("Part",parent)
+        wall.Anchored=true
+        wall.Size=v(1,12,20)
+        wall.Position=v(0,6,0)
+        path=game:GetService("PathfindingService"):CreatePath({AgentCanJump=false,WaypointSpacing=math.huge})
+        path:ComputeAsync(v(-20,0,0),v(20,0,0))
+        assert(#path:GetWaypoints()==2)
+        events={}
+        path.Blocked:Connect(function(i) table.insert(events,"+"..i) end)
+        path.Unblocked:Connect(function(i) table.insert(events,"-"..i) end)
+    "#).exec()?;
+    tick()?;
+    lua.load("pass.PassThrough=false").exec()?;
+    tick()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2",table.concat(events))
+        assert(path:CheckOcclusionAsync(2)==-1)
+        assert(path:CheckOcclusionAsync(1)==2)
+    "#).exec()?;
+    tick()?;
+    lua.load("assert(table.concat(events)=='+2',table.concat(events)); pass.PassThrough=true").exec()?;
+    tick()?;
+    lua.load("assert(table.concat(events)=='+2-2',table.concat(events))").exec()
+}
+
+#[test]
 fn pathfinding_suffix_extending_a_wall_preserves_its_original_event() -> mlua::Result<()> {
     let (lua, _world, sched) = setup();
     let flush = || {
