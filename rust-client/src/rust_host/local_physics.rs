@@ -17819,6 +17819,45 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_horizontal_drum_uses_round_side_and_flat_caps() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model", workspace)
+            local drum = Instance.new("Part", model)
+            drum.Anchored, drum.Shape = true, Enum.PartType.Cylinder
+            drum.Size = v(6,10,10)
+            model.PrimaryPart = drum
+            local fixed = Instance.new("Part", workspace)
+            fixed.Anchored = true
+            local function place(x,z,lift)
+                model:MoveTo(v(x,20,z))
+                assert(math.abs(drum.Position.Y-20-lift)<.0001,
+                    tostring(drum.Position).." expected lift "..lift)
+            end
+            fixed.Size = v(2,2,2)
+            fixed.Position = v(0,20,0)
+            place(4,0,0)
+            place(3.999,5,4)
+            place(0,5.999,1+math.sqrt(25-4.999^2))
+            fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,math.pi/4,0)
+            place(4,5,1+math.sqrt(25-(6-math.sqrt(2))^2))
+            fixed.Shape = Enum.PartType.Cylinder
+            fixed.Size = v(4,10,10)
+            fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,0,math.pi/2)
+            place(6,9,0)
+            place(6,8,5)
+            place(8,0,0)
+            fixed.CFrame = CFrame.new(0,20,0)
+            place(0,8,6)
+            place(5,0,0)
+            fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,math.pi/2,0)
+            place(6,6,7)
+            place(8,6,0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn model_move_to_vertical_cylinder_grazes_block_corner_in_either_order() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"

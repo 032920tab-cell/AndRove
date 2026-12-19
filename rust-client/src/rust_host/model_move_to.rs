@@ -340,6 +340,60 @@ fn upright_cylinder_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     (span > y).then_some((-span - y, span - y))
 }
 
+// At each height a horizontal drum is a rectangle with constant length
+// and variable half-width. Find the narrowest section that reaches the
+// other footprint, then invert the circular profile to get the lift.
+fn horizontal_drum_heights(drum: &BoxPose, other: &BoxPose, delta: [f64; 3]) -> Option<(f64, f64)> {
+    let [x, y, z] = delta;
+    let r = drum.frame.r;
+    let norm = r[0].hypot(r[6]);
+    let (u, v) = (r[0] / norm, r[6] / norm);
+    let along = (x*u + z*v).abs();
+    let across = (z*u - x*v).abs();
+    let half = drum.half[0];
+    let radius = drum.half[1].min(drum.half[2]);
+    let chord = |radius: f64, gap: f64| {
+        (gap < radius).then(|| ((radius-gap)*(radius+gap)).sqrt())
+    };
+    let rot = other.frame.r;
+    let span = if other.shape == 1 {
+        // Separating axes: drum length, drum width and both block axes.
+        // All four must overlap simultaneously, even at a rotated cap.
+        let mut reach = [0.; 2];
+        let mut gap = 0_f64;
+        for i in [0, 2] {
+            let len = rot[i].hypot(rot[6+i]);
+            let (a, b) = (rot[i] / len, rot[6+i] / len);
+            let parallel = (u*a + v*b).abs();
+            let cross = (u*b - v*a).abs();
+            reach[0] += parallel * other.half[i];
+            reach[1] += cross * other.half[i];
+            let remaining = (x*a + z*b).abs() - other.half[i] - parallel * half;
+            if cross > f32::EPSILON as f64 {
+                gap = gap.max(remaining / cross);
+            } else if remaining >= 0. {
+                return None;
+            }
+        }
+        if along >= half + reach[0] { return None; }
+        other.half[1] + chord(radius, gap.max(across - reach[1]))?
+    } else {
+        let side = other.half[1].min(other.half[2]);
+        let cap = other.half[0];
+        if rot[0].hypot(rot[6]) <= f32::EPSILON as f64 {
+            let width = chord(side, (along - half).max(0.))?;
+            cap + chord(radius, (across - width).max(0.))?
+        } else if (u*rot[6] - v*rot[0]).abs() <= f32::EPSILON as f64 {
+            if along >= half + cap { return None; }
+            chord(radius + side, across)?
+        } else {
+            // Perpendicular drums: each cap limits the other's chord.
+            chord(radius, (across - cap).max(0.))? + chord(side, (along - half).max(0.))?
+        }
+    };
+    (span > y).then_some((-span - y, span - y))
+}
+
 // Intersect all 15 separating-axis constraints to get the open interval of
 // upward translations that would intersect two oriented part bounds. Touching
 // faces are allowed, so a model on a floor does not move on every call.
@@ -351,6 +405,17 @@ fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
         };
         if upright(a) && upright(b) {
             return upright_cylinder_heights(a, b);
+        }
+        let horizontal = |p: &BoxPose| p.shape == 2 && p.frame.r[3].abs() <= f32::EPSILON as f64;
+        let (drum, other) = if horizontal(a) { (a, b) } else { (b, a) };
+        if horizontal(drum) {
+            let r = drum.frame.r;
+            let s = other.frame.r;
+            if upright(other) || (horizontal(other)
+                && (r[0]*s[0] + r[6]*s[6]).abs().min((r[0]*s[6] - r[6]*s[0]).abs()) <= f32::EPSILON as f64)
+            {
+                return horizontal_drum_heights(drum, other, a.frame.relative_to(b.frame.p).p);
+            }
         }
     }
     if matches!((a.shape, b.shape), (0, 2) | (2, 0)) {
