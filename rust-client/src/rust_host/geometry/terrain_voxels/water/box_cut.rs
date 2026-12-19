@@ -910,6 +910,22 @@ fn shoreline_corners_match_box_intersections_in_both_windings() {
             assert!(length3(sub3(wet.spin_load.unwrap(),expected.spin_load.unwrap()))<0.0005,
                 "{offset:?} {wet:?} {expected:?}");
         }
+        for i in 0..20 {
+            let (s,c) = (i as f64 * 0.31).sin_cos();
+            let body = Bounds {
+                center:[2.+s,3.-c,3.7], half:[1.,0.9,0.9], shape:2,
+                axes:[[c,s,0.],[-s,c,0.],[0.,0.,1.]],
+            };
+            let mut reference = CylinderCut {omega,..Default::default()};
+            tilted::add(&mut reference,body,lo,hi,1.);
+            let expected=reference.finish(body.center);
+            let wet=tilted::shell(&shell,body.center,body.axes[0],1.,0.9,omega).unwrap();
+            assert!((wet.fraction-expected.fraction).abs()<1e-6,"{i} {wet:?} {expected:?}");
+            if expected.fraction<1e-5 {continue;}
+            assert!((wet.gradient-expected.gradient).abs()<1e-5,"{i} {wet:?} {expected:?}");
+            assert!(length3(sub3(wet.center,expected.center))<1e-5,"{i} {wet:?} {expected:?}");
+            assert!(length3(sub3(wet.spin_load.unwrap(),expected.spin_load.unwrap()))<1e-4,"{i} {wet:?} {expected:?}");
+        }
         for shape in [1,3,4] {
             for i in 0..20 {
                 let (s,c) = (i as f64 * 0.31).sin_cos();

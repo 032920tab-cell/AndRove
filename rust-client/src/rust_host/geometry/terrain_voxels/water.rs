@@ -425,6 +425,9 @@ impl PoolMesh {
                 if shape==0 {
                     if let Some(wet)=sphere::shell(self,center,half[0],omega) { return Some(wet); }
                 }
+                if shape==2 {
+                    if let Some(wet)=tilted::shell(self,center,axes[0],half[0],half[1],omega) { return Some(wet); }
+                }
                 let body=box_cut::Bounds {shape,center,axes,half};
                 if let Some(wet)=body.in_shell(self,omega) { return Some(wet); }
             }
@@ -1668,12 +1671,24 @@ pub(crate) fn sample_bounds(
                     if let Some((center,r))=sphere {
                         if let Some(wet)=sphere::shell(shell,center,r,omega) { return wet; }
                     }
+                    if let Some(axis)=cylinder_axis {
+                        let dir=std::array::from_fn(|i|if i==axis {1.} else {0.});
+                        let center=scale3(add3(min,max),0.5);
+                        if let Some(wet)=tilted::shell(shell,center,dir,size[axis]*0.5,size[(axis+1)%3]*0.5,omega) {
+                            return wet;
+                        }
+                    }
                     if let Some((part,center,rotation,half))=mesh {
                         if let Some(wet)=box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
                             .and_then(|probe|probe.in_shell(shell,omega)) { return wet; }
                     }
                     if let Some((center,rotation,half,shape))=oriented {
                         let body=box_cut::Bounds {center,axes:axes_rot(&rotation),half,shape};
+                        if shape==2 {
+                            if let Some(wet)=tilted::shell(shell,center,body.axes[0],half[0],half[1],omega) {
+                                return wet;
+                            }
+                        }
                         if let Some(wet)=body.in_shell(shell,omega) { return wet; }
                     }
                 }

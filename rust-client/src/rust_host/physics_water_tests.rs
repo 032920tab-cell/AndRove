@@ -1162,6 +1162,16 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         [0.,y,4.8],&identity,[1.;3],true).touches;
     assert!(!barrel_sensor(13.7));
     assert!(barrel_sensor(13.5));
+    let drum = |p,frame:&[f64;9]| physics_water::immersion(&ctx,"pond","probe",2,p,frame,[1.;3],false);
+    assert_eq!(drum([0.,13.7,4.8],&identity).fraction,0.);
+    assert!(drum([0.,13.5,4.8],&identity).fraction>0.);
+    // Two perpendicular planes through the axle leave a quarter disk.
+    let q = drum([0.,12.,4.],&rot);
+    let arm = 4./(3.*std::f64::consts::PI);
+    assert!((q.fraction-0.25).abs()<1e-8,"{q:?}");
+    assert!((q.center[0]-arm*h).abs()<1e-8,"{q:?}");
+    assert!((q.center[2]-4.+arm).abs()<1e-8,"{q:?}");
+    assert!((q.gradient-h/std::f64::consts::PI).abs()<1e-8,"{q:?}");
     assert!((wedge.fraction-5./24.).abs()<1e-9,"{wedge:?}");
     assert!((block.center[0]-0.5*h).abs()<1e-9);
     assert!((block.center[1]-12.+0.5*h).abs()<1e-9);
