@@ -1457,6 +1457,44 @@ fn mixed_pool_projected_headroom_excludes_dry_corners() {
 }
 
 #[test]
+fn long_snapshot_channels_preserve_dry_gaps_across_compaction() {
+    let lakes = [0,1].map(|i| json!({
+        "id":format!("lake{i}"),"class_name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[0,8,0],
+            "cell_size":[1,1,1],"dimensions":[300,1,128],
+            "occupancy":(0..300*128).map(|n|n%4==i).collect::<Vec<_>>(),
+            "materials":vec![2048;300*128]}}
+    }));
+    let (_,ctx,_) = tests::setup_world(lakes.into());
+    let ids = ["lake0","lake1"].map(Arc::from);
+    let center = [150.,8.5,64.];
+    let half = [150.,0.5,64.];
+    let (_,wet) = physics_water::pool_sample(&ctx,&ids,"probe",1,center,&IDENTITY_ROT,half,None);
+    assert!((wet.fraction-0.5).abs()<1e-9,"wet fraction {}",wet.fraction);
+    assert!(len3(sub3(wet.center,[150.,8.5,63.]))<1e-8);
+}
+
+#[test]
+fn wide_snapshot_pools_merge_before_the_fragment_budget() {
+    let lakes = [0,4].map(|z| json!({
+        "id":format!("lake{z}"),"class_name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[0,8,z],
+            "cell_size":[4,4,4],"dimensions":[96,96,1],
+            "occupancy":vec![true;96*96],"materials":vec![2048;96*96]}}
+    }));
+    let (_,ctx,_) = tests::setup_world(lakes.into());
+    let center = [192.,200.,4.];
+    let half = [192.,192.,4.];
+    let ids = ["lake0","lake4"].map(Arc::from);
+    let bounds = Aabb3::from_center_extents(center,half);
+    let (_,depth) = physics_water::pool_depth(&ctx,&ids,bounds);
+    assert!((depth-1.).abs()<1e-9,"combined depth {depth}");
+    let (_,wet) = physics_water::pool_sample(&ctx,&ids,"probe",1,center,&IDENTITY_ROT,half,None);
+    assert!((wet.fraction-1.).abs()<1e-9,"wet fraction {}",wet.fraction);
+    assert!(len3(sub3(wet.center,center))<1e-8);
+}
+
+#[test]
 fn sloped_and_voxel_lakes_share_wet_volume_without_internal_walls() {
     let (_,ctx,_)=tests::setup_world(vec![
         json!({"id":"ramp","class_name":"Terrain","parent":"ws","server_owned":true,

@@ -1768,7 +1768,7 @@ fn water_runs(
     let corner = |p: [usize; 3]| {
         std::array::from_fn(|i| g.origin[i] + p[i] as f64 * g.cell_size[i])
     };
-    let mut runs = Vec::new();
+    let mut runs: Vec<box_cut::Slab> = Vec::new();
     for x in xs {
         for y in ys.clone() {
             let row = (x * g.shape[1] + y) * g.shape[2];
@@ -1778,15 +1778,29 @@ fn water_runs(
                     z += 1;
                     continue;
                 }
-                if runs.len() == 8192 {
-                    return None;
-                }
                 let start = z;
                 z += 1;
                 while z < zs.end && lake.wet(row + z) {
                     z += 1;
                 }
-                runs.push((corner([x, y, start]), corner([x + 1, y + 1, z]), 1.));
+                let low = corner([x, y, start]);
+                let high = corner([x + 1, y + 1, z]);
+                // Collapse continuous columns as we scan. A solid lake
+                // should not spend one fragment per row before clipping.
+                if let Some((a,b,_)) = runs.last_mut() {
+                    if a[0] == low[0] && b[0] == high[0] && b[1] == low[1]
+                        && a[2] == low[2] && b[2] == high[2] {
+                        b[1] = high[1];
+                        continue;
+                    }
+                }
+                if runs.len() == 8192 {
+                    // Parallel channels and single-layer lakes can also
+                    // coalesce across X. Bound repeated sorts on noisy grids.
+                    box_cut::merge_slabs(&mut runs, 1);
+                    if runs.len() > 7168 { return None; }
+                }
+                runs.push((low,high,1.));
             }
         }
     }
