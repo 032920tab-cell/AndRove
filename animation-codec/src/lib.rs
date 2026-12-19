@@ -402,6 +402,7 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
 }
 
 pub use curves::{decode_float_keys, Key as FloatKey};
+pub const CURVE_TREE: &str = "curve_tree";
 
 mod curves {
     //! CurveAnimation: per-joint Folder hierarchy with Vector3Curve
@@ -423,6 +424,37 @@ mod curves {
 
     const TICKS_PER_SECOND: f64 = 2400.0;
     const SAMPLE_RATE: f64 = 30.0;
+
+    // Keep original binary keys alongside the compatibility timeline. Skip
+    // unsupported trees as a unit rather than exposing a partial editable clip.
+    fn source<D: Dom>(dom: &D, clip: &Node<D::Id>) -> Option<Value> {
+        use std::fmt::Write;
+        let mut rows = Vec::new();
+        let mut pending: Vec<_> = clip.children.iter().rev().map(|id| (*id, 0usize)).collect();
+        let mut remaining = 4 * 1024 * 1024usize;
+        while let Some((id, parent)) = pending.pop() {
+            let node = dom.get(id)?;
+            remaining = remaining.checked_sub(256 + node.name.len())?;
+            let payload = match node.class {
+                "Folder" | "Vector3Curve" => Value::Null,
+                "EulerRotationCurve" => enumeration(&node,"RotationOrder").ok()?,
+                "FloatCurve" => match node.props.get("ValuesAndTimes") {
+                    PropRef::Bin(bytes) => {
+                        remaining = remaining.checked_sub(bytes.len()*2)?;
+                        let mut hex = String::with_capacity(bytes.len()*2);
+                        for b in bytes { write!(hex, "{b:02x}").ok()?; }
+                        Value::String(hex)
+                    }
+                    PropRef::Missing => Value::Null,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            rows.push(json!([parent,node.class,node.name,payload]));
+            pending.extend(node.children.iter().rev().map(|id| (*id, rows.len())));
+        }
+        Some(Value::Array(rows))
+    }
 
     fn f32_at(b: &[u8], at: usize) -> Option<f64> {
         Some(f32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as f64)
@@ -701,6 +733,7 @@ mod curves {
             ("name", json!(clip.name)),
             ("looped", json!(looped)),
             ("authored_hip_height", json!(1.35)),
+            (CURVE_TREE, source(dom,clip).unwrap_or(Value::Null)),
             ("priority", json!(enumeration(clip, "Priority")?)),
             ("length", json!(length)),
             ("keyframes", Value::Array(frames)),

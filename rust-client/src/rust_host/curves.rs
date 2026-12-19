@@ -258,7 +258,11 @@ fn class(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
 fn received_float(ctx: &WorldRef, id: &str) -> Option<Data> {
     let raw = world::get_property(ctx, id, "ValuesAndTimes").ok()?;
     let bytes = values::decode_hex(raw.get("$bytes_hex")?.as_str()?, 16 + MAX_KEYS * 18).ok()?;
-    let keys = animation_codec::decode_float_keys(&bytes)?;
+    float_data(&bytes)
+}
+
+fn float_data(bytes: &[u8]) -> Option<Data> {
+    let keys = animation_codec::decode_float_keys(bytes)?;
     let mut result = Vec::with_capacity(keys.len());
     for k in keys {
         let left = result.last().is_some_and(|prev: &FloatCurveKey| prev.interpolation == 2)

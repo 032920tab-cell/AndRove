@@ -550,6 +550,14 @@ impl AnimationBackend for AnimationAssetBackend {
         if let Reference::Roblox(id) = parsed {
             set_counted(&mut clip, &mut len, "asset_id", json!(id.to_string()));
         }
+        // Optional editable channels must not disqualify a playable asset.
+        if len > MAX_CLIP_BYTES {
+            let key = animation_codec::CURVE_TREE;
+            if let Some(tree) = clip.as_object_mut().and_then(|fields| fields.remove(key)) {
+                len -= 2 + crate::json_bounds::encoded_len(&Value::from(key))
+                    + crate::json_bounds::encoded_len(&tree);
+            }
+        }
         if len > MAX_CLIP_BYTES {
             return Err(AssetError::TooLarge);
         }

@@ -255,7 +255,7 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                         continue;
                     }
                     let curves = if pending.sequence_only { None } else {
-                        ensure_store(lua).local_curves.get(&pending.reference).cloned()
+                        clip.curves.clone()
                     };
                     if let Some(tree) = curves {
                         pending.builder = Some(Builder::Curves(tree, Vec::new()));

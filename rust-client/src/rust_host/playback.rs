@@ -268,13 +268,14 @@ pub(super) fn animation_bytes(lua: &Lua) -> usize {
     let mut rigs = std::collections::HashSet::new();
     let mut bytes = store.animation_clips.capacity() * size_of::<(String, Rc<animation_clip::Clip>)>()
         + store.tracks.capacity() * size_of::<Rc<RefCell<TrackState>>>();
-    for (name, preview) in &store.local_curves {
-        bytes += name.capacity() + preview.bytes;
+    for name in store.local_curves.keys() {
+        bytes += name.capacity();
     }
     for (name, clip) in &store.animation_clips {
         bytes += name.capacity();
         if clips.insert(Rc::as_ptr(clip)) {
             bytes += clip.storage_bytes(&mut rigs);
+            bytes += clip.curves.as_ref().map_or(0, |tree| tree.bytes);
         }
     }
     for track in &store.tracks {
@@ -4247,6 +4248,19 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
             }
             let mut compiled = animation_clip::Clip::compile_loaded(clip, loaded)?;
             compiled.curves = store.local_curves.get(&reference).cloned();
+            if loaded && clip.get(animation_codec::CURVE_TREE).is_some_and(Json::is_array) {
+                let imported = {
+                    let poses = compiled.poses();
+                    crate::rust_host::curves::CurvePreview::imported(clip,
+                        poses.channels.iter().map(|c|c.path.clone()),
+                        poses.numbers.iter().map(|c|c.path.iter().map(ToString::to_string).collect()))
+                };
+                if let Some(tree) = imported.filter(|tree|tree.bytes <= ANIMATION_CLIP_BUDGET
+                    .saturating_sub(store.animation_clip_bytes).saturating_sub(total)) {
+                    total += tree.bytes;
+                    compiled.curves = Some(Rc::new(tree));
+                }
+            }
             validated.push((
                 reference,
                 Some(Rc::new(compiled)),

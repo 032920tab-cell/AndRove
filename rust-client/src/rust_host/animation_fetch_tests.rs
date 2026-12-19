@@ -341,6 +341,48 @@ fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
 }
 
 #[test]
+fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
+    use base64::Engine;
+    let mut bytes = Vec::new();
+    for word in [2u32,2] { bytes.extend(word.to_le_bytes()); }
+    for value in [0_f32,1.] {
+        bytes.extend([0,0]);
+        bytes.extend(value.to_le_bytes());
+        bytes.extend([0;8]);
+    }
+    for word in [1u32,2,0,2400] {bytes.extend(word.to_le_bytes());}
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let xml = format!(r#"<roblox version="4">
+        <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Move</string></Properties>
+        <Item class="Folder" referent="b"><Properties><string name="Name">Head</string></Properties>
+        <Item class="Vector3Curve" referent="c"><Properties><string name="Name">Position</string></Properties>
+        <Item class="FloatCurve" referent="d"><Properties><string name="Name">X</string>
+        <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item>
+        </Item></Item></Item></roblox>"#);
+    let (packed,size)=animation_codec::decode_packed(xml.as_bytes()).unwrap();
+    let plain=animation_codec::decode(xml.as_bytes()).unwrap();
+    assert_eq!(size,serde_json::to_vec(&plain).unwrap().len());
+    for clip in [plain,packed] {
+        let (lua,ctx,scheduler)=setup();
+        start(&lua,&scheduler,r#"
+            local provider=game:GetService("AnimationClipProvider")
+            local ev=provider:GetClipEvaluatorAsync("asset")
+            assert(ev:Sample(.999).Head.X==0 and ev:Sample(1).Head.X==1)
+            local copy=provider:GetAnimationClipAsync("asset")
+            assert(copy:IsA("CurveAnimation") and copy.Name=="Move")
+            local x=copy.Head.Position:X()
+            assert(x.Length==2 and x:GetValueAtTime(.999)==0)
+            x:SetKeys({})
+            assert(ev:Sample(1).Head.X==1)
+            completed=true
+        "#);
+        complete(&lua,clip);
+        finish(&lua,&ctx,&scheduler);
+        assert!(lua.globals().get::<bool>("completed").unwrap());
+    }
+}
+
+#[test]
 fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

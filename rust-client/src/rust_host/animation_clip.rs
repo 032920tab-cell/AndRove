@@ -741,7 +741,7 @@ impl Clip {
                     key.as_str() != "keyframes"
                         && !(key.as_str() == "rig_data" && value.is_array())
                         && !(table.is_some()
-                            && [animation_codec::packed::PATHS, crate::animation_assets::PLAIN_LEN].contains(&key.as_str()))
+                            && [animation_codec::CURVE_TREE, animation_codec::packed::PATHS, crate::animation_assets::PLAIN_LEN].contains(&key.as_str()))
                 })
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),

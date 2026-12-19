@@ -22,6 +22,124 @@ pub(in crate::rust_host) struct CurvePreview {
 }
 
 impl CurvePreview {
+    pub(in crate::rust_host) fn imported(
+        clip: &Json,
+        joint_paths: impl Iterator<Item = Vec<String>>,
+        number_paths: impl Iterator<Item = Vec<String>>,
+    ) -> Option<Self> {
+        use std::collections::BTreeMap;
+        let rows = clip.get(animation_codec::CURVE_TREE)?.as_array()?;
+        let mut nodes = vec![PreviewNode {
+            parent: None,
+            class: "CurveAnimation".into(),
+            name: clip["name"].as_str()?.to_owned(),
+            properties: serde_json::Map::from_iter([
+                ("Loop".into(), clip["looped"].clone()),
+                (
+                    "Priority".into(),
+                    json!({"$enum":{"type":"AnimationPriority","value":clip["priority"].as_i64().unwrap_or(2)}}),
+                ),
+            ]),
+            keys: None,
+        }];
+        let mut bytes = 256 + nodes[0].name.len();
+        let mut joints = BTreeMap::<Vec<String>, Joint>::new();
+        let mut numbers = BTreeMap::new();
+        for row in rows {
+            let parent = usize::try_from(row[0].as_u64()?).ok()?;
+            let owner = nodes.get(parent)?;
+            let class = row[1].as_str()?;
+            let name = row[2].as_str()?;
+            if name.len() > 256 {
+                return None;
+            }
+            let mut properties = serde_json::Map::new();
+            let mut keys = None;
+            match class {
+                "Folder" => {}
+                "Vector3Curve" | "EulerRotationCurve" | "FloatCurve" => {
+                    let mut path = Vec::new();
+                    let mut cursor = Some(parent);
+                    while let Some(i) = cursor {
+                        let node = &nodes[i];
+                        if node.class == "Folder" {
+                            path.push(node.name.clone());
+                        }
+                        if path.len() > 64 {
+                            return None;
+                        }
+                        cursor = node.parent;
+                    }
+                    path.reverse();
+                    if class == "FloatCurve" {
+                        let data = Arc::new(if row[3].is_null() {
+                            Data::Float(Vec::new())
+                        } else {
+                            float_data(
+                                &values::decode_hex(row[3].as_str()?, 16 + MAX_KEYS * 18).ok()?,
+                            )?
+                        });
+                        bytes += data.bytes();
+                        keys = Some(data.clone());
+                        if owner.class == "Folder" && owner.name == "FaceControls" {
+                            path.push(name.into());
+                            numbers.insert(path, data);
+                        } else if let Some(axis) = ["X", "Y", "Z"].iter().position(|&a| a == name) {
+                            let joint = joints.get_mut(&path)?;
+                            let axes = match owner.class.as_str() {
+                                "Vector3Curve" => &mut joint.position,
+                                "EulerRotationCurve" => &mut joint.angles,
+                                _ => return None,
+                            };
+                            axes[axis].get_or_insert(data);
+                        }
+                    } else {
+                        let joint = joints.entry(path).or_default();
+                        if class == "EulerRotationCurve" {
+                            if name != "Rotation" {
+                                return None;
+                            }
+                            let order = row[3].as_u64().unwrap_or(0);
+                            if order > 5 {
+                                return None;
+                            }
+                            joint.order = order as usize;
+                            properties.insert(
+                                "RotationOrder".into(),
+                                json!({"$enum":{"type":"RotationOrder","value":order}}),
+                            );
+                        } else if name != "Position" {
+                            return None;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            bytes += 256 + class.len() + name.len();
+            if bytes > MAX_BYTES {
+                return None;
+            }
+            nodes.push(PreviewNode {
+                parent: Some(parent),
+                class: class.into(),
+                name: name.into(),
+                properties,
+                keys,
+            });
+        }
+        if !joints.keys().cloned().eq(joint_paths) || !numbers.keys().cloned().eq(number_paths) {
+            return None;
+        }
+        bytes += joints.len() * std::mem::size_of::<Joint>()
+            + numbers.len() * std::mem::size_of::<Arc<Data>>();
+        Some(Self {
+            nodes,
+            bytes,
+            joints: joints.into_values().collect(),
+            numbers: numbers.into_values().collect(),
+        })
+    }
+
     fn capture(ctx: &WorldRef, root: &str) -> mlua::Result<Self> {
         let mut nodes = Vec::new();
         let mut pending = vec![(root.to_owned(), None)];
