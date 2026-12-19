@@ -4472,6 +4472,40 @@ fn corner_rays_stop_inside_mesh_solids_but_not_cavities() -> mlua::Result<()> {
 }
 
 #[test]
+fn touching_others_accounts_for_welded_interiors_at_each_tolerance() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v=Vector3.new
+        local model=Instance.new("Model")
+        for _,x in {0,8} do
+            local p=Instance.new("Part",model)
+            p.Size,p.Position=Vector3.one*8,v(x,0,x)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored,mesh.Parent=true,workspace
+        local probe=Instance.new("Part",workspace)
+        probe.Anchored=true
+        for _,size in {1,.05} do
+            probe.Size=Vector3.one*size
+            for _,eps in {0,.01,.1} do
+                local function check(x,z,expected)
+                    probe.Position=v(x,0,z)
+                    for _,part in {probe,mesh} do
+                        assert(workspace:ArePartsTouchingOthers({part},eps)==expected,
+                            part.ClassName.." size "..size.." tolerance "..eps.." at "..x..","..z)
+                    end
+                    assert(not workspace:ArePartsTouchingOthers({probe,mesh},eps))
+                end
+                check(0,0,true)
+                check(8,8,true)
+                check(0,8,false)
+                check(8,0,false)
+            end
+        end
+    "#).exec()
+}
+
+#[test]
 fn casts_skip_welded_mesh_exits_but_hit_entries() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     lua.load(r#"

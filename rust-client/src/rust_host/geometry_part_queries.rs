@@ -3393,7 +3393,8 @@ fn are_parts_touching_others(
     let mut sources = Vec::with_capacity(source_ids.len());
     for id in &source_ids {
         let orig_size = point(&world::get_property(ctx, id, "Size")?)?;
-        let unshrunk = Body::load(ctx, id, None, None, &mut work)?;
+        let mut unshrunk = Body::load(ctx, id, None, None, &mut work)?;
+        unshrunk.use_welded_volume();
         for k in 0..3 {
             union_low[k] = union_low[k].min(unshrunk.bounds.low[k]);
             union_high[k] = union_high[k].max(unshrunk.bounds.high[k]);
@@ -3402,7 +3403,9 @@ fn are_parts_touching_others(
             && orig_size.iter().all(|s| *s > overlap_ignored)
         {
             let shrunk = orig_size.map(|s| (s - overlap_ignored).max(0.));
-            Some(Body::load(ctx, id, None, Some(shrunk), &mut work)?)
+            let mut body = Body::load(ctx, id, None, Some(shrunk), &mut work)?;
+            body.use_welded_volume();
+            Some(body)
         } else {
             None
         };
@@ -3446,13 +3449,14 @@ fn are_parts_touching_others(
                     continue;
                 }
                 let s = point(&world::get_property_from_world(&world, candidate, "Size")?)?;
-                let b = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                let mut b = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                b.use_welded_volume();
                 (s, b)
             }
         };
         let mut cand_default_shrunk: Option<Body> = None;
 
-        for (_, src_size, src_unshrunk, src_default_shrunk) in &sources {
+        for (src_id, src_size, src_unshrunk, src_default_shrunk) in &sources {
             // Along any world axis k, if the minimum translation separating the
             // two unshrunk AABBs is <= overlap_ignored (or < -CONTACT_EPS when
             // overlap_ignored == 0), they cannot penetrate past tolerance.
@@ -3481,8 +3485,9 @@ fn are_parts_touching_others(
                 if cand_size.iter().all(|s| *s > overlap_ignored) {
                     if cand_default_shrunk.is_none() {
                         let shrunk = cand_size.map(|s| (s - overlap_ignored).max(0.));
-                        cand_default_shrunk =
-                            Some(Body::load_candidate(ctx, candidate, None, Some(shrunk), &mut work)?);
+                        let mut body = Body::load_candidate(ctx, candidate, None, Some(shrunk), &mut work)?;
+                        body.use_welded_volume();
+                        cand_default_shrunk = Some(body);
                     }
                     let tgt_shrunk = cand_default_shrunk.as_ref().unwrap();
                     if overlap_beyond(
@@ -3512,14 +3517,10 @@ fn are_parts_touching_others(
                 size_a[i] = (size_a[i] - take_a - extra_a).max(0.);
                 size_b[i] = (size_b[i] - take_b).max(0.);
             }
-            let body_a = Body::load(
-                ctx,
-                src_ids_for(src_unshrunk, &sources),
-                None,
-                Some(size_a),
-                &mut work,
-            )?;
-            let body_b = Body::load_candidate(ctx, candidate, None, Some(size_b), &mut work)?;
+            let mut body_a = Body::load(ctx, src_id, None, Some(size_a), &mut work)?;
+            let mut body_b = Body::load_candidate(ctx, candidate, None, Some(size_b), &mut work)?;
+            body_a.use_welded_volume();
+            body_b.use_welded_volume();
             if overlap_beyond(
                 src_unshrunk,
                 &cand_unshrunk,
@@ -3657,16 +3658,6 @@ fn overlap_beyond(
         }
     }
     Ok(false)
-}
-
-fn src_ids_for<'a>(
-    target: &Body,
-    sources: &[(&'a str, V3, Body, Option<Body>)],
-) -> &'a str {
-    sources
-        .iter()
-        .find_map(|(id, _, body, _)| std::ptr::eq(body, target).then_some(*id))
-        .expect("source body comes from sources slice")
 }
 
 #[allow(clippy::too_many_arguments)]
