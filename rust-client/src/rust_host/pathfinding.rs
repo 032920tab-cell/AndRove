@@ -2742,7 +2742,36 @@ impl NavWorld {
                 if solid.bounds.high[1] <= feet+params.max_step+1e-5
                     || solid.bounds.low[1] >= feet+params.height-0.02 { continue; }
                 let ShapeGeometry::AxisAlignedYBox { center, half, rot_xz:r } = &solid.geom
-                    else { continue };
+                    else {
+                        // Only inspect surfaces entirely between probes on at
+                        // least one horizontal axis. The bounding box alone
+                        // overstates the height at the low end of a wedge.
+                        let b = solid.bounds;
+                        if ![0,2].into_iter().any(|k| {
+                            let radius = delta[k].abs()*0.5;
+                            mid[k]-radius < b.low[k] && b.high[k] < mid[k]+radius
+                        }) { continue; }
+                        let low = feet+params.max_step+1e-5;
+                        let high = feet+params.height-0.02;
+                        if high <= low { continue; }
+                        let center = [mid[0],(low+high)*0.5,mid[2]];
+                        let step = [delta[0],0.,delta[2]];
+                        let band = (high-low)*0.5;
+                        let raised = |pts: &[[f64;3];3]| triangle_support(pts,center,step,band,0.)
+                            .is_some_and(|(a,b)| a < b);
+                        let hit = match &solid.geom {
+                            ShapeGeometry::Polyhedron { .. } =>
+                                solid.geom.poly_crossings(center,step,band,0.,|a,b| a < b),
+                            ShapeGeometry::Curved { .. } =>
+                                solid.geom.curved_crossings(center,step,band,0.,|a,b| a < b),
+                            ShapeGeometry::Triangle { pts } => raised(pts),
+                            ShapeGeometry::Hull { mesh,index,floors } => floors
+                                .get_or_init(|| mesh.navigation_hull_faces(*index)).iter().any(raised),
+                            _ => false,
+                        };
+                        if hit { return true; }
+                        continue;
+                    };
                 let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
                 for (x,z,h) in [(r[0],r[2],half[0]),(r[1],r[3],half[2])] {
                     let a = x*(mid[0]-center[0])+z*(mid[2]-center[2]);

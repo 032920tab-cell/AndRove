@@ -408,6 +408,34 @@ fn thin_step_above_walk_limit_needs_a_jump_between_samples() -> mlua::Result<()>
         set(.8)
         assert(clear:CheckOcclusionAsync(1)==-1,"walkable curb")
         assert(route(false,1).Status==Enum.PathStatus.Success)
+        set(1.4)
+        curb.CFrame=curb.CFrame*CFrame.Angles(.01,0,0)
+        assert(clear:CheckOcclusionAsync(1)==2,"tilted curb")
+        curb.Shape=Enum.PartType.Cylinder
+        curb.Size=v(.06,1.4,1.4)
+        assert(clear:CheckOcclusionAsync(1)==2,"round curb")
+        curb:Destroy()
+        curb=Instance.new("WedgePart",workspace)
+        curb.Anchored=true
+        set(2.4)
+        assert(clear:CheckOcclusionAsync(1)==2,"raised wedge")
+        set(1.4)
+        assert(clear:CheckOcclusionAsync(1)==-1,"low side of wedge")
+        curb:Destroy()
+        local source=Instance.new("Part")
+        source.Size=v(.06,1.4,24)
+        for _,options in {{},{CollisionFidelity=Enum.CollisionFidelity.Hull}} do
+            curb=game:GetService("GeometryService"):BakeToMeshAsync(source,options)
+            curb.Anchored,curb.Parent=true,workspace
+            set(1.4)
+            assert(clear:CheckOcclusionAsync(1)==2,"raised mesh")
+            -- Triangle faces above .25 also trigger the separate floating
+            -- overhang check. Keep the shell below that threshold.
+            local top=options.CollisionFidelity and .8 or .2
+            curb.Position=v(.37,top-.7,0)
+            assert(clear:CheckOcclusionAsync(1)==-1,"low mesh")
+            curb:Destroy()
+        end
     "#).exec()
 }
 
