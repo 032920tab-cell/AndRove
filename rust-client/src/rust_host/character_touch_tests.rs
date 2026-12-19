@@ -112,6 +112,36 @@ fn pre_simulation_joint_targets_move_the_limb_before_contacts() {
 }
 
 #[test]
+fn welded_sensor_detects_enclosed_limbs_but_not_empty_corners() {
+    let (lua,ctx,sched) = setup(true);
+    lua.load(r#"
+        local model=Instance.new("Model")
+        for _,x in {0,16} do
+            local block=Instance.new("Part",model)
+            block.Size=Vector3.one*16
+            block.Position=Vector3.new(x,4,x)
+        end
+        zone=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        zone.Anchored,zone.CanCollide,zone.CanTouch=true,false,true
+        zone.Parent=workspace
+        hits,ends=0,0
+        local head=workspace.Tester.Head
+        zone.Touched:Connect(function(p) if p==head then hits+=1 end end)
+        zone.TouchEnded:Connect(function(p) if p==head then ends+=1 end end)
+        function touching()
+            return table.find(zone:GetTouchingParts(),head)~=nil
+        end
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<(usize,usize,bool)>(&lua,"return hits,ends,touching()"),(1,0,true));
+    for (x,z,expected) in [(-8,8,(1,1,false)),(-8,-8,(2,1,true)),(8,-8,(2,2,false))] {
+        lua.load(format!("zone.Position=Vector3.new({x},4,{z})")).exec().unwrap();
+        pump(&lua,&ctx,&sched,2);
+        assert_eq!(eval::<(usize,usize,bool)>(&lua,"return hits,ends,touching()"),expected);
+    }
+}
+
+#[test]
 fn an_anchored_part_moved_onto_the_standing_live_character_fires_touched_once_then_touch_ended() {
     let (lua, ctx, sched) = setup(true);
     lua.load(

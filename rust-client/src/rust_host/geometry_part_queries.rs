@@ -570,8 +570,8 @@ impl Body {
             faces.push(indices);
         }
         let closed = closed_edges(&edges);
-        // Reuse the decode-time edge counts. Only navigation opts into
-        // treating touching solids as a shell; normal queries stay strict.
+        // Reuse the decode-time edge counts. Volume sensors and navigation
+        // opt into welded interiors; other queries keep the strict shell.
         let welded_shell = welded && {
             for count in edges.values_mut() {
                 *count = if *count % 2 == 0 { 2 } else { 1 };
@@ -2130,15 +2130,21 @@ impl FixedGeometry {
         matches!(&self.0.geometry, Geometry::Mesh(m) if m.closed)
     }
 
-    // Baked parts can touch along a welded edge. For navigation, pairs
+    // Baked parts can touch along a welded edge. For volume checks, pairs
     // of coincident edge uses cancel; still reject any unpaired boundary.
-    pub(in crate::rust_host) fn navigation_mesh(ctx: &WorldRef, id: &str, work: &mut usize,
-        index_budget: &mut usize, zone: bool)
+    pub(in crate::rust_host) fn volume_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
         let Some(mut geometry) = Self::query_mesh(ctx,id,work)? else { return Ok(None) };
         if let Geometry::Mesh(mesh) = &mut geometry.0.geometry {
             mesh.closed |= mesh.welded_shell;
         }
+        Ok(Some(geometry))
+    }
+
+    pub(in crate::rust_host) fn navigation_mesh(ctx: &WorldRef, id: &str, work: &mut usize,
+        index_budget: &mut usize, zone: bool)
+        -> mlua::Result<Option<Self>> {
+        let Some(mut geometry) = Self::volume_mesh(ctx,id,work)? else { return Ok(None) };
         // Open obstacles only emit individual faces. Zones and closed
         // shells also test the whole mesh repeatedly at route samples.
         if zone || geometry.closed_shell() {
