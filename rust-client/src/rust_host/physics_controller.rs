@@ -2041,6 +2041,29 @@ mod checks {
     }
 
     #[test]
+    fn inactive_manual_drive_sleeps_and_wakes_when_support_recovers() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(format!("{SETUP}\n{}", r#"
+            workspace.Gravity=0
+            s.UpdateType=Enum.SensorUpdateType.Manual
+            s.SensedPart=workspace.Baseplate
+            s.HitFrame=CFrame.identity
+            s.HitNormal=-Vector3.yAxis
+            m.ActiveController=g
+            sensor=s
+            body=p
+            assert(not g.Active)
+        "#)).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
+        let before = simulation_runs(&lua);
+        tests::pump_frames(&lua, &ctx, &sched, 12, 1./60.);
+        assert_eq!(simulation_runs(&lua), before, "inactive controller kept solver awake");
+        lua.load("sensor.HitNormal=Vector3.yAxis").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("assert(body.Position.X>.1, tostring(body.Position))").exec().unwrap();
+    }
+
+    #[test]
     fn manual_controller_recovers_when_floor_turns_upright_mid_step() {
         for steps in [1, 4, 60] {
             run(&format!(r#"

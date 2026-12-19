@@ -5641,7 +5641,10 @@ fn run_simulation(
     for drive in controllers {
         if let Some(&(index, member)) = member_lookup.get(drive.root.as_str()) {
             let body = &mut assemblies[index];
-            body.controller_driven = true;
+            // Keep probing automatic sensors, but an invalid manual sample
+            // alone must not keep a stationary assembly awake. A moving
+            // support can still activate the drive during a later substep.
+            body.controller_driven |= drive.active() || drive.needs_probe();
             if drive.active() {
                 body.walk = None;
                 body.humanoid_walk_vel = None;
@@ -6081,6 +6084,7 @@ fn run_simulation(
         for (index, member, drive) in &mut bound_controllers {
             if drive.active() {
                 let body = &mut assemblies[*index];
+                body.controller_driven = true;
                 body.walk = None;
                 body.humanoid_walk_vel = None;
                 drive.apply(body, *member, h, gravity);
