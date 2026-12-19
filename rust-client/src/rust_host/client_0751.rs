@@ -3189,6 +3189,43 @@ mod tests {
     }
 
     #[test]
+    fn navigation_transfers_across_opposite_half_cell_boundaries() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav=game:GetService("NavigationService")
+            local function platform(z,depth)
+                local p=Instance.new("Part",workspace)
+                p.Anchored=true
+                p.Size,p.Position=Vector3.new(8,2,depth),Vector3.new(0,-1,z)
+                return function(x)
+                    local a=Instance.new("Attachment",p)
+                    a.Position=Vector3.new(x,1,0)
+                    return a
+                end
+            end
+            local function link(a,b,label)
+                local l=Instance.new("PathfindingLink",workspace)
+                l.Attachment0,l.Attachment1,l.Label=a,b,label
+                l.IsBidirectional=true
+            end
+            local start,goal=platform(-32,8)(0),platform(32,8)(0)
+            local raft=platform(1,1)
+            link(start,raft(-1),"South")
+            link(raft(1),goal,"North")
+            local options={AgentRadius=2,AgentCanJump=false}
+            for _,reverse in {false,true} do
+                local a,b=start.WorldPosition,goal.WorldPosition
+                if reverse then a,b=b,a end
+                local result=nav:FindPathAsync(a,b,options)
+                assert(result.status==Enum.PathStatus.Success,result.status.Name)
+                local w=result.waypoints
+                assert(#w==4 and w[1].label==(reverse and "North" or "South"))
+                assert(math.abs(w[2].position.X-w[3].position.X)==2)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn navigation_link_transfers_honor_configured_step_height() {
         let (lua, _) = setup();
         lua.load(r#"

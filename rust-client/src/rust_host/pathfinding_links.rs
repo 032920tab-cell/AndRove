@@ -435,15 +435,18 @@ impl Graph {
                     continue;
                 }
                 shared.insert(location, here);
-                let cx = ((stop.pos[0] - origin[0]) / cell).round() as i16;
-                let cz = ((stop.pos[2] - origin[2]) / cell).round() as i16;
+                let x_cell = (stop.pos[0] - origin[0]) / cell;
+                let z_cell = (stop.pos[2] - origin[2]) / cell;
+                // Use half-open bins for peers. Rounding +/-0.5 away
+                // from zero separates stops one cell apart by two bins.
+                let bin = (x_cell.floor() as i16, z_cell.floor() as i16);
                 // Two distinct stops can share a narrow platform without
                 // any intervening grid node. Check only local stops, and
                 // cap the extra work when a creator stacks hundreds of links.
                 let mut neighbors = 0;
                 'near: for dx in -1..=1 {
                     for dz in -1..=1 {
-                        let Some(group) = stops.get(&(cx + dx, cz + dz)) else {
+                        let Some(group) = stops.get(&(bin.0 + dx, bin.1 + dz)) else {
                             continue;
                         };
                         for &(prior, peer) in group {
@@ -467,13 +470,16 @@ impl Graph {
                         }
                     }
                 }
-                stops.entry((cx, cz)).or_default().push((here, stop));
-                for gx in cx - 1..=cx + 1 {
+                stops.entry(bin).or_default().push((here, stop));
+                // Include both boundary points when the stop is exactly
+                // halfway between grid lines. The radial test trims corners.
+                let grid_range = |v: f64| (v - 1.5).ceil() as i16..=(v + 1.5).floor() as i16;
+                for gx in grid_range(x_cell) {
                     let x = origin[0] + gx as f64 * cell;
                     if x < bounds.low[0] || x > bounds.high[0] {
                         continue;
                     }
-                    for gz in cz - 1..=cz + 1 {
+                    for gz in grid_range(z_cell) {
                         let z = origin[2] + gz as f64 * cell;
                         if z < bounds.low[2]
                             || z > bounds.high[2]
