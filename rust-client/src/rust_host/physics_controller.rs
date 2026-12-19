@@ -624,7 +624,10 @@ impl Drive {
                 let rate = len3(spin);
                 if self.sensor.is_some() && rate * h > 1e-8 {
                     let axis = scale3(spin, rate.recip());
-                    let v = plane(sub3(base, transport), axis);
+                    // Sideways climbing changes the speed around the ladder.
+                    // Curve the achieved velocity, excluding straight transport
+                    // and motion along the spin axis, within the remaining force.
+                    let v = plane(sub3(b.lin_vel, transport), axis);
                     self.follow_arc(b, axis, rate * h, v, cap - len3(change));
                 }
             }
@@ -923,6 +926,44 @@ mod checks {
             assert((p.Position-ladder.Position-arm).Magnitude<.005,tostring(p.Position))
             assert((p.AssemblyLinearVelocity-expected).Magnitude<.005,tostring(p.AssemblyLinearVelocity))
             assert(c.Active)
+        "#)
+    }
+
+    #[test]
+    fn rotating_truss_steering_spends_only_remaining_climb_force() {
+        run(r#"
+            workspace.Gravity=0
+            local c=Instance.new("ClimbController",m)
+            m.ActiveController=c
+            s.SensorMode=Enum.SensorMode.Ladder
+            m.ClimbSensor=s
+            c.MoveSpeedFactor=.5
+            local ladder=Instance.new("TrussPart",workspace)
+            ladder.Anchored=true
+            ladder.Size=v(2,30,2)
+            ladder.Position=v(0,15,-2.5)
+            local h=1/240
+            for _, spin in {-4,4} do
+                ladder.AssemblyAngularVelocity=v(0,spin,0)
+                for _, cap in {.25,.55,2} do
+                    p.CFrame=CFrame.new(0,3,0)
+                    p.AssemblyAngularVelocity=Vector3.zero
+                    m.MovingDirection=v(.8,.6,0)
+                    local target=v(2.5*spin+4.8,3.6,0)
+                    local incoming=target-v(.5,0,0)
+                    p.AssemblyLinearVelocity=incoming
+                    c.MoveMaxForce=p.AssemblyMass*cap/h
+                    workspace:StepPhysics(h)
+                    local speed=incoming.X+math.min(.5,cap)
+                    local angle=math.sign(spin)*math.min(math.abs(spin)*h,math.max(0,cap-.5)/math.abs(speed))
+                    local exit=v(speed*math.cos(angle),3.6,-speed*math.sin(angle))
+                    assert((p.AssemblyLinearVelocity-exit).Magnitude<.0001,
+                        tostring(p.AssemblyLinearVelocity).." expected "..tostring(exit))
+                    assert((p.AssemblyLinearVelocity-incoming).Magnitude<=cap+.0001)
+                    local chord=angle==0 and exit or v(speed*math.sin(angle)/angle,3.6,speed*(math.cos(angle)-1)/angle)
+                    assert((p.Position-v(0,3,0)-chord*h).Magnitude<.00001,tostring(p.Position))
+                end
+            end
         "#)
     }
 
