@@ -583,6 +583,28 @@ pub(super) fn extension(
 }
 
 impl Impact {
+    // When a reversal cannot get its own substep, sweep the chord
+    // between legal stations, not a straight flight through the stop.
+    // Keep center-of-mass motion and restore outgoing speed only if
+    // the sweep was not interrupted by another collision.
+    pub(super) fn sweep_chord(&mut self, mc: &MechanicalConstraintSpec,
+                              bodies: &mut [SimulatedAssembly], h: f64) {
+        if h <= 0. || self.shift == [0.;3] { return; }
+        let [ma,mb] = [&mc.ep0,&mc.ep1].map(|ep|
+            ep.body().map_or(0., |i| bodies[i].mass.recip()));
+        if ma + mb <= 0. { return; }
+        let correction = scale3(self.shift, h.recip());
+        for (ep,weight) in [(&mc.ep0,-ma),(&mc.ep1,mb)] {
+            if let Some(i) = ep.body() {
+                bodies[i].lin_vel = add3(bodies[i].lin_vel,scale3(correction,weight/(ma+mb)));
+            }
+        }
+        self.end = add3(self.end,self.shift);
+        self.speed = add3(self.speed,correction);
+        self.change = sub3(self.change,correction);
+        self.shift = [0.;3];
+    }
+
     pub(super) fn resolve(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
         let (p, _, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
         let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);

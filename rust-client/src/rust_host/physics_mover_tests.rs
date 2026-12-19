@@ -3261,6 +3261,7 @@ fn translating_stop_launches_a_stationary_slider_into_a_post() {
 #[test]
 fn simultaneous_slider_stops_do_not_hide_later_turnarounds() {
     run(r#"
+      for _,mode in {"shared","staggered","reachable"} do
         local cases={}
         for i=1,48 do
             local base,a=body(0)
@@ -3276,20 +3277,30 @@ fn simultaneous_slider_stops_do_not_hide_later_turnarounds() {
             post.Size=v(.25,4,.25)
             post.CanCollide=true
             local limit=if i<=24 then .5 else 1.5
-            post.Position=base.Position+v(limit+.4,0,0)
+            if mode~="shared" then limit+=i/256 end
+            post.Position=base.Position+v(limit+(if mode=="reachable" then .2 else .4),0,0)
             local j=Instance.new(if i%2==0 then "PrismaticConstraint" else "CylindricalConstraint",workspace)
             j.Attachment0,j.Attachment1=a,b
             j.LimitsEnabled,j.Restitution=true,1
             j.LowerLimit,j.UpperLimit=-3,limit
-            table.insert(cases,{base,q,post,limit})
+            table.insert(cases,{base,q,post,limit,j})
         end
         step()
         for i,t in cases do
             local base,q,post,limit=unpack(t)
-            near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post "..i)
-            near(q.Position,base.Position+v(2*limit-2,0,0),"travel "..i)
-            near(q.AssemblyLinearVelocity,v(-120,0,0),"outgoing "..i)
+            if mode=="reachable" then
+                assert(post.AssemblyLinearVelocity.X>0,"missed post "..i)
+            else
+                near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post "..i)
+                near(q.Position,base.Position+v(2*limit-2,0,0),"travel "..i)
+                near(q.AssemblyLinearVelocity,v(-120,0,0),"outgoing "..i)
+            end
+            t[5]:Destroy()
+            base:Destroy()
+            q:Destroy()
+            post:Destroy()
         end
+      end
     "#)
 }
 

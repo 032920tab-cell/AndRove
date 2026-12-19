@@ -5782,6 +5782,7 @@ fn run_simulation(
             }
         }
     }
+    let mut rail_budget_full = false;
     if (!pendulums.is_empty() || !spring_stops.is_empty() || !bouncing_rails.is_empty())
         && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
@@ -5795,11 +5796,20 @@ fn run_simulation(
                 sensors, dt, gravity, &mut boundaries);
             regular_steps = regular_steps.max(required.min(cap - boundaries.len()));
         }
+        // Staggered turnarounds need separate sweeps: a chord alone can
+        // miss a contact near the turnaround. Allow one additional split
+        // per rail while respecting both aggregate work limits. A single
+        // rapidly bouncing rail must not consume the other rails' slots.
+        let rail_cap = (cap + bouncing_rails.len().min(64))
+            .min(budget / count / count)
+            .min(MAX_EXPLICIT_BODY_STEPS / count);
         for &index in &bouncing_rails {
-            if regular_steps + boundaries.len() >= cap { break; }
+            let used = regular_steps + boundaries.len();
+            if used >= rail_cap { break; }
             slider::crossings(&mech_constraints[index], &assemblies, dt, gravity, &mut boundaries,
-                cap - regular_steps, colliders, sensors);
+                rail_cap.min(cap.max(used+1)) - regular_steps, colliders, sensors);
         }
+        rail_budget_full = regular_steps + boundaries.len() >= cap;
     }
     let regular_h = dt / regular_steps as f64;
     // Split only steps containing an actual deadline. Scaling walk input
@@ -6036,7 +6046,11 @@ fn run_simulation(
             let mc = &mech_constraints[index];
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| slider::release_stop(mc, b, gravity * h));
-            if let Some(hit) = slider::impact(mc, &assemblies, h) {
+            if let Some(mut hit) = slider::impact(mc, &assemblies, h) {
+                if rail_budget_full {
+                    loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                        |b| hit.sweep_chord(mc,b,h));
+                }
                 limit_impacts.push((index, hit));
             }
         }
