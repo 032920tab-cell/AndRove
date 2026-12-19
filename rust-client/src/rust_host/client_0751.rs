@@ -2726,12 +2726,16 @@ mod tests {
             end
             for i=1,8 do
                 t:FillBlock(CFrame.new(512+i*8,2,0), Vector3.one*8, Enum.Material.Rock)
+                t:FillBlock(CFrame.new(-512-i*8,2,0), Vector3.one*8, Enum.Material.Rock)
                 update("TraversingPath")
             end
             bridge(Enum.Material.Air)
             followers[1]:Update(start)
             t:FillBlock(CFrame.new(-512,2,0), Vector3.one*8, Enum.Material.Rock)
             update("Failed")
+            -- Every follower must see the second region even after the
+            -- first follower has consumed the change journal.
+            t:FillBlock(CFrame.new(768,2,0), Vector3.one*8, Enum.Material.Rock)
             bridge(Enum.Material.Grass)
             update("TraversingPath")
         "#).exec().unwrap();

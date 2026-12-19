@@ -215,6 +215,12 @@ fn remote_terrain_edits_do_not_queue_unaffected_routes() -> mlua::Result<()> {
     assert_eq!(registry(&lua)?.borrow().monitor.route_scans,1);
     lua.load("t:FillBlock(CFrame.new(512,2,0),Vector3.one*8,Enum.Material.Rock)").exec()?;
     assert_eq!(tick()?,0,"distant terrain queued NPCs");
+    lua.load(r#"
+        t:FillBlock(CFrame.new(-768,2,0),Vector3.one*8,Enum.Material.Rock)
+        t:FillBlock(CFrame.new(768,2,0),Vector3.one*8,Enum.Material.Rock)
+    "#).exec()?;
+    assert_eq!(tick()?,0,"separate distant edits queued routes in the gap");
+    assert_eq!(registry(&lua)?.borrow().monitor.route_scans,1);
     lua.load("t:FillBlock(CFrame.new(0,-2,0),Vector3.new(16,4,16),Enum.Material.Air)").exec()?;
     assert_eq!(tick()?,4);
     tick()?;
@@ -401,6 +407,9 @@ pub(in crate::rust_host) struct Monitor {
     header: Option<world::HeaderMark>,
     revision: u64,
     last_terrain_edit: Option<Bounds>,
+    // Only allocate for multiple regions. The physics journal bounds
+    // the number of regional entries retained in one sample.
+    other_terrain_edits: Vec<Bounds>,
     pub(super) clear_air: Option<Bounds>,
     rigs: Option<Box<RigFilter>>,
     #[cfg(test)]
@@ -507,15 +516,19 @@ pub(super) fn only_character_changes(
 }
 
 impl Monitor {
+    fn terrain_misses(&self, region: Bounds) -> bool {
+        self.last_terrain_edit.is_some_and(|first| !region.overlaps(&first))
+            && !self.other_terrain_edits.iter().any(|edit| region.overlaps(edit))
+    }
+
     pub(crate) fn unaffected(&self, checked: u64, params: &AgentParameters,
         start: [f64; 3], finish: [f64; 3]) -> bool {
         // All followers share the sample, including later callers for whom
         // sample() has no new edits. Missing a revision requires a recheck.
         if checked.checked_add(1) != Some(self.revision) { return false; }
-        self.last_terrain_edit.is_some_and(|edit| {
-            let bounds = search_bounds(start, finish);
-            !bounds.with_snap_margin(params, start, finish).navigation_region(params).overlaps(&edit)
-        })
+        if self.last_terrain_edit.is_none() { return false; }
+        let bounds = search_bounds(start, finish);
+        self.terrain_misses(bounds.with_snap_margin(params, start, finish).navigation_region(params))
     }
 
     pub(crate) fn navigation_revision(&mut self, ctx: &WorldRef) -> u64 {
@@ -554,6 +567,7 @@ impl Monitor {
     pub(super) fn storage_bytes(&self, owner: usize) -> usize {
         if self.world != owner { return 0; }
         self.rigs.as_ref().map_or(0, |rigs| rigs.storage_bytes())
+            + self.other_terrain_edits.capacity() * std::mem::size_of::<Bounds>()
             + self.pending.capacity() * std::mem::size_of::<PathKey>()
             + self.pending.iter().map(|(_,id)| id.capacity()).sum::<usize>()
             + self.scans.capacity() * std::mem::size_of::<PathKey>()
@@ -562,9 +576,9 @@ impl Monitor {
 
     // Consult the shared, non-consuming world change log. A hierarchy edit
     // can move a whole model; a dropped history must also force a new scan.
-    fn sample(&mut self, world: &World) -> Option<Bounds> {
-        // A single conservative union keeps storage constant even for
-        // thousands of brushes between samples. None means no spatial proof.
+    fn sample(&mut self, world: &World) {
+        // A no-op sample must preserve the last revision for followers
+        // sharing this monitor. Reset the extra regions on the first edit.
         let mut edits: Option<Bounds> = None;
         let nodes = &world.nodes;
         let header = nodes.header_mark();
@@ -590,10 +604,11 @@ impl Monitor {
                             low: lo.map(|v| f64::from(v)*scale),
                             high: hi.map(|v| (f64::from(v)+1.)*scale),
                         };
-                        let union = edits.get_or_insert(bounds);
-                        for k in 0..3 {
-                            union.low[k] = union.low[k].min(bounds.low[k]);
-                            union.high[k] = union.high[k].max(bounds.high[k]);
+                        if edits.is_none() {
+                            self.other_terrain_edits.clear();
+                            edits = Some(bounds);
+                        } else {
+                            self.other_terrain_edits.push(bounds);
                         }
                         return;
                     }
@@ -624,13 +639,15 @@ impl Monitor {
             RigFilter::trim(&mut self.rigs, prior_entries);
         }
         if dirty || edits.is_some() {
+            if dirty || self.other_terrain_edits.is_empty() {
+                self.other_terrain_edits = Vec::new();
+            }
             self.last_terrain_edit = if dirty { None } else { edits };
             self.clear_air = None;
             self.revision = self.revision.wrapping_add(1).max(1);
         }
         self.header = Some(header);
         self.cursor = Some(nodes.sync_cursor());
-        if dirty { None } else { edits }
     }
 }
 
@@ -661,6 +678,8 @@ pub(in crate::rust_host) fn refresh(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> 
             let ids = signals::observed_ids(lua, ctx, &["Blocked", "Unblocked"]);
             if ids.is_empty() {
                 monitor.cursor = None;
+                monitor.other_terrain_edits = Vec::new();
+                monitor.last_terrain_edit = None;
                 monitor.rigs = None;
                 monitor.pending = Default::default();
                 monitor.scans = Default::default();
@@ -668,7 +687,7 @@ pub(in crate::rust_host) fn refresh(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> 
             }
             let world = ctx.borrow();
             let previous = monitor.revision;
-            let edits = monitor.sample(&world);
+            monitor.sample(&world);
             for (key, record) in paths.iter_mut() {
                 if key.0 == owner
                     && record.status == PathStatusKind::Success
@@ -679,11 +698,11 @@ pub(in crate::rust_host) fn refresh(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> 
                     // Only a fully checked route can inherit the previous
                     // revision. New and resubscribed routes may have missed
                     // older changes outside the current edit region.
-                    if let Some(region) = edits.filter(|_| previous != 0
-                        && record.checked == previous && !record.waypoints.is_empty())
+                    if monitor.last_terrain_edit.is_some() && previous != 0
+                        && record.checked == previous && !record.waypoints.is_empty()
                     {
                         let bounds = occlusion_bounds(&record.params, &record.waypoints);
-                        if !bounds.navigation_region(&record.params).overlaps(&region) {
+                        if monitor.terrain_misses(bounds.navigation_region(&record.params)) {
                             record.checked = monitor.revision;
                             continue;
                         }
