@@ -3189,6 +3189,32 @@ mod tests {
     }
 
     #[test]
+    fn navigation_configured_high_step_keeps_head_clearance() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function part(size, position)
+                local p = Instance.new("Part", workspace)
+                p.Anchored, p.Size, p.Position = true, size, position
+            end
+            part(Vector3.new(60,1,60), Vector3.new(0,-.5,0))
+            part(Vector3.new(12,3,8), Vector3.new(0,1.5,0))
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local options = {NavigationMeshConfiguration=cfg, AgentCanJump=false}
+            local start, goal = Vector3.new(0,0,15), Vector3.new(0,3,0)
+            local function check(step, expected)
+                cfg.AgentMaxStepHeight=step
+                local route=nav:FindPathAsync(start,goal,options)
+                assert((route.status==Enum.PathStatus.Success)==expected,step..":"..route.status.Name)
+            end
+            check(2,false)
+            check(3,true)
+            part(Vector3.new(60,1,60),Vector3.new(0,8,0))
+            check(3,false)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn navigation_mesh_dimensions_and_step_height_drive_routes() {
         let (lua, _) = setup();
         lua.load(r#"

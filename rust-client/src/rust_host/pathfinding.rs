@@ -145,6 +145,12 @@ impl Default for AgentParameters {
 }
 
 impl AgentParameters {
+    // Nearby step faces may overlap the lower body during an ascent.
+    // Keep the upper clearance check even for oversized step settings.
+    fn step_band(&self) -> f64 {
+        STEP_CLIMB.max(self.max_step).min(self.height * 0.6)
+    }
+
     pub(super) fn navigation_default() -> Self {
         Self { navigation_links: true, ..Self::default() }
     }
@@ -2689,7 +2695,7 @@ impl NavWorld {
         let Some(bidx) = self.bucket_index(x, z) else {
             return None;
         };
-        let step_band = STEP_CLIMB.min(params.height * 0.6);
+        let step_band = params.step_band();
         let head_y = floor_y + params.height;
 
         // 1. Check solid clearance above floor_y.
@@ -2727,7 +2733,7 @@ impl NavWorld {
                 }
             }
 
-            // Full AgentRadius check above `floor_y + step_band` (catches all walls > 2.5 studs & ceilings).
+            // Full AgentRadius check above the step band for walls and ceilings.
             if !radius_clear {
                 continue;
             }
@@ -3416,11 +3422,11 @@ fn check_walk_step(
     let dist_xz = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
     let step = probe_stride(nav, params.radius, (params.radius * 0.6).clamp(0.45, 1.0), p1, p2);
     let samples = ((dist_xz / step).ceil() as usize).max(2);
-    let step_band = STEP_CLIMB.min(params.height * 0.6);
+    let step_band = params.step_band();
 
     if dy >= -STEP_CLIMB - 1e-4 {
         if nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
-        // Walk on flat, ramp, or stairs (`|dy| <= 2.5`).
+        // Walk on flat ground, ramps, or steps within the configured rise.
         let mut support = p1[1];
         for i in 1..samples {
             let t = i as f64 / samples as f64;
@@ -3503,7 +3509,7 @@ fn check_jump_arc(
         return false;
     }
 
-    let step_band = STEP_CLIMB.min(params.height * 0.6);
+    let step_band = params.step_band();
     let max_foot_y = p1[1] + MAX_JUMP_HEIGHT;
     let min_foot_y = p1[1].max(p2[1]);
     if min_foot_y > max_foot_y + 1e-3 {
