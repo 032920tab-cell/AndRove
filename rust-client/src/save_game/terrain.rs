@@ -787,23 +787,14 @@ impl Liquid {
                             add([start[0],y,start[2]],[end[0],y,end[2]],*pair);
                         }
                         Layer::Cells(cells)=>{
-                            // Extrude identical X runs across adjacent rows.
-                            // Ignore edits outside the queried part of a tile.
+                            // Extend each run independently: a changing shore
+                            // elsewhere in this row need not split the channel.
                             let width=(end[0]-start[0]+1) as usize;
-                            let mut z=start[2];
-                            while z<=end[2] {
+                            for z in start[2]..=end[2] {
                                 let base=Self::key([start[0],y,z]).1;
                                 let row=&cells[base..base+width];
                                 let column=base%64;
                                 let level=(y-start[1]) as u8;
-                                let first_z=z;
-                                z+=1;
-                                while z<=end[2] {
-                                    let next=base+8*(z-first_z) as usize;
-                                    if &cells[next..next+width]!=row
-                                        || next_y[next%64..next%64+width]!=next_y[column..column+width] {break;}
-                                    z+=1;
-                                }
                                 let mut x=start[0];
                                 while x<=end[0] {
                                     let first_x=x;
@@ -821,7 +812,13 @@ impl Liquid {
                                         let mut top=pair[1];
                                         let mut last_y=y;
                                         let len=(x-first_x+1) as usize;
-                                        let rows=(z-first_z) as usize;
+                                        let mut rows=1;
+                                        while rows<=(end[2]-z) as usize {
+                                            let i=base+offset+8*rows;
+                                            if cells[i..i+len]!=row[offset..offset+len]
+                                                || next_y[i%64..i%64+len].iter().any(|&v|v>level) {break;}
+                                            rows+=1;
+                                        }
                                         // Only an uninterrupted water column can be
                                         // represented by a single bottom/top pair.
                                         while top==255 && last_y<end[1] {
@@ -834,13 +831,13 @@ impl Liquid {
                                             last_y+=1;
                                             top=next[1];
                                         }
-                                        if last_y>y {
+                                        if rows>1 || last_y>y {
                                             for r in 0..rows {
                                                 let i=column+offset+8*r;
                                                 next_y[i..i+len].fill((last_y-start[1]+1) as u8);
                                             }
                                         }
-                                        add([first_x,y,first_z],[x,last_y,z-1],[pair[0],top]);
+                                        add([first_x,y,z],[x,last_y,z+rows as i32-1],[pair[0],top]);
                                     }
                                     x+=1;
                                 }
@@ -1093,14 +1090,35 @@ mod tests {
         }
         lake.write_layer([-1,0,-1], &tile);
         let mut cuts = Vec::new();
-        assert!(lake.visit([-7,0,-7],[-2,0,-2],4,|a,b,v| cuts.push((a,b,v))));
+        // The height change on the right must not split the left channel.
+        assert!(lake.visit([-7,0,-7],[-2,0,-2],3,|a,b,v| cuts.push((a,b,v))));
         assert_eq!(cuts, vec![
-            ([-7,0,-7],[-5,0,-5],[12,142]),
+            ([-7,0,-7],[-5,0,-2],[12,142]),
             ([-3,0,-7],[-2,0,-5],[0,255]),
-            ([-7,0,-4],[-5,0,-2],[12,142]),
             ([-3,0,-4],[-2,0,-2],[0,128]),
         ]);
-        assert!(!lake.visit([-7,0,-7],[-2,0,-2],3,|_,_,_|{}));
+        assert!(!lake.visit([-7,0,-7],[-2,0,-2],2,|_,_,_|{}));
+    }
+
+    #[test]
+    fn changing_shore_preserves_exact_budget_for_parallel_channels() {
+        let mut lake=Liquid::default();
+        let mut tile=[[0,0];512];
+        for (z,row) in tile[..64].chunks_exact_mut(8).enumerate() {
+            row[0]=[0,20+z as u8];
+            row[2]=[0,255];
+            row[4]=[32,90];
+            row[6]=[0,180];
+        }
+        for x in 0..40 { lake.write_layer([x,0,0],&tile); }
+        let mut count=0;
+        let mut volume=0usize;
+        assert!(lake.visit([0;3],[319,7,7],512,|a,b,[base,top]| {
+            count+=1;
+            volume+=(b[2]-a[2]+1) as usize * usize::from(top-base);
+        }));
+        assert_eq!(count,40*(8+3));
+        assert_eq!(volume,40*(188+8*(255+58+180)));
     }
 
     #[test]
