@@ -2224,6 +2224,27 @@ fn navigation_large_clearance_only_expands_relevant_obstacles() {
     assert!(!nav.cylinder_air_clear(0., 0., params.radius, 0., 4.));
 }
 
+// Visit just the perimeter. Preserve x-major order because the first
+// equally good candidate wins when projecting an endpoint.
+fn snap_ring(ring: i32) -> impl Iterator<Item = (i32, i32)> {
+    (-ring..=ring).flat_map(move |x| {
+        let stride = if x.abs() == ring { 1 } else { (2 * ring) as usize };
+        (-ring..=ring).step_by(stride).map(move |z| (x, z))
+    })
+}
+
+#[test]
+fn snap_rings_keep_original_tie_order_without_interior_points() {
+    for ring in 1..=32i32 {
+        let reference = (-ring..=ring).flat_map(|x| {
+            (-ring..=ring).filter_map(move |z| {
+                (x.abs() == ring || z.abs() == ring).then_some((x, z))
+            })
+        });
+        assert!(snap_ring(ring).eq(reference));
+    }
+}
+
 impl NavWorld {
     fn build(
         ctx: &WorldRef,
@@ -3291,6 +3312,7 @@ impl NavWorld {
         p: [f64; 3],
         params: &AgentParameters,
     ) -> Option<([f64; 3], f64, String, Option<[f64; 3]>)> {
+        if self.solids.is_empty() { return None; }
         let (y_lo, y_hi) = (p[1] - SNAP_EXTENT, p[1] + SNAP_EXTENT);
         let mut best: Option<(f64, [f64; 3], f64, String)> = None;
 
@@ -3336,21 +3358,19 @@ impl NavWorld {
                 if best.as_ref().is_some_and(|b| bound >= b.0) {
                     return best.map(|(_, pos, cost, label)| (pos, cost, label, None));
                 }
-                for i in -ring..=ring {
-                    for j in -ring..=ring {
-                        if i.abs() != ring && j.abs() != ring {
-                            continue;
-                        }
-                        let (x, z) = (p[0] + i as f64 * step, p[2] + j as f64 * step);
-                        let horizontal = ((x - p[0]).hypot(z - p[2]) - radius).max(0.).powi(2);
-                        if best.as_ref().is_some_and(|b| horizontal >= b.0) { continue; }
-                        self.visit_standing(x, z, y_lo, y_hi, params, |y, cost, label| {
-                            let score = horizontal + (p[1] - y).powi(2);
-                            if best.as_ref().is_none_or(|b| score < b.0) {
-                                best = Some((score, [x, y, z], cost, label));
-                            }
-                        });
+                for (i, j) in snap_ring(ring) {
+                    let (x, z) = (p[0] + i as f64 * step, p[2] + j as f64 * step);
+                    if self.bucket_index(x,z).is_none_or(|b| self.solid_buckets[b].is_empty()) {
+                        continue;
                     }
+                    let horizontal = ((x - p[0]).hypot(z - p[2]) - radius).max(0.).powi(2);
+                    if best.as_ref().is_some_and(|b| horizontal >= b.0) { continue; }
+                    self.visit_standing(x, z, y_lo, y_hi, params, |y, cost, label| {
+                        let score = horizontal + (p[1] - y).powi(2);
+                        if best.as_ref().is_none_or(|b| score < b.0) {
+                            best = Some((score, [x, y, z], cost, label));
+                        }
+                    });
                 }
                 ring += 1;
             }
@@ -3375,20 +3395,15 @@ impl NavWorld {
             if best.as_ref().is_some_and(|b| r > b.0 + 1e-9) {
                 break;
             }
-            for i in -ring..=ring {
-                for j in -ring..=ring {
-                    if i.abs() != ring && j.abs() != ring {
-                        continue;
+            for (i, j) in snap_ring(ring) {
+                let (x, z) = (p[0] + i as f64 * STEP, p[2] + j as f64 * STEP);
+                let h = (x - p[0]).hypot(z - p[2]);
+                if best.as_ref().is_some_and(|b| h >= b.0) { continue; }
+                self.visit_standing(x, z, floor - 0.5, floor + 0.5, params, |y, cost, label| {
+                    if best.as_ref().is_none_or(|b| h < b.0) {
+                        best = Some((h, [x, y, z], cost, label));
                     }
-                    let (x, z) = (p[0] + i as f64 * STEP, p[2] + j as f64 * STEP);
-                    let h = (x - p[0]).hypot(z - p[2]);
-                    if best.as_ref().is_some_and(|b| h >= b.0) { continue; }
-                    self.visit_standing(x, z, floor - 0.5, floor + 0.5, params, |y, cost, label| {
-                        if best.as_ref().is_none_or(|b| h < b.0) {
-                            best = Some((h, [x, y, z], cost, label));
-                        }
-                    });
-                }
+                });
             }
         }
         best.map(|(_, pos, cost, label)| (pos, cost, label))
