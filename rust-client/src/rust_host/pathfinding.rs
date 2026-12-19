@@ -198,7 +198,7 @@ impl AgentParameters {
         };
         #[cfg(test)]
         LANDING_PROBES.with(|count| count.set(count.get() + 1));
-        NavWorld::build(ctx, self, bounds).is_some_and(|nav| {
+        NavWorld::build_for(ctx, self, bounds, Some(&[])).is_some_and(|nav| {
             // Cache only a proven empty volume, never a negative search
             // caused by agent height, costs or clearance. The point probe
             // needs a solid directly under the feet, regardless of radius.
@@ -2971,6 +2971,17 @@ impl NavWorld {
         params: &AgentParameters,
         query_bounds: Bounds,
     ) -> Option<Self> {
+        Self::build_for(ctx, params, query_bounds, None)
+    }
+
+    // None builds a search graph. A known route needs only its crossings;
+    // ground probes and ordinary walks need no links at all.
+    fn build_for(
+        ctx: &WorldRef,
+        params: &AgentParameters,
+        query_bounds: Bounds,
+        route: Option<&[ComputedWaypoint]>,
+    ) -> Option<Self> {
         let world = ctx.borrow();
         let workspace_id = world
             .services
@@ -2987,9 +2998,13 @@ impl NavWorld {
         let mut part_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut model_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut link_ids = Vec::new();
-        let modifiers = world.nodes.class_ids_any(if params.navigation_links {
-            &["PathfindingModifier", "PathfindingLink", "NavigationLink", "NavigationModifier"]
-        } else { &["PathfindingModifier", "PathfindingLink"] });
+        let need_links = route.is_none_or(|points| points.windows(2).any(|p| p[0].action == ACTION_CUSTOM));
+        let modifiers = world.nodes.class_ids_any(match (params.navigation_links, need_links) {
+            (true, true) => &["PathfindingModifier", "PathfindingLink", "NavigationLink", "NavigationModifier"],
+            (false, true) => &["PathfindingModifier", "PathfindingLink"],
+            (true, false) => &["PathfindingModifier", "NavigationModifier"],
+            (false, false) => &["PathfindingModifier"],
+        });
         for mod_id in modifiers.iter().map(String::as_str) {
             if !in_workspace_root(&world, mod_id, &workspace_id, &mut ws_memo) {
                 continue;
@@ -3349,7 +3364,7 @@ impl NavWorld {
             zone_buckets,
         };
         nav.links = links::project(
-            &nav, ctx, &world, &workspace_id, &mut ws_memo, link_ids, params, query_bounds,
+            &nav, ctx, &world, &workspace_id, &mut ws_memo, link_ids, params, query_bounds, route,
         );
         Some(nav)
     }
@@ -4834,7 +4849,7 @@ pub(crate) fn navigation_project(
         low: [position[0] - 64.0, position[1] - 64.0, position[2] - 64.0],
         high: [position[0] + 64.0, position[1] + 64.0, position[2] + 64.0],
     };
-    let nav = NavWorld::build(ctx, params, bounds)?;
+    let nav = NavWorld::build_for(ctx, params, bounds, Some(&[]))?;
     let (ground, ..) = nav.snap_endpoint(position, params)?;
     params.covered_edge(position, ground).then_some(ground)
 }
@@ -5852,7 +5867,7 @@ fn blocked_indices(
 ) -> Option<(Vec<monitor::Block>, Option<usize>)> {
     let begin = start_index - usize::from(check_incoming);
     let bounds = occlusion_bounds(params, &waypoints[(begin - 1)..]);
-    let Some(nav) = NavWorld::build(ctx, params, bounds) else {
+    let Some(nav) = NavWorld::build_for(ctx, params, bounds, Some(&waypoints[begin-1..])) else {
         return None;
     };
 

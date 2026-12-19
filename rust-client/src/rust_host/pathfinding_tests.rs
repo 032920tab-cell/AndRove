@@ -1230,6 +1230,22 @@ fn unsupported_and_duplicate_stops_do_not_crowd_out_a_working_ferry() -> mlua::R
         end
         ferry.Attachment0, ferry.Attachment1 = west, east
         assert(path:CheckOcclusionAsync(1) == -1, "duplicates displaced outbound service")
+        local n = 0
+        for _,link in workspace:GetChildren() do
+            if link:IsA("PathfindingLink") and link ~= ferry then
+                n += 1
+                link.Label = "Return" .. n
+            end
+        end
+        assert(n == 512)
+        assert(path:CheckOcclusionAsync(1) == -1, "unrelated crossings hid an active ferry")
+        ferry.Attachment0 = floating
+        assert(path:CheckOcclusionAsync(1) == 2)
+        ferry.Attachment0 = west
+        assert(path:CheckOcclusionAsync(1) == -1, "restored ferry still blocked")
+        for _,link in workspace:GetChildren() do
+            if link:IsA("PathfindingLink") then link.Label = "" end
+        end
         path:ComputeAsync(east.WorldPosition,west.WorldPosition)
         assert(path.Status == Enum.PathStatus.Success, "lost reverse service")
         -- Identical stops may still have different prices.

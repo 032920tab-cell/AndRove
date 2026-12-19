@@ -29,19 +29,28 @@ pub(super) fn project<'w>(
     mut ids: Vec<&str>,
     params: &AgentParameters,
     bounds: Bounds,
+    route: Option<&[ComputedWaypoint]>,
 ) -> Vec<Link> {
     if ids.is_empty() {
         return Vec::new();
     }
     // The backing node table has no stable iteration order. Break ties
     // between equivalent links consistently across runs.
-    ids.sort_unstable();
+    if route.is_none() { ids.sort_unstable(); }
+    // Store references, not waypoint copies. A matching link can satisfy
+    // repeated trips and a two-way link can satisfy both directions.
+    let mut pending: Vec<_> = route.unwrap_or_default().windows(2)
+        .filter(|pair| pair[0].action == ACTION_CUSTOM).collect();
     let mut result: Vec<Link> = Vec::new();
     // Index the retained links instead of copying positions and labels.
     // Keep result in ID order for deterministic path selection.
     let mut by_crossing = Vec::<u16>::new();
     for id in ids {
         let prop = |key| world::get_property_from_world(world, id, key).ok();
+        let label = route.map(|_| bounded_label(prop("Label")));
+        if label.as_ref().is_some_and(|name|
+            !pending.iter().any(|p| p[0].label == name.as_bytes())
+        ) { continue; }
         let mut anchor = |key| {
             let att = world::ref_id(&prop(key)?)?;
             if !in_workspace_root(world, &att, workspace, membership)
@@ -69,7 +78,7 @@ pub(super) fn project<'w>(
             continue;
         };
         if a == b { continue; }
-        let label = bounded_label(prop("Label"));
+        let label = label.unwrap_or_else(|| bounded_label(prop("Label")));
         let cost = resolve_cost(&params.costs, &label, None) as f32;
         if !cost.is_finite() {
             continue;
@@ -88,6 +97,13 @@ pub(super) fn project<'w>(
             cost,
             both,
         };
+        if route.is_some() {
+            let before = pending.len();
+            pending.retain(|pair| !crossing.still_connects(&pair[0], &pair[1]));
+            if pending.len() < before { result.push(crossing); }
+            if pending.is_empty() { break; }
+            continue;
+        }
         let Err(slot) = by_crossing.binary_search_by(|&index|
             result[index as usize].compare_crossing(&crossing)
         ) else { continue };
