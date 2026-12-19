@@ -131,6 +131,30 @@ pub(super) fn cast_simple(
     cast_sphere(body.pos, radius(body), other, dir, limit)
 }
 
+#[test]
+fn free_ball_block_sweep_distinguishes_grazes_from_impacts() {
+    let block = geometry::PosedPrimitive {
+        position: [0.;3], size: [2.;3], shape: 1,
+        rotation: [1.,0.,0., 0.,1.,0., 0.,0.,1.],
+    };
+    let down = [0.,-1.,0.];
+    let cast = |x,y,limit| cast_sphere([x,y,0.],5.,&block,down,limit);
+    assert!(cast(6.,1000.,2000.).is_none());
+    assert!(cast(6.00001,1000.,2000.).is_none());
+    for lateral in [0_f64,3.,4.99,4.99999] {
+        let height = ((5.-lateral)*(5.+lateral)).sqrt();
+        let expected = 999.-height;
+        let (distance,n,depth) = cast(1.+lateral,1000.,expected).unwrap();
+        assert!((distance-expected).abs()<1e-8,"{lateral}: {distance}");
+        assert!((n[1]-height/5.).abs()<1e-8);
+        assert_eq!(depth,0.);
+        assert!(cast(1.+lateral,1000.,expected-1e-5).is_none());
+    }
+    assert_eq!(cast(0.,5.,1.),Some((0.,[0.,1.,0.],1.)));
+    assert_eq!(cast(0.,0.5,1.),Some((0.,[0.,1.,0.],5.5)));
+    assert!(cast(0.,-5.,1.).is_none());
+}
+
 pub(super) fn cast_sphere(
     pos: [f64; 3],
     r: f64,
@@ -146,6 +170,21 @@ pub(super) fn cast_sphere(
         // a physical response. Preserve the initial penetration depth.
         return geometry::ball_pair_hit(start, combined, dir, limit + 1e-7)
             .filter(|(_,normal,_)| dot3(dir,*normal) < -1e-8);
+    }
+    if other.shape == 1 {
+        // An iterative approach can stop just before a tangent edge,
+        // while its approximate normal still has a closing component.
+        // Solve for the entry into the rounded box in local space.
+        let inverse = transpose_mat(&other.rotation);
+        let (travel, _) = geometry::sphere_box_interval(
+            mul_mat_vec(&inverse, start), mul_mat_vec(&inverse, dir),
+            half, r, 0., limit + 1e-7, false,
+        )?;
+        let delta = add3(start, scale3(dir, travel));
+        let (normal, distance) = surface_distance(delta, &other.rotation, half, 1);
+        if dot3(dir, normal) >= -1e-8 { return None; }
+        let depth = if travel == 0. { (r - distance).max(0.) } else { 0. };
+        return Some((travel, normal, depth));
     }
     let mut travel = 0.;
     // Advance to the separating plane at the closest point. One step for
