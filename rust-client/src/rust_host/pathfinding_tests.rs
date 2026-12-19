@@ -373,6 +373,42 @@ fn routes_around_tall_wall_and_ignores_non_collidable_parts() -> mlua::Result<()
 }
 
 #[test]
+fn round_bridge_edges_do_not_support_their_bounding_box_corners() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local function part(size,pos)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,size,pos
+            return p
+        end
+        part(v(32,1,12),v(-15.8,-.5,0))
+        part(v(32,1,12),v(16.8,-.5,0))
+        local bridge=part(v(.8,1,2),v(.5,-.5,0))
+        local path=game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false,WaypointSpacing=math.huge
+        })
+        path:ComputeAsync(v(-16,1,0),v(16,1,0))
+        assert(#path:GetWaypoints()==2)
+        for _,shape in {Enum.PartType.Cylinder,Enum.PartType.Ball} do
+            bridge.Shape=shape
+            bridge.Size=v(1,1,1)
+            local function move(z)
+                bridge.CFrame=CFrame.new(.5,-.5,z)*CFrame.Angles(0,0,math.pi/2)
+            end
+            move(0)
+            assert(path:CheckOcclusionAsync(1)==-1,"centered "..shape.Name)
+            -- The box still spans the gap, but at this offset the
+            -- half-width of the actual chord is only .14 studs.
+            move(.48)
+            assert(path:CheckOcclusionAsync(1)==2,"corner "..shape.Name)
+            move(.2)
+            assert(path:CheckOcclusionAsync(1)==-1,"reconnected "..shape.Name)
+        end
+    "#).exec()
+}
+
+#[test]
 fn mesh_shell_does_not_support_a_walk_across_an_internal_slot() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"

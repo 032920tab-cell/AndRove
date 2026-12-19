@@ -1537,7 +1537,7 @@ impl ShapeGeometry {
     // Split at the projected outline and both edges of the foot-height
     // band. Between consecutive roots the upper surface is either always
     // inside the band or always outside it, even on an inclined cylinder.
-    fn curved_crossings(&self, mid: [f64;3], delta: [f64;3],
+    fn curved_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64,
         mut visit: impl FnMut(f64,f64) -> bool) -> bool {
         let Self::Curved { frame, half, shape } = self else { return false };
         let rel = [0,1,2].map(|k| mid[k]-frame.position[k]);
@@ -1567,7 +1567,7 @@ impl ShapeGeometry {
             circle([rel[0],rel[2]], [delta[0],delta[2]], r, &mut add);
             let speed = delta.iter().map(|x| x*x).sum::<f64>();
             if speed > 0. {
-                for edge in [-0.12,0.12] {
+                for edge in [-band,band] {
                     let p = [rel[0],rel[1]+edge,rel[2]];
                     let t = -(0..3).map(|k| p[k]*delta[k]).sum::<f64>()/speed;
                     let d2 = (0..3).map(|k| (p[k]+t*delta[k]).powi(2)).sum::<f64>();
@@ -1583,7 +1583,7 @@ impl ShapeGeometry {
             let v = mul_rot_t(&frame.rotation, delta);
             let u = [frame.rotation[3],frame.rotation[4],frame.rotation[5]];
             let r = half[1];
-            for edge in [-0.12,0.12] {
+            for edge in [-band,band] {
                 circle([p[1]+edge*u[1],p[2]+edge*u[2]], [v[1],v[2]], r, &mut add);
                 if v[0] != 0. {
                     for cap in [-half[0],half[0]] { add((cap-p[0]-edge*u[0])/v[0]); }
@@ -1607,7 +1607,7 @@ impl ShapeGeometry {
         cuts[..count].windows(2).any(|pair| {
             let t = (pair[0]+pair[1])*0.5;
             pair[0] < pair[1] && self.vertical_span_at(mid[0]+t*delta[0],mid[2]+t*delta[2])
-                .is_some_and(|(_,top)| (top-mid[1]-t*delta[1]).abs() <= 0.12)
+                .is_some_and(|(_,top)| (top-mid[1]-t*delta[1]).abs() <= band)
                 && visit(pair[0],pair[1])
         })
     }
@@ -2636,6 +2636,13 @@ impl NavWorld {
                 let b = solid.bounds;
                 let margin = band + delta[1].abs()*0.5;
                 if b.high[1] < mid[1]-margin || b.low[1] > mid[1]+margin { continue; }
+                let mut cover = |lo:f64,hi:f64| {
+                    if hi > reach {
+                        if lo <= reach { reach = hi; }
+                        else { spans.push((lo,hi)); }
+                    }
+                    reach >= 0.5
+                };
                 let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
                 let mut clip = |a:f64,d:f64,h:f64| {
                     let h = h+1e-5;
@@ -2667,17 +2674,15 @@ impl NavWorld {
                         x*(mid[0]-center[0])+z*(mid[2]-center[2]),x*delta[0]+z*delta[2],h);
                     if !axis(r[0],r[2],half[0]) || !axis(r[1],r[3],half[2]) { continue; }
                 } else {
-                    // Conservative bounds for curved and convex supports.
+                    // Cull the whole subsegment before solving curved surfaces.
                     if ![0,2].into_iter().all(|k| clip(mid[k]-(b.low[k]+b.high[k])*0.5,
                         delta[k],(b.high[k]-b.low[k])*0.5)) { continue; }
+                    if matches!(solid.geom, ShapeGeometry::Curved { .. }) {
+                        if solid.geom.curved_crossings(mid,delta,band,cover) { break; }
+                        continue;
+                    }
                 }
-                if hi <= reach { continue; }
-                if lo <= reach {
-                    reach = hi;
-                    if reach >= 0.5 { break; }
-                } else {
-                    spans.push((lo,hi));
-                }
+                if cover(lo,hi) { break; }
             }
             if reach >= 0.5 { continue; }
             spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
@@ -3520,7 +3525,7 @@ impl NavWorld {
                 if !relevant(obs.cost_mult) { continue; }
                 if matches!(obs.geom, ShapeGeometry::Curved { .. }) {
                     let t = |v| (i as f64 + 0.5 + v) / samples as f64;
-                    if obs.geom.curved_crossings(mid, delta, |a,b| visit(obs.cost_mult,t(a),t(b))) {
+                    if obs.geom.curved_crossings(mid, delta, 0.12, |a,b| visit(obs.cost_mult,t(a),t(b))) {
                         return true;
                     }
                     continue;
