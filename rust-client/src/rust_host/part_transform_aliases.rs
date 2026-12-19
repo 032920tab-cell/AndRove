@@ -50,7 +50,12 @@ fn raw<'a>(node: &'a world::Node, key: &str) -> Option<std::borrow::Cow<'a, Json
         return Some(Cow::Borrowed(value));
     }
     if let Some(projected) = &node.projected {
-        projected.property(key).ok().flatten().map(Cow::Owned)
+        // Match get_property_from_projected: a pre-create update may be
+        // the only copy of this frame. An explicit projected nil still wins.
+        projected.property(key).ok()?.map(Cow::Owned).or_else(|| {
+            if projected.has_property(key) { return None; }
+            node.properties.local(key).map(Cow::Borrowed)
+        })
     } else {
         node.properties.get(key).map(Cow::Borrowed)
     }

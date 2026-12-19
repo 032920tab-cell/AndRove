@@ -2503,6 +2503,22 @@ impl World {
                             node.revisions.insert(key.clone(), action_sequence);
                         }
                     }
+                    // A later projected PV replaces queued fallback fields
+                    // even though their individual names aren't in this row.
+                    // Keep velocities when the new packet carries only a frame.
+                    if let Some(view) = projected.as_ref().filter(|_| {
+                        fields.contains_key("ReplicationPV") && !node.revisions.is_empty()
+                    }) {
+                        for key in MOTION_FIELDS {
+                            if node.revisions.contains_key(key) && node.properties.local(key).is_some()
+                                && (view.has_property(key) || view.property(key)?.is_some())
+                            {
+                                node.properties.remove(key);
+                                node.revisions.remove(key);
+                            }
+                        }
+                        compact_node_data(node);
+                    }
                     if projected.is_none() && !keeps_local_pose {
                         if let Some(pv) = fields.get("ReplicationPV") {
                             apply_received_motion(node, pv, action_sequence)?;

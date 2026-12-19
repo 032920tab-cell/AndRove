@@ -5763,6 +5763,51 @@ fn terrain_is_always_anchored_as_on_roblox() {
 }
 
 #[test]
+fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+    let frame = |x: f64| json!({"$cframe":{"position":[x,2.,3.],
+        "rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]}});
+    for key in ["ReplicationPV","CFrame"] {
+        let ctx = fixture();
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let lua = Lua::new();
+        super::install_bindings(&lua,&ctx)?;
+        for (seq,x) in [(5,4.),(6,12.)] {
+            let fields = if seq == 5 { json!({}) } else { json!({"ReplicationPV":frame(x)}) };
+            let node = json!({"id":"late","name":"Late","class_name":"Part","parent":"ws","properties":fields});
+            let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":seq,"nodes":[
+                {"id":"ws","class_name":"Workspace","properties":{}},node]})).unwrap();
+            let view = SharedWorldView::projected(store.view(),projection.clone());
+            let actions = if seq == 5 {
+                json!([{"sequence":4,"kind":"set","id":"late","property":key,"value":frame(x)},
+                    {"sequence":5,"kind":"create","node":node}])
+            } else {
+                json!([{"sequence":6,"kind":"set","id":"late","fields":fields}])
+            };
+            ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,
+                "actions":actions}),Some(&view)).unwrap();
+            lua.globals().set("expected",x)?;
+            lua.load(r#"
+                local p = workspace.Late
+                assert(p.CFrame.Position.X == expected)
+                assert(p.Position == p.CFrame.Position, tostring(p.Position))
+                assert(p.Orientation == Vector3.zero and p.Rotation == Vector3.zero)
+            "#).exec()?;
+            if seq == 6 {
+                let w = ctx.borrow();
+                assert!(w.nodes["late"].properties.local("CFrame").is_none());
+                assert!(w.nodes["late"].revisions.get("CFrame").is_none());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn queued_motion_fills_only_gaps_in_newer_creation_fields() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
