@@ -17735,6 +17735,33 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_diagonal_terrain_edge_keeps_grazing_mesh_level() {
+        let mut land=terrain_platforms(1280);
+        land["properties"]["CollisionGeometry"]["vertices"]=json!([
+            [-6,20,6],[6,20,6],[6,20,-6]
+        ]);
+        land["properties"]["CollisionGeometry"]["triangles"]=json!([[0,1,2]]);
+        let (lua,_,_)=setup_world(vec![land]);
+        lua.load(r#"
+            local v=Vector3.new
+            local model=Instance.new("Model",workspace)
+            local source=Instance.new("Part")
+            source.Size=v(2,2,2)
+            for _,opts in {{},{CollisionFidelity=Enum.CollisionFidelity.Hull}} do
+                local p=game:GetService("GeometryService"):BakeToMeshAsync(source,opts)
+                p.Anchored,p.Parent=true,model
+                model.PrimaryPart=p
+                for _,x in {-1,-1.01,-.99,1} do
+                    model:MoveTo(v(x,20,-1))
+                    local expected=if x > -1 then 21 else 20
+                    assert(math.abs(p.Position.Y-expected)<.001,tostring(p.Position).." expected "..expected)
+                end
+                p:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn model_move_to_flat_terrain_distinguishes_edge_contact_from_penetration() {
         let mut land=terrain_platforms(1280);
         let vertices=land["properties"]["CollisionGeometry"]["vertices"].as_array_mut().unwrap();

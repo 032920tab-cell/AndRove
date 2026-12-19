@@ -252,6 +252,32 @@ enum Piece<'a> {
     Hull(&'a [V3]),
 }
 impl Piece<'_> {
+    // Vertical movement leaves the XZ projection unchanged. Test diagonal
+    // triangle edges too: a touching corner can be deep inside both AABBs.
+    // Use the opposite solid's bounds for individual shell faces, since
+    // a vertical face has no projected area even during real penetration.
+    fn grazes_projected_edge(self, other: Self, bounds: Bounds) -> bool {
+        let Self::Triangle(v) = self else { return false };
+        for i in 0..3 {
+            let edge = sub3(v[(i+1)%3],v[i]);
+            if edge[0] == 0. || edge[2] == 0. { continue; }
+            let axis = [edge[2],0.,-edge[0]];
+            let tolerance = CONTACT_EPS * edge[0].hypot(edge[2]);
+            let opposite = dot3(axis,sub3(v[(i+2)%3],v[i]));
+            for sign in [-1.,1.] {
+                if sign*opposite > tolerance { continue; }
+                let toward = scale3(axis,-sign);
+                let closest = match other {
+                    Self::Triangle(_) => std::array::from_fn(|k|
+                        if toward[k] > 0. { bounds.high[k] } else { bounds.low[k] }),
+                    _ => other.support(toward),
+                };
+                if dot3(toward,sub3(closest,v[i])) <= tolerance { return true; }
+            }
+        }
+        false
+    }
+
     fn support(self, axis: V3) -> V3 {
         match self {
             Self::Primitive(p) => primitive_world_support(&p.frame, p.half, p.kind, axis),
@@ -2103,6 +2129,9 @@ impl FixedGeometry {
                 candidates += 1;
                 if candidates > MAX_PAIRS { return None; }
                 let Some(entry) = sweep_pair(moving,piece,forward,length,&mut work).ok()? else { continue };
+                if PLACEMENT && source.is_some() && target.is_some()
+                    && (piece.grazes_projected_edge(moving,a.bounds)
+                        || moving.grazes_projected_edge(piece,fixed.bounds)) { continue; }
                 let exit = length - sweep_pair(b.piece(i),piece,reverse,length,&mut work).ok()??.distance;
                 if exit + CONTACT_EPS < entry.distance { return None; }
                 if PLACEMENT && (source.is_none() || target.is_none()) {
