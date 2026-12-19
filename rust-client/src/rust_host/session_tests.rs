@@ -740,6 +740,52 @@ fn serialized_material_variant_drives_density_and_mass_updates() {
             let result = command(&mut session, json!({"op":"execute","source":"return check()"}));
             assert_eq!(result["values"], json!([name,count,count]), "shared={shared}: {result}");
         }
+        // The shared create snapshot can lack updates sent before the part.
+        // Both spellings may occur in the queue, in either order.
+        session.with_host_world(|_,ctx| {
+            ctx.borrow_mut().tolerate_unknown_sets = true;
+            Ok(())
+        }).unwrap().unwrap();
+        let mut actions = Vec::new();
+        for (id,first,last) in [("a","MaterialVariant","MaterialVariantSerialized"),
+                                ("b","MaterialVariantSerialized","MaterialVariant")] {
+            for (key,value) in [(first,""),(last,"Dense")] {
+                actions.push(json!({"kind":"set","sequence":5+actions.len(),"id":id,
+                    "property":key,"value":value}));
+            }
+            actions.push(json!({"kind":"create","sequence":5+actions.len(),"node":{
+                "id":id,"class_name":"Part","name":id,"parent":"ws","received_creation_complete":true,
+                "properties":{"shape":1,"Size":{"$vector3":[2,2,2]},"CustomPhysicalProperties":null,
+                    "Material":{"$enum":{"type":"Material","value":256}}}}}));
+        }
+        let delta = json!({"version":1,"delta":true,"sequence":10,"actions":actions});
+        let creates = json!({"version":1,"delta":true,"sequence":10,"actions":[actions[2],actions[5]]});
+        store.apply_delta(&creates).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            function checkStreamed(name,density)
+                for _, part in {workspace.a,workspace.b} do
+                    assert(part.MaterialVariant == name, part.Name..":"..part.MaterialVariant)
+                    assert(math.abs(part.CurrentPhysicalProperties.Density-density)<.001)
+                    assert(math.abs(part:GetMass()-8*density)<.001)
+                end
+                return true
+            end
+            return checkStreamed("Dense",2)
+        "#}));
+        assert_eq!(result["values"], json!([true]), "shared={shared}: {result}");
+        let delta = json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"set","sequence":11,"id":"a","fields":{"MaterialVariant":""}},
+            {"kind":"set","sequence":12,"id":"b","fields":{"MaterialVariantSerialized":""}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":r#"return checkStreamed("",.7)"#}));
+        assert_eq!(result["values"], json!([true]), "shared={shared}: {result}");
     }
 }
 

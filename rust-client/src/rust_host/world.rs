@@ -5642,6 +5642,7 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
 // First spelling wins equal revisions, as in ReadOnlyNode::latest_key.
 const PART_FIELD_ALIASES: &[(&str, &[&str])] = &[
     ("Part", &["Shape", "shape"]),
+    ("BasePart", &["MaterialVariant", "MaterialVariantSerialized"]),
     ("BasePart", &["CollisionGroup", "CollisionGroupReplicate", "CollisionGroupId"]),
 ];
 
