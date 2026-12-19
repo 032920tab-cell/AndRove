@@ -265,38 +265,61 @@ fn fill_search_fields(
             }
         }
     }
-    if !present("Price","price") && !present("LowestPrice","lowestPrice") {
-        for (key,alias) in [("Price","price"),("LowestPrice","lowestPrice")] {
-            if let Some(n) = page_field(detail,key,alias).and_then(Json::as_u64)
-                .filter(|n| *n < 1<<53) {
-                item.raw_set(key,n)?;
-            }
-        }
-    }
-    if !present("CreatorId","creatorId") && !present("CreatorTargetId","creatorTargetId") {
-        if let Some(n) = page_field(detail,"CreatorTargetId","creatorTargetId")
-            .or_else(|| page_field(detail,"CreatorId","creatorId"))
-            .and_then(Json::as_i64).filter(|n| (1..1<<53).contains(n)) {
-            item.raw_set("CreatorTargetId",n)?;
-        }
-    }
     for (key,alias) in [
-        ("CreatorName","creatorName"), ("CreatorType","creatorType"),
-        ("PriceStatus","priceStatus"), ("IsOffSale","isOffSale"), ("IsForSale","isForSale"),
-        ("IsPremium","isPremium"), ("CollectibleItemId","collectibleItemId"),
+        ("IsOffSale","isOffSale"), ("IsPremium","isPremium"),
         ("ItemRestrictions","itemRestrictions"), ("ItemStatus","itemStatus"),
         ("Categories","categories"),
     ] {
         if present(key,alias) { continue; }
         let Some(v) = page_field(detail,key,alias) else { continue };
         let valid = match key {
-            "IsPremium" | "IsOffSale" | "IsForSale" => v.is_boolean(),
+            "IsPremium" | "IsOffSale" => v.is_boolean(),
             "ItemRestrictions" | "ItemStatus" | "Categories" =>
                 v.as_array().is_some_and(|a| a.iter().all(Json::is_string)),
+            _ => false,
+        };
+        if valid { item.raw_set(key,convert(lua,v,2)?)?; }
+    }
+    Ok(())
+}
+
+// Resolve page fields before filters run. An explicit null masks an older
+// detail value; a partial nested dictionary replaces only the keys it supplies.
+fn search_metadata(lua: &Lua, item: &mlua::Table, source: &Json, detail: Option<&Json>) -> Result<()> {
+    use product_info::{catalog_value, page_field};
+    let price = catalog_value(source, "Price", "price");
+    let lowest = page_field(source, "LowestPrice", "lowestPrice");
+    if price.is_some() || lowest.is_some() || detail.is_some() {
+        let fallback = detail.filter(|_| price.is_none() && lowest.is_none());
+        for (key, value) in [
+            ("Price", price.or_else(|| catalog_value(fallback?, "Price", "price"))),
+            ("LowestPrice", lowest.or_else(|| page_field(fallback?, "LowestPrice", "lowestPrice"))),
+        ] {
+            item.raw_set(key, value.and_then(Json::as_u64).filter(|n| *n < 1<<53))?;
+        }
+    }
+    let creator = catalog_value(source, "CreatorTargetId", "creatorTargetId");
+    if creator.is_some() || detail.is_some() {
+        let id = creator.or_else(|| catalog_value(detail?, "CreatorTargetId", "creatorTargetId"))
+            .and_then(Json::as_i64).filter(|n| (1..1<<53).contains(n));
+        item.raw_set("CreatorTargetId", id)?;
+        if creator.is_some() && page_field(source, "CreatorId", "creatorId").is_none() {
+            item.raw_set("CreatorId", Value::Nil)?;
+        }
+    }
+    for (key, alias) in [
+        ("CreatorName","creatorName"), ("CreatorType","creatorType"),
+        ("PriceStatus","priceStatus"), ("IsForSale","isForSale"),
+        ("CollectibleItemId","collectibleItemId"),
+    ] {
+        let Some(v) = catalog_value(source,key,alias).or_else(|| catalog_value(detail?,key,alias))
+            else { continue };
+        let valid = match key {
+            "IsForSale" => v.is_boolean(),
             "CreatorType" => v.is_string() || v.is_i64(),
             _ => v.is_string(),
         };
-        if valid { item.raw_set(key,convert(lua,v,2)?)?; }
+        item.raw_set(key, if valid { convert(lua,v,2)? } else { Value::Nil })?;
     }
     Ok(())
 }
@@ -422,8 +445,6 @@ fn append_rows(
                     ("FavoriteCount","favoriteCount","Favorites","favorites"),
                     ("PurchaseCount","purchaseCount","Sales","sales"),
                     ("Created","created","CreateTime","createTime"),
-                    ("Price","price","LowestPrice","lowestPrice"),
-                    ("CreatorTargetId","creatorTargetId","CreatorId","creatorId"),
                     ("AssetType","assetType","AssetTypeId","assetTypeId"),
                     ("BundleType","bundleType","BundleTypeId","bundleTypeId"),
                     ("CategoryFilter","categoryFilter","Category","category"),
@@ -437,6 +458,7 @@ fn append_rows(
                 }
                 convert_into(lua, source, 1, Some(item.clone()))?;
             }
+            search_metadata(lua, &item, source, if reference { Some(row) } else { supplement })?;
             item.raw_set("Name", name)?;
         } else if let Some(name) = product_info::product_name(row) {
             item.raw_set("Name", name.as_str())?;

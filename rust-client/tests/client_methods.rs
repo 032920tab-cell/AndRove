@@ -2064,6 +2064,46 @@ fn catalog_detail_ranking_uses_period_and_preserves_inline_scores() {
 }
 
 #[test]
+fn catalog_search_filters_nested_products_and_creators_before_paging() {
+    let data = json!({
+        "avatarCatalog":[1,{"Id":2,"Name":"Current"},{"bundleId":3},
+            {"Id":4,"creator":{"name":"New"},"product":{"priceInRobux":0}},
+            {"Id":5,"Name":"Masked","product":{"priceInRobux":null},"creator":null},
+            {"Id":6,"Name":"Inline","creator":{"name":"Team"},"priceInRobux":15}],
+        "items":{
+            "1":{"Id":1,"Name":"Off","product":{"isForSale":false}},
+            "2":{"Id":2,"Creator":{"CreatorTargetId":12,"Name":"Team","Private":true},
+                 "Product":{"PriceInRobux":25,"Private":true}},
+            "4":{"Id":4,"Name":"Overlay","Price":90,"CreatorName":"Old","CreatorId":31},
+            "5":{"Id":5,"Price":60,"CreatorName":"Hidden","CreatorId":5}
+        },
+        "bundles":{"3":{"BundleId":3,"Name":"Pack","creator":{"id":8,"name":"Team"},
+            "product":{"priceInRobux":20}}}
+    });
+    for provider in [false, true] {
+        let mut world = snapshot();
+        world["client_api"] = if provider { json!({}) } else { data.clone() };
+        let mut vm = Runtime::new(world,32).unwrap();
+        if provider {
+            vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
+        }
+        run(&mut vm,r#"
+            local a=game:GetService("AvatarEditorService")
+            local rows=a:SearchCatalog({CreatorName="Team",MinPrice=16,
+                SortType=Enum.CatalogSortType.PriceLowToHigh}):GetCurrentPage()
+            assert(#rows==2 and rows[1].Id==3 and rows[2].Id==2)
+            assert(rows[1].CreatorTargetId==8 and rows[2].CreatorTargetId==12)
+            assert(rows[2].Name=="Current" and rows[2].Creator==nil and rows[2].Product==nil)
+            local all=a:SearchCatalogAsync():GetCurrentPage()
+            assert(#all==5 and all[3].Price==0 and all[3].CreatorName=="New" and all[3].CreatorId==31)
+            assert(all[4].Price==nil and all[4].CreatorName==nil and all[4].CreatorTargetId==nil)
+            assert(all[5].Price==15 and all[5].CreatorName=="Team")
+            assert(#a:SearchCatalog({IncludeOffSale=true}):GetCurrentPage()==6)
+        "#);
+    }
+}
+
+#[test]
 fn named_catalog_results_fill_missing_filters_without_replacing_inline_fields() {
     let mut data=snapshot();
     data["client_api"]=json!({
@@ -2139,8 +2179,8 @@ fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
         "avatarCatalogPages":{
             "more":{"data":[],"nextPageCursor":"tail"},
             "tail":{"data":[{"Id":1,"Name":"Duplicate","Price":0},
-                {"id":1,"name":"Set","itemType":"Bundle","price":0,"owned":true},
-                {"Id":11,"Name":"Last","Price":10}],"nextPageCursor":""}
+                {"id":1,"name":"Set","itemType":"Bundle","product":{"priceInRobux":0},"owned":true},
+                {"Id":11,"Name":"Last","Product":{"PriceInRobux":10}}],"nextPageCursor":""}
         }
     }))))).unwrap();
     run(&mut vm,r#"
@@ -2149,6 +2189,7 @@ fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
         local first=_G.search:GetCurrentPage()
         assert(#first==10 and not _G.search.IsFinished)
         assert(first[1].ItemType=="Bundle" and first[1].Name=="Set" and first[1].Owned==nil)
+        assert(first[1].Price==0)
         assert(first[2].Id==1 and first[2].Name=="Hat")
         assert(a:SearchCatalog({SearchKeyword="last"}):GetCurrentPage()[1].Id==11)
     "#);
@@ -2157,6 +2198,7 @@ fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
         _G.search:AdvanceToNextPageAsync()
         local last=_G.search:GetCurrentPage()
         assert(#last==2 and last[1].Id==10 and last[2].Id==11 and _G.search.IsFinished)
+        assert(last[2].Price==10)
         local a=game.AvatarEditorService
         assert(not pcall(a.SearchCatalog,a),"missing continuation")
     "#);

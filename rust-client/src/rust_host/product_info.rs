@@ -280,26 +280,43 @@ pub(in crate::rust_host) fn catalog_fields_match(row: &Json, kind: &str, id: i64
 // Shared projection for marketplace, bundle summaries and recommendations.
 // Keep explicit nulls distinct from absent keys until all aliases are resolved.
 pub(in crate::rust_host) fn catalog_field<'a>(row: &'a Json, key: &str, alias: &str) -> &'a Json {
+    catalog_value(row, key, alias).unwrap_or(&Json::Null)
+}
+
+pub(in crate::rust_host) fn catalog_value<'a>(row: &'a Json, key: &str, alias: &str) -> Option<&'a Json> {
     if let Some(value) = page_field(row, key, alias) {
-        return value;
+        return Some(value);
     }
-    let product = field(row, "Product", "product");
-    let creator = field(row, "Creator", "creator");
+    let nested = |key, alias| page_field(row, key, alias).map(|v| {
+        if v.is_object() { v } else { &Json::Null }
+    });
+    let product = || nested("Product", "product");
+    let creator = || nested("Creator", "creator");
+    let child = |parent: &'a Json, key, alias| {
+        if parent.is_null() { Some(&Json::Null) } else { page_field(parent, key, alias) }
+    };
     match key {
         "Price" => page_field(row, "PriceInRobux", "priceInRobux")
-            .unwrap_or_else(|| field(product, "PriceInRobux", "priceInRobux")),
-        "ProductId" => page_field(product, key, alias).unwrap_or_else(|| field(product, "Id", "id")),
-        "CreatorTargetId" => page_field(row, "CreatorId", "creatorId")
-            .or_else(|| page_field(creator, key, alias))
-            .or_else(|| page_field(creator, "CreatorId", "creatorId"))
-            .unwrap_or_else(|| field(creator, "Id", "id")),
-        "CreatorType" => page_field(creator, key, alias).unwrap_or_else(|| field(creator, "Type", "type")),
-        "CreatorName" => field(creator, "Name", "name"),
-        "CreatorHasVerifiedBadge" => field(creator, "HasVerifiedBadge", "hasVerifiedBadge"),
-        "PriceStatus" => field(product, "NoPriceText", "noPriceText"),
-        "CollectibleItemId" => field(field(row, "CollectibleItemDetail", "collectibleItemDetail"), key, alias),
-        "IsForSale" | "OffSaleDeadline" | "PremiumPrice" => field(product, key, alias),
-        _ => &Json::Null,
+            .or_else(|| child(product()?, "PriceInRobux", "priceInRobux")),
+        "ProductId" => {
+            let p = product()?;
+            child(p, key, alias).or_else(|| child(p, "Id", "id"))
+        }
+        "CreatorTargetId" => page_field(row, "CreatorId", "creatorId").or_else(|| {
+            let c = creator()?;
+            child(c, key, alias).or_else(|| child(c, "CreatorId", "creatorId"))
+                .or_else(|| child(c, "Id", "id"))
+        }),
+        "CreatorType" => {
+            let c = creator()?;
+            child(c, key, alias).or_else(|| child(c, "Type", "type"))
+        }
+        "CreatorName" => child(creator()?, "Name", "name"),
+        "CreatorHasVerifiedBadge" => child(creator()?, "HasVerifiedBadge", "hasVerifiedBadge"),
+        "PriceStatus" => child(product()?, "NoPriceText", "noPriceText"),
+        "CollectibleItemId" => child(nested("CollectibleItemDetail", "collectibleItemDetail")?, key, alias),
+        "IsForSale" | "OffSaleDeadline" | "PremiumPrice" => child(product()?, key, alias),
+        _ => None,
     }
 }
 
