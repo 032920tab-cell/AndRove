@@ -3161,14 +3161,41 @@ fn in_ray_root<'w>(
     in_root_fast(world, id, root, known, work)
 }
 
-// Cache only the shared portion of the last path. Leaf decisions must
-// never leak to siblings; either include requirement can be met at the leaf.
-#[derive(Default)]
-struct FilterPath<'w> {
-    parent: Option<&'w str>,
+// Leaves can independently satisfy either include list. Keep the last
+// parent's result and the inherited result above it separate, so changing
+// branches cannot leak one folder's exclusions into its siblings.
+#[derive(Default, Clone, Copy)]
+struct FilterMatches {
     excluded: bool,
     included: bool,
     legacy: bool,
+}
+
+impl FilterMatches {
+    fn visit(&mut self, node: &str, cf: &CompiledFilter<'_>) -> bool {
+        if !cf.exact_exclude && cf.exclude.contains(node) {
+            self.excluded = true;
+            return true;
+        }
+        if cf.legacy.contains(node) {
+            if !cf.legacy_include {
+                self.excluded = true;
+                return true;
+            }
+            self.legacy = true;
+        }
+        if cf.include_active && cf.include.contains(node) { self.included = true; }
+        (cf.exact_exclude || cf.exclude.is_empty())
+            && (!cf.include_active || self.included)
+            && (cf.legacy.is_empty() || self.legacy)
+    }
+}
+
+#[derive(Default)]
+struct FilterPath<'w> {
+    parent: Option<&'w str>,
+    local: FilterMatches,
+    above: Option<(&'w str, FilterMatches)>,
 }
 
 fn instance_passes_ancestor_filters<'w>(
@@ -3187,31 +3214,32 @@ fn instance_passes_ancestor_filters<'w>(
     }
     let parent = world.nodes.ancestry_ref(id).and_then(|(_, _, p)| p);
     if path.parent != parent {
-        *path = FilterPath { parent, ..Default::default() };
-        let mut current = parent;
-        let mut remaining = world.nodes.len();
-        while let Some(node) = current {
-            if remaining == 0 { break; }
-            remaining -= 1;
-            if !cf.exact_exclude && cf.exclude.contains(node) {
-                path.excluded = true;
-                break;
+        path.parent = parent;
+        path.local = FilterMatches::default();
+        if let Some(folder) = parent.filter(|node| !path.local.visit(node, cf)) {
+            if let Some((_, _, Some(start))) = world.nodes.ancestry_ref(folder) {
+                let inherited = match path.above {
+                    Some((key, matches)) if key == start => matches,
+                    _ => {
+                        let mut matches = FilterMatches::default();
+                        let mut node = start;
+                        for _ in 0..world.nodes.len() {
+                            if matches.visit(node, cf) { break; }
+                            let Some((_, _, Some(next))) = world.nodes.ancestry_ref(node) else { break };
+                            node = next;
+                        }
+                        path.above = Some((start, matches));
+                        matches
+                    }
+                };
+                path.local.excluded |= inherited.excluded;
+                path.local.included |= inherited.included;
+                path.local.legacy |= inherited.legacy;
             }
-            if cf.legacy.contains(node) {
-                if !cf.legacy_include {
-                    path.excluded = true;
-                    break;
-                }
-                path.legacy = true;
-            }
-            if cf.include_active && cf.include.contains(node) { path.included = true; }
-            if (cf.exact_exclude || cf.exclude.is_empty())
-                && (!cf.include_active || path.included)
-                && (cf.legacy.is_empty() || path.legacy) { break; }
-            current = world.nodes.ancestry_ref(node).and_then(|(_, _, p)| p);
         }
     }
-    !path.excluded && (included || path.included) && ((legacy || path.legacy) == cf.legacy_include)
+    !path.local.excluded && (included || path.local.included)
+        && ((legacy || path.local.legacy) == cf.legacy_include)
 }
 
 fn read_bool_prop_fast(world: &world::World, id: &str, key: &str) -> Option<bool> {

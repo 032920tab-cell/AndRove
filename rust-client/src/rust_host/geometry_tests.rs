@@ -1820,6 +1820,56 @@ fn raycast_skips_the_part_it_starts_inside() -> mlua::Result<()> {
 }
 
 #[test]
+fn interleaved_filter_branches_keep_local_rules_separate() -> mlua::Result<()> {
+    let mut nodes = Vec::new();
+    for i in 0..256 {
+        let parent = if i == 0 { "ws".to_owned() } else { format!("n{}", i-1) };
+        nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","parent":parent}));
+    }
+    for i in 0..64 {
+        nodes.push(json!({"id":format!("branch{i}"),"class_name":"Folder","parent":"n255"}));
+    }
+    for i in 0..512 {
+        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("P{i}"),
+            "parent":format!("branch{}",i%64),"properties":{"Size":{"$vector3":[2,2,2]},"Shape":1,
+                "CFrame":{"$cframe":{"position":[6,0,0],"rotation_id":2}}}}));
+    }
+    let (lua, ctx) = spatial_test_world(nodes);
+    for id in ["n0","n254","branch0","branch1","p0","p1","p2"] {
+        lua.globals().set(id, super::world::instance(&lua, &ctx, id)?)?;
+    }
+    let start = std::time::Instant::now();
+    lua.load(r#"
+        local params = OverlapParams.new()
+        params.IncludeInstances = {n0}
+        params.FilterType = Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances = {n254}
+        params.ExcludeInstances = {branch0, p2}
+        local function query()
+            return workspace:GetPartBoundsInRadius(Vector3.xAxis*6, 3, params)
+        end
+        for i=1,8 do
+            local hits = query()
+            assert(#hits == 503 and table.find(hits, p1))
+            assert(not table.find(hits, p0) and not table.find(hits, p2))
+        end
+        params.IncludeInstances = {branch0, branch1, p2}
+        params.ExcludeInstances = {p1}
+        assert(#query() == 16)
+        params.FilterDescendantsInstances = {branch1, p0}
+        assert(#query() == 8)
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        assert(#query() == 8)
+        branch1.Parent = branch0
+        params.ExcludeInstances = {branch0}
+        local hits = query()
+        assert(#hits == 1 and hits[1] == p2)
+    "#).exec()?;
+    eprintln!("interleaved filter queries: {:?}", start.elapsed());
+    Ok(())
+}
+
+#[test]
 fn sibling_filters_keep_individual_exclusions_and_inherited_requirements() -> mlua::Result<()> {
     let mut nodes = Vec::new();
     for i in 0..256 {
