@@ -61,6 +61,38 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
 }
 
 #[test]
+fn native_type_and_instance_tostring_match_roblox() {
+    let (lua, _ctx, _sched) = setup();
+    let report: String = lua
+        .load(
+            r#"
+            local bad = {}
+            local function check(label, got, want)
+                if got ~= want then
+                    table.insert(bad, `{label}: got {tostring(got)}, want {tostring(want)}`)
+                end
+            end
+            -- Luau's primitive type() of the native Vector3 is "vector", not
+            -- "userdata"; executors and obfuscators check this.
+            check("type(Vector3)", type(Vector3.new(1, 2, 3)), "vector")
+            check("type(CFrame)", type(CFrame.new()), "userdata")
+            check("type(Color3)", type(Color3.new()), "userdata")
+            -- tostring(Instance) is its Name.
+            local part = Instance.new("Part")
+            part.Name = "Widget"
+            check("tostring(part)", tostring(part), "Widget")
+            check("tostring(workspace)", tostring(workspace), "Workspace")
+            -- getrenv() is a stable identity across calls.
+            check("getrenv stable", getrenv() == getrenv(), true)
+            return table.concat(bad, "; ")
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(report, "", "native type / tostring mismatches");
+}
+
+#[test]
 fn typeof_of_every_datatype_matches_roblox() {
     let (lua, _ctx, _sched) = setup();
     // typeof is a common anti-cheat/obfuscator check; the strings are stable
