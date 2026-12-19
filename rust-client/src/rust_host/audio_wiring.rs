@@ -414,20 +414,31 @@ pub(super) fn publish(lua: &Lua, ctx: &WorldRef, old: Option<Snapshot>) -> Resul
         return Ok(());
     };
     let after = graph(lua, ctx);
-    for (wire, edge) in before.wires.iter() {
-        if after.get(wire) != Some(edge) {
-            if after.get(wire).is_none() && ctx.borrow().nodes.is_live(wire) {
-                world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
-            }
-            notify(lua, ctx, wire, edge, false)?;
-        }
+    if Rc::ptr_eq(&before, &after) {
+        return Ok(());
     }
-    for (wire, edge) in after.wires.iter() {
-        if before.get(wire) != Some(edge) {
-            if before.get(wire).is_none() {
+    // Both snapshots are sorted by wire ID. Trim unchanged runs once,
+    // then merge in each direction so all disconnects precede connects.
+    let mut old = before.wires.as_ref();
+    let mut new = after.wires.as_ref();
+    let prefix = old.iter().zip(new).take_while(|(a,b)| a == b).count();
+    old = &old[prefix..];
+    new = &new[prefix..];
+    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a,b)| a == b).count();
+    old = &old[..old.len()-suffix];
+    new = &new[..new.len()-suffix];
+    for (connected, current, mut other) in [(false,old,new),(true,new,old)] {
+        for (wire, edge) in current {
+            while other.first().is_some_and(|(id,_)| id < wire) {
+                other = &other[1..];
+            }
+            if let Some((_, peer)) = other.first().filter(|(id,_)| id == wire) {
+                // Retargeting changes the peers but not Wire.Connected.
+                if peer == edge { continue; }
+            } else if connected || ctx.borrow().nodes.is_live(wire) {
                 world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
             }
-            notify(lua, ctx, wire, edge, true)?;
+            notify(lua, ctx, wire, edge, connected)?;
         }
     }
     Ok(())

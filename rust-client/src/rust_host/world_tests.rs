@@ -1226,6 +1226,53 @@ fn custom_event_late_source_and_subtree_disconnect() -> mlua::Result<()> {
 }
 
 #[test]
+fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&world)?;
+    let apply = |sequence, actions:Json| super::world::apply_delta_with_lua(
+        &lua,&world,&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}),None);
+    let mut actions = Vec::new();
+    for (id,class) in [("src","AudioPlayer"),("left","AudioFader"),("right","AudioFader")] {
+        actions.push(json!({"sequence":4+actions.len(),"kind":"create","node":{
+            "id":id,"name":id,"class_name":class,"parent":"ws"}}));
+    }
+    for id in ["a","b","c","d","e","f"] {
+        actions.push(json!({"sequence":4+actions.len(),"kind":"create","node":{
+            "id":id,"name":id,"class_name":"Wire","parent":"ws","properties":{
+                "SourceInstance":{"$ref":"src"},"TargetInstance":{"$ref":"left"},
+                "SourceName":if id=="b" {"None"} else {"Output"}
+            }}}));
+    }
+    apply(12,Json::Array(actions))?;
+    lua.load(r#"
+        events,toggles={},{}
+        workspace.src.WiringChanged:Connect(function(added,pin,wire,peer)
+            table.insert(events,(if added then "+" else "-")..wire.Name..peer.Name)
+        end)
+        for _,id in {"a","b","c","d","e","f"} do
+            workspace[id]:GetPropertyChangedSignal("Connected"):Connect(function()
+                table.insert(toggles,id)
+            end)
+        end
+    "#).exec()?;
+    apply(15,json!([
+        {"sequence":13,"kind":"set","id":"b","property":"SourceName","value":"Output"},
+        {"sequence":14,"kind":"set","id":"c","property":"TargetInstance","value":{"$ref":"right"}},
+        {"sequence":15,"kind":"set","id":"e","property":"SourceName","value":"None"}
+    ]))?;
+    let step = super::scheduler::step(&lua,&queue,Instant::now(),Duration::from_secs(1));
+    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load(r#"
+        assert(table.concat(events,",")=="-cleft,-eleft,+bleft,+cright",table.concat(events,","))
+        assert(table.concat(toggles)=="eb",table.concat(toggles))
+    "#).exec()
+}
+
+#[test]
 fn audio_received_wires_resolve_late_endpoints_and_publish_after_commit() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
 
