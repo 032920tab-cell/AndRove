@@ -3645,6 +3645,31 @@ fn sliding_stops_keep_remaining_travel_and_shared_momentum() {
 }
 
 #[test]
+fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
+    run(r#"
+        for _,class in {"PrismaticConstraint","CylindricalConstraint"} do
+            for _,reverse in {false,true} do
+                for _,dt in {1/60,1/15} do
+                    local base,a=body(0)
+                    local tip,b=body(4)
+                    base.Anchored=reverse
+                    base.AssemblyLinearVelocity=v(12,6,-3)
+                    local joint=Instance.new(class,workspace)
+                    joint.Attachment0,joint.Attachment1=if reverse then b else a,if reverse then a else b
+                    workspace:StepPhysics(dt,{tip})
+                    near(tip.Position,v(4,50,0)+v(0,6,-3)*dt,class)
+                    near(tip.AssemblyLinearVelocity,v(0,6,-3),class)
+                    near(base.Position,v(0,50,0),"excluded rail")
+                    joint:Destroy()
+                    base:Destroy()
+                    tip:Destroy()
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn translating_rail_rebounds_at_the_midframe_stop() {
     for automatic in [false,true] {
         let (lua,ctx,sched) = tests::setup_world(Vec::new());
@@ -4381,7 +4406,13 @@ fn rolling_cylinder_support_wakes_after_initial_point_velocity_cancels() {
             end
         "#).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
-        lua.load("for _,p in cases do assert(p[2].AssemblyLinearVelocity==Vector3.zero) end").exec().unwrap();
+        lua.load(r#"
+            for _,p in cases do
+                local arm=CFrame.Angles(.1,0,0).UpVector
+                local v=p[1].AssemblyLinearVelocity+p[1].AssemblyAngularVelocity:Cross(arm)
+                assert((p[2].AssemblyLinearVelocity-v).Magnitude<1e-4)
+            end
+        "#).exec().unwrap();
         if automatic {
             tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
         } else {
@@ -4420,7 +4451,11 @@ fn moving_rail_wakes_an_aligned_slider_during_normal_frames() {
     tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
     lua.load(r#"
         assert(math.abs(q.AssemblyAngularVelocity.Z-2)<1e-4,tostring(q.AssemblyAngularVelocity))
-        assert(math.abs(q.AssemblyLinearVelocity.Y-8)<1e-4,tostring(q.AssemblyLinearVelocity))
+        local axis=CFrame.Angles(0,0,2/60).RightVector
+        assert((q.CFrame.RightVector-axis).Magnitude<1e-4)
+        assert(math.abs((q.Position-base.Position):Cross(axis).Magnitude)<1e-4)
+        local relative=q.AssemblyLinearVelocity-base.AssemblyAngularVelocity:Cross(q.Position-base.Position)
+        assert(relative:Cross(axis).Magnitude<1e-4,tostring(relative))
     "#).exec().unwrap();
 }
 
@@ -4437,9 +4472,11 @@ fn prismatic_tracks_rotating_support_at_the_clamped_station() {
             c.Attachment0,c.Attachment1 = if reverse then b else rail,if reverse then rail else b
             c.LimitsEnabled,c.LowerLimit,c.UpperLimit = true,-4,4
             workspace:StepPhysics(1/60,{q})
-            near(q.Position,base.Position+v(4,0,0))
+            local arm=CFrame.Angles(0,0,2/60).RightVector*4
+            near(q.Position,base.Position+v(0,3/60,0)+arm)
             near(q.AssemblyAngularVelocity,v(0,0,2),"rail spin")
-            near(q.AssemblyLinearVelocity,v(0,11,0),"clamped orbital speed")
+            local carried=v(0,3,0)+v(0,0,2):Cross(arm)
+            near(q.AssemblyLinearVelocity,carried-arm.Unit*carried:Dot(arm.Unit),"clamped orbital speed")
             near(c:GetDebugAppliedTorque(if reverse then 0 else 1),v(0,0,640),"rail torque")
         end
     "#)

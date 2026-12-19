@@ -3177,12 +3177,12 @@ fn moving_support_load(
             if class == "CylindricalConstraint" && non_zero_vec3(angular) {
                 *idle_support_dt = Some(dt);
                 let steps = substep_count(dt);
-                if steps > 1 {
+                {
                     let linear = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
                     let mut basis = frame;
                     let mut speed = velocity;
                     let mut offset = sub3(tip, point);
-                    for _ in 1..steps {
+                    for _ in 0..steps {
                         let travel = advance_support(&mut basis, angular, Some((&mut speed, linear)), dt / steps as f64);
                         offset = sub3(offset, travel);
                         let (normal, motion) = if reversed {
@@ -3201,13 +3201,10 @@ fn moving_support_load(
             if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
                 let a = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
                 let b = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
-                // Translating rails sweep through the end of the frame.
-                // Rotating pins still advance between solver samples.
+                // Even a freely spinning rail can reach an axial stop
+                // in the final substep.
                 *idle_support_dt = Some(dt);
-                let steps = substep_count(dt);
-                let last = if angular == [0.; 3] { dt }
-                    else { dt / steps as f64 * (steps - 1) as f64 };
-                let stop = slider::Stop::at(dot3(delta, axis) + speed * last, a.min(b), a.max(b));
+                let stop = slider::Stop::at(dot3(delta, axis) + speed * dt, a.min(b), a.max(b));
                 if stop.target(speed, 0.).is_some() { return true; }
             }
             match read_enum_val(ctx, id, "ActuatorType") {
@@ -5676,10 +5673,10 @@ fn run_simulation(
                 return false;
             }
         }
-        // Pivot projection enforces coincident attachment positions at
-        // the end of flight, even when the frame has only one substep.
-        if mc.has_pivot_pin() || pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok()
-            || bouncing_rails.binary_search(&index).is_ok() {
+        // Pivots and rails project against the final support frame,
+        // including unrestricted rails with no stop to predict.
+        if mc.has_pivot_pin() || matches!(mc.kind, ConstraintKind::Prismatic { .. })
+            || pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok() {
             end_pins.push((index, side, linear));
             false
         } else { true }
