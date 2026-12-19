@@ -19360,10 +19360,12 @@ mod tests {
 
     #[test]
     fn sensor_crossing_a_baked_seam_is_one_visit() {
-        for (fixed,spacing) in [(true,1.),(false,1.),(true,1.5),(false,1.5)] {
+        for (fixed,spacing,spin) in [(true,1.),(false,1.),(true,1.5),(false,1.5)]
+            .into_iter().flat_map(|(f,s)| [(f,s,false),(f,s,true)]) {
             let (lua,_ctx,sched)=setup_world(Vec::new());
             lua.globals().set("fixed",fixed).unwrap();
             lua.globals().set("spacing",spacing).unwrap();
+            lua.globals().set("spin",spin).unwrap();
             lua.load(r#"
                 workspace.Gravity=0
                 local model=Instance.new("Model")
@@ -19382,13 +19384,14 @@ mod tests {
                 p.Touched:Connect(function(o) if o==gate then seen..="+" end end)
                 p.TouchEnded:Connect(function(o) if o==gate then seen..="-" end end)
                 p.AssemblyLinearVelocity=Vector3.xAxis*1000
+                if spin then p.AssemblyAngularVelocity=Vector3.zAxis*400 end
                 workspace:StepPhysics(.004,{p})
                 assert(#p:GetTouchingParts()==0)
             "#).exec().unwrap();
             let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
             assert!(result.errors.is_empty());
             let expected=if spacing==1. {"+-"} else {"+-+-"};
-            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"fixed={fixed} spacing={spacing}");
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"fixed={fixed} spacing={spacing} spin={spin}");
         }
     }
 

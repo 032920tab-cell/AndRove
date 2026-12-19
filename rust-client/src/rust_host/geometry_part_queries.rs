@@ -2602,11 +2602,19 @@ impl FixedGeometry {
     }
 
     pub(in crate::rust_host) fn touches_mesh(&self, other: &Self) -> Option<bool> {
-        overlap_volumes::<true>(&self.0,&other.0,0.,&mut 0,other.2.as_deref()).ok()
+        self.sensor_mesh_within(other,0.,&mut 0)
     }
 
     pub(in crate::rust_host) fn touches_part(&self, part: &PosedPrimitive) -> Option<bool> {
-        overlap_volumes::<true>(&Self::source(part),&self.0,0.,&mut 0,self.2.as_deref()).ok()
+        self.sensor_part_within(part,0.,&mut 0)
+    }
+
+    pub(in crate::rust_host) fn sensor_mesh_within(&self, other: &Self, margin:f64, work:&mut usize) -> Option<bool> {
+        overlap_volumes::<true>(&self.0,&other.0,margin,work,other.2.as_deref()).ok()
+    }
+
+    pub(in crate::rust_host) fn sensor_part_within(&self, part:&PosedPrimitive, margin:f64, work:&mut usize) -> Option<bool> {
+        overlap_volumes::<true>(&Self::source(part),&self.0,margin,work,self.2.as_deref()).ok()
     }
 
     // Whole-body bounds don't prune interleaved compounds. Mark both
