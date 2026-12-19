@@ -2894,8 +2894,12 @@ impl FixedGeometry {
         let mut work = 0;
         let body = Body::load(ctx,id,None,None,&mut work)?;
         if matches!(body.geometry, Geometry::Primitive(_)) { return Ok(None); }
-        let (delta, signed) = Self(body, Default::default(), None).nearest_delta(center,&mut work)?;
-        Ok(Some(if signed <= CONTACT_EPS { center } else { sub3(center,delta) }))
+        Self(body, Default::default(), None).closest_solid_point(center, &mut work).map(Some)
+    }
+
+    pub(super) fn closest_solid_point(&self, center: V3, work: &mut usize) -> mlua::Result<V3> {
+        let (delta, signed) = self.nearest_delta(center, work)?;
+        Ok(if signed <= CONTACT_EPS { center } else { sub3(center, delta) })
     }
 
     pub(in crate::rust_host) fn surface_from(&self, center: V3, work: &mut usize) -> Option<(V3, f64)> {

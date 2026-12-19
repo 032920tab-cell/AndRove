@@ -1869,6 +1869,31 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn closest_terrain_point_uses_solid_layers_and_live_edits() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-4,0,0],"cell_size":[4,2,4],
+            "dimensions":[2,1,1],"occupancy":[true,true],"materials":[896,2048]
+        }}
+    })]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        local function check(p,expected)
+            local q=t:GetClosestPointOnSurface(p)
+            assert((q-expected).Magnitude<.01,tostring(q).." expected "..tostring(expected))
+        end
+        check(v(-2,1,1),v(-2,1,1))
+        check(v(3,1,1),v(0,1,1))
+        check(v(-8,6,8),v(-4,2,4))
+        t:FillBlock(CFrame.new(10,1,2),v(4,2,4),m.Grass)
+        check(v(10,8,2),v(10,2,2))
+        t:FillBlock(CFrame.new(10,2,2),v(4,4,4),m.Air)
+        check(v(10,8,2),v(0,2,2))
+    "#).exec()
+}
+
+#[test]
 fn terrain_boundary_preferences_follow_snapshot_layers_and_edits() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
@@ -3512,6 +3537,10 @@ fn terrain_mesh_bounds_queries_include_solids_and_respect_gaps() -> mlua::Result
             end
             check(-7,solid)
             check(0,false)
+            if solid then
+                assert((t:GetClosestPointOnSurface(v(1,0,0))-v(6,0,0)).Magnitude<.001)
+                assert((t:GetClosestPointOnSurface(v(-7,0,0))-v(-7,0,0)).Magnitude<.001)
+            end
             check(8.1,solid)
             check(13,false)
             local params = OverlapParams.new()

@@ -5456,6 +5456,11 @@ fn nearest_part_point(ctx:&WorldRef,id:&str,p:[f64;3])->mlua::Result<[f64;3]> {
         };
         (kind, projected)
     };
+    if part_class == PartClass::Terrain {
+        if let Some(hit) = terrain_voxels::closest_solid_point(ctx, id, p)? {
+            return Ok(hit);
+        }
+    }
     if part_class == PartClass::TriangleMesh {
         if let Some(hit) = FixedGeometry::closest_point(ctx,id,p)? {
             return Ok(hit);
@@ -7121,6 +7126,45 @@ pub(crate) mod terrain_voxels {
             return Err(err("spatial query geometry work limit exceeded"));
         }
         Ok(cells)
+    }
+
+    pub(super) fn closest_solid_point(
+        ctx: &WorldRef, id: &str, point: [f64; 3],
+    ) -> mlua::Result<Option<[f64; 3]>> {
+        let w = ctx.borrow();
+        let mut best = None;
+        let mut distance = f64::INFINITY;
+        // A local query usually finds ground within a cell or two. Its
+        // distance then bounds the exact search, even across grid types.
+        let mut search = |radius: f64| {
+            touches_solid(ctx, id, point.map(|x| x - radius), point.map(|x| x + radius), |low, high| {
+                let q = std::array::from_fn(|i| point[i].clamp(low[i], high[i]));
+                let d = sub3(point, q);
+                let squared = dot3(d, d);
+                if squared < distance || (squared == distance && Some(q) < best) {
+                    distance = squared;
+                    best = Some(q);
+                }
+                squared == 0.
+            });
+            distance.sqrt()
+        };
+        let radius = 2. * CELL_SIZE;
+        let bound = search(radius);
+        if bound > radius {
+            search(if bound.is_finite() { bound + 1e-6 } else { f64::from(f32::MAX) * 2. });
+        }
+        if distance == 0. { return Ok(best); }
+        if let Ok(data) = terrain_geometry(&w, id) {
+            if data["kind"] == "triangle_mesh" && !skip_terrain_mesh(&data, true) {
+                if let Some(mesh) = FixedGeometry::from_terrain(ctx, id, &data) {
+                    let q = mesh.closest_solid_point(point, &mut 0)?;
+                    let d = sub3(point, q);
+                    if dot3(d, d) < distance { return Ok(Some(q)); }
+                }
+            }
+        }
+        Ok(best)
     }
 
     pub(super) fn terrain_overlaps_sphere(
