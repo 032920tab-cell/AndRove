@@ -255,7 +255,8 @@ fn watched(lua: &Lua) -> bool {
     lua.app_data_ref::<Observed>().is_some()
 }
 fn affects(class: &str) -> bool {
-    class == "Wire" || class.starts_with("Audio") && PORTS.iter().any(|p| p.0 == class)
+    // Video endpoints use the same wire graph and disconnect signals.
+    class == "Wire" || PORTS.iter().any(|p| p.0 == class)
 }
 pub(super) fn before_edit(
     lua: &Lua,

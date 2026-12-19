@@ -1038,6 +1038,41 @@ fn audio_reverse_chain_only_walks_paths_for_a_possible_cycle() -> mlua::Result<(
 }
 
 #[test]
+fn video_wires_notify_surviving_peers_when_either_endpoint_is_destroyed() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        events, toggles = {}, 0
+        for _,removeSource in {true,false} do
+            local player = Instance.new("VideoPlayer")
+            local display = Instance.new("VideoDisplay")
+            local wire = Instance.new("Wire")
+            wire.SourceInstance,wire.TargetInstance = player,display
+            assert(wire.Connected)
+            local peer = if removeSource then display else player
+            local removed = if removeSource then player else display
+            local pin = if removeSource then "Input" else "Output"
+            peer.WiringChanged:Connect(function(connected,name,w,other)
+                assert(not connected and name==pin and w==wire and other==removed)
+                table.insert(events,name)
+            end)
+            wire:GetPropertyChangedSignal("Connected"):Connect(function() toggles+=1 end)
+            removed:Destroy()
+            assert(not wire.Connected and #peer:GetConnectedWires(pin)==0)
+        end
+    "#).exec()?;
+    let step = super::scheduler::step(&lua,&queue,Instant::now(),Duration::from_secs(1));
+    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load(r#"
+        assert(toggles==2 and table.concat(events,",")=="Input,Output",toggles..":"..#events)
+    "#).exec()
+}
+
+#[test]
 fn audio_wiring_events_keep_the_previous_pin_and_peer_on_disconnect() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
     let lua = Lua::new();
