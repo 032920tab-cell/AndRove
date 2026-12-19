@@ -660,6 +660,18 @@ impl LivePhysicsSimulator {
         if snapshot >= 1. { return snapshot; }
         let lo = [0,1,2].map(|i| position[i] - half[i]);
         let hi = [0,1,2].map(|i| position[i] + half[i]);
+        // The initial snapshot query already found every tank that can
+        // overlap a streamed slab. Reuse short lists without re-querying
+        // the spatial index or visiting the same tank thousands of times.
+        let tanks = pool.filter(|p| p.pools.is_empty() && self.scratch.len() <= 8);
+        let mut cached = [([0.;3], [0.;3]); 8];
+        let count = if let Some(p) = tanks {
+            for (entry, &index) in cached.iter_mut().zip(&self.scratch) {
+                let tank = p.collider(index);
+                *entry = (tank.minimum, tank.maximum);
+            }
+            self.scratch.len()
+        } else { 0 };
         // Streamed slabs are disjoint. Count only the portion of each
         // clipped slab that the snapshot doesn't already cover.
         let mut extra = |a,b,h| {
@@ -669,6 +681,17 @@ impl LivePhysicsSimulator {
             if span.iter().any(|&x| x <= 0.) { return 0.; }
             let fraction = (0..3).map(|i| span[i]/half[i]).product::<f64>();
             if snapshot == 0. { return fraction; }
+            if count != 0 {
+                let mut uncovered = fraction;
+                for (min,max) in &cached[..count] {
+                    let overlap = (0..3).map(|i| {
+                        let length = hi[i].min(end[i]).min(max[i]) - lower[i].max(min[i]);
+                        length.max(0.) / (2.*half[i])
+                    }).product::<f64>();
+                    uncovered -= overlap;
+                }
+                return uncovered.max(0.);
+            }
             let center = [0,1,2].map(|i| lower[i]+span[i]);
             let overlap = pool.map_or(0., |p| p.water_fraction(center, span, &mut self.scratch));
             fraction * (1. - overlap)
@@ -683,14 +706,27 @@ impl LivePhysicsSimulator {
         if !grid.may_overlap(lo, hi) { return snapshot; }
         let cells = |point: [f64;3]| point.map(|v| (v / 4.).floor() as i32);
         let mut depth = snapshot;
-        if grid.visit(cells(lo), cells(hi), 512, |a,b,h| depth += extra(a,b,h)) {
+        // Use the aligned-box integral budget for simple tank intersections.
+        // Keep the smaller mesh budget for expensive shell cuts.
+        let budget = if count != 0 || snapshot == 0. { 16384 } else { 512 };
+        if grid.visit(cells(lo), cells(hi), budget, |a,b,h| depth += extra(a,b,h)) {
             return depth.min(1.);
         }
         // Bound work for oversized roots on fragmented shores. Discard
         // the partial sum before falling back to the sampled integral.
-        let water = crate::rust_host::geometry::terrain_voxels::water::received(
-            grid, 1, position, &rove_client_core::physics::IDENTITY_ROTATION, half.map(|v| 2.*v));
-        snapshot.max(water.fraction)
+        let sample = |center, size| crate::rust_host::geometry::terrain_voxels::water::received(
+            grid, 1, center, &rove_client_core::physics::IDENTITY_ROTATION, size).fraction;
+        let streamed = sample(position, half.map(|v| 2.*v));
+        if count == 0 { return snapshot.max(streamed); }
+        let mut overlap = 0.;
+        for (min,max) in &cached[..count] {
+            let start = [0,1,2].map(|i| lo[i].max(min[i]));
+            let size = [0,1,2].map(|i| hi[i].min(max[i])-start[i]);
+            if size.iter().any(|&v| v <= 0.) { continue; }
+            let center = [0,1,2].map(|i| start[i]+0.5*size[i]);
+            overlap += sample(center, size) * (0..3).map(|i| size[i]/(2.*half[i])).product::<f64>();
+        }
+        (snapshot + streamed - overlap).clamp(snapshot.max(streamed), 1.)
     }
 
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
@@ -10203,6 +10239,40 @@ mod tests {
         rewind.advance(&mut sim,116,Some(server_pose(104,[10.,4.,4.],0.)),0.,|_,_|{}).unwrap();
         assert!(sim.state.velocity[1] < expected.velocity[1]);
         assert!(sim.state.center[1] < expected.center[1]);
+    }
+
+    #[test]
+    fn fragmented_stream_and_snapshot_combine_across_large_swimmers() {
+        let mut raw = vec![6,0,0,0,0];
+        for _ in 0..1024 { raw.extend([193,128,255]); }
+        raw.push(0);
+        let mut grid = crate::save_game::terrain::Liquid::default();
+        for z in 0..5 {
+            raw[3] = z;
+            let compressed = zstd::bulk::compress(&raw,1).unwrap();
+            let mut packet = vec![141,1,1,0,0,0];
+            packet.extend((compressed.len() as u32).to_le_bytes());
+            packet.extend((raw.len() as u32).to_le_bytes());
+            packet.extend(compressed);
+            grid.receive(&packet);
+        }
+        assert!(!grid.visit([0;3],[63;3],512,|_,_,_|{}));
+        assert!(!grid.visit([0;3],[63,63,319],16384,|_,_,_|{}));
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        sim.streamed_water = Some(Arc::new(grid));
+        // The right half has a partial layer in every cell. The full
+        // snapshot extends from the left to various points in that layer.
+        for edge in [0., 64., 192., 256.] {
+            let tank = Collider::from_aabb(Aabb::new([-256.,0.,0.],[edge,256.,1280.]).unwrap()).unwrap();
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Arc::new(CollisionWorld::new(vec![tank])));
+            sim.set_surfaces(Arc::new(scene));
+            let expected = (256. + edge + (256. - edge)*128./255.) / 512.;
+            for z in [128.,640.] {
+                let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
+                assert!((depth-expected).abs() < 1e-9, "edge={edge}, z={z}: {depth} vs {expected}");
+            }
+        }
     }
 
     #[test]
