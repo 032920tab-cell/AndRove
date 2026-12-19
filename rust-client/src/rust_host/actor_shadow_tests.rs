@@ -253,6 +253,57 @@ fn queued_pivots_check_the_effective_source_but_not_unrelated_offsets() {
 }
 
 #[test]
+fn worker_pivot_inputs_replay_in_order_and_reject_deleted_primary_targets() {
+    let (lua, root, worker, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    worker.load(r#"
+        local m=workspace.Mover
+        m.A.PivotOffset=CFrame.new(1,0,0)
+        m.A.PivotOffset=CFrame.new(2,0,0)
+        m.PrimaryPart=m.A
+        m.PrimaryPart=m.B
+    "#).exec().unwrap();
+    lua.load("workspace.Mover.B:Destroy()").exec().unwrap();
+    let journal = actor_journal(&actor);
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert_eq!(report.applied, 3);
+    assert_eq!(report.first_conflict, Some(3));
+    for vm in [&lua, &worker] {
+        vm.load("local m=workspace.Mover; assert(m.PrimaryPart==m.A and m.A.PivotOffset.X==2)").exec().unwrap();
+    }
+    let mut status = json!({"actor_id":"worker","mutations":journal});
+    strip_internal_fields(&mut status);
+    assert!(status["mutations"].as_array().unwrap().iter().all(|row| row.get("_base_pivot_input").is_none()));
+}
+
+#[test]
+fn direct_worker_pivot_inputs_preserve_newer_engine_assignments() {
+    for offset in [true, false] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        let id = |name: &str| root.borrow().nodes.values().find(|n| n.name == name).unwrap().id.clone();
+        let check = if offset {
+            worker.load("workspace.Mover.A.PivotOffset=CFrame.new(5,0,0)").exec().unwrap();
+            world::set_engine_property(&root, &id("A"), "PivotOffset",
+                json!({"$cframe":{"position":[3,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}), None).unwrap();
+            "assert(workspace.Mover.A.PivotOffset.X==3)"
+        } else {
+            worker.load("workspace.Mover.PrimaryPart=workspace.Mover.A").exec().unwrap();
+            world::set_engine_property(&root, &id("Mover"), "PrimaryPart", json!({"$ref":id("B")}), None).unwrap();
+            "assert(workspace.Mover.PrimaryPart==workspace.Mover.B)"
+        };
+        lua.load(check).exec().unwrap();
+        let journal = actor_journal(&actor);
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+        assert_eq!(report.applied, 0, "{journal:?}");
+        assert_eq!(report.conflicts.len(), 1);
+        for vm in [&lua, &worker] {
+            vm.load(check).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn direct_worker_pivot_keeps_unrelated_part_motion() {
     let (lua, root, worker, actor) = setup_worlds();
     prepare_pivot_model(&lua, &root, &actor);
