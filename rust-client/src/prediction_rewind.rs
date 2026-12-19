@@ -220,8 +220,15 @@ pub(super) struct WaterWindow {
     requested: [f64;3],
     low: [i32;3],
     high: [i32;3],
-    slabs: Vec<([i32;3],[i32;3],[u8;2])>,
-    cells: Option<Box<[[u8;2]]>>,
+    data: WaterData,
+}
+
+#[derive(Debug)]
+enum WaterData {
+    // Tile-sized offsets leave room for 512 exact intervals in 4 KiB.
+    Runs(Box<[([u8;3],[u8;3],[u8;2])]>),
+    Large(Box<[([i32;3],[i32;3],[u8;2])]>),
+    Cells(Box<[[u8;2]]>),
 }
 
 impl WaterWindow {
@@ -231,19 +238,26 @@ impl WaterWindow {
     }
 
     fn around(grid: &crate::save_game::terrain::Liquid, center: [f64;3], half: [f64;3]) -> Self {
-        let mut slabs = Vec::new();
         // Keep six studs of movement room even for a scaled root. Store
         // actual voxel bounds so corrections can use the edge cells too.
         let radius = half.map(|v| (v+6.).max(12.));
         let low = [0,1,2].map(|i| ((center[i]-radius[i])/4.).floor() as i32);
         let high = [0,1,2].map(|i| ((center[i]+radius[i])/4.).floor() as i32);
         // Fragmented shores must not turn history into a second terrain cache.
-        let cells = if grid.visit(low, high, 16, |a,b,h| slabs.push((a,b,h))) {
-            None
+        let spans = [0,1,2].map(|i| i64::from(high[i])-i64::from(low[i])+1);
+        let count = spans.into_iter().fold(1i64,i64::saturating_mul);
+        let data = if spans.iter().all(|&n| n<=256) {
+            let mut runs = Vec::new();
+            let limit = if count>2048 {512} else {16};
+            let offset = |p:[i32;3]| [0,1,2].map(|i| (p[i]-low[i]) as u8);
+            grid.visit(low,high,limit,|a,b,h| runs.push((offset(a),offset(b),h)))
+                .then(|| WaterData::Runs(runs.into_boxed_slice()))
         } else {
-            slabs = Vec::new();
-            let count = (0..3).fold(1i64, |n,i|
-                n.saturating_mul(i64::from(high[i])-i64::from(low[i])+1));
+            let mut slabs = Vec::new();
+            grid.visit(low,high,16,|a,b,h| slabs.push((a,b,h)))
+                .then(|| WaterData::Large(slabs.into_boxed_slice()))
+        };
+        let data = if let Some(data) = data { data } else {
             if count > 2048 {
                 let mut local = Self::around(grid,center,[0.;3]);
                 local.requested = radius;
@@ -253,9 +267,9 @@ impl WaterWindow {
             for x in low[0]..=high[0] { for y in low[1]..=high[1] { for z in low[2]..=high[2] {
                 values.push(grid.cell([x,y,z]).unwrap_or_default());
             }}}
-            Some(values.into_boxed_slice())
+            WaterData::Cells(values.into_boxed_slice())
         };
-        Self { revision:grid.revision, center, requested:radius, low, high, slabs, cells }
+        Self { revision:grid.revision, center, requested:radius, low, high, data }
     }
 
     pub(super) fn sample(&self, p: [f64;3], half: [f64;3],
@@ -263,7 +277,8 @@ impl WaterWindow {
         if (0..3).any(|i| p[i]-half[i] < f64::from(self.low[i])*4.
             || p[i]+half[i] > (f64::from(self.high[i])+1.)*4.) { return None; }
         let mut wet = 0.;
-        if let Some(cells) = &self.cells {
+        match &self.data {
+        WaterData::Cells(cells) => {
             let low = self.low;
             let size = [0,1,2].map(|i| (self.high[i]-low[i]+1) as usize);
             let index = |i:usize,v:f64| ((v/4.).floor() as i32).clamp(low[i],self.high[i])-low[i];
@@ -274,8 +289,19 @@ impl WaterWindow {
                 let cell = [low[0]+x,low[1]+y,low[2]+z];
                 wet += volume(cell,cell,h);
             }}}
-        } else {
-            for &(a,b,h) in &self.slabs { wet += volume(a,b,h); }
+        }
+        WaterData::Runs(runs) => {
+            let point = |v:[u8;3]| [0,1,2].map(|i| self.low[i]+i32::from(v[i]));
+            for &(a,b,h) in runs {
+                let (a,b) = (point(a),point(b));
+                if (0..3).any(|i| f64::from(a[i])*4. >= p[i]+half[i]
+                    || (f64::from(b[i])+1.)*4. <= p[i]-half[i]) {continue;}
+                wet += volume(a,b,h);
+            }
+        }
+        WaterData::Large(slabs) => {
+            for &(a,b,h) in slabs { wet += volume(a,b,h); }
+        }
         }
         Some(wet.min(1.))
     }
@@ -1869,6 +1895,36 @@ mod tests {
     }
 
     #[test]
+    fn wide_streamed_replay_preserves_partial_channels_beyond_dense_budget() {
+        let mut raw = vec![5u8,0,0,0,0];
+        // Alternating shallow and dry columns, with a gap in every Y cell.
+        for _ in 0..16384 { raw.extend([193,128,0,128,0]); }
+        raw.push(0);
+        let compressed = zstd::bulk::compress(&raw,1).unwrap();
+        let mut packet = vec![141,1,1,0,0,0];
+        packet.extend((compressed.len() as u32).to_le_bytes());
+        packet.extend((raw.len() as u32).to_le_bytes());
+        packet.extend(compressed);
+        let mut grid = crate::save_game::terrain::Liquid::default();
+        grid.receive(&packet);
+        assert_eq!(grid.cell([0,0,0]),Some([0,128]));
+        let window = WaterWindow::around(&grid,[64.;3],[60.,6.,60.]);
+        drop(grid);
+        for x in [4.,64.,124.] {
+            let half = if x==64. {60.} else {4.};
+            let depth = window.sample([x,64.,64.],[half,4.,60.],|a,b,h| {
+                let (lo,hi) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
+                let widths = [half,4.,60.];
+                let p = [x,64.,64.];
+                (0..3).map(|i| {
+                    (hi[i].min(p[i]+widths[i])-lo[i].max(p[i]-widths[i])).max(0.)/(2.*widths[i])
+                }).product()
+            }).expect("lost wide replay window");
+            assert!((depth-64./255.).abs()<1e-10,"x={x}: {depth}");
+        }
+    }
+
+    #[test]
     fn streamed_window_refreshes_for_resize_and_preserves_fragmented_edges() {
         use std::sync::Arc;
         let mut raw = vec![3u8,0,0,0,0];
@@ -1900,7 +1956,7 @@ mod tests {
         rewind.advance(&mut sim,103,None,0.,|_,_|{}).unwrap();
         assert_eq!(rewind.water.len(),2);
         let window = rewind.water.back().unwrap().1.as_ref().unwrap();
-        assert!(window.cells.is_some());
+        assert!(matches!(window.data,WaterData::Cells(_)));
         for x in 0..8 {
             let p = [2.+4.*f64::from(x),18.,16.];
             let depth = window.sample(p,[1.;3],|a,b,h| {
