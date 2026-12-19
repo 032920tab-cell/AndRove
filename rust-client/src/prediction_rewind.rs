@@ -678,12 +678,19 @@ impl Rewind {
                 if scene.support_key(i) != *key { return false; }
                 let candidate = scene.collider(i);
                 if candidate == shape { return true; }
-                // A received level deck can translate under the character
-                // between builds. Keep the original motion samples only if
-                // both footprints still cover each other's centers.
-                *key != 0 && shape.kind == crate::collision_world::ShapeKind::Block
-                    && candidate.kind == shape.kind && candidate.half == shape.half
-                    && candidate.rotation == shape.rotation && shape.rotation[4] == 1.
+                // A level deck may translate or yaw between builds. Its
+                // vertical axis is local Y for a block, X for a cylinder.
+                // Check both frames so a tilted edge cannot become a deck.
+                use crate::collision_world::ShapeKind;
+                let axis = match shape.kind {
+                    ShapeKind::Block => 1,
+                    ShapeKind::Cylinder => 0,
+                    _ => return false,
+                };
+                let upright = |r: &[f64;9]| r[axis].abs()<1e-7 && r[6+axis].abs()<1e-7
+                    && (r[3+axis].abs()-1.).abs()<1e-7;
+                *key != 0 && candidate.kind == shape.kind && candidate.half == shape.half
+                    && upright(&shape.rotation) && upright(&candidate.rotation)
                     && candidate.climbable == shape.climbable
                     && candidate.center[1] == shape.center[1]
                     && candidate.contains(shape.center) && shape.contains(candidate.center)

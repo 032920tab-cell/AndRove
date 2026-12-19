@@ -9076,6 +9076,50 @@ mod tests {
     }
 
     #[test]
+    fn replay_tracks_rotating_block_and_cylinder_decks_across_rebuilds() {
+        use prediction_rewind::Rewind;
+        for kind in [ShapeKind::Block,ShapeKind::Cylinder] {
+            let run = |correct: bool| {
+                let mut body = snapshot();
+                body.body.center = [0.,0.5,if correct {0.} else {1.}];
+                body.body.grounded = true;
+                let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+                let mut rewind = Rewind::default();
+                for (tick,yaw,spin) in [(104,0_f64,4.),(108,0.06,-2.),(112,0.03,0.)] {
+                    let (s,c) = yaw.sin_cos();
+                    let (rot,size) = if kind==ShapeKind::Block {
+                        ([c,0.,s,0.,1.,0.,-s,0.,c],[20.,1.,12.])
+                    } else {
+                        ([0.,-c,s,1.,0.,0.,0.,s,c],[1.,16.,16.])
+                    };
+                    let deck = Collider::new(kind,[0.,-0.5,0.],rot,size,false).unwrap();
+                    let mut scene = CollisionWorld::new(vec![deck]);
+                    scene.set_support_key(0,77);
+                    sim.set_surfaces(Arc::new(scene));
+                    sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
+                        linear:[0.;3],spin:[0.,spin,0.],center:[0.;3],
+                    })]));
+                    if tick==104 {
+                        let start = sim.state.center;
+                        rewind.advance(&mut sim,100,Some(server_pose(96,start,0.)),0.,|_,_|{}).unwrap();
+                    }
+                    rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
+                }
+                if correct {
+                    rewind.advance(&mut sim,112,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+                }
+                sim.state
+            };
+            let expected = run(false);
+            let actual = run(true);
+            assert!(expected.center[0]>0.03);
+            for i in 0..3 {
+                assert!((expected.center[i]-actual.center[i]).abs()<1e-8,"{kind:?}: {expected:?} vs {actual:?}");
+            }
+        }
+    }
+
+    #[test]
     fn replay_tracks_the_same_translating_floor_across_speed_changes() {
         use prediction_rewind::Rewind;
         let mut body = snapshot();
