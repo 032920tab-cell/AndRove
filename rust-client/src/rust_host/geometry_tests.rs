@@ -4491,7 +4491,7 @@ fn spatial_window_tracks_streamed_insertions_and_swap_removals() -> mlua::Result
     let (_, ctx) = spatial_test_world((0..2048).map(|i| part(&format!("p{i}"), 500+i)).collect());
     let query = || {
         let world = ctx.borrow();
-        let (cache, windowed) = RayCache::camera_rows(&world, [-5.;3], [5.;3]);
+        let (cache, windowed) = RayCache::spatial_rows(&world, [-5.;3], [5.;3]);
         let ids = cache.camera_candidates(windowed, [-5.;3], [5.;3]).map(str::to_owned).collect::<Vec<_>>();
         (windowed, ids)
     };
@@ -5742,7 +5742,7 @@ fn dense_window_narrows_around_local_queries() {
         let w = ctx.borrow();
         let low = [x - 1., -5., -1.];
         let high = [x + 1., 5., 1.];
-        let (cache, windowed) = super::RayCache::camera_rows(&w, low, high);
+        let (cache, windowed) = super::RayCache::spatial_rows(&w, low, high);
         let count = cache.camera_candidates(windowed, low, high).count();
         (windowed, count)
     };

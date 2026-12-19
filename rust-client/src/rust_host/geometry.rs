@@ -2093,9 +2093,9 @@ enum RayPrep {
 }
 
 impl RayCache {
-    // Camera queries ignore ray collision groups and CanQuery. Share only
+    // Camera and contact queries ignore ray collision groups and CanQuery. Share only
     // the conservative bounds and keep unprepared meshes and terrain.
-    pub(super) fn camera_rows(
+    pub(super) fn spatial_rows(
         world: &world::World, low: [f64; 3], high: [f64; 3],
     ) -> (std::cell::Ref<'_, Self>, bool) {
         Self::refresh(world);
@@ -2138,14 +2138,20 @@ impl RayCache {
         low: [f64; 3],
         high: [f64; 3],
     ) -> impl Iterator<Item = &str> {
-        self.navigation_from(0,low,high).map(|(_,id)| id)
+        self.spatial_from(false,0,low,high).map(|(_,id)| id)
     }
 
-    pub(super) fn navigation_from(
-        &self, start: usize, low: [f64; 3], high: [f64; 3],
+    // Keep the cursor in full-cache coordinates: a second batch can
+    // acquire a window even if the first batch used the full list.
+    pub(super) fn spatial_from(
+        &self, windowed: bool, start: usize, low: [f64; 3], high: [f64; 3],
     ) -> impl Iterator<Item = (usize, &str)> {
         let bounds = WorldAabb { low, high };
-        self.parts.iter().enumerate().skip(start).filter_map(move |(index,part)| {
+        let rows = windowed.then(|| self.window.as_ref().unwrap().rows.as_slice());
+        let first = rows.map_or(start, |r| r.partition_point(|&i| (i as usize) < start));
+        (first..rows.map_or(self.parts.len(), |r| r.len())).filter_map(move |offset| {
+            let index = rows.map_or(offset, |r| r[offset] as usize);
+            let part = &self.parts[index];
             (part.flags & PREP_POSE == 0 || bounds.overlaps_center_extents(part.pos, part.ext))
                 .then_some((index,part.id.as_ref()))
         })

@@ -514,8 +514,8 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
             let (low,high) = region?;
             let start = cursor.take()?;
             let w = ctx.borrow();
-            let rows = geometry::RayCache::navigation_rows(&w);
-            for (index,id) in rows.navigation_from(start,low,high) {
+            let (rows, windowed) = geometry::RayCache::spatial_rows(&w,low,high);
+            for (index,id) in rows.spatial_from(windowed,start,low,high) {
                 if listeners.contains(id) || !can_touch(ctx,id) && w.nodes.class_name(id) != Some("Terrain") {
                     continue;
                 }

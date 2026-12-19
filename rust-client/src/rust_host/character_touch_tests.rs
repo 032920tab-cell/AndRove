@@ -714,6 +714,29 @@ fn character_poll_returns_all_contacts_without_changing_history() {
 }
 
 #[test]
+fn character_touch_resumes_in_full_row_order_when_a_window_opens_mid_poll() {
+    let extra = (0..1600).map(|i| {
+        let x = if i % 5 == 0 { 0. } else { 500. + i as f64 };
+        part(&format!("zone{i}"),"Zone","ws",true,[0.5;3],[x,4.5,0.])
+    }).collect();
+    let (lua,ctx,_) = setup_with(true,extra);
+    let mut expected: Vec<_> = (0..1600).step_by(5).map(|i| format!("zone{i}")).collect();
+    expected.sort();
+    let poll = || {
+        let mut hits = Vec::new();
+        append_contacts(&lua,&ctx,"head",&mut hits);
+        hits
+    };
+    assert_eq!(poll(),expected);
+    {
+        let w = ctx.borrow();
+        let (_,windowed) = geometry::RayCache::spatial_rows(&w,[-1.,4.,-1.],[1.,5.,1.]);
+        assert!(windowed);
+    }
+    assert_eq!(poll(),expected);
+}
+
+#[test]
 fn passive_batches_resume_after_empty_sphere_corners() {
     let extra = (0..400).map(|i| {
         let mut node = part(&format!("ball{i}"),"Ball","ws",true,[2.;3],[1.8,4.5,1.3]);
