@@ -4,7 +4,11 @@
 use super::super::movement;
 use super::*;
 
-const MAX_LINKS: usize = 512;
+// Each crossing requires two stop nodes. Do not reserve their storage
+// up front: the graph grows only with the distinct crossings in range.
+const MAX_LINKS: usize = MAX_EXPANDED_NODES / 2;
+const MAX_EXACT_RIDES: usize = 1024;
+const _: () = assert!(MAX_LINKS <= i16::MAX as usize);
 const STOP_LAYER: u16 = u16::MAX;
 
 pub(super) struct Stop {
@@ -323,6 +327,21 @@ impl Estimate {
                 axis.prepare(finish[i]);
             }
         }
+        // Reverse Dijkstra below compares every pair of discounted rides.
+        // On large networks use the cheapest possible distance rate as a
+        // lower bound instead. The graph still charges each actual fare.
+        if nav.links.len() > MAX_EXACT_RIDES / 2 {
+            let mut count = 0;
+            let mut cheapest = walk;
+            for link in nav.links.iter().filter(|l| l.cost < walk) {
+                count += 1 + usize::from(link.both);
+                cheapest = cheapest.min(link.cost);
+            }
+            if count > MAX_EXACT_RIDES {
+                result.walk = cheapest;
+                return result;
+            }
+        }
         let rides = &mut result.rides;
         for link in &nav.links {
             if link.cost >= walk {
@@ -470,8 +489,9 @@ fn crowded_transfer_dense_decks() {
     let bounds = Bounds { low: [-16.; 3], high: [16.; 3] };
     let mut nav = NavWorld::build(&ctx, &params, bounds).unwrap();
     let stop = |x| Stop { pos: [x, 0., 1.], cost: 1., label: String::new() };
-    for i in 0..MAX_LINKS {
-        let x = if i < MAX_LINKS - 1 { -0.75 + i as f64 * 0.0001 } else { 0.75 };
+    const COUNT: usize = 1025;
+    for i in 0..COUNT {
+        let x = if i < COUNT - 1 { -0.75 + i as f64 * 0.0001 } else { 0.75 };
         nav.links.push(Link {
             stops: [stop(x), stop(-0.85)],
             cost: 1.,
@@ -480,8 +500,15 @@ fn crowded_transfer_dense_decks() {
         });
     }
     let graph = Graph::build(&nav, &params, [0.; 3], 2., bounds, |_, _| ColumnLayers::default());
-    assert_eq!(graph.from(key(MAX_LINKS - 2, 0)).len(), 17);
-    assert_eq!(graph.from(key(MAX_LINKS - 1, 0)).len(), 1);
+    assert_eq!(graph.from(key(COUNT - 2, 0)).len(), 17);
+    assert_eq!(graph.from(key(COUNT - 1, 0)).len(), 1);
+    for link in &mut nav.links { link.cost = 0.5; }
+    nav.links.last_mut().unwrap().cost = 0.125;
+    let goal = [-0.85, 0., 1.];
+    let estimate = Estimate::new(&nav, goal, params.radius);
+    assert!(estimate.rides.is_empty());
+    assert_eq!(estimate.at(goal), 0.);
+    assert_eq!(estimate.at([0.75, 0., 1.]), distance([0.75, 0., 1.], goal) * 0.125);
 }
 
 // A level walk with just one interior sample tests the same midpoint

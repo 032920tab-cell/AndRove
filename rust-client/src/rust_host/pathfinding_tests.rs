@@ -1252,8 +1252,33 @@ fn unsupported_and_duplicate_stops_do_not_crowd_out_a_working_ferry() -> mlua::R
         discounted:ComputeAsync(east.WorldPosition,west.WorldPosition)
         assert(discounted:GetWaypoints()[1].Label == "Return512")
         assert(discounted:CheckOcclusionAsync(1) == -1)
+        -- 32 x 16 distinct inbound pairs, followed by the only way out.
+        local function markers(dock,count)
+            local points = {}
+            for i=1,count do
+                local p = Instance.new("Attachment",dock.Parent)
+                p.Position = Vector3.new(0,1,i*0.25-4)
+                points[i] = p
+            end
+            return points
+        end
+        local starts,ends = markers(east,32),markers(west,16)
+        n = 0
         for _,link in workspace:GetChildren() do
-            if link:IsA("PathfindingLink") then link.Label = "" end
+            if link:IsA("PathfindingLink") and link ~= ferry then
+                link.Attachment0 = starts[n%32+1]
+                link.Attachment1 = ends[math.floor(n/32)+1]
+                n += 1
+            end
+        end
+        path:ComputeAsync(west.WorldPosition,east.WorldPosition)
+        assert(path.Status == Enum.PathStatus.Success, "missing 513th distinct ferry")
+        assert(path:CheckOcclusionAsync(1) == -1)
+        for _,link in workspace:GetChildren() do
+            if link:IsA("PathfindingLink") then
+                link.Label = ""
+                if link ~= ferry then link.Attachment0, link.Attachment1 = east, west end
+            end
         end
         path:ComputeAsync(east.WorldPosition,west.WorldPosition)
         assert(path.Status == Enum.PathStatus.Success, "lost reverse service")
