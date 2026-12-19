@@ -2238,6 +2238,35 @@ fn snap_ring(ring: i32) -> impl Iterator<Item = (i32, i32)> {
 }
 
 #[test]
+fn tile_seams_skip_search_but_missing_tiles_and_walls_do_not() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        tiles={}
+        for i=-4,4 do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(16,2,24),Vector3.new(i*16,-1,0)
+            tiles[i]=p
+        end
+    "#).exec().unwrap();
+    let mut params = AgentParameters::default();
+    params.can_jump=false;
+    let check = |expected, direct| {
+        for sign in [-1.,1.] {
+            ROUTE_EXPANSIONS.with(|n| n.set(0));
+            let (status, _) = navigation_compute(&ctx, &params,
+                [-64.*sign,0.,-8.*sign], [64.*sign,0.,8.*sign]);
+            assert_eq!(status,expected);
+            assert_eq!(ROUTE_EXPANSIONS.with(|n| n.get())==0,direct);
+        }
+    };
+    check("Success",true);
+    lua.load("tiles[0].Parent=nil").exec().unwrap();
+    check("NoPath",false);
+    lua.load("tiles[0].Size=Vector3.new(16,24,24); tiles[0].Parent=workspace").exec().unwrap();
+    check("NoPath",false);
+}
+
+#[test]
 fn maximum_length_flat_route_keeps_both_endpoints_without_grid_search() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -2270,6 +2299,48 @@ fn snap_rings_keep_original_tie_order_without_interior_points() {
 }
 
 impl NavWorld {
+    // Clip the route to each horizontal rectangle in its own XZ axes.
+    // A clear line is only sufficient when the union supports every
+    // point and all surfaces have the same cost and waypoint label.
+    fn flat_walk(&self, from: [f64;3], to: [f64;3], cost: f64, label: &str) -> bool {
+        if self.solids.len() == 1 {
+            return matches!(self.solids[0].geom, ShapeGeometry::AxisAlignedYBox { .. });
+        }
+        let mut spans = Vec::new();
+        let mut reach = 0_f64;
+        for solid in &self.solids {
+            let ShapeGeometry::AxisAlignedYBox { center, half, rot_xz: r } = &solid.geom else {
+                return false;
+            };
+            if center[1] + half[1] != from[1] || solid.cost_mult != cost || solid.label != label {
+                return false;
+            }
+            if reach >= 1. { continue; }
+            let (mut lo, mut hi) = (0_f64, 1_f64);
+            for (x,z,h) in [(r[0],r[2],half[0]), (r[1],r[3],half[2])] {
+                let a = x*(from[0]-center[0]) + z*(from[2]-center[2]);
+                let d = x*(to[0]-from[0]) + z*(to[2]-from[2]);
+                if d == 0. {
+                    if a.abs() > h { hi = -1.; break; }
+                } else {
+                    let near = (-h-a)/d;
+                    let far = (h-a)/d;
+                    lo = lo.max(near.min(far));
+                    hi = hi.min(near.max(far));
+                }
+            }
+            if hi <= lo || hi <= reach { continue; }
+            if lo <= reach { reach = hi; } else { spans.push((lo,hi)); }
+        }
+        if reach >= 1. { return true; }
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        for (lo,hi) in spans {
+            if lo > reach { return false; }
+            reach = reach.max(hi);
+        }
+        reach >= 1.
+    }
+
     fn build(
         ctx: &WorldRef,
         params: &AgentParameters,
@@ -4115,17 +4186,13 @@ fn run_compute(
         );
     }
 
-    // A single horizontal rectangle is convex. Both snapped endpoints
-    // have passed clearance, so the straight segment stays on the same
-    // support. Keep raw routes and alternate traversal choices on A*.
+    // Keep raw routes and alternate traversal choices on A*.
     if smooth && start_column.is_none() && finish_column.is_none()
         && nav.zones.is_empty() && nav.links.is_empty()
-        && matches!(nav.solids.as_slice(), [SolidObstacle {
-            geom: ShapeGeometry::AxisAlignedYBox { .. }, ..
-        }])
         && start_snapped[1] == finish_snapped[1]
         && start_cost == finish_cost && start_label == finish_label
         && params.covered_edge(start_snapped, finish_snapped)
+        && nav.flat_walk(start_snapped, finish_snapped, start_cost, &start_label)
     {
         let direct = [
             RawNode { pos: start_snapped, action: ACTION_WALK, cost: start_cost, label: start_label },
