@@ -6336,6 +6336,14 @@ fn run_simulation(
     let destroy_height = read_fallen_parts_destroy_height(ctx, world_root_id);
     let mut fallen_parts = Vec::<String>::new();
 
+    // The world still contains the starting poses. A script may have
+    // separated a pair between frames before this step swept it back.
+    if track_visits && has_contacts && !visits.last.is_empty() {
+        if let Some(sample)=state_rc.borrow().active_touches.get(world_root_id) {
+            visits.check_reentries(ctx,&scene,world_root_id,&sample.pairs);
+        }
+    }
+
     // Commit updated poses and velocities to the world (and sync live Actor VMs if any).
     let has_actors = actors::has_live_vms(lua);
     let mut actor_sync_rows = if has_actors { Vec::with_capacity(assemblies.len()) } else { Vec::new() };
@@ -9642,6 +9650,34 @@ struct SensorVisits {
 }
 
 impl SensorVisits {
+    fn check_reentries(&mut self,ctx:&world::WorldRef,scene:&Scene,root:&str,
+        previous:&BTreeSet<PersistentPair>) {
+        // Avoid reusing meshes posed at the start after simulation writeback.
+        let meshes=RefCell::new(precise::MeshCache::default());
+        for (pair,&(_,_,first,_)) in &self.last {
+            if self.repeated.len()>=MAX_SWEEP_PAIRS {break;}
+            if first<=0. || !previous.contains(pair) {continue;}
+            let (a,b)=pair;
+            let terrain={
+                let world=ctx.borrow();
+                match (world.nodes.class_name(a),world.nodes.class_name(b)) {
+                    (Some("Terrain"),_)=>Some((b,a)),
+                    (_,Some("Terrain"))=>Some((a,b)),
+                    _=>None,
+                }
+            };
+            let held=if let Some((part,id))=terrain {
+                resting_terrain_contact(ctx,scene,part,id,root,&meshes)
+            } else {
+                let Some((ba,bb))=part_world_aabb(ctx,a).zip(part_world_aabb(ctx,b)) else {continue};
+                ba.overlaps(&bb,TOUCH_MARGIN) && precise::resting_touch(ctx,&meshes,a,ba,b,bb)
+            };
+            if !held {
+                self.repeated.push((pair.clone(),0.,first));
+            }
+        }
+    }
+
     fn finish(&mut self, step:usize, track:bool) {
         // Adjacent substeps continue the same visit only if contact
         // persists at both sides of the substep boundary.
@@ -15950,6 +15986,43 @@ mod tests {
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();
         patch(json!({"CollisionGroupData":{"$bytes_hex":"invalid"}}));
         lua.load("assert(not hit(), 'received matrix lost priority')").exec().unwrap();
+    }
+
+    #[test]
+    fn moved_sensor_separates_old_contact_before_crossing_again() {
+        for finish in [0,10] {
+            let (lua,_ctx,sched)=setup_world(Vec::new());
+            lua.globals().set("finish",finish).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local function sensor(name,x)
+                    local s=Instance.new("Part",workspace)
+                    s.Name=name
+                    s.Anchored=true
+                    s.CanCollide=false
+                    s.Size=Vector3.one
+                    s.Position=Vector3.new(x,30,0)
+                end
+                sensor("A",0)
+                sensor("B",-5)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one
+                p.Position=Vector3.new(0,30,0)
+                seen=""
+                p.Touched:Connect(function(o) seen..="+"..o.Name end)
+                p.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                workspace:StepPhysics(.004,{p})
+                assert(#p:GetTouchingParts()==1)
+                p.Position=Vector3.new(-10,30,0)
+                p.AssemblyLinearVelocity=Vector3.xAxis*((finish+10)/.004)
+                workspace:StepPhysics(.004,{p})
+                assert(#p:GetTouchingParts()==(if finish==0 then 1 else 0))
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            let expected=if finish==0 {"+A-A+B-B+A"} else {"+A-A+B-B+A-A"};
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"finish={finish}");
+        }
     }
 
     #[test]
