@@ -1,7 +1,7 @@
 //! Ordered property receipts, including aliases derived from received part frames.
 use super::{
     world::{self, WorldRef},
-    world_aliases,
+    geometry, world_aliases,
 };
 use mlua::Lua;
 use serde_json::Value as Json;
@@ -146,6 +146,35 @@ fn stored(ctx: &WorldRef, id: &str, key: &str, created: Option<&Json>) -> Option
         node.properties.get(key).cloned()
     }
 }
+// Newly streamed parts and their ancestors are not yet in the committed world.
+// Walk just the created prefix, then let the normal world lookup take over.
+fn creation_groups(
+    world: &world::World, id: &str, nodes: &HashMap<&str, &Json>,
+) -> mlua::Result<geometry::GroupTable> {
+    let mut at = id;
+    for _ in 0..=nodes.len() {
+        let Some(node) = nodes.get(at) else {
+            return geometry::group_table_in_world(world, at);
+        };
+        let props = &node["properties"];
+        let model = node["class_name"] == "WorldModel";
+        if model && props["UseWorkspaceCollisionGroups"] == true { break; }
+        if model || node["class_name"] == "Workspace" {
+            if let Some(data) = props.get("CollisionGroupData") {
+                return geometry::decode_group_table(data, false);
+            }
+            if let Some(text) = props.get("CollisionGroups") {
+                return geometry::decode_group_table(text, true);
+            }
+            if model { return geometry::decode_group_table(&Json::String(String::new()), true); }
+            break;
+        }
+        let Some(parent) = node["parent"].as_str() else { break };
+        at = parent;
+    }
+    geometry::group_table_in_world(world, world.services.get("Workspace").map_or("", String::as_str))
+}
+
 struct Alias<'a> {
     // Keep the explicit public value for aliases that prefer it across receipts.
     base: Option<Cow<'a, Json>>,
@@ -162,6 +191,7 @@ impl<'a> Alias<'a> {
         wire: &str,
         created: Option<&Json>,
         watch_brick: bool,
+        group_name: impl Fn(u8) -> String,
     ) -> Self {
         let mut base = stored(ctx, id, public, created);
         let current = if let Some(node) = created {
@@ -177,7 +207,7 @@ impl<'a> Alias<'a> {
                 }
                 if public != "CollisionGroup" { return None; }
                 let number = props.get("CollisionGroupId")?.as_u64().filter(|n| *n < 32)?;
-                Some(Json::String(super::geometry::received_group_name(&ctx.borrow(), id, number as u8)))
+                Some(Json::String(group_name(number as u8)))
             })
         } else {
             world::get_property(ctx, id, public).ok()
@@ -205,8 +235,7 @@ impl<'a> Alias<'a> {
     }
     fn update(
         &mut self,
-        ctx: &WorldRef,
-        id: &str,
+        group_name: impl Fn(u8) -> String,
         class: &str,
         public: &str,
         wire: &str,
@@ -240,7 +269,7 @@ impl<'a> Alias<'a> {
             let Some(number) = fields.get("CollisionGroupId").and_then(|v| v.as_u64()).filter(|n| *n < 32)
                 else { return false };
             self.base = None;
-            Some(Cow::Owned(Json::String(super::geometry::received_group_name(&ctx.borrow(), id, number as u8))))
+            Some(Cow::Owned(Json::String(group_name(number as u8))))
         } else {
             // Local writes to hidden wire fields are not public overrides.
             return false;
@@ -482,6 +511,9 @@ fn prepare_where<'a>(
     // Retain only touched values, not a second copy of each node's property map.
     let mut state = HashMap::<String, HashMap<String, Option<Cow<'_, Json>>>>::new();
     let mut created = HashMap::<&str, Cow<'_, Json>>::new();
+    let mut group_nodes = HashMap::new();
+    let track_groups = fresh_rows().any(|a| any_field_key(a, |k|
+        matches!(k, "CollisionGroupId" | "CollisionGroup" | "CollisionGroupReplicate")));
     let streaming = previous.is_some() && ctx.borrow().tolerate_unknown_sets;
     // No baseline is needed for a create with no subsequent write. In
     // particular, do not build a second pending queue in set-only batches.
@@ -503,6 +535,7 @@ fn prepare_where<'a>(
                 .chain(hierarchy.removed(index))
             {
                 created.remove(id);
+                if track_groups { group_nodes.remove(id); }
                 pending.remove(id);
                 retired.insert(id);
                 consumed.insert(id);
@@ -511,6 +544,7 @@ fn prepare_where<'a>(
         }
         if action["kind"] == "create" {
             if let Some(id) = action["node"]["id"].as_str() {
+                if track_groups { group_nodes.insert(id, &action["node"]); }
                 if streaming && last_write.get(id).is_none_or(|&last| last <= index) {
                     pending.remove(id);
                     continue;
@@ -689,6 +723,16 @@ fn prepare_where<'a>(
             }
         }
         for (public, wire) in public_aliases {
+            let table = std::cell::OnceCell::new();
+            let groups = || table.get_or_init(|| creation_groups(&ctx.borrow(), id, &group_nodes).ok()).as_ref();
+            let group_name = |number| {
+                if number == 0 { return "Default".to_owned(); }
+                groups().map_or("Default", |t| geometry::numeric_group_name(t, number)).to_owned()
+            };
+            let group_id = |name: &str| {
+                if name == "Default" { return 0; }
+                groups().map_or(-1, |t| geometry::group_id_in_table(t, name))
+            };
             let watch_brick = public == "Color" && observed_color_ids.contains(id);
             let alias = aliases
                 .entry(id.to_owned())
@@ -703,6 +747,7 @@ fn prepare_where<'a>(
                         wire,
                         created.get(id).map(Cow::as_ref),
                         watch_brick,
+                        group_name,
                     )
                 });
             let old_brick = alias.brick.clone();
@@ -715,10 +760,10 @@ fn prepare_where<'a>(
                     .or_else(|| (!created.contains_key(id)).then(|| super::geometry::current_group_id(ctx, id).ok()).flatten())
                     .unwrap_or_else(|| {
                         let name = alias.current.as_deref().and_then(Json::as_str).unwrap_or("Default");
-                        super::geometry::group_id_for_name(ctx, id, name).unwrap_or(-1)
+                        group_id(name)
                     })
             });
-            if alias.update(ctx, id, &class, public, wire, &fields, received) {
+            if alias.update(group_name, &class, public, wire, &fields, received) {
                 changes.push(Change {
                     id: id.to_owned(),
                     key: public.to_owned(),
@@ -729,7 +774,7 @@ fn prepare_where<'a>(
             }
             if let Some(old) = old_id {
                 let name = alias.current.as_deref().and_then(Json::as_str).unwrap_or("Default");
-                let new = super::geometry::group_id_for_name(ctx, id, name).unwrap_or(-1);
+                let new = group_id(name);
                 if new != old {
                     values.insert("CollisionGroupId".into(), Some(Cow::Owned(Json::from(new))));
                     changes.push(Change { id: id.to_owned(), key: "CollisionGroupId".into(), value: None });
@@ -942,6 +987,35 @@ mod tests {
                     assert_eq!(changes[0].key,public);
                     if public == "Value" { assert_eq!(changes[0].value.as_deref(),Some(&json!(3))); }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn collision_group_events_follow_new_world_model_ancestry() {
+        for inherit in [false, true] {
+            let expected = if inherit { "Outside" } else { "Inside" };
+            let actions = [
+                json!({"kind":"create","sequence":1,"node":{"id":"model","class_name":"WorldModel","parent":"ws",
+                    "properties":{"UseWorkspaceCollisionGroups":inherit,"CollisionGroups":"Default^0^-1\\Inside^3^-1"}}}),
+                json!({"kind":"create","sequence":2,"node":{"id":"folder","class_name":"Folder","parent":"model"}}),
+                json!({"kind":"create","sequence":3,"node":{"id":"p","class_name":"Part","parent":"folder","properties":{"CollisionGroupId":3}}}),
+                json!({"kind":"set","sequence":4,"id":"p","fields":{"CollisionGroup":expected}}),
+                json!({"kind":"set","sequence":5,"id":"p","fields":{"CollisionGroupId":3}}),
+                json!({"kind":"set","sequence":6,"id":"p","fields":{"CollisionGroupId":0}}),
+            ];
+            for split in (0..=5).rev() {
+                let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+                    {"id":"ws","class_name":"Workspace","properties":{"CollisionGroups":"Default^0^-1\\Outside^3^-1"}}
+                ],"services":{"Workspace":"ws"}}),None).unwrap();
+                w.tolerate_unknown_sets = true;
+                if split > 0 {
+                    w.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&actions[..split]}),None).unwrap();
+                }
+                let ctx = Rc::new(RefCell::new(w));
+                let receipt = prepare(&Lua::new(), &ctx, &actions, Some(split as u64));
+                assert_eq!(receipt.rows(), 1, "inherit={inherit} split={split}: {:?}", receipt.0.keys());
+                assert_eq!(receipt.0[&5][0].key, "CollisionGroup");
             }
         }
     }

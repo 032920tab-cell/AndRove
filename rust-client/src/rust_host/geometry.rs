@@ -6663,6 +6663,10 @@ fn groups_from_source(
             complete: independent,
         });
     };
+    decode_group_table(&raw, legacy)
+}
+
+pub(super) fn decode_group_table(raw: &Json, legacy: bool) -> mlua::Result<GroupTable> {
     let bytes = if legacy {
         Vec::new()
     } else if let Some(data) = raw.as_str() {
@@ -6857,7 +6861,7 @@ fn can_collide_with(
     // An incomplete matrix treats unknown groups as Default (see above).
     Ok(MultiValue::from_vec(vec![Value::Boolean(t.collidable(&g1,&g2))]))
 }
-fn numeric_group_name(table: &GroupTable, number: u8) -> &str {
+pub(super) fn numeric_group_name(table: &GroupTable, number: u8) -> &str {
     if number == 0 { return "Default"; }
     table.rows.iter().find(|row| row.id == number)
         .map_or("Default", |row| row.name.as_str())
@@ -6909,13 +6913,18 @@ pub(super) fn current_group_id(ctx: &WorldRef, id: &str) -> mlua::Result<i64> {
 pub(super) fn group_id_for_name(ctx: &WorldRef, id: &str, name: &str) -> mlua::Result<i64> {
     if name == "Default" { return Ok(0); }
     let t = group_table(ctx, id)?;
+    Ok(group_id_in_table(&t, name))
+}
+
+pub(super) fn group_id_in_table(t: &GroupTable, name: &str) -> i64 {
+    if name == "Default" { return 0; }
     // Without the place's group definitions a named group has no id, the same answer as
     // for a name the definitions do not list. A property read never fails on one part
     // and succeeds on the next.
     if !t.complete {
-        return Ok(-1);
+        return -1;
     }
-    Ok(t.rows.iter().find(|r| r.name == name).map_or(-1, |r| i64::from(r.id)))
+    t.rows.iter().find(|r| r.name == name).map_or(-1, |r| i64::from(r.id))
 }
 fn no_collision_constraints(
     lua: &Lua,
