@@ -89,10 +89,6 @@ pub(super) fn resolve(lua: &Lua, uri: &str) -> Option<Rc<Pcm>> {
 }
 fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
     let links = audio_wiring::audio_inputs(lua, ctx);
-    let mut sources: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (to, from, _, _) in links.inputs() {
-        sources.entry(to).or_default().push(from);
-    }
     let mut found = Vec::new();
     let mut emitters = None;
     let mut stack = vec![id];
@@ -109,9 +105,7 @@ fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
             // Include muted and distant physical sources as well: moving
             // the listener must not change the recording permission.
             let wired = emitters.get_or_insert_with(|| {
-                sources
-                    .keys()
-                    .copied()
+                links.targets()
                     .filter(|id| world::is_a(ctx, id, "AudioEmitter"))
                     .collect::<Vec<_>>()
             });
@@ -122,7 +116,7 @@ fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
                     .filter(|id| crate::rust_host::audio_attenuation::same_group(ctx, id, node)),
             );
         }
-        stack.extend(sources.get(node).into_iter().flatten().copied());
+        stack.extend(links.inputs(node).map(|(from,_,_)| from));
     }
     found
 }

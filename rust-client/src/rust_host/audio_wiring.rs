@@ -7,8 +7,8 @@ use super::{
 use mlua::{Lua, MultiValue, Result, Value};
 use serde_json::Value as Json;
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    cell::{OnceCell, RefCell},
+    collections::{HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -111,7 +111,54 @@ fn candidate(w: &World, wire: &str) -> Option<Edge> {
     })
 }
 
-type Graph = BTreeMap<String, Edge>;
+// Immutable wire order keeps signal and mix ordering deterministic. Each
+// direction costs four bytes per accepted wire, only when first queried.
+struct Graph {
+    wires: Box<[(String, Edge)]>,
+    by_target: OnceCell<Box<[u32]>>,
+    by_source: OnceCell<Box<[u32]>>,
+}
+
+impl FromIterator<(String, Edge)> for Graph {
+    fn from_iter<T: IntoIterator<Item=(String, Edge)>>(iter: T) -> Self {
+        let mut wires: Box<[_]> = iter.into_iter().collect();
+        wires.sort_unstable_by(|a,b| a.0.cmp(&b.0));
+        Self { wires, by_target: OnceCell::new(), by_source: OnceCell::new() }
+    }
+}
+
+impl Graph {
+    fn get(&self, id: &str) -> Option<&Edge> {
+        self.wires.binary_search_by(|(wire,_)| wire.as_str().cmp(id))
+            .ok().map(|i| &self.wires[i].1)
+    }
+
+    fn index(&self, source: bool) -> &[u32] {
+        let slot = if source { &self.by_source } else { &self.by_target };
+        slot.get_or_init(|| {
+            #[cfg(test)]
+            INDEX_BUILDS.with(|n| n.set(n.get()+1));
+            // The world's node limit is well below u32::MAX.
+            let mut order: Box<[_]> = (0..self.wires.len() as u32).collect();
+            order.sort_unstable_by_key(|&i| (self.endpoint(i,source),i));
+            order
+        })
+    }
+
+    fn endpoint(&self, i: u32, source: bool) -> &str {
+        let edge = &self.wires[i as usize].1;
+        if source { &edge.source } else { &edge.target }
+    }
+
+    fn at(&self, id: &str, source: bool) -> impl Iterator<Item=&(String, Edge)> {
+        let order = self.index(source);
+        let start = order.partition_point(|&i| self.endpoint(i,source) < id);
+        let rest = &order[start..];
+        let count = rest.partition_point(|&i| self.endpoint(i,source) == id);
+        rest[..count].iter().map(|&i| &self.wires[i as usize])
+    }
+}
+
 pub(super) struct Snapshot(Rc<Graph>);
 
 /// Snapshot only live input edges, including the graph's cycle rejection.
@@ -119,10 +166,16 @@ pub(super) fn audio_inputs(lua: &Lua, ctx: &WorldRef) -> Snapshot {
     Snapshot(graph(lua, ctx))
 }
 impl Snapshot {
-    pub(super) fn inputs(&self) -> impl Iterator<Item = (&str, &str, &'static str, &'static str)> {
-        self.0.values().map(|edge| (
-            edge.target.as_str(), edge.source.as_str(), edge.input, edge.output
-        ))
+    pub(super) fn inputs(&self, id: &str) -> impl Iterator<Item = (&str, &'static str, &'static str)> {
+        self.0.at(id,false).map(|(_,edge)| (edge.source.as_str(), edge.input, edge.output))
+    }
+
+    pub(super) fn targets(&self) -> impl Iterator<Item=&str> {
+        let mut previous = None;
+        self.0.index(false).iter().filter_map(move |&i| {
+            let id = self.0.endpoint(i,false);
+            (previous.replace(id) != Some(id)).then_some(id)
+        })
     }
 }
 struct Cache {
@@ -152,6 +205,7 @@ impl Cache {
 #[cfg(test)]
 thread_local! {
     pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -254,7 +308,7 @@ fn graph(lua: &Lua, ctx: &WorldRef) -> Rc<Graph> {
         _ => Rc::new(build(&w, old.as_ref().map(|cache| cache.edges.as_ref()))),
     };
     // Don't start a mutation journal for worlds with no connected wires.
-    let marks = (!edges.is_empty()).then(|| (w.nodes.sync_cursor(),w.nodes.header_mark()));
+    let marks = (!edges.wires.is_empty()).then(|| (w.nodes.sync_cursor(),w.nodes.header_mark()));
     drop(old);
     lua.set_app_data(Cache {
         owner,
@@ -360,17 +414,17 @@ pub(super) fn publish(lua: &Lua, ctx: &WorldRef, old: Option<Snapshot>) -> Resul
         return Ok(());
     };
     let after = graph(lua, ctx);
-    for (wire, edge) in before.iter() {
+    for (wire, edge) in before.wires.iter() {
         if after.get(wire) != Some(edge) {
-            if !after.contains_key(wire) && ctx.borrow().nodes.is_live(wire) {
+            if after.get(wire).is_none() && ctx.borrow().nodes.is_live(wire) {
                 world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
             }
             notify(lua, ctx, wire, edge, false)?;
         }
     }
-    for (wire, edge) in after.iter() {
+    for (wire, edge) in after.wires.iter() {
         if before.get(wire) != Some(edge) {
-            if !before.contains_key(wire) {
+            if before.get(wire).is_none() {
                 world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
             }
             notify(lua, ctx, wire, edge, true)?;
@@ -387,10 +441,19 @@ fn connected_wires(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Res
     };
     let pin = pin.as_bytes();
     let out = lua.create_table()?;
-    for (wire, edge) in graph(lua, ctx).iter() {
-        if edge.source == id && edge.output.as_bytes() == pin.as_ref()
-            || edge.target == id && edge.input.as_bytes() == pin.as_ref()
-        {
+    let w = ctx.borrow();
+    let class = w.nodes.class_name(id);
+    let Some((_,inputs,outputs)) = PORTS.iter().find(|p| Some(p.0)==class) else {
+        return Ok(MultiValue::from_vec(vec![Value::Table(out)]));
+    };
+    let source = outputs.iter().any(|p| p.as_bytes()==pin.as_ref());
+    if !source && !inputs.iter().any(|p| p.as_bytes()==pin.as_ref()) {
+        return Ok(MultiValue::from_vec(vec![Value::Table(out)]));
+    }
+    drop(w);
+    for (wire, edge) in graph(lua, ctx).at(id,source) {
+        let name = if source { edge.output } else { edge.input };
+        if name.as_bytes() == pin.as_ref() {
             out.raw_push(world::instance(lua, ctx, wire)?)?;
         }
     }
@@ -408,6 +471,6 @@ pub(super) fn install(ctx: &WorldRef) {
         world::register_method(ctx, class, "GetConnectedWires", connected_wires);
     }
     world::register_class_keyed_getter(ctx, "Wire", "Connected", |lua, ctx, id, _| {
-        Ok(Some(Value::Boolean(graph(lua, ctx).contains_key(id))))
+        Ok(Some(Value::Boolean(graph(lua, ctx).get(id).is_some())))
     });
 }

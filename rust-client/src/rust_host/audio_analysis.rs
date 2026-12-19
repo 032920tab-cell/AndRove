@@ -63,16 +63,6 @@ impl Route {
 }
 pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<Route>> {
     let links = audio_wiring::audio_inputs(lua, ctx);
-    let mut incoming: HashMap<&str, Vec<(&str, Pin, Pin)>> = HashMap::new();
-    let mut detectors: HashMap<&str, Vec<(&str, Pin, Pin)>> = HashMap::new();
-    for (dst, source, input, output) in links.inputs() {
-        let map = if input == "Sidechain" {
-            &mut detectors
-        } else {
-            &mut incoming
-        };
-        map.entry(dst).or_default().push((source, input, output));
-    }
     enum Visit {
         Linear,
         Listen,
@@ -94,13 +84,9 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
             active_listeners.insert(target);
             stack.push((target, 1., Vec::new(), LeaveListener, None));
             let wired = emitters.get_or_init(|| {
-                let mut ids = incoming
-                    .keys()
-                    .copied()
+                links.targets()
                     .filter(|id| world::is_a(ctx, id, "AudioEmitter"))
-                    .collect::<Vec<_>>();
-                ids.sort_unstable();
-                ids
+                    .collect::<Vec<_>>()
             });
             for &emitter in wired {
                 work += 1 + filters.len();
@@ -124,7 +110,7 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                 return None;
             }
             inputs.push(Route::Begin);
-            let sidechain = detectors.contains_key(target);
+            let sidechain = links.inputs(target).any(|(_,pin,_)| pin == "Sidechain");
             stack.push((target, gain, filters, Close(sidechain), requested));
             if sidechain {
                 // LIFO: finish the main mix, then build an isolated detector
@@ -139,13 +125,12 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
         } else {
             (gain, filters)
         };
-        let map = if matches!(bus, Detect) {
+        let detect = matches!(bus, Detect);
+        if detect {
             inputs.push(Route::Begin);
-            &detectors
-        } else {
-            &incoming
-        };
-        for &(src, input, output) in map.get(target).into_iter().flatten() {
+        }
+        for (src, input, output) in links.inputs(target) {
+            if (input == "Sidechain") != detect { continue; }
             work += 1 + filters.len();
             if work > 4096 {
                 return None;

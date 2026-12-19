@@ -1027,6 +1027,8 @@ fn audio_reverse_chain_only_walks_paths_for_a_possible_cycle() -> mlua::Result<(
         assert(not loop.Connected and wires[128].Connected)
     "#).exec()?;
     assert_eq!(visits(), 256, "only the new edge needs a search");
+    let builds = || super::audio_wiring::INDEX_BUILDS.with(std::cell::Cell::take);
+    builds();
     lua.load(r#"
         local part = Instance.new("Part")
         for i=1,60 do
@@ -1035,9 +1037,11 @@ fn audio_reverse_chain_only_walks_paths_for_a_possible_cycle() -> mlua::Result<(
             effects[1].Volume = i/60
             assert(not loop.Connected and wires[128].Connected)
             assert(#effects[1]:GetConnectedWires("Output")==1)
+            assert(effects[2]:GetConnectedWires("Input")[1]==wires[1])
         end
     "#).exec()?;
     assert_eq!(visits(), 0, "motion, visuals and effect levels do not change topology");
+    assert_eq!(builds(), 2, "reuse one index per direction across all frames");
     lua.load(r#"
         wires[128]:Destroy()
         assert(loop.Connected and not wires[128].Connected)
