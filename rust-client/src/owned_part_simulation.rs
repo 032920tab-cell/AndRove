@@ -33,7 +33,8 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     low=low.map(|v|v-margin);
     high=high.map(|v|v+margin);
     let mut piece_shapes=Vec::new();
-    let mut geometry = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls)?;
+    let mut materials=Vec::new();
+    let mut geometry = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls,&mut materials)?;
     // Isolated ballistic paths have no collision or drive that can
     // redirect them into water outside the predicted envelope.
     if loads.water.is_some() && geometry.is_empty() && loads.peers.is_empty()
@@ -48,7 +49,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     let padding = size.into_iter().fold(f64::INFINITY,f64::min).max(1.);
     for _ in 0..8 {
         path.truncate(start_len);
-        scene.contacts(view,id,&geometry,loads);
+        scene.surface_contacts(view,id,&geometry,loads,&materials);
         for &(index,shape) in &piece_shapes {
             if loads.shapes.len()<=index {loads.shapes.resize(index+1,1);}
             loads.shapes[index]=shape;
@@ -113,7 +114,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
             low[i] = min[i].min(result.position[i]);
             high[i] = max[i].max(result.position[i]);
         }
-        let expanded = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls)?;
+        let expanded = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls,&mut materials)?;
         if expanded.len()==geometry.len() { return Ok(result); }
         geometry = expanded;
     }
@@ -1314,6 +1315,34 @@ mod scene_cache_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn owned_dry_voxels_preserve_holes_and_surface_friction() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":100.}},
+            {"id":"land","class_name":"Terrain","parent":"ws","properties":{"CanCollide":true,
+                "CollisionGroupId":0,"CollisionGeometry":{"kind":"voxel_grid",
+                    "origin":[-16,-4,-12],"cell_size":[64,4,8],"dimensions":[1,1,3],
+                    "occupancy":[true,true,false],"materials":[1536,896,896]}}},
+            {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8}}
+        ]));
+        let view=store.view();
+        let scene=Scene::build(&view,&parents);
+        assert!(scene.pool.is_none());
+        let slide=|z| {
+            let mut loads=scene.loads(&view,"box",[2.;3]).unwrap();
+            assert!(loads.water.is_none());
+            let frame=PartFrame {id:1,position:[0.,1.,z],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[24.,0.,0.],angular:[0.;3]};
+            step_in_scene(&scene,&view,"box","ws",&frame,[2.;3],0.25,100.,&mut loads,&mut Vec::new(),false,0.).unwrap()
+        };
+        let (ice,rock,hole)=(slide(-8.),slide(0.),slide(8.));
+        assert!((ice.position[1]-1.).abs()<0.01 && (rock.position[1]-1.).abs()<0.01);
+        assert!(hole.position[1]<0.);
+        assert!(ice.linear[0]>rock.linear[0]+1.,"{ice:?} {rock:?}");
     }
 
     #[test]

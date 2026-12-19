@@ -1106,6 +1106,12 @@ impl FloorGrid {
     }
 }
 
+pub(crate) fn terrain_physics_grid(
+    data: &Json, limit: usize, emit: impl FnMut([f64;3], [f64;3], i32),
+) -> bool {
+    collect_terrain_grid(data, limit, None, Some, emit)
+}
+
 pub(crate) fn terrain_walk_grid(
     data: &Json, limit: usize, window: Option<([f64;3],f64)>,
     emit: impl FnMut([f64;3], [f64;3], bool),
