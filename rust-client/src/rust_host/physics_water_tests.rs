@@ -1430,6 +1430,55 @@ fn automatic_buoyancy_notices_initial_and_updated_snapshot_water() {
 }
 
 #[test]
+fn sloped_and_voxel_lakes_share_wet_volume_without_internal_walls() {
+    let (_,ctx,_)=tests::setup_world(vec![
+        json!({"id":"ramp","class_name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":[[-4,8,-4],[4,8,-4],[4,16,-4],[-4,8,4],[4,8,4],[4,16,4]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}}),
+        json!({"id":"tank","class_name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-4,8,-4],
+            "cell_size":[4,4,4],"dimensions":[1,2,2],"occupancy":[true,true,true,true],
+            "materials":[2048,2048,2048,2048]}}})
+    ]);
+    let bounds=Aabb3::from_center_extents([0.,12.,0.],[4.;3]);
+    for ids in [["tank","ramp"],["ramp","tank"]] {
+        let (_,depth)=physics_water::pool_depth(&ctx,&ids.map(Arc::from),bounds);
+        assert!((depth-0.875).abs()<1e-7,"{depth}");
+    }
+}
+
+#[test]
+fn overlapping_sloped_lakes_share_displacement_and_buoyancy_center() {
+    for reverse in [false,true] {
+        let lakes=[0,2].into_iter().enumerate().map(|(i,x)| {
+            let mut triangles=[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]];
+            if (i==1)==reverse {for face in &mut triangles {face.swap(1,2);}}
+            json!({"id":format!("pond{i}"),"class_name":"Terrain","name":format!("Lake{i}"),
+                "parent":"ws","server_owned":true,"properties":{"CanCollide":true,
+                "CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+                    "vertices":[[x,8,0],[x+4,8,0],[x+4,12,0],[x,8,4],[x+4,8,4],[x+4,12,4]],
+                    "triangles":triangles}}})
+        }).collect();
+        let (lua,_ctx,_sched)=tests::setup_world(lakes);
+        lua.load(r#"
+            workspace.Gravity=100
+            local p=Instance.new("Part",workspace)
+            p.CanCollide=false
+            p.Position=Vector3.new(3,10,2)
+            p.Size=Vector3.new(6,4,4)
+            p.CustomPhysicalProperties=PhysicalProperties.new(.5,0,0)
+            local f=Instance.new("FluidForceSensor",p)
+            -- Cross-section: y=x on [0,4], then y=x-2 on [4,6].
+            assert(math.abs(f.BuoyancyForce.Y-5600)<.1,tostring(f.BuoyancyForce))
+            assert(math.abs(f.BuoyancyTorque.Z-4000)<.1,tostring(f.BuoyancyTorque))
+            workspace:StepPhysics(.004,{p})
+            assert(p.AssemblyLinearVelocity.Y>0 and p.AssemblyAngularVelocity.Z>0)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn overlapping_snapshot_lakes_displace_each_volume_once() {
     let lakes=[-6,-2,-2].into_iter().enumerate().map(|(i,x)|json!({
         "id":format!("lake{i}"),"class_name":"Terrain","name":format!("Lake{i}"),

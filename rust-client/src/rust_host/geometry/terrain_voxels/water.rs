@@ -276,7 +276,7 @@ impl OwnedPool {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub(crate) struct PoolMesh {
     low: [f64;3],
     high: [f64;3],
@@ -349,7 +349,7 @@ impl ReplayShell {
 }
 
 // Preorder layout: rejecting a branch skips both its faces and descendants.
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 struct PoolBranch {
     min_x: f64,
     min_z: f64,
@@ -880,14 +880,18 @@ fn pool(ctx: &WorldRef, id: &str) -> Option<Pool> {
         let data = n.local_overrides.get("CollisionGeometry").or_else(|| n.properties.get("CollisionGeometry"))?;
         if data["kind"] != "triangle_mesh" { return None; }
     }
-    type Cache = (u64, String, u64, Option<Pool>);
+    // Alternating terrains otherwise rebuild both meshes on every sample.
+    // Bound additional entries by both count and geometry size.
+    type Cache = (u64, u64, usize, Vec<(String,Option<Pool>)>);
     thread_local! {
         static LAST: RefCell<Option<Cache>> = const { RefCell::new(None) };
     }
     let rev = w.nodes.terrain_epoch();
     LAST.with(|slot| {
-        if let Some((uid, key, epoch, boxes)) = slot.borrow().as_ref() {
-            if *uid == w.uid && key == id && *epoch == rev { return boxes.clone(); }
+        if let Some((uid,epoch,_,entries)) = slot.borrow().as_ref() {
+            if *uid==w.uid && *epoch==rev {
+                if let Some((_,cached))=entries.iter().find(|(key,_)|key==id) {return cached.clone();}
+            }
         }
         let boxes = terrain_geometry(&w, id).ok().and_then(|data| {
             if data["kind"] != "triangle_mesh" || material_value(&data["material"]).ok()? != 2048 {
@@ -907,7 +911,23 @@ fn pool(ctx: &WorldRef, id: &str) -> Option<Pool> {
                 Some(Pool::Shell(mesh.into()))
             }
         });
-        *slot.borrow_mut() = Some((w.uid, id.to_owned(), rev, boxes.clone()));
+        let bytes=match &boxes {
+            Some(Pool::Boxes(v))=>std::mem::size_of_val(v.as_ref()),
+            Some(Pool::Shell(m))=>m.faces.capacity()*std::mem::size_of::<[Vector;3]>()
+                +m.drained.capacity()*std::mem::size_of::<[i32;3]>()
+                +m.index.capacity()*std::mem::size_of::<PoolBranch>(),
+            None=>0,
+        };
+        let mut cache=slot.borrow_mut();
+        let (uid,epoch,total,entries)=cache.get_or_insert_with(||(w.uid,rev,0,Vec::new()));
+        if *uid!=w.uid || *epoch!=rev || entries.len()>=8 || *total+bytes>2*1024*1024 {
+            entries.clear();
+            *total=0;
+            *uid=w.uid;
+            *epoch=rev;
+        }
+        entries.push((id.to_owned(),boxes.clone()));
+        *total+=bytes;
         boxes
     })
 }
@@ -1765,7 +1785,8 @@ fn water_runs(
 
 // Resolve edits within each terrain before combining terrains: a dry edit
 // in one grid must not drain another grid sharing the same world cells.
-fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector)->Option<Vec<box_cut::Slab>> {
+fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
+    shells:&mut Vec<std::rc::Rc<PoolMesh>>)->Option<Vec<box_cut::Slab>> {
     let w=ctx.borrow();
     let source=if let Some(lake)=Snapshot::water(&w,id) {
         let ranges=lake.range(low,high);
@@ -1775,7 +1796,11 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector)->Option<Vec<box_cut:
         match pool(ctx,id) {
             Some(Pool::Boxes(boxes))=>boxes.iter().copied().filter(|(a,b)|
                 (0..3).all(|i|a[i]<high[i] && b[i]>low[i])).map(|(a,b)|(a,b,1.)).collect(),
-            Some(Pool::Shell(shell)) if shell.overlaps(low,high)=>return None,
+            Some(Pool::Shell(shell)) if shell.overlaps(low,high)=>{
+                if !shell.sweep_edits(ctx,id,low,high).is_empty() {return None;}
+                shells.push(shell);
+                Vec::new()
+            }
             _=>Vec::new(),
         }
     };
@@ -1798,6 +1823,32 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector)->Option<Vec<box_cut:
     })
 }
 
+// Share the merged boundary between sensors and solver substeps. Edits
+// invalidate terrain_epoch; the participating IDs distinguish WorldRoots.
+fn joined_shore(ctx:&WorldRef,ids:&[std::sync::Arc<str>],shells:&[std::rc::Rc<PoolMesh>])
+    ->Option<std::rc::Rc<PoolMesh>> {
+    if shells.len()==1 {return Some(shells[0].clone());}
+    type Cache=(u64,u64,Vec<std::sync::Arc<str>>,std::rc::Rc<PoolMesh>);
+    thread_local! {
+        static SHORE:RefCell<Option<Cache>>=const {RefCell::new(None)};
+    }
+    let w=ctx.borrow();
+    let epoch=w.nodes.terrain_epoch();
+    SHORE.with(|slot|{
+        if let Some((uid,stamp,keys,shore))=&*slot.borrow() {
+            if *uid==w.uid && *stamp==epoch && keys==ids {return Some(shore.clone());}
+        }
+        let mut union=OwnedPool::default();
+        for shell in shells {
+            if shell.faces.len()>32768 {return None;}
+            union.add_shell((**shell).clone())?;
+        }
+        let shore=std::rc::Rc::new(union.shell?);
+        *slot.borrow_mut()=Some((w.uid,epoch,ids.to_vec(),shore.clone()));
+        Some(shore)
+    })
+}
+
 pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Option<&str>,
     shape:u8,center:Vector,rot:&[f64;9],half:Vector,omega:Option<Vector>,sensor:bool)->Option<Immersion> {
     let half=collision_half(half,shape.into());
@@ -1807,8 +1858,11 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
     let mut high=add3(center,ext);
     if sensor {high[1]+=CELL_SIZE;}
     let mut slabs=Vec::new();
+    let mut shells=Vec::new();
+    let mut ids=Vec::new();
     for id in pools {
-        let extra=pool_slabs(ctx,id,low,high)?;
+        let extra=pool_slabs(ctx,id,low,high,&mut shells)?;
+        if shells.len()>ids.len() {ids.push(id.clone());}
         if extra.is_empty() {continue;}
         slabs=box_cut::replace_slabs(slabs,extra.clone(),extra)?;
         if slabs.len()>8192 {return None;}
@@ -1819,6 +1873,27 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
     };
     let body=box_cut::Bounds{shape,center,axes,half};
     let mesh=part.filter(|id|shape==1 && assembly_inertia::is_mesh(ctx,id));
+    if !shells.is_empty() {
+        let shore=joined_shore(ctx,&ids,&shells)?;
+        let local=mesh.and_then(|id|FixedGeometry::local(ctx,id));
+        if mesh.is_some() && local.is_none() {return None;}
+        let mut wet=shore.owned_with_slabs(&Default::default(),shape,center,rot,
+            scale3(half,2.),local.as_ref(),omega,&slabs)?;
+        if sensor && wet.fraction>=1.-1e-9 {
+            let mut base=low;
+            base[1]=high[1]-CELL_SIZE;
+            let mut volume=shore.columns::<false>(base,high).volume;
+            for &(a,b,_) in &slabs {
+                let lo=std::array::from_fn(|i|a[i].max(base[i]));
+                let hi=std::array::from_fn(|i|b[i].min(high[i]));
+                if (0..3).all(|i|hi[i]>lo[i]) {
+                    volume+=sub3(hi,lo).iter().product::<f64>()-shore.columns::<false>(lo,hi).volume;
+                }
+            }
+            wet.submerged=volume>=sub3(high,base).iter().product::<f64>()*(1.-1e-9);
+        }
+        return Some(wet);
+    }
     let mut wet=if let Some(id)=mesh {
         box_cut::mesh(&ctx.borrow(),id,center,*rot,half,omega,visit)?
     } else {
