@@ -842,7 +842,12 @@ impl Motion {
         // immediately. The drive still lifts for the rest of the frame.
         let mut lift_start = None;
         let mut end_vy = end_vy;
-        if reversing && dt > 0. {
+        // A positive lift can still be braking at the end of the free
+        // trajectory. Floor contact cancels the downward speed earlier.
+        // A hover or downward target must not rebound from braking alone.
+        let interrupted = floor.is_some() && gravity < 0. && v[1] < 0.
+            && input.mover_velocity.is_none_or(|target| vertical_line && target[1] > 0.);
+        if (reversing || interrupted) && dt > 0. {
             let (fraction, position, impact_speed) = if let Some(surface) = floor.take() {
                 let contact = surface.touchdown(self.position, dims, v, end_vy, dt);
                 let result = (contact.fraction, contact.position, contact.velocity[1]);
@@ -860,6 +865,11 @@ impl Motion {
                 (fall_dt / dt, low, 0.)
             };
             end_vy = (-gravity * dt * (1. - fraction)).min(speed_limit);
+            if vertical_line {
+                if let Some(target) = input.mover_velocity.filter(|target| target[1] > 0.) {
+                    end_vy = end_vy.min(target[1]);
+                }
+            }
             lift_start = Some((fraction, position, impact_speed, end_vy));
         }
         let mut grounded = false;
@@ -1087,11 +1097,24 @@ impl Motion {
         if !grounded && (lift_start.is_some() || rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
             let impact = if let Some((at, low, _, speed)) = lift_start {
-                let bend = 0.5 * speed * dt * (1. - at);
-                p[1] = low[1] + bend;
-                let linear = [p[0] - low[0], 0., p[2] - low[2]];
+                // Losing downward speed at contact can let the lift hit
+                // its target early. Sweep acceleration and coast separately.
+                let remaining = dt * (1. - at);
+                let ramp = (speed / -gravity).min(remaining);
+                let share = if remaining > 0. { ramp / remaining } else { 1. };
+                let bend = 0.5 * speed * ramp;
+                let linear = [(p[0] - low[0]) * share, 0., (p[2] - low[2]) * share];
+                let split = at + (1. - at) * share;
+                p[1] = low[1] + bend + speed * (remaining - ramp);
                 world.jump_head(center(low), linear, bend, radius, scratch)
-                    .map(|(t, hit)| (at + (1. - at) * t, hit))
+                    .map(|(t, hit)| (at + (split - at) * t, hit))
+                    .or_else(|| {
+                        if split >= 1. { return None; }
+                        let mid = [low[0] + linear[0], low[1] + bend, low[2] + linear[2]];
+                        let coast = std::array::from_fn(|i| p[i] - mid[i]);
+                        world.jump_head(center(mid), coast, 0., radius, scratch)
+                            .map(|(t, hit)| (split + (1. - split) * t, hit))
+                    })
             } else if let Some(initial) = airborne_vy.filter(|&vy| vy >= 0. && vy != v[1]) {
                 let linear = [p[0] - start[0], initial * dt, p[2] - start[2]];
                 world.jump_head(start, linear, (v[1] - initial) * dt * 0.5, radius, scratch)
@@ -1103,7 +1126,7 @@ impl Motion {
             let descent = if let Some((fraction, hit)) = impact {
                 let mut velocity = v;
                 if let Some((at, _, _, speed)) = lift_start {
-                    velocity[1] = if at < 1. { speed * (fraction - at) / (1. - at) } else { 0. };
+                    velocity[1] = (-gravity * dt * (fraction - at)).min(speed);
                 } else if let Some(initial) = airborne_vy {
                     velocity[1] = initial + (v[1] - initial) * fraction;
                 }
@@ -3026,6 +3049,52 @@ mod tests {
         inp.forced = Some(DEAD);
         run(&world, &mut m, inp, 0.5);
         assert_eq!(m.state, DEAD);
+    }
+
+    #[test]
+    fn floor_interrupts_braking_before_lift_would_reverse_in_free_air() {
+        let world = floor_world(vec![]);
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([0., 100., 0.]);
+        cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+        cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 100.));
+        // At 20 ms the floor cancels the remaining -2 studs/s. A free
+        // body would still be descending at the end of a 30 ms step.
+        for steps in [1, 3] {
+            let mut m = Motion::new([0., 3.06, 0.], [0., -4., 0.], false);
+            for _ in 0..steps {
+                m.step(&world, &r15(), &params(), &cmd, 0.03 / steps as f64, &mut vec![]);
+            }
+            assert!((m.position[1] - 3.005).abs() < 1e-7, "{m:?}");
+            assert!((m.velocity[1] - 1.).abs() < 1e-7);
+            assert!(!m.grounded);
+        }
+    }
+
+    #[test]
+    fn interrupted_lift_coasts_at_target_and_reports_ceiling_time() {
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([0., 0.5, 0.]);
+        cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+        cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 100.));
+        for roof in [false, true] {
+            let blocks = if roof { vec![block([0., 5.2525, 0.], [8., 0.5, 8.])] } else { vec![] };
+            let mut m = Motion::new([0., 3.06, 0.], [0., -4., 0.], false);
+            let mut ceiling = None;
+            m.step_with_contacts(&floor_world(blocks), &r15(), &params(), &cmd, 0.03,
+                &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |id, hit| {
+                    if id == 1 { ceiling = hit; }
+                });
+            // 20 ms falling, 5 ms accelerating, then up to 5 ms at 0.5.
+            if roof {
+                let hit = ceiling.unwrap();
+                assert!((hit.fraction * 0.03 - 0.0275).abs() < 1e-7);
+                assert!((hit.velocity[1] - 0.5).abs() < 1e-7);
+            } else {
+                assert!((m.position[1] - 3.00375).abs() < 1e-7, "{m:?}");
+                assert_eq!(m.velocity[1], 0.5);
+            }
+        }
     }
 
     #[test]
