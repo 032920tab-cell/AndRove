@@ -3080,6 +3080,7 @@ impl NavWorld {
 
         let rows = super::geometry::RayCache::navigation_rows(&world);
         let mut mesh_work = 0;
+        let mut mesh_index_budget = 256 * 1024;
         let mut pending_meshes = Vec::new();
         for id in rows.navigation_candidates(candidates.low, candidates.high) {
             if !world.nodes.is_live(id) {
@@ -3209,7 +3210,8 @@ impl NavWorld {
                     if zones.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                     // One modifier per part, independent of triangle count.
                     let geom = if super::geometry::fixed_mesh(&world, id) {
-                        super::geometry::FixedGeometry::navigation_mesh(ctx, id, &mut mesh_work)
+                        super::geometry::FixedGeometry::navigation_mesh(ctx, id, &mut mesh_work,
+                            &mut mesh_index_budget, true)
                             .ok().flatten().map(|m| ShapeGeometry::MeshZone(std::rc::Rc::new(m)))
                             .unwrap_or(geom)
                     } else { geom };
@@ -3241,7 +3243,8 @@ impl NavWorld {
         // Descending slots allow removing an empty mesh without changing
         // the indices of any pending reservations.
         'expand: for (slot, id) in pending_meshes.into_iter().rev() {
-            let Ok(Some(mesh)) = super::geometry::FixedGeometry::navigation_mesh(ctx, id, &mut mesh_work)
+            let Ok(Some(mesh)) = super::geometry::FixedGeometry::navigation_mesh(ctx, id, &mut mesh_work,
+                &mut mesh_index_budget, false)
                 else { continue };
             let mesh = std::rc::Rc::new(mesh);
             let expanded_bounds = expanded_bounds.with_clearance(params.radius, solids[slot].clearance_scale);

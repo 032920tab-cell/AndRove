@@ -1002,7 +1002,7 @@ fn overlap_indexed(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
         } else { index };
         match &source.geometry {
             Geometry::Primitive(_) => {
-                if target.contains(source.center, work)? {
+                if target.contains_indexed(source.center, work, index)? {
                     return Ok(true);
                 }
             }
@@ -1431,6 +1431,35 @@ fn geometry_indexed_containment_matches_full_rays_on_each_axis() {
             }
         }
         assert!(indexed < full / 2, "{indexed} vs {full}");
+        let mut mesh = FixedGeometry(body, Default::default(), None);
+        let probe = |m: &FixedGeometry, work: &mut usize| {
+            let mut results = Vec::new();
+            for i in 0..40 {
+                for offset in [0., 0.5, 3., 7.] {
+                    let mut p = [1.;3];
+                    p[axis] = 10. * i as f64 + offset;
+                    let agent = Body::primitive(CFrameValue::new(p, IDENTITY_ROT),[0.05;3],1);
+                    results.push((m.interior(p),
+                        m.clearance_blocked(None,p[0],p[2],0.05,p[1]-0.05,p[1]+0.05),
+                        overlap_indexed(&agent,&m.0,0.,work,m.2.as_deref()).unwrap()));
+                }
+            }
+            results
+        };
+        let mut budget = 0;
+        mesh.index_navigation(&mut budget);
+        assert!(mesh.2.is_none());
+        let mut scan = 0;
+        let expected = probe(&mesh,&mut scan);
+        budget = 8192;
+        let before = mesh.bytes();
+        mesh.index_navigation(&mut budget);
+        assert!(mesh.2.is_some());
+        assert_eq!(mesh.bytes()-before,8192-budget);
+        let mut fast = 0;
+        assert_eq!(probe(&mesh,&mut fast),expected);
+        assert!(fast < scan / 2,"axis {axis}: {fast} vs {scan}");
+        eprintln!("navigation mesh axis {axis}: {scan} -> {fast} work units");
     }
 }
 
@@ -2103,17 +2132,32 @@ impl FixedGeometry {
 
     // Baked parts can touch along a welded edge. For navigation, pairs
     // of coincident edge uses cancel; still reject any unpaired boundary.
-    pub(in crate::rust_host) fn navigation_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
+    pub(in crate::rust_host) fn navigation_mesh(ctx: &WorldRef, id: &str, work: &mut usize,
+        index_budget: &mut usize, zone: bool)
         -> mlua::Result<Option<Self>> {
         let Some(mut geometry) = Self::query_mesh(ctx,id,work)? else { return Ok(None) };
         if let Geometry::Mesh(mesh) = &mut geometry.0.geometry {
             mesh.closed |= mesh.welded_shell;
         }
+        // Open obstacles only emit individual faces. Zones and closed
+        // shells also test the whole mesh repeatedly at route samples.
+        if zone || geometry.closed_shell() {
+            geometry.index_navigation(index_budget);
+        }
         Ok(Some(geometry))
     }
 
+    fn index_navigation(&mut self, remaining: &mut usize) {
+        let before = self.bytes();
+        self.index_triangles(before.saturating_add(*remaining));
+        *remaining -= self.bytes() - before;
+    }
+
     pub(in crate::rust_host) fn interior(&self, point: V3) -> bool {
-        self.0.contains(point, &mut 0).unwrap_or(true)
+        match self.2.as_deref() {
+            Some(index) => self.0.contains_indexed(point, &mut 0, index),
+            None => self.0.contains(point, &mut 0),
+        }.unwrap_or(true)
     }
 
     pub(in crate::rust_host) fn navigation_pieces(&self)
@@ -2161,7 +2205,7 @@ impl FixedGeometry {
         match index {
             Some(i) => piece_distance(agent.piece(0),self.0.piece(i),&mut 0)
                 .map_or(true, |d| d <= CONTACT_EPS),
-            None => overlap(&agent,&self.0,0.,&mut 0).unwrap_or(true),
+            None => overlap_indexed(&agent,&self.0,0.,&mut 0,self.2.as_deref()).unwrap_or(true),
         }
     }
 
