@@ -3049,6 +3049,31 @@ fn wide_raft_keeps_narrow_snapshot_shore_and_local_edits() {
 }
 
 #[test]
+fn wide_raft_keeps_a_thin_drain_among_thousands_of_scripted_cells() {
+    let (lua,ctx,_) = tests::setup_world(vec![json!({
+        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "server_owned":true,"properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-192,36,-192],"cell_size":[4,4,4],
+            "dimensions":[96,1,96],"occupancy":vec![true;96*96],
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    })]);
+    lua.load(format!("{SETUP}\nt:FillBlock(cf(96,38,0),v(192,4,384),Enum.Material.Air)\nt:FillBlock(cf(96,38,0),v(192,4,384),Enum.Material.Water)"))
+        .exec().unwrap();
+    for material in ["Rock","Water","Air","Water"] {
+        lua.load(format!("{SETUP}\nt:FillBlock(cf(190,38,0),v(4,4,384),Enum.Material.{material})"))
+            .exec().unwrap();
+        let dry = if material=="Water" {0.} else {4.};
+        let wet = geometry::terrain_voxels::water::sample(
+            &ctx,"lake",[-192.,39.,-192.],[192.,41.,192.],false);
+        let fraction = (384.-dry)/768.;
+        assert!((wet.fraction-fraction).abs()<1e-9,"{material}: {wet:?}");
+        assert!((wet.gradient-fraction).abs()<1e-9);
+        assert!((wet.center[0]+dry*0.5).abs()<1e-9);
+    }
+}
+
+#[test]
 fn broad_raft_resolves_one_cell_wide_drain_between_sample_columns() {
     for snapshot in [false, true] {
         let terrain = json!({

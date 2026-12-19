@@ -1856,65 +1856,73 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
             _=>Vec::new(),
         }
     };
-    with_grid(ctx,id,|grid|{
-        let mut edits=Vec::new();
-        let mut liquid=Vec::new();
-        if let Some(grid)=grid {
-            // With no snapshot slabs to subtract, only the final liquid
-            // matters. Reuse the grid's edit-invalidated runs, but never
-            // scan a whole large grid just for a small, cold query.
-            let cached = |slabs: &[box_cut::Slab]| slabs.iter().copied()
-                .filter(|(a,b,_)| (0..3).all(|i| a[i]<high[i] && b[i]>low[i]))
-                .collect::<Vec<_>>();
-            if source.is_empty() {
-                if let Some(Some(slabs)) = grid.water.slabs.get() {
-                    return Some(cached(slabs));
-                }
-            } else if let (Some(Some(mask)),Some(Some(slabs))) =
-                (grid.water.overrides.get(),grid.water.slabs.get()) {
-                return box_cut::replace_slabs(source,cached(mask),cached(slabs));
-            }
-            for_each_cell_in_grid_aabb(grid,low,high,|cell,voxel|{
-                let a=cell.map(|n|f64::from(n)*CELL_SIZE);
-                if !source.is_empty() {
-                    edits.push((a,a.map(|v|v+CELL_SIZE),1.));
-                }
-                if let Some((base,top))=layer(voxel) {
-                    let [x,y,z]=a;
-                    liquid.push(([x,y+base,z],[x+CELL_SIZE,y+top,z+CELL_SIZE],1.));
-                }
-                edits.len().max(liquid.len())<=4096
-            });
-            if edits.len()>4096 {
-                // All edits replace the entire received cell, even when
-                // only part of it contains liquid. Merge the replacement
-                // mask separately so dry solids still displace old water.
-                drop(edits);
-                drop(liquid);
-                let overlaps = |a:&mut Vector,b:&mut Vector|
-                    (0..3).all(|i| a[i]<high[i] && b[i]>low[i]);
-                let mask = grid.water.overrides.get_or_init(|| {
-                    let runs = grid_runs(grid, |_| Some((0.,CELL_SIZE)), |_,_| true)?;
-                    (runs.len()<=512).then(|| runs.into_boxed_slice())
-                });
-                let mask = if let Some(runs) = mask {
-                    cached(runs)
-                } else {
-                    grid_runs(grid, |_| Some((0.,CELL_SIZE)), overlaps)?
-                };
-                let water = if let Some(slabs) = local_slabs(grid) {
-                    cached(&slabs)
-                } else {
-                    local_runs(grid, overlaps)?
-                };
-                return box_cut::replace_slabs(source,mask,water);
-            }
-            if liquid.len()>4096 {
-                return local_slabs(grid).map(|slabs| cached(&slabs));
-            }
+    with_grid(ctx,id,|grid| apply_water_edits(source,grid,low,high))
+}
+
+// A single lake and a union of lakes must apply the same replacement
+// masks, including large fills that span many more cells than slabs.
+fn apply_water_edits(source: Vec<box_cut::Slab>, grid: Option<&TerrainGrid>,
+    low: Vector, high: Vector) -> Option<Vec<box_cut::Slab>> {
+    let Some(grid) = grid else {
+        let mut runs = source;
+        box_cut::merge_slabs(&mut runs,1);
+        return Some(runs);
+    };
+    let mut edits=Vec::new();
+    let mut liquid=Vec::new();
+    // With no snapshot slabs to subtract, only the final liquid
+    // matters. Reuse the grid's edit-invalidated runs, but never
+    // scan a whole large grid just for a small, cold query.
+    let cached = |slabs: &[box_cut::Slab]| slabs.iter().copied()
+        .filter(|(a,b,_)| (0..3).all(|i| a[i]<high[i] && b[i]>low[i]))
+        .collect::<Vec<_>>();
+    if source.is_empty() {
+        if let Some(Some(slabs)) = grid.water.slabs.get() {
+            return Some(cached(slabs));
         }
-        box_cut::replace_slabs(source,edits,liquid)
-    })
+    } else if let (Some(Some(mask)),Some(Some(slabs))) =
+        (grid.water.overrides.get(),grid.water.slabs.get()) {
+        return box_cut::replace_slabs(source,cached(mask),cached(slabs));
+    }
+    for_each_cell_in_grid_aabb(grid,low,high,|cell,voxel|{
+        let a=cell.map(|n|f64::from(n)*CELL_SIZE);
+        if !source.is_empty() {
+            edits.push((a,a.map(|v|v+CELL_SIZE),1.));
+        }
+        if let Some((base,top))=layer(voxel) {
+            let [x,y,z]=a;
+            liquid.push(([x,y+base,z],[x+CELL_SIZE,y+top,z+CELL_SIZE],1.));
+        }
+        edits.len().max(liquid.len())<=4096
+    });
+    if edits.len()>4096 {
+        // All edits replace the entire received cell, even when
+        // only part of it contains liquid. Merge the replacement
+        // mask separately so dry solids still displace old water.
+        drop(edits);
+        drop(liquid);
+        let overlaps = |a:&mut Vector,b:&mut Vector|
+            (0..3).all(|i| a[i]<high[i] && b[i]>low[i]);
+        let mask = grid.water.overrides.get_or_init(|| {
+            let runs = grid_runs(grid, |_| Some((0.,CELL_SIZE)), |_,_| true)?;
+            (runs.len()<=512).then(|| runs.into_boxed_slice())
+        });
+        let mask = if let Some(runs) = mask {
+            cached(runs)
+        } else {
+            grid_runs(grid, |_| Some((0.,CELL_SIZE)), overlaps)?
+        };
+        let water = if let Some(slabs) = local_slabs(grid) {
+            cached(&slabs)
+        } else {
+            local_runs(grid, overlaps)?
+        };
+        return box_cut::replace_slabs(source,mask,water);
+    }
+    if liquid.len()>4096 {
+        return local_slabs(grid).map(|slabs| cached(&slabs));
+    }
+    box_cut::replace_slabs(source,edits,liquid)
 }
 
 // Share the merged boundary between sensors and solver substeps. Edits
@@ -2084,7 +2092,6 @@ pub(crate) fn sample_bounds(
             }
             cost = cost.min(grid.len() as u64);
         }
-        let local_cost = cost;
         if let Some(Pool::Shell(shell)) = &pool {
             if shell.drains(lo,hi).next().is_some() {
                 cost += 1;
@@ -2274,7 +2281,7 @@ pub(crate) fn sample_bounds(
         // Wide aligned lakes can exceed the per-cell budget even for a
         // single flat sheet. Use bounded row runs there too, preserving
         // narrow shores and subtracting local edits before sampling.
-        let use_runs = lake.is_some() && local_cost <= 4096
+        let use_runs = lake.is_some()
             && (!aligned || cost > if grid.is_some() { 8192 } else { 4096 });
         let limit = if use_runs {
             262_144
@@ -2313,29 +2320,8 @@ pub(crate) fn sample_bounds(
             && tanks.is_empty()
         {
             compact = if let (Some((l, ranges)), true) = (&lake, use_runs) {
-                water_runs(l, ranges.clone()).and_then(|source| {
-                    let Some(grid) = grid else {
-                        let mut slabs = source;
-                        box_cut::merge_slabs(&mut slabs, 1);
-                        return Some(slabs);
-                    };
-                    let mut edits = Vec::new();
-                    let mut liquid = Vec::new();
-                    for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
-                        let a = cell.map(|n| f64::from(n) * CELL_SIZE);
-                        edits.push((a, a.map(|v| v + CELL_SIZE), 1.));
-                        if let Some((base, top)) = layer(voxel) {
-                            let [x, y, z] = a;
-                            liquid.push((
-                                [x, y + base, z],
-                                [x + CELL_SIZE, y + top, z + CELL_SIZE],
-                                1.,
-                            ));
-                        }
-                        true
-                    });
-                    box_cut::replace_slabs(source, edits, liquid)
-                })
+                water_runs(l, ranges.clone())
+                    .and_then(|source| apply_water_edits(source,grid,low,high))
             } else {
                 let mut slabs = Vec::with_capacity(cost as usize);
                 raw_visit(&mut |a, b, sign| slabs.push((a, b, sign)));
