@@ -24,6 +24,10 @@ pub(super) struct Clip {
     // Playback samples only the last key at a time. Keep displaced keys from
     // distinct frames for preview reconstruction, sorted by channel and frame.
     preview_keys: Box<[(u32, Key)]>,
+    // Local previews traverse the author's depth-first order. Only earlier
+    // occurrences of a repeated path within one frame need an extra key.
+    pub authored_rows: Box<[(u16, u16)]>,
+    repeated: Box<[(usize, Key)]>,
     /// The keyframe times, shared by the narrow key columns.
     times: Rc<[f64]>,
     /// The pose channels: as columns while the clip is in use, else packed
@@ -588,6 +592,9 @@ impl Clip {
     /// rows (`animation_codec::packed`). Packed or not, each row is checked
     /// and compiled the same way.
     pub fn compile_loaded(input: &Json, loaded: bool) -> mlua::Result<Self> {
+        Self::compile_preview(input, loaded, false)
+    }
+    pub fn compile_preview(input: &Json, loaded: bool, local: bool) -> mlua::Result<Self> {
         let table: Option<&[Json]> = match input.get(animation_codec::packed::PATHS) {
             _ if !loaded => None,
             None => Some(&[]),
@@ -596,10 +603,14 @@ impl Clip {
         };
         #[derive(Default)]
         struct BodyKeys {
+            id: usize,
+            last_row: usize,
             samples: Vec<(Key, [f64; 9])>,
             displaced: Vec<Key>,
         }
         let mut channels: BTreeMap<Vec<String>, BodyKeys> = BTreeMap::new();
+        let mut authored_rows = Vec::new();
+        let mut repeated = Vec::new();
         // Store one path per channel, not one owned copy per facial sample.
         let mut numbers: BTreeMap<Vec<String>, (usize, Vec<NumberKey>)> = BTreeMap::new();
         let mut number_paths = Vec::new();
@@ -662,7 +673,13 @@ impl Clip {
                     style: enumeration(&pose["easing_style"], 0, 5)? as u8,
                     direction: enumeration(&pose["easing_direction"], 0, 2)? as u8,
                 };
-                let body = channels.entry(path).or_default();
+                let id = channels.len();
+                let body = channels.entry(path).or_insert_with(|| BodyKeys { id, ..Default::default() });
+                let row = authored_rows.len();
+                if local {
+                    let frame = u16::try_from(frame_index).map_err(|_| err("animation keyframe limit exceeded"))?;
+                    authored_rows.push((frame, body.id as u16));
+                }
                 let keys = &mut body.samples;
                 // Roblox keeps the later of two keys at the same time and
                 // orders keyframes by time.
@@ -671,10 +688,13 @@ impl Clip {
                         let (old, _) = std::mem::replace(&mut keys[index], (key, authored));
                         if old.frame_index != frame_index as u32 {
                             body.displaced.push(old);
+                        } else if local {
+                            repeated.push((body.last_row, old));
                         }
                     }
                     Err(index) => keys.insert(index, (key, authored)),
                 }
+                body.last_row = row;
                 Ok(())
             })?;
             let mut frame_numbers = Vec::new();
@@ -795,6 +815,16 @@ impl Clip {
         });
         let times: Rc<[f64]> = times.into();
         let mut preview_keys = Vec::new();
+        if local {
+            let mut ids = vec![0u16; channels.len()];
+            for (index, body) in channels.values().enumerate() {
+                ids[body.id] = index as u16;
+            }
+            for (_, id) in &mut authored_rows {
+                *id = ids[*id as usize];
+            }
+            repeated.sort_unstable_by_key(|(row, _)| *row);
+        }
         let poses = PoseData {
             channels: channels
                 .into_iter()
@@ -817,6 +847,8 @@ impl Clip {
             keyframes,
             event_indices,
             preview_keys: preview_keys.into_boxed_slice(),
+            authored_rows: authored_rows.into_boxed_slice(),
+            repeated: repeated.into_boxed_slice(),
             times,
             poses: RefCell::new(Poses::Hot(poses)),
             last_used: Cell::new(f64::NEG_INFINITY),
@@ -867,6 +899,10 @@ impl Clip {
         // a later key at the same time displaced the original parent.
         rows.sort_unstable();
         Some(rows)
+    }
+    pub fn repeated_key(&self, row: usize) -> Option<Key> {
+        let index = self.repeated.binary_search_by_key(&row, |(i, _)| *i).ok()?;
+        Some(self.repeated[index].1.clone())
     }
     pub fn displaced_key(&self, channel: usize, frame: usize) -> Option<Key> {
         let index = self.preview_keys.binary_search_by_key(

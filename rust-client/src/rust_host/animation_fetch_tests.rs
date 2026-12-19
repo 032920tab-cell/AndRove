@@ -437,6 +437,45 @@ fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
 }
 
 #[test]
+fn local_pose_order_and_repeated_branches_survive_registration() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        for i=1,2 do
+            local f=Instance.new("Keyframe",seq)
+            f.Name="Frame"..i
+            for j,name in {"Z","A","Z"} do
+                local p=Instance.new("Pose",f)
+                p.Name=name
+                p.CFrame=CFrame.new(i,j,0)
+                p:SetAttribute("Index",j)
+                local child=Instance.new("Pose",p)
+                child.Name="Child"
+                child.Weight=j/4
+            end
+        end
+        local hash=provider:RegisterAnimationClip(seq)
+        seq:Destroy()
+        local copy=provider:GetAnimationClipAsync(hash)
+        for i=1,2 do
+            local poses=copy["Frame"..i]:GetPoses()
+            assert(#poses==3,"missing repeated branch")
+            for j,name in {"Z","A","Z"} do
+                local p=poses[j]
+                assert(p.Name==name and p:GetAttribute("Index")==j)
+                assert(p.CFrame.Position==Vector3.new(i,j,0))
+                assert(#p:GetSubPoses()==1 and p.Child.Weight==j/4)
+            end
+        end
+        assert(provider:RegisterAnimationClip(copy)==hash)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn sequence_attributes_follow_frames_paths_and_marker_indices() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

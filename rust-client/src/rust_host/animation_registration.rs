@@ -116,7 +116,11 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
             let class = if world::is_a(ctx, &node, "Pose") { "Pose" }
                 else if world::is_a(ctx, &node, "NumberPose") { "NumberPose" }
                 else { "Folder" };
-            save(&node, &mut metadata, &|| animation_tree::attribute_key(class, &path))?;
+            if class == "Pose" {
+                save(&node, &mut metadata, &|| format!("pose:{}", poses.len()))?;
+            } else {
+                save(&node, &mut metadata, &|| animation_tree::attribute_key(class, &path))?;
+            }
             if world::is_a(ctx, &node, "Pose") {
                 let frame = world::get_property(ctx, &node, "CFrame")?;
                 let mut sample = json!({"path":path,"position":frame.get("$cframe").and_then(|v| v.get("position")),"rotation":frame.get("$cframe").and_then(|v| v.get("rotation"))});

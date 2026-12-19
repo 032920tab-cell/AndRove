@@ -10,6 +10,7 @@ pub(super) struct Builder {
     frame_index: usize,
     frame: Option<String>,
     channel: usize,
+    frame_start: usize,
     sparse: Option<Vec<(u16,u16)>>,
     number: usize,
     marker: usize,
@@ -90,7 +91,7 @@ impl Builder {
         }
         Ok(Self {
             editable_curves,
-            sparse: if editable_curves { None } else { clip.sparse_preview() },
+            sparse: if editable_curves || !clip.authored_rows.is_empty() { None } else { clip.sparse_preview() },
             clip,
             created: Vec::new(),
             root: None,
@@ -98,6 +99,7 @@ impl Builder {
             frame_index: 0,
             frame: None,
             channel: 0,
+            frame_start: 0,
             number: 0,
             marker: 0,
             paths: HashMap::new(),
@@ -203,7 +205,12 @@ impl Builder {
             };
             let poses = clip.poses();
             loop {
-                let index = if let Some(rows) = &self.sparse {
+                let rows = if clip.authored_rows.is_empty() {
+                    self.sparse.as_deref()
+                } else {
+                    Some(clip.authored_rows.as_ref())
+                };
+                let index = if let Some(rows) = rows {
                     let Some(&(frame, id)) = rows.get(self.channel) else { break };
                     if usize::from(frame) != self.frame_index { break; }
                     usize::from(id)
@@ -211,7 +218,8 @@ impl Builder {
                     self.channel
                 };
                 let Some(channel) = poses.channels.get(index) else { break };
-                let Some(key) = channel.key_at_frame(self.frame_index)
+                let Some(key) = clip.repeated_key(self.channel)
+                    .or_else(|| channel.key_at_frame(self.frame_index))
                     .or_else(|| clip.displaced_key(index, self.frame_index)) else {
                     self.channel += 1;
                     continue;
@@ -223,7 +231,7 @@ impl Builder {
                     json!({"CFrame":{"$cframe":{"position":key.frame.position,"rotation":key.frame.rotation}},
                     "Weight":key.weight,"MaskWeight":key.mask_weight,"EasingStyle":enum_value("PoseEasingStyle", key.style as i64),
                     "EasingDirection":enum_value("PoseEasingDirection", key.direction as i64)}),
-                    attrs.and_then(|a|a.get(attribute_key("Pose",&channel.path))))?;
+                    attrs.and_then(|a|a.get(format!("pose:{}", self.channel - self.frame_start))))?;
                 self.paths.insert(channel.path.clone(), id);
                 self.channel += 1;
                 return Ok(false);
@@ -266,7 +274,8 @@ impl Builder {
             }
             self.frame_index += 1;
             self.frame = None;
-            if self.sparse.is_none() { self.channel = 0; }
+            if self.sparse.is_none() && clip.authored_rows.is_empty() { self.channel = 0; }
+            self.frame_start = self.channel;
             self.number = 0;
             self.marker = 0;
             self.paths.clear();

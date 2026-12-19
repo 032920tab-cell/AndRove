@@ -4246,7 +4246,11 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool, registe
             if total > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes) {
                 return Err(err("animation timeline cache limit exceeded"));
             }
-            let mut compiled = animation_clip::Clip::compile_loaded(clip, loaded)?;
+            let mut compiled = if registered && !store.local_curves.contains_key(&reference) {
+                animation_clip::Clip::compile_preview(clip, loaded, true)?
+            } else {
+                animation_clip::Clip::compile_loaded(clip, loaded)?
+            };
             compiled.local_attributes = registered;
             compiled.curves = store.local_curves.get(&reference).cloned();
             if loaded && clip.get(animation_codec::CURVE_TREE).is_some_and(Json::is_array) {
