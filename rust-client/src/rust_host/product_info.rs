@@ -103,7 +103,7 @@ pub(in crate::rust_host) fn field<'a>(row: &'a Json, key: &str, alias: &str) -> 
 
 // Absence permits fallback to another source. An explicit null or
 // conflicting alias is present and must not reveal an older name.
-pub(super) fn product_name(row: &Json) -> Option<&Json> {
+pub(in crate::rust_host) fn product_name(row: &Json) -> Option<&Json> {
     page_field(row, "Name", "name")
         .or_else(|| page_field(row, "DisplayName", "displayName"))
 }
@@ -270,32 +270,37 @@ pub(in crate::rust_host) fn catalog_fields_match(row: &Json, kind: &str, id: i64
 // Project catalog detail rows into the existing public product schema.
 // Do not forward host dictionaries, ownership flags, or bundled contents.
 fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
-    let field = |name: &str, alias: &str| row.get(name).unwrap_or(&row[alias]);
     if !matches_catalog_item(row, kind, id) {
         return Err(invalid());
     }
-    let product = field("Product", "product");
-    let creator = field("Creator", "creator");
+    let product = field(row, "Product", "product");
+    let creator = field(row, "Creator", "creator");
     let mut info = serde_json::json!({});
-    for (name, alias) in [
-        ("Name", "name"),
+    let name = product_name(row).and_then(Json::as_str).ok_or_else(invalid)?;
+    info["Name"] = name.into();
+    for (key, alias) in [
         ("Description", "description"),
-        ("ProductId", "productId"),
-        ("PriceInRobux", "priceInRobux"),
         ("PriceStatus", "priceStatus"),
         ("IsForSale", "isForSale"),
+        ("IsLimited", "isLimited"),
+        ("IsLimitedUnique", "isLimitedUnique"),
+        ("IsPublicDomain", "isPublicDomain"),
+        ("Sales", "sales"),
+        ("Remaining", "remaining"),
+        ("IconImageAssetId", "iconImageAssetId"),
         ("Created", "created"),
         ("Updated", "updated"),
         ("CollectibleItemId", "collectibleItemId"),
         ("CollectibleProductId", "collectibleProductId"),
     ] {
-        let value = field(name, alias);
+        let value = field(row, key, alias);
         if value.is_string() || value.is_boolean() || value.is_number() {
-            info[name] = value.clone();
+            info[key] = value.clone();
         }
     }
     if kind == "Asset" {
-        let ty = field("AssetType", "assetType");
+        let ty = page_field(row, "AssetTypeId", "assetTypeId")
+            .unwrap_or_else(|| field(row, "AssetType", "assetType"));
         if let Some(code) = ty.as_i64().or_else(|| {
             let name = ty.as_str()?;
             crate::rust_host::enums::catalog_iter("AssetType")?
@@ -305,40 +310,30 @@ fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Tabl
             info["AssetTypeId"] = code.into();
         }
     }
-    for (name, value) in [
-        ("PriceInRobux", field("Price", "price")),
-        ("PriceInRobux", product.get("PriceInRobux").unwrap_or(&product["priceInRobux"])),
-        ("ProductId", product.get("Id").unwrap_or(&product["id"])),
-    ] {
-        if info[name].is_null() && value.is_i64() {
-            info[name] = value.clone();
+    // Only absent fields may fall back to a nested product or creator.
+    let price = page_field(row, "PriceInRobux", "priceInRobux")
+        .or_else(|| page_field(row, "Price", "price"))
+        .or_else(|| page_field(product, "PriceInRobux", "priceInRobux"));
+    let product_id = page_field(row, "ProductId", "productId")
+        .or_else(|| page_field(product, "ProductId", "productId"))
+        .or_else(|| page_field(product, "Id", "id"));
+    for (key, value) in [("PriceInRobux", price), ("ProductId", product_id)] {
+        if let Some(n) = value.and_then(Json::as_i64) {
+            info[key] = n.into();
         }
     }
     for (key, flat, alias, nested) in [
-        (
-            "CreatorTargetId",
-            "CreatorTargetId",
-            "creatorTargetId",
-            "id",
-        ),
-        ("CreatorType", "CreatorType", "creatorType", "type"),
-        ("Name", "CreatorName", "creatorName", "name"),
-        (
-            "HasVerifiedBadge",
-            "CreatorHasVerifiedBadge",
-            "creatorHasVerifiedBadge",
-            "hasVerifiedBadge",
-        ),
+        ("CreatorTargetId", "CreatorTargetId", "creatorTargetId",
+            page_field(creator, "CreatorTargetId", "creatorTargetId")
+                .unwrap_or_else(|| field(creator, "Id", "id"))),
+        ("CreatorType", "CreatorType", "creatorType",
+            page_field(creator, "CreatorType", "creatorType")
+                .unwrap_or_else(|| field(creator, "Type", "type"))),
+        ("Name", "CreatorName", "creatorName", field(creator, "Name", "name")),
+        ("HasVerifiedBadge", "CreatorHasVerifiedBadge", "creatorHasVerifiedBadge",
+            field(creator, "HasVerifiedBadge", "hasVerifiedBadge")),
     ] {
-        let v = field(flat, alias);
-        let v = if v.is_null() {
-            let title = match nested {
-                "id" => "Id",
-                "type" => "Type",
-                _ => key,
-            };
-            creator.get(key).or_else(|| creator.get(title)).unwrap_or(&creator[nested])
-        } else { v };
+        let v = page_field(row, flat, alias).unwrap_or(nested);
         if v.is_string() || v.is_boolean() || v.is_number() {
             info["Creator"][key] = v.clone();
         }

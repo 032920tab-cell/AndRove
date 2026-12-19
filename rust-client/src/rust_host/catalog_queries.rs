@@ -96,7 +96,7 @@ fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
 fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json> {
     use product_info::{field, page_field};
     product_info::metadata(lua, ctx, kind, id, |row| {
-        let Some(name) = field(row, "Name", "name").as_str() else { return Json::Null };
+        let Some(name) = product_info::product_name(row).and_then(Json::as_str) else { return Json::Null };
         if product_info::validate_target(row, kind, id).is_err() {
             return Json::Null;
         }

@@ -1633,6 +1633,35 @@ fn marketplace_reads_public_catalog_fields_without_guessing_sale_status() {
 }
 
 #[test]
+fn marketplace_catalog_fallback_respects_explicit_masks_and_nested_aliases() {
+    let mut data=snapshot();
+    data["client_api"]=json!({"items":{
+        "7":{"id":7,"displayName":"Blue","assetTypeId":8,"isLimited":true,"sales":0,
+            "product":{"productId":21,"priceInRobux":0,"owned":true},
+            "creator":{"creatorTargetId":33,"id":4,"creatorType":"Group","name":"Studio","hasVerifiedBadge":false}},
+        "8":{"id":8,"name":"Hidden","PriceInRobux":null,"price":5,
+            "ProductId":9,"productId":10,"product":{"id":22,"priceInRobux":7},
+            "CreatorName":null,"creator":{"name":"Old","id":12,"Id":13,"type":"User"}},
+        "9":{"id":9,"name":"Conflict","Name":"Other"},
+        "10":{"id":10,"name":"Conflict","price":null,"product":{"priceInRobux":50}}
+    }});
+    let mut vm=Runtime::new(data,32).unwrap();
+    run(&mut vm,r#"
+        local m=game:GetService("MarketplaceService")
+        local a=m:GetProductInfoAsync(7)
+        assert(a.Name=="Blue" and a.AssetTypeId==8 and a.IsLimited and a.Sales==0)
+        assert(a.PriceInRobux==0 and a.ProductId==21 and a.Owned==nil)
+        assert(a.Creator.CreatorTargetId==33 and a.Creator.CreatorType=="Group")
+        assert(a.Creator.HasVerifiedBadge==false and a.Creator.Name=="Studio")
+        local b=m:GetProductInfo(8)
+        assert(b.PriceInRobux==nil and b.ProductId==nil and b.Creator.Name==nil)
+        assert(b.Creator.CreatorTargetId==nil and b.Creator.CreatorType=="User")
+        assert(not pcall(m.GetProductInfo,m,9))
+        assert(m:GetProductInfo(10).PriceInRobux==nil)
+    "#);
+}
+
+#[test]
 fn catalog_details_validate_snapshot_and_provider_records_consistently() {
     let data = json!({
         "items":{
@@ -1673,7 +1702,7 @@ fn wire_creator_and_asset_metadata_agree_across_services() {
         "71":{"assetTypeId":9,"assetId":71,"name":"Lobby","universeId":12,
               "creator":{"id":8,"creatorTargetId":33,"creatorType":"Group","name":"Studio",
                          "hasVerifiedBadge":false,"private":true}},
-        "72":{"name":"Hat","assetTypeId":8,"productId":41,"priceInRobux":0,"description":"Blue"},
+        "72":{"displayName":"Hat","assetTypeId":8,"productId":41,"priceInRobux":0,"description":"Blue"},
         "73":{"Name":"Conflict","AssetId":73,"assetId":74},
         "74":{"Name":"Wrong kind","infoType":"Bundle"},
         "75":{"Name":"Wrong target","targetId":76}
