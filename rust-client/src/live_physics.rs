@@ -720,13 +720,23 @@ impl LivePhysicsSimulator {
         let streamed = sample(position, half.map(|v| 2.*v));
         if snapshot == 0. || streamed == 0. || streamed >= 1. { return snapshot.max(streamed); }
         if count == 0 {
-            let Some(p) = pool.filter(|_| !wet_mesh) else { return snapshot.max(streamed) };
+            let Some(p) = pool else { return streamed };
+            let mut overlap = 0.;
+            if wet_mesh {
+                let mut cuts = 512;
+                let volume = 8. * half[0] * half[1] * half[2];
+                for shell in &p.pools {
+                    let Some(shared) = shell.streamed_overlap(grid, lo, hi, &mut cuts) else {
+                        return snapshot.max(streamed);
+                    };
+                    overlap += shared / volume;
+                }
+            }
             // Per-slab queries reuse scratch, so recover the original tank
             // list. Integrate each disjoint tank against just its own cells
             // with one shared budget, not one whole-grid scan per tank.
             p.query(lo, hi, &mut self.scratch);
             let mut remaining = 32768usize;
-            let mut overlap = 0.;
             for &index in &self.scratch {
                 let tank = p.collider(index);
                 let start = [0,1,2].map(|i| lo[i].max(tank.minimum[i]));
@@ -10313,6 +10323,28 @@ mod tests {
                 let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
                 assert!((depth-expected).abs() < 1e-9, "edge={edge}, z={z}, sections={sections}: {depth} vs {expected}");
             }
+        }
+        // The sloped pool spans x = 2*y-128 .. 128. Only its positive
+        // half intersects streamed water, and only in the first 32 studs of Z.
+        use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water::PoolMesh};
+        let data = serde_json::json!({"kind":"triangle_mesh","material":2048,
+            "vertices":[[-128,0,0],[128,0,0],[128,128,0],[-128,0,32],[128,0,32],[128,128,32]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]});
+        let shell = received_water_shell(&data, None).unwrap();
+        let mut water = CollisionWorld::default();
+        water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+        let mut scene = CollisionWorld::default();
+        scene.water = Some(Arc::new(water));
+        sim.set_surfaces(Arc::new(scene));
+        let layer = 4. * 128. / 255.;
+        let overlap_area = (0..32).map(|i| {
+            let y = f64::from(i)*4. + layer/2.;
+            layer * (256. - 2.*y).min(128.)
+        }).sum::<f64>();
+        for z in [128.,640.] {
+            let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
+            let expected = 0.5*128./255. + (128.*128. - overlap_area)*32./(512.*256.*2.*z);
+            assert!((depth-expected).abs() < 1e-9, "sloped pool z={z}: {depth} vs {expected}");
         }
     }
 

@@ -306,6 +306,27 @@ impl PoolMesh {
         }).flatten()
     }
 
+    // Only visit streamed layers inside both the swimmer and this shell.
+    // Return physical volume so the caller can normalize all pools once.
+    pub(crate) fn streamed_overlap(&self, grid: &crate::save_game::terrain::Liquid,
+        lo: Vector, hi: Vector, remaining: &mut usize) -> Option<f64> {
+        let start = [0,1,2].map(|i| lo[i].max(self.low[i]));
+        let end = [0,1,2].map(|i| hi[i].min(self.high[i]));
+        if (0..3).any(|i| start[i] >= end[i]) || !grid.may_overlap(start, end) {
+            return Some(0.);
+        }
+        let (first, last) = aabb_cell_bounds(start, end)?;
+        let mut volume = 0.;
+        let complete = grid.visit(first, last, *remaining, |a,b,h| {
+            *remaining -= 1;
+            let (lower, upper) = slab(a,b,h);
+            let min = [0,1,2].map(|i| lower[i].max(start[i]));
+            let max = [0,1,2].map(|i| upper[i].min(end[i]));
+            volume += self.columns::<false>(min, max).volume;
+        });
+        complete.then_some(volume)
+    }
+
     pub(crate) fn fraction(&self, lo: [f64;3], hi: [f64;3]) -> f64 {
         let size = sub3(hi,lo);
         let volume = self.columns::<false>(lo,hi).volume;
