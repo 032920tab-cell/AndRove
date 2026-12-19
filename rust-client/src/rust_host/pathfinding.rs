@@ -2087,7 +2087,7 @@ fn bounded_label(value: Option<Json>) -> String {
 struct NavWorld {
     forbidden_floors: bool,
     expensive_floors: bool,
-    expensive_zones: bool,
+    priced_zones: bool,
     links: Vec<links::Link>,
     solids: Vec<SolidObstacle>,
     zones: Vec<ModifierZone>,
@@ -2104,6 +2104,14 @@ const MIN_ZONE_RADIUS: f64 = 0.25;
 
 fn zone_radius(radius: f64, scale: f32) -> f64 {
     (radius * 0.5 * f64::from(scale)).max(MIN_ZONE_RADIUS)
+}
+
+impl ModifierZone {
+    fn covers(&self, [x,y,z]: [f64;3], params: &AgentParameters) -> bool {
+        self.bounds.high[1] >= y-0.1 && self.bounds.low[1] <= y+params.height
+            && self.geom.intersects_cylinder(x,z,zone_radius(params.radius,self.clearance_scale),
+                y-0.05,y+params.height)
+    }
 }
 
 #[test]
@@ -2125,6 +2133,47 @@ fn overlapping_floor_costs_charge_only_the_highest_rate_per_interval() {
         assert_eq!(nav.walk_cost([x,0.,0.], [-x,0.,0.], 1.), 3.5);
         assert_eq!(nav.walk_cost([x,4.,0.], [-x,4.,0.], 1.), 1.);
     }
+}
+
+#[test]
+fn discounted_zone_prices_are_symmetric_at_boundaries_and_overlaps() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(10,1,10),v(0,-.5,0)
+        local function zone(name,x)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide,p.Size,p.Position=true,false,v(1.5,2,4),v(x,1,0)
+            Instance.new("PathfindingModifier",p).Label=name
+        end
+        zone("Road",1)
+        zone("Danger",2)
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    params.radius = 0.5;
+    params.costs.insert("Road".into(),0.25);
+    for (danger,expected) in [(1.,0.625),(4.,1.5625)] {
+        params.costs.insert("Danger".into(),danger);
+        let nav = NavWorld::build(&ctx,&params,Bounds { low: [-5.;3], high: [5.;3] }).unwrap();
+        let price = |a,b| {
+            let (cost,_) = nav.evaluate_standing(b,0.,0.,&params).unwrap();
+            nav.edge_price([a,0.,0.],[b,0.,0.],cost as f32,&params)
+        };
+        // Road covers [0,2], danger covers [1,3], with a shared stud.
+        assert_eq!(price(-0.5,0.5),0.625);
+        assert_eq!(price(0.5,-0.5),0.625);
+        assert_eq!(price(-0.5,3.5),expected);
+        assert_eq!(price(3.5,-0.5),expected);
+    }
+    // Both discounts together underflow even in f64. The undiscounted
+    // quarter of the edge still costs 3x for its ice floor.
+    lua.load("workspace.Part.Material=Enum.Material.Ice").exec().unwrap();
+    params.costs.insert("Ice".into(),3.);
+    params.costs.insert("Road".into(),1e-200);
+    params.costs.insert("Danger".into(),1e-200);
+    let nav = NavWorld::build(&ctx,&params,Bounds { low: [-5.;3], high: [5.;3] }).unwrap();
+    assert_eq!(nav.edge_price([-0.5,0.,0.],[1.5,0.,0.],0.,&params),0.75);
 }
 
 #[test]
@@ -2937,7 +2986,7 @@ impl NavWorld {
         let mut nav = Self {
             forbidden_floors: solids.iter().any(|s| s.cost_mult.is_infinite()),
             expensive_floors: solids.iter().any(|s| s.cost_mult.is_finite() && s.cost_mult > 1.),
-            expensive_zones: zones.iter().any(|z| z.cost_mult.is_finite() && z.cost_mult > 1.),
+            priced_zones: zones.iter().any(|z| z.cost_mult.is_finite() && z.cost_mult != 1.),
             links: Vec::new(),
             solids,
             zones,
@@ -3169,6 +3218,25 @@ impl NavWorld {
         params: &AgentParameters,
         radius_clear: bool,
     ) -> Option<(f64, String)> {
+        let (mut cost_mult, floor_obs_idx, bidx) =
+            self.support_price(x, floor_y, z, params, radius_clear)?;
+        let mut label = self.solids[floor_obs_idx].label.clone();
+        for &zone_idx in &self.zone_buckets[bidx] {
+            let zone = &self.zones[zone_idx as usize];
+            if !zone.covers([x,floor_y,z], params) { continue; }
+            if zone.cost_mult.is_infinite() {
+                return Some((f64::INFINITY, label));
+            }
+            cost_mult *= zone.cost_mult;
+            if !zone.label.is_empty() {
+                label.clone_from(&zone.label);
+            }
+        }
+        Some((cost_mult, label))
+    }
+
+    fn support_price(&self, x: f64, floor_y: f64, z: f64, params: &AgentParameters,
+        radius_clear: bool) -> Option<(f64, usize, usize)> {
         let Some(bidx) = self.bucket_index(x, z) else {
             return None;
         };
@@ -3241,33 +3309,7 @@ impl NavWorld {
             }
         }
 
-        let (mut cost_mult, floor_obs_idx) = best_floor_cost?;
-        let mut label = self.solids[floor_obs_idx].label.clone();
-
-        // 2. Check overlapping PathfindingModifier zones (`PassThrough = true` or `CanCollide = false`).
-        for &zone_idx in &self.zone_buckets[bidx] {
-            let zone = &self.zones[zone_idx as usize];
-            if zone.bounds.high[1] < floor_y - 0.1 || zone.bounds.low[1] > head_y {
-                continue;
-            }
-            if zone.geom.intersects_cylinder(
-                x,
-                z,
-                zone_radius(params.radius, zone.clearance_scale),
-                floor_y - 0.05,
-                head_y,
-            ) {
-                if zone.cost_mult.is_infinite() {
-                    return Some((f64::INFINITY, label));
-                }
-                cost_mult *= zone.cost_mult;
-                if !zone.label.is_empty() {
-                    label.clone_from(&zone.label);
-                }
-            }
-        }
-
-        Some((cost_mult, label))
+        best_floor_cost.map(|(price, index)| (price, index, bidx))
     }
 
     /// Check pure airborne clearance across the full cylinder.
@@ -3433,17 +3475,12 @@ impl NavWorld {
     // the minimum zone footprint so a narrow strip between grid columns
     // contributes to the edge even if neither node lies inside it.
     fn zone_price(&self, point: [f64;3], params: &AgentParameters) -> f64 {
-        let [x,y,z] = point;
+        let [x,_,z] = point;
         let Some(bucket) = self.bucket_index(x,z) else { return 1. };
         let mut price = 1.;
         for &index in &self.zone_buckets[bucket] {
             let zone = &self.zones[index as usize];
-            if zone.cost_mult <= 1. || !zone.cost_mult.is_finite()
-                || zone.bounds.high[1] < y-0.1 || zone.bounds.low[1] > y+params.height {
-                continue;
-            }
-            if zone.geom.intersects_cylinder(x,z,zone_radius(params.radius,zone.clearance_scale),
-                y-0.05,y+params.height) {
+            if zone.cost_mult != 1. && zone.cost_mult.is_finite() && zone.covers(point, params) {
                 price *= zone.cost_mult;
             }
         }
@@ -3460,9 +3497,16 @@ impl NavWorld {
     }
 
     fn edge_price(&self, from: [f64;3], to: [f64;3], destination: f32, params: &AgentParameters) -> f32 {
-        if !self.expensive_zones { return self.walk_cost(from, to, destination); }
+        if !self.priced_zones { return self.walk_cost(from, to, destination); }
         // Standing cost already includes the destination zone.
-        let base = f64::from(destination) / self.zone_price(to, params);
+        let endpoint = self.zone_price(to, params);
+        // Stacked discounts may underflow. Never feed 0/0 into the search heap.
+        let base = if endpoint > 0. && destination > 0. {
+            f64::from(destination) / endpoint
+        } else {
+            self.support_price(to[0], to[1], to[2], params, false)
+                .map_or(1., |(price,_,_)| price)
+        };
         let mut samples = self.zone_samples(from, to, params);
         let count = samples.len() as f64;
         if !self.expensive_floors {
@@ -4752,7 +4796,7 @@ fn run_compute(
                                      open: &mut BinaryHeap<HeapEntry>| {
             if !params.covered_edge(p1, p2) { return; }
             let step_dist = distance(p1, p2);
-            let dest_cost = if (nav.expensive_floors || nav.expensive_zones) && action == ACTION_WALK as u8
+            let dest_cost = if (nav.expensive_floors || nav.priced_zones) && action == ACTION_WALK as u8
                 && p1[1] - p2[1] <= STEP_CLIMB {
                 nav.edge_price(p1, p2, dest_cost, params)
             } else { dest_cost };
@@ -5082,7 +5126,7 @@ fn walk_los_clear(
     let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
     if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
-    if nav.expensive_zones {
+    if nav.priced_zones {
         let start = nav.zone_price(p1,params);
         if nav.zone_samples(p1,p2,params).any(|price| price > start) { return false; }
     }
