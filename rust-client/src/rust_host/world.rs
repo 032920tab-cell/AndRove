@@ -10626,6 +10626,9 @@ impl UserData for InstanceHandle {
                 )));
             }
             let key = canonical_member(&class, &raw_key);
+            // A reset is a write, including when a custom setter handles it
+            // before the normal property assignment path.
+            super::reflection::check_property_write(lua, &class, key)?;
             let (default, writable) = constructor_default(&class, key).map_err(|error| {
                 mlua::Error::RuntimeError(format!("ResetPropertyToDefault failed: {error}"))
             })?;

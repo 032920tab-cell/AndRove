@@ -45,6 +45,35 @@ impl Catalog {
 }
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 pub(super) fn class(name: &str) -> Option<&'static Value> {
+    // The old catalog measured these from an ordinary script and only
+    // recorded the required capability. Keep that gate and populate the
+    // data properties from the same 751 schema used for received objects.
+    static RULES: OnceLock<Value> = OnceLock::new();
+    static MACHINE: OnceLock<Value> = OnceLock::new();
+    static STREAM: OnceLock<Value> = OnceLock::new();
+    let restricted = match name {
+        "AvatarAbilityRules" => Some(&RULES),
+        "StateMachineDefinition" => Some(&MACHINE),
+        "TrackerStreamAnimation" => Some(&STREAM),
+        _ => None,
+    };
+    if let Some(slot) = restricted {
+        let class = super::super::reflection::class(name)?;
+        return Some(slot.get_or_init(|| {
+            let mut record = serde_json::json!({
+                "name":name,"creatable":true,"create_capability":"RobloxScript",
+                "properties":{"archivable":{"value":true,"writable":true}}
+            });
+            for property in class.properties() {
+                if let Some(value) = property.default_value() {
+                    record["properties"][property.name] = serde_json::json!({
+                        "value":value,"writable":!property.read_only()
+                    });
+                }
+            }
+            record
+        }));
+    }
     // 751 data objects absent from the measured 745 constructor table.
     // Keep each record lazy and shared, including its typed defaults.
     if name == "AnimationBinding" {

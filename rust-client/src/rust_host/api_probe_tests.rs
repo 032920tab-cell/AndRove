@@ -140,6 +140,35 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn restricted_animation_data_uses_pinned_defaults_and_resets() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local folder = Instance.new("Folder")
+        local rules = Instance.new("AvatarAbilityRules",folder)
+        local state = Instance.new("StateMachineDefinition",folder)
+        Instance.new("TrackerStreamAnimation",folder)
+        assert(state.NodeId == "")
+        state.NodeId = "walking"
+        assert(rules.CharacterControllerMode == Enum.AvatarSettingsCharacterControllerMode.LegacyHumanoid)
+        assert(rules.HighFidelityMotionEnabled == false)
+        for _,key in {"Climbing","Crouching","FallingDown","GettingUp","Holding","Jumping",
+            "Reaching","Running","Sitting","Sprinting","Swimming","Turning"} do
+            assert(rules["Enable"..key] == true,key)
+        end
+        rules.EnableSwimming = false
+        rules.CharacterControllerMode = Enum.AvatarSettingsCharacterControllerMode.LuaCharacterController
+        local copy = folder:Clone()
+        assert(copy.TrackerStreamAnimation:IsA("TrackerStreamAnimation"))
+        assert(copy.StateMachineDefinition.NodeId == "walking")
+        assert(copy.AvatarAbilityRules.EnableSwimming == false)
+        rules:ResetPropertyToDefault("EnableSwimming")
+        rules:ResetPropertyToDefault("CharacterControllerMode")
+        assert(rules.EnableSwimming and not rules:IsPropertyModified("CharacterControllerMode"))
+        assert(not copy.AvatarAbilityRules.EnableSwimming)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn bone_follow_defaults_and_clones_preserve_rig_references() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
@@ -180,6 +209,10 @@ fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
     let script = lua.load(r#"
         -- Exercise the access checks as a normal game script.
         setthreadidentity(2)
+        for _,class in {"AvatarAbilityRules","StateMachineDefinition","TrackerStreamAnimation"} do
+            local ok,why = pcall(Instance.new,class)
+            assert(not ok and string.find(tostring(why),"lacking capability RobloxScript",1,true))
+        end
         local folder=Instance.new("Folder")
         local binding=Instance.new("AnimationBinding",folder)
         assert(binding.Name=="AnimationBinding" and binding.Archivable)
@@ -190,6 +223,8 @@ fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
             local ok,why=pcall(function() return behavior.Weight end)
             assert(not ok and string.find(tostring(why),"InternalTest",1,true))
             assert(not pcall(function() behavior.Driver=folder end))
+            local reset,reason=pcall(function() behavior:ResetPropertyToDefault("Weight") end)
+            assert(not reset and string.find(tostring(reason),"InternalTest",1,true))
         end
         local effect=Instance.new("AvatarEffectDescription",folder)
         assert(effect.AssetId==0 and effect.EffectType==Enum.AvatarEffectType.None)
