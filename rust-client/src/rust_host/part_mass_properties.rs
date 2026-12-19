@@ -31,7 +31,7 @@ struct HullInput {
 pub(crate) struct Observation {
     hull: Option<Box<HullInput>>,
     class: String,
-    world: Option<Weak<RefCell<world::World>>>,
+    world: Weak<RefCell<world::World>>,
     received: bool,
     local: u16,
     values: [Option<Json>; KEYS.len()],
@@ -65,7 +65,7 @@ impl Observation {
                     .is_some_and(|fields| fields.contains_key(key))),
             })),
             class,
-            world: Some(Rc::downgrade(ctx)),
+            world: Rc::downgrade(ctx),
             received,
             local,
             values: std::array::from_fn(|i| world::get_property(ctx, id, KEYS[i]).ok()),
@@ -74,7 +74,7 @@ impl Observation {
             }),
         })
     }
-    pub(crate) fn created(node: &Json) -> Self {
+    pub(crate) fn created(ctx: &WorldRef, node: &Json) -> Self {
         let class = node["class_name"].as_str().unwrap_or("").to_owned();
         let received = node["server_owned"].as_bool().unwrap_or(true);
         let values = std::array::from_fn(|i| {
@@ -97,7 +97,9 @@ impl Observation {
                 revisions: HULL_KEYS.map(|key| node["property_revisions"][key].as_u64().unwrap_or(0)),
                 ..Default::default()
             })),
-            world: None,
+            // The part is still pending, but its material service and
+            // catalog history are the same as for already committed parts.
+            world: Rc::downgrade(ctx),
             received,
             local: 0,
             values,
@@ -148,7 +150,7 @@ impl Observation {
         if self.values[5].as_ref().is_some_and(|v| !v.is_null()) {
             return true;
         }
-        let Some(ctx) = self.world.as_ref().and_then(Weak::upgrade) else {
+        let Some(ctx) = self.world.upgrade() else {
             return true;
         };
         let material = self.values[3]
@@ -211,7 +213,7 @@ impl Observation {
             return canonical_physical(custom).map(Some);
         }
         if !self.received {
-            if let Some(ctx) = self.world.as_ref().and_then(Weak::upgrade) {
+            if let Some(ctx) = self.world.upgrade() {
                 let material = self
                     .value(3)?
                     .get("$enum")
@@ -263,8 +265,7 @@ impl Observation {
         if self.received {
             let ctx = self
                 .world
-                .as_ref()
-                .and_then(Weak::upgrade)
+                .upgrade()
                 .ok_or_else(|| err("effective received physical properties are unavailable"))?;
             // A missing property is unknown, not the observed nil that permits
             // material inheritance. This also prevents invented defaults while
@@ -287,14 +288,6 @@ impl Observation {
             {
                 return canonical_physical(&value);
             }
-        }
-        if self.world.is_none()
-            && self.values[4]
-                .as_ref()
-                .and_then(Json::as_str)
-                .is_some_and(|v| !v.is_empty())
-        {
-            return Err(err("custom material physical density is unavailable"));
         }
         let material = self
             .value(3)?

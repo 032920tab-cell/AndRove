@@ -919,7 +919,7 @@ fn prepare_where<'a>(
             if !masses.contains_key(id) {
                 let observation = created
                     .get(id)
-                    .map(|n| super::geometry::part_mass_properties::Observation::created(n))
+                    .map(|n| super::geometry::part_mass_properties::Observation::created(ctx, n))
                     .or_else(|| {
                         super::geometry::part_mass_properties::Observation::capture(ctx, id).ok()
                     });
@@ -1111,6 +1111,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn created_mass_events_use_received_material_catalog() -> mlua::Result<()> {
+        use crate::rust_host::signals;
+        let actions = [
+            json!({"kind":"create","sequence":1,"node":{"id":"p","class_name":"Part","parent":"ws",
+                "properties":{"shape":1,"Size":{"$vector3":[2,2,2]},"MaterialVariantSerialized":"Dense",
+                    "CustomPhysicalProperties":null,"Material":{"$enum":{"type":"Material","value":256}}}}}),
+            json!({"kind":"set","sequence":2,"id":"p","fields":{"Size":{"$vector3":[2,2,2]}}}),
+            json!({"kind":"set","sequence":3,"id":"p","fields":{"Size":{"$vector3":[4,2,2]}}}),
+            json!({"kind":"set","sequence":4,"id":"p","fields":{"Mass":32}}),
+            json!({"kind":"set","sequence":5,"id":"p","fields":{"MaterialVariant":"Light"}}),
+        ];
+        for split in (0..actions.len()).rev() {
+            let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,
+                "services":{"Workspace":"ws","MaterialService":"ms"},"nodes":[
+                    {"id":"game","class_name":"DataModel","name":"game"},
+                    {"id":"ws","class_name":"Workspace","parent":"game"},
+                    {"id":"ms","class_name":"MaterialService","parent":"game"},
+                    {"id":"dense","class_name":"MaterialVariant","name":"Dense","parent":"ms","properties":{
+                        "BaseMaterial":{"$enum":{"type":"Material","value":256}},
+                        "CustomPhysicalProperties":{"$physical_properties":[2,0.5,0.25,1,1,0]}}},
+                    {"id":"light","class_name":"MaterialVariant","name":"Light","parent":"ms","properties":{
+                        "BaseMaterial":{"$enum":{"type":"Material","value":256}},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0.5,0.25,1,1,0]}}}
+                ]}),None).unwrap();
+            if split > 0 {
+                w.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&actions[..split]}),None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(w));
+            let lua = Lua::new();
+            signals::install(&lua, &ctx)?;
+            signals::connect_owned(&lua,&ctx,"p","property:Mass",lua.create_function(|_, (): ()| Ok(()))?,"test",false)?;
+            let receipt = prepare(&lua,&ctx,&actions,Some(split as u64));
+            let mut events: Vec<_> = receipt.0.iter().filter(|(_, changes)| changes.iter().any(|c| c.key == "Mass"))
+                .map(|(&i,_)| i).collect();
+            events.sort_unstable();
+            assert_eq!(events, [2,4].into_iter().filter(|i| *i >= split).collect::<Vec<_>>(), "split={split}");
+        }
+        Ok(())
     }
 
     #[test]
