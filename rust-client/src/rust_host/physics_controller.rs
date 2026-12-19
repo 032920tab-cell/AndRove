@@ -146,6 +146,7 @@ enum Mode {
     Swim {
         rates: V,
         torques: V,
+        target: Option<[f64; 9]>,
     },
     Air {
         force: f64,
@@ -341,6 +342,18 @@ impl Drive {
         }
         let mode = if swimming {
             Mode::Swim {
+                // A rigid drive can resolve the full rotation at once. Keep
+                // the partial-axis solver when facing or roll is unspecified.
+                target: if rigid {
+                    let right = cross3(facing, up);
+                    (len3(right) > f32::EPSILON as f64).then(|| {
+                        let [x, y, z] = normalize3(right);
+                        let [u, v, w] = cross3([x, y, z], facing);
+                        [x, u, -facing[0], y, v, -facing[1], z, w, -facing[2]]
+                    })
+                } else {
+                    None
+                },
                 rates: if rigid {
                     [f64::INFINITY; 3]
                 } else {
@@ -660,7 +673,12 @@ impl Drive {
     pub(super) fn apply(&mut self, b: &mut SimulatedAssembly, member: usize, h: f64, gravity: f64) {
         let (pos, rot) = Self::frame(b, member);
         match self.mode {
-            Mode::Swim { rates, torques } => self.swim_turn(b, &rot, h, rates, torques),
+            Mode::Swim { target: Some(ref target), .. } => {
+                // Independent Euler errors are not an angular velocity vector.
+                b.ang_vel = slider::rotation_error(&rot, target)
+                    .map_or([0.; 3], |(axis, angle)| scale3(axis, angle / h));
+            }
+            Mode::Swim { rates, torques, .. } => self.swim_turn(b, &rot, h, rates, torques),
             Mode::Air { torque, spin, .. } => self.turn_body(b, rot, h, torque, spin),
             _ => self.turn_body(b, rot, h, self.torque, false),
         }
@@ -1149,6 +1167,32 @@ mod checks {
             assert(p.AssemblyLinearVelocity.Magnitude<.001)
             m.ActiveController=nil
             assert(not swim.Active)
+        "#)
+    }
+
+    #[test]
+    fn rigid_swim_reaches_combined_orientation_in_one_substep() {
+        run(r#"
+            workspace.Gravity=0
+            local swim=Instance.new("SwimController",m)
+            swim.BalanceRigidityEnabled=true
+            m.ActiveController=swim
+            m.MovingDirection=Vector3.zero
+            for _, target in {
+                CFrame.Angles(.35,-.4,.25),
+                CFrame.Angles(-.2,.5,-.3),
+                CFrame.fromAxisAngle(v(1,2,3).Unit,math.pi)
+            } do
+                p.CFrame=CFrame.new(0,12,0)
+                p.AssemblyAngularVelocity=Vector3.zero
+                m.FacingDirection=target.LookVector
+                m.UpDirection=target.UpVector+target.LookVector*.3
+                workspace:StepPhysics(1/240)
+                assert((p.CFrame.LookVector-target.LookVector).Magnitude<.001,tostring(p.CFrame))
+                assert((p.CFrame.UpVector-target.UpVector).Magnitude<.001,tostring(p.CFrame))
+                workspace:StepPhysics(1/240)
+                assert(p.AssemblyAngularVelocity.Magnitude<.001,tostring(p.AssemblyAngularVelocity))
+            end
         "#)
     }
 
