@@ -2583,6 +2583,20 @@ struct SeatMount {
 impl ColliderMemo {
     fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
         let mut world = CollisionWorld::new(surfaces);
+        // A collision index is local to one build. Keep the compact source
+        // key alongside each part, including all pieces of a mesh floor.
+        if !self.parts.is_empty() && world.len() != 0 {
+            let mut keys = vec![0;world.len()];
+            for (id,part) in &self.parts {
+                if part.floor_index == u32::MAX { continue; }
+                let Some(key) = received_instance_key(id) else { continue };
+                keys[part.floor_index as usize] = key;
+                if let Some(mesh) = self.mesh_floors.get(&part.floor_index) {
+                    for i in mesh.extra.clone() { keys[i as usize] = key; }
+                }
+            }
+            world.support_keys = keys.into_boxed_slice();
+        }
         world.floor_grids = std::mem::take(&mut self.floor_grids);
         if !self.water_runs.is_empty() || !self.pools.is_empty() {
             let mut water = CollisionWorld::new(std::mem::take(&mut self.water_runs));
@@ -6798,6 +6812,9 @@ mod tests {
                 p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], t).unwrap();
             }
             assert!(p.simulator.as_ref().unwrap().motion.floor.is_some());
+            let sim = p.simulator.as_ref().unwrap();
+            let index = sim.motion.floor.unwrap().collider as usize;
+            assert_eq!(sim.surfaces.support_keys[index],received_instance_key("1:7").unwrap());
             for (seq, speed, spin) in [(11, 6., 0.), (12, -4., 0.), (13, 0., 0.),
                 (14, 0., 2.), (15, 0., 0.), (16, 0., 0.)] {
                 let pos = if seq == 16 { 100. } else { x };
@@ -9032,6 +9049,32 @@ mod tests {
         assert_eq!(sim.state.center[0], expected.center[0]);
         assert_eq!(sim.state.velocity, expected.velocity);
         assert_eq!(sim.running_base, [6.,0.]);
+    }
+
+    #[test]
+    fn replay_rejects_replacement_conveyor_with_identical_geometry() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        let floor = body.surfaces[0];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        let scene = |id:u64| {
+            let mut scene = CollisionWorld::from_aabbs(&[floor]);
+            scene.support_keys = vec![id].into_boxed_slice();
+            Arc::new(scene)
+        };
+        sim.set_surfaces(scene(11));
+        sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
+            linear:[12.,0.,0.], spin:[0.;3], center:[0.;3],
+        })]));
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        sim.set_surfaces(scene(12));
+        rewind.advance(&mut sim,104,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center,[0.,0.5,1.]);
+        assert_eq!(sim.state.velocity,[0.;3]);
     }
 
     #[test]

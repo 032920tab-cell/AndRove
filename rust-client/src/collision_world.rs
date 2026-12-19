@@ -1053,6 +1053,8 @@ pub(crate) struct CollisionWorld {
     pub(crate) water: Option<std::sync::Arc<CollisionWorld>>,
     pub(crate) pools: Vec<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>,
     colliders: Vec<Collider>,
+    /// Received part identity for prediction contacts; absent on local scenes.
+    pub(crate) support_keys: Box<[u64]>,
     cell_keys: Vec<(i32, i32)>,
     packed: Vec<u32>,
     /// Optional per-X boundaries when cheaper than repeated full-grid searches.
