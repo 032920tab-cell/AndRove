@@ -39,7 +39,14 @@ pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3]
         return orbital_catch(delta,tangent,angular,lo,hi,dt);
     }
     let omega = len3(angular);
-    if omega <= 1e-8 || len3(delta) <= lo || len3(delta) >= hi { return None; }
+    let distance = len3(delta);
+    if omega <= 1e-8 || distance < lo || distance > hi { return None; }
+    // A separating contact can cross the same stop again. Only defer
+    // to the resting solver when motion is already blocked at t=0.
+    let radial = dot3(delta,sub3(drift,tangent));
+    if (distance == hi && radial >= 0.) || (lo > 0. && distance == lo && radial <= 0.) {
+        return None;
+    }
     let axis = scale3(angular,1./omega);
     let arm = scale3(cross3(tangent,axis),1./omega);
     let acceleration = gravity.abs() + omega*len3(tangent);
@@ -59,11 +66,21 @@ pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3]
         let h = end-start;
         let error = acceleration*h*h/8.;
         let outside = dot3(b,b) > hi*hi || dot3(b,b) < lo*lo;
-        let clear = !outside && len3(a).max(len3(b))+error < hi && (lo == 0. || {
+        // At a releasing endpoint the uniform error bound can never
+        // clear the first interval. At fraction u the chord error is
+        // bounded by 4*error*u*(1-u), so a sufficient inward margin
+        // at b proves separation throughout. For the lower limit use
+        // the supporting plane perpendicular to the initial radius.
+        let releasing = start == 0. && (
+            (distance == hi && len3(b)+4.*error < hi && (lo == 0. || dot3(a,b) > hi*(lo+4.*error)))
+            || (lo > 0. && distance == lo && dot3(a,b) > lo*(lo+4.*error)
+                && distance.max(len3(b))+error < hi)
+        );
+        let clear = releasing || (!outside && len3(a).max(len3(b))+error < hi && (lo == 0. || {
             let chord = sub3(b,a);
             let t = (-dot3(a,chord)/dot3(chord,chord).max(f64::MIN_POSITIVE)).clamp(0.,1.);
             len3(add3(a,scale3(chord,t))) > lo+error
-        });
+        }));
         if clear || depth == stack.len() || h <= dt*1e-14 {
             if outside { return Some(end); }
             depth -= 1;

@@ -12734,6 +12734,54 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn rotating_stops_release_then_recatch_a_falling_load_from_exact_contact() {
+    run(r#"
+        workspace.Gravity=120
+        local dt=1/60
+        local g=v(0,-120,0)
+        for _,kind in {"RopeConstraint","SpringConstraint"} do
+            for _,reverse in {false,true} do
+                local base,pin=body(0)
+                base.Anchored=true
+                local rope=kind=="RopeConstraint"
+                -- On compression the pin must curve away after contact,
+                -- otherwise a second impulse follows the initial catch.
+                local x=if rope then 4 else 8
+                local tip,b=body(x)
+                pin.Position=if rope then v(0,-3,0) else v(4,3,0)
+                local c=Instance.new(kind,workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else pin,if reverse then pin else b
+                if rope then
+                    c.Length,c.Restitution=5,.25
+                else
+                    c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+                    c.MaxLength,c.MinLength=16,5
+                end
+                -- Both contacts form 3-4-5 triangles. The tip returns to
+                -- its original height when the pin crosses the reflected point.
+                local angle=if rope then math.pi else 2*math.pi-2*math.atan(.75)
+                local w=v(0,0,(angle+.2)/dt)
+                local t=angle/w.Z
+                local initial=-g*(t/2)
+                base.AssemblyAngularVelocity=w
+                tip.AssemblyLinearVelocity=initial
+                local arm=v(pin.Position.X,-pin.Position.Y,0)
+                local n=(v(x,0,0)-arm).Unit
+                local relative=initial+g*t-w:Cross(arm)
+                local kick=n*(-relative:Dot(n)*(if rope then 1.25 else 1))
+                local expected=tip.Position+initial*dt+g*(.5*dt*dt)+kick*(dt-t)
+                workspace:StepPhysics(dt,{tip})
+                near(tip.AssemblyLinearVelocity,initial+g*dt+kick,kind.." recatch")
+                near(tip.Position,expected,kind.." residual travel")
+                c:Destroy()
+                base:Destroy()
+                tip:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn falling_load_hits_a_rotating_stop_before_the_anchor_returns() {
     run(r#"
         workspace.Gravity=120
