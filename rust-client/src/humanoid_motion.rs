@@ -599,6 +599,18 @@ impl Motion {
             let free = input.mover_axes.apply(acceleration, [0.; 3]);
             if let Some(limit) = input.mover_max_accel {
                 limit.drive(&mut v, &mut acceleration, driven, free, dt);
+                // The equivalent full-step ramp preserves displacement but
+                // shifts the turning point. A reversing vertical line already
+                // has a separate coast phase below, so retain its true ramp.
+                if let MoverLimit::Magnitude(cap) = limit {
+                    let rate = cap + if input.no_gravity { 0. } else { -params.gravity };
+                    if input.mover_axes.vertical_line() && self.velocity[1] < 0. && target[1] > 0.
+                        && rate * dt > target[1] - self.velocity[1]
+                    {
+                        v[1] = self.velocity[1];
+                        acceleration[1] = rate;
+                    }
+                }
             } else {
                 v = driven;
                 acceleration = free;
@@ -1101,8 +1113,10 @@ impl Motion {
         let mut turnaround = lift_start;
         let mut ascent_probe = None;
         let mut lift_ceiling = None;
+        let mut lift_clear_until = 0.;
         if !grounded && (lift_start.is_some() || rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
+            let mut roof_velocity = v;
             let mut impact = if let Some((at, low, _, speed)) = lift_start {
                 // Losing downward speed at contact can let the lift hit
                 // its target early. Sweep acceleration and coast separately.
@@ -1110,18 +1124,64 @@ impl Motion {
                 let ramp = (speed / -gravity).min(remaining);
                 let share = if remaining > 0. { ramp / remaining } else { 1. };
                 let bend = 0.5 * speed * ramp;
-                let linear = [(p[0] - low[0]) * share, 0., (p[2] - low[2]) * share];
                 let split = at + (1. - at) * share;
                 p[1] = low[1] + bend + speed * (remaining - ramp);
-                world.jump_head(center(low), linear, bend, radius, scratch)
-                    .map(|(t, hit)| (at + (split - at) * t, hit))
-                    .or_else(|| {
-                        if split >= 1. { return None; }
-                        let mid = [low[0] + linear[0], low[1] + bend, low[2] + linear[2]];
-                        let coast = std::array::from_fn(|i| p[i] - mid[i]);
-                        world.jump_head(center(mid), coast, 0., radius, scratch)
-                            .map(|(t, hit)| (split + (1. - split) * t, hit))
-                    })
+                // A wall on the way down can keep the entire rise under
+                // a different roof. Follow each slide up to the next wall.
+                let mut path = incoming.map(|s| s.clamp(-speed_limit, speed_limit));
+                let lateral = (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2);
+                let check_walls = multiple_surfaces
+                    && needs_side_sweep(lateral, self.position[1].max(p[1]) - low[1], radius);
+                let mut from = self.position;
+                let mut time = 0.;
+                let mut blocked = false;
+                let mut roof = None;
+                for (until, height, accel, rising) in [
+                    (at, low[1], -gravity, false),
+                    (split, low[1] + bend, -gravity, true),
+                    (1., p[1], 0., true),
+                ] {
+                    if until <= time { continue; }
+                    for _ in 0..=MAX_SIDE_HITS {
+                        let seconds = dt * (until - time);
+                        let curvature = 0.5 * accel * seconds * seconds;
+                        let mut to = from;
+                        for axis in [0, 2] { to[axis] += path[axis] * seconds; }
+                        to[1] = height;
+                        if rising {
+                            let linear = [to[0] - from[0], height - from[1] - curvature, to[2] - from[2]];
+                            roof = world.jump_head(center(from), linear, curvature, radius, scratch)
+                                .map(|(t, hit)| (time + (until - time) * t, hit));
+                        }
+                        let wall = if !check_walls { None } else if !rising && flight_probe.as_ref()
+                            .is_some_and(|q| q.start == from && q.end == to && q.bend == curvature)
+                        {
+                            flight_probe.as_ref().and_then(|q| q.hit.as_ref().map(|(_, c)| (c.fraction, c.normal, c.position)))
+                        } else {
+                            first_side_hit(world, from, to, path, dims, scratch, curvature)
+                                .map(|(_, c)| (c.fraction, c.normal, c.position))
+                        };
+                        let Some((t, n, pos)) = wall else {
+                            if check_walls && !blocked { lift_clear_until = until; }
+                            from = to;
+                            time = until;
+                            break;
+                        };
+                        let next = time + (until - time) * t;
+                        if roof.as_ref().is_some_and(|(at, _)| *at <= next) { break; }
+                        blocked = true;
+                        let into = (path[0] * n[0] + path[2] * n[2]) / (n[0] * n[0] + n[2] * n[2]);
+                        for axis in [0, 2] {
+                            from[axis] = pos[axis] + n[axis] * 1e-6;
+                            path[axis] -= into * n[axis];
+                            roof_velocity[axis] = path[axis];
+                        }
+                        from[1] += (height - from[1]) * t - curvature * t * (1. - t);
+                        time = next;
+                    }
+                    if roof.is_some() { break; }
+                }
+                roof
             } else if let Some(initial) = airborne_vy.filter(|&vy| vy >= 0. && vy != v[1]) {
                 let linear = [p[0] - start[0], initial * dt, p[2] - start[2]];
                 world.jump_head(start, linear, (v[1] - initial) * dt * 0.5, radius, scratch)
@@ -1130,7 +1190,6 @@ impl Motion {
                     (((hit.position[1] - start[1]) / rise).clamp(0., 1.), hit)
                 })
             };
-            let mut roof_velocity = v;
             if let Some(initial) = airborne_vy.filter(|&vy| multiple_surfaces && lift_start.is_none()
                 && vy >= 0. && dt > 0. && (vy > 0. || v[1] > 0.))
             {
@@ -1381,7 +1440,12 @@ impl Motion {
                         end[axis] += flight[axis] * dt * duration;
                     }
                     end[1] = height;
-                    sweep_body_sides(world, start, &mut end, &mut flight, dims, scratch, None, bend, &mut |id, hit| {
+                    if until <= lift_clear_until && offset < roof {
+                        start = end;
+                        offset = until;
+                        continue;
+                    }
+                    sweep_body_sides(world, start, &mut end, &mut flight, dims, scratch, flight_probe.as_mut(), bend, &mut |id, hit| {
                         blocked = true;
                         let mut hit = correct_side(id, hit, Some((incoming_y, end_vy)), offset, duration);
                         if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
@@ -3347,6 +3411,36 @@ mod tests {
             assert!((hit.fraction - fraction).abs() < 1e-6);
             assert!((hit.position[1] - 13.75).abs() < 1e-6);
             assert!((hit.velocity[1] - (200. - 400. * fraction)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn braking_lift_follows_wall_slide_when_checking_roof_clearance() {
+        for (stop, cap, height, clear) in [(3., 1000., 8.2, 10.), (6., 1000., 8.2, 10.), (7.6, 100., 7.75, 8.75)] {
+            for overhead in [true, false] {
+                let roof_x = if overhead { stop } else { 9. };
+                let world = CollisionWorld::new(vec![
+                    block([stop + 0.8, 8., 0.], [0.1, 16., 4.]),
+                    block([roof_x, height + 2.1, 0.], [0.6, 0.2, 4.]),
+                ]);
+                let mut cmd = input([0.; 3]);
+                cmd.mover_velocity = Some([0., cap, 0.]);
+                cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 4000.));
+                let mut m = Motion::new([0., 10., 0.], [100., -200., 0.], false);
+                let mut roof = None;
+                m.step_with_contacts(&world, &r15(), &params(), &cmd, 0.1,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |id, hit| {
+                        if id == 1 && roof.is_none() && hit.as_ref().is_some_and(|c| c.normal[1] < -0.99) { roof = hit; }
+                    });
+                assert_eq!(roof.is_some(), overhead, "{stop}: {m:?}");
+                if let Some(hit) = roof {
+                    assert!((hit.fraction - 0.9).abs() < 1e-6, "{stop}: {} {:?}", hit.fraction, hit.position);
+                    assert!((hit.position[0] - stop).abs() < 1e-4);
+                    assert!(hit.velocity[0].abs() < 1e-6);
+                }
+                assert!((m.position[1] - if overhead { height } else { clear }).abs() < 1e-5, "{stop}: {m:?}");
+            }
         }
     }
 
