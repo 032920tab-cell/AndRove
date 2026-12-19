@@ -318,10 +318,41 @@ fn sphere_cylinder_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     (span > y).then_some((-span - y, span - y))
 }
 
+// Upright prisms have constant horizontal sections. A sweep can report
+// contact for the entire height of a tangent side, even with no penetration.
+fn upright_cylinder_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    let (drum, other) = if a.shape == 2 { (a, b) } else { (b, a) };
+    let [x, y, z] = a.frame.relative_to(b.frame.p).p;
+    let radius = drum.half[1].min(drum.half[2]);
+    let height = if other.shape == 2 {
+        if x.hypot(z) >= radius + other.half[1].min(other.half[2]) { return None; }
+        other.half[0]
+    } else {
+        let r = other.frame.r;
+        let gap = |i: usize| {
+            let projection = (x*r[i] + z*r[6+i]) / r[i].hypot(r[6+i]);
+            (projection.abs() - other.half[i]).max(0.)
+        };
+        if gap(0).hypot(gap(2)) >= radius { return None; }
+        other.half[1]
+    };
+    let span = height + drum.half[0];
+    (span > y).then_some((-span - y, span - y))
+}
+
 // Intersect all 15 separating-axis constraints to get the open interval of
 // upward translations that would intersect two oriented part bounds. Touching
 // faces are allowed, so a model on a floor does not move on every call.
 fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    if matches!((a.shape, b.shape), (1, 2) | (2, 1 | 2)) {
+        let upright = |p: &BoxPose| {
+            let axis = usize::from(p.shape == 1);
+            p.frame.r[axis].hypot(p.frame.r[6 + axis]) <= f32::EPSILON as f64
+        };
+        if upright(a) && upright(b) {
+            return upright_cylinder_heights(a, b);
+        }
+    }
     if matches!((a.shape, b.shape), (0, 2) | (2, 0)) {
         return sphere_cylinder_heights(a, b);
     }

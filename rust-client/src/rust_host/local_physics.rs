@@ -17819,6 +17819,46 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_vertical_cylinder_grazes_block_corner_in_either_order() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model", workspace)
+            local drum = Instance.new("Part", workspace)
+            drum.Anchored = true
+            drum.Shape = Enum.PartType.Cylinder
+            drum.Size = v(6,10,10)
+            drum.CFrame = CFrame.Angles(0,0,math.pi/2)
+            local block = Instance.new("Part", workspace)
+            block.Anchored, block.Size = true, v(2,2,2)
+            local root = Instance.new("Part", model)
+            root.Anchored, root.Size = true, v(1,1,1)
+            model.PrimaryPart = root
+            for _,moving in {drum,block} do
+                local fixed = if moving == drum then block else drum
+                fixed.Parent, moving.Parent = workspace, model
+                fixed.Position = v(0,20,0)
+                root.Position = moving.Position
+                for _,dx in {4,4.001,3.999,3,5} do
+                    model:MoveTo(v(dx,20,5))
+                    local expected = if dx < 4 then 24 else 20
+                    assert(math.abs(moving.Position.Y-expected) < .001,
+                        tostring(moving.Shape).." "..dx.." "..tostring(moving.Position))
+                end
+            end
+            drum.Position = v(0,20,0)
+            block.Shape = Enum.PartType.Cylinder
+            block.Size = v(2,10,10)
+            block.CFrame = CFrame.new(root.Position)*CFrame.Angles(0,0,math.pi/2)
+            for _,dx in {6,6.001,5.999} do
+                model:MoveTo(v(dx,20,8))
+                local expected = if dx < 6 then 24 else 20
+                assert(math.abs(block.Position.Y-expected) < .001, tostring(block.Position))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn model_move_to_respects_received_terrain_faces_and_openings() {
         let (lua,_,_)=setup_world(vec![terrain_platforms(1280)]);
         lua.load(r#"
