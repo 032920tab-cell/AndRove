@@ -2503,6 +2503,44 @@ fn free_store_checks_all_price_and_identity_aliases_before_paging() {
 }
 
 #[test]
+fn store_references_resolve_local_assets_without_assuming_type_or_price() {
+    let mut data = snapshot();
+    data["client_api"] = json!({
+        "freeModels":[1,2,3,4,5,6,7],"freeDecals":[1,2,3,4,5,6,7],"audioCatalog":[1,7],
+        "items":{
+            "1":{"id":1,"name":"Tree","assetTypeId":10,"price":0,"private":true},
+            "2":{"Id":2,"Name":"Leaf","AssetTypeId":13,"Price":0},
+            "3":{"Id":3,"Name":"Paid","AssetTypeId":10,"Price":5},
+            "4":{"Id":4,"Name":"Unknown","AssetTypeId":10},
+            "5":{"Id":6,"Name":"Wrong","AssetTypeId":10,"Price":0},
+            "6":{"Id":6,"Name":"Bundle","ItemType":"Bundle","AssetTypeId":10,"Price":0},
+            "7":{"Id":7,"Name":"Rain","AssetTypeId":3,"Duration":6}
+        }
+    });
+    let mut vm = Runtime::new(data, 32).unwrap();
+    run(&mut vm, r#"
+        local ins=game:GetService("InsertService")
+        local models=ins:GetFreeModelsAsync("",0)[1].Results
+        assert(#models==1 and models[1].AssetId==1 and models[1].private==nil)
+        local decals=ins:GetFreeDecalsAsync("",0)[1].Results
+        assert(#decals==1 and decals[1].Name=="Leaf")
+        local a=game:GetService("AssetService")
+        local rows=a:SearchAudioAsync(Instance.new("AudioSearchParams")):GetCurrentPage()
+        assert(#rows==1 and rows[1].Title=="Rain" and rows[1].Duration==6)
+    "#);
+    vm.patch_client_data(json!({"productInfo":{"Asset":{
+        "7":{"assetId":7,"name":"Storm","assetTypeId":3,"durationSeconds":9}
+    }}})).unwrap();
+    run(&mut vm, r#"
+        local rows=game.AssetService:GetAudioMetadataAsync({7,1})
+        assert(rows[1].Title=="Storm" and rows[1].Duration==9 and not rows[2].Title)
+        assert(#game.InsertService:GetFreeModelsAsync("",0)[1].Results==0)
+    "#);
+    vm.patch_client_data(json!({"audioMetadata":{}})).unwrap();
+    run(&mut vm, "assert(not game.AssetService:GetAudioMetadataAsync({7})[1].Title)");
+}
+
+#[test]
 fn free_store_lists_validate_prices_types_and_resolve_asset_ids() {
     let mut initial=snapshot();
     initial["client_api"]["freeModels"]=json!([

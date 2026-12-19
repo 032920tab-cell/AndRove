@@ -213,6 +213,9 @@ fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Ta
             result.raw_set(k, s)?;
         }
     }
+    if !result.contains_key("Title")? {
+        result.raw_set("Title", field("Name", "name").as_str().filter(|s| !s.is_empty()))?;
+    }
     for (k, alias) in [
         ("Duration", "duration"),
         ("DurationInSeconds", "durationInSeconds"),
@@ -277,6 +280,23 @@ fn local_audio(lua: &Lua, row: &Json, expected: Option<i64>) -> Result<Option<Ta
     Ok(Some(result))
 }
 
+// Borrow snapshot rows and only resolve the requested ID. A typed snapshot
+// takes precedence even if its Asset map doesn't include this key.
+fn asset_record<T>(
+    lua: &Lua, ctx: &WorldRef, id: i64, mut read: impl FnMut(&Json) -> T,
+) -> Option<T> {
+    if let Some(value) = crate::rust_host::services::product_info::metadata(
+        lua, ctx, "Asset", id, &mut read,
+    ) {
+        return Some(value);
+    }
+    let key = id.to_string();
+    if let Some(items) = ctx.borrow().snapshot["client_api"].get("items") {
+        return items.get(&key).map(read);
+    }
+    client_data::lookup(lua, "items", Some(&key), None).as_ref().map(read)
+}
+
 // None means no local source. A missing or invalid row in a supplied
 // snapshot stays nil and cannot fall through to a provider or web request.
 fn audio_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Value>> {
@@ -287,7 +307,15 @@ fn audio_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Value>> {
         &rows[&key]
     } else {
         let Some(record) = client_data::lookup(lua, "audioMetadata", Some(&key), None) else {
-            return Ok(None);
+            return asset_record(lua, ctx, id, |row| {
+                // Unlike audioMetadata, general asset maps contain other types.
+                if row.get("asset").is_none()
+                    && row.get("AssetTypeId").unwrap_or(&row["assetTypeId"]).as_i64() != Some(3)
+                {
+                    return Ok(Value::Nil);
+                }
+                Ok(local_audio(lua, row, Some(id))?.map_or(Value::Nil, Value::Table))
+            }).transpose();
         };
         provider = record;
         &provider
@@ -484,8 +512,7 @@ fn free_list(
                 Ok(())
             };
             if let Some(id) = reference {
-                crate::rust_host::services::product_info::metadata(lua, ctx, "Asset", id, append)
-                    .transpose()?;
+                asset_record(lua, ctx, id, append).transpose()?;
             } else {
                 append(row)?;
             }
