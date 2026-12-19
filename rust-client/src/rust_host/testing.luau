@@ -7,7 +7,11 @@ local function result(class,t)
     return object(t)
 end
 local function bounded(text)
-    return tostring(text):sub(1,4096)
+    if type(text)=="string" then return text:sub(1,4096) end
+    -- A failing __tostring must not abort the rest of the suite.
+    local ok,message=pcall(tostring,text)
+    if not ok or type(message)~="string" then return "<unprintable "..type(text)..">" end
+    return message:sub(1,4096)
 end
 local function registry(o)
     assert(typeof(o)=="Instance" and o:IsA("TestService") and o.Enabled,"TestService is not enabled")

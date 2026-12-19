@@ -1499,6 +1499,31 @@ fn test_runner_results_release_callbacks_after_registry_reset() -> Result<()> {
 }
 
 #[test]
+fn test_runner_isolates_errors_when_message_conversion_fails() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local ts = game:GetService("TestService")
+        local broken = setmetatable({}, {__tostring=function() error("conversion failed") end})
+        ts:RegisterTest("throws",function() error(broken,0) end)
+        ts:RegisterTest("check",function(t) t:Check(1,2,broken) end)
+        ts:RegisterTest("skip",function(_,ctx) ctx:Skip(broken) end)
+        ts:RegisterTest("long",function() error(string.rep("x",5000),0) end)
+        ts:RegisterTest("after",function(t) t:Check(true,true) end)
+        local run = ts:RunTestsAsync()
+        assert(run.Total == 5 and run.Failed == 3 and run.Skipped == 1 and run.Passed == 1)
+        local results = run:GetTests()
+        assert(results[1].UncaughtError == "<unprintable table>")
+        assert(results[2].UncaughtError == "" and results[2].FailedChecks == 1)
+        local failure = results[2]:GetFailures()[1]
+        assert(failure.Message == "<unprintable table>" and failure:GetActual() == 1)
+        assert(results[3].SkipReason == "<unprintable table>")
+        assert(#results[4].UncaughtError == 4096)
+        assert(results[5].PassedChecks == 1)
+        assert(ts:RunTestsAsync({TestName="after"}).Passed == 1)
+    "#).exec()
+}
+
+#[test]
 fn test_runner_distinguishes_cancelled_cases_and_keeps_running() -> Result<()> {
     let (lua, _world) = setup()?;
     let s = scheduler_for(&lua)?;
