@@ -670,7 +670,14 @@ impl Rewind {
         }
         // Resolve against the new spatial index. A reused slot, a changed
         // shape, or multiple coincident candidates is not a safe match.
-        let mut remap = [(u32::MAX,u32::MAX);16];
+        let mut small = [(u32::MAX,u32::MAX);16];
+        let mut large;
+        let remap = if self.support_shapes.len() <= small.len() {
+            &mut small[..]
+        } else {
+            large = vec![(u32::MAX,u32::MAX);self.support_shapes.len()];
+            &mut large[..]
+        };
         let mut count = 0;
         self.support_shapes.retain_mut(|(id,shape,key)| {
             // Thin elevator decks can move farther than their thickness
@@ -737,10 +744,16 @@ impl Rewind {
             *shape = *scene.collider(new);
             true
         });
+        let remap = &mut remap[..count];
+        if count > 16 { remap.sort_unstable_by_key(|row| row.0); }
         let update = |contact: &mut super::SupportSample| {
-            let Some(&(_,new)) = remap[..count].iter().find(|row|row.0==contact.collider)
-                else {return false};
-            contact.collider = new;
+            let index = if count > 16 {
+                remap.binary_search_by_key(&contact.collider, |row| row.0).ok()
+            } else {
+                remap.iter().position(|row| row.0 == contact.collider)
+            };
+            let Some(index) = index else { return false };
+            contact.collider = remap[index].1;
             true
         };
         for (_,sample) in &mut self.supports {
@@ -811,6 +824,23 @@ impl Rewind {
         }
     }
 
+    // Keep geometry for every distinct contact still in the rewind window.
+    // Compact in batches so crossing a seam doesn't rescan history each tick.
+    fn prune_support_shapes(&mut self) {
+        let slots = self.supports.len() + self.transfers.len();
+        let len = self.support_shapes.len();
+        if len <= 16 || len <= slots + 8 { return; }
+        let mut active: Vec<_> = self.supports.iter()
+            .filter_map(|(_,sample)| sample.map(|s| s.collider))
+            .chain(self.transfers.iter().map(|(_,sample)| sample.collider))
+            .collect();
+        active.sort_unstable();
+        self.support_shapes.retain(|row| active.binary_search(&row.0).is_ok());
+        if self.support_shapes.capacity() > 2 * self.support_shapes.len().max(16) {
+            self.support_shapes.shrink_to_fit();
+        }
+    }
+
     /// Simulate one step with its input; true when it jumped.
     fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32,
         transition: Option<Mover>) -> Result<bool, LivePhysicsError> {
@@ -874,8 +904,6 @@ impl Rewind {
             if id == u32::MAX || self.support_shapes.back().is_some_and(|row|row.0==id) {continue;}
             if let Some(i) = self.support_shapes.iter().position(|row|row.0==id) {
                 self.support_shapes.remove(i);
-            } else if self.support_shapes.len()==16 {
-                self.support_shapes.pop_front();
             }
             let key = simulator.surfaces.support_key(id);
             self.support_shapes.push_back((id,*simulator.surfaces.collider(id),key));
@@ -893,6 +921,7 @@ impl Rewind {
             self.jumping = false;
         }
         self.push_history(self.snapshot(step, simulator));
+        self.prune_support_shapes();
         Ok(jumped)
     }
 
@@ -2114,6 +2143,45 @@ mod tests {
         assert_eq!(rewind.replayed_steps,16);
         assert_eq!(sim.state.velocity,expected.velocity);
         assert_eq!(sim.state.center[1],expected.center[1]);
+    }
+
+    #[test]
+    fn support_rebind_preserves_long_routes_through_reordered_platforms() {
+        use crate::collision_world::CollisionWorld;
+        use rove_client_core::physics::Aabb;
+        use std::sync::Arc;
+        let mut floors: Vec<_> = (0..40).map(|i| {
+            let x = f64::from(i) * 10.;
+            Aabb::new([x-4.,-1.,-4.],[x+4.,0.,4.]).unwrap()
+        }).collect();
+        let mut sim = test_simulator([0.,2.,0.]);
+        sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&floors)));
+        let mut rewind = Rewind::default();
+        // A transfer into the oldest snapshot is already applied. Keep
+        // the preceding pose so all forty transfers are replayable.
+        rewind.seed_history(99,&sim);
+        for i in 0..40 {
+            sim.state.center = [f64::from(i)*10.,2.,0.];
+            rewind.simulate(&mut sim,100+i,None).unwrap();
+            let sample = rewind.supports.back().unwrap().1.unwrap();
+            assert_eq!(sample.collider,i);
+            rewind.transfers.push_back((100+i,sample));
+        }
+        floors.reverse();
+        sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&floors)));
+        rewind.rebind_supports(&mut sim);
+        assert_eq!(rewind.transfers.len(),40);
+        for (i,(_,sample)) in rewind.supports.iter().enumerate() {
+            assert_eq!(sample.unwrap().collider,39-i as u32);
+            assert_eq!(rewind.transfers[i].1,sample.unwrap());
+        }
+        for step in 140..=140+HISTORY_STEPS as u32 {
+            rewind.simulate(&mut sim,step,None).unwrap();
+        }
+        assert!(rewind.transfers.is_empty());
+        assert!(rewind.support_shapes.len()<=16);
+        assert!(rewind.support_shapes.capacity()<=32);
+        assert_eq!(rewind.support_shapes.back().unwrap().0,0);
     }
 
     #[test]
