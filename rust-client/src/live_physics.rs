@@ -9076,6 +9076,36 @@ mod tests {
     }
 
     #[test]
+    fn replay_tracks_the_same_translating_floor_across_speed_changes() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        for (tick,x,speed) in [(104,0.,12.),(108,0.25,-6.),(112,0.125,9.)] {
+            let mut scene = CollisionWorld::from_aabbs(&[
+                Aabb::new([x-10.,-1.,-10.],[x+10.,0.,10.]).unwrap()
+            ]);
+            scene.set_support_key(0,77);
+            sim.set_surfaces(Arc::new(scene));
+            sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
+                linear:[speed,0.,0.],spin:[0.;3],center:[x,0.,0.],
+            })]));
+            if tick == 104 {
+                rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+            }
+            rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
+        }
+        let expected = sim.state;
+        rewind.advance(&mut sim,112,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert!((sim.state.center[0]-expected.center[0]).abs()<1e-9,"{:?} vs {:?}",sim.state,expected);
+        assert_eq!(sim.state.center[1],expected.center[1]);
+        assert_eq!(sim.state.center[2],1.);
+    }
+
+    #[test]
     fn replay_rebinds_conveyor_after_unrelated_scene_rebuild() {
         use prediction_rewind::Rewind;
         for delayed in [false,true] {

@@ -674,13 +674,26 @@ impl Rewind {
         let mut count = 0;
         self.support_shapes.retain_mut(|(id,shape,key)| {
             scene.query(shape.center,shape.center,&mut simulator.scratch);
-            let mut matches = simulator.scratch.iter().copied().filter(|&i|
-                scene.support_key(i) == *key && scene.collider(i)==shape);
+            let mut matches = simulator.scratch.iter().copied().filter(|&i| {
+                if scene.support_key(i) != *key { return false; }
+                let candidate = scene.collider(i);
+                if candidate == shape { return true; }
+                // A received level deck can translate under the character
+                // between builds. Keep the original motion samples only if
+                // both footprints still cover each other's centers.
+                *key != 0 && shape.kind == crate::collision_world::ShapeKind::Block
+                    && candidate.kind == shape.kind && candidate.half == shape.half
+                    && candidate.rotation == shape.rotation && shape.rotation[4] == 1.
+                    && candidate.climbable == shape.climbable
+                    && candidate.center[1] == shape.center[1]
+                    && candidate.contains(shape.center) && shape.contains(candidate.center)
+            });
             let Some(new) = matches.next() else { return false; };
             if matches.next().is_some() { return false; }
             remap[count] = (*id,new);
             count += 1;
             *id = new;
+            *shape = *scene.collider(new);
             true
         });
         let update = |contact: &mut super::SupportSample| {
