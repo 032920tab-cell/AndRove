@@ -1,6 +1,6 @@
-// UI preview: a running client's world and screen GUI (PlayerGui,
-// CoreGui/gethui) drawn at the client's screen size, live. Clicks, typing and
-// the wheel go back to the client through ui_gui, so buttons fire and TextBoxes
+// UI preview: a running client's screen GUI (PlayerGui, CoreGui/gethui) drawn
+// on a black stage at the client's screen size, live. Clicks, typing and the
+// wheel go back to the client through ui_gui, so buttons fire and TextBoxes
 // take text as if the game were on screen.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Empty, Segmented } from "../components/Controls";
@@ -9,7 +9,6 @@ import { live, useStore } from "../lib/store";
 import type { Instance } from "../lib/types";
 import { GuiScene, type AssetReply } from "../lib/uipreview/scene";
 import type { GuiAction, RenderReply } from "../lib/uipreview/types";
-import { mount as mountWorld } from "../../../ui/world-viewer-source.js";
 import "../styles/uipreview.css";
 
 type SizeMode = "window" | "720" | "1080";
@@ -161,14 +160,10 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
     let disposed = false;
     let busy = false;
     let sample: number | null = null;
-    let shadowMetrics = false;
     let failures = 0;
     let timer = 0;
     let presented = 0;
     let lastActionNote = 0;
-    const world = mountWorld(el, {
-      loadAsset: (kind, reference) => call("ui_asset", { instance: id, request: { kind, reference } }),
-    });
     const active = () => !document.hidden && document.hasFocus();
     const scene = new GuiScene({
       root: el,
@@ -212,17 +207,12 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
       const started = performance.now();
       let delay = FRAME_MS;
       try {
-        const reply = await call<RenderReply>("ui_render", {
-          instance: id, after: sample ?? undefined, parts: true, metrics: world.renderMetrics(shadowMetrics) ?? undefined,
-        });
-        shadowMetrics = reply?.shadowMetrics === true;
+        const reply = await call<RenderReply>("ui_render", sample == null ? { instance: id } : { instance: id, after: sample });
         if (disposed) return;
-        const recovered = failures > 0;
         failures = 0;
+        presented++;
         if (reply?.frame && (reply.sample == null || reply.sample !== sample)) {
-          world.frame(reply.frame);
           scene.update(reply.frame);
-          presented++;
           sample = typeof reply.sample === "number" ? reply.sample : null;
           const vp = reply.frame.viewport;
           const next = Array.isArray(vp) && vp[0] > 0 && vp[1] > 0 ? ([vp[0], vp[1]] as [number, number]) : null;
@@ -230,24 +220,6 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
           setStatus((s) => ({ ...s, objects: reply.frame!.gui?.length ?? 0, viewport: next, waiting: null, error: null }));
         } else if (reply?.pending || reply?.message) {
           setStatus((s) => ({ ...s, waiting: reply.message || "The client is preparing its screen…" }));
-        } else if (reply?.unchanged && sample != null) {
-          // A recovered static client can keep this sample indefinitely.
-          setStatus((s) => s.waiting || (recovered && s.error)
-            ? { ...s, waiting: null, error: recovered ? null : s.error }
-            : s);
-        }
-        for (const request of reply?.screenshotRequests ?? []) {
-          let capture: { id: number; data: string } | { id: number; error: string };
-          try {
-            capture = { id: request.id, data: await world.capture(el, await scene.captureCss()) };
-          } catch (error) {
-            capture = { id: request.id, error: errorText(error).slice(0, 256) };
-          }
-          try {
-            await call("ui_capture", { instance: id, capture });
-          } catch (error) {
-            setStatus((s) => ({ ...s, error: errorText(error) }));
-          }
         }
       } catch (e) {
         if (disposed) return;
@@ -281,7 +253,6 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
       window.removeEventListener("focus", wake);
       window.removeEventListener("blur", sleep);
       document.removeEventListener("visibilitychange", wake);
-      world.dispose();
       scene.dispose();
       el.replaceChildren();
     };

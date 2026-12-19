@@ -13,9 +13,7 @@
         x=limit(x*scale[0]);y=limit(y*scale[1]);
         return x||y?[x,y]:null;
     }
-    function create({surface,send,enabled=()=>true,onError=()=>{},cancelButton=()=>{}}) {
-        const touch=window.RoveWorld?.TouchScroll
-            ?new window.RoveWorld.TouchScroll({surface,send,enabled,onError,cancelButton}):null;
+    function create({surface,send,enabled=()=>true,onError=()=>{}}) {
         let metadata=new WeakMap(),queue=[],busy=false,disposed=false,generation=0;
         async function flush() {
             if(busy||disposed||!enabled()||!queue.length)return;
@@ -46,13 +44,9 @@
         }
         surface.addEventListener('wheel',wheel,{passive:false});
         return {
-            update(element,frame){
-                metadata.set(element,frame);
-                element.classList.toggle('scrollable',Boolean(frame.scrollTarget||frame.wheelTarget));
-                touch?.update(element,frame.scrollTarget);
-            },
-            reset(){generation++;queue=[];metadata=new WeakMap();touch?.reset();},
-            destroy(){disposed=true;generation++;queue=[];touch?.destroy();surface.removeEventListener('wheel',wheel);}
+            update(element,frame){metadata.set(element,frame);element.classList.toggle('scrollable',Boolean(frame.scrollTarget||frame.wheelTarget));},
+            reset(){generation++;queue=[];metadata=new WeakMap();},
+            destroy(){disposed=true;generation++;queue=[];surface.removeEventListener('wheel',wheel);}
         };
     }
     window.RoveGuiScroll={wheelDelta,create};

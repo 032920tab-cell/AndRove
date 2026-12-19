@@ -14,20 +14,6 @@ window.RoveImage=(()=>{
         if(/^rbxassetid:\/\/[0-9]+$/.test(value))return '/api/runtime/image?id='+value.slice(13);
         return /^https:\/\/[a-z0-9.-]+\.rbxcdn\.com\//i.test(value)?value:'';
     }
-    // Only the frame's dedicated local image table can supply a PNG. Keep
-    // normal image references on the existing asset-id/CDN route.
-    const localFrames=new WeakMap();
-    function inlinePng(images,key){
-        if(!images||typeof images!=='object'||typeof key!=='string'||!/^local:editable:\d+$/.test(key))return '';
-        let cache=localFrames.get(images);
-        if(!cache){cache=new Map();localFrames.set(images,cache);}
-        if(!cache.has(key)){
-            const data=images[key];
-            const valid=typeof data==='string'&&data.length<=327680&&/^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(data);
-            cache.set(key,valid?'data:image/png;base64,'+data:'');
-        }
-        return cache.get(key);
-    }
     function sliceAxis(source,start,end,target,scale){
         const left=start*scale,right=(source-end)*scale;
         const split=left+right>target?target*left/(left+right):null;
@@ -119,45 +105,22 @@ window.RoveImage=(()=>{
     function reportLoad(entry,request){
         const state=entry.image;
         if(request.role!=='base'||state?.variants.base!==request||!request.signature||!request.token||
-            state.frame.imageLoaded||!state.sendLoaded||request.sent||request.attempts>=3)return;
+            state.frame.imageLoaded||!state.sendLoaded||request.sent||request.attempts>=3||Date.now()<request.retryAt)return;
         request.sent=true;
         request.attempts++;
         void state.sendLoaded({kind:'image_loaded',id:state.frame.id,token:request.token}).then(ok=>{
-            if(ok||entry.image!==state||state.variants.base!==request||request.attempts>=3)return;
-            request.timer=setTimeout(()=>{
-                request.timer=null;
-                request.sent=false;
-                reportLoad(entry,request);
-            },250*request.attempts);
+            if(ok)return;
+            request.sent=false;
+            request.retryAt=Date.now()+250*request.attempts;
         });
     }
     function clear(entry){
         if(!entry.image)return;
-        if(entry.image.variants.base?.timer!=null)clearTimeout(entry.image.variants.base.timer);
         entry.image=null;
         entry.element.replaceChildren();
     }
-    // Keep the previous pixels while the next version of this same local
-    // object decodes. The pending slot holds only the latest subsequent edit.
-    function loadLocal(entry,role,key,src,layer){
-        const state=entry.image,loader=document.createElement('img');
-        const request={role,key,src,loader,layer,loading:true};
-        state.variants[role]=request;
-        const finish=loaded=>{
-            if(entry.image!==state||state.variants[role]!==request||!request.loading)return;
-            request.loading=false;
-            if(loaded)render(entry,request);
-            if(request.next)loadLocal(entry,role,key,request.next,request.layer);
-        };
-        loader.addEventListener('load',()=>finish(true),{once:true});
-        loader.addEventListener('error',()=>finish(false),{once:true});
-        loader.src=src;
-        render(entry,request);
-    }
-    function apply(entry,g,gradientFilter,sendLoaded,images){
-        const sources={base:inlinePng(images,g.localImage)||sourceUrl(g.image),
-            hover:inlinePng(images,g.localHover)||sourceUrl(g.imageHover),
-            pressed:inlinePng(images,g.localPressed)||sourceUrl(g.imagePressed)};
+    function apply(entry,g,gradientFilter,sendLoaded){
+        const sources={base:sourceUrl(g.image),hover:sourceUrl(g.imageHover),pressed:sourceUrl(g.imagePressed)};
         if(!Object.values(sources).some(Boolean)){clear(entry);return;}
         if(!entry.image){
             entry.element.replaceChildren();
@@ -166,23 +129,9 @@ window.RoveImage=(()=>{
         const state=entry.image;
         state.frame=g;
         for(const [role,src] of Object.entries(sources)){
-            const token=role==='base'&&!src.startsWith('data:')?g.imageLoadToken:undefined;
+            const token=role==='base'?g.imageLoadToken:undefined;
             let request=state.variants[role];
-            if(src.startsWith('data:')){
-                const key=role==='base'?g.localImage:role==='hover'?g.localHover:g.localPressed;
-                if(request?.key!==key){
-                    if(request?.timer!=null)clearTimeout(request.timer);
-                    request?.layer?.remove();
-                    loadLocal(entry,role,key,src);
-                }else if(request.loading){
-                    request.next=src===request.src?null:src;
-                }else if(src!==request.src){
-                    loadLocal(entry,role,key,src,request.layer);
-                }else render(entry,request);
-                continue;
-            }
             if(request&&(request.src!==src||request.token!==token)){
-                if(request.timer!=null)clearTimeout(request.timer);
                 request.layer?.remove();
                 delete state.variants[role];
                 request=null;
@@ -190,7 +139,7 @@ window.RoveImage=(()=>{
             if(!src)continue;
             if(!request){
                 const loader=document.createElement('img');
-                request={role,src,token,loader,attempts:0,sent:false};
+                request={role,src,token,loader,attempts:0,retryAt:0,sent:false};
                 state.variants[role]=request;
                 loader.addEventListener('load',()=>{
                     render(entry,request);
@@ -202,5 +151,5 @@ window.RoveImage=(()=>{
             reportLoad(entry,request);
         }
     }
-    return {apply,clear,layout,sourceUrl};
+    return {apply,clear,layout};
 })();

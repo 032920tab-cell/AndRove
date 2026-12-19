@@ -16,7 +16,7 @@ interface Entry {
   font: { family: string; weight: number; style: number };
   status: "pending" | "ready" | "failed";
   attempts: number;
-  timer?: number;
+  retryAt?: number;
   face?: globalThis.FontFace;
   name?: string;
   bytes?: number;
@@ -50,7 +50,6 @@ export class FontCache {
     }
     for (const [id, entry] of this.entries) {
       if (!visible.has(id)) {
-        if (entry.timer != null) window.clearTimeout(entry.timer);
         if (entry.face) document.fonts.delete(entry.face);
         this.bytes -= entry.bytes || 0;
         this.entries.delete(id);
@@ -75,25 +74,13 @@ export class FontCache {
       this.queue.push({ id, entry, epoch: this.epoch });
       this.pump();
     }
+    if (entry?.status === "failed" && entry.attempts < 3 && Date.now() >= (entry.retryAt ?? 0) && !this.disposed) {
+      entry.status = "pending";
+      this.queue.push({ id, entry, epoch: this.epoch });
+      this.pump();
+    }
     element.dataset.fontStatus = entry?.status || "limited";
     if (entry?.status === "ready") element.style.fontFamily = `"${entry.name}", Arial, sans-serif`;
-  }
-
-  async captureCss() {
-    const css: string[] = [];
-    for (const entry of this.entries.values()) {
-      if (entry.status !== "ready") continue;
-      const response = await this.load(entry.font.family, entry.font.weight, entry.font.style);
-      const weight = response?.weight ?? entry.font.weight;
-      const style = response?.style ?? entry.font.style;
-      if (response?.ok === false || !["font/ttf", "font/otf"].includes(response?.mime ?? "") ||
-        typeof response.data !== "string" || response.data.length > 12 * 1024 * 1024 ||
-        !Number.isInteger(weight) || weight < 100 || weight > 900 || weight % 100 || ![0, 1].includes(style)) {
-        throw Error("Invalid font response");
-      }
-      css.push(`@font-face{font-family:"${entry.name}";font-weight:${weight};font-style:${style ? "italic" : "normal"};src:url("data:${response.mime};base64,${response.data}") format("truetype");}`);
-    }
-    return css.join("\n");
   }
 
   private pump() {
@@ -133,16 +120,7 @@ export class FontCache {
       this.onChange();
     } catch {
       if (current()) {
-        entry.status = "failed";
-        if (entry.attempts < 3) {
-          entry.timer = window.setTimeout(() => {
-            if (!current()) return;
-            entry.timer = undefined;
-            entry.status = "pending";
-            this.queue.push({ id, entry, epoch });
-            this.pump();
-          }, 1000 * 2 ** (entry.attempts - 1));
-        }
+        Object.assign(entry, { status: "failed", retryAt: Date.now() + 1000 * 2 ** (entry.attempts - 1) });
         this.onChange();
       }
     }
@@ -151,10 +129,7 @@ export class FontCache {
   clear() {
     this.epoch++;
     this.queue = [];
-    for (const entry of this.entries.values()) {
-      if (entry.timer != null) window.clearTimeout(entry.timer);
-      if (entry.face) document.fonts.delete(entry.face);
-    }
+    for (const entry of this.entries.values()) if (entry.face) document.fonts.delete(entry.face);
     this.entries.clear();
     this.bytes = 0;
   }

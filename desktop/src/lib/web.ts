@@ -66,32 +66,12 @@ export function webOwner(): boolean {
 }
 let starting: Promise<string> | null = null;
 
-async function post(path: string, body: unknown, sid?: string, signal?: AbortSignal): Promise<Response> {
+async function post(path: string, body: unknown, sid?: string): Promise<Response> {
   return fetch(`${api()}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(sid ? { "x-rove-session": sid } : {}) },
     body: JSON.stringify(body ?? {}),
-    signal,
   });
-}
-
-/** The Discord sign-in this browser keeps (lib/discord.ts), if any. */
-function discordSignIn(): string {
-  const saved = load<{ token?: unknown } | null>("rove:discord", null);
-  return typeof saved?.token === "string" ? saved.token : "";
-}
-
-/** Lets Rove's Discord bot control this session for the Discord account
- *  signed in here (only that account, and only this session). Called when a
- *  session starts and when the person signs in or out of Discord. */
-export async function webLinkDiscord(on = true, token = discordSignIn()): Promise<void> {
-  const sid = session;
-  if (!sid || !token) return;
-  try {
-    await post("/api/rpc/discord_link", { token, on }, sid);
-  } catch {
-    /* the bot just can't reach this session until the next try */
-  }
 }
 
 /** A fresh server session, with this browser's saved accounts put back. */
@@ -121,7 +101,6 @@ async function startSession(): Promise<string> {
         const back = (await r?.json().catch(() => null)) as Reply | null;
         if (back?.ok) store(COOKIES_KEY, null);
       }
-      void webLinkDiscord();
       return sid;
     }
     if (cookies.length) {
@@ -136,7 +115,6 @@ async function startSession(): Promise<string> {
         store(COOKIES_KEY, keep);
       }
     }
-    void webLinkDiscord();
     return sid;
   })().finally(() => {
     starting = null;
@@ -146,21 +124,6 @@ async function startSession(): Promise<string> {
 
 async function ensureSession(): Promise<string> {
   return session ?? startSession();
-}
-
-// Concurrent requests may all fail against the same expired session. Only
-// the first can replace it; a late failure must not discard its successor.
-async function renewSession(previous: string) {
-  if (session !== previous) return starting ?? ensureSession();
-  session = null;
-  const old = socket;
-  socket = null;
-  old?.close();
-  try {
-    return await startSession();
-  } finally {
-    if (listeners.size) connect();
-  }
 }
 
 // Public Roblox lookups are kept in this browser for a day, so repeat
@@ -197,45 +160,14 @@ export async function webCall<T>(cmd: string, args: Record<string, unknown>, ret
   if (r.status === 401 && !retried) {
     // The server erased this session (the tab was away too long): start a
     // new one with the saved accounts, then repeat the call.
-    await renewSession(sid);
-    return webCall<T>(cmd, args, true);
-  }
-  if (!reply.ok && !retried && typeof reply.error === "string" && /^Unknown command\b/.test(reply.error) && await nothingRunning(sid)) {
-    // This session began before a server update and is still on the older copy of Rove's
-    // server. With no client running, nothing is lost by starting a new session, which the
-    // updated server takes; the saved accounts come along.
-    await renewSession(sid);
+    session = null;
+    await startSession();
     return webCall<T>(cmd, args, true);
   }
   if (!reply.ok) throw reply.error || "Something went wrong";
-  if (cmd === "launch" && sid === session) {
-    listeners.get("rove://launch-accepted")?.forEach(cb => cb(null));
-  }
   if (ttl) cachePut(cacheKey, reply.data);
   remember(cmd, args, reply.data);
   return reply.data as T;
-}
-
-// A background read must never create a replacement session or apply an
-// old session's response after a reconnect.
-export async function joinSnapshot(): Promise<import("./types").Instance[] | null> {
-  const sid = session;
-  if (!sid) return null;
-  const r = await post("/api/rpc/instances_list", {}, sid, AbortSignal.timeout(5000));
-  if (!r.ok) return null;
-  const reply = await r.json();
-  return sid === session && reply.ok && Array.isArray(reply.data) ? reply.data : null;
-}
-
-/** True when the session has no client still running (ended ones don't count). */
-async function nothingRunning(sid: string): Promise<boolean> {
-  try {
-    const r = await post("/api/rpc/instances_list", {}, sid);
-    const reply = (await r.json()) as Reply;
-    return reply.ok && Array.isArray(reply.data) && (reply.data as { ended_at?: number | null }[]).every((i) => i.ended_at != null);
-  } catch {
-    return false;
-  }
 }
 
 /** Keep the browser's copy of sign-ins in step with the account list. */
@@ -263,7 +195,6 @@ type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
 let socket: WebSocket | null = null;
 let backoff = 800;
-let connectedBefore = false;
 
 function connect() {
   if (socket || !api()) return;
@@ -271,19 +202,13 @@ function connect() {
   socket = ws;
   ws.onopen = async () => {
     try {
-      const sid = await ensureSession();
-      if (socket !== ws || session !== sid) return;
-      ws.send(JSON.stringify({ session: sid }));
+      ws.send(JSON.stringify({ session: await ensureSession() }));
       backoff = 800;
-      // Events sent while the socket was down are gone: let listeners catch up.
-      if (connectedBefore) listeners.get("rove://reconnected")?.forEach((cb) => cb(null));
-      connectedBefore = true;
     } catch {
       ws.close();
     }
   };
   ws.onmessage = async (e) => {
-    if (socket !== ws) return;
     let msg: { event: string; payload?: unknown };
     try {
       msg = JSON.parse(e.data as string);
@@ -305,7 +230,6 @@ function connect() {
     listeners.get(msg.event)?.forEach((cb) => cb(msg.payload));
   };
   ws.onclose = () => {
-    if (socket !== ws) return;
     socket = null;
     const wait = backoff;
     backoff = Math.min(backoff * 1.7, 10000);
@@ -341,7 +265,8 @@ async function fileRequest(path: string, init: (sid: string) => RequestInit, ret
   const sid = await ensureSession();
   const r = await fetch(`${api()}${path}`, init(sid));
   if (r.status === 401 && !retried) {
-    await renewSession(sid);
+    session = null;
+    await startSession();
     return fileRequest(path, init, true);
   }
   return r;

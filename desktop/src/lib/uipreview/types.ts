@@ -47,10 +47,7 @@ export interface GuiNode {
   box: [number, number, number, number, number];
   /** Visible rectangle after ancestor clipping (ScrollingFrame, ClipsDescendants). */
   clip?: [number, number, number, number] | null;
-  /** CanvasGroup mask, already intersected with any rectangular ancestor clip. */
-  clipPolygon?: [number, number][] | null;
   interactive?: boolean;
-  buttonEnabled?: boolean;
   pointerTarget?: string | null;
   background?: Color3;
   backgroundTransparency?: number;
@@ -62,8 +59,6 @@ export interface GuiNode {
   legacyTextStroke?: Stroke;
   z?: number;
   displayOrder?: number;
-  /** Back-to-front rank after resolving ScreenGui and nested sibling layers. */
-  paintOrder?: number;
   text?: string;
   contentText?: string;
   richRuns?: RichRun[] | null;
@@ -87,9 +82,6 @@ export interface GuiNode {
   textEditable?: boolean;
   multiLine?: boolean;
   image?: string;
-  localImage?: string;
-  localHover?: string;
-  localPressed?: string;
   imageHover?: string;
   imagePressed?: string;
   imageColor?: Color3;
@@ -114,8 +106,6 @@ export interface TextFocus { id: string | null; revision: number }
 export interface TextEditor { revision: number; cursor: number; anchor: number }
 
 export interface RenderFrame {
-  effects?: import("../../../../ui/effect-data").Effect[];
-  localImages?: Record<string, string>;
   version?: number;
   sequence?: number;
   viewport?: [number, number];
@@ -128,7 +118,6 @@ export interface RenderFrame {
 }
 
 export interface RenderReply {
-  shadowMetrics?: boolean;
   ok?: boolean;
   frame?: RenderFrame;
   sample?: number | null;
@@ -136,7 +125,6 @@ export interface RenderReply {
   pending?: boolean;
   message?: string;
   age_ms?: number;
-  screenshotRequests?: { id: number }[];
   error?: string;
 }
 

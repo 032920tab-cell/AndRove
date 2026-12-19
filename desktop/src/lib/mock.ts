@@ -1,7 +1,6 @@
 // Design-preview backend for running the UI in a plain browser (never used
 // inside the app). It simulates clients, logs and Roblox data so layouts can
 // be reviewed and screenshotted without accounts or a network.
-import { mockAiRun } from "./mock-explore";
 import type { Account, GameCard, GameDetails, Instance, LogLine, ScriptMeta } from "./types";
 
 type Listener = (payload: unknown) => void;
@@ -34,12 +33,6 @@ let accounts: Account[] = [
   checked_at: Date.now() - (i + 1) * 3600e3, status: i === 5 ? "expired" : "valid", robux: robux as number | null,
 }));
 
-// ?alts=N adds N spare alts (the load test preview needs many accounts).
-for (let i = 0; i < Math.min(60, Number(params.get("alts") ?? 0)); i++) {
-  accounts.push({ id: `alt${i + 1}`, user_id: 2_000_000 + i, name: `tester_alt${String(i + 1).padStart(2, "0")}`, display_name: `Tester ${i + 1}`, alias: "", note: "",
-    group: "load test", color: "", favorite: false, order: 10 + i, added_at: Date.now() - 86400e3, checked_at: Date.now() - 3600e3, status: "valid", robux: 0 });
-}
-
 let scripts: ScriptMeta[] = [
   { id: "s1", name: "hello world", autoexec: false, created: Date.now(), updated: Date.now() },
   { id: "s2", name: "esp boxes", autoexec: true, created: Date.now(), updated: Date.now() },
@@ -50,13 +43,6 @@ const sources: Record<string, string> = {
   s2: `local Players = game:GetService("Players")\nlocal RunService = game:GetService("RunService")\n\nfor _, player in Players:GetPlayers() do\n    print(player.DisplayName, player.UserId)\nend\n`,
   s3: `print(game.JobId, #game:GetService("Players"):GetPlayers(), "players")\nreturn workspace:GetServerTimeNow()\n`,
 };
-
-let favorites = [GAMES[1].place_id, GAMES[2].place_id];
-const workspace = new Map<string, string | null>([
-  ["configs", null],
-  ["configs/settings.json", '{\n  "walkspeed": 32,\n  "esp": true\n}\n'],
-  ["notes.txt", "written by writefile\n"],
-]);
 
 let nextId = 1;
 let seq = 1;
@@ -69,15 +55,6 @@ function log(instance: number, level: string, text: string) {
   pendingLogs.push(line);
 }
 let pendingLogs: LogLine[] = [];
-// The console stress harness (scripts/log-stress.mjs) sends floods of output through here.
-(window as unknown as { __roveMockFlood: unknown }).__roveMockFlood = (rows: [number, string, string, Partial<LogLine>?][]) => {
-  for (const [instance, level, text, extra] of rows) {
-    log(instance, level, text);
-    if (extra) Object.assign(pendingLogs[pendingLogs.length - 1], extra);
-  }
-  emit("rove://logs", pendingLogs);
-  pendingLogs = [];
-};
 let mockDisplay: [number, number] = [1280, 720];
 
 function makeInstance(label: string, accountId: string | null, game: GameCard | null, sandbox = false, age = 0): Instance & { _t0: number; _target: number } {
@@ -212,15 +189,6 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     if (!inst.luau_ready && cmd !== "ui_asset") throw "That client is still loading";
     return (await import("./mock-ui")).mockUi(cmd, a);
   }
-  if (cmd.startsWith("loadtest_")) return (await import("./mock-loadtest")).mockLoadTest(cmd, a, accounts);
-  if (cmd.startsWith("net_")) {
-    await new Promise((r) => setTimeout(r, 25));
-    const inst = instances.find((i) => i.id === Number(a.instance));
-    if (!inst) throw "That client is gone";
-    if (inst.ended_at) throw "That client isn't running";
-    if (inst.sandbox) throw "A sandbox has no network connection";
-    return (await import("./mock-net")).mockNet(cmd, a, inst.started_at);
-  }
   await new Promise((r) => setTimeout(r, 120));
   switch (cmd) {
     case "app_info":
@@ -260,12 +228,9 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     case "game_details":
       return details(a.placeId);
     case "games_saved":
-      return { favorites: favorites.map((id) => ref(GAMES.find((g) => g.place_id === id) ?? { ...GAMES[0], place_id: id, name: `Place ${id}` })), recents: [GAMES[0], GAMES[2], GAMES[3], GAMES[4]].map(ref) };
-    case "game_favorite": {
-      const id = Number(a.game?.place_id);
-      favorites = favorites.includes(id) ? favorites.filter((x) => x !== id) : [...favorites, id];
-      return favorites.includes(id);
-    }
+      return { favorites: GAMES.slice(1, 3).map(ref), recents: [GAMES[0], GAMES[2], GAMES[3], GAMES[4]].map(ref) };
+    case "game_favorite":
+      return true;
     case "servers_list":
       return {
         servers: Array.from({ length: 18 }, (_, i) => ({
@@ -291,8 +256,6 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     case "private_server_link":
     case "private_server_create":
       return { id: 1, name: a.name ?? "rove", place_id: 1, link: "https://www.roblox.com/share?code=0123456789abcdef0123456789abcdef&type=Server" };
-    case "user_follow":
-      return { user_id: 156, name: a.name, display_name: a.name, avatar: null, presence: { user_id: 156, kind: 2, location: GAMES[2].name, place_id: GAMES[2].place_id, job_id: crypto.randomUUID() } };
     case "user_lookup":
       return { user_id: 42, name: a.name, display_name: a.name, avatar: null };
     case "launch": {
@@ -336,66 +299,14 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
       const inst = instances.find((i) => i.id === a.id);
       return (inst?.ram ?? []).map((v, i) => [Date.now() - (inst!.ram.length - i) * 1000, v]);
     }
-    case "chat_history": {
-      // Design preview: a little kept chat for the first account in a game.
-      const live = instances.find((i) => !i.ended_at && !i.sandbox && i.user_id && i.place_id);
-      if (!live) return { places: [], messages: [] };
-      const now = Date.now() / 1000;
-      const line = (ago: number, from: string, text: string, user: number, job = "a1") => ({ kind: "received", time: now - ago, channel: "RBXGeneral", from, display_name: from.toLowerCase(), user_id: user, text, status: "Success", message_id: `${user}-${ago}`, place_id: live.place_id, job_id: job });
-      return {
-        places: [{ user_id: live.user_id, place_id: live.place_id, messages: 5, last_time: now - 4 }],
-        messages: [
-          line(7200, "Lantern", "gg everyone", 11, "old"),
-          line(95, "builderman", "anyone want to trade?", 156),
-          line(60, "Lantern", "what are you trading", 11),
-          line(30, "builderman", "the golden sword", 156),
-          line(4, live.display_name ?? "you", "nice", live.user_id!),
-        ],
-      };
-    }
-    case "logs_get": {
-      const mine = logs.filter((l) => a.instance == null || l.instance === a.instance);
-      return mine.slice(-Math.min(5000, Number(a.limit) || 1500));
-    }
-    // The server keeps the whole history on disk; here it's the array above.
-    case "logs_search": {
-      const q = String(a.query ?? "");
-      if (!q) throw "Type something to search for";
-      let re: RegExp;
-      try {
-        re = new RegExp(a.regex ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), a.case ? "" : "i");
-      } catch {
-        throw "Not a valid pattern";
-      }
-      const levels = a.level === "errors" ? ["error", "warn"] : a.level === "output" ? ["print", "warn", "result", "error", "input"] : null;
-      const limit = Math.min(200, Number(a.limit) || 50);
-      const before = a.before_seq ?? Infinity;
-      const hits = [];
-      for (let i = logs.length - 1; i >= 0 && hits.length < limit; i--) {
-        const l = logs[i];
-        if (l.seq >= before || l.level === "debug" || (a.instance != null && l.instance !== a.instance) || (levels && !levels.includes(l.level))) continue;
-        const m = re.exec(l.text);
-        if (m) hits.push({ seq: l.seq, instance: l.instance, ts: l.ts, level: l.level, text: l.text, at: [m.index, m.index + m[0].length] });
-      }
-      return { hits, next_before: hits.length >= limit ? hits[hits.length - 1].seq : null, took_ms: 1, full_history: true };
-    }
-    case "logs_around": {
-      const mine = logs.filter((l) => l.instance === a.instance);
-      const i = mine.findIndex((l) => l.seq >= a.seq);
-      return i < 0 ? [] : mine.slice(Math.max(0, i - (a.before ?? 40)), i + (a.after ?? 40) + 1);
-    }
+    case "logs_get":
+      return logs.slice(-1500);
     case "execute": {
       const src: string = a.source;
       return (a.ids as number[]).map((id) => {
         const inst = instances.find((i) => i.id === id);
         if (!inst || inst.ended_at) return { id, state: "ended" };
         log(id, "input", src.split("\n").find((l) => l.trim()) ?? "");
-        // Rove AI's explorer and test runs answer like a real client would.
-        const ai = mockAiRun(src);
-        if (ai) {
-          for (const line of ai) setTimeout(() => log(id, line.level, line.text), line.after);
-          return { id, state: "sent" };
-        }
         setTimeout(() => {
           const prints = [...src.matchAll(/print\(([^\n]*)\)/g)].slice(0, 3);
           for (const p of prints) log(id, "print", p[1].replace(/["']/g, "").slice(0, 80) || "(empty)");
@@ -438,37 +349,6 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     case "ui_display":
       mockDisplay = a.display?.size ?? mockDisplay;
       return { ok: true, display: a.display, state: "applied_local" };
-    // The scripts' workspace (readfile/writefile): folders map to null.
-    case "files_list": {
-      const entries = [...workspace].map(([path, body]) => ({ path, kind: body == null ? "folder" : "file", size: body?.length ?? 0, modified: Date.now() - 3600e3 }));
-      return { entries, used: entries.reduce((n, e) => n + e.size, 0), limit: 256 * 1048576, file_limit: 100 * 1048576, keep_days: 30 };
-    }
-    case "file_read": {
-      const body = workspace.get(a.path);
-      if (body === undefined) throw "That file doesn't exist";
-      if (body === null) throw "That's a folder";
-      return { path: a.path, size: body.length, text: body };
-    }
-    case "file_write":
-      if (workspace.get(a.path) === null) throw "A folder has that name";
-      for (let i = a.path.indexOf("/"); i > 0; i = a.path.indexOf("/", i + 1)) workspace.set(a.path.slice(0, i), null);
-      workspace.set(a.path, a.text ?? (a.base64 ? atob(a.base64) : ""));
-      return { path: a.path };
-    case "folder_make":
-      workspace.set(a.path, null);
-      return { path: a.path };
-    case "file_rename": {
-      if (!workspace.has(a.from)) throw "That file doesn't exist";
-      if (workspace.has(a.to)) throw "Something already has that name";
-      for (const [path, body] of [...workspace]) {
-        if (path === a.from || path.startsWith(`${a.from}/`)) { workspace.delete(path); workspace.set(a.to + path.slice(a.from.length), body); }
-      }
-      return { path: a.to };
-    }
-    case "file_delete":
-      if (!workspace.has(a.path)) throw "That file doesn't exist";
-      for (const path of [...workspace.keys()]) if (path === a.path || path.startsWith(`${a.path}/`)) workspace.delete(path);
-      return null;
     case "scripts_list":
       return scripts;
     case "script_read":
@@ -503,7 +383,7 @@ function ref(g: GameCard) {
 let settings: any = {
   launch: { lightweight: false, physics: true, lua_memory_mib: 64, minutes: 60, stagger_seconds: 6, auto_rejoin: true, endless: true, server_mode: "same" },
   execution: { autoexec: true, clear_on_run: false },
-  appearance: { accent: params.get("accent") ?? "amber", cursor: true, grain: true, reduced_motion: false, sounds: true },
+  appearance: { accent: params.get("accent") ?? "lavender", cursor: true, grain: true, reduced_motion: false, sounds: true },
   onboarding: { completed: params.get("tour") !== "on", skipped: false },
 };
 function mockSettings(patch?: any) {
