@@ -1449,6 +1449,32 @@ fn sloped_and_voxel_lakes_share_wet_volume_without_internal_walls() {
 }
 
 #[test]
+fn edited_sloping_pool_preserves_overlapping_neighbor_and_refill() {
+    let (lua,ctx,_)=tests::setup_world(vec![
+        json!({"id":"ramp","name":"Ramp","class_name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":[[-4,8,-4],[4,8,-4],[4,16,-4],[-4,8,4],[4,8,4],[4,16,4]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}}),
+        json!({"id":"tank","name":"Tank","class_name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-4,8,-4],
+            "cell_size":[4,4,4],"dimensions":[1,2,2],"occupancy":[true,true,true,true],
+            "materials":[2048,2048,2048,2048]}}})
+    ]);
+    let bounds=Aabb3::from_center_extents([0.,12.,0.],[4.;3]);
+    let check=|volume:f64| {
+        let (_,depth)=physics_water::pool_depth(&ctx,&["tank","ramp"].map(Arc::from),bounds);
+        assert!((depth*512.-volume).abs()<1e-6,"{} vs {volume}",depth*512.);
+    };
+    check(448.);
+    lua.load("workspace.Ramp:FillBlock(CFrame.new(-2,10,2),Vector3.one*4,Enum.Material.Air)").exec().unwrap();
+    check(448.);
+    lua.load("workspace.Ramp:FillBlock(CFrame.new(2,14,2),Vector3.one*4,Enum.Material.Air)").exec().unwrap();
+    check(416.);
+    lua.load("workspace.Ramp:FillBlock(CFrame.new(2,14,2),Vector3.one*4,Enum.Material.Water)").exec().unwrap();
+    check(480.);
+}
+
+#[test]
 fn overlapping_sloped_lakes_share_displacement_and_buoyancy_center() {
     for reverse in [false,true] {
         let lakes=[0,2].into_iter().enumerate().map(|(i,x)| {

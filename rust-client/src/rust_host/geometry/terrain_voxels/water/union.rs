@@ -101,6 +101,42 @@ impl PoolMesh {
         })
     }
 
+    // Remove each edited region before combining this lake with its neighbors.
+    // The cut walls face into the hole, opposite the original box winding.
+    pub(super) fn without_edits(&self, cells:&[[i32;3]]) -> Option<Self> {
+        let mut cuts:Vec<_>=cells.iter().map(|cell|{
+            let a=cell.map(|v|f64::from(v)*super::CELL_SIZE);
+            (a,a.map(|v|v+super::CELL_SIZE),1.)
+        }).collect();
+        super::box_cut::merge_slabs(&mut cuts,1);
+        if cuts.len()>64 || self.faces.len()>32768 {return None;}
+        let mut result=self.clone();
+        result.drained.clear();
+        result.index.clear();
+        let mut budget=2_000_000usize;
+        for (low,high,_) in cuts {
+            if !result.overlaps(low,high) {continue;}
+            let mut tile=Self {low,high,winding:self.winding,faces:Vec::with_capacity(12),
+                drained:Vec::new(),index:Vec::new()};
+            let pts:[Vector;8]=std::array::from_fn(|j|std::array::from_fn(|i|
+                if j & (1<<i)==0 {low[i]} else {high[i]}));
+            for [a,b,c,d] in super::box_cut::Bounds::BOX_FACES {
+                let (b,d)=if self.winding>0. {(b,d)} else {(d,b)};
+                tile.faces.push([pts[a],pts[b],pts[c]]);
+                tile.faces.push([pts[a],pts[c],pts[d]]);
+            }
+            let mut faces=Vec::new();
+            fragments(&result,&tile,Keep::Remainder,&mut faces,&mut budget)?;
+            fragments(&tile,&result,Keep::CutWall,&mut faces,&mut budget)?;
+            result.faces=faces;
+            if result.faces.is_empty() {break;}
+        }
+        if result.faces.len()>PoolBranch::LEAF {
+            PoolBranch::build(&mut result.index,&mut result.faces,0);
+        }
+        Some(result)
+    }
+
     // A corner cannot be represented by one half-space. Keep the original
     // closed shore and remove only shared surfaces with the nearby tiles.
     // Bound work per step and never rebuild the scene's spatial index.
@@ -334,6 +370,9 @@ fn normal([a, b, c]: Face) -> Vector {
     scale3(n, length(n).recip())
 }
 
+#[derive(Clone,Copy)]
+enum Keep { Outside(bool), Remainder, CutWall }
+
 fn exterior(
     source: &PoolMesh,
     other: &PoolMesh,
@@ -341,12 +380,16 @@ fn exterior(
     out: &mut Vec<Face>,
     budget: &mut usize,
 ) -> Option<()> {
+    fragments(source,other,Keep::Outside(keep_equal),out,budget)
+}
+
+fn fragments(source:&PoolMesh,other:&PoolMesh,keep:Keep,out:&mut Vec<Face>,budget:&mut usize)->Option<()> {
     for &face in &source.faces {
         let [a, b, c] = face;
         if (0..3).any(|i| {
             a[i].min(b[i]).min(c[i]) > other.high[i] || a[i].max(b[i]).max(c[i]) < other.low[i]
         }) {
-            out.push(face);
+            if !matches!(keep,Keep::CutWall) {out.push(face);}
             continue;
         }
         let n = normal(face);
@@ -391,13 +434,15 @@ fn exterior(
                     1. / poly.len() as f64,
                 ),
             );
-            if !outside(p, n, other, eps, keep_equal) {
+            if !keep_fragment(p, n, other, eps, keep) {
                 continue;
             }
             for pair in poly[1..].windows(2) {
                 let area = cross(sub3(pair[0], poly[0]), sub3(pair[1], poly[0]));
                 if length(area) > eps * eps {
-                    out.push([poly[0], pair[0], pair[1]]);
+                    out.push(if matches!(keep,Keep::CutWall) {
+                        [poly[0],pair[1],pair[0]]
+                    } else {[poly[0],pair[0],pair[1]]});
                     if out.len() > 32768 {
                         return None;
                     }
@@ -452,7 +497,7 @@ fn split(
 
 // Signed solid angles handle nonconvex pools, cavities and reversed winding.
 // Retain a shared outward face once, and discard opposite internal faces.
-fn outside(p: Vector, n: Vector, other: &PoolMesh, eps: f64, keep_equal: bool) -> bool {
+fn keep_fragment(p: Vector, n: Vector, other: &PoolMesh, eps: f64, keep:Keep) -> bool {
     let mut angle = 0.;
     for &face in &other.faces {
         let [a, b, c] = face.map(|v| sub3(v, p));
@@ -462,7 +507,11 @@ fn outside(p: Vector, n: Vector, other: &PoolMesh, eps: f64, keep_equal: bool) -
                 .iter()
                 .all(|&(u, v)| dot3(cross(u, v), axis) >= -eps * length(sub3(v, u)))
             {
-                return keep_equal && dot3(axis, n) > 0.;
+                return match keep {
+                    Keep::Outside(equal)=>equal && dot3(axis,n)>0.,
+                    Keep::Remainder=>dot3(axis,n)<0.,
+                    Keep::CutWall=>false,
+                };
             }
             continue;
         }
@@ -470,7 +519,7 @@ fn outside(p: Vector, n: Vector, other: &PoolMesh, eps: f64, keep_equal: bool) -
         angle += dot3(a, cross(b, c))
             .atan2(x * y * z + dot3(a, b) * z + dot3(b, c) * x + dot3(c, a) * y);
     }
-    angle.abs() < std::f64::consts::PI
+    (angle.abs() < std::f64::consts::PI) != matches!(keep,Keep::CutWall)
 }
 
 #[cfg(test)]

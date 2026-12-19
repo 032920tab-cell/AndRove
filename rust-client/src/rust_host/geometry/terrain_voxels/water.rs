@@ -1797,8 +1797,13 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
             Some(Pool::Boxes(boxes))=>boxes.iter().copied().filter(|(a,b)|
                 (0..3).all(|i|a[i]<high[i] && b[i]>low[i])).map(|(a,b)|(a,b,1.)).collect(),
             Some(Pool::Shell(shell)) if shell.overlaps(low,high)=>{
-                if !shell.sweep_edits(ctx,id,low,high).is_empty() {return None;}
-                shells.push(shell);
+                let edits=shell.sweep_edits(ctx,id,low,high);
+                if edits.is_empty() {
+                    shells.push(shell);
+                } else {
+                    let cut=shell.without_edits(&edits)?;
+                    if !cut.faces.is_empty() {shells.push(cut.into());}
+                }
                 Vec::new()
             }
             _=>Vec::new(),
@@ -1828,15 +1833,16 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
 fn joined_shore(ctx:&WorldRef,ids:&[std::sync::Arc<str>],shells:&[std::rc::Rc<PoolMesh>])
     ->Option<std::rc::Rc<PoolMesh>> {
     if shells.len()==1 {return Some(shells[0].clone());}
-    type Cache=(u64,u64,Vec<std::sync::Arc<str>>,std::rc::Rc<PoolMesh>);
+    type Cache=(u64,u64,Vec<std::sync::Arc<str>>,Vec<std::rc::Weak<PoolMesh>>,std::rc::Rc<PoolMesh>);
     thread_local! {
         static SHORE:RefCell<Option<Cache>>=const {RefCell::new(None)};
     }
     let w=ctx.borrow();
     let epoch=w.nodes.terrain_epoch();
     SHORE.with(|slot|{
-        if let Some((uid,stamp,keys,shore))=&*slot.borrow() {
-            if *uid==w.uid && *stamp==epoch && keys==ids {return Some(shore.clone());}
+        if let Some((uid,stamp,keys,sources,shore))=&*slot.borrow() {
+            if *uid==w.uid && *stamp==epoch && keys==ids && sources.iter().zip(shells)
+                .all(|(old,new)|old.as_ptr()==std::rc::Rc::as_ptr(new)) {return Some(shore.clone());}
         }
         let mut union=OwnedPool::default();
         for shell in shells {
@@ -1844,7 +1850,8 @@ fn joined_shore(ctx:&WorldRef,ids:&[std::sync::Arc<str>],shells:&[std::rc::Rc<Po
             union.add_shell((**shell).clone())?;
         }
         let shore=std::rc::Rc::new(union.shell?);
-        *slot.borrow_mut()=Some((w.uid,epoch,ids.to_vec(),shore.clone()));
+        let sources=shells.iter().map(std::rc::Rc::downgrade).collect();
+        *slot.borrow_mut()=Some((w.uid,epoch,ids.to_vec(),sources,shore.clone()));
         Some(shore)
     })
 }
