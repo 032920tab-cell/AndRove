@@ -1545,7 +1545,24 @@ fn terrain_faces_index_matches_scan_with_contact_margin() {
         size:[0.3;3], shape:1 };
     let mut scan_work = 0;
     assert_eq!(mesh.within_motion(&probe, 0.001, &mut scan_work), Some(true));
+    let sweeps = |offset: f64| {
+        let post = PosedPrimitive { position:[offset,0.,0.], ..probe };
+        (0..64).map(|i| {
+            let x = (i/2) as f64 + if i%2==0 {0.1} else {0.9} + offset;
+            let start = PosedPrimitive { position:[x,-1.,6.1], size:[0.08;3], ..probe };
+            (start,post,[x,2.,6.1])
+        }).collect::<Vec<_>>()
+    };
+    let visits = |m:&FixedGeometry,offset| sweeps(offset).into_iter().map(|(p,q,end)|
+        FixedGeometry::translation_visits(&p,None,end,&q,Some(m)).unwrap()
+    ).collect::<Vec<_>>();
+    let baseline = visits(&mesh,0.);
+    for (i,visit) in baseline.iter().enumerate() {
+        assert_eq!(*visit,(usize::from(i%2==0),false,false));
+    }
     mesh.index_triangles(size*2);
+    assert_eq!(visits(&mesh,0.),baseline);
+    assert_eq!(visits(&mesh,100.),baseline);
     assert!(mesh.bytes() > size && mesh.bytes() <= size*2);
     assert_eq!(query(&mesh), expected);
     let mut indexed_work = 0;
@@ -1987,8 +2004,7 @@ impl FixedGeometry {
         part: &PosedPrimitive, source: Option<&Self>, end: V3,
         post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
     ) -> Option<f64> {
-        // A visit spans the interior of welded shells as well as ordinary
-        // solids. Only change the sweep's posed copies, not the scene cache.
+        // A visit spans the interior of welded shells as well as ordinary solids.
         let closed = [source, target].into_iter().flatten().any(|m|
             matches!(&m.0.geometry, Geometry::Mesh(mesh) if mesh.closed || mesh.welded_shell));
         let first = intervals.len();
@@ -1997,15 +2013,22 @@ impl FixedGeometry {
         if length < 1e-9 { return None; }
         let direction = scale3(delta,length.recip());
         let body = |pose: &PosedPrimitive, mesh: Option<&Self>| {
-            mesh.map_or_else(|| Self::source(pose), |m| {
-                let mut body = m.at_pose(pose).0;
-                body.use_welded_volume();
-                body
-            })
+            mesh.map_or_else(|| Self::source(pose), |m| m.at_pose(pose).0)
         };
         let a = body(part,source);
         let b = body(&PosedPrimitive { position:end, ..*part },source);
-        let fixed = body(post,target);
+        // Scene meshes and centered terrain already have the sweep frame.
+        // Borrow their vertices and index instead of allocating a posed
+        // copy per moving member. Never reuse an index after transforming.
+        let posed;
+        let (fixed,cached) = match target {
+            Some(m) if post.position == [0.;3] && post.rotation == IDENTITY_ROT =>
+                (&m.0,m.2.as_deref()),
+            _ => {
+                posed = body(post,target);
+                (&posed,None)
+            }
+        };
         let forward = Motion { center:part.position, direction, length, gradient:0., margin:0. };
         let reverse = Motion { center:end, direction:scale3(direction,-1.), ..forward };
         let mut work = 0;
@@ -2015,12 +2038,18 @@ impl FixedGeometry {
         let mut candidates = 0;
         let large = a.piece_count().saturating_mul(fixed.piece_count()) > MAX_PAIRS;
         if large { charge(&mut work, a.piece_count()).ok()?; }
-        let mut index = PieceIndex::new(&a, &fixed, &mut work).ok()?;
+        let built;
+        let index = if let Some(index) = cached { index } else {
+            built = PieceIndex::new(&a, fixed, &mut work).ok()?;
+            &built
+        };
         for i in 0..a.piece_count() {
             let moving = a.piece(i);
             let swept = moving.bounds().swept_to(part.position,direction,length,length,0.,0.);
             if large && !swept.overlaps(fixed.bounds, CONTACT_EPS) { continue; }
-            for j in index.query(swept, CONTACT_EPS, fixed.piece_count(), &mut work).ok()? {
+            // Intervals are merged by distance, independent of face order.
+            for j in PieceIndex::candidates(&index.spans,index.split,index.axis,index.secondary,
+                swept,CONTACT_EPS,fixed.piece_count(),&mut work).ok()? {
                 if large { charge(&mut work, 1).ok()?; }
                 let piece = fixed.piece(j);
                 if !swept.overlaps(piece.bounds(),CONTACT_EPS) { continue; }
@@ -2043,12 +2072,12 @@ impl FixedGeometry {
             let mut cursor = 0_f64;
             let mut run_start = 0_f64;
             let mut write = first;
-            for index in first..=last {
-                let (start, stop) = if index == last { (length, length) } else { intervals[index] };
+            for slot in first..=last {
+                let (start, stop) = if slot == last { (length, length) } else { intervals[slot] };
                 if start > cursor + CONTACT_EPS {
                     let position = add3(part.position, scale3(direction, (cursor + start) * 0.5));
                     let probe = body(&PosedPrimitive { position, ..*part }, source);
-                    if !overlap(&probe, &fixed, 0., &mut work).ok()? {
+                    if !overlap_volumes::<true>(&probe,fixed,0.,&mut work,Some(index)).ok()? {
                         if cursor > run_start {
                             intervals[write] = (run_start, cursor);
                             write += 1;

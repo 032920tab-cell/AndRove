@@ -510,7 +510,10 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
                     half: std::array::from_fn(|i| (high[i]-low[i])*0.5),
                 };
                 if span.can_reach(obstacle.footprint()) {
-                    let local = mesh.at_pose(&obstacle.primitive(center.map(|v| -v)));
+                    let mut local = mesh.at_pose(&obstacle.primitive(center.map(|v| -v)));
+                    if moving.len() >= 32 {
+                        local.index_triangles(local.bytes() + 256 * 1024);
+                    }
                     obstacle.mesh = Some(Box::new(MeshRef {
                         id: candidate.clone(),
                         local: std::cell::OnceCell::from(Some(local)),
