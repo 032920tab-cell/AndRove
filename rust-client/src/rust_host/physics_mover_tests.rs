@@ -3212,6 +3212,43 @@ fn rail_turnaround_hits_a_body_falling_into_the_sweep() {
 }
 
 #[test]
+fn rail_turnaround_hits_a_body_accelerating_into_the_sweep() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local falling,att=body(0)
+        q.Size,falling.Size=Vector3.one*.25,Vector3.one*.25
+        q.CanCollide,falling.CanCollide=true,true
+        for _,kind in {"BodyForce","VectorForce","BodyThrust"} do
+            local force=Instance.new(kind,falling)
+            if kind=="VectorForce" then
+                force.Attachment0=att
+                force.RelativeTo=Enum.ActuatorRelativeTo.World
+                force.ApplyAtCenterOfMass=true
+            end
+            force.Force=v(0,-14400,0)*falling.AssemblyMass
+            for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+                local j=Instance.new(cls,workspace)
+                j.Attachment0,j.Attachment1=a,b
+                j.LimitsEnabled,j.Restitution=true,1
+                j.LowerLimit,j.UpperLimit=-1,1
+                for _,sign in {-1,1} do
+                    q.CFrame=p.CFrame
+                    q.AssemblyLinearVelocity=v(120*sign,0,0)
+                    falling.CFrame=p.CFrame+v(sign,1.2,0)
+                    falling.AssemblyLinearVelocity=Vector3.zero
+                    falling.AssemblyAngularVelocity=Vector3.zero
+                    step()
+                    assert(falling.AssemblyLinearVelocity.Y>-239,kind.." "..cls.." missed contact")
+                end
+                j:Destroy()
+            end
+            force:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn extra_rail_impacts_preserve_isolated_world_force_travel() {
     run(r#"
         p.Anchored=true

@@ -124,6 +124,7 @@ pub(super) fn relative_gravity(
 pub(super) fn crossings(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], dt: f64, gravity: f64,
     times: &mut Vec<f64>, cap: usize, colliders: Colliders<'_>, sensors: Option<&Passives<'_>>,
+    forces: &[Aabb3],
 ) {
     let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
         else { return };
@@ -190,7 +191,7 @@ pub(super) fn crossings(
         let area = Aabb3::from_center_extents(body.center(), [extent; 3])
             .swept(scale3(driven, dt))
             .swept(scale3(axis, -relative_rate * dt * (1. + restitution)));
-        if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, gravity, area,
+        if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, gravity, forces, area,
             |bounds| area.overlaps(bounds, TOUCH_MARGIN)) { return; }
     }
     // A shorter step also shortens the acceleration and impulse budgets.

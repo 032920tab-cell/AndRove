@@ -343,7 +343,7 @@ fn accelerated_stop_finds_first_crossing_even_if_the_endpoint_returns() {
 // Bound its sagitta by a fraction of the bob's smallest half extent.
 pub(super) fn sweep_steps(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>,
-    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>,
+    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>, forces: &[Aabb3],
 ) -> usize {
     let ends = [mc.ep0.body(), mc.ep1.body()];
     let active = |b: &SimulatedAssembly| b.can_collide || (sensors.is_some() && b.can_touch);
@@ -439,7 +439,7 @@ pub(super) fn sweep_steps(
             }
             far2 >= inner * inner
         };
-        if sweep_candidate(bob, bodies, ends, colliders, sensors, dt, gravity, area, intersects) {
+        if sweep_candidate(bob, bodies, ends, colliders, sensors, dt, gravity, forces, area, intersects) {
             required = steps;
         }
     }
@@ -449,9 +449,31 @@ pub(super) fn sweep_steps(
     required.max(1)
 }
 
+// Build once per frame, not once per candidate pair. A world force has
+// a known direction; a thrust in a turning frame can point anywhere.
+pub(super) fn force_travel(bodies: &[SimulatedAssembly], dt: f64) -> Vec<Aabb3> {
+    let mut travel = Vec::new();
+    let zero = Aabb3 { min: [0.;3], max: [0.;3] };
+    for (i,body) in bodies.iter().enumerate() {
+        for mover in &body.movers {
+            let MoverSpec::Force { force,frame,.. } = mover else { continue };
+            if travel.is_empty() { travel.resize(bodies.len(),zero); }
+            let delta = scale3(*force,dt*dt/body.mass);
+            if frame.fixed_world() {
+                travel[i] = travel[i].swept(mul_mat_vec(&frame.basis(&body.rot),delta));
+            } else {
+                let radius = [len3(delta);3];
+                travel[i].min = sub3(travel[i].min,radius);
+                travel[i].max = add3(travel[i].max,radius);
+            }
+        }
+    }
+    travel
+}
+
 pub(super) fn sweep_candidate(
     bob: &SimulatedAssembly, bodies: &[SimulatedAssembly], ends: [Option<usize>; 2],
-    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64, gravity: f64,
+    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, forces: &[Aabb3],
     area: Aabb3, intersects: impl Fn(&Aabb3) -> bool,
 ) -> bool {
     let observe = sensors.is_some() && bob.can_touch;
@@ -476,6 +498,10 @@ pub(super) fn sweep_candidate(
                 let fall = gravity * dt * dt;
                 path.min[1] -= fall.max(0.);
                 path.max[1] -= fall.min(0.);
+            }
+            if let Some(force) = forces.get(j) {
+                path.min = add3(path.min,force.min);
+                path.max = add3(path.max,force.max);
             }
             intersects(&path)
         })
