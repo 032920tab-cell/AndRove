@@ -1516,6 +1516,22 @@ mod curved_clearance_tests {
     }
 }
 
+fn poly_planes(half: [f64;3], shape: i64, mut accept: impl FnMut([f64;3], f64) -> bool) -> bool {
+    for axis in 0..3 {
+        let mut n = [0.;3];
+        n[axis] = 1.;
+        if !accept(n, half[axis]) { return false; }
+        n[axis] = -1.;
+        if !accept(n, half[axis]) { return false; }
+    }
+    match shape {
+        3 => accept([0., 1./half[1], -1./half[2]], 0.),
+        4 => accept([-1./half[0], 1./half[1], 0.], 0.)
+            && accept([0., 1./half[1], 1./half[2]], 0.),
+        _ => true,
+    }
+}
+
 impl ShapeGeometry {
     /// Exact vertical interval `[y_bottom, y_top]` where `(x, *, z)` lies inside this shape.
     fn vertical_span_at(&self, x: f64, z: f64) -> Option<(f64, f64)> {
@@ -1559,7 +1575,7 @@ impl ShapeGeometry {
                 let mut y_lo = f64::NEG_INFINITY;
                 let mut y_hi = f64::INFINITY;
                 let mut up = 1.;
-                let mut clip_plane = |n: [f64; 3], e: f64| -> bool {
+                let clip_plane = |n: [f64; 3], e: f64| -> bool {
                     let den = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
                     let gap = e - (n[0] * o[0] + n[1] * o[1] + n[2] * o[2]);
                     if den.abs() < 1e-12 {
@@ -1576,22 +1592,7 @@ impl ShapeGeometry {
                     }
                     y_lo <= y_hi + 1e-7
                 };
-                if !clip_plane([1.0, 0.0, 0.0], half[0])
-                    || !clip_plane([-1.0, 0.0, 0.0], half[0])
-                    || !clip_plane([0.0, 1.0, 0.0], half[1])
-                    || !clip_plane([0.0, -1.0, 0.0], half[1])
-                    || !clip_plane([0.0, 0.0, 1.0], half[2])
-                    || !clip_plane([0.0, 0.0, -1.0], half[2])
-                {
-                    return None;
-                }
-                if *shape == 3 && !clip_plane([0.0, 1.0 / half[1], -1.0 / half[2]], 0.0) {
-                    return None;
-                }
-                if *shape == 4
-                    && (!clip_plane([-1.0 / half[0], 1.0 / half[1], 0.0], 0.0)
-                        || !clip_plane([0.0, 1.0 / half[1], 1.0 / half[2]], 0.0))
-                {
+                if !poly_planes(*half, *shape, clip_plane) {
                     return None;
                 }
                 if y_lo.is_finite() && y_hi.is_finite() {
@@ -3216,6 +3217,41 @@ impl NavWorld {
             for &idx in &self.solid_buckets[bucket] {
                 let obs = &self.solids[idx as usize];
                 if !relevant(obs.cost_mult) { continue; }
+                if let ShapeGeometry::Polyhedron { frame, half, shape, .. } = &obs.geom {
+                    // At parameter t, the vertical displacement y from the
+                    // walk to a face satisfies up*y = gap + rate*t.
+                    // Clip each upper face against the remaining half-spaces
+                    // and the same foot-height band as a horizontal floor.
+                    let local = mul_rot_t(&frame.rotation, [0,1,2].map(|k| mid[k]-frame.position[k]));
+                    let step = mul_rot_t(&frame.rotation, delta);
+                    let vertical = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
+                    let mut faces = [(0.,0.,0.); 8];
+                    let mut count = 0;
+                    poly_planes(*half, *shape, |n,e| {
+                        let dot = |v:[f64;3]| n[0]*v[0]+n[1]*v[1]+n[2]*v[2];
+                        faces[count] = (dot(vertical), e-dot(local), -dot(step));
+                        count += 1;
+                        true
+                    });
+                    let faces = &faces[..count];
+                    for &(up,gap,rate) in faces {
+                        if up <= 1e-12 { continue; }
+                        let (a,b) = (gap/up, rate/up);
+                        let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                        let mut clip = |x:f64,d:f64| {
+                            if d > 0. { lo = lo.max(-x/d); }
+                            else if d < 0. { hi = hi.min(-x/d); }
+                            else if x < 0. { return false; }
+                            lo <= hi
+                        };
+                        if clip(0.12+a,b) && clip(0.12-a,-b)
+                            && faces.iter().all(|&(u,g,r)| clip(g-u*a+1e-10,r-u*b)) {
+                            let t = |v| (i as f64 + 0.5 + v) / samples as f64;
+                            if visit(obs.cost_mult, t(lo), t(hi)) { return true; }
+                        }
+                    }
+                    continue;
+                }
                 let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
                 // Clip the parameter interval against a + b*t >= 0.
                 let mut clip = |a:f64,b:f64| {

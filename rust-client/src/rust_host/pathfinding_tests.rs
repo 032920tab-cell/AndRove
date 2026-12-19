@@ -2019,6 +2019,41 @@ fn thin_expensive_floor_affects_search_and_smoothing_without_blocking() -> mlua:
 }
 
 #[test]
+fn thin_sloped_materials_block_walks_between_samples() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(60,1,20),v(0,-.5,0)
+        local function route()
+            local path=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=math.huge}
+            })
+            path:ComputeAsync(v(-20,1,0),v(20,1,0))
+            return path
+        end
+        local path=route()
+        assert(#path:GetWaypoints()==2)
+        for _,class in {"Part","WedgePart","CornerWedgePart"} do
+            local strip=Instance.new(class,workspace)
+            strip.Anchored,strip.Size=true,v(.06,.1,40)
+            strip.Material=Enum.Material.Ice
+            local tilt=if class=="Part" then .1 else 0
+            local function place(y)
+                strip.CFrame=CFrame.new(.37,y,0)*CFrame.Angles(0,0,tilt)
+            end
+            place(-1)
+            assert(path:CheckOcclusionAsync(1)==-1,class.." buried")
+            place(0)
+            assert(path:CheckOcclusionAsync(1)==2,class.." missed")
+            assert(route().Status==Enum.PathStatus.NoPath,class.." walked across")
+            strip:Destroy()
+            assert(path:CheckOcclusionAsync(1)==-1)
+        end
+    "#).exec()
+}
+
+#[test]
 fn thin_material_barrier_blocks_existing_and_new_walk_segments() -> mlua::Result<()> {
     let (lua, world, sched) = setup();
     let step = || -> mlua::Result<()> {
