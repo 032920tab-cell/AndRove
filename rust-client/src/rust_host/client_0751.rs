@@ -665,7 +665,7 @@ fn navigation_add(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let configuration = args.front().and_then(world::instance_id).ok_or_else(|| {
+    let configuration = args.front().and_then(|v| world::instance_id_in(v, ctx)).ok_or_else(|| {
         mlua::Error::RuntimeError(
             "AddNavigationMeshConfiguration expects a NavigationMeshConfiguration".into(),
         )
@@ -694,7 +694,7 @@ fn navigation_remove(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let configuration = args.front().and_then(world::instance_id).ok_or_else(|| {
+    let configuration = args.front().and_then(|v| world::instance_id_in(v, ctx)).ok_or_else(|| {
         mlua::Error::RuntimeError(
             "RemoveNavigationMeshConfiguration expects a NavigationMeshConfiguration".into(),
         )
@@ -3502,6 +3502,37 @@ mod tests {
             check("Waiting")
             f.AutoGenerateNavigation = true
             check("TraversingPath")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_rejects_foreign_configuration_with_matching_local_id() {
+        let (lua, ctx) = setup();
+        let (_other_lua, other) = setup();
+        let config = world::create_instance(&lua, &ctx, "NavigationMeshConfiguration", None).unwrap();
+        let foreign = world::create_instance(&lua, &other, "NavigationMeshConfiguration", None).unwrap();
+        assert_eq!(world::instance_id(&config), world::instance_id(&foreign));
+        lua.globals().set("cfg", config).unwrap();
+        lua.globals().set("foreign", foreign).unwrap();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(80,1,20)
+            local g = Instance.new("NavigationGenerator",floor)
+            local options = {AutoGenerateNavigation=false, NavigationMeshConfiguration=cfg}
+            local function covered()
+                return nav:ProjectToNavMesh(Vector3.new(0,.5,0),options) ~= nil
+            end
+            assert(not covered())
+            assert(not pcall(function() g:AddNavigationMeshConfiguration(foreign) end), "foreign add")
+            assert(not covered())
+            g:AddNavigationMeshConfiguration(cfg)
+            assert(covered())
+            assert(not pcall(function() g:RemoveNavigationMeshConfiguration(foreign) end), "foreign removal")
+            assert(covered())
+            options.NavigationMeshConfiguration = foreign
+            assert(not pcall(covered))
+            assert(not pcall(function() nav:CreatePathFollower(options) end))
         "#).exec().unwrap();
     }
 

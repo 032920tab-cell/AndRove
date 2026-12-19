@@ -4790,7 +4790,7 @@ pub(crate) fn navigation_parameters(ctx: &WorldRef, options: Option<Value>) -> m
     };
     let mut params = parse_agent_parameters(options)?;
     if !config.is_nil() {
-        let id = world::instance_id(&config).filter(|_| world::instance_belongs_to(&config, ctx))
+        let id = world::instance_id_in(&config, ctx)
             .ok_or_else(|| err("Expected a NavigationMeshConfiguration"))?;
         params.configuration = Some(id.into());
         params.refresh_configuration(ctx)?;
