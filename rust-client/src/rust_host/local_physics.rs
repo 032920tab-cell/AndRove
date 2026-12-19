@@ -5855,14 +5855,29 @@ fn run_simulation(
         }
     }
     let substeps = regular_steps.max(boundaries.len());
-    // Preserve the ordinary semi-implicit gravity clock for isolated
+    // Preserve the ordinary semi-implicit force clock for isolated
     // free bodies. Extra impact times subdivide their drift, not the
     // gravity kick. Bodies near a contact still need every force sample.
     let gravity_h = dt / gravity_steps as f64;
-    let extra_steps = substeps > gravity_steps && gravity != 0.;
+    let extra_steps = substeps > gravity_steps && (gravity != 0. || first_joint != 0
+        || assemblies.iter().any(|body| !body.movers.is_empty()));
     if extra_steps {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
         for i in 0..assemblies.len() {
+            let body = &assemblies[i];
+            if body.joint_count != 0 || body.controller_driven
+                || body.humanoid_id.is_some() || body.walk.is_some() || body.grounded
+                || body.humanoid_flying || body.split_gravity { continue; }
+            // Only centered, world-fixed forces have a constant impulse
+            // per unit time. Rotating frames and torques need each sample.
+            let mut acceleration = [0.,-gravity,0.];
+            if !body.movers.iter().all(|m| {
+                let MoverSpec::Force { force, frame, location: None } = m else { return false };
+                if !frame.fixed_world() { return false; }
+                let f = mul_mat_vec(&frame.basis(&body.rot),*force);
+                acceleration = add3(acceleration,scale3(f,body.mass.recip()));
+                true
+            }) || acceleration == [0.;3] { continue; }
             if atmosphere.is_some() {
                 // An enabled welded member can drive the entire assembly.
                 // Cache the opt-out for Air::apply on every refined step.
@@ -5873,14 +5888,11 @@ fn run_simulation(
                 assemblies[i].air_disabled = true;
             }
             let body = &assemblies[i];
-            if body.joint_count != 0 || !body.movers.is_empty() || body.controller_driven
-                || body.humanoid_id.is_some() || body.walk.is_some() || body.grounded
-                || body.humanoid_flying || body.split_gravity { continue; }
             let check_contacts = body.can_collide || (body.can_touch && sensors.is_some());
             if check_contacts || water.is_some() {
                 let extent = len3(body.collision_half()) + len3(sub3(body.center(),body.pos));
                 let area = Aabb3::from_center_extents(body.center(),[extent;3])
-                    .swept(scale3(body.lin_vel,dt)).swept([0.,-gravity*dt*dt,0.]);
+                    .swept(scale3(body.lin_vel,dt)).swept(scale3(acceleration,dt*dt));
                 if check_contacts && rod::sweep_candidate(body,&assemblies,[Some(i),None],colliders,sensors,dt,gravity,
                     area, |bounds| area.overlaps(bounds,TOUCH_MARGIN)) { continue; }
                 // Buoyancy needs every gravity kick, including for a
