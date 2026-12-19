@@ -140,6 +140,43 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
+    use super::scheduler;
+    use std::time::{Duration,Instant};
+    let (lua, _world, _, _) = setup();
+    let script = lua.load(r#"
+        -- Exercise the access checks as a normal game script.
+        setthreadidentity(2)
+        local folder=Instance.new("Folder")
+        local binding=Instance.new("AnimationBinding",folder)
+        assert(binding.Name=="AnimationBinding" and binding.Archivable)
+        assert(not pcall(function() return binding.SlotName end))
+        assert(not pcall(function() binding.Target=folder end))
+        local effect=Instance.new("AvatarEffectDescription",folder)
+        assert(effect.AssetId==0 and effect.EffectType==Enum.AvatarEffectType.None)
+        effect.AssetId=4294967311
+        effect.EffectType=Enum.AvatarEffectType.Spawn
+        local role=Instance.new("PlayerRole",folder)
+        assert(role.Text=="" and role.Priority==0)
+        assert(math.abs(role.Color.R-57/255)<1e-6)
+        role.Text,role.Priority,role.Color="Pilot",5,Color3.new(1,0,0)
+        local copy=folder:Clone()
+        assert(copy.AnimationBinding:IsA("AnimationBinding"))
+        assert(copy.AvatarEffectDescription.AssetId==4294967311)
+        assert(copy.AvatarEffectDescription.EffectType==Enum.AvatarEffectType.Spawn)
+        assert(copy.PlayerRole.Text=="Pilot" and copy.PlayerRole.Priority==5)
+        assert(copy.PlayerRole.Color==Color3.new(1,0,0))
+        assert(Instance.new("PlayerRole").Text=="")
+    "#).into_function().unwrap();
+    let sched = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let root = scheduler::enqueue_with_policy(&lua,script,mlua::MultiValue::new(),
+        scheduler::TaskPolicy::default()).unwrap();
+    let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+    assert!(report.errors.is_empty(),"{:?}",report.errors);
+    assert!(matches!(scheduler::take_outcome(&sched,&root),Some(scheduler::TaskOutcome::Completed(_))));
+}
+
+#[test]
 fn callable_method_stand_ins_are_not_implementations() {
     let (lua, world, probe, check) = setup();
     let members: mlua::Table = lua.load(r#"return {{"IsA","Function"},{"Clone","Function"},{"GetTouchingParts","Function"}}"#).eval().unwrap();

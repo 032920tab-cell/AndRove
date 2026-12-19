@@ -45,6 +45,37 @@ impl Catalog {
 }
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 pub(super) fn class(name: &str) -> Option<&'static Value> {
+    // 751 data objects absent from the measured 745 constructor table.
+    // Keep each record lazy and shared, including its typed defaults.
+    if name == "AnimationBinding" {
+        static BINDING: OnceLock<Value> = OnceLock::new();
+        return Some(BINDING.get_or_init(|| serde_json::json!({
+            "name":name,"creatable":true,"properties":{
+                "archivable":{"value":true,"writable":true},
+                "SlotName":{"value":""},"Target":{"value":null}
+            }
+        })));
+    }
+    if name == "AvatarEffectDescription" {
+        static EFFECT: OnceLock<Value> = OnceLock::new();
+        return Some(EFFECT.get_or_init(|| serde_json::json!({
+            "name":name,"creatable":true,"properties":{
+                "archivable":{"value":true,"writable":true},
+                "AssetId":{"value":0,"writable":true},
+                "EffectType":{"value":{"$enum":{"type":"AvatarEffectType","name":"None","value":0}},"writable":true}
+            }
+        })));
+    }
+    if name == "PlayerRole" {
+        static ROLE: OnceLock<Value> = OnceLock::new();
+        return Some(ROLE.get_or_init(|| serde_json::json!({
+            "name":name,"creatable":true,"properties":{
+                "archivable":{"value":true,"writable":true},
+                "Text":{"value":"","writable":true},"Priority":{"value":0,"writable":true},
+                "Color":{"value":{"$color3":[57./255.,59./255.,61./255.]},"writable":true}
+            }
+        })));
+    }
     if name == "NavigationGenerator" {
         static GENERATOR: OnceLock<Value> = OnceLock::new();
         return Some(GENERATOR.get_or_init(|| serde_json::json!({
