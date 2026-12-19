@@ -629,27 +629,25 @@ pub fn sync_peer(
 /// response. Root mutations retain actor_origin as their public ownership tag.
 pub fn strip_internal_fields(status: &mut Json) {
     let actor_origin = status.get("actor_id").cloned().unwrap_or(Json::Null);
-    if let Some(rows) = status.get_mut("mutations").and_then(Json::as_array_mut) {
-        for row in rows {
-            world::expand_create_row(row);
-            if let Some(object) = row.as_object_mut() {
-                object.remove("_base_local_revision");
-                object.remove("_base_local_revisions");
-                object.remove("_result_local_revision");
-                object.insert("actor_origin".into(), actor_origin.clone());
-            }
+    fn strip_fences(row: &mut Json) {
+        if let Some(object) = row.as_object_mut() {
+            object.remove("_base_local_revision");
+            object.remove("_base_local_revisions");
+            object.remove("_result_local_revision");
+            object.remove("_batch_results");
         }
     }
-    if let Some(rows) = status
-        .pointer_mut("/world_effects/mutations")
-        .and_then(Json::as_array_mut)
-    {
+    for path in ["/mutations", "/world_effects/mutations"] {
+        let Some(rows) = status.pointer_mut(path).and_then(Json::as_array_mut) else { continue };
         for row in rows {
             world::expand_create_row(row);
+            strip_fences(row);
+            if row["kind"] == "pose_batch" {
+                if let Some(writes) = row.get_mut("writes").and_then(Json::as_array_mut) {
+                    writes.iter_mut().for_each(strip_fences);
+                }
+            }
             if let Some(object) = row.as_object_mut() {
-                object.remove("_base_local_revision");
-                object.remove("_base_local_revisions");
-                object.remove("_result_local_revision");
                 object.insert("actor_origin".into(), actor_origin.clone());
             }
         }

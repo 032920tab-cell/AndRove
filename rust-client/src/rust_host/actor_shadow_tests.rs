@@ -502,6 +502,22 @@ fn actor_refresh_fires_received_property_changes_only_where_listened() {
 }
 
 #[test]
+fn status_strips_batch_revisions_without_changing_pose_payloads() {
+    let rows = json!([
+        {"kind":"bulk_move","_batch_results":{"p":8},"_base_local_revisions":{"p":4}},
+        {"kind":"pose_batch","writes":[{"id":"p","_base_local_revision":8,
+            "_result_local_revision":10,"fields":{"Position":{"$vector3":[1,2,3]}}}]}
+    ]);
+    let mut status = json!({"actor_id":"worker","mutations":rows,"world_effects":{"mutations":rows}});
+    strip_internal_fields(&mut status);
+    for path in ["/mutations", "/world_effects/mutations"] {
+        let public = status.pointer(path).unwrap();
+        assert_eq!(public[0], json!({"kind":"bulk_move","actor_origin":"worker"}));
+        assert_eq!(public[1]["writes"][0], json!({"id":"p","fields":{"Position":{"$vector3":[1,2,3]}}}));
+    }
+}
+
+#[test]
 fn status_strips_internal_fences_but_keeps_actor_origin() {
     let mut status = json!({"actor_id":"worker","mutations":[{
         "kind":"set","_base_local_revision":4,"_result_local_revision":5
