@@ -8372,6 +8372,49 @@ pub(crate) mod terrain_voxels {
     }
 
     impl EditPatches {
+        // When a new island is distant, combine two closer existing
+        // patches and reuse the freed slot. Compare axis gaps in u64 so
+        // opposite signed coordinates cannot overflow the distance.
+        fn compact(&mut self, cell: [i32; 3]) -> usize {
+            let gap = |a: [[i32; 3]; 2], b: [[i32; 3]; 2]| -> u64 {
+                (0..3).map(|i| {
+                    let left = a[0][i].max(b[0][i]);
+                    let right = a[1][i].min(b[1][i]);
+                    u64::from(left.abs_diff(right.min(left)))
+                }).sum()
+            };
+            let mut best = u64::MAX;
+            let mut pair = (0, self.len);
+            for i in 0..self.len {
+                let distance = gap(self.boxes[i], [cell; 2]);
+                if distance < best {
+                    best = distance;
+                    pair = (i, self.len);
+                }
+            }
+            // Each disconnected cell is at least two indices away.
+            if best > 2 {
+                'pairs: for i in 0..self.len {
+                    for j in i + 1..self.len {
+                        let distance = gap(self.boxes[i], self.boxes[j]);
+                        if distance < best {
+                            best = distance;
+                            pair = (i, j);
+                            if best <= 2 { break 'pairs; }
+                        }
+                    }
+                }
+            }
+            let (i, j) = pair;
+            if j == self.len { return i; }
+            for axis in 0..3 {
+                self.boxes[i][0][axis] = self.boxes[i][0][axis].min(self.boxes[j][0][axis]);
+                self.boxes[i][1][axis] = self.boxes[i][1][axis].max(self.boxes[j][1][axis]);
+            }
+            self.boxes[j] = [cell; 2];
+            j
+        }
+
         fn add(&mut self, cell: [i32; 3]) {
             let slot = self.boxes[..self.len].iter().position(|[lo, hi]| {
                 (0..3).all(|i| cell[i] >= lo[i].saturating_sub(1)
@@ -8382,7 +8425,8 @@ pub(crate) mod terrain_voxels {
                 self.len += 1;
                 return;
             }
-            let [lo, hi] = &mut self.boxes[slot.unwrap_or(0)];
+            let index = slot.unwrap_or_else(|| self.compact(cell));
+            let [lo, hi] = &mut self.boxes[index];
             for i in 0..3 {
                 lo[i] = lo[i].min(cell[i]);
                 hi[i] = hi[i].max(cell[i]);
@@ -8395,6 +8439,21 @@ pub(crate) mod terrain_voxels {
             for &bounds in &self.boxes[1..self.len] {
                 w.nodes.note_terrain_region(id, bounds);
             }
+        }
+    }
+
+    #[test]
+    fn terrain_edit_patch_compaction_preserves_every_changed_cell() {
+        let mut patches = EditPatches::default();
+        let cells = (0i32..512).map(|i| [
+            i.wrapping_mul(1_000_003), i.wrapping_mul(101_101_101), -i * 3,
+        ]).chain([[i32::MIN; 3], [i32::MAX; 3]]);
+        for cell in cells.clone() { patches.add(cell); }
+        assert_eq!(patches.len, 8);
+        for cell in cells {
+            assert!(patches.boxes.iter().any(|[lo, hi]| {
+                (0..3).all(|i| (lo[i]..=hi[i]).contains(&cell[i]))
+            }), "lost edit {cell:?}");
         }
     }
 

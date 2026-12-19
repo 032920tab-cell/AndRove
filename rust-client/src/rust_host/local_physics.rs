@@ -20189,6 +20189,43 @@ mod tests {
     }
 
     #[test]
+    fn scattered_voxel_writes_keep_wide_gaps_asleep_at_patch_limit() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            t=workspace.Terrain
+            r=Region3.new(Vector3.new(-128,20,0),Vector3.new(132,24,4))
+            function box(x)
+                t:FillBlock(CFrame.new(x,22,2),Vector3.one*4,Enum.Material.Rock)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,28,2)
+                p.AssemblyLinearVelocity=-Vector3.yAxis
+                return p
+            end
+            a,b,c=box(-126),box(2),box(130)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),3);
+        lua.load(r#"
+            local m,o=t:ReadVoxels(r,4)
+            for i=3,15,2 do
+                m[i][1][1]=Enum.Material.Rock
+                o[i][1][1]=1
+            end
+            for _,i in ipairs({1,65}) do
+                m[i][1][1]=Enum.Material.Air
+                o[i][1][1]=0
+            end
+            t:WriteVoxels(r,4,m,o)
+            workspace:StepPhysics(1/60,{})
+        "#).exec().unwrap();
+        assert_eq!(state.borrow().sleeping.len(),1);
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(a.Position.Y<25 and c.Position.Y<25 and math.abs(b.Position.Y-25)<.01)").exec().unwrap();
+    }
+
+    #[test]
     fn distant_voxel_writes_leave_terrain_sleepers_idle() {
         let (lua,ctx,sched) = setup_world(Vec::new());
         lua.load(r#"
