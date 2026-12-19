@@ -4078,6 +4078,7 @@ fn ladder_face_cuts(face: [[f64;3];3], origin: [f64;3], dir: [f64;3], reach: f64
 /// regular grid still samples curved surfaces and gaps inside mesh bounds.
 /// Also report whether a truss could intersect this scan. If the boundary
 /// budget runs out, unseen candidates can still include a truss.
+/// Return zero cuts when no eligible geometry can intersect the scan.
 pub(crate) fn ladder_cuts(
     ctx: &WorldRef, root: &str, query: &SensorFilter, origin: [f64; 3], dir: [f64; 3], reach: f64,
     moving: Option<(&SensorScene<'_>, usize)>, cuts: &mut [f64], mut n: usize,
@@ -4095,6 +4096,9 @@ pub(crate) fn ladder_cuts(
     let window = RayCache::select_window(&world, bounds, false);
     let cache = world.ray_cache.borrow();
     let mut nearby = false;
+    // Some collision group queries bypass the spatial window during casts.
+    // Keep their regular samples even if the window has no candidates.
+    let mut needs_samples = cf.blocks_fast_cull();
     let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3], displaced: bool| -> mlua::Result<bool> {
         if row.flags & PREP_POSE != 0 && (!bounds.overlaps_center_extents(pos, ext)
             || !crate::humanoid_motion::ladder_strip_overlaps(origin, dir, pos, ext))
@@ -4106,6 +4110,7 @@ pub(crate) fn ladder_cuts(
             || !filtered_in_world(&world, &row.id, class, &cf)? {
             return Ok(true);
         }
+        needs_samples = true;
         nearby |= class == "TrussPart";
         if row.part_class() == PartClass::TriangleMesh && moving_mesh(&world, &row.id) {
             let (pos,rot) = if displaced || row.flags & PREP_POSE != 0 {
@@ -4179,7 +4184,7 @@ pub(crate) fn ladder_cuts(
         }
         if !add(row, row.pos, row.rotation(), row.ext, false)? { return Ok((n, any_truss)); }
     }
-    Ok((n, nearby))
+    Ok((if needs_samples { n } else { 0 }, nearby))
 }
 
 /// Share the compiled filter and geometry budget across a sensor's full

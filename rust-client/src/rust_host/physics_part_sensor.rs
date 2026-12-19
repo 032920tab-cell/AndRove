@@ -682,6 +682,30 @@ mod checks {
     }
 
     #[test]
+    fn empty_ladder_skips_rays_until_a_truss_enters_range() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local root = Instance.new("Part",workspace)
+            root.Anchored,root.Position = true,Vector3.new(0,30,0)
+            sensor = Instance.new("ControllerPartSensor",root)
+            sensor.SensorMode = Enum.SensorMode.Ladder
+            sensor.LadderSearchOffset,sensor.SearchDistance,sensor.LadderSearchHeight = 2,5,5
+        "#).exec().unwrap();
+        LADDER_RAYS.with(|n| n.set(0));
+        lua.load("assert(sensor.SensedPart == nil)").exec().unwrap();
+        assert_eq!(LADDER_RAYS.with(|n| n.get()),0);
+        lua.load(r#"
+            truss = Instance.new("TrussPart",workspace)
+            truss.Anchored,truss.Size,truss.Position = true,Vector3.new(2,8,2),Vector3.new(0,30,-3)
+            assert(sensor.SensedPart == truss)
+            truss.Position = Vector3.new(10,30,-3)
+        "#).exec().unwrap();
+        LADDER_RAYS.with(|n| n.set(0));
+        lua.load("assert(sensor.SensedPart == nil)").exec().unwrap();
+        assert_eq!(LADDER_RAYS.with(|n| n.get()),0);
+    }
+
+    #[test]
     fn ladder_scan_stops_at_rungs_when_truss_is_out_of_reach() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"
