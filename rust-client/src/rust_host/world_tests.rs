@@ -1293,6 +1293,12 @@ fn audio_reused_endpoint_id_disconnects_when_replaced_by_a_folder() -> mlua::Res
     lua.load(r#"
         src, wire, changes = workspace.Source, workspace.Link, {}
         assert(wire.Connected)
+        oldSink = workspace.Sink.WiringChanged:Connect(function()
+            error("replacement folder received WiringChanged")
+        end)
+        oldWire = wire:GetPropertyChangedSignal("Connected"):Connect(function()
+            assert(wire:IsA("Wire"), "replacement folder received Connected")
+        end)
         src.WiringChanged:Connect(function(on,pin,w)
             assert(pin=="Output" and w==wire)
             table.insert(changes,tostring(on))
@@ -1303,9 +1309,17 @@ fn audio_reused_endpoint_id_disconnects_when_replaced_by_a_folder() -> mlua::Res
             "id":id,"name":"Replacement","class_name":class,"parent":"ws"}}]))?;
         assert_eq!(lua.load("return #src:GetConnectedWires('Output')").eval::<usize>()?,
             usize::from(seq==8),"after replacement {seq}");
+        let step = super::scheduler::step(&lua,&queue,Instant::now(),Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"replacement {seq}: {:?}",step.errors);
+        if seq == 7 {
+            lua.load(r#"
+                assert(not oldSink.Connected and oldWire.Connected)
+                replacement = workspace.Replacement.Changed:Connect(function() end)
+                assert(replacement.Connected)
+            "#).exec()?;
+        }
     }
-    let step = super::scheduler::step(&lua,&queue,Instant::now(),Duration::from_secs(1));
-    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load("assert(not replacement.Connected and not oldWire.Connected)").exec()?;
     lua.load("assert(table.concat(changes,',')=='false,true,false',table.concat(changes,','))").exec()
 }
 

@@ -3105,9 +3105,26 @@ pub fn apply_delta_with_lua(
     let mut destroyed_nodes = Vec::new();
     let collision = super::avatar_collision::prepare(lua,ctx,actions,starting_sequence);
     let mut adopted = Vec::new();
+    // ClassName is immutable. A create that changes it replaces the object,
+    // unlike a same-class refresh. Don't disturb listeners on rejected deltas.
+    let replaced = {
+        let world = ctx.borrow();
+        actions.iter().filter_map(|a| {
+            if a["kind"] != "create" || a["sequence"].as_u64()? <= starting_sequence {
+                return None;
+            }
+            let id = a["node"]["id"].as_str()?;
+            let old = world.nodes.live_class_name(id)?;
+            (old != a["node"]["class_name"].as_str()?
+                && super::signals::has_instance_signals(lua, ctx, id)).then_some(id)
+        }).collect::<std::collections::HashSet<_>>()
+    };
     ctx.borrow_mut()
         .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
+    for id in replaced {
+        super::signals::detach_replaced(lua, ctx, id)?;
+    }
     super::services::player_stream::received_settings(
         lua, ctx, delta, actions, starting_sequence, previous_player.as_deref(),
     );

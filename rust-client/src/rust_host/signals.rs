@@ -1157,11 +1157,22 @@ pub(super) fn disable_touches(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 /// Drop an instance's callbacks and wake parked Wait coroutines with an empty
 /// tuple so destroying a node cannot leave scheduler tasks parked forever.
 pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
+    detach_instance(lua, ctx, id, true)
+}
+
+/// A replacement owns the same lookup key, so it must remain open to new listeners.
+pub(super) fn detach_replaced(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
+    detach_instance(lua, ctx, id, false)
+}
+
+fn detach_instance(lua: &Lua, ctx: &WorldRef, id: &str, close: bool) -> Result<usize> {
     let hub = app_hub(lua)?;
     let world_id = world_key(ctx);
     let waiters = {
         let mut state = hub.borrow_mut();
-        state.record_closed_instance(ctx, id);
+        if close {
+            state.record_closed_instance(ctx, id);
+        }
         let mut waiters = Vec::new();
         let instance = ClosedKeyRef(world_id, id);
         if let Some(entry) = state.keyed_instances.remove(&instance) {
