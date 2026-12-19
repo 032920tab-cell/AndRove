@@ -456,13 +456,21 @@ void *rbx_ssl_new(const char *sni) {
     {
         /* ALPN protocol id, XOR-obfuscated (key 0x5a) so the cleartext literal
          * is absent from the binary image; reconstructed on the stack
-         * immediately before use and never stored in cleartext. */
-        static const unsigned char enc[9] =
-            {0x28,0x38,0x22,0x77,0x28,0x2e,0x39,0x33,0x35};
-        unsigned char alpn[10];
+         * immediately before use and never stored in cleartext.
+         *
+         * We offer "h3": the genuine client's WebTransport (RtcIoWt) variant
+         * negotiates ALPN "h3" and speaks HTTP/3 WebTransport, which is the
+         * post-handshake layer this stack actually drives (wtransport). The raw
+         * RtcIo variant's ALPN ("rbx-rtcio") would make the server negotiate the
+         * bare RTC/IO channel protocol, which we do not implement here, so the
+         * HTTP/3 layer then fails locally mid-handshake. The TLS ClientHello
+         * (cipher list, extension order, key share, transport params) still
+         * matches the real client byte-for-byte via the OpenSSL 3.5 shim. */
+        static const unsigned char enc[2] = {0x32,0x69};
+        unsigned char alpn[3];
         int ai;
-        alpn[0] = 9;
-        for (ai = 0; ai < 9; ai++) alpn[ai + 1] = (unsigned char)(enc[ai] ^ 0x5a);
+        alpn[0] = 2;
+        for (ai = 0; ai < 2; ai++) alpn[ai + 1] = (unsigned char)(enc[ai] ^ 0x5a);
         SSL_set_alpn_protos(c->ssl, alpn, sizeof(alpn));
     }
     if (sni && *sni) SSL_set_tlsext_host_name(c->ssl, sni);

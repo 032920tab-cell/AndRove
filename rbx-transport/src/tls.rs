@@ -594,6 +594,12 @@ impl crypto::ClientConfig for RbxClientConfig {
         write_tp_param(&mut tp, 0x07, &[0x81, 0xe8, 0x48, 0x00]); // max_stream_data_uni
         write_tp_param(&mut tp, 0x04, &[0x8d, 0x5a, 0x1f, 0x10]); // initial_max_data = 224002320
         write_tp_param(&mut tp, 0x09, &[0x44, 0x00]); // initial_max_streams_uni = 1024
+        // initial_max_streams_bidi: the raw RtcIo client sends 0 (its channel
+        // protocol opens no QUIC bidi streams), but the HTTP/3 WebTransport path
+        // we drive needs the peer able to open bidi streams or replication
+        // stalls once the session is accepted. Matches the per-bidi-stream data
+        // windows (0x05/0x06) already advertised. 1024, mirroring uni (0x09).
+        write_tp_param(&mut tp, 0x08, &[0x44, 0x00]); // initial_max_streams_bidi = 1024
         write_tp_param(&mut tp, 0x01, &[0x80, 0x00, 0x4e, 0x20]); // max_idle_timeout = 20000ms
         write_tp_param(&mut tp, 0x0e, &[0x08]); // active_connection_id_limit = 8
         write_tp_param(&mut tp, 0x20, &[0x80, 0x00, 0xff, 0xff]); // max_datagram_frame_size = 65535
@@ -693,10 +699,19 @@ mod tests {
         unsafe { rbx_pktkey_free(key) };
     }
 
-    // The whole point of stage 6: the ClientHello this shim emits must match a
-    // genuine Roblox 0.751 rbx-rtcio client byte for byte, except the two fields
-    // that MUST differ per connection (the 32-byte TLS random and the 32-byte
-    // x25519 key_share). Driven with the real client's captured transport params.
+    // The ClientHello this shim emits must match a genuine Roblox 0.751 client
+    // byte for byte, except (a) the two fields that MUST differ per connection
+    // (the 32-byte TLS random and the 32-byte x25519 key_share, plus the 3-byte
+    // ff02 clock seed), and (b) one deliberate protocol choice: we advertise
+    // ALPN "h3" rather than the raw client's "rbx-rtcio". That is the real
+    // client's WebTransport (RtcIoWt) variant — the post-handshake layer this
+    // stack actually drives is HTTP/3 WebTransport, and ALPN "rbx-rtcio" would
+    // make the server negotiate the bare RTC/IO channel protocol we do not
+    // implement, so the H3 layer then fails mid-handshake. Everything else —
+    // cipher list, extension order and contents, transport params — stays the
+    // genuine client's fingerprint. The captured vector below is the raw
+    // variant; we splice its ALPN to "h3" and compare against that, so the test
+    // still guards every other byte while documenting the one intentional delta.
     #[test]
     fn clienthello_matches_real_client() {
         let sni = std::ffi::CString::new("128.116.63.33").unwrap();
@@ -721,16 +736,50 @@ mod tests {
         unsafe { rbx_ssl_free(conn) };
 
         let real = hex("0100017303037938390e8e67d300793786a5bb39797144b7abb187b5deb0f8b8759a7edd014f0000041302130301000146ff0000089e18b350c7db2d10ff02003a9e18b350c7db2d10000000000000000001000100000000000000bff31800000000000000000000000000000000000000000000000000000000000039004b0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e200e010820048000ffff1108000000010000000100000012001000000d3132382e3131362e36332e3333000b000403000102000a00040002001d002300000010000c000a097262782d727463696f0016000000170000001400020102000d002a002809050906090404030503060308070808081a081b081c0809080a080b080408050806040105010601002b0003020304002d00020101003300260024001d0020358a9f8b9c4d06101fbca2791506affaa24939e98829d7e26775e3157794b67e");
-        assert_eq!(ch.len(), real.len(), "ClientHello length differs");
-        let (mut a, mut b) = (ch.clone(), real.clone());
+
+        // Splice the captured raw-variant ALPN ("rbx-rtcio") to our "h3" so the
+        // byte-for-byte comparison tolerates exactly that one deliberate delta.
+        // ALPN ext for a single proto P: 00 10 | len | listlen | plen | P.
+        //   raw: 00 10 00 0c 00 0a 09 "rbx-rtcio"  (ext payload 12 bytes)
+        //   h3 : 00 10 00 05 00 03 02 "h3"         (ext payload  5 bytes)  -> 7 bytes shorter
+        let mut expected = real.clone();
+        let raw_alpn: [u8; 7] = [0x00, 0x10, 0x00, 0x0c, 0x00, 0x0a, 0x09];
+        let h3_alpn: [u8; 9] = [0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 0x68, 0x33];
+        let pos = expected
+            .windows(raw_alpn.len())
+            .position(|w| w == raw_alpn)
+            .expect("raw ALPN extension present in captured ClientHello");
+        expected.splice(pos..pos + 16, h3_alpn.iter().copied()); // 16 = 7 header + 9 "rbx-rtcio"
+        // Fix the two length prefixes the splice shortened by 7 bytes:
+        // handshake-message length (3-byte BE at [1..4]) and the extensions
+        // block length (2-byte BE at [47..49] for this no-session-id, 2-cipher
+        // ClientHello). Guard the layout assumption before editing the offset.
+        assert_eq!(expected[38], 0x00, "captured ClientHello has no legacy session id");
+        let hlen = ((expected[1] as usize) << 16 | (expected[2] as usize) << 8 | expected[3] as usize) - 7;
+        expected[1] = (hlen >> 16) as u8;
+        expected[2] = (hlen >> 8) as u8;
+        expected[3] = hlen as u8;
+        let elen = ((expected[47] as usize) << 8 | expected[48] as usize) - 7;
+        expected[47] = (elen >> 8) as u8;
+        expected[48] = elen as u8;
+
+        // Our emitted ClientHello must now carry the h3 ALPN.
+        assert!(
+            ch.windows(h3_alpn.len()).any(|w| w == h3_alpn),
+            "emitted ClientHello must advertise ALPN h3 for the WebTransport path"
+        );
+        assert_eq!(ch.len(), expected.len(), "ClientHello length differs");
+        let (mut a, mut b) = (ch.clone(), expected.clone());
         for i in 6..38 {
             a[i] = 0;
             b[i] = 0;
         } // TLS random
-        for i in 343..375 {
+        // x25519 key_share is the final extension; mask its trailing 32-byte key.
+        let n = a.len();
+        for i in n - 32..n {
             a[i] = 0;
             b[i] = 0;
-        } // x25519 key_share
+        }
         // The ff02 (65282) extension carries a 3-byte time-derived seed at
         // payload offset 26 that is ephemeral per connection in the real client
         // too (RbxTransportPeerClockTlsSeed), so mask it like the other
@@ -742,7 +791,10 @@ mod tests {
                 b[i] = 0;
             }
         }
-        assert_eq!(a, b, "ClientHello differs outside the per-connection random fields");
+        assert_eq!(
+            a, b,
+            "ClientHello differs outside the per-connection fields and the deliberate h3 ALPN"
+        );
     }
 
     // RFC 9001 Appendix A.4 — Retry integrity tag known-answer.
