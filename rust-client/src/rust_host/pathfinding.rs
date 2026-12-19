@@ -187,9 +187,12 @@ impl AgentParameters {
             // Cache only a proven empty volume, never a negative search
             // caused by agent height, costs or clearance. The point probe
             // needs a solid directly under the feet, regardless of radius.
+            // Reuse the horizontal area already collected by NavWorld.
+            // Stay inside its edges to exclude tangencies outside the query.
+            let reach = (2. * self.radius + 1.).min(12.);
             let mut air = Bounds {
-                low: [x - 1., y - 12., z - 1.],
-                high: [x + 1., y + 12., z + 1.],
+                low: [x - reach, y - 12., z - reach],
+                high: [x + reach, y + 12., z + reach],
             };
             for solid in &nav.solids {
                 let b = solid.bounds;
@@ -197,7 +200,17 @@ impl AgentParameters {
                     || b.high[2] < air.low[2] - 1e-4 || b.low[2] > air.high[2] + 1e-4 {
                     continue;
                 }
-                if b.high[1] < y - MAX_STEP_UP {
+                // Clip around nearby walls and ledges without treating
+                // them as a landing directly under the current follower.
+                if b.high[0] < x - 1e-4 {
+                    air.low[0] = air.low[0].max(b.high[0] + 1e-4);
+                } else if b.low[0] > x + 1e-4 {
+                    air.high[0] = air.high[0].min(b.low[0] - 1e-4);
+                } else if b.high[2] < z - 1e-4 {
+                    air.low[2] = air.low[2].max(b.high[2] + 1e-4);
+                } else if b.low[2] > z + 1e-4 {
+                    air.high[2] = air.high[2].min(b.low[2] - 1e-4);
+                } else if b.high[1] < y - MAX_STEP_UP {
                     air.low[1] = air.low[1].max(b.high[1] + MAX_STEP_UP + 1e-4);
                 } else if b.low[1] > y + 0.08 {
                     air.high[1] = air.high[1].min(b.low[1] - 0.08 - 1e-4);
@@ -3597,6 +3610,25 @@ pub(crate) struct NavigationWaypoint {
     pub position: [f64; 3],
     pub action: &'static str,
     pub label: String,
+}
+
+#[test]
+fn landing_cache_clips_nearby_raised_platforms() -> mlua::Result<()> {
+    let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
+    lua.load(r#"
+        local p=Instance.new("Part",workspace)
+        p.Anchored=true
+        p.Size=Vector3.new(4,2,16)
+        p.Position=Vector3.new(4,15,0)
+    "#).exec()?;
+    let mut monitor = NavigationMonitor::default();
+    let params = AgentParameters::navigation_default();
+    let points = [NavigationWaypoint { position: [0.;3], action: "Walk", label: String::new() }];
+    assert!(!params.off_route(&ctx, &mut monitor, [0.,16.,0.], &points));
+    assert!(monitor.in_clear_air([-3.,16.,0.]));
+    assert!(!monitor.in_clear_air([4.,16.,0.]));
+    assert!(params.off_route(&ctx, &mut monitor, [4.,16.,0.], &points));
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]

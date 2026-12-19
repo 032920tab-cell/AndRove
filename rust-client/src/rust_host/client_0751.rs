@@ -2770,6 +2770,29 @@ mod tests {
     }
 
     #[test]
+    fn navigation_nearby_followers_reuse_proven_empty_space() {
+        let (lua, _, _) = crate::rust_host::pathfinding_tests::setup();
+        pathfinding::LANDING_PROBES.with(|count| count.set(0));
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local t = workspace.Terrain
+            t:FillBlock(CFrame.new(0,-2,0),Vector3.new(80,4,40),Enum.Material.Grass)
+            t:FillBlock(CFrame.new(0,10,12),Vector3.new(80,4,8),Enum.Material.Water)
+            for _,z in {0,2,-2,4,-4} do
+                local f=nav:CreatePathFollower({
+                    AgentRadius=z==0 and 2 or 1,
+                    AgentCanJump=z<0, AgentCanClimb=z>0
+                })
+                f:SetDestination(Vector3.new(30,0,z))
+                f:Update(Vector3.new(0,0,z))
+                f:Update(Vector3.new(0,16,z))
+                assert(f.Status.Name=="TraversingPath",f.Status.Name)
+            end
+        "#).exec().unwrap();
+        assert_eq!(pathfinding::LANDING_PROBES.with(|count| count.get()),1);
+    }
+
+    #[test]
     fn navigation_falling_crowd_shares_independent_landing_probes() {
         let (lua, _, _) = crate::rust_host::pathfinding_tests::setup();
         pathfinding::LANDING_PROBES.with(|count| count.set(0));
