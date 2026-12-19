@@ -2054,6 +2054,15 @@ fn stacked_walk_probes_only_evaluate_the_reachable_storey() {
     let params = AgentParameters::navigation_default();
     let nav = NavWorld::build(&ctx,&params,Bounds { low: [-20.;3], high: [20.,250.,20.] }).unwrap();
     assert_eq!(nav.layers_at(0.,0.,&params).len(),31);
+    let mut surfaces = Vec::new();
+    FLOOR_SPILLS.with(|count| count.set(0));
+    nav.standing_surfaces_at(0.,0.,0.,184.,&params,&mut surfaces);
+    assert_eq!(surfaces.len(),24);
+    assert_eq!(FLOOR_SPILLS.with(|count| count.get()),0);
+    nav.standing_surfaces_at(0.,0.,0.,240.,&params,&mut surfaces);
+    assert_eq!(surfaces.len(),31);
+    assert_eq!(surfaces.last().unwrap().0,240.);
+    assert_eq!(FLOOR_SPILLS.with(|count| count.get()),1);
     let a = [-1.,120.,0.];
     let b = [1.,120.,0.];
     FLOOR_CHECKS.with(|count| count.set(0));
@@ -2077,6 +2086,7 @@ fn stacked_walk_probes_only_evaluate_the_reachable_storey() {
 thread_local! {
     static FLOOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FLOOR_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FLOOR_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[test]
@@ -3153,9 +3163,22 @@ impl NavWorld {
 
     fn layers_between(&self, x: f64, z: f64, params: &AgentParameters,
         low: f64, high: f64) -> ColumnLayers {
-        let Some(bidx) = self.bucket_index(x, z) else {
-            return ColumnLayers::default();
-        };
+        let mut out = ColumnLayers::default();
+        self.visit_floor_tops::<true>(x, z, low, high, |y| {
+            if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
+                out.push(FloorLayer { y: y as f32, cost: cost as f32, label });
+            }
+        });
+        out
+    }
+
+    // Grid layers merge before filtering at f32 precision. Endpoint
+    // probes use exact f64 limits and merge only inside the window.
+    fn visit_floor_tops<const GRID: bool>(&self, x: f64, z: f64,
+        low: f64, high: f64, mut visit: impl FnMut(f64)) {
+        let Some(bidx) = self.bucket_index(x, z) else { return; };
+        let height = |y: f64| if GRID { f64::from(y as f32) } else { y };
+        let margin = if GRID { 0.4 } else { 0. };
         let mut candidate_ys = [0.0; 24];
         let mut cand_len = 0usize;
         let mut overflow = Vec::new();
@@ -3164,8 +3187,8 @@ impl NavWorld {
             // Keep the next 0.4 studs above the band: a higher top
             // suppresses its lower neighbor even if it isn't selectable.
             // Round after subtracting the margin to match FloorLayer.
-            if f64::from((obs.bounds.high[1] + 1e-4) as f32) < low
-                || f64::from((obs.bounds.low[1] - 0.4001) as f32) > high
+            if height(obs.bounds.high[1] + 1e-4) < low
+                || height(obs.bounds.low[1] - margin - 1e-4) > high
                 || x < obs.bounds.low[0] - 1e-4
                 || x > obs.bounds.high[0] + 1e-4
                 || z < obs.bounds.low[2] - 1e-4
@@ -3174,20 +3197,25 @@ impl NavWorld {
                 continue;
             }
             if let Some((_, y_top)) = obs.geom.vertical_span_at(x, z) {
-                if f64::from(y_top as f32) < low || f64::from((y_top - 0.4) as f32) > high {
+                if height(y_top) < low || height(y_top - margin) > high {
                     continue;
                 }
                 if cand_len < candidate_ys.len() {
                     candidate_ys[cand_len] = y_top;
                     cand_len += 1;
                 } else {
-                    if overflow.is_empty() { overflow.extend_from_slice(&candidate_ys); }
+                    if overflow.is_empty() {
+                        #[cfg(test)]
+                        FLOOR_SPILLS.with(|count| count.set(count.get()+1));
+                        overflow.reserve(candidate_ys.len() * 2);
+                        overflow.extend_from_slice(&candidate_ys);
+                    }
                     overflow.push(y_top);
                 }
             }
         }
         if cand_len == 0 {
-            return ColumnLayers::default();
+            return;
         }
         let candidate_ys = if overflow.is_empty() {
             &mut candidate_ys[..cand_len]
@@ -3198,7 +3226,6 @@ impl NavWorld {
         #[cfg(test)]
         FLOOR_CANDIDATES.with(|count| count.set(count.get()+cand_len));
         candidate_ys.sort_unstable_by(|a, b| a.total_cmp(b));
-        let mut out = ColumnLayers::default();
         // Deduplicate close surfaces (preferring the highest surface within 0.4 studs).
         let mut i = 0;
         while i < cand_len {
@@ -3207,17 +3234,9 @@ impl NavWorld {
                 i += 1;
                 y = candidate_ys[i];
             }
-            // Filter after merging close tops so a surface just outside
-            // the band cannot expose a buried one. Match FloorLayer precision.
-            let height = f64::from(y as f32);
-            if height >= low && height <= high {
-                if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
-                    out.push(FloorLayer { y: y as f32, cost: cost as f32, label });
-                }
-            }
+            if height(y) <= high { visit(y); }
             i += 1;
         }
-        out
     }
 
     /// Every surface an agent can stand on in the column at `(x, z)` with a
@@ -3249,34 +3268,7 @@ impl NavWorld {
         out: &mut Vec<(f64, f64, String)>,
     ) {
         out.clear();
-        let Some(bidx) = self.bucket_index(x, z) else {
-            return;
-        };
-        let mut tops: Vec<f64> = Vec::new();
-        for &obs_idx in &self.solid_buckets[bidx] {
-            let obs = &self.solids[obs_idx as usize];
-            if x < obs.bounds.low[0] - 1e-4
-                || x > obs.bounds.high[0] + 1e-4
-                || z < obs.bounds.low[2] - 1e-4
-                || z > obs.bounds.high[2] + 1e-4
-            {
-                continue;
-            }
-            if let Some((_, y_top)) = obs.geom.vertical_span_at(x, z) {
-                if y_top >= y_lo && y_top <= y_hi {
-                    tops.push(y_top);
-                }
-            }
-        }
-        tops.sort_unstable_by(|a, b| a.total_cmp(b));
-        let mut i = 0;
-        while i < tops.len() {
-            // Close surfaces merge into the highest of them, as in `layers_at`.
-            let mut y = tops[i];
-            while i + 1 < tops.len() && tops[i + 1] - y <= 0.4 {
-                i += 1;
-                y = tops[i];
-            }
+        self.visit_floor_tops::<false>(x, z, y_lo, y_hi, |y| {
             let standing = if radius_clear {
                 self.evaluate_standing(x, y, z, params)
             } else {
@@ -3285,8 +3277,7 @@ impl NavWorld {
             if let Some((cost, label)) = standing {
                 out.push((y, cost, label));
             }
-            i += 1;
-        }
+        });
     }
 
     // Identify the supporting storey before checking radius and costs.
