@@ -3123,7 +3123,14 @@ fn moving_support_load(
             }
             _ => {
                 let socket = physics_socket::Socket::read(ctx, id, class);
-                sweep(socket.has_stops(), &|a, b, later| {
+                // Test unwrapped travel: a fast swing can pass the stop
+                // and end inside the cone again before the next sample.
+                let (a,b) = if reversed { (&other,&frame) } else { (&frame,&other) };
+                let crosses = socket.swing_limits().is_some_and(|(_, max, _)| {
+                    cylinder::AngularImpact::planar_swing(socket, a, b, relative)
+                        .is_some_and(|(angle, rate)| angle + rate * dt >= max)
+                });
+                crosses || sweep(socket.has_stops(), &|a, b, later| {
                     socket.spin_load(a, b, relative) || (later && socket.wants_wake(a, b))
                 })
             }
@@ -5439,7 +5446,7 @@ fn run_simulation(
                             .motor(ctx, &spec.id, parts[0], parts[1], Some((&member_lookup, &assemblies)));
                     }
                 }
-                if may_substep || cylinder::AngularImpact::limits(&spec.kind).is_some() {
+                if may_substep || cylinder::AngularImpact::enabled(&spec.kind) {
                     for (side, ep) in [&spec.ep0, &spec.ep1].into_iter().enumerate() {
                         let ConstraintEndpoint::Static { velocity, angular, .. } = ep else { continue };
                         if *angular == [0.; 3] && *velocity == [0.; 3] { continue; }
@@ -5593,15 +5600,24 @@ fn run_simulation(
         // An isolated bearing can rotate its reference frame without
         // moving the pivot. Reject orbital motion, including a momentary
         // cancellation between translation and rotation.
-        // Only axial twist has a fixed reference axis. Compound swing
-        // and universal joints need their coupled angular projection.
-        if linear == [0.; 3] && cylinder::AngularImpact::limits(&mc.kind).is_some()
-            && matches!(pin, ConstraintEndpoint::Static { velocity, angular, world_rot, .. }
-                if *velocity == [0.; 3] && cross3(col0(world_rot), *angular) == [0.; 3])
+        // Only axial twist and planar swing have a fixed reference axis.
+        // Keep compound rotations on the coupled projection path.
+        if linear == [0.; 3] && cylinder::AngularImpact::enabled(&mc.kind)
+            && matches!(pin, ConstraintEndpoint::Static { velocity, .. } if *velocity == [0.; 3])
             && rod::passive_load(mc, &assemblies)
         {
-            spinning_pins.push((index, side));
-            return false;
+            let (_,a,_,w,..) = eval_endpoint(&mc.ep0, &assemblies);
+            let (_,b,_,z,..) = eval_endpoint(&mc.ep1, &assemblies);
+            let twist = cylinder::AngularImpact::limits(&mc.kind).is_some()
+                && matches!(pin, ConstraintEndpoint::Static { angular, world_rot, .. }
+                    if cross3(col0(world_rot), *angular) == [0.; 3]);
+            let swing = matches!(mc.kind, ConstraintKind::Socket(s) if s.swing_limits().is_some()
+                && cylinder::AngularImpact::planar_swing(s, &a, &b, sub3(z,w)).is_some()
+                && !non_zero_vec3(cross3(normalize3(sub3(z,w)),w)));
+            if twist || swing {
+                spinning_pins.push((index, side));
+                return false;
+            }
         }
         if pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok()
             || bouncing_rails.binary_search(&index).is_ok() {

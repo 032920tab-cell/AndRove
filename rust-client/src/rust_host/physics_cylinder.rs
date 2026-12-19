@@ -55,6 +55,15 @@ impl AngularImpact {
             || matches!(kind, ConstraintKind::Socket(s) if s.swing_limits().is_some())
     }
 
+    pub(super) fn planar_swing(socket: physics_socket::Socket, a: &Frame, b: &Frame,
+        relative: [f64; 3]) -> Option<(f64, f64)> {
+        let rate = len3(relative);
+        if rate <= 1e-10 { return None; }
+        let axis = scale3(relative, rate.recip());
+        let angle = Self::swing_angle(axis, a, b)?;
+        socket.planar(a, b, axis).then_some((angle, rate))
+    }
+
     fn swing_angle(axis: [f64; 3], a: &Frame, b: &Frame) -> Option<f64> {
         let (x, y) = (col0(a), col0(b));
         if dot3(axis, x).abs() > 1e-6 || dot3(axis, y).abs() > 1e-6 { return None; }

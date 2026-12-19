@@ -3350,6 +3350,62 @@ fn edge_hinge_rebounds_around_the_pin_with_tangential_velocity() {
 }
 
 #[test]
+fn rotating_socket_support_catches_planar_swing_before_wrap() {
+    for automatic in [false,true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            cases = {}
+            for _,kind in {"BallSocketConstraint","UniversalConstraint"} do
+                for _,reverse in {false,true} do
+                    for _,sign in {-1,1} do
+                        for _,travel in {10,24,360} do
+                            local limit = if travel==360 then 7 else 5
+                            local base = Instance.new("Part",workspace)
+                            base.Anchored,base.CanCollide = true,false
+                            base.Position = Vector3.new(0,50,#cases*10)
+                            local tip = Instance.new("Part",workspace)
+                            tip.CanCollide,tip.Position = false,base.Position
+                            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                            local c = Instance.new(kind,workspace)
+                            if kind == "UniversalConstraint" then
+                                b.CFrame = CFrame.Angles(math.pi/2,0,0)
+                                c.MaxAngle = limit
+                            else
+                                c.UpperAngle = limit
+                            end
+                            c.LimitsEnabled,c.Restitution = true,if travel==10 then .5 else 1
+                            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                            table.insert(cases,{base,tip,sign,travel,kind})
+                        end
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity = Vector3.yAxis*math.rad(t[3]*t[4]*60) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,sign,travel,kind = unpack(t)
+                -- A full turn with seven-degree stops leaves four
+                -- degrees of residual rotation after 26 reflections.
+                local angle = if travel==10 then 7.5 elseif travel==24 then 20 else 364
+                local speed = if travel==10 then 900 else 0
+                local expected = CFrame.Angles(0,math.rad(sign*angle),0).RightVector
+                assert((tip.CFrame.RightVector-expected).Magnitude<.001,kind.." travel "..travel.." "..tostring(tip.CFrame.RightVector))
+                assert(math.abs(math.deg(tip.AssemblyAngularVelocity.Y)-sign*speed)<.01,kind.." speed "..tip.AssemblyAngularVelocity.Y)
+                assert(base.CFrame.RightVector == Vector3.xAxis)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn socket_swing_keeps_residual_angle_through_multiple_cone_hits() {
     run(r#"
         p.Anchored=true
