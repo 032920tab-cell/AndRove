@@ -714,6 +714,7 @@ fn prepare_where<'a>(
                     continue;
                 }
                 let mut node = Cow::Borrowed(&action["node"]);
+                let mut motion_dates = None;
                 if streaming {
                     retired.remove(id);
                     let world = ctx.borrow();
@@ -724,6 +725,21 @@ fn prepare_where<'a>(
                         }
                     }
                     world::resolve_queued_aliases(&mut early, &action["node"], None);
+                    if !early.is_empty() && (early.contains_key("ReplicationPV")
+                        || node["properties"].get("ReplicationPV").is_some())
+                    {
+                        let mut dates = world::revisions_from_json(node.get("property_revisions"));
+                        for key in world::MOTION_FIELDS.into_iter().chain(["ReplicationPV"]) {
+                            if node["properties"].get(key).is_some() {
+                                if !dates.contains_key(key) {
+                                    dates.insert(key.into(), action["sequence"].as_u64().unwrap_or_default());
+                                }
+                            } else if let Some(&(sequence, _)) = early.get(key) {
+                                dates.insert(key.into(), sequence);
+                            }
+                        }
+                        motion_dates = Some(dates);
+                    }
                     // As in apply_delta, queued mass reports and their inputs
                     // keep their original dates. Only fill missing dates on
                     // the create packet itself, never on a later projection.
@@ -759,8 +775,23 @@ fn prepare_where<'a>(
                         }
                     }
                 }
-                created.insert(id, node);
                 state.remove(id);
+                // Resolve only the motion columns. The create record may also
+                // contain a large mesh or attribute map that can stay borrowed.
+                if let Some(pv) = node["properties"].get("ReplicationPV") {
+                    let dates = motion_dates.unwrap_or_else(|| world::revisions_from_json(node.get("property_revisions")));
+                    let seq = dates.get("ReplicationPV").copied().unwrap_or_default();
+                    if let Ok(mut row) = world::motion_row(pv.clone(), seq) {
+                        let values = state.entry(id.to_owned()).or_default();
+                        for key in world::MOTION_FIELDS {
+                            if node["properties"].get(key).is_some()
+                                && dates.get(key).copied().unwrap_or_default() >= seq { continue; }
+                            let Some(value) = row.remove(key) else { continue };
+                            remember_motion(values, key, value);
+                        }
+                    }
+                }
+                created.insert(id, node);
                 aliases.remove(id);
                 masses.remove(id);
             }
@@ -820,13 +851,7 @@ fn prepare_where<'a>(
                 for key in world::MOTION_FIELDS {
                     if fields.contains_key(key) { continue; }
                     let Some(value) = row.remove(key) else { continue };
-                    if key == "CFrame" {
-                        for alias in ["Position", "Orientation", "Rotation"] {
-                            let derived = super::movement::part_alias_from_frame(&value, alias).ok();
-                            values.insert(alias.into(), derived.map(Cow::Owned));
-                        }
-                    }
-                    values.insert(key.into(), Some(Cow::Owned(value)));
+                    remember_motion(values, key, value);
                 }
             }
         }
@@ -1076,6 +1101,16 @@ fn prepare_where<'a>(
         }
     }
     receipt
+}
+
+fn remember_motion(values: &mut HashMap<String, Option<Cow<'_, Json>>>, key: &str, value: Json) {
+    if key == "CFrame" {
+        for alias in ["Position", "Orientation", "Rotation"] {
+            let derived = super::movement::part_alias_from_frame(&value, alias).ok();
+            values.insert(alias.into(), derived.map(Cow::Owned));
+        }
+    }
+    values.insert(key.into(), Some(Cow::Owned(value)));
 }
 
 #[cfg(test)]
@@ -1518,6 +1553,40 @@ mod tests {
         let keys = |i| receipt.0[&i].iter().map(|c| c.key.as_str()).collect::<Vec<_>>();
         assert_eq!(keys(4), ["CFrame","Position"]);
         assert_eq!(keys(5), ["C0"]);
+    }
+
+    #[test]
+    fn creation_motion_matches_world_across_receipt_splits() {
+        let frame = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+        let mut pv = frame(8);
+        pv["$cframe"]["decoded_velocities"] = json!([[7,0,0],[0,2,0]]);
+        let explicit = json!({"CFrame":frame(4),"AssemblyLinearVelocity":{"$vector3":[5,0,0]}});
+        let packed = json!({"ReplicationPV":pv});
+        for (early, props, x, speed) in [
+            (packed.clone(), json!({}), 8, 7),
+            (packed.clone(), explicit.clone(), 4, 5),
+            (explicit.clone(), packed.clone(), 8, 7),
+            (json!({}), packed.clone(), 8, 7),
+        ] {
+            let actions = [
+                json!({"kind":"set","sequence":1,"id":"p","fields":early}),
+                json!({"kind":"create","sequence":2,"node":{"id":"p","class_name":"Part","properties":props}}),
+                json!({"kind":"set","sequence":3,"id":"p","fields":{"CFrame":frame(x),
+                    "AssemblyLinearVelocity":{"$vector3":[speed,0,0]},"RotVelocity":{"$vector3":[0,2,0]}}}),
+                json!({"kind":"set","sequence":4,"id":"p","fields":{"CFrame":frame(12),"RotVelocity":{"$vector3":[0,3,0]}}}),
+            ];
+            for split in (0..=2).rev() {
+                let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}),None).unwrap();
+                w.tolerate_unknown_sets = true;
+                if split > 0 {
+                    w.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&actions[..split]}),None).unwrap();
+                }
+                let ctx = Rc::new(RefCell::new(w));
+                let receipt = prepare(&Lua::new(), &ctx, &actions, Some(split as u64));
+                assert_eq!(receipt.rows(),1,"{early} {props} split={split}: {:?}",receipt.0.keys());
+                assert_eq!(receipt.0[&3].iter().map(|c| c.key.as_str()).collect::<Vec<_>>(),["CFrame","Position","RotVelocity"]);
+            }
+        }
     }
 
     #[test]
