@@ -3272,6 +3272,52 @@ fn rail_reversal_sweeps_velocity_driven_crossings() {
 }
 
 #[test]
+fn rail_reversal_excludes_position_drives_beyond_stop() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        for _,mode in {"AlignPosition","BodyPosition","reaction"} do
+            local target,att=body(1.5)
+            target.Size,target.CanCollide=Vector3.one*.25,true
+            target.Position=v(1.5,51.5,0)
+            local other,ref=body(1.5)
+            other.Size=target.Size
+            other.Position=target.Position-v(0,120,0)
+            local drive=Instance.new(if mode=="reaction" then "AlignPosition" else mode,target)
+            drive.Position=target.Position-v(0,120,0)
+            if mode=="reaction" then
+                drive.Attachment0,drive.Attachment1=ref,att
+                drive.ReactionForceEnabled=true
+                drive.MaxVelocity=240
+                drive.MaxForce=1e6
+            elseif mode=="AlignPosition" then
+                drive.Attachment0=att
+                drive.Mode=Enum.PositionAlignmentMode.OneAttachment
+                drive.MaxVelocity=120
+                drive.MaxForce=1e6
+            else
+                drive.MaxForce=v(0,1e6,0)
+                drive.P,drive.D=10000,10000
+            end
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            q.AssemblyAngularVelocity=Vector3.zero
+            step()
+            assert(target.Position.Y<49.6,mode.." did not cross rail")
+            assert(math.abs(target.Position.X-1.5)<.001,mode.." phantom hit "..target.Position.X)
+            near(q.Position,p.Position,mode.." rebound travel")
+            other:Destroy()
+            target:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn rail_turnaround_hits_a_body_accelerating_into_the_sweep() {
     run(r#"
         p.Anchored=true

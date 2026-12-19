@@ -456,6 +456,22 @@ pub(super) fn force_travel(bodies: &[SimulatedAssembly], dt: f64) -> Vec<Aabb3> 
     let zero = Aabb3 { min: [0.;3], max: [0.;3] };
     for (i,body) in bodies.iter().enumerate() {
         for mover in &body.movers {
+            // Sample the solver without applying impulses or updating servo telemetry.
+            if let MoverSpec::BodyPosition(servo) = mover {
+                if servo.powered() {
+                    let impulse = servo.project(body, dt, [0.; 3], 1.);
+                    if travel.is_empty() { travel.resize(bodies.len(), zero); }
+                    travel[i] = travel[i].swept(scale3(impulse, dt / body.mass));
+                }
+                continue;
+            }
+            if let MoverSpec::AlignPosition(drive) = mover {
+                if let Some(push) = drive.impulse(bodies, i, dt) {
+                    if travel.is_empty() { travel.resize(bodies.len(), zero); }
+                    push.sweep_travel(bodies, dt, &mut travel);
+                }
+                continue;
+            }
             if let MoverSpec::LinearVelocity(drive) = mover {
                 if travel.is_empty() { travel.resize(bodies.len(),zero); }
                 drive.sweep_travel(i,bodies,dt,&mut travel);
