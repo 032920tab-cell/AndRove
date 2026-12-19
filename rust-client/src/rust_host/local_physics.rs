@@ -5859,10 +5859,19 @@ fn run_simulation(
     // free bodies. Extra impact times subdivide their drift, not the
     // gravity kick. Bodies near a contact still need every force sample.
     let gravity_h = dt / gravity_steps as f64;
-    let extra_steps = substeps > gravity_steps && gravity != 0. && atmosphere.is_none();
+    let extra_steps = substeps > gravity_steps && gravity != 0.;
     if extra_steps {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
         for i in 0..assemblies.len() {
+            if atmosphere.is_some() {
+                // An enabled welded member can drive the entire assembly.
+                // Cache the opt-out for Air::apply on every refined step.
+                if assemblies[i].parts().any(|part|
+                    read_bool(ctx,part.id,"EnableFluidForces") != Some(false)) {
+                    continue;
+                }
+                assemblies[i].air_disabled = true;
+            }
             let body = &assemblies[i];
             if body.joint_count != 0 || !body.movers.is_empty() || body.controller_driven
                 || body.humanoid_id.is_some() || body.walk.is_some() || body.grounded
