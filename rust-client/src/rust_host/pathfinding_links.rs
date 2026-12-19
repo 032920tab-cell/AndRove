@@ -133,6 +133,10 @@ pub(super) fn coincident(a: [f64; 3], b: [f64; 3]) -> bool {
 }
 
 impl Link {
+    pub(super) fn costs_more_than(&self, walk_rate: f64) -> bool {
+        self.cost > walk_rate as f32
+    }
+
     pub fn still_connects(&self, src: &ComputedWaypoint, dst: &ComputedWaypoint) -> bool {
         let connects = |i: usize| {
             coincident(src.position, self.stops[i].pos)

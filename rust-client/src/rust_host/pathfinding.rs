@@ -2238,6 +2238,33 @@ fn snap_ring(ring: i32) -> impl Iterator<Item = (i32, i32)> {
 }
 
 #[test]
+fn flat_route_compares_link_fares_to_the_actual_floor_rate() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,Vector3.new(128,2,32),Vector3.new(0,-1,0)
+        floor.Material=Enum.Material.Mud
+        local function stop(x)
+            local a=Instance.new("Attachment",floor)
+            a.Position=Vector3.new(x,1,0)
+            return a
+        end
+        local link=Instance.new("PathfindingLink",workspace)
+        link.Attachment0,link.Attachment1,link.Label=stop(-40),stop(40),"Shuttle"
+    "#).exec().unwrap();
+    let mut params=AgentParameters::default();
+    params.costs.insert("Mud".into(),3.);
+    for (fare, direct) in [(4.,true),(2.,false)] {
+        params.costs.insert("Shuttle".into(),fare);
+        ROUTE_EXPANSIONS.with(|n| n.set(0));
+        let (status, points) = navigation_compute(&ctx,&params,[-48.,0.,0.],[48.,0.,0.]);
+        assert_eq!(status,"Success");
+        assert_eq!(points.iter().any(|p| p.action=="Custom" && p.label=="Shuttle"),!direct);
+        assert_eq!(ROUTE_EXPANSIONS.with(|n| n.get())==0,direct,"fare {fare}");
+    }
+}
+
+#[test]
 fn flat_walk_skips_remote_exclusions_but_keeps_discounted_detours() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -4278,9 +4305,10 @@ fn run_compute(
         );
     }
 
-    // Keep raw routes and alternate traversal choices on A*.
+    // A link with a strictly higher rate cannot beat a straight walk
+    // when no surface or zone discounts the trip. Preserve ties on A*.
     if smooth && start_column.is_none() && finish_column.is_none()
-        && nav.links.is_empty()
+        && nav.links.iter().all(|link| link.costs_more_than(start_cost))
         && start_snapped[1] == finish_snapped[1]
         && start_cost == finish_cost && start_label == finish_label
         && params.covered_edge(start_snapped, finish_snapped)
