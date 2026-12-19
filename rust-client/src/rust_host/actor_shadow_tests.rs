@@ -145,6 +145,32 @@ fn queued_move_to_rechecks_obstacle_lift_without_rejecting_unrelated_motion() {
 }
 
 #[test]
+fn queued_primary_moves_recheck_the_anchor_but_translation_does_not_depend_on_it() {
+    for (command, change, stale, expected) in [
+        ("m:SetPrimaryPartCFrame(CFrame.new(10,0,0))", true, true, -2),
+        ("m:SetPrimaryPartCFrame(CFrame.new(10,0,0))", false, false, 10),
+        ("m:TranslateBy(Vector3.new(10,0,0))", true, false, 8),
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        lua.load("workspace.Mover.PrimaryPart=workspace.Mover.A").exec().unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.load(format!("local m=workspace.Mover; {command}")).exec().unwrap();
+        if change {
+            let id = |name: &str| root.borrow().nodes.values().find(|n| n.name == name).unwrap().id.clone();
+            world::set_engine_property(&root, &id("Mover"), "PrimaryPart", json!({"$ref": id("B")}), None).unwrap();
+            lua.load("assert(workspace.Mover.PrimaryPart==workspace.Mover.B)").exec().unwrap();
+        }
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.conflicts.len(), usize::from(stale), "{command}");
+        lua.load(format!(r#"
+            local m=workspace.Mover
+            assert(m.A.Position.X=={expected} and m.B.Position.X=={expected}+4)
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn queued_pivots_check_the_effective_source_but_not_unrelated_offsets() {
     for (receiver, edited, stale) in [
         ("workspace.Mover", "A", true),

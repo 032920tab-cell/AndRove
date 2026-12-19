@@ -687,7 +687,7 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     place(ctx, id, &ids, &root, position, &mut next)?;
     // Prepare before committing any pose, including queue capacity validation.
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_model_pose(ctx, writes(&next), false, id, false, digest, Some(position))?;
+    let changes = world::apply_model_pose(ctx, writes(&next), id, digest, world::ModelMove::MoveTo(position))?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }

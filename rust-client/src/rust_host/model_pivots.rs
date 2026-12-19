@@ -760,23 +760,28 @@ fn actor_pose_digest(ctx: &WorldRef, records: &[Record], source: Option<Frame>) 
 }
 
 pub(crate) fn move_members_match(
-    ctx: &WorldRef, root: &str, legacy: bool, writes: &[world::PoseWrite], digest: &str,
-    destination: Option<&Json>,
+    ctx: &WorldRef, root: &str, operation: world::ModelMove, writes: &[world::PoseWrite], digest: &str,
 ) -> bool {
+    use world::ModelMove;
     let Ok(ids) = descendants(ctx, root) else { return false };
+    if let ModelMove::Primary(ref anchor) = operation {
+        if !ids.contains(anchor) || !matches!(primary(ctx, root), Ok(Some(id)) if &id == anchor) {
+            return false;
+        }
+    }
+    let legacy = matches!(operation, ModelMove::Primary(_) | ModelMove::Translate);
     let Ok(mut current) = records(ctx, &ids, legacy) else { return false };
     if current.len() != writes.len() { return false; }
-    let source = if !legacy && destination.is_none() {
+    let source = if matches!(operation, ModelMove::Pivot) {
         let Ok(frame) = pivot(ctx, root, Some(&ids)) else { return false };
         Some(frame)
     } else {
         None
     };
     if pose_digest(&current, source) != digest { return false; }
-    if let Some(destination) = destination {
+    if let ModelMove::MoveTo(position) = operation {
         // MoveTo also depends on obstacles outside the model. Recompute
         // placement without publishing any fields or movement intents.
-        let Ok(position) = serde_json::from_value::<[f64; 3]>(destination.clone()) else { return false };
         let Ok(Some(anchor)) = move_to::move_root(ctx, root, &ids) else { return false };
         if move_to::place(ctx, root, &ids, &anchor, position, &mut current).is_err() {
             return false;
@@ -1055,7 +1060,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         }
     }
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_model_pose(ctx, writes(&next), true, id, false, digest, None)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), id, digest, world::ModelMove::Pivot)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
@@ -1121,7 +1126,8 @@ fn legacy_move(
     } else {
         None
     };
-    let changes = world::apply_model_pose(ctx, writes(&next), false, id, true, digest, None)?;
+    let operation = exact.map_or(world::ModelMove::Translate, world::ModelMove::Primary);
+    let changes = world::apply_model_pose(ctx, writes(&next), id, digest, operation)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }

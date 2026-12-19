@@ -368,12 +368,12 @@ pub(crate) fn merge_actor_journal_traced(
                 }
                 if let Some(root) = row.get("move_root") {
                     let id = root.as_str().ok_or_else(|| error("Actor move needs a root ID"))?;
-                    let legacy = row.get("legacy").and_then(Json::as_bool)
-                        .ok_or_else(|| error("Actor move needs a traversal mode"))?;
+                    let operation = <world::ModelMove as serde::Deserialize>::deserialize(&row["operation"])
+                        .map_err(|_| error("Actor move needs a valid operation"))?;
                     let digest = row.get("pose_digest").and_then(Json::as_str)
                         .ok_or_else(|| error("Actor move needs its original pose digest"))?;
                     conflict = conflict || !super::movement::move_members_match(
-                        root_world, id, legacy, &writes, digest, row.get("move_to"),
+                        root_world, id, operation, &writes, digest,
                     );
                 }
                 if conflict {
