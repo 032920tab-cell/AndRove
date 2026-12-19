@@ -935,17 +935,20 @@ impl Drive {
         let inverse = transpose_mat(rot);
         let [x, y, z] = mul_mat_vec(&inverse, self.facing);
         let [ux, uy, _] = mul_mat_vec(&inverse, self.up);
-        let yaw = if x.hypot(z) > 1e-9 {
+        // At a pole, float32 CFrame roundoff can flip the sign of the
+        // projected axis and request a half turn instead of no rotation.
+        let horizontal = x.hypot(z);
+        let yaw = if horizontal > f32::EPSILON as f64 {
             (-x).atan2(-z)
         } else {
             0.
         };
-        let roll = if ux.hypot(uy) > 1e-9 {
+        let roll = if ux.hypot(uy) > f32::EPSILON as f64 {
             (-ux).atan2(uy)
         } else {
             0.
         };
-        let angles = [y.atan2(x.hypot(z)), yaw, roll];
+        let angles = [y.atan2(horizontal), yaw, roll];
         let local: V = std::array::from_fn(|i| (angles[i] / h).clamp(-rates[i], rates[i]));
         let change = sub3(mul_mat_vec(rot, local), b.ang_vel);
         let impulse = mul_mat_vec(&inverse, b.momentum(change));
@@ -1146,6 +1149,51 @@ mod checks {
             assert(p.AssemblyLinearVelocity.Magnitude<.001)
             m.ActiveController=nil
             assert(not swim.Active)
+        "#)
+    }
+
+    #[test]
+    fn manager_swim_vertical_start_can_pitch_forward_without_yaw() {
+        run(r#"
+            workspace.Gravity=0
+            local swim=Instance.new("SwimController",m)
+            m.ActiveController=swim
+            m.MovingDirection=Vector3.zero
+            m.BaseTurnSpeed=4
+            swim.PitchSpeedFactor=1
+            swim.PitchMaxTorque=10000
+            for _, sign in {-1,1} do
+                p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(sign*math.pi/2,0,0)
+                p.AssemblyAngularVelocity=Vector3.zero
+                m.FacingDirection=-Vector3.zAxis
+                workspace:StepPhysics(1/240)
+                local omega=p.AssemblyAngularVelocity
+                assert((omega+Vector3.xAxis*sign*4).Magnitude<.001,tostring(omega))
+            end
+        "#)
+    }
+
+    #[test]
+    fn manager_swim_vertical_heading_preserves_roll_and_responds_to_tilt() {
+        run(r#"
+            workspace.Gravity=0
+            local swim=Instance.new("SwimController",m)
+            m.ActiveController=swim
+            m.MovingDirection=Vector3.zero
+            m.BaseTurnSpeed=4
+            swim.RollSpeedFactor=1
+            swim.RollMaxTorque=10000
+            for _, sign in {-1,1} do
+                p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(sign*math.pi/2,0,0)
+                p.AssemblyAngularVelocity=Vector3.zero
+                m.FacingDirection=Vector3.yAxis*sign
+                workspace:StepPhysics(1/240)
+                assert(p.AssemblyAngularVelocity.Magnitude<.001,tostring(p.AssemblyAngularVelocity))
+                m.UpDirection=Vector3.yAxis+Vector3.xAxis*.0001
+                workspace:StepPhysics(1/240)
+                assert(p.CFrame.UpVector.X>.01,tostring(p.CFrame.UpVector))
+                m.UpDirection=Vector3.yAxis
+            end
         "#)
     }
 
