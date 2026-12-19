@@ -88,6 +88,7 @@ pub(super) struct StepInput {
 struct Predicted {
     consumed_jump: Option<u64>,
     motion_state: u8,
+    real_support: bool,
     grip: Option<[f64; 2]>,
     sliding: bool,
     reactions: Option<Box<[crate::rust_host::frame_phases::local_physics::ReactionState]>>,
@@ -516,6 +517,7 @@ impl Rewind {
         Predicted {
             consumed_jump: self.consumed_jump,
             motion_state: simulator.motion.state,
+            real_support: simulator.motion.floor.is_some_and(|f| f.collider != u32::MAX),
             grip: simulator.motion.grip,
             sliding: simulator.motion.sliding,
             step, body: simulator.state, rotation: simulator.rotation,
@@ -995,6 +997,19 @@ impl Rewind {
         match self.floor {
             // Settling on the floor: put it on the floor's top.
             Some((top, _)) if settled => pose.center[1] = top + simulator.state.half_size[1],
+            // A delayed ground pose can describe the last supported step
+            // before a platform disappeared. It confirms that step, not a
+            // substitute floor for the subsequent fall. Leave fresh poses,
+            // unmapped floors, jumps and teleports on the normal path.
+            _ if grounded && !confirmed_teleport && error <= SMOOTH_LIMIT
+                && self.history[index].real_support
+                && self.history.get(index + 1).is_some_and(|next|
+                    !next.body.grounded && next.motion_state == crate::humanoid_motion::FREEFALL)
+                && (pose.center[1] - self.history[index].body.center[1]).abs() < FLOOR_SNAP => {
+                self.floor = None;
+                self.mapped_floor = false;
+                self.fallback_scene = Default::default();
+            }
             _ if grounded => {
                 self.remember_floor(simulator, &pose);
             }

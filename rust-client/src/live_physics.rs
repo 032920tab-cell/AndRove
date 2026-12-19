@@ -8658,6 +8658,33 @@ mod tests {
     }
 
     #[test]
+    fn delayed_ground_correction_does_not_recreate_removed_belt() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces.push(Aabb::new([0.52,-1.,-10.],[0.75,10.,10.]).unwrap());
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[12.,0.,7.], spin:[0.;3], center:[0.;3],
+        })]));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+        let mut pose = server_pose(102,sim.state.center,0.);
+        pose.center[2] += 1.;
+        pose.velocity = sim.state.velocity;
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,106,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        assert!(!expected.grounded);
+        rewind.advance(&mut sim,106,Some(pose),0.,|_,_|{}).unwrap();
+        assert!(!sim.state.grounded, "{:?}",sim.state);
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert!((sim.state.center[2]-expected.center[2]-1.).abs() < 1e-6);
+    }
+
+    #[test]
     fn disappearing_belt_keeps_only_unblocked_transport_after_grounded_wall_hit() {
         let mut body = snapshot();
         body.body.center = [0.,0.5,0.];
