@@ -1980,14 +1980,21 @@ impl FixedGeometry {
         part: &PosedPrimitive, source: Option<&Self>, end: V3,
         post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
     ) -> Option<f64> {
-        let closed = [source, target].into_iter().flatten().any(Self::closed_shell);
+        // A visit spans the interior of welded shells as well as ordinary
+        // solids. Only change the sweep's posed copies, not the scene cache.
+        let closed = [source, target].into_iter().flatten().any(|m|
+            matches!(&m.0.geometry, Geometry::Mesh(mesh) if mesh.closed || mesh.welded_shell));
         let first = intervals.len();
         let delta = sub3(end,part.position);
         let length = length3(delta);
         if length < 1e-9 { return None; }
         let direction = scale3(delta,length.recip());
         let body = |pose: &PosedPrimitive, mesh: Option<&Self>| {
-            mesh.map_or_else(|| Self::source(pose), |m| m.at_pose(pose).0)
+            mesh.map_or_else(|| Self::source(pose), |m| {
+                let mut body = m.at_pose(pose).0;
+                body.use_welded_volume();
+                body
+            })
         };
         let a = body(part,source);
         let b = body(&PosedPrimitive { position:end, ..*part },source);

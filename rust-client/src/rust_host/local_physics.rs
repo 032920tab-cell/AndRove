@@ -19319,6 +19319,40 @@ mod tests {
     }
 
     #[test]
+    fn sensor_crossing_a_baked_seam_is_one_visit() {
+        for (fixed,spacing) in [(true,1.),(false,1.),(true,1.5),(false,1.5)] {
+            let (lua,_ctx,sched)=setup_world(Vec::new());
+            lua.globals().set("fixed",fixed).unwrap();
+            lua.globals().set("spacing",spacing).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local model=Instance.new("Model")
+                for _,x in {-spacing/2,spacing/2} do
+                    local block=Instance.new("Part",model)
+                    block.Size=Vector3.one
+                    block.Position=Vector3.new(x,40,0)
+                end
+                local gate=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                gate.Anchored,gate.CanCollide,gate.CanTouch=fixed,false,true
+                gate.Parent=workspace
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*.1
+                p.Position=Vector3.new(-2,40,0)
+                seen=""
+                p.Touched:Connect(function(o) if o==gate then seen..="+" end end)
+                p.TouchEnded:Connect(function(o) if o==gate then seen..="-" end end)
+                p.AssemblyLinearVelocity=Vector3.xAxis*1000
+                workspace:StepPhysics(.004,{p})
+                assert(#p:GetTouchingParts()==0)
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            let expected=if spacing==1. {"+-"} else {"+-+-"};
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"fixed={fixed} spacing={spacing}");
+        }
+    }
+
+    #[test]
     fn sensor_reopens_existing_touch_after_crossing_gap() {
         let (lua,_ctx,sched)=setup_world(vec![json!({
             "id":"gate","class_name":"UnionOperation","name":"Gate","parent":"ws",
