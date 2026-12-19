@@ -656,14 +656,15 @@ impl LivePhysicsSimulator {
 
     fn immersion(&mut self, position: [f64; 3], half: [f64; 3]) -> f64 {
         let pool = self.replay_pool.as_ref().unwrap_or(&self.surfaces.water).as_ref();
-        let snapshot = pool.map_or(0., |pool| pool.water_fraction(position, half, &mut self.scratch));
+        let (snapshot, wet_mesh) = pool.map_or((0., false),
+            |pool| pool.water_fraction(position, half, &mut self.scratch));
         if snapshot >= 1. { return snapshot; }
         let lo = [0,1,2].map(|i| position[i] - half[i]);
         let hi = [0,1,2].map(|i| position[i] + half[i]);
         // The initial snapshot query already found every tank that can
         // overlap a streamed slab. Reuse short lists without re-querying
         // the spatial index or visiting the same tank thousands of times.
-        let tanks = pool.filter(|p| p.pools.is_empty() && self.scratch.len() <= 8);
+        let tanks = pool.filter(|_| !wet_mesh && self.scratch.len() <= 8);
         let mut cached = [([0.;3], [0.;3]); 8];
         let count = if let Some(p) = tanks {
             for (entry, &index) in cached.iter_mut().zip(&self.scratch) {
@@ -693,7 +694,7 @@ impl LivePhysicsSimulator {
                 return uncovered.max(0.);
             }
             let center = [0,1,2].map(|i| lower[i]+span[i]);
-            let overlap = pool.map_or(0., |p| p.water_fraction(center, span, &mut self.scratch));
+            let overlap = pool.map_or(0., |p| p.water_fraction(center, span, &mut self.scratch).0);
             fraction * (1. - overlap)
         };
         if let Some(window) = &self.replay_water {
@@ -719,7 +720,7 @@ impl LivePhysicsSimulator {
         let streamed = sample(position, half.map(|v| 2.*v));
         if snapshot == 0. || streamed == 0. || streamed >= 1. { return snapshot.max(streamed); }
         if count == 0 {
-            let Some(p) = pool.filter(|p| p.pools.is_empty()) else { return snapshot.max(streamed) };
+            let Some(p) = pool.filter(|_| !wet_mesh) else { return snapshot.max(streamed) };
             // Per-slab queries reuse scratch, so recover the original tank
             // list. Integrate each disjoint tank against just its own cells
             // with one shared budget, not one whole-grid scan per tank.
@@ -10296,7 +10297,16 @@ mod tests {
                 Collider::from_aabb(Aabb::new([x(i),0.,0.],[x(i+1),256.,1280.]).unwrap()).unwrap()
             }).collect();
             let mut scene = CollisionWorld::default();
-            scene.water = Some(Arc::new(CollisionWorld::new(tanks)));
+            let mut water = CollisionWorld::new(tanks);
+            if sections == 16 || edge == 64. {
+                use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water::PoolMesh};
+                let data = serde_json::json!({"kind":"triangle_mesh","material":2048,
+                    "vertices":[[500,0,0],[508,0,0],[508,8,0],[500,0,8],[508,0,8],[508,8,8]],
+                    "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]});
+                let shell = received_water_shell(&data, None).unwrap();
+                water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+            }
+            scene.water = Some(Arc::new(water));
             sim.set_surfaces(Arc::new(scene));
             let expected = (256. + edge + (256. - edge)*128./255.) / 512.;
             for z in [128.,640.] {
