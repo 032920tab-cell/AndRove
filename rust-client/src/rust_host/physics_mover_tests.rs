@@ -10988,6 +10988,62 @@ fn torsion_spring_caps_opposite_torques_without_pinning_positions() {
 }
 
 #[test]
+fn torsion_stops_preserve_residual_swing_without_pinning_offset_attachments() {
+    for automatic in [false,true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            cases = {}
+            for _,reverse in {false,true} do
+                for _,driveBase in {false,true} do
+                    for _,sign in {-1,1} do
+                        for _,travel in {10,24,360} do
+                            local base = Instance.new("Part",workspace)
+                            base.Anchored,base.CanCollide = true,false
+                            base.Position = Vector3.new(0,50,#cases*10)
+                            local tip = Instance.new("Part",workspace)
+                            tip.CanCollide,tip.Position = false,base.Position+Vector3.xAxis*5
+                            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                            b.Position = Vector3.yAxis*2
+                            local c = Instance.new("TorsionSpringConstraint",workspace)
+                            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                            c.MaxTorque,c.LimitsEnabled = 0,true
+                            c.MaxAngle = if travel==360 then 7 else 5
+                            c.Restitution = if travel==10 then .5 else 1
+                            table.insert(cases,{base,tip,sign,travel,driveBase})
+                        end
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load(r#"
+            for _,t in cases do
+                local driver = if t[5] then t[1] else t[2]
+                driver.AssemblyAngularVelocity = Vector3.zAxis*math.rad(t[3]*t[4]*60)
+            end
+        "#).exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for i,t in cases do
+                local base,tip,sign,travel,driveBase = unpack(t)
+                local angle = if travel==10 then 2.5 elseif travel==24 then 4 else -4
+                local speed = if travel==10 then -300 else travel*60
+                if driveBase then angle,speed = travel-angle,travel*60-speed end
+                local expected = CFrame.Angles(0,0,math.rad(sign*angle)).UpVector
+                assert((tip.CFrame.UpVector-expected).Magnitude<.001,i.." "..tostring(tip.CFrame.UpVector))
+                assert(math.abs(math.deg(tip.AssemblyAngularVelocity.Z)-sign*speed)<.01,i)
+                assert(tip.Position == base.Position + Vector3.xAxis*5)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn torsion_spring_limits_secondary_axes_and_rebounds_only_outward() {
     run(r#"
         p.Anchored = true

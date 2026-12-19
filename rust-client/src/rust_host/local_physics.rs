@@ -3126,7 +3126,11 @@ fn moving_support_load(
             }
             "TorsionSpringConstraint" => {
                 let spring = torsion::Spring::read(ctx, id);
-                sweep(true, &|a, b, later| {
+                let crosses = spring.swing_limits().is_some_and(|(_, max, _)| {
+                    cylinder::AngularImpact::torsion_swing(a, b, relative)
+                        .is_some_and(|(angle, rate)| angle + rate * dt >= max)
+                });
+                crosses || sweep(true, &|a, b, later| {
                     spring.spin_load(a, b, relative) || (later && spring.wants_wake(a, b))
                 })
             }
@@ -5626,7 +5630,10 @@ fn run_simulation(
             let swing = matches!(mc.kind, ConstraintKind::Socket(s) if s.swing_limits().is_some()
                 && cylinder::AngularImpact::planar_swing(s, &a, &b, sub3(z,w)).is_some()
                 && !non_zero_vec3(cross3(normalize3(sub3(z,w)),w)));
-            if twist || swing {
+            let torsion = matches!(mc.kind, ConstraintKind::Torsion(_))
+                && cylinder::AngularImpact::torsion_swing(&a, &b, sub3(z,w)).is_some()
+                && !non_zero_vec3(cross3(normalize3(sub3(z,w)), w));
+            if twist || swing || torsion {
                 spinning_pins.push((index, side));
                 return false;
             }

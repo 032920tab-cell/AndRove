@@ -28,7 +28,8 @@ pub(super) fn passive_load(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAss
             // humanoid on a rail has no ground reaction or walking solver.
             let flying_rail = body.humanoid_flying && matches!(mc.kind, ConstraintKind::Prismatic { .. });
             body.joint_count == 1 && body.movers.is_empty() && (body.humanoid_id.is_none() || flying_rail)
-                && !body.controller_driven && (fixed_axis || len3(sub3(*local_pos, center)) < 1e-8)
+                && !body.controller_driven && (fixed_axis || matches!(mc.kind, ConstraintKind::Torsion(_))
+                    || len3(sub3(*local_pos, center)) < 1e-8)
         }
     })
 }
