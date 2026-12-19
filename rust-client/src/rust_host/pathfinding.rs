@@ -3209,7 +3209,7 @@ impl NavWorld {
                     if zones.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                     // One modifier per part, independent of triangle count.
                     let geom = if super::geometry::fixed_mesh(&world, id) {
-                        super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
+                        super::geometry::FixedGeometry::navigation_mesh(ctx, id, &mut mesh_work)
                             .ok().flatten().map(|m| ShapeGeometry::MeshZone(std::rc::Rc::new(m)))
                             .unwrap_or(geom)
                     } else { geom };
@@ -3241,9 +3241,8 @@ impl NavWorld {
         // Descending slots allow removing an empty mesh without changing
         // the indices of any pending reservations.
         'expand: for (slot, id) in pending_meshes.into_iter().rev() {
-            let Ok(Some(mut mesh)) = super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
+            let Ok(Some(mesh)) = super::geometry::FixedGeometry::navigation_mesh(ctx, id, &mut mesh_work)
                 else { continue };
-            mesh.prepare_navigation_shell();
             let mesh = std::rc::Rc::new(mesh);
             let expanded_bounds = expanded_bounds.with_clearance(params.radius, solids[slot].clearance_scale);
             let base = solids.len();

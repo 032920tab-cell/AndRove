@@ -125,6 +125,25 @@ fn enclosed_mesh_volume_blocks_routes_and_modifier_costs() -> mlua::Result<()> {
         assert(clear:GetWaypoints()[2].Label=="Restricted","interior label")
         mesh.Position=Vector3.new(0,200,0)
         assert(route(math.huge).Status==Enum.PathStatus.Success,"moved away")
+        mesh:Destroy()
+        -- A second box shares one vertical edge with the first. The
+        -- entire route is in the first volume, away from all triangles.
+        local model=Instance.new("Model")
+        block.Parent=model
+        local second=block:Clone()
+        second.Position=Vector3.new(80,0,80)
+        second.Parent=model
+        local welded=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        welded.Anchored,welded.Parent=true,workspace
+        local zone=Instance.new("PathfindingModifier",welded)
+        zone.PassThrough,zone.Label=true,"Restricted"
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath,"welded exclusion")
+        local allowed=route(1)
+        assert(allowed.Status==Enum.PathStatus.Success,"welded pass through")
+        assert(allowed:GetWaypoints()[2].Label=="Restricted","welded interior label")
+        -- Empty corner inside the overall bounds but outside both boxes.
+        welded.Position=Vector3.new(-40,0,40)
+        assert(route(math.huge).Status==Enum.PathStatus.Success,"welded empty corner")
     "#).exec()
 }
 

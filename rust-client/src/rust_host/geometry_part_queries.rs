@@ -2103,9 +2103,13 @@ impl FixedGeometry {
 
     // Baked parts can touch along a welded edge. For navigation, pairs
     // of coincident edge uses cancel; still reject any unpaired boundary.
-    pub(in crate::rust_host) fn prepare_navigation_shell(&mut self) {
-        let Geometry::Mesh(mesh) = &mut self.0.geometry else { return };
-        mesh.closed |= mesh.welded_shell;
+    pub(in crate::rust_host) fn navigation_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
+        -> mlua::Result<Option<Self>> {
+        let Some(mut geometry) = Self::query_mesh(ctx,id,work)? else { return Ok(None) };
+        if let Geometry::Mesh(mesh) = &mut geometry.0.geometry {
+            mesh.closed |= mesh.welded_shell;
+        }
+        Ok(Some(geometry))
     }
 
     pub(in crate::rust_host) fn interior(&self, point: V3) -> bool {
