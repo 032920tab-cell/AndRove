@@ -220,7 +220,7 @@ pub(super) struct WaterWindow {
 }
 
 impl WaterWindow {
-    fn capture(grid: &crate::save_game::terrain::Liquid, center: [f64;3]) -> Self {
+    pub(super) fn capture(grid: &crate::save_game::terrain::Liquid, center: [f64;3]) -> Self {
         let mut slabs = Vec::new();
         let low = center.map(|v| ((v-12.) / 4.).floor() as i32);
         let high = center.map(|v| ((v+12.) / 4.).floor() as i32);
@@ -237,15 +237,9 @@ impl WaterWindow {
         Self { revision:grid.revision, center, slabs, cells }
     }
 
-    pub(super) fn sample(&self, p: [f64;3], half: [f64;3]) -> Option<f64> {
+    pub(super) fn sample(&self, p: [f64;3], half: [f64;3],
+        mut volume: impl FnMut([i32;3], [i32;3], [u8;2]) -> f64) -> Option<f64> {
         if (0..3).any(|i| (p[i]-self.center[i]).abs()+half[i] > 12.) { return None; }
-        let volume = |a,b,h| {
-            let (lo,hi) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
-            (0..3).map(|i| {
-                let extent = hi[i].min(p[i]+half[i]) - lo[i].max(p[i]-half[i]);
-                extent.max(0.) / (2.*half[i])
-            }).product::<f64>()
-        };
         let mut wet = 0.;
         if let Some(cells) = &self.cells {
             let low = self.center.map(|v| ((v-12.) / 4.).floor() as i32);

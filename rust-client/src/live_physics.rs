@@ -655,17 +655,39 @@ impl LivePhysicsSimulator {
     }
 
     fn immersion(&mut self, position: [f64; 3], half: [f64; 3]) -> f64 {
-        let snapshot = self.replay_pool.as_ref().unwrap_or(&self.surfaces.water)
-            .as_ref().map_or(0., |pool| pool.water_fraction(position, half, &mut self.scratch));
-        if let Some(window) = &self.replay_water {
-            let Some(window) = window else { return snapshot };
-            if let Some(depth) = window.sample(position,half) { return snapshot.max(depth); }
-        }
-        let Some(grid) = &self.streamed_water else { return snapshot };
+        let pool = self.replay_pool.as_ref().unwrap_or(&self.surfaces.water).as_ref();
+        let snapshot = pool.map_or(0., |pool| pool.water_fraction(position, half, &mut self.scratch));
+        if snapshot >= 1. { return snapshot; }
         let lo = [0,1,2].map(|i| position[i] - half[i]);
         let hi = [0,1,2].map(|i| position[i] + half[i]);
-        if snapshot >= 1. || !grid.may_overlap(lo, hi) { return snapshot; }
-        // The same pool can be present in both sources. Never count it twice.
+        // Streamed slabs are disjoint. Count only the portion of each
+        // clipped slab that the snapshot doesn't already cover.
+        let mut extra = |a,b,h| {
+            let (start,end) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
+            let lower = [0,1,2].map(|i| lo[i].max(start[i]));
+            let span = [0,1,2].map(|i| (hi[i].min(end[i])-lower[i])*0.5);
+            if span.iter().any(|&x| x <= 0.) { return 0.; }
+            let fraction = (0..3).map(|i| span[i]/half[i]).product::<f64>();
+            if snapshot == 0. { return fraction; }
+            let center = [0,1,2].map(|i| lower[i]+span[i]);
+            let overlap = pool.map_or(0., |p| p.water_fraction(center, span, &mut self.scratch));
+            fraction * (1. - overlap)
+        };
+        if let Some(window) = &self.replay_water {
+            let Some(window) = window else { return snapshot };
+            if let Some(depth) = window.sample(position,half,&mut extra) {
+                return (snapshot + depth).min(1.);
+            }
+        }
+        let Some(grid) = &self.streamed_water else { return snapshot };
+        if !grid.may_overlap(lo, hi) { return snapshot; }
+        let cells = |point: [f64;3]| point.map(|v| (v / 4.).floor() as i32);
+        let mut depth = snapshot;
+        if grid.visit(cells(lo), cells(hi), 512, |a,b,h| depth += extra(a,b,h)) {
+            return depth.min(1.);
+        }
+        // Bound work for oversized roots on fragmented shores. Discard
+        // the partial sum before falling back to the sampled integral.
         let water = crate::rust_host::geometry::terrain_voxels::water::received(
             grid, 1, position, &rove_client_core::physics::IDENTITY_ROTATION, half.map(|v| 2.*v));
         snapshot.max(water.fraction)
@@ -10063,6 +10085,28 @@ mod tests {
         ] {
             let fraction = sim.immersion(pos,[1.;3]);
             assert!((fraction-expected).abs()<1e-9,"{pos:?}: {fraction}");
+        }
+        // A streamed tile fills x >= 0 here. The snapshot's diagonal
+        // overlaps it on the right, but also wets part of the left half.
+        let raw = [1u8,0,0,0,0,129,7,0];
+        let compressed = zstd::bulk::compress(&raw,1).unwrap();
+        let mut packet = vec![141,1,1,0,0,0];
+        packet.extend((compressed.len() as u32).to_le_bytes());
+        packet.extend((raw.len() as u32).to_le_bytes());
+        packet.extend(compressed);
+        let mut grid = crate::save_game::terrain::Liquid::default();
+        grid.receive(&packet);
+        let window = Arc::new(prediction_rewind::WaterWindow::capture(&grid, [0.,2.,2.]));
+        sim.streamed_water = Some(Arc::new(grid));
+        for replay in [false, true] {
+            if replay {
+                sim.streamed_water = None;
+                sim.replay_water = Some(Some(window.clone()));
+            }
+            for (y, expected) in [(1.,0.875), (2.,0.625), (3.,0.5), (4.,0.5)] {
+                let actual = sim.immersion([0.,y,2.],[1.;3]);
+                assert!((actual-expected).abs()<1e-9, "replay={replay}, y={y}: {actual}");
+            }
         }
     }
 
