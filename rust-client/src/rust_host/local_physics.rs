@@ -3308,10 +3308,10 @@ fn distance_gravity_load(
         let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
         (if class == "RodConstraint" { length } else { 0. }, length)
     };
-    let limits = if class == "RodConstraint" && hi > 1e-9 { rod::limits(ctx, id) } else { None };
-    if hi <= 1e-9 && distance > 1e-9 { return true; }
-    if hi > 1e-9 {
-        if distance <= 1e-9 { return true; }
+    let limits = if class == "RodConstraint" && hi > 0. { rod::limits(ctx, id) } else { None };
+    if hi == 0. && distance > PIN_REST_DISTANCE { return true; }
+    if hi > 0. {
+        if distance == 0. { return true; }
         let axis = scale3(delta, distance.recip());
         let radial = -axis[1];
         let spring = class == "SpringConstraint";
@@ -3879,6 +3879,9 @@ impl MechanicalConstraintSpec {
         // reacts through attachment 1, even when the rail is the moving end.
         if matches!(self.kind, ConstraintKind::Hinge(_) | ConstraintKind::Socket(_)) {
             return (len3(delta) <= 1e-6 && arm[0] == 0. && arm[2] == 0.).then_some(i);
+        }
+        if pivots::pivot(self) {
+            return (len3(delta) <= PIN_REST_DISTANCE && arm[0] == 0. && arm[2] == 0.).then_some(i);
         }
         if matches!(self.kind, ConstraintKind::Plane | ConstraintKind::Prismatic { .. }) {
             let reversed = self.ep0.body().is_some();

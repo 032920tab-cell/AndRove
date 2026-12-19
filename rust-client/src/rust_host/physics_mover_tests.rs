@@ -12931,6 +12931,42 @@ fn vertical_distance_supports_sleep_then_release_under_gravity() {
 }
 
 #[test]
+fn zero_length_distance_pins_sleep_under_gravity_and_release() {
+    for class in ["RodConstraint", "RopeConstraint", "SpringConstraint"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("class", class).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 60
+            local anchor = Instance.new("Part", workspace)
+            anchor.Anchored, anchor.CanCollide = true, false
+            anchor.Position = Vector3.new(0, 50, 0)
+            load = Instance.new("Part", workspace)
+            load.CanCollide = false
+            load.Position = Vector3.new(0, 48, 0)
+            joint = Instance.new(class, workspace)
+            if class == "SpringConstraint" then
+                joint.Stiffness,joint.Damping = 0,0
+                joint.LimitsEnabled,joint.MinLength,joint.MaxLength = true,0,0
+            else
+                joint.Length = 0
+            end
+            joint.Attachment0 = Instance.new("Attachment", load)
+            joint.Attachment1 = Instance.new("Attachment", anchor)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        let (y, v): (f64, f64) = lua.load("return load.Position.Y, load.AssemblyLinearVelocity.Magnitude").eval().unwrap();
+        assert!((y-50.).abs() < 1e-6 && v.abs() < 1e-9, "{class}: y={y} v={v}, runs={before}");
+        assert_eq!(state.borrow().runs, before, "{class} kept stepping");
+        lua.load("joint.Enabled = false").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(load.Position.Y < 50 and load.AssemblyLinearVelocity.Y < 0)").exec().unwrap();
+    }
+}
+
+#[test]
 fn fractional_distance_support_sleeps_until_length_changes() {
     for (class, direction) in [("RopeConstraint", -1), ("RodConstraint", -1), ("RodConstraint", 1)] {
         for length in [4.1, 4.2, 4.3] {
