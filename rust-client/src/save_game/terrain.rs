@@ -1346,6 +1346,24 @@ mod tests {
     }
 
     #[test]
+    fn received_water_preserves_shallow_cylinder_tilt_after_float_rounding() {
+        use crate::rust_host::geometry::terrain_voxels::water::received;
+        let mut lake = Liquid::default();
+        lake.write_layer([0, 0, 0], &[[0, 255]; 512]);
+        let s = 0.0002_f64;
+        let c = (1. - s*s).sqrt();
+        let sample = |c: f64| received(&lake, 2, [16., 33.0001, 16.],
+            &[s, -c, 0., c, s, 0., 0., 0., 1.], [2., 8., 8.]);
+        let reference = sample(c);
+        let rounded = sample(f64::from(c as f32));
+        assert!(reference.fraction > 1e-5, "{reference:?}");
+        assert!((rounded.fraction - reference.fraction).abs() < 1e-8,
+            "{rounded:?} vs {reference:?}");
+        assert!((rounded.center[0] - reference.center[0]).abs() < 1e-4);
+        assert!((rounded.gradient - reference.gradient).abs() < 1e-5);
+    }
+
+    #[test]
     fn received_water_narrow_channels_displace_aligned_boxes() {
         use crate::rust_host::geometry::terrain_voxels::water::received;
         let mut lake=Liquid::default();

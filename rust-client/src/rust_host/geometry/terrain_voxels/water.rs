@@ -1179,13 +1179,30 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
     let mut half=size.map(|v|v*0.5);
     if shape==0 { half=[half[0].min(half[1]).min(half[2]);3]; }
     if shape==2 { half[1]=half[1].min(half[2]); half[2]=half[1]; }
-    let axes=axes_rot(rotation);
+    let mut axes=axes_rot(rotation);
+    // A received f32 cosine can round to one while the transverse
+    // components still move the rim across a water boundary. Snap only
+    // quarter-turn noise, and use the same axle for bounds and clipping.
+    let cylinder_axis = if shape == 2 {
+        let axis = axes[0];
+        let cardinal = (0..3).find(|&i| (axis[i].abs()-1.).abs() < 1e-12
+            && axis[(i+1)%3].abs() < 1e-7 && axis[(i+2)%3].abs() < 1e-7);
+        if let Some(i) = cardinal {
+            axes[0] = [0.; 3];
+            axes[0][i] = axis[i].signum();
+        } else {
+            let norm = dot3(axis, axis).sqrt();
+            if norm > 0. { axes[0] = scale3(axis, norm.recip()); }
+        }
+        cardinal
+    } else { None };
     let body=box_cut::Bounds {shape,center,axes,half};
     // The fallback grid must not rotate or grow with a sphere's spin
     // or a cylinder's roll. Project the disk perpendicular to its axis.
     let ext:[f64;3]=match shape {
         0=>half,
-        2=>axes[0].map(|v|half[0]*v.abs()+half[1]*(1.-v*v).max(0.).sqrt()),
+        2=>std::array::from_fn(|i| half[0]*axes[0][i].abs()
+            + half[1]*axes[0][(i+1)%3].hypot(axes[0][(i+2)%3])),
         _=>std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum()),
     };
     let Some((lo,hi))=aabb_cell_bounds(sub3(center,ext),add3(center,ext)) else { return Immersion::default() };
@@ -1202,9 +1219,7 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
     let budget=if aligned {aligned_budget} else {cut_budget};
     // A cylinder aligned with a world axis has a constant disk section.
     // Use the same analytic cut as terrain brushes, even while rolling.
-    let disk=if shape==2 {
-        axes[0].iter().position(|v|v.abs()==1.).map(|axis|(axis,scale3(ext,2.)))
-    } else {None};
+    let disk=cylinder_axis.map(|axis|(axis,scale3(ext,2.)));
     let add=|ball:&mut sphere::Cut,drum:&mut CylinderCut,poly:&mut box_cut::Cut,a,b| {
         match shape {
             0=>ball.add(center,half[0],a,b,1.),
