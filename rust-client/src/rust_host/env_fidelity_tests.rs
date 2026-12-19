@@ -61,6 +61,34 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
 }
 
 #[test]
+fn remaining_datatype_tostrings_are_structurally_roblox() {
+    let (lua, _ctx, _sched) = setup();
+    // Integer-valued cases pin the structure (component count, separators,
+    // braces) without precision ambiguity — the class of bug Vector3 had
+    // (a custom type falling through to a wrong default tostring).
+    let report: String = lua
+        .load(
+            r#"
+            local bad = {}
+            local function check(label, got, want)
+                if got ~= want then
+                    table.insert(bad, `{label}: got {tostring(got)}, want {tostring(want)}`)
+                end
+            end
+            check("Color3", tostring(Color3.new(1, 0, 0)), "1, 0, 0")
+            check("UDim", tostring(UDim.new(1, 2)), "1, 2")
+            check("UDim2", tostring(UDim2.new(1, 2, 3, 4)), "{1, 2}, {3, 4}")
+            check("Rect", tostring(Rect.new(1, 2, 3, 4)), "1, 2, 3, 4")
+            check("BrickColor", tostring(BrickColor.new("Bright red")), "Bright red")
+            return table.concat(bad, "; ")
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(report, "", "datatype tostring structural mismatches");
+}
+
+#[test]
 fn enum_and_fullname_formats_match_roblox() {
     let (lua, _ctx, _sched) = setup();
     let report: String = lua
