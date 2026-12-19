@@ -145,6 +145,51 @@ fn terrain_pending_box_preserves_partial_rows_and_gaps() {
     assert!(matches!(edits, PendingCuts::Scattered(cells) if cells == points));
 }
 
+// Each cell contributes a lower and an upper face. Translating every
+// cell by one along the same axis preserves lexicographic order. Merge
+// the streams and cancel shared faces without looking up six neighbors.
+fn exposed_edges(cells: &[[i32; 3]], axis: usize) -> impl Iterator<Item = i32> + '_ {
+    let mut lower = cells.iter().copied().peekable();
+    let mut upper = cells.iter().copied().map(move |mut p| {
+        p[axis] = p[axis].saturating_add(1);
+        p
+    }).peekable();
+    std::iter::from_fn(move || loop {
+        match (lower.peek(), upper.peek()) {
+            (None, None) => return None,
+            (Some(a), Some(b)) if a == b => {
+                lower.next();
+                upper.next();
+            }
+            (Some(a), Some(b)) if a > b => return upper.next().map(|p| p[axis]),
+            (None, Some(_)) => return upper.next().map(|p| p[axis]),
+            _ => return lower.next().map(|p| p[axis]),
+        }
+    })
+}
+
+#[test]
+fn terrain_exposed_edges_match_neighbor_search_for_every_small_brush() {
+    for mask in 0u32..4096 {
+        let cells: Vec<_> = (0..12).filter(|&i| mask & (1 << i) != 0)
+            .map(|i| [i / 4 - 1, i / 2 % 2 - 1, i % 2]).collect();
+        for axis in 0..3 {
+            let mut expected = Vec::new();
+            for &p in &cells {
+                for step in [-1, 1] {
+                    let mut q = p;
+                    q[axis] += step;
+                    if !cells.contains(&q) { expected.push(q[axis].max(p[axis])); }
+                }
+            }
+            let mut actual: Vec<_> = exposed_edges(&cells, axis).collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "brush {mask}, axis {axis}");
+        }
+    }
+}
+
 // A sparse edit supersedes the decoded geometry inside its four-stud
 // footprint. Keep the received property immutable and copy it only on
 // the first actual cut. All spatial consumers read the same override.
@@ -229,18 +274,19 @@ impl Cuts {
         self.record_box(pos, pos.map(|x| x.saturating_add(1)));
     }
 
-    fn fit_budget(&mut self, edges: [Vec<i32>; 3]) -> bool {
+    fn fit_budget<I: IntoIterator<Item = i32>>(&mut self, edges: [I; 3]) -> bool {
         // Use the retained extent for budgeting and boundary tests.
         // source_shape is the original stride for reading the receipt.
         let extent: [usize; 3] = std::array::from_fn(|i| self.shape[i] / self.split[i]);
         let mut count = extent.iter().product::<usize>();
         let mut exact = true;
-        for (axis, mut boundaries) in edges.into_iter().enumerate() {
+        for (axis, boundaries) in edges.into_iter().enumerate() {
             let pitch = self.pitch[axis] * self.split[axis] as f64;
-            boundaries.sort_unstable();
-            boundaries.dedup();
             let budget = 1_000_000 / count;
-            let split = boundaries.iter().try_fold(1usize, |n, &edge| {
+            let mut previous = None;
+            let split = boundaries.into_iter().try_fold(1usize, |n, edge| {
+                if previous == Some(edge) { return Some(n); }
+                previous = Some(edge);
                 let index = (f64::from(edge) * CELL_SIZE - self.origin[axis]) / pitch;
                 if index <= 0. || index >= extent[axis] as f64 { return Some(n); }
                 // Keep all earlier boundaries aligned by refining only
@@ -287,7 +333,7 @@ impl Cuts {
                 PendingCuts::Empty => return,
                 PendingCuts::Ordered { min, max, last } if last == max => {
                     let end = max.map(|x| x.saturating_add(1));
-                    self.fit_budget(std::array::from_fn(|i| vec![min[i], end[i]]));
+                    self.fit_budget(std::array::from_fn(|i| [min[i], end[i]]));
                     self.record_box(min, end);
                     return self.update(ctx, id, MATERIAL_AIR);
                 }
@@ -310,24 +356,12 @@ impl Cuts {
                 (i64::from(max[i]) - i64::from(min[i]) + 1) as u64));
             if volume == cells.len() as u64 {
                 let end = max.map(|x| x.saturating_add(1));
-                self.fit_budget(std::array::from_fn(|i| vec![min[i], end[i]]));
+                self.fit_budget(std::array::from_fn(|i| [min[i], end[i]]));
                 self.record_box(min, end);
             } else {
                 // Only exposed faces require subdivision. Adjacent edits
                 // can share a coarse cell, even on an irregular brush.
-                let edges = std::array::from_fn(|axis| {
-                    let mut edges = Vec::new();
-                    for &cell in &cells {
-                        for step in [-1, 1] {
-                            let mut neighbor = cell;
-                            neighbor[axis] = cell[axis].saturating_add(step);
-                            if cells.binary_search(&neighbor).is_err() {
-                                edges.push(cell[axis].max(neighbor[axis]));
-                            }
-                        }
-                    }
-                    edges
-                });
+                let edges = std::array::from_fn(|axis| exposed_edges(&cells, axis));
                 let exact = self.fit_budget(edges);
                 for cell in cells {
                     let end = cell.map(|x| x.saturating_add(1));
@@ -374,7 +408,7 @@ impl Cuts {
                 return;
             };
             if self.pending.take().is_some() {
-                self.fit_budget(std::array::from_fn(|i| vec![min[i], max[i]]));
+                self.fit_budget(std::array::from_fn(|i| [min[i], max[i]]));
             }
             let [xs, ys, zs] = self.ranges(min, max);
             if xs.is_empty() || ys.is_empty() || zs.is_empty() {
