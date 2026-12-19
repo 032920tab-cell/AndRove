@@ -151,37 +151,55 @@ impl ContactShape {
     }
 }
 
-// One terrain per workspace. Keep the decoded surface independent of the
-// moving limbs, but invalidate on edits, replacement or a lost journal.
+// Multiple terrain snapshots may share a workspace. Invalidate all
+// changed surfaces in one journal walk, not once per moving limb.
+#[derive(Default)]
 struct TouchTerrain {
     world: u64,
-    id: String,
     cursor: (u64,u64),
-    mesh: Rc<FixedGeometry>,
+    entries: joint_graph::FastMap<Arc<str>, Option<Rc<FixedGeometry>>>,
+    bytes: usize,
 }
 
 fn terrain_surface(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Option<Rc<FixedGeometry>> {
     let w = ctx.borrow();
-    if let Some(mut entry) = lua.app_data_mut::<TouchTerrain>() {
-        let mut changed = false;
-        if entry.world == w.uid && entry.id == id
-            && w.nodes.physics_changes_with_pose_since(entry.cursor, |part,_| changed |= part == id)
-            && !changed {
-            entry.cursor = w.nodes.sync_cursor();
-            return Some(entry.mesh.clone());
+    let cursor=w.nodes.sync_cursor();
+    if let Some(mut cache) = lua.app_data_mut::<TouchTerrain>() {
+        if cache.world!=w.uid || (cache.cursor!=cursor &&
+            !w.nodes.physics_changes_with_pose_since(cache.cursor, |part,_| {
+                if let Some(Some(mesh))=cache.entries.remove(part) {
+                    cache.bytes-=mesh.bytes();
+                }
+            })) {
+            cache.entries.clear();
+            cache.bytes=0;
+            cache.world=w.uid;
         }
+        cache.cursor=cursor;
+        if let Some(mesh)=cache.entries.get(id) {return mesh.clone();}
     }
-    lua.remove_app_data::<TouchTerrain>();
     const BUDGET: usize = 2 * 1024 * 1024;
-    let mut mesh = FixedGeometry::load(ctx, id)?;
-    mesh.index_triangles(BUDGET);
-    let mesh = Rc::new(mesh);
-    if mesh.bytes() <= BUDGET {
-        lua.set_app_data(TouchTerrain {
-            world: w.uid, id: id.to_owned(), cursor: w.nodes.sync_cursor(), mesh: mesh.clone(),
-        });
+    let mesh=FixedGeometry::load(ctx,id).map(|mut surface| {
+        surface.index_triangles(BUDGET);
+        Rc::new(surface)
+    });
+    let bytes=mesh.as_ref().map_or(0,|m|m.bytes());
+    // Cache the absence of a triangle surface too. Voxel contacts still
+    // read the current solid cells in on_terrain on every query.
+    if bytes<=BUDGET {
+        let key=w.nodes.shared_id(id)?;
+        if let Some(mut cache)=lua.app_data_mut::<TouchTerrain>() {
+            if cache.entries.len()<128 && cache.bytes+bytes<=BUDGET {
+                cache.entries.insert(key,mesh.clone());
+                cache.bytes+=bytes;
+            }
+            return mesh;
+        }
+        let mut cache=TouchTerrain {world:w.uid,cursor,bytes,..Default::default()};
+        cache.entries.insert(key,mesh.clone());
+        lua.set_app_data(cache);
     }
-    Some(mesh)
+    mesh
 }
 
 fn on_terrain(ctx: &world::WorldRef, terrain: &str, id: &str, bounds: &Box3,
