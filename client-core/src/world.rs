@@ -1753,6 +1753,7 @@ impl WorldStore {
                         node.property("AttributesReplicate").as_ref(),
                         !existing_present
                             && node_value.get("attributes_known").is_none()
+                            && node_value.get("attributes").is_none()
                             && node_value["received_creation_complete"] == Value::Bool(true),
                     );
                     let tags = crate::received_tags::creation(
@@ -1783,9 +1784,21 @@ impl WorldStore {
                         if let Some(entries) = pending.take(&node_id) {
                             if let Some(record) = next.get(&node_id).cloned() {
                                 let mut changed = record.as_ref().clone();
+                                // Constructor defaults fill gaps; only received data supersedes
+                                // a queued snapshot (including one encoded as a raw property).
+                                let attrs_default = node_value["attributes_origin"] == "constructor_default";
+                                let keep_attrs = record.properties.contains_key("AttributesReplicate")
+                                    || (!attrs_default && node_value["attributes_known"] == true);
+                                let keep_tags = record.properties.contains_key("Tags")
+                                    || (node_value["collection_tags_origin"] != "constructor_default"
+                                        && (node_value.get("collection_tags").is_some()
+                                            || node_value.get("collection_tags_known").is_some()));
+                                let mut replayed_attrs = false;
                                 for chunk in &entries.chunks {
                                     for entry in chunk.iter() {
-                                        let fields = creation_gaps(&record, &entry.fields);
+                                        let fields = creation_gaps(&record, &entry.fields, keep_attrs, keep_tags);
+                                        let attrs = entry.attribute_snapshot.as_ref().filter(|_| !keep_attrs);
+                                        replayed_attrs |= attrs.is_some() || fields.contains_key("AttributesReplicate");
                                         apply_set_to_record(
                                             &mut changed,
                                             &next,
@@ -1796,10 +1809,13 @@ impl WorldStore {
                                             &mut |key| {
                                                 find_shared_field(&entry.shared_fields, key)
                                             },
-                                            entry.attribute_snapshot.as_ref(),
-                                            entry.tag_snapshot.as_ref(),
+                                            attrs,
+                                            entry.tag_snapshot.as_ref().filter(|_| !keep_tags),
                                         )?;
                                     }
+                                }
+                                if replayed_attrs && !attrs_default && !keep_attrs {
+                                    overlay_creation_attributes(&mut changed, node_value)?;
                                 }
                                 next.replace_record(changed);
                             }
@@ -2260,14 +2276,43 @@ const VELOCITY_PAIRS: [[&str; 2]; 2] = [
     ["AssemblyAngularVelocity", "RotVelocity"],
 ];
 
+fn overlay_creation_attributes(record: &mut NodeRecord, create: &Value) -> Result<(), String> {
+    let partial = create["attributes"].as_object();
+    let unknown = create["attributes_known"] == false;
+    if partial.is_none() && !unknown {
+        return Ok(());
+    }
+    let mut metadata = record.metadata.unpack();
+    if unknown {
+        metadata.insert("attributes_known".into(), Value::Bool(false));
+    }
+    if let Some(values) = partial {
+        let known = metadata.get("attributes_known").and_then(Value::as_bool) == Some(true);
+        let merged = metadata.entry("attributes").or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut().ok_or("attributes must be an object")?;
+        merged.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if known {
+            merged.retain(|_, value| !value.is_null());
+        }
+        if merged.len() > 1024 {
+            return Err("attribute count limit exceeded".into());
+        }
+    }
+    record.metadata = PackedMetadata::new(&metadata)?;
+    Ok(())
+}
+
 // Compare with the original create, not the accumulating record: two
 // queued writes to a missing field must still replay in receipt order.
 fn creation_gaps<'a>(
     created: &NodeRecord, fields: &'a Map<String, Value>,
+    keep_attrs: bool, keep_tags: bool,
 ) -> std::borrow::Cow<'a, Map<String, Value>> {
     let supplied = |key: &str| match key {
         "Name" => created.flags() & NAME_PRESENT != 0,
         "Parent" => created.flags() & PARENT_PRESENT != 0,
+        "AttributesReplicate" => keep_attrs,
+        "Tags" => keep_tags,
         _ => created.properties.contains_key(key),
     };
     if !fields.keys().any(|key| supplied(key)) {
@@ -2413,6 +2458,16 @@ fn apply_set_to_record<'a>(
         || !revision_keys.is_empty()
     {
         let mut metadata = changed.metadata.unpack();
+        if has_attrs || attribute_snapshot.is_some_and(|s| {
+            s.get("attributes").is_some() || s.get("attributes_known").is_some()
+        }) {
+            metadata.remove("attributes_origin");
+        }
+        if has_tags || tag_snapshot.is_some_and(|s| {
+            s.get("collection_tags").is_some() || s.get("collection_tags_known").is_some()
+        }) {
+            metadata.remove("collection_tags_origin");
+        }
         if has_attrs {
             metadata.extend(crate::received_attributes::snapshot(
                 &changed.property("AttributesReplicate").unwrap_or(Value::Null),
@@ -5052,6 +5107,53 @@ mod tests {
         assert_eq!(cleared_shard_cap, 0, "cleared world must release all shard HashTable capacity");
         assert_eq!(store.data.order.storage_bytes(), 0, "cleared world must release ReceiptOrder chunks");
         assert!(store.retained_bytes() * 8 < peak_retained);
+    }
+
+    #[test]
+    fn queued_metadata_respects_complete_partial_and_default_creation() {
+        use serde_json::json;
+        for split in [false, true] {
+            for (create, attrs, known, tags) in [
+                (json!({"received_creation_complete":true,"attributes":{"Score":null}}),
+                    json!({"Team":"Blue"}),true,json!(["old"])),
+                (json!({"properties":{"AttributesReplicate":"bad","Tags":{"$bytes_hex":"ff"}}}),
+                    json!({}),false,json!([])),
+                (json!({"attributes_known":true,"attributes":{},"collection_tags_known":true,"collection_tags":[]}),
+                    json!({}),true,json!([])),
+                (json!({"attributes_known":false,"attributes":{"Score":42},"collection_tags_known":true,"collection_tags":["new"]}),
+                    json!({"Score":42,"Team":"Blue"}),false,json!(["new"])),
+                (json!({"properties":{"AttributesReplicate":"","Tags":"new"}}),json!({}),true,json!(["new"])),
+                (json!({"received_creation_complete":true}),json!({"Score":7,"Team":"Blue"}),true,json!(["old"])),
+            ] {
+                let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+                let mut node = json!({"id":"p","class_name":"Part","properties":{}});
+                node.as_object_mut().unwrap().extend(create.as_object().unwrap().clone());
+                let actions = [
+                    json!({"kind":"set","sequence":1,"id":"p","fields":{"Tags":"old","AttributesReplicate":"","Transparency":0.5},
+                        "attribute_snapshot":{"attributes_known":true,"attributes":{"Score":7,"Team":"Blue"}},
+                        "tag_snapshot":{"collection_tags_known":true,"collection_tags":["old"]}}),
+                    json!({"kind":"create","sequence":2,"node":node})
+                ];
+                for rows in actions.chunks(if split {1} else {2}) {
+                    store.apply_delta(&json!({"version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows})).unwrap();
+                }
+                let p = store.view().read_only_node("p").unwrap();
+                assert_eq!(p.record_field("attributes"),Some(attrs),"{create}");
+                assert_eq!(p.record_field("attributes_known"),Some(json!(known)),"{create}");
+                assert_eq!(p.record_field("collection_tags"),Some(tags),"{create}");
+                assert_eq!(p.property("Transparency"),Some(json!(0.5)));
+                if create["attributes_known"] == true {
+                    assert_eq!(p.property("AttributesReplicate"), None);
+                }
+                if create["collection_tags_known"] == true {
+                    assert_eq!(p.property("Tags"), None);
+                }
+                if create.get("received_creation_complete").is_some() {
+                    assert_eq!(p.record_field("attributes_origin"),None);
+                    assert_eq!(p.record_field("collection_tags_origin"),None);
+                }
+            }
+        }
     }
 
     #[test]
