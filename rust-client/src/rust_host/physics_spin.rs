@@ -376,8 +376,8 @@ fn mesh_interval(
         let margin = speed * (end - start) * 0.5;
         let posed = source.map(|m| m.at_pose(&part));
         let mut within = |d| match &posed {
-            Some(other) => mesh.mesh_within(other, d, work),
-            None => mesh.within_motion(&part, d, work),
+            Some(other) => mesh.sensor_mesh_within(other, d, work),
+            None => mesh.sensor_part_within(&part, d, work),
         };
         match within(margin) {
             None => return false,
@@ -450,7 +450,7 @@ impl VisitTrace {
             if !cells.is_empty() {
                 for cell in cells {
                     let hit = match left {
-                        Some(mesh) => mesh.within_motion(&precise::relative_to(&p,cell),margin,work)?,
+                        Some(mesh) => mesh.sensor_part_within(&precise::relative_to(&p,cell),margin,work)?,
                         None => geometry::FixedGeometry::primitives_within(&p,cell,margin)?,
                     };
                     if hit { return Some(true); }
@@ -458,9 +458,9 @@ impl VisitTrace {
                 return Some(false);
             }
             match (left,right) {
-                (Some(x),Some(y))=>y.mesh_within(&x.at_pose(&precise::relative_to(&q,&p)),margin,work),
-                (Some(x),None)=>x.within_motion(&precise::relative_to(&p,&q),margin,work),
-                (None,Some(y))=>y.within_motion(&precise::relative_to(&q,&p),margin,work),
+                (Some(x),Some(y))=>y.sensor_mesh_within(&x.at_pose(&precise::relative_to(&q,&p)),margin,work),
+                (Some(x),None)=>x.sensor_part_within(&precise::relative_to(&p,&q),margin,work),
+                (None,Some(y))=>y.sensor_part_within(&precise::relative_to(&q,&p),margin,work),
                 (None,None)=>geometry::FixedGeometry::primitives_within(&p,&q,margin),
             }
         };
@@ -791,9 +791,9 @@ pub(crate) fn mesh_sensor_overlap(part:&Solid,target:&crate::owned_part_scene::I
     let other=precise::relative_to(part,&post);
     if let Some(hulls)=&target.hulls {
         let local=geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
-        mesh.mesh_within(&local.at_pose(&other),margin,&mut 0)==Some(true)
+        mesh.sensor_mesh_within(&local.at_pose(&other),margin,&mut 0)==Some(true)
     } else {
-        mesh.within_motion(&other,margin,&mut 0)==Some(true)
+        mesh.sensor_part_within(&other,margin,&mut 0)==Some(true)
     }
 }
 

@@ -192,11 +192,11 @@ pub(super) fn moving_touch(
             let target = &assemblies[b.assembly_idx as usize];
             if let Some((j, other)) = target.local_geometry(ctx, b.id) {
                 let pose = relative_to(&piece(target, j), &piece(assembly, index));
-                return mesh.at_pose(&pose).intersects_mesh(other).unwrap_or(true);
+                return mesh.at_pose(&pose).touches_mesh(other).unwrap_or(true);
             }
             if let Some(other) = posed(ctx, b.id, b.shape, b.bounds) {
                 return mesh
-                    .overlaps(&relative_to(&piece(assembly, index), &other))
+                    .touches_part(&relative_to(&piece(assembly, index), &other))
                     .unwrap_or(true);
             }
         }
@@ -311,9 +311,9 @@ pub(super) fn resting_touch(
     b: &Arc<str>, bb: Aabb3,
 ) -> bool {
     match (resting_mesh(ctx, meshes, a, ba), resting_mesh(ctx, meshes, b, bb)) {
-        (Some(left), Some(right)) => left.intersects_mesh(&right).unwrap_or(true),
-        (Some(left), None) => stationary(ctx,b).and_then(|p| left.overlaps(&p)).unwrap_or(true),
-        (None, Some(right)) => stationary(ctx,a).and_then(|p| right.overlaps(&p)).unwrap_or(true),
+        (Some(left), Some(right)) => left.touches_mesh(&right).unwrap_or(true),
+        (Some(left), None) => stationary(ctx,b).and_then(|p| left.touches_part(&p)).unwrap_or(true),
+        (None, Some(right)) => stationary(ctx,a).and_then(|p| right.touches_part(&p)).unwrap_or(true),
         (None, None) => stationary(ctx,a).zip(stationary(ctx,b))
             .is_none_or(|(a,b)| crossing(a,b,[0.;3])),
     }
@@ -330,7 +330,7 @@ pub(super) fn fixed_touch(
         if let Some((index, mesh)) = assembly.local_geometry(ctx, a.id) {
             if let Some(other) = posed(ctx, &col.id, col.shape, col.bounds) {
                 return mesh
-                    .overlaps(&relative_to(&piece(assembly, index), &other))
+                    .touches_part(&relative_to(&piece(assembly, index), &other))
                     .unwrap_or(true);
             }
         }
@@ -339,11 +339,11 @@ pub(super) fn fixed_touch(
         if let Some((i, local)) = assembly.local_geometry(ctx, a.id) {
             return local
                 .at_pose(&piece(assembly, i))
-                .intersects_mesh(&mesh)
+                .touches_mesh(&mesh)
                 .unwrap_or(true);
         }
         return posed(ctx, a.id, a.shape, a.bounds)
-            .and_then(|a| mesh.overlaps(&a))
+            .and_then(|a| mesh.touches_part(&a))
             .unwrap_or(true);
     }
     touches(ctx, a, &col.id, col.shape, col.bounds)

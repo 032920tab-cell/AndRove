@@ -112,6 +112,39 @@ fn pre_simulation_joint_targets_move_the_limb_before_contacts() {
 }
 
 #[test]
+fn welded_sensor_detects_enclosed_limbs_but_not_empty_corners() {
+    let (lua,ctx,sched) = setup(true);
+    lua.load(r#"
+        local model=Instance.new("Model")
+        for _,x in {0,16} do
+            local block=Instance.new("Part",model)
+            block.Size=Vector3.one*16
+            block.Position=Vector3.new(x,4,x)
+        end
+        zone=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        zone.Anchored,zone.CanCollide,zone.CanTouch=true,false,true
+        zone.Parent=workspace
+        hits,ends=0,0
+        local head=workspace.Tester.Head
+        zone.Touched:Connect(function(p) if p==head then hits+=1 end end)
+        zone.TouchEnded:Connect(function(p) if p==head then ends+=1 end end)
+        function touching()
+            local contact=table.find(zone:GetTouchingParts(),head)~=nil
+            assert((table.find(workspace:GetPartsInPart(head),zone)~=nil)==contact,"mesh target")
+            assert((table.find(workspace:GetPartsInPart(zone),head)~=nil)==contact,"mesh source")
+            return contact
+        end
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    assert_eq!(eval::<(usize,usize,bool)>(&lua,"return hits,ends,touching()"),(1,0,true));
+    for (x,z,expected) in [(-8,8,(1,1,false)),(-8,-8,(2,1,true)),(8,-8,(2,2,false))] {
+        lua.load(format!("zone.Position=Vector3.new({x},4,{z})")).exec().unwrap();
+        pump(&lua,&ctx,&sched,2);
+        assert_eq!(eval::<(usize,usize,bool)>(&lua,"return hits,ends,touching()"),expected);
+    }
+}
+
+#[test]
 fn an_anchored_part_moved_onto_the_standing_live_character_fires_touched_once_then_touch_ended() {
     let (lua, ctx, sched) = setup(true);
     lua.load(
@@ -758,6 +791,75 @@ fn character_only_listener_finds_unobserved_parts_in_its_world() {
     lua.load("workspace.Wall.Position = Vector3.new(100,5,0)").exec().unwrap();
     pump(&lua,&ctx,&sched,2);
     assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),"+Wall,-Wall");
+}
+
+#[test]
+fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
+    let mut pad = part("pad","Pad","ws",true,[4.,1.,2.],[0.,3.,0.]);
+    pad["properties"]["CollisionGroupId"] = json!(3);
+    pad["properties"]["CanCollide"] = json!(true);
+    pad["server_owned"] = json!(true);
+    let (lua,ctx,sched) = setup_with(true,vec![pad,json!({
+        "id":"phys","class_name":"PhysicsService","parent":"game",
+        "properties":{"CollisionGroups":"Default^0^-9\\Ghost^3^-2"}
+    })]);
+    world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(true),None).unwrap();
+    lua.load(r#"
+        pad,root = workspace.Pad,workspace.Tester.HumanoidRootPart
+        names,ids,changed = 0,0,0
+        pad.Changed:Connect(function(key)
+            if key == "CollisionGroup" or key == "CollisionGroupId" then changed += 1 end
+        end)
+        pad:GetPropertyChangedSignal("CollisionGroup"):Connect(function() names += 1 end)
+        pad:GetPropertyChangedSignal("CollisionGroupId"):Connect(function() ids += 1 end)
+        events = ""
+        pad.Touched:Connect(function(p) if p == root then events ..= "+" end end)
+        pad.TouchEnded:Connect(function(p) if p == root then events ..= "-" end end)
+        function check(group, allowed)
+            assert(pad.CollisionGroup == group, tostring(pad.CollisionGroup))
+            assert(pad.CollisionGroupId == (if group=="Ghost" then 3 else 0))
+            assert(pad:CanCollideWith(root) == allowed)
+            local copy = pad:Clone()
+            copy.Parent = workspace
+            assert(copy.CollisionGroup == group, "clone name: "..copy.CollisionGroup)
+            assert(copy.CollisionGroupId == pad.CollisionGroupId, "clone id: "..copy.CollisionGroupId)
+            assert(copy:CanCollideWith(root) == allowed)
+            copy:Destroy()
+            local ray = workspace:Raycast(Vector3.new(1.75,6,0),-Vector3.yAxis*5)
+            assert((ray ~= nil and ray.Instance == pad) == allowed)
+        end
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,3);
+    lua.load("check('Ghost',false); assert(events=='',events)").exec().unwrap();
+    for (seq,key,v,group,events) in [
+        (1,"CollisionGroup",json!("Default"),"Default","+"),
+        (2,"CollisionGroupId",json!(3),"Ghost","+-"),
+        (3,"CollisionGroupReplicate",json!("\u{0}Default"),"Default","+-+"),
+        (4,"CollisionGroupId",json!(3),"Ghost","+-+-"),
+    ] {
+        if seq == 4 {
+            lua.load("pad.CollisionGroup = 'Ghost'; pad.CollisionGroup = 'Default'").exec().unwrap();
+        }
+        world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":seq,
+            "actions":[{"kind":"set","sequence":seq,"id":"pad","fields":{(key):v}}]}),None).unwrap();
+        pump(&lua,&ctx,&sched,3);
+        lua.load(format!("check('{group}',{})",group=="Default")).exec().unwrap();
+        assert_eq!(eval::<String>(&lua,"return events"), events);
+        let changes = if seq == 4 { 6 } else { seq };
+        assert_eq!(eval::<(i32,i32)>(&lua,"return names,ids"), (changes,changes));
+    }
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":7,
+        "actions":[
+            {"kind":"set","sequence":5,"id":"pad","fields":{"CollisionGroup":"Ghost","CollisionGroupId":0}},
+            {"kind":"set","sequence":6,"id":"pad","fields":{"CollisionGroupId":0}},
+            {"kind":"set","sequence":7,"id":"pad","fields":{"CollisionGroupId":3}}
+        ]}),None).unwrap();
+    pump(&lua,&ctx,&sched,3);
+    assert_eq!(eval::<(i32,i32)>(&lua,"return names,ids"), (8,8));
+    assert_eq!(eval::<i32>(&lua,"return changed"), 8);
+    world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^-1\\Ghost^3^-1"),None).unwrap();
+    pump(&lua,&ctx,&sched,3);
+    lua.load("check('Ghost',true); assert(events=='+-+-+',events)").exec().unwrap();
 }
 
 #[test]

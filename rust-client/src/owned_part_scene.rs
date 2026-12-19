@@ -408,24 +408,31 @@ fn validate_collision_rows(rows: &[(u8, &str, u32)]) -> Option<()> {
 }
 
 fn with_collision_rows<T>(
-    view: &WorldView, root: &str, service: Option<&str>,
+    view: &WorldView, root: &str,
     read: impl FnOnce(&[(u8, &str, u32)]) -> T,
 ) -> Option<T> {
     const DEFAULT: &[(u8, &str, u32)] = &[(0, "Default", u32::MAX)];
-    let binary = view.read_only_node(root).and_then(|node| {
+    // Choose the source before decoding: an explicit empty workspace
+    // matrix resets the rules, and malformed rows must not revive stale ones.
+    let matrix = |id: &str| {
+        let node = view.read_only_node(id)?;
         let key = received::latest_key(&node, "CollisionGroupData", "CollisionGroups");
-        if key == "CollisionGroupData" { node.property(key) } else { None }
-    });
-    if let Some(v) = binary {
-        let raw = bytes(&v)?;
-        if raw.is_empty() {
-            return Some(read(DEFAULT));
-        }
+        Some((key, node.property(key)?))
+    };
+    let Some((key, value)) = matrix(root).or_else(|| view.physics_service_id().and_then(matrix)) else {
+        return received::constructor_known(view, root).then(|| read(DEFAULT));
+    };
+    let raw = bytes(&value)?;
+    if raw.is_empty() {
+        return Some(read(DEFAULT));
+    }
+    let mut rows;
+    if key == "CollisionGroupData" {
         if raw.len() < 2 || raw[0] != 1 || !(1..=32).contains(&raw[1]) {
             return None;
         }
         let count = raw[1] as usize;
-        let mut rows = Vec::with_capacity(count);
+        rows = Vec::with_capacity(count);
         let mut at = 2;
         for _ in 0..count {
             let header = raw.get(at..at + 7)?;
@@ -445,19 +452,9 @@ fn with_collision_rows<T>(
         if at != raw.len() {
             return None;
         }
-        validate_collision_rows(&rows)?;
-        return Some(read(&rows));
-    }
-    if let Some(v) = view
-        .get_property(root, "CollisionGroups")
-        .or_else(|| service.and_then(|id| view.get_property(id, "CollisionGroups")))
-    {
-        let raw = bytes(&v)?;
+    } else {
         let text = std::str::from_utf8(&raw).ok()?;
-        if text.is_empty() {
-            return Some(read(DEFAULT));
-        }
-        let mut rows = Vec::new();
+        rows = Vec::new();
         for row in text.split('\\') {
             let mut parts = row.split('^');
             let (Some(f0), Some(f1), Some(f2), None) =
@@ -474,10 +471,9 @@ fn with_collision_rows<T>(
                 return None;
             }
         }
-        validate_collision_rows(&rows)?;
-        return Some(read(&rows));
     }
-    received::constructor_known(view, root).then(|| read(DEFAULT))
+    validate_collision_rows(&rows)?;
+    Some(read(&rows))
 }
 
 pub(crate) struct CharacterGroups {
@@ -507,11 +503,7 @@ impl CharacterGroups {
 
 impl ReceivedGroups {
     pub(crate) fn read(view: &WorldView, workspace: &str) -> Option<Self> {
-        Self::with_service(view, workspace, None)
-    }
-
-    fn with_service(view: &WorldView, workspace: &str, service: Option<&str>) -> Option<Self> {
-        with_collision_rows(view, workspace, service, |rows| {
+        with_collision_rows(view, workspace, |rows| {
             let mut masks = [0; 32];
             for &(id, _, mask) in rows { masks[id as usize] = mask; }
             Self {
@@ -1370,16 +1362,12 @@ impl Scene {
     pub fn build(view: &WorldView, parents: &HashMap<String, String>) -> Self {
         let mut out = Self::default();
         let mut listeners = HashSet::new();
-        let mut service: Option<Arc<str>> = None;
         let mut roots = Vec::new();
         view.for_each_node(|n| {
             match n.class_name() {
                 "MaterialService" if out.material_service.is_none() => out.material_service = Some(n.shared_id()),
                 "MaterialVariant" if out.variants.len() <= 4096 => out.variants.push(n.shared_id()),
                 _ => {}
-            }
-            if n.class_name() == "PhysicsService" {
-                service = Some(n.shared_id());
             }
             if n.class_name() == "Workspace" {
                 roots.push(n.shared_id());
@@ -1441,7 +1429,7 @@ impl Scene {
             }
         });
         for root in roots {
-            if let Some(table) = ReceivedGroups::with_service(view, &root, service.as_deref()) {
+            if let Some(table) = ReceivedGroups::read(view, &root) {
                 out.groups.insert(root, table);
             }
         }

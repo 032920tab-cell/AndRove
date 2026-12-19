@@ -124,6 +124,7 @@ pub(super) fn relative_gravity(
 pub(super) fn crossings(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], dt: f64, gravity: f64,
     times: &mut Vec<f64>, cap: usize, colliders: Colliders<'_>, sensors: Option<&Passives<'_>>,
+    forces: &[Aabb3],
 ) {
     let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
         else { return };
@@ -171,7 +172,7 @@ pub(super) fn crossings(
     if time >= dt { return; }
     // Include both the unconstrained sweep and possible rebound travel.
     // A free pair can also collide with its other end, so only cull
-    // isolated rails with one stationary support.
+    // isolated rails with one prescribed support.
     let ends = [mc.ep0.body(), mc.ep1.body()];
     if let [Some(i), None] | [None, Some(i)] = ends {
         let body = &bodies[i];
@@ -184,10 +185,13 @@ pub(super) fn crossings(
         if !body.humanoid_flying {
             driven[1] -= gravity * horizon;
         }
+        // The rebound changes the axial speed relative to the rail.
+        // A moving stop can launch a body whose own sweep is empty.
+        let relative_rate = if ends[0].is_some() { -rate } else { rate };
         let area = Aabb3::from_center_extents(body.center(), [extent; 3])
             .swept(scale3(driven, dt))
-            .swept(scale3(axis, -dot3(driven, axis) * dt * (1. + restitution)));
-        if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, gravity, area,
+            .swept(scale3(axis, -relative_rate * dt * (1. + restitution)));
+        if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, gravity, forces, area,
             |bounds| area.overlaps(bounds, TOUCH_MARGIN)) { return; }
     }
     // A shorter step also shortens the acceleration and impulse budgets.
@@ -205,8 +209,11 @@ pub(super) fn crossings(
         time = right;
     }
     let mut speed = if time > 0. { driven_rate(time).abs() } else { rate.abs() };
-    while time < dt && times.len() < cap {
-        if time > 0. { times.push(time); }
+    // Duplicate times don't consume slots, so bound the number of
+    // predictions separately for short rails with elastic rebounds.
+    for _ in 0..=cap {
+        if time >= dt || times.len() >= cap { break; }
+        if time > 0. { insert_boundary(times,time); }
         if speed <= BOUNCE_VELOCITY_THRESHOLD || restitution == 0. { break; }
         speed *= restitution;
         let next = time + (hi - lo) / speed;

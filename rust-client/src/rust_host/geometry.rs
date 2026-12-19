@@ -310,6 +310,12 @@ pub(super) fn segment_distance(t: f64, limit: f64) -> Option<f64> {
 }
 
 fn ray_triangle(
+    o: [f64; 3], d: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], limit: f64,
+) -> Option<(f64, [f64; 3])> {
+    triangle_hit::<false>(o,d,a,b,c,limit)
+}
+
+fn triangle_hit<const HALF_OPEN: bool>(
     o: [f64; 3],
     d: [f64; 3],
     a: [f64; 3],
@@ -347,6 +353,15 @@ fn ray_triangle(
     }
     let det = wa + wb + wc;
     if det == 0. { return None; }
+    if HALF_OPEN {
+        // Give an edge to just one projected triangle per sheet. Normalize
+        // orientation first so reversing a face cannot change ownership.
+        let owns = |p: [f64;3], q: [f64;3]| {
+            (p[1] < q[1] || (p[1] == q[1] && p[0] < q[0])) == (det > 0.)
+        };
+        if (wa == 0. && !owns(v,w)) || (wb == 0. && !owns(w,u))
+            || (wc == 0. && !owns(u,v)) { return None; }
+    }
     let t = (wa*u[2] + wb*v[2] + wc*w[2]) / (det*d[z]);
     let t = segment_distance(t, limit)?;
     let mut n = cross(sub(b, a), sub(c, a));
@@ -545,6 +560,24 @@ fn ray_mesh(
     })
 }
 
+// Two touching solids contribute an exit and an entry at the same
+// distance. Neither is a boundary of the combined volume.
+fn retain_mesh_crossings<T: Copy>(hits: &mut Vec<T>, distance: impl Fn(T) -> f64) {
+    let mut kept = 0;
+    let mut i = 0;
+    while i < hits.len() {
+        let start = i;
+        let t = distance(hits[i]);
+        i += 1;
+        while i < hits.len() && (distance(hits[i])-t).abs() <= 1e-9*t.abs().max(1.) { i += 1; }
+        if (i-start)%2 == 1 {
+            hits[kept] = hits[start];
+            kept += 1;
+        }
+    }
+    hits.truncate(kept);
+}
+
 fn ray_mesh_points(
     points: &[[f64; 3]], triangles: &[Json], o: [f64; 3], d: [f64; 3],
     limit: f64, front_faces_only: bool, blocked_origin: Option<&mut bool>, work: &mut usize,
@@ -570,7 +603,11 @@ fn ray_mesh_points(
         }
         best
     };
-    if (!front_faces_only && blocked_origin.is_none()) || !mesh_is_closed(&tris) {
+    if !front_faces_only && blocked_origin.is_none() {
+        return Ok(nearest(&tris));
+    }
+    let (closed,welded) = mesh_closure(&tris);
+    if !closed {
         return Ok(nearest(&tris));
     }
     // A corner probe must start in free space, even when its ray is
@@ -588,13 +625,20 @@ fn ray_mesh_points(
     // shared by several triangles counts once.
     let mut hits: Vec<(f64, [f64; 3])> = tris
         .iter()
-        .filter_map(|t| ray_triangle(o, d, t[0], t[1], t[2], f64::MAX))
+        .filter_map(|t| if welded {
+            triangle_hit::<true>(o,d,t[0],t[1],t[2],f64::MAX)
+        } else { ray_triangle(o, d, t[0], t[1], t[2], f64::MAX) })
         .collect();
     if !hits.iter().any(|h| segment_distance(h.0, limit).is_some()) {
         return Ok(None);
     }
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9 * a.0.abs().max(b.0.abs()).max(1.));
+    if welded {
+        retain_mesh_crossings(&mut hits, |h| h.0);
+        if hits.is_empty() { return Ok(None); }
+    } else {
+        hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9 * a.0.abs().max(b.0.abs()).max(1.));
+    }
     let d_len = d[0].hypot(d[1]).hypot(d[2]);
     let at = |t: f64| [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
     // Is the stretch just after the first crossing inside the solid? Probe it
@@ -622,11 +666,17 @@ type MeshEdges = std::collections::HashMap<(MeshPointKey, MeshPointKey), usize>;
 // along their shared line. Unlike signed mass integration, ray and
 // overlap queries must also accept inconsistent triangle winding.
 fn closed_edges(edges: &MeshEdges) -> bool {
+    paired_edges(edges, false)
+}
+
+fn paired_edges(edges: &MeshEdges, allow_welds: bool) -> bool {
     let mut odd = std::collections::HashSet::new();
     for (&(a, b), &count) in edges {
         match count {
             2 => continue,
             1 => {}
+            _ if allow_welds && count % 2 == 0 => continue,
+            _ if allow_welds => {}
             _ => return false,
         }
         let delta = sub3(b.map(f64::from_bits), a.map(f64::from_bits));
@@ -644,7 +694,11 @@ fn closed_edges(edges: &MeshEdges) -> bool {
     odd.is_empty()
 }
 
+#[cfg(test)]
 fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
+    mesh_closure(tris).0
+}
+fn mesh_closure(tris: &[[[f64; 3]; 3]]) -> (bool,bool) {
     let key = |v: [f64; 3]| v.map(|x| if x == 0. { 0 } else { x.to_bits() });
     let mut edges: std::collections::HashMap<([u64; 3], [u64; 3]), usize> =
         std::collections::HashMap::with_capacity(tris.len() * 3 / 2);
@@ -655,7 +709,7 @@ fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
             *edges.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
         }
     }
-    closed_edges(&edges)
+    (paired_edges(&edges, true), edges.values().any(|&n| n>2))
 }
 /// Odd/even containment along three skewed axes, majority vote (as in
 /// geometry_part_queries), so an axis that grazes an edge is outvoted.
@@ -666,13 +720,11 @@ fn mesh_contains(tris: &[[[f64; 3]; 3]], p: [f64; 3], work: &mut usize) -> mlua:
     }
     let mut inside = 0;
     for axis in [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]] {
-        let mut hits: Vec<f64> = tris
+        let hits = tris
             .iter()
-            .filter_map(|t| ray_triangle(p, axis, t[0], t[1], t[2], f64::MAX).map(|h| h.0))
-            .collect();
-        hits.sort_by(f64::total_cmp);
-        hits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.));
-        inside += usize::from(hits.len() % 2 == 1);
+            .filter(|t| triangle_hit::<true>(p, axis, t[0], t[1], t[2], f64::MAX).is_some())
+            .count();
+        inside += usize::from(hits % 2 == 1);
     }
     Ok(inside >= 2)
 }
@@ -2654,6 +2706,9 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
             return true;
         };
         let raw = proj.raw();
+        if raw.has_property("CollisionGroupId") && raw.property("CollisionGroupId").and_then(|v| v.as_u64()) != Some(0) {
+            return false;
+        }
         if raw.has_property("CollisionGroup") && crate::physics_properties::latest_key(
             raw,"CollisionGroup","CollisionGroupReplicate") == "CollisionGroup" {
             return raw
@@ -2677,6 +2732,9 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
 }
 
 fn node_has_default_group(node: &world::Node) -> bool {
+    if node.properties.get("CollisionGroupId").is_some_and(|v| v.as_u64() != Some(0)) {
+        return false;
+    }
     if world::newer_group_wire(node) { return false; }
     if let Some(v) = node
         .local_overrides
@@ -3089,7 +3147,11 @@ fn read_collision_group_cow<'w>(
     world: &'w world::World,
     id: &str,
     class_name: &str,
+    table: &'w GroupTable,
 ) -> std::borrow::Cow<'w, str> {
+    if let Some(number) = world::received_group_id(world, id) {
+        return std::borrow::Cow::Borrowed(numeric_group_name(table, number));
+    }
     if !world.nodes.is_materialized(id) {
         let Some(proj) = world.nodes.projected(id) else {
             return std::borrow::Cow::Borrowed("Default");
@@ -3187,7 +3249,6 @@ fn filtered_in_world(
         return Ok(false);
     }
 
-    let part_group = read_collision_group_cow(world, id, class_name);
     let owned_table;
     let (table, default_mask, query_id, query_mask) = if let Some(t) = cf.groups {
         (t, cf.default_mask, cf.query_id, cf.query_mask)
@@ -3206,6 +3267,7 @@ fn filtered_in_world(
         (&owned_table, d.mask, q.id, q.mask)
     };
 
+    let part_group = read_collision_group_cow(world, id, class_name, table);
     // Without the server's collision group matrix, unknown groups behave
     // like Default (everything collides) rather than failing the query: the
     // camera's Popper raycasts against character parts in custom groups.
@@ -3871,7 +3933,8 @@ fn sensor_exclusions(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<Vec
 pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<SensorFilter> {
     let exclude = sensor_exclusions(ctx, root, part)?;
     let world = ctx.borrow();
-    let group = read_collision_group_cow(&world, part, world.nodes.class_name(part).unwrap_or("Part"));
+    let groups = query_groups(&world, root)?;
+    let group = read_collision_group_cow(&world, part, world.nodes.class_name(part).unwrap_or("Part"), &groups);
     let filter = Filter {
         exclude: if exclude.len() > 8 {
             FilterIds::Shared(exclude.into())
@@ -3883,7 +3946,6 @@ pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Res
         collision_group: if group == "Default" { "Default".into() } else { group.into_owned().into() },
         ..Filter::default()
     };
-    let groups = query_groups(&world, root)?;
     Ok(SensorFilter { filter, groups })
 }
 
@@ -5961,6 +6023,7 @@ impl GroupTable {
 
 struct WorkspaceGroups {
     id: Box<str>,
+    physics_service: Option<Box<str>>,
     epoch: u64,
     workspace_revision: u64,
     sequence: u64,
@@ -5972,7 +6035,10 @@ struct WorkspaceGroups {
 /// epochs include local writes, sequence covers receipts, and the service
 /// id distinguishes remaps. A WorldModel may have its own group matrix.
 pub(super) fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>> {
-    if world.services.get("Workspace").map(String::as_str) != Some(root) || root.len() > 128 {
+    let physics_service = world.services.get("PhysicsService").map(String::as_str);
+    if world.services.get("Workspace").map(String::as_str) != Some(root) || root.len() > 128
+        || physics_service.is_some_and(|id| id.len() > 128)
+    {
         return group_table_in_world(world, root).map(Rc::new);
     }
     let epoch = world.nodes.epoch();
@@ -5981,6 +6047,7 @@ pub(super) fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<
             && last.workspace_revision == world.snapshot.workspace_revision
             && last.sequence == world.sequence
             && last.id.as_ref() == root
+            && last.physics_service.as_deref() == physics_service
             && last.tolerate_unknown_sets == world.tolerate_unknown_sets
         {
             return Ok(Rc::clone(&last.table));
@@ -5991,6 +6058,7 @@ pub(super) fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<
     if table.rows.iter().map(|row| row.name.len()).sum::<usize>() <= 4096 {
         world.ray_cache.borrow_mut().groups = Some(Box::new(WorkspaceGroups {
             id: root.into(),
+            physics_service: physics_service.map(Into::into),
             epoch,
             workspace_revision: world.snapshot.workspace_revision,
             sequence: world.sequence,
@@ -6010,6 +6078,20 @@ fn next_collision_byte(bytes: &[u8], p: &mut usize) -> mlua::Result<u8> {
 }
 fn group_table(ctx: &WorldRef, root: &str) -> mlua::Result<GroupTable> {
     group_table_in_world(&ctx.borrow(), root)
+}
+
+pub(super) fn prefers_text_groups(world: &world::World, target: &str) -> bool {
+    let data = world::local_data(world, target);
+    let binary = "CollisionGroupData";
+    let text = "CollisionGroups";
+    let local = |key| data.is_some_and(|d| d.local_overrides.contains_key(key));
+    if local(binary) || local(text) {
+        !local(binary)
+    } else if let Some(p) = world.nodes.projected(target) {
+        crate::physics_properties::latest_key(p.raw(), binary, text) == text
+    } else {
+        data.is_some_and(|d| d.revisions.get(text) > d.revisions.get(binary))
+    }
 }
 
 pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupTable> {
@@ -6046,20 +6128,22 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
     } else {
         Some(root.as_str())
     };
+    groups_from_source(world, source, independent)
+}
+
+// Saving a model must read its own rows even when queries inherit Workspace.
+pub(super) fn stored_model_groups(world: &world::World, id: &str) -> mlua::Result<GroupTable> {
+    groups_from_source(world, Some(id), true)
+}
+
+fn groups_from_source(
+    world: &world::World,
+    source: Option<&str>,
+    independent: bool,
+) -> mlua::Result<GroupTable> {
     let read_group_prop = |target: &str| {
-        let data = world::local_data(world,target);
-        let binary = "CollisionGroupData";
-        let text = "CollisionGroups";
-        let local = |key| data.is_some_and(|d| d.local_overrides.contains_key(key));
-        let legacy = if local(binary) || local(text) {
-            !local(binary)
-        } else if let Some(p) = world.nodes.projected(target) {
-            crate::physics_properties::latest_key(p.raw(),binary,text) == text
-        } else {
-            data.is_some_and(|d| d.revisions.get(text) > d.revisions.get(binary))
-        };
-        if legacy {
-            return world::get_property_from_world(world,target,text).ok().map(|v| (v,true));
+        if prefers_text_groups(world, target) {
+            return world::get_property_from_world(world,target,"CollisionGroups").ok().map(|v| (v,true));
         }
         if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroupData") {
             Some((v, false))
@@ -6070,6 +6154,14 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
         }
     };
     let (raw, legacy) = if let Some(found) = source.and_then(read_group_prop)
+        .or_else(|| {
+            if independent { return None; }
+            // A streamed service may precede its entry in the service map.
+            let id = world.services.get("PhysicsService")
+                .filter(|id| world.nodes.is_live(id) && world.nodes.class_name(id) == Some("PhysicsService"))
+                .cloned().or_else(|| world.nodes.first_live_id_of_class("PhysicsService"))?;
+            read_group_prop(&id)
+        })
         .map(|(value, legacy)| (std::borrow::Cow::Owned(value), legacy))
         // Resolve both received encodings before either host encoding. A
         // supplied binary matrix must never mask a received legacy matrix.
@@ -6246,8 +6338,8 @@ impl PhysicsGroups {
 
     pub(super) fn excludes(&self, a: &str, b: &str) -> bool {
         let w = self.ctx.borrow();
-        let first = read_collision_group_cow(&w, a, w.nodes.class_name(a).unwrap_or("Part"));
-        let second = read_collision_group_cow(&w, b, w.nodes.class_name(b).unwrap_or("Part"));
+        let first = read_collision_group_cow(&w, a, w.nodes.class_name(a).unwrap_or("Part"), &self.table);
+        let second = read_collision_group_cow(&w, b, w.nodes.class_name(b).unwrap_or("Part"), &self.table);
         !self.table.collidable(&first, &second)
     }
 }
@@ -6290,6 +6382,18 @@ fn can_collide_with(
     // An incomplete matrix treats unknown groups as Default (see above).
     Ok(MultiValue::from_vec(vec![Value::Boolean(t.collidable(&g1,&g2))]))
 }
+fn numeric_group_name(table: &GroupTable, number: u8) -> &str {
+    if number == 0 { return "Default"; }
+    table.rows.iter().find(|row| row.id == number)
+        .map_or("Default", |row| row.name.as_str())
+}
+
+pub(super) fn received_group_name(world: &world::World, id: &str, number: u8) -> String {
+    if number == 0 { return "Default".into(); }
+    group_table_in_world(world, id)
+        .map_or_else(|_| "Default".into(), |table| numeric_group_name(&table, number).into())
+}
+
 pub(super) fn group_name_for_id(ctx: &WorldRef, id: &str, number: i64) -> mlua::Result<Option<String>> {
     if number == 0 { return Ok(Some("Default".into())); }
     Ok(group_table(ctx,id)?.rows.into_iter()
@@ -6305,6 +6409,11 @@ fn collision_group_id_getter(
     if key != "CollisionGroupId" || !world::is_a(ctx, id, "BasePart") {
         return Ok(None);
     }
+    Ok(Some(Value::Integer(current_group_id(ctx, id)?)))
+}
+
+pub(super) fn current_group_id(ctx: &WorldRef, id: &str) -> mlua::Result<i64> {
+    let key = "CollisionGroupId";
     // Studio retains explicitly assigned IDs even without a named row.
     if let Some(number) = ctx.borrow().nodes.get(id).and_then(|n| {
         if let Some(value) = n.local_overrides.get(key) { return value.as_i64(); }
@@ -6313,29 +6422,25 @@ fn collision_group_id_getter(
         if n.server_owned || n.local_overrides.contains_key("CollisionGroup") { return None; }
         n.properties.get(key)?.as_i64().filter(|id| *id != 0)
     }) {
-        return Ok(Some(Value::Integer(number)));
+        return Ok(number);
     }
     let name = world::get_property(ctx, id, "CollisionGroup")
         .ok()
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "Default".into());
-    if name == "Default" {
-        return Ok(Some(Value::Integer(0)));
-    }
+    group_id_for_name(ctx, id, &name)
+}
+
+pub(super) fn group_id_for_name(ctx: &WorldRef, id: &str, name: &str) -> mlua::Result<i64> {
+    if name == "Default" { return Ok(0); }
     let t = group_table(ctx, id)?;
     // Without the place's group definitions a named group has no id, the same answer as
     // for a name the definitions do not list. A property read never fails on one part
     // and succeeds on the next.
     if !t.complete {
-        return Ok(Some(Value::Integer(-1)));
+        return Ok(-1);
     }
-    Ok(Some(Value::Integer(
-        t.rows
-            .iter()
-            .find(|r| r.name == name)
-            .map(|r| r.id as i64)
-            .unwrap_or(-1),
-    )))
+    Ok(t.rows.iter().find(|r| r.name == name).map_or(-1, |r| i64::from(r.id)))
 }
 fn no_collision_constraints(
     lua: &Lua,

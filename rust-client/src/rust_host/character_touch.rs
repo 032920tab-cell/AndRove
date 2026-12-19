@@ -122,7 +122,7 @@ enum ContactShape {
 
 impl ContactShape {
     fn load(ctx: &world::WorldRef, id: &str) -> Self {
-        if let Ok(Some(mesh)) = FixedGeometry::query_mesh(ctx, id, &mut 0) {
+        if let Ok(Some(mesh)) = FixedGeometry::volume_mesh(ctx, id, &mut 0) {
             return Self::Mesh(Box::new(mesh));
         }
         match geometry::simulation_shape(&ctx.borrow(), id) {

@@ -1089,6 +1089,7 @@ enum ShapeGeometry {
     Hull {
         mesh: std::rc::Rc<super::geometry::FixedGeometry>,
         index: usize,
+        floors: std::cell::OnceCell<Box<[[[f64;3];3]]>>,
     },
     AxisAlignedYBox {
         center: [f64; 3],
@@ -1109,6 +1110,8 @@ enum ShapeGeometry {
     },
     Triangle {
         pts: [[f64; 3]; 3],
+        shell: Option<std::rc::Rc<super::geometry::FixedGeometry>>,
+        upper: std::cell::OnceCell<bool>,
     },
 }
 
@@ -1483,7 +1486,7 @@ mod curved_clearance_tests {
     fn triangle_support_slope_is_independent_of_winding() {
         let mut pts = [[0.; 3], [2., 2., 0.], [0., 4., 2.]];
         for _ in 0..2 {
-            let floor = ShapeGeometry::Triangle { pts };
+            let floor = ShapeGeometry::triangle(pts,None);
             let (_, height, up) = floor.column::<true>(0.5, 0.5).unwrap();
             assert_eq!(height, 1.5);
             assert!((up - 1. / 6_f64.sqrt()).abs() < 1e-9);
@@ -1516,7 +1519,168 @@ mod curved_clearance_tests {
     }
 }
 
+fn poly_planes(half: [f64;3], shape: i64, mut accept: impl FnMut([f64;3], f64) -> bool) -> bool {
+    for axis in 0..3 {
+        let mut n = [0.;3];
+        n[axis] = 1.;
+        if !accept(n, half[axis]) { return false; }
+        n[axis] = -1.;
+        if !accept(n, half[axis]) { return false; }
+    }
+    match shape {
+        3 => accept([0., 1./half[1], -1./half[2]], 0.),
+        4 => accept([-1./half[0], 1./half[1], 0.], 0.)
+            && accept([0., 1./half[1], 1./half[2]], 0.),
+        _ => true,
+    }
+}
+
 impl ShapeGeometry {
+    fn triangle(pts: [[f64;3];3], shell: Option<std::rc::Rc<super::geometry::FixedGeometry>>) -> Self {
+        Self::Triangle { pts, shell, upper: Default::default() }
+    }
+
+    // An upper face of a closed shell isn't a floating slab. Check both
+    // sides at its centroid without assuming a particular winding.
+    fn shell_top(&self) -> bool {
+        let Self::Triangle { pts: [a,b,c], shell: Some(mesh), upper } = self else { return false };
+        *upper.get_or_init(|| {
+            let mut p = [0,1,2].map(|k| (a[k]+b[k]+c[k])/3.);
+            p[1] -= 1e-6;
+            if !mesh.interior(p) { return false; }
+            p[1] += 2e-6;
+            !mesh.interior(p)
+        })
+    }
+
+    fn poly_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64, min_up: f64,
+        mut visit: impl FnMut(f64,f64) -> bool) -> bool {
+        let Self::Polyhedron { frame, half, shape, .. } = self else { return false };
+        // At parameter t, the vertical displacement y from the
+        // walk to a face satisfies up*y = gap + rate*t.
+        // Clip each upper face against the remaining half-spaces
+        // and the same foot-height band as a horizontal floor.
+        let local = mul_rot_t(&frame.rotation, [0,1,2].map(|k| mid[k]-frame.position[k]));
+        let step = mul_rot_t(&frame.rotation, delta);
+        let vertical = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
+        let mut faces = [(0.,0.,0.,true); 8];
+        let mut count = 0;
+        poly_planes(*half, *shape, |n,e| {
+            let dot = |v:[f64;3]| n[0]*v[0]+n[1]*v[1]+n[2]*v[2];
+            let up = dot(vertical);
+            faces[count] = (up, e-dot(local), -dot(step),
+                min_up == 0. || up >= (min_up-1e-7)*dot(n).sqrt());
+            count += 1;
+            true
+        });
+        let faces = &faces[..count];
+        for &(up,gap,rate,walkable) in faces {
+            if up <= 1e-12 || !walkable { continue; }
+            let (a,b) = (gap/up, rate/up);
+            let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+            let mut clip = |x:f64,d:f64| {
+                if d > 0. { lo = lo.max(-x/d); }
+                else if d < 0. { hi = hi.min(-x/d); }
+                else if x < 0. { return false; }
+                lo <= hi
+            };
+            if clip(band+a,b) && clip(band-a,-b)
+                && faces.iter().all(|&(u,g,r,_)| clip(g-u*a+1e-10,r-u*b)) {
+                if visit(lo,hi) { return true; }
+            }
+        }
+        false
+    }
+
+    // Split at the projected outline and both edges of the foot-height
+    // band. Between consecutive roots the upper surface is either always
+    // inside the band or always outside it, even on an inclined cylinder.
+    fn curved_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64, min_up: f64,
+        mut visit: impl FnMut(f64,f64) -> bool) -> bool {
+        let Self::Curved { frame, half, shape } = self else { return false };
+        let rel = [0,1,2].map(|k| mid[k]-frame.position[k]);
+        // Two endpoints, eight band roots, two side tangencies, four rim
+        // roots and two crossings of the configured slope threshold.
+        let mut cuts = [-0.5; 18];
+        let threshold = (min_up-1e-7).max(0.);
+        cuts[1] = 0.5;
+        let mut count = 2;
+        let mut add = |t: f64| {
+            if t > -0.5 && t < 0.5 {
+                cuts[count] = t;
+                count += 1;
+            }
+        };
+        let circle = |p:[f64;2], v:[f64;2], r:f64, emit:&mut dyn FnMut(f64)| {
+            let speed = v[0]*v[0]+v[1]*v[1];
+            if speed == 0. { return; }
+            let cross = p[0]*v[1]-p[1]*v[0];
+            let disc = r*r*speed-cross*cross;
+            if disc < 0. { return; }
+            let center = -(p[0]*v[0]+p[1]*v[1])/speed;
+            let span = disc.sqrt()/speed;
+            emit(center-span);
+            emit(center+span);
+        };
+        if *shape == 0 {
+            let r = half[0];
+            circle([rel[0],rel[2]], [delta[0],delta[2]], r, &mut add);
+            if threshold > 0. {
+                circle([rel[0],rel[2]], [delta[0],delta[2]], r*(1.-threshold*threshold).sqrt(), &mut add);
+            }
+            let speed = delta.iter().map(|x| x*x).sum::<f64>();
+            if speed > 0. {
+                for edge in [-band,band] {
+                    let p = [rel[0],rel[1]+edge,rel[2]];
+                    let t = -(0..3).map(|k| p[k]*delta[k]).sum::<f64>()/speed;
+                    let d2 = (0..3).map(|k| (p[k]+t*delta[k]).powi(2)).sum::<f64>();
+                    if d2 <= r*r {
+                        let span = ((r*r-d2)/speed).sqrt();
+                        add(t-span);
+                        add(t+span);
+                    }
+                }
+            }
+        } else {
+            let p = mul_rot_t(&frame.rotation, rel);
+            let v = mul_rot_t(&frame.rotation, delta);
+            let u = [frame.rotation[3],frame.rotation[4],frame.rotation[5]];
+            let r = half[1];
+            for edge in [-band,band] {
+                circle([p[1]+edge*u[1],p[2]+edge*u[2]], [v[1],v[2]], r, &mut add);
+                if v[0] != 0. {
+                    for cap in [-half[0],half[0]] { add((cap-p[0]-edge*u[0])/v[0]); }
+                }
+            }
+            let cross = |a:[f64;3]| a[1]*u[2]-a[2]*u[1];
+            if cross(v) != 0. {
+                let limit = r*u[1].hypot(u[2]);
+                for side in [-limit,limit] { add((side-cross(p))/cross(v)); }
+                // On the curved wall, up² = |vertical_yz|² - (cross/r)².
+                let slope_sq = u[1]*u[1]+u[2]*u[2]-threshold*threshold;
+                if threshold > 0. && slope_sq > 0. {
+                    let edge = r*slope_sq.sqrt();
+                    for side in [-edge,edge] { add((side-cross(p))/cross(v)); }
+                }
+            }
+            // Eliminate vertical displacement at each cap without dividing
+            // by a nearly horizontal axis. Horizontal caps were cut above.
+            if u[0] != 0. {
+                for cap in [-half[0],half[0]] {
+                    circle([1,2].map(|k| p[k]*u[0]+(cap-p[0])*u[k]),
+                        [1,2].map(|k| v[k]*u[0]-v[0]*u[k]), r*u[0].abs(), &mut add);
+                }
+            }
+        }
+        cuts[..count].sort_unstable_by(f64::total_cmp);
+        cuts[..count].windows(2).any(|pair| {
+            let t = (pair[0]+pair[1])*0.5;
+            pair[0] < pair[1] && self.column::<true>(mid[0]+t*delta[0],mid[2]+t*delta[2])
+                .is_some_and(|(_,top,up)| up >= threshold && (top-mid[1]-t*delta[1]).abs() <= band)
+                && visit(pair[0],pair[1])
+        })
+    }
+
     /// Exact vertical interval `[y_bottom, y_top]` where `(x, *, z)` lies inside this shape.
     fn vertical_span_at(&self, x: f64, z: f64) -> Option<(f64, f64)> {
         self.column::<false>(x,z).map(|(lo,hi,_)| (lo,hi))
@@ -1527,7 +1691,7 @@ impl ShapeGeometry {
     fn column<const SLOPE: bool>(&self, x: f64, z: f64) -> Option<(f64, f64, f64)> {
         match self {
             Self::Interior(_) | Self::MeshZone(_) => None,
-            Self::Hull { mesh, index } => mesh.hull_column(*index,x,z),
+            Self::Hull { mesh, index, .. } => mesh.hull_column(*index,x,z),
             Self::AxisAlignedYBox {
                 center,
                 rot_xz,
@@ -1559,7 +1723,7 @@ impl ShapeGeometry {
                 let mut y_lo = f64::NEG_INFINITY;
                 let mut y_hi = f64::INFINITY;
                 let mut up = 1.;
-                let mut clip_plane = |n: [f64; 3], e: f64| -> bool {
+                let clip_plane = |n: [f64; 3], e: f64| -> bool {
                     let den = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
                     let gap = e - (n[0] * o[0] + n[1] * o[1] + n[2] * o[2]);
                     if den.abs() < 1e-12 {
@@ -1576,22 +1740,7 @@ impl ShapeGeometry {
                     }
                     y_lo <= y_hi + 1e-7
                 };
-                if !clip_plane([1.0, 0.0, 0.0], half[0])
-                    || !clip_plane([-1.0, 0.0, 0.0], half[0])
-                    || !clip_plane([0.0, 1.0, 0.0], half[1])
-                    || !clip_plane([0.0, -1.0, 0.0], half[1])
-                    || !clip_plane([0.0, 0.0, 1.0], half[2])
-                    || !clip_plane([0.0, 0.0, -1.0], half[2])
-                {
-                    return None;
-                }
-                if *shape == 3 && !clip_plane([0.0, 1.0 / half[1], -1.0 / half[2]], 0.0) {
-                    return None;
-                }
-                if *shape == 4
-                    && (!clip_plane([-1.0 / half[0], 1.0 / half[1], 0.0], 0.0)
-                        || !clip_plane([0.0, 1.0 / half[1], 1.0 / half[2]], 0.0))
-                {
+                if !poly_planes(*half, *shape, clip_plane) {
                     return None;
                 }
                 if y_lo.is_finite() && y_hi.is_finite() {
@@ -1650,7 +1799,7 @@ impl ShapeGeometry {
                 }
                 (lo <= hi && lo.is_finite() && hi.is_finite()).then_some((py + lo, py + hi, up))
             }
-            Self::Triangle { pts } => {
+            Self::Triangle { pts, .. } => {
                 // Vertical ray through (x, z) hitting triangle pts.
                 let ax = pts[0][0];
                 let az = pts[0][2];
@@ -1691,7 +1840,7 @@ impl ShapeGeometry {
         match self {
             Self::Interior(mesh) => mesh.interior([cx,(y_lo+y_hi)*0.5,cz]),
             Self::MeshZone(mesh) => mesh.clearance_blocked(None,cx,cz,radius,y_lo,y_hi),
-            Self::Hull { mesh, index } => mesh.clearance_blocked(Some(*index),cx,cz,radius,y_lo,y_hi),
+            Self::Hull { mesh, index, .. } => mesh.clearance_blocked(Some(*index),cx,cz,radius,y_lo,y_hi),
             Self::AxisAlignedYBox {
                 center,
                 rot_xz,
@@ -1767,7 +1916,7 @@ impl ShapeGeometry {
                 };
                 primitives_overlap(&obstacle, &agent).unwrap_or(true)
             }
-            Self::Triangle { pts } => {
+            Self::Triangle { pts, .. } => {
                 let mut clipped = [[0.0; 2]; 12];
                 let mut count = 0usize;
                 for v in pts {
@@ -2006,7 +2155,9 @@ fn bounded_label(value: Option<Json>) -> String {
 
 struct NavWorld {
     forbidden_floors: bool,
-    expensive_floors: bool,
+    priced_floors: bool,
+    discounted_floors: bool,
+    priced_zones: bool,
     links: Vec<links::Link>,
     solids: Vec<SolidObstacle>,
     zones: Vec<ModifierZone>,
@@ -2023,6 +2174,108 @@ const MIN_ZONE_RADIUS: f64 = 0.25;
 
 fn zone_radius(radius: f64, scale: f32) -> f64 {
     (radius * 0.5 * f64::from(scale)).max(MIN_ZONE_RADIUS)
+}
+
+impl ModifierZone {
+    fn covers(&self, [x,y,z]: [f64;3], params: &AgentParameters) -> bool {
+        self.bounds.high[1] >= y-0.1 && self.bounds.low[1] <= y+params.height
+            && self.geom.intersects_cylinder(x,z,zone_radius(params.radius,self.clearance_scale),
+                y-0.05,y+params.height)
+    }
+}
+
+#[test]
+fn shortcut_checks_use_the_combined_rate_on_a_thin_strip() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(48,1,32),v(0,-.5,0)
+        local zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide,zone.Size,zone.Position=true,false,v(48,4,32),v(0,2,0)
+        Instance.new("PathfindingModifier",zone).Label="District"
+        local ice=Instance.new("Part",workspace)
+        ice.Anchored,ice.Size,ice.Position=true,v(.06,1,8),v(.37,-.5,0)
+        ice.Material=Enum.Material.Ice
+    "#).exec().unwrap();
+    let mut params = AgentParameters::default();
+    params.costs.insert("Ice".into(),50.);
+    for price in [100.,0.25] {
+        params.costs.insert("District".into(),price);
+        let nav = NavWorld::build(&ctx,&params,Bounds { low: [-20.;3], high: [20.;3] }).unwrap();
+        for z in [0.,8.] {
+            assert_eq!(walk_los_clear(&nav,&params,[-16.,0.,z],[16.,0.,z],price,"District"),
+                z==8., "zone rate {price}, z={z}");
+        }
+    }
+}
+
+#[test]
+fn walk_and_smoothing_check_slope_between_supported_samples() {
+    for kind in ["block","mesh","hull","cylinder","ball"] {
+        let (lua, ctx, _) = super::pathfinding_tests::setup();
+        lua.globals().set("kind",kind).unwrap();
+        lua.load(r#"
+            local v=Vector3.new
+            for _,x in {-15.8,16.8} do
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.Size,p.Position=true,v(32,1,10),v(x,-.5,0)
+            end
+            local bridge=Instance.new("Part")
+            bridge.Size=v(.8,.1,6)
+            if kind=="mesh" or kind=="hull" then
+                local g=game:GetService("GeometryService")
+                bridge=if kind=="mesh" then g:BakeToMeshAsync(bridge)
+                    else g:BakeToMeshAsync(bridge,{CollisionFidelity=Enum.CollisionFidelity.Hull})
+            end
+            bridge.Anchored,bridge.Parent=true,workspace
+            if kind=="cylinder" or kind=="ball" then
+                bridge.Shape=if kind=="ball" then Enum.PartType.Ball else Enum.PartType.Cylinder
+                bridge.Size=if kind=="ball" then v(1,1,1) else v(.8,1,1)
+                bridge.Position=v(.5,-.4,.3)
+            else
+                bridge.CFrame=CFrame.new(.5,-.12,0)*CFrame.Angles(math.pi/4,0,0)
+            end
+        "#).exec().unwrap();
+        let mut params=AgentParameters::navigation_default();
+        let nav=NavWorld::build(&ctx,&params,Bounds { low:[-8.;3],high:[8.;3] }).unwrap();
+        for (angle,allowed) in [(60_f64,true),(20.,false)] {
+            params.min_surface_up=angle.to_radians().cos();
+            for (a,b) in [([0.;3],[2.,0.,0.]),([2.,0.,0.],[0.;3])] {
+                assert_eq!(check_walk_step(&nav,&params,a,b),allowed,"walk {kind} {angle}");
+                assert_eq!(walk_los_clear(&nav,&params,a,b,1.,""),allowed,"smooth {kind} {angle}");
+            }
+        }
+    }
+}
+
+#[test]
+fn floor_boundaries_charge_distance_in_either_direction() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        for _,side in {-1,1} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(4,1,8),Vector3.new(side*2,-.5,0)
+            p.Material=if side<0 then Enum.Material.Ice else Enum.Material.Mud
+        end
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    for (ice,mud) in [(1.,5.),(0.25,1.),(0.25,0.75),(0.5,3.)] {
+        params.costs.insert("Ice".into(),ice);
+        params.costs.insert("Mud".into(),mud);
+        let nav = NavWorld::build(&ctx,&params,Bounds { low: [-5.;3], high: [5.;3] }).unwrap();
+        // One quarter ice, three quarters mud. The destination alone
+        // must not determine how much the entire step costs.
+        let expected = (0.25*ice+0.75*mud) as f32;
+        for (x,y) in [(-0.5,1.5),(1.5,-0.5)] {
+            let (cost,_) = nav.evaluate_standing(y,0.,0.,&params).unwrap();
+            assert_eq!(nav.edge_price([x,0.,0.],[y,0.,0.],cost as f32,&params),expected);
+        }
+        // At the exact seam standing sees both floors. Only the surface
+        // with positive travel distance should contribute.
+        let (seam,_) = nav.evaluate_standing(0.,0.,0.,&params).unwrap();
+        assert_eq!(nav.edge_price([-1.,0.,0.],[0.;3],seam as f32,&params),ice as f32);
+    }
 }
 
 #[test]
@@ -2043,6 +2296,76 @@ fn overlapping_floor_costs_charge_only_the_highest_rate_per_interval() {
     for x in [-1., 1.] {
         assert_eq!(nav.walk_cost([x,0.,0.], [-x,0.,0.], 1.), 3.5);
         assert_eq!(nav.walk_cost([x,4.,0.], [-x,4.,0.], 1.), 1.);
+    }
+}
+
+#[test]
+fn discounted_zone_prices_are_symmetric_at_boundaries_and_overlaps() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(10,1,10),v(0,-.5,0)
+        local function zone(name,x)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.CanCollide,p.Size,p.Position=true,false,v(1.5,2,4),v(x,1,0)
+            Instance.new("PathfindingModifier",p).Label=name
+        end
+        zone("Road",1)
+        zone("Danger",2)
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    params.radius = 0.5;
+    params.costs.insert("Road".into(),0.25);
+    for (danger,expected) in [(1.,0.625),(4.,1.5625)] {
+        params.costs.insert("Danger".into(),danger);
+        let nav = NavWorld::build(&ctx,&params,Bounds { low: [-5.;3], high: [5.;3] }).unwrap();
+        let price = |a,b| {
+            let (cost,_) = nav.evaluate_standing(b,0.,0.,&params).unwrap();
+            nav.edge_price([a,0.,0.],[b,0.,0.],cost as f32,&params)
+        };
+        // Road covers [0,2], danger covers [1,3], with a shared stud.
+        assert_eq!(price(-0.5,0.5),0.625);
+        assert_eq!(price(0.5,-0.5),0.625);
+        assert_eq!(price(-0.5,3.5),expected);
+        assert_eq!(price(3.5,-0.5),expected);
+    }
+    // Both discounts together underflow even in f64. The undiscounted
+    // quarter of the edge still costs 3x for its ice floor.
+    lua.load("workspace.Part.Material=Enum.Material.Ice").exec().unwrap();
+    params.costs.insert("Ice".into(),3.);
+    params.costs.insert("Road".into(),1e-200);
+    params.costs.insert("Danger".into(),1e-200);
+    let nav = NavWorld::build(&ctx,&params,Bounds { low: [-5.;3], high: [5.;3] }).unwrap();
+    assert_eq!(nav.edge_price([-0.5,0.,0.],[1.5,0.,0.],0.,&params),0.75);
+}
+
+#[test]
+fn floor_and_zone_prices_multiply_only_on_their_shared_interval() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(8,1,8),v(0,-.5,0)
+        local ice=Instance.new("Part",workspace)
+        ice.Anchored,ice.Size,ice.Position=true,v(1,1,4),v(-1,-.5,0)
+        ice.Material=Enum.Material.Ice
+        zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide,zone.Size=true,false,v(.5,2,4)
+        Instance.new("PathfindingModifier",zone).Label="Danger"
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    params.radius = 0.5;
+    params.costs.insert("Ice".into(), 3.);
+    params.costs.insert("Danger".into(), 5.);
+    // Four studs of travel, one stud each of ice and danger. Their
+    // overlap is zero, half a stud, then a full stud.
+    for (center, expected) in [(1.,2.5),(-0.5,3.5),(-1.,4.5)] {
+        lua.load(format!("zone.Position=Vector3.new({center},1,0)")).exec().unwrap();
+        let nav = NavWorld::build(&ctx,&params,Bounds { low: [-5.;3], high: [5.;3] }).unwrap();
+        for x in [-2.,2.] {
+            assert_eq!(nav.edge_price([x,0.,0.],[-x,0.,0.],1.,&params),expected);
+        }
     }
 }
 
@@ -2382,7 +2705,204 @@ fn snap_rings_keep_original_tie_order_without_interior_points() {
     }
 }
 
+// Clip a horizontal walk projection against the three barycentric
+// half-spaces, returning the face height and its rate along the walk.
+fn triangle_walk([a,b,c]: &[[f64;3];3], mid: [f64;3], delta: [f64;3], tolerance: f64,
+    mut clip: impl FnMut(f64,f64) -> bool) -> Option<(f64,f64)> {
+    let u = [0,1,2].map(|k| b[k]-a[k]);
+    let v = [0,1,2].map(|k| c[k]-a[k]);
+    let det = u[0]*v[2]-u[2]*v[0];
+    if det.abs() < 1e-9 { return None; }
+    let coords = |x:f64,z:f64| ((x*v[2]-z*v[0])/det,(z*u[0]-x*u[2])/det);
+    let (s,t) = coords(mid[0]-a[0],mid[2]-a[2]);
+    let (ds,dt) = coords(delta[0],delta[2]);
+    if !clip(s+tolerance,ds) || !clip(t+tolerance,dt) || !clip(1.-s-t+tolerance,-ds-dt) {
+        return None;
+    }
+    Some((a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1]))
+}
+
+fn triangle_support(pts: &[[f64;3];3], mid: [f64;3], delta: [f64;3], band: f64, min_up: f64) -> Option<(f64,f64)> {
+    let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+    let mut inside = |a:f64,d:f64| {
+        if d > 0. { lo = lo.max(-a/d); }
+        else if d < 0. { hi = hi.min(-a/d); }
+        else if a < 0. { return false; }
+        lo <= hi
+    };
+    let (height,slope) = triangle_walk(pts,mid,delta,1e-6,&mut inside)?;
+    if min_up > 0. {
+        let [a,b,c] = pts;
+        let u = [0,1,2].map(|k| b[k]-a[k]);
+        let v = [0,1,2].map(|k| c[k]-a[k]);
+        let nx = u[1]*v[2]-u[2]*v[1];
+        let ny = u[2]*v[0]-u[0]*v[2];
+        let nz = u[0]*v[1]-u[1]*v[0];
+        if ny.abs() < (min_up-1e-7)*(nx*nx+ny*ny+nz*nz).sqrt() { return None; }
+    }
+    let gap = mid[1]-height;
+    let rate = delta[1]-slope;
+    (inside(band+gap,rate) && inside(band-gap,-rate)).then_some((lo,hi))
+}
+
 impl NavWorld {
+    // The upper-body cylinder leaves room for steps. A low, narrow wall
+    // can fit in that space and between two foot probes. Check the actual
+    // rotated footprint before trusting a clear pair of samples.
+    fn hidden_step(&self, from: [f64;3], to: [f64;3], samples: usize, params: &AgentParameters) -> bool {
+        if self.solids.len() < 2 { return false; }
+        let delta = [0,1,2].map(|k| (to[k]-from[k])/samples as f64);
+        for i in 0..samples {
+            let mid = [0,1,2].map(|k| from[k]+(i as f64+0.5)*delta[k]);
+            let Some(bucket) = self.bucket_index(mid[0],mid[2]) else { continue };
+            let feet = mid[1]+delta[1].abs()*0.5;
+            for &id in &self.solid_buckets[bucket] {
+                let solid = &self.solids[id as usize];
+                if solid.bounds.high[1] <= feet+params.max_step+1e-5
+                    || solid.bounds.low[1] >= feet+params.height-0.02 { continue; }
+                let ShapeGeometry::AxisAlignedYBox { center, half, rot_xz:r } = &solid.geom
+                    else {
+                        // A long diagonal strip can cross only a tiny part
+                        // of the step even when its bounds cover both probes.
+                        let b = solid.bounds;
+                        if [0,2].into_iter().any(|k| {
+                            let radius = delta[k].abs()*0.5;
+                            mid[k]+radius < b.low[k] || mid[k]-radius > b.high[k]
+                        }) { continue; }
+                        let low = feet+params.max_step+1e-5;
+                        let high = feet+params.height-0.02;
+                        if high <= low { continue; }
+                        let center = [mid[0],(low+high)*0.5,mid[2]];
+                        let step = [delta[0],0.,delta[2]];
+                        let band = (high-low)*0.5;
+                        // Adjacent faces and curved surface cuts belong to
+                        // one obstacle. A seam isn't a separate hidden step.
+                        let (mut lo,mut hi) = (0.5_f64,-0.5_f64);
+                        let mut include = |a:f64,b:f64| {
+                            if a < b {
+                                lo = lo.min(a);
+                                hi = hi.max(b);
+                            }
+                            lo <= -0.5 || hi >= 0.5
+                        };
+                        let mut raised = |pts: &[[f64;3];3]| triangle_support(pts,center,step,band,0.)
+                            .is_some_and(|(a,b)| include(a,b));
+                        match &solid.geom {
+                            ShapeGeometry::Polyhedron { .. } =>
+                                solid.geom.poly_crossings(center,step,band,0.,include),
+                            ShapeGeometry::Curved { .. } =>
+                                solid.geom.curved_crossings(center,step,band,0.,include),
+                            ShapeGeometry::Triangle { pts, .. } => raised(pts),
+                            ShapeGeometry::Hull { mesh,index,floors } => floors
+                                .get_or_init(|| mesh.navigation_hull_faces(*index)).iter().any(raised),
+                            _ => false,
+                        };
+                        if lo > -0.5 && hi < 0.5 && lo < hi { return true; }
+                        continue;
+                    };
+                let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                for (x,z,h) in [(r[0],r[2],half[0]),(r[1],r[3],half[2])] {
+                    let a = x*(mid[0]-center[0])+z*(mid[2]-center[2]);
+                    let d = x*delta[0]+z*delta[2];
+                    if d == 0. {
+                        if a.abs() > h { hi = -1.; break; }
+                    } else {
+                        let (p,q) = ((-h-a)/d,(h-a)/d);
+                        lo = lo.max(p.min(q));
+                        hi = hi.min(p.max(q));
+                    }
+                }
+                // Steps reaching a probe are resolved by the usual layer
+                // solver, which knows the preceding stair height.
+                if lo > -0.5 && hi < 0.5 && lo < hi { return true; }
+            }
+        }
+        false
+    }
+
+    // A point sample on either bank does not prove the space between
+    // them is supported. Reject uncovered intervals, leaving actual
+    // standing height and slope checks to the ordinary layer probes.
+    fn spans_gap(&self, from: [f64;3], to: [f64;3], samples: usize, band: f64, min_up: f64) -> bool {
+        if self.solids.len() == 1 && matches!(self.solids[0].geom, ShapeGeometry::AxisAlignedYBox { .. }) {
+            return false;
+        }
+        let delta = [0,1,2].map(|k| (to[k]-from[k])/samples as f64);
+        let mut spans = Vec::new();
+        for i in 0..samples {
+            let mid = [0,1,2].map(|k| from[k]+(i as f64+0.5)*delta[k]);
+            // Buckets include half a stud of padding; each probe spans
+            // at most one stud horizontally.
+            let Some(index) = self.bucket_index(mid[0],mid[2]) else { return true };
+            let mut reach = -0.5_f64;
+            spans.clear();
+            for &id in &self.solid_buckets[index] {
+                let solid = &self.solids[id as usize];
+                let b = solid.bounds;
+                let margin = band + delta[1].abs()*0.5;
+                if b.high[1] < mid[1]-margin || b.low[1] > mid[1]+margin { continue; }
+                let mut cover = |lo:f64,hi:f64| {
+                    if hi > reach {
+                        if lo <= reach { reach = hi; }
+                        else { spans.push((lo,hi)); }
+                    }
+                    reach >= 0.5
+                };
+                let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                let mut clip = |a:f64,d:f64,h:f64| {
+                    let h = h+1e-5;
+                    if d == 0. { return a.abs() <= h; }
+                    let (p,q) = ((-h-a)/d,(h-a)/d);
+                    lo = lo.max(p.min(q));
+                    hi = hi.min(p.max(q));
+                    lo <= hi
+                };
+                if let ShapeGeometry::Triangle { pts, .. } = &solid.geom {
+                    let Some(span) = triangle_support(pts,mid,delta,band,min_up) else { continue };
+                    (lo,hi) = span;
+                } else if matches!(solid.geom, ShapeGeometry::Interior(_)) {
+                    // The shell tests containment, not support. Only the
+                    // mesh's individual faces can bridge an opening.
+                    continue;
+                } else if let ShapeGeometry::AxisAlignedYBox {center,half,rot_xz:r} = &solid.geom {
+                    if b.high[1] > mid[1]+margin { continue; }
+                    let mut axis = |x:f64,z:f64,h:f64| clip(
+                        x*(mid[0]-center[0])+z*(mid[2]-center[2]),x*delta[0]+z*delta[2],h);
+                    if !axis(r[0],r[2],half[0]) || !axis(r[1],r[3],half[2]) { continue; }
+                } else {
+                    // Cull the whole subsegment before solving individual surfaces.
+                    if ![0,2].into_iter().all(|k| clip(mid[k]-(b.low[k]+b.high[k])*0.5,
+                        delta[k],(b.high[k]-b.low[k])*0.5)) { continue; }
+                    if matches!(solid.geom, ShapeGeometry::Curved { .. }) {
+                        if solid.geom.curved_crossings(mid,delta,band,min_up,cover) { break; }
+                        continue;
+                    }
+                    if matches!(solid.geom, ShapeGeometry::Polyhedron { .. }) {
+                        if solid.geom.poly_crossings(mid,delta,band,min_up,cover) { break; }
+                        continue;
+                    }
+                    if let ShapeGeometry::Hull { mesh, index, floors } = &solid.geom {
+                        let faces = floors.get_or_init(|| mesh.navigation_hull_faces(*index));
+                        if !faces.is_empty() {
+                            if faces.iter().filter_map(|pts| triangle_support(pts,mid,delta,band,min_up))
+                                .any(|(a,b)| cover(a,b)) { break; }
+                            continue;
+                        }
+                    }
+                }
+                if cover(lo,hi) { break; }
+            }
+            if reach >= 0.5 { continue; }
+            spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+            for &(lo,hi) in &spans {
+                if lo > reach { return true; }
+                reach = reach.max(hi);
+            }
+            if reach < 0.5 { return true; }
+        }
+        false
+    }
+
     // Conservatively clip the centerline against an obstacle expanded
     // by the agent's footprint. A miss proves the entire walk is clear.
     fn outside_walk(b: Bounds, from: [f64;3], to: [f64;3], height: f64, radius: f64) -> bool {
@@ -2553,9 +3073,14 @@ impl NavWorld {
         // So an agent's own character never blocks its path.
         let character_roots = character_roots(&world, &workspace_id);
         let mut character_memo: HashMap<String, bool> = HashMap::new();
+        // Share nearest-ancestor lookups across sibling obstacles, including
+        // misses. Keep this cache local so reparenting takes effect next scan.
+        let mut inherited = HashMap::new();
+        let mut ancestors = Vec::new();
 
         let rows = super::geometry::RayCache::navigation_rows(&world);
         let mut mesh_work = 0;
+        let mut mesh_index_budget = 256 * 1024;
         let mut pending_meshes = Vec::new();
         for id in rows.navigation_candidates(candidates.low, candidates.high) {
             if !world.nodes.is_live(id) {
@@ -2595,23 +3120,26 @@ impl NavWorld {
                 continue;
             }
 
-            let modifier = part_modifiers.get(id).cloned().or_else(|| {
+            let modifier = part_modifiers.get(id).or_else(|| {
                 if model_modifiers.is_empty() {
                     return None;
                 }
-                let mut cur = world.nodes.live_parent(id);
-                let mut depth = 0;
-                while let Some(pid) = cur {
-                    if let Some(m) = model_modifiers.get(&pid) {
-                        return Some(m.clone());
+                // in_workspace_root already validated this chain.
+                let mut cur = world.nodes.live_parent_str(id);
+                let found = loop {
+                    let Some(pid) = cur else { break None };
+                    if pid == workspace_id { break None; }
+                    if let Some(m) = model_modifiers.get(pid.as_ref()) {
+                        break Some(m);
                     }
-                    depth += 1;
-                    if depth > 32 || pid == workspace_id {
-                        break;
+                    if let Some(&cached) = inherited.get(pid.as_ref()) {
+                        break cached;
                     }
-                    cur = world.nodes.live_parent(&pid);
-                }
-                None
+                    cur = world.nodes.live_parent_str(&pid);
+                    ancestors.push(pid);
+                };
+                inherited.extend(ancestors.drain(..).map(|parent| (parent, found)));
+                found
             });
 
             let can_collide = read_prop_non_materializing(&world, id, cls, "CanCollide")
@@ -2682,7 +3210,8 @@ impl NavWorld {
                     if zones.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                     // One modifier per part, independent of triangle count.
                     let geom = if super::geometry::fixed_mesh(&world, id) {
-                        super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
+                        super::geometry::FixedGeometry::navigation_mesh(ctx, id, &mut mesh_work,
+                            &mut mesh_index_budget, true)
                             .ok().flatten().map(|m| ShapeGeometry::MeshZone(std::rc::Rc::new(m)))
                             .unwrap_or(geom)
                     } else { geom };
@@ -2714,7 +3243,8 @@ impl NavWorld {
         // Descending slots allow removing an empty mesh without changing
         // the indices of any pending reservations.
         'expand: for (slot, id) in pending_meshes.into_iter().rev() {
-            let Ok(Some(mesh)) = super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
+            let Ok(Some(mesh)) = super::geometry::FixedGeometry::navigation_mesh(ctx, id, &mut mesh_work,
+                &mut mesh_index_budget, false)
                 else { continue };
             let mesh = std::rc::Rc::new(mesh);
             let expanded_bounds = expanded_bounds.with_clearance(params.radius, solids[slot].clearance_scale);
@@ -2733,8 +3263,8 @@ impl NavWorld {
                     continue 'expand;
                 }
                 let geom = match triangle {
-                    Some(pts) => ShapeGeometry::Triangle { pts },
-                    None => ShapeGeometry::Hull { mesh: mesh.clone(), index },
+                    Some(pts) => ShapeGeometry::triangle(pts,mesh.closed_shell().then(|| mesh.clone())),
+                    None => ShapeGeometry::Hull { mesh: mesh.clone(), index, floors: Default::default() },
                 };
                 let piece = SolidObstacle {
                     clearance_scale: solids[slot].clearance_scale,
@@ -2819,7 +3349,9 @@ impl NavWorld {
 
         let mut nav = Self {
             forbidden_floors: solids.iter().any(|s| s.cost_mult.is_infinite()),
-            expensive_floors: solids.iter().any(|s| s.cost_mult.is_finite() && s.cost_mult > 1.),
+            priced_floors: solids.iter().any(|s| s.cost_mult.is_finite() && s.cost_mult != 1.),
+            discounted_floors: solids.iter().any(|s| s.cost_mult < 1.),
+            priced_zones: zones.iter().any(|z| z.cost_mult.is_finite() && z.cost_mult != 1.),
             links: Vec::new(),
             solids,
             zones,
@@ -2990,7 +3522,7 @@ impl NavWorld {
                         solids.push(SolidObstacle {
                             clearance_scale: 1.,
                             bounds,
-                            geom: ShapeGeometry::Triangle { pts },
+                            geom: ShapeGeometry::triangle(pts,None),
                             cost_mult,
                             label: String::new(),
                             is_truss: false,
@@ -3051,6 +3583,25 @@ impl NavWorld {
         params: &AgentParameters,
         radius_clear: bool,
     ) -> Option<(f64, String)> {
+        let (mut cost_mult, floor_obs_idx, bidx) =
+            self.support_price(x, floor_y, z, params, radius_clear)?;
+        let mut label = self.solids[floor_obs_idx].label.clone();
+        for &zone_idx in &self.zone_buckets[bidx] {
+            let zone = &self.zones[zone_idx as usize];
+            if !zone.covers([x,floor_y,z], params) { continue; }
+            if zone.cost_mult.is_infinite() {
+                return Some((f64::INFINITY, label));
+            }
+            cost_mult *= zone.cost_mult;
+            if !zone.label.is_empty() {
+                label.clone_from(&zone.label);
+            }
+        }
+        Some((cost_mult, label))
+    }
+
+    fn support_price(&self, x: f64, floor_y: f64, z: f64, params: &AgentParameters,
+        radius_clear: bool) -> Option<(f64, usize, usize)> {
         let Some(bidx) = self.bucket_index(x, z) else {
             return None;
         };
@@ -3118,38 +3669,13 @@ impl NavWorld {
                     floor_y + 0.08,
                     head_y - 0.02,
                 )
+                && !obs.geom.shell_top()
             {
                 return None;
             }
         }
 
-        let (mut cost_mult, floor_obs_idx) = best_floor_cost?;
-        let mut label = self.solids[floor_obs_idx].label.clone();
-
-        // 2. Check overlapping PathfindingModifier zones (`PassThrough = true` or `CanCollide = false`).
-        for &zone_idx in &self.zone_buckets[bidx] {
-            let zone = &self.zones[zone_idx as usize];
-            if zone.bounds.high[1] < floor_y - 0.1 || zone.bounds.low[1] > head_y {
-                continue;
-            }
-            if zone.geom.intersects_cylinder(
-                x,
-                z,
-                zone_radius(params.radius, zone.clearance_scale),
-                floor_y - 0.05,
-                head_y,
-            ) {
-                if zone.cost_mult.is_infinite() {
-                    return Some((f64::INFINITY, label));
-                }
-                cost_mult *= zone.cost_mult;
-                if !zone.label.is_empty() {
-                    label.clone_from(&zone.label);
-                }
-            }
-        }
-
-        Some((cost_mult, label))
+        best_floor_cost.map(|(price, index)| (price, index, bidx))
     }
 
     /// Check pure airborne clearance across the full cylinder.
@@ -3209,40 +3735,62 @@ impl NavWorld {
             for &idx in &self.solid_buckets[bucket] {
                 let obs = &self.solids[idx as usize];
                 if !relevant(obs.cost_mult) { continue; }
-                let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
-                // Clip the parameter interval against a + b*t >= 0.
-                let mut clip = |a:f64,b:f64| {
-                    if b > 0. { lo = lo.max(-a/b); }
-                    else if b < 0. { hi = hi.min(-a/b); }
-                    else if a < 0. { return false; }
-                    lo <= hi
-                };
-                let (height, slope) = match &obs.geom {
-                    ShapeGeometry::AxisAlignedYBox {center,rot_xz:r,half} => {
-                        let axis = |x:f64,z:f64,h:f64| (
-                            x*(mid[0]-center[0])+z*(mid[2]-center[2]), x*delta[0]+z*delta[2],h);
-                        if ![axis(r[0],r[2],half[0]),axis(r[1],r[3],half[2])].into_iter()
-                            .all(|(a,b,h)| clip(h+a,b) && clip(h-a,-b)) { continue; }
-                        (center[1]+half[1],0.)
-                    }
-                    ShapeGeometry::Triangle { pts:[a,b,c] } => {
-                        let u = [0,1,2].map(|k| b[k]-a[k]);
-                        let v = [0,1,2].map(|k| c[k]-a[k]);
-                        let det = u[0]*v[2]-u[2]*v[0];
-                        if det.abs() < 1e-9 { continue; }
-                        let coords = |x:f64,z:f64| ((x*v[2]-z*v[0])/det,(z*u[0]-x*u[2])/det);
-                        let (s,t) = coords(mid[0]-a[0],mid[2]-a[2]);
-                        let (ds,dt) = coords(delta[0],delta[2]);
-                        if !clip(s,ds) || !clip(t,dt) || !clip(1.-s-t,-ds-dt) { continue; }
-                        (a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1])
-                    }
-                    _ => continue,
-                };
-                let gap = mid[1]-height;
-                let rate = delta[1]-slope;
-                if clip(0.12+gap,rate) && clip(0.12-gap,-rate) {
+                if matches!(obs.geom, ShapeGeometry::Curved { .. }) {
                     let t = |v| (i as f64 + 0.5 + v) / samples as f64;
-                    if visit(obs.cost_mult, t(lo), t(hi)) { return true; }
+                    if obs.geom.curved_crossings(mid, delta, 0.12, 0., |a,b| visit(obs.cost_mult,t(a),t(b))) {
+                        return true;
+                    }
+                    continue;
+                }
+                if matches!(obs.geom, ShapeGeometry::Polyhedron { .. }) {
+                    let t = |v| (i as f64 + 0.5 + v) / samples as f64;
+                    if obs.geom.poly_crossings(mid, delta, 0.12, 0., |a,b| visit(obs.cost_mult,t(a),t(b))) {
+                        return true;
+                    }
+                    continue;
+                }
+                let mut crosses = |geom: &ShapeGeometry| {
+                    let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                    // Clip the parameter interval against a + b*t >= 0.
+                    let mut clip = |a:f64,b:f64| {
+                        if b > 0. { lo = lo.max(-a/b); }
+                        else if b < 0. { hi = hi.min(-a/b); }
+                        else if a < 0. { return false; }
+                        lo <= hi
+                    };
+                    let (height, slope) = match geom {
+                        ShapeGeometry::AxisAlignedYBox {center,rot_xz:r,half} => {
+                            let axis = |x:f64,z:f64,h:f64| (
+                                x*(mid[0]-center[0])+z*(mid[2]-center[2]), x*delta[0]+z*delta[2],h);
+                            if ![axis(r[0],r[2],half[0]),axis(r[1],r[3],half[2])].into_iter()
+                                .all(|(a,b,h)| clip(h+a,b) && clip(h-a,-b)) { return false; }
+                            (center[1]+half[1],0.)
+                        }
+                        ShapeGeometry::Triangle { pts, .. } => {
+                            let Some(face) = triangle_walk(pts,mid,delta,0.,&mut clip) else { return false };
+                            face
+                        }
+                        _ => return false,
+                    };
+                    let gap = mid[1]-height;
+                    let rate = delta[1]-slope;
+                    if clip(0.12+gap,rate) && clip(0.12-gap,-rate) {
+                        let t = |v| (i as f64 + 0.5 + v) / samples as f64;
+                        if visit(obs.cost_mult, t(lo), t(hi)) { return true; }
+                    }
+                    false
+                };
+                if let ShapeGeometry::Hull { mesh, index, floors } = &obs.geom {
+                    if (0..3).any(|k| {
+                        let reach = delta[k].abs()*0.5 + if k == 1 { 0.12 } else { 0. };
+                        mid[k]+reach < obs.bounds.low[k] || mid[k]-reach > obs.bounds.high[k]
+                    }) { continue; }
+                    let faces = floors.get_or_init(|| mesh.navigation_hull_faces(*index));
+                    if faces.iter().any(|&pts| crosses(&ShapeGeometry::triangle(pts,None))) {
+                        return true;
+                    }
+                } else if crosses(&obs.geom) {
+                    return true;
                 }
             }
         }
@@ -3254,16 +3802,93 @@ impl NavWorld {
             f64::is_infinite, |_, _, _| true)
     }
 
+    // Zone prices multiply rather than replace the floor price. Sample at
+    // the minimum zone footprint so a narrow strip between grid columns
+    // contributes to the edge even if neither node lies inside it.
+    fn zone_price(&self, point: [f64;3], params: &AgentParameters) -> f64 {
+        let [x,_,z] = point;
+        let Some(bucket) = self.bucket_index(x,z) else { return 1. };
+        let mut price = 1.;
+        for &index in &self.zone_buckets[bucket] {
+            let zone = &self.zones[index as usize];
+            if zone.cost_mult != 1. && zone.cost_mult.is_finite() && zone.covers(point, params) {
+                price *= zone.cost_mult;
+            }
+        }
+        price
+    }
+
+    fn zone_samples<'a>(&'a self, from: [f64;3], to: [f64;3], params: &'a AgentParameters)
+        -> impl ExactSizeIterator<Item=f64> + 'a {
+        let n = ((to[0]-from[0]).hypot(to[2]-from[2])/MIN_ZONE_RADIUS).ceil().max(1.) as usize;
+        (0..n).map(move |i| {
+            let t = (i as f64+0.5)/n as f64;
+            self.zone_price([0,1,2].map(|k| from[k]+t*(to[k]-from[k])), params)
+        })
+    }
+
+    fn edge_price(&self, from: [f64;3], to: [f64;3], destination: f32, params: &AgentParameters) -> f32 {
+        if !self.priced_zones { return self.walk_cost(from, to, destination); }
+        // Standing cost already includes the destination zone.
+        let endpoint = self.zone_price(to, params);
+        // Stacked discounts may underflow. Never feed 0/0 into the search heap.
+        let base = if endpoint > 0. && destination > 0. {
+            f64::from(destination) / endpoint
+        } else {
+            self.support_price(to[0], to[1], to[2], params, false)
+                .map_or(1., |(price,_,_)| price)
+        };
+        let samples = self.zone_samples(from, to, params);
+        let count = samples.len() as f64;
+        if !self.priced_floors {
+            return (base * samples.sum::<f64>() / count) as f32;
+        }
+
+        let mut total = 0.;
+        Self::zone_runs(from, to, samples, |a,b,price,fraction| {
+            total += fraction * price * f64::from(self.walk_cost(a, b, base as f32));
+            false
+        });
+        total as f32
+    }
+
+    // Both search and smoothing must compare the combined price over
+    // the same stretch of floor. Stop early on a rejected shortcut.
+    fn zone_runs(from: [f64;3], to: [f64;3], mut samples: impl ExactSizeIterator<Item=f64>,
+        mut visit: impl FnMut([f64;3], [f64;3], f64, f64) -> bool) -> bool {
+        let count = samples.len() as f64;
+        let mut price = samples.next().unwrap_or(1.);
+        let mut start = 0.;
+        let mut point = from;
+        for (i, next) in samples.enumerate() {
+            if next == price { continue; }
+            let end = (i + 1) as f64 / count;
+            let boundary = [0,1,2].map(|k| from[k] + end * (to[k]-from[k]));
+            if visit(point, boundary, price, end-start) { return true; }
+            start = end;
+            point = boundary;
+            price = next;
+        }
+        visit(point, to, price, 1.-start)
+    }
+
     fn walk_cost(&self, from: [f64;3], to: [f64;3], destination: f32) -> f32 {
         let base = f64::from(destination);
         let n = (to[0]-from[0]).hypot(to[2]-from[2]).ceil().max(1.) as usize;
         // Integrate the most expensive overlapping surface, not the sum of
         // coincident floors. Keep the usual single crossing allocation-free.
-        let mut first = None;
+        let mut first: Option<(f64,f64,f64)> = None;
         let mut events = Vec::new();
-        self.floor_crossings(from, to, n, |c| c.is_finite() && c > base.max(1.), |cost, a, b| {
+        // The endpoint rate is only a fallback for uncovered spans (e.g.
+        // a stair riser). Include cheaper surfaces even when the endpoint
+        // sits exactly on a more expensive neighbour. Neutral floors only
+        // matter if they replace a different rate or overlap a discount.
+        let include_neutral = self.discounted_floors || base != 1.;
+        self.floor_crossings(from, to, n, |c| c.is_finite() && (include_neutral || c != 1.), |cost, a, b| {
             if b > a {
-                if first.is_none() {
+                if let Some((_, _, end)) = first.as_mut().filter(|entry| entry.0 == cost && entry.2 == a) {
+                    *end = b;
+                } else if first.is_none() {
                     first = Some((cost, a, b));
                 } else {
                     events.push((a, cost, true));
@@ -3273,16 +3898,15 @@ impl NavWorld {
             false
         });
         let Some((cost, a, b)) = first else { return destination };
-        if events.is_empty() { return (base + (cost-base)*(b-a)) as f32; }
+        if events.is_empty() { return (base*(1.-(b-a)) + cost*(b-a)) as f32; }
         events.extend([(a, cost, true), (b, cost, false)]);
         events.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
         let mut active = std::collections::BTreeMap::<u64, usize>::new();
-        let mut result = base;
+        let mut result = 0.;
         let mut last = 0.;
         for (t, cost, enter) in events {
-            if let Some((&bits, _)) = active.last_key_value() {
-                result += (t-last) * (f64::from_bits(bits)-base);
-            }
+            let rate = active.last_key_value().map_or(base, |(&bits, _)| f64::from_bits(bits));
+            result += (t-last) * rate;
             last = t;
             let key = cost.to_bits();
             if enter {
@@ -3292,7 +3916,7 @@ impl NavWorld {
                 if *count == 0 { active.remove(&key); }
             }
         }
-        result as f32
+        (result + (1.-last)*base) as f32
     }
 
     // Match the controller's forward ladder probe. Only count rungs on
@@ -3762,7 +4386,8 @@ fn check_walk_step(
     let step_band = params.step_band();
 
     if dy >= -STEP_CLIMB - 1e-4 {
-        if nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
+        if nav.spans_gap(p1,p2,samples,rise+0.35,params.min_surface_up) { return false; }
+        if nav.hidden_step(p1,p2,samples,params) || nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
         // Walk on flat ground, ramps, or steps within the configured rise.
         let mut support = p1[1];
         for i in 1..samples {
@@ -4464,7 +5089,10 @@ fn run_compute(
         0
     };
     let max_drop_cells = (((params.radius + cell + 1.5) / cell).ceil() as i16).clamp(2, 6);
-    let max_reach_cells = max_jump_cells.max(max_drop_cells);
+    let max_climb_cells = if params.can_climb {
+        ((params.radius * 2. + 3.) / cell).floor() as i16
+    } else { 0 };
+    let max_reach_cells = max_jump_cells.max(max_drop_cells).max(max_climb_cells);
 
     let mut expanded = 0usize;
     let mut reached_idx: Option<u32> = None;
@@ -4519,9 +5147,9 @@ fn run_compute(
                                      open: &mut BinaryHeap<HeapEntry>| {
             if !params.covered_edge(p1, p2) { return; }
             let step_dist = distance(p1, p2);
-            let dest_cost = if nav.expensive_floors && action == ACTION_WALK as u8
+            let dest_cost = if (nav.priced_floors || nav.priced_zones) && action == ACTION_WALK as u8
                 && p1[1] - p2[1] <= STEP_CLIMB {
-                nav.walk_cost(p1, p2, dest_cost)
+                nav.edge_price(p1, p2, dest_cost, params)
             } else { dest_cost };
             let tentative_g = cur_g + step_dist * dest_cost + extra_penalty;
             if let Some(&existing_idx) = index_by_key.get(&nkey) {
@@ -4699,6 +5327,16 @@ fn run_compute(
                                 &mut open,
                             );
                             landed_ground = true;
+                        } else if mult <= max_climb_cells && jy > y1 + STEP_CLIMB
+                            && check_climb_step(&nav, params, p1, p2)
+                        {
+                            // The top rung can be separated from the deck.
+                            // Sweep the dismount as part of the climb rather
+                            // than requiring a walk across unsupported air.
+                            try_push_neighbor(
+                                nkey, p2, jcols[jli].cost, TRUSS as u8, 1.0,
+                                &mut nodes, &mut index_by_key, &mut open,
+                            );
                         } else if params.can_jump
                             && mult <= max_jump_cells
                             && check_jump_arc(&nav, params, p1, p2)
@@ -4848,9 +5486,21 @@ fn walk_los_clear(
     }
     let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
-    if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
-    if nav.expensive_floors && nav.floor_crossings(p1, p2, n,
-        |c| c > max_allowed_cost + 1e-4, |_, a, b| b > a) {
+    if nav.spans_gap(p1,p2,n,0.25,params.min_surface_up) || nav.crosses_forbidden_floor(p1,p2,n) { return false; }
+    if nav.hidden_step(p1,p2,n,params) { return false; }
+    let costly = |a,b,price:f64,fraction:f64| {
+        let samples = (fraction * n as f64).ceil().max(1.) as usize;
+        nav.floor_crossings(a, b, samples,
+            |c| c * price > max_allowed_cost + 1e-4, |_, lo, hi| hi > lo)
+    };
+    if nav.priced_zones {
+        let samples = nav.zone_samples(p1,p2,params);
+        if nav.priced_floors {
+            if NavWorld::zone_runs(p1,p2,samples,costly) { return false; }
+        } else if samples.into_iter().any(|price| price > max_allowed_cost + 1e-4) {
+            return false;
+        }
+    } else if nav.priced_floors && costly(p1,p2,1.,1.) {
         return false;
     }
     for i in 1..n {
@@ -5209,15 +5859,17 @@ fn blocked_indices(
     params: &AgentParameters,
     waypoints: &[ComputedWaypoint],
     start_index: usize,
-) -> Option<Vec<monitor::Block>> {
-    let bounds = occlusion_bounds(params, &waypoints[(start_index - 1)..]);
+    check_incoming: bool,
+) -> Option<(Vec<monitor::Block>, Option<usize>)> {
+    let begin = start_index - usize::from(check_incoming);
+    let bounds = occlusion_bounds(params, &waypoints[(begin - 1)..]);
     let Some(nav) = NavWorld::build(ctx, params, bounds) else {
         return None;
     };
 
     let mut currently_blocked = Vec::new();
-    let mut block = |index| monitor::Block::record(&mut currently_blocked, index);
-    for i in start_index..=waypoints.len() {
+    let mut first = None;
+    for i in begin..=waypoints.len() {
         let cur = &waypoints[i - 1];
         let tight_endpoint = cur.action == LEAVE_COLUMN
             || (i > 1 && waypoints[i - 2].action == ENTER_COLUMN);
@@ -5227,7 +5879,10 @@ fn blocked_indices(
             )
             .is_none()
         {
-            block(i);
+            if i >= start_index {
+                first.get_or_insert(i);
+                monitor::Block::record(&mut currently_blocked, i);
+            }
             continue;
         }
         if i < waypoints.len() {
@@ -5247,12 +5902,13 @@ fn blocked_indices(
                 _ => check_walk_step(&nav, params, cur.position, next.position),
             };
             if !segment_ok {
-                block(i + 1);
+                if i >= start_index { first.get_or_insert(i + 1); }
+                monitor::Block::record(&mut currently_blocked, i + 1);
             }
         }
     }
 
-    Some(currently_blocked)
+    Some((currently_blocked, first))
 }
 
 fn path_status_getter(

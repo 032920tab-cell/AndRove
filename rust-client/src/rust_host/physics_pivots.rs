@@ -31,7 +31,7 @@ fn ends(mc: &MechanicalConstraintSpec, reverse: bool) -> [&ConstraintEndpoint; 2
     }
 }
 
-fn pivot(mc: &MechanicalConstraintSpec) -> bool {
+pub(super) fn pivot(mc: &MechanicalConstraintSpec) -> bool {
     matches!(
         mc.kind,
         ConstraintKind::Socket(_)

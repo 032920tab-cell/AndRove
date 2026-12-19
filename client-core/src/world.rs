@@ -1003,6 +1003,8 @@ impl ReceiptOrder {
 #[derive(Clone)]
 struct WorldData {
     sequence: u64,
+    // The singleton can arrive after Workspace and need not be its child.
+    physics_service: Option<Arc<str>>,
     metadata: Arc<BTreeMap<Arc<str>, Arc<Value>>>,
     shards: Vec<Arc<NodeMap>>,
     order: Arc<ReceiptOrder>,
@@ -1023,6 +1025,7 @@ impl WorldData {
     fn new() -> Self {
         Self {
             sequence: 0,
+            physics_service: None,
             metadata: Arc::new(BTreeMap::new()),
             shards: (0..SHARD_COUNT).map(|_| Arc::new(NodeMap::default())).collect(),
             order: Arc::new(ReceiptOrder::default()),
@@ -1091,6 +1094,11 @@ impl WorldData {
     }
 
     fn insert(&mut self, node: NodeRecord) {
+        if node.class_name.as_ref() == "PhysicsService" {
+            self.physics_service = Some(node.id.clone());
+        } else if self.physics_service.as_ref() == Some(&node.id) {
+            self.physics_service = None;
+        }
         let index = Self::shard_index(&node.id);
         let old_parent = self.shards[index].get(&node.id).and_then(|old| old.parent.clone());
         self.relink_child(&node.id.clone(), old_parent.as_ref(), node.parent.clone().as_ref());
@@ -1118,6 +1126,9 @@ impl WorldData {
         let index = Self::shard_index(id);
         let removed = Arc::make_mut(&mut self.shards[index]).remove(id);
         let Some((record, position)) = removed else { return false };
+        if self.physics_service.as_deref() == Some(id) {
+            self.physics_service = None;
+        }
         if let Some(parent) = &record.parent {
             self.unlink_child(parent, id);
         }
@@ -2354,6 +2365,10 @@ pub struct WorldView {
 }
 
 impl WorldView {
+    pub fn physics_service_id(&self) -> Option<&str> {
+        self.base.physics_service.as_deref().filter(|id| !self.removed.contains(*id))
+    }
+
     fn node(&self, id: &str) -> Option<&NodeRecord> {
         if self.removed.contains(id) {
             return None;
@@ -4398,6 +4413,26 @@ mod tests {
         assert_eq!(store.pending_events()[0]["name"], "Ping");
         store.acknowledge_events(base_sequence + 4);
         assert!(store.pending_events().is_empty());
+    }
+
+    #[test]
+    fn physics_service_index_respects_pinned_views_and_subtree_removal() {
+        let mut store = WorldStore::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"nodes":[
+                {"id":"root","class_name":"DataModel","properties":{}},
+                {"id":"svc","class_name":"PhysicsService","parent":"root","properties":{}}
+            ]
+        })).unwrap();
+        let pinned = store.view();
+        let mut overlay = store.view();
+        overlay.remove("root").unwrap();
+        assert_eq!(overlay.physics_service_id(), None);
+        assert_eq!(store.view().physics_service_id(), Some("svc"));
+        store.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"sequence":1,"kind":"remove","id":"root"}
+        ]})).unwrap();
+        assert_eq!(store.view().physics_service_id(), None);
+        assert_eq!(pinned.physics_service_id(), Some("svc"));
     }
 
     #[test]

@@ -53,10 +53,26 @@ impl AngularImpact {
     pub(super) fn enabled(kind: &ConstraintKind) -> bool {
         Self::limits(kind).is_some()
             || matches!(kind, ConstraintKind::Socket(s) if s.swing_limits().is_some())
+            || matches!(kind, ConstraintKind::Torsion(s) if s.swing_limits().is_some())
     }
 
-    fn swing_angle(axis: [f64; 3], a: &Frame, b: &Frame) -> Option<f64> {
-        let (x, y) = (col0(a), col0(b));
+    pub(super) fn planar_swing(socket: physics_socket::Socket, a: &Frame, b: &Frame,
+        relative: [f64; 3]) -> Option<(f64, f64)> {
+        let rate = len3(relative);
+        if rate <= 1e-10 { return None; }
+        let axis = scale3(relative, rate.recip());
+        let angle = Self::swing_angle(axis, col0(a), col0(b))?;
+        socket.planar(a, b, axis).then_some((angle, rate))
+    }
+
+    pub(super) fn torsion_swing(a: &Frame, b: &Frame, relative: [f64; 3]) -> Option<(f64, f64)> {
+        let rate = len3(relative);
+        if rate <= 1e-10 { return None; }
+        let angle = Self::swing_angle(scale3(relative, rate.recip()), col1(a), col1(b))?;
+        Some((angle, rate))
+    }
+
+    fn swing_angle(axis: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Option<f64> {
         if dot3(axis, x).abs() > 1e-6 || dot3(axis, y).abs() > 1e-6 { return None; }
         Some(dot3(axis, cross3(x, y)).atan2(dot3(x, y)))
     }
@@ -81,7 +97,8 @@ impl AngularImpact {
         let (_, a, _, w, ..) = eval_endpoint(&mc.ep0, bodies);
         let (_, b, _, z, ..) = eval_endpoint(&mc.ep1, bodies);
         let angle = if self.swing {
-            let Some(angle) = Self::swing_angle(self.axis, &a, &b) else { return };
+            let direction = if matches!(mc.kind, ConstraintKind::Torsion(_)) { col1 } else { col0 };
+            let Some(angle) = Self::swing_angle(self.axis, direction(&a), direction(&b)) else { return };
             angle
         } else {
             let Some(reference) = Self::reference(&mc.kind, &a, &b) else { return };
@@ -112,17 +129,17 @@ impl AngularImpact {
         let (_, b, _, z, ..) = eval_endpoint(&mc.ep1, bodies);
         // A planar swing traces a signed interval across both sides of
         // the cone. This also covers crossing the center before impact.
-        if let ConstraintKind::Socket(socket) = mc.kind {
-            if let Some(limits) = socket.swing_limits() {
-                let rate = len3(sub3(z, w));
-                if rate <= 1e-10 { return None; }
-                let axis = scale3(sub3(z, w), rate.recip());
-                if let Some(angle) = Self::swing_angle(axis, &a, &b) {
-                    if !socket.planar(&a, &b, axis) || non_zero_vec3(cross3(axis, w)) { return None; }
-                    let (target, outgoing) = slider::rebound(angle, rate, h, limits, 0.)?;
-                    return Some(Self { swing: true, axis, rate, end: angle + rate*h, target, outgoing });
-                }
-            }
+        let relative = sub3(z, w);
+        let swing = match mc.kind {
+            ConstraintKind::Socket(s) => s.swing_limits().zip(Self::planar_swing(s, &a, &b, relative)),
+            ConstraintKind::Torsion(s) => s.swing_limits().zip(Self::torsion_swing(&a, &b, relative)),
+            _ => None,
+        };
+        if let Some((limits, (angle, rate))) = swing {
+            let axis = scale3(relative, rate.recip());
+            if non_zero_vec3(cross3(axis, w)) { return None; }
+            let (target, outgoing) = slider::rebound(angle, rate, h, limits, 0.)?;
+            return Some(Self { swing: true, axis, rate, end: angle + rate*h, target, outgoing });
         }
         let limits = Self::limits(&mc.kind)?;
         let reference = Self::reference(&mc.kind, &a, &b)?;
@@ -220,6 +237,10 @@ impl Spin {
             acceleration: f64::INFINITY,
             ..Self::passive_hinge()
         }
+    }
+
+    pub(super) fn free_bearing(&self) -> bool {
+        self.limits.is_none() && (self.mode == 0 || self.torque == 0.)
     }
 
     pub(super) fn has_stops(&self) -> bool {

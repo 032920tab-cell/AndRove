@@ -1,7 +1,164 @@
 //! Fixed separation and optional independent cones at the rod ends.
 use super::*;
 
+// First exit from the allowed interval in the frame of the pin's center.
+// For a load at rest in that frame the squared separation is a sinusoid,
+// even when the load lies outside the plane of the orbit.
+pub(super) fn orbital_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3],
+                          lo: f64, hi: f64, dt: f64) -> Option<f64> {
+    let omega = len3(angular);
+    let start = dot3(delta,delta);
+    if omega <= 1e-8 || start < lo*lo || start > hi*hi { return None; }
+    let axis = scale3(angular, 1./omega);
+    let arm = scale3(cross3(tangent,axis), 1./omega);
+    let center_to_load = add3(delta,arm);
+    // d²(t) - d²(0) = a*(1-cos(theta)) + b*sin(theta).
+    let a = 2.*dot3(center_to_load,arm);
+    let b = -2.*dot3(delta,tangent)/omega;
+    let amplitude = a.hypot(b);
+    let mut first = dt;
+    for (length, direction) in [(hi,-1.),(lo,1.)] {
+        let target = length*length - start - a;
+        if length <= 0. || target.abs() >= amplitude { continue; }
+        // The positive phase is the inward crossing, negative outward.
+        let phase = b.atan2(-a) + direction * (target/amplitude).acos();
+        let time = phase.rem_euclid(std::f64::consts::TAU)/omega;
+        if time > 0. && time < first { first = time; }
+    }
+    (first < dt).then_some(first)
+}
+
+// Relative ballistic flight against a revolving pin. A chord differs
+// from the curve by at most max_acceleration * duration² / 8. Discard
+// intervals wholly inside the allowed shell and search the rest in
+// time order, including excursions that return before the frame ends.
+pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3],
+    drift: [f64;3], gravity: f64, limits: (f64,f64), dt: f64) -> Option<f64> {
+    let (lo,hi) = limits;
+    if gravity == 0. && drift == [0.;3] {
+        return orbital_catch(delta,tangent,angular,lo,hi,dt);
+    }
+    let omega = len3(angular);
+    let distance = len3(delta);
+    if omega <= 1e-8 || distance < lo || distance > hi { return None; }
+    // A separating contact can cross the same stop again. Only defer
+    // to the resting solver when motion is already blocked at t=0.
+    let radial = dot3(delta,sub3(drift,tangent));
+    if (distance == hi && radial >= 0.) || (lo > 0. && distance == lo && radial <= 0.) {
+        return None;
+    }
+    let axis = scale3(angular,1./omega);
+    let arm = scale3(cross3(tangent,axis),1./omega);
+    let acceleration = gravity.abs() + omega*len3(tangent);
+    let position = |t: f64| {
+        let (sin,cos) = (omega*t).sin_cos();
+        let mut p = add3(delta,scale3(drift,t));
+        p[1] -= 0.5*gravity*t*t;
+        sub3(add3(p,scale3(arm,1.-cos)),scale3(tangent,sin/omega))
+    };
+    // Bound work for nearly grazing or very fast orbits.
+    let mut stack = [(0.,[0.;3]); 52];
+    let mut depth = 1;
+    stack[0] = (dt,position(dt));
+    let (mut start,mut a) = (0.,delta);
+    for _ in 0..256 {
+        let (end,b) = stack[depth-1];
+        let h = end-start;
+        let error = acceleration*h*h/8.;
+        let outside = dot3(b,b) > hi*hi || dot3(b,b) < lo*lo;
+        // At a releasing endpoint the uniform error bound can never
+        // clear the first interval. At fraction u the chord error is
+        // bounded by 4*error*u*(1-u), so a sufficient inward margin
+        // at b proves separation throughout. For the lower limit use
+        // the supporting plane perpendicular to the initial radius.
+        let releasing = start == 0. && (
+            (distance == hi && len3(b)+4.*error < hi && (lo == 0. || dot3(a,b) > hi*(lo+4.*error)))
+            || (lo > 0. && distance == lo && dot3(a,b) > lo*(lo+4.*error)
+                && distance.max(len3(b))+error < hi)
+        );
+        let clear = releasing || (!outside && len3(a).max(len3(b))+error < hi && (lo == 0. || {
+            let chord = sub3(b,a);
+            let t = (-dot3(a,chord)/dot3(chord,chord).max(f64::MIN_POSITIVE)).clamp(0.,1.);
+            len3(add3(a,scale3(chord,t))) > lo+error
+        }));
+        if clear || depth == stack.len() || h <= dt*1e-14 {
+            if outside { return Some(end); }
+            depth -= 1;
+            if depth == 0 { return None; }
+            (start,a) = (end,b);
+        } else {
+            let mid = start+h*0.5;
+            stack[depth] = (mid,position(mid));
+            depth += 1;
+        }
+    }
+    None
+}
+
+// A rope can rebound repeatedly and a passive spring can hit its
+// opposite stop. Predict from the post-impulse velocity at each hit.
+// These times only subdivide the step; the solver rechecks the actual
+// geometry at every boundary, including after intervening collisions.
+pub(super) fn rebound_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angular: [f64;3],
+    mut drift: [f64;3], gravity: f64, limits: (f64,f64), restitution: f64, dt: f64,
+    first: f64, boundaries: &mut Vec<f64>, cap: usize) {
+    let (lo,hi) = limits;
+    if lo >= hi || (lo == 0. && restitution == 0.) { return; }
+    let omega = len3(angular);
+    let axis = scale3(angular,1./omega);
+    let mut elapsed = 0.;
+    let mut h = first;
+    // Shared times must not remove the bound on prediction work.
+    for _ in 0..cap {
+        if boundaries.len() >= cap { break; }
+        elapsed += h;
+        if dt-elapsed <= 1e-9 { break; }
+        let next = mul_mat_vec(&axis_angle_matrix(axis,omega*h),tangent);
+        let travel = scale3(cross3(axis,sub3(tangent,next)),1./omega);
+        delta = add3(delta,sub3(scale3(drift,h),travel));
+        delta[1] -= 0.5*gravity*h*h;
+        drift[1] -= gravity*h;
+        tangent = next;
+        let n = normalize3(delta);
+        let rate = dot3(sub3(drift,tangent),n);
+        let bounce = if rate > BOUNCE_VELOCITY_THRESHOLD { restitution } else { 0. };
+        drift = sub3(drift,scale3(n,rate*(1.+bounce)));
+        let next_limits = if bounce > 0. {
+            // The crossing search returns the first outside sample.
+            // Restart just inside the shell to absorb roundoff.
+            delta = scale3(n,hi*(1.-4.*f64::EPSILON));
+            limits
+        } else {
+            // An inelastic impact has zero radial speed. Only continue a
+            // free flight when radial acceleration separates the contact.
+            if lo == 0. { break; }
+            let relative = sub3(drift,tangent);
+            let accel = dot3(relative,relative)/len3(delta)
+                - gravity*n[1] - dot3(n,cross3(angular,tangent));
+            if rate*accel >= 0. { break; }
+            if rate > 0. { (lo,f64::INFINITY) } else { (0.,hi) }
+        };
+        let Some(time) = ballistic_catch(delta,tangent,angular,drift,gravity,next_limits,dt-elapsed)
+            else { break };
+        if time <= 1e-9 { break; }
+        insert_boundary(boundaries,elapsed+time);
+        h = time;
+    }
+}
+
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
+    [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
+        ConstraintEndpoint::Static { velocity, angular, .. } =>
+            (!non_zero_vec3(*velocity) && !non_zero_vec3(*angular))
+                || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { winch: None, .. }
+                    | ConstraintKind::Rod { limits: None, .. }
+                    | ConstraintKind::Spring { limits_enabled: true, .. }
+                    | ConstraintKind::Prismatic { limits_enabled: true, .. })),
+        ConstraintEndpoint::Assembly { .. } => true,
+    }) && passive_load(mc, bodies)
+}
+
+pub(super) fn passive_load(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
     // A fixed hinge or prismatic rail has a single degree of freedom
     // even when mounted at the edge. The hinge drive includes orbital
     // inertia; a prismatic rail locks rotation and translates as a unit.
@@ -9,8 +166,7 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
         | ConstraintKind::Prismatic { spin: None, .. })
         && (mc.ep0.body().is_none() != mc.ep1.body().is_none());
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
-        ConstraintEndpoint::Static { velocity, angular, .. } =>
-            !non_zero_vec3(*velocity) && !non_zero_vec3(*angular),
+        ConstraintEndpoint::Static { .. } => true,
         ConstraintEndpoint::Assembly { asm_idx, local_pos, .. } => {
             let body = &bodies[*asm_idx];
             let center = body.inertia.as_ref().map_or([0.; 3], |mass| mass.center);
@@ -18,7 +174,8 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
             // humanoid on a rail has no ground reaction or walking solver.
             let flying_rail = body.humanoid_flying && matches!(mc.kind, ConstraintKind::Prismatic { .. });
             body.joint_count == 1 && body.movers.is_empty() && (body.humanoid_id.is_none() || flying_rail)
-                && !body.controller_driven && (fixed_axis || len3(sub3(*local_pos, center)) < 1e-8)
+                && !body.controller_driven && (fixed_axis || matches!(mc.kind, ConstraintKind::Torsion(_))
+                    || len3(sub3(*local_pos, center)) < 1e-8)
         }
     })
 }
@@ -186,7 +343,7 @@ fn accelerated_stop_finds_first_crossing_even_if_the_endpoint_returns() {
 // Bound its sagitta by a fraction of the bob's smallest half extent.
 pub(super) fn sweep_steps(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>,
-    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>,
+    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>, forces: &[Aabb3],
 ) -> usize {
     let ends = [mc.ep0.body(), mc.ep1.body()];
     let active = |b: &SimulatedAssembly| b.can_collide || (sensors.is_some() && b.can_touch);
@@ -282,19 +439,116 @@ pub(super) fn sweep_steps(
             }
             far2 >= inner * inner
         };
-        if sweep_candidate(bob, bodies, ends, colliders, sensors, dt, gravity, area, intersects) {
+        if sweep_candidate(bob, bodies, ends, colliders, sensors, dt, gravity, forces, area, intersects) {
             required = steps;
         }
     }
     if required > 0 {
-        if let Some(time) = catch { catches.push(time); }
+        if let Some(time) = catch { insert_boundary(catches,time); }
     }
     required.max(1)
 }
 
+// Build once per frame, not once per candidate pair. A world force has
+// a known direction; a thrust in a turning frame can point anywhere.
+pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[MechanicalConstraintSpec],
+                           dt: f64, gravity: f64) -> Vec<Aabb3> {
+    let mut travel = Vec::new();
+    let zero = Aabb3 { min: [0.;3], max: [0.;3] };
+    for mc in constraints {
+        let (first, reaction) = match mc.kind {
+            ConstraintKind::Prismatic { actuator_type: 1 | 2, limits_enabled, lower_limit, upper_limit, .. }
+                if !limits_enabled || lower_limit != upper_limit => {
+                let (p, r, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
+                let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+                let axis = normalize3(col0(&r));
+                let station = dot3(sub3(q, p), axis);
+                let Some(drive) = slider::drive_limits(&mc.kind, station, dt) else { continue };
+                let inverse = ma + mb;
+                if inverse <= 0. { continue; }
+                // Gravity is swept separately. Add only the motor impulse,
+                // split between the endpoints according to inverse mass.
+                let kick = slider::relative_gravity(mc, bodies, axis[1], gravity * dt);
+                let speed = dot3(sub3(u, v), axis) + kick;
+                let change = drive.applied_change(speed, inverse, kick);
+                if change == 0. { continue; }
+                (scale3(axis, -change / inverse), true)
+            }
+            ConstraintKind::Line(line) => {
+                let Some((_, _, impulse)) = line.sample(mc, bodies, dt) else { continue };
+                (impulse, line.reaction)
+            }
+            ConstraintKind::Spring { .. } => {
+                let (p0, _, v0, ..) = eval_endpoint(&mc.ep0, bodies);
+                let (p1, _, v1, ..) = eval_endpoint(&mc.ep1, bodies);
+                let Some(impulse) = spring_impulse(mc, bodies, dt, p0, p1, v0, v1) else { continue };
+                (scale3(impulse, -1.), true)
+            }
+            _ => continue,
+        };
+        for (endpoint, sign) in [(mc.ep0.body(), 1.), (mc.ep1.body().filter(|_| reaction), -1.)] {
+            let Some(i) = endpoint else { continue };
+            if travel.is_empty() { travel.resize(bodies.len(), zero); }
+            travel[i] = travel[i].swept(scale3(first, sign * dt / bodies[i].mass));
+        }
+    }
+    for (i,body) in bodies.iter().enumerate() {
+        for mover in &body.movers {
+            // Sample the solver without applying impulses or updating servo telemetry.
+            if let MoverSpec::Rocket(drive) = mover {
+                if travel.is_empty() { travel.resize(bodies.len(), zero); }
+                drive.sweep_travel(body, dt, &mut travel[i]);
+                continue;
+            }
+            if let MoverSpec::BodyPosition(servo) = mover {
+                if servo.powered() {
+                    let impulse = servo.project(body, dt, [0.; 3], 1.);
+                    if travel.is_empty() { travel.resize(bodies.len(), zero); }
+                    travel[i] = travel[i].swept(scale3(impulse, dt / body.mass));
+                }
+                continue;
+            }
+            if let MoverSpec::AlignPosition(drive) = mover {
+                if let Some(push) = drive.impulse(bodies, i, dt) {
+                    if travel.is_empty() { travel.resize(bodies.len(), zero); }
+                    push.sweep_travel(bodies, dt, &mut travel);
+                }
+                continue;
+            }
+            if let MoverSpec::LinearVelocity(drive) = mover {
+                if travel.is_empty() { travel.resize(bodies.len(),zero); }
+                drive.sweep_travel(i,bodies,dt,&mut travel);
+                continue;
+            }
+            if let MoverSpec::BodyVelocity { velocity, max_force, p } = mover {
+                if travel.is_empty() { travel.resize(bodies.len(),zero); }
+                let scale = dt/body.mass;
+                let gain = (p*scale).min(1.);
+                let delta = std::array::from_fn(|k| {
+                    let cap = max_force[k].max(0.)*scale;
+                    ((velocity[k]-body.lin_vel[k])*gain).clamp(-cap,cap)*dt
+                });
+                travel[i] = travel[i].swept(delta);
+                continue;
+            }
+            let MoverSpec::Force { force,frame,.. } = mover else { continue };
+            if travel.is_empty() { travel.resize(bodies.len(),zero); }
+            let delta = scale3(*force,dt*dt/body.mass);
+            if frame.fixed_world() {
+                travel[i] = travel[i].swept(mul_mat_vec(&frame.basis(&body.rot),delta));
+            } else {
+                let radius = [len3(delta);3];
+                travel[i].min = sub3(travel[i].min,radius);
+                travel[i].max = add3(travel[i].max,radius);
+            }
+        }
+    }
+    travel
+}
+
 pub(super) fn sweep_candidate(
     bob: &SimulatedAssembly, bodies: &[SimulatedAssembly], ends: [Option<usize>; 2],
-    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64, gravity: f64,
+    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, forces: &[Aabb3],
     area: Aabb3, intersects: impl Fn(&Aabb3) -> bool,
 ) -> bool {
     let observe = sensors.is_some() && bob.can_touch;
@@ -319,6 +573,10 @@ pub(super) fn sweep_candidate(
                 let fall = gravity * dt * dt;
                 path.min[1] -= fall.max(0.);
                 path.max[1] -= fall.min(0.);
+            }
+            if let Some(force) = forces.get(j) {
+                path.min = add3(path.min,force.min);
+                path.max = add3(path.max,force.max);
             }
             intersects(&path)
         })
@@ -426,6 +684,28 @@ pub(super) fn extension(
 }
 
 impl Impact {
+    // When a reversal cannot get its own substep, sweep the chord
+    // between legal stations, not a straight flight through the stop.
+    // Keep center-of-mass motion and restore outgoing speed only if
+    // the sweep was not interrupted by another collision.
+    pub(super) fn sweep_chord(&mut self, mc: &MechanicalConstraintSpec,
+                              bodies: &mut [SimulatedAssembly], h: f64) {
+        if h <= 0. || self.shift == [0.;3] { return; }
+        let [ma,mb] = [&mc.ep0,&mc.ep1].map(|ep|
+            ep.body().map_or(0., |i| bodies[i].mass.recip()));
+        if ma + mb <= 0. { return; }
+        let correction = scale3(self.shift, h.recip());
+        for (ep,weight) in [(&mc.ep0,-ma),(&mc.ep1,mb)] {
+            if let Some(i) = ep.body() {
+                bodies[i].lin_vel = add3(bodies[i].lin_vel,scale3(correction,weight/(ma+mb)));
+            }
+        }
+        self.end = add3(self.end,self.shift);
+        self.speed = add3(self.speed,correction);
+        self.change = sub3(self.change,correction);
+        self.shift = [0.;3];
+    }
+
     pub(super) fn resolve(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
         let (p, _, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
         let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
@@ -454,7 +734,7 @@ pub(super) fn drift(
         _ => return None,
     };
     let state = |ep: &ConstraintEndpoint| match *ep {
-        ConstraintEndpoint::Static { world_pos, .. } => (world_pos, [0.; 3], 0.),
+        ConstraintEndpoint::Static { world_pos, velocity, .. } => (world_pos, velocity, 0.),
         ConstraintEndpoint::Assembly { asm_idx, .. } => {
             let body = &bodies[asm_idx];
             (body.center(), body.lin_vel, body.mass.recip())

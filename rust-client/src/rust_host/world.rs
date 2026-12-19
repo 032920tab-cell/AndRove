@@ -3510,6 +3510,16 @@ fn compact_node_if_needed(ctx: &WorldRef, id: &str) {
     }
 }
 
+// Binary and legacy text are two representations of a single matrix.
+// A local edit in either format must not mask a later write in the other.
+fn other_group_format(key: &str) -> Option<&'static str> {
+    match key {
+        "CollisionGroups" => Some("CollisionGroupData"),
+        "CollisionGroupData" => Some("CollisionGroups"),
+        _ => None,
+    }
+}
+
 /// A committed received property supersedes its script value and linked aliases.
 fn clear_received_property_override(node: &mut Node, key: &str) {
     if node.data.is_none() {
@@ -3530,6 +3540,10 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
     node.local_overrides.remove(key);
     if matches!(key, "CollisionGroup" | "CollisionGroupReplicate") {
         node.local_overrides.remove("CollisionGroupId");
+    } else if key == "CollisionGroupId" {
+        node.local_overrides.remove("CollisionGroup");
+    } else if let Some(other) = other_group_format(key) {
+        node.local_overrides.remove(other);
     }
     if let Some(canonical) = super::world_aliases::canonical_key(&node.class_name, key) {
         node.local_overrides.remove(canonical);
@@ -5333,6 +5347,34 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
     Some(value.clone())
 }
 
+// A numeric membership can precede its group table. Resolve it at read
+// time, and prefer named rows on snapshots where revisions are tied.
+pub(super) fn received_group_id(world: &World, id: &str) -> Option<u8> {
+    let entry = world.nodes.entry(id)?;
+    let data = entry_local_data(entry);
+    if data.is_some_and(|d| d.local_overrides.contains_key("CollisionGroup")) {
+        return None;
+    }
+    let key = "CollisionGroupId";
+    let value = if let Some(projected) = entry.projected() {
+        let raw = projected.raw();
+        if !raw.has_property(key) { return None; }
+        let name = raw.latest_key("CollisionGroup", "CollisionGroupReplicate");
+        if raw.latest_key(name, key) != key { return None; }
+        raw.property(key)?.as_u64()?
+    } else {
+        let d = data?;
+        let number = d.properties.get(key)?.as_u64()?;
+        for name in ["CollisionGroup", "CollisionGroupReplicate"] {
+            if d.properties.contains_key(name) && d.revisions.get(name) >= d.revisions.get(key) {
+                return None;
+            }
+        }
+        number
+    };
+    (value < 32).then_some(value as u8)
+}
+
 pub(super) fn newer_group_wire(node: &Node) -> bool {
     newer_wire(node, "CollisionGroup", "CollisionGroupReplicate")
 }
@@ -5355,6 +5397,11 @@ fn read_entry_property(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     let class_name = entry.class_name();
+    if key == "CollisionGroup" && class_is_a(class_name, "BasePart") {
+        if let Some(number) = received_group_id(world, id) {
+            return Ok(Json::String(super::geometry::received_group_name(world, id, number)));
+        }
+    }
     if let Some(wire) = latest_wire_alias(key, class_name) {
         let use_wire = if let Some(node) = entry.full_node() {
             newer_wire(node, key, wire)
@@ -6685,6 +6732,9 @@ pub fn set_engine_property(
         // Header fields are unchanged: keep an untouched record shared.
         world.nodes.data_mut(id).ok_or_else(unknown)?
     };
+    if let Some(other) = other_group_format(key) {
+        data.local_overrides.remove(other);
+    }
     data.local_overrides.insert(key.into(), value);
     if let Some(revision) = revision {
         data.revisions.insert(key.into(), revision);
@@ -6696,6 +6746,12 @@ pub fn emit_property_changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> 
     emit_property_changed_direct(lua, ctx, id, key)?;
     refresh_derived_properties(lua)
 }
+// The public name already produces Changed. Notify listeners on the
+// legacy numeric alias without duplicating that public change.
+pub(super) fn emit_group_id_alias(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    super::signals::fire(lua, ctx, id, "property:CollisionGroupId", MultiValue::new())
+}
+
 pub(crate) fn emit_property_changed_direct(
     lua: &Lua,
     ctx: &WorldRef,
@@ -7059,6 +7115,11 @@ fn set_property_value_watched(
     if part_color {
         super::sequences::color_json(&value)?;
     }
+    let old_group_id = if key == "CollisionGroup" && is_a(ctx, id, "BasePart")
+        && super::signals::has_receivers(lua, ctx, id, "property:CollisionGroupId")?
+    {
+        super::geometry::current_group_id(ctx, id).ok()
+    } else { None };
     let watch_brick = part_color
         && (super::signals::has_receivers(lua, ctx, id, "Changed")?
             || super::signals::has_receivers(lua, ctx, id, "property:BrickColor")?);
@@ -7242,6 +7303,8 @@ fn set_property_value_watched(
         let data = world.nodes.data_mut(id).unwrap();
         if key == "CollisionGroup" {
             data.local_overrides.remove("CollisionGroupId");
+        } else if let Some(other) = other_group_format(key) {
+            data.local_overrides.remove(other);
         }
         data.local_overrides.insert_ref(key, &value);
     }
@@ -7375,6 +7438,11 @@ fn set_property_value_watched(
             }
         }
         super::audio_wiring::publish(lua, ctx, wiring)?;
+    }
+    if let Some(old) = old_group_id {
+        if super::geometry::current_group_id(ctx, id).is_ok_and(|new| new != old) {
+            emit_group_id_alias(lua, ctx, id)?;
+        }
     }
     if watch_brick {
         let new_brick = super::sequences::closest_brick_json(&value)?;
@@ -9022,12 +9090,24 @@ pub fn clone_instance_tree(
                 properties.insert(key.into(), get_property(ctx, source_id, key)?);
             }
         }
-        // A cloned numeric group is superseded by a later named assignment.
-        // Do not resurrect it when the next clone flattens that assignment.
-        if original.local_overrides.contains_key("CollisionGroup")
-            && !original.local_overrides.contains_key("CollisionGroupId")
+        // Clones have no receipt revisions. Flatten competing membership
+        // fields before the snapshot tie-break can resurrect an older value.
+        // Keep explicit local IDs, including unregistered IDs on local clones.
+        if !original.local_overrides.contains_key("CollisionGroupId")
+            && properties.contains_key("CollisionGroupId")
         {
-            properties.remove("CollisionGroupId");
+            if original.local_overrides.contains_key("CollisionGroup") {
+                properties.remove("CollisionGroupId");
+            } else if original.server_owned
+                && (properties.contains_key("CollisionGroup") || properties.contains_key("CollisionGroupReplicate"))
+            {
+                if received_group_id(&ctx.borrow(), source_id).is_some() {
+                    properties.remove("CollisionGroup");
+                    properties.remove("CollisionGroupReplicate");
+                } else {
+                    properties.remove("CollisionGroupId");
+                }
+            }
         }
         // Flattening overrides discards the source pose and dimensions
         // needed to interpret world-space triangle vertices.

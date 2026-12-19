@@ -98,6 +98,13 @@ struct Bounds {
     high: V3,
 }
 impl Bounds {
+    // Compare each face against the opposite body's full footprint.
+    // A side face inside the footprint may itself have zero width.
+    fn grazes_side(self, other: Self) -> bool {
+        [0,2].into_iter().any(|k| self.high[k] <= other.low[k]+CONTACT_EPS
+            || other.high[k] <= self.low[k]+CONTACT_EPS)
+    }
+
     // A zero-distance simplex has no reliable normal. An interval boundary
     // can still certify a supporting plane. Ignore that pair only when the
     // motion bound rules out approach for the entire remaining sweep.
@@ -223,6 +230,7 @@ struct Mesh {
     // Posing a mesh changes vertices, never triangle connectivity.
     faces: std::sync::Arc<Vec<[usize; 3]>>,
     closed: bool,
+    welded_shell: bool,
 }
 enum Geometry {
     Primitive(Primitive),
@@ -244,6 +252,44 @@ enum Piece<'a> {
     Hull(&'a [V3]),
 }
 impl Piece<'_> {
+    // Vertical movement leaves the XZ projection unchanged. Test diagonal
+    // triangle edges too: a touching corner can be deep inside both AABBs.
+    // Use the opposite solid's bounds for individual shell faces, since
+    // a vertical face has no projected area even during real penetration.
+    fn grazes_projected_edge(self, other: Self, body: &Body, work: &mut usize) -> bool {
+        let Self::Triangle(v) = self else { return false };
+        for i in 0..3 {
+            let edge = sub3(v[(i+1)%3],v[i]);
+            if edge[0] == 0. || edge[2] == 0. { continue; }
+            let axis = [edge[2],0.,-edge[0]];
+            // Posed Vector3 coordinates have already rounded to f32.
+            let tolerance = 4.*CONTACT_EPS * edge[0].hypot(edge[2]);
+            let opposite = dot3(axis,sub3(v[(i+2)%3],v[i]));
+            for sign in [-1.,1.] {
+                if sign*opposite > tolerance { continue; }
+                let toward = scale3(axis,-sign);
+                let outside = |p| dot3(toward,sub3(p,v[i])) <= tolerance;
+                if let Self::Triangle(_) = other {
+                    let bounds = body.bounds;
+                    if outside(std::array::from_fn(|k|
+                        if toward[k] > 0. { bounds.high[k] } else { bounds.low[k] })) { return true; }
+                    // An AABB corner can protrude past a rotated side.
+                    // Only scan the full shell when the candidate face
+                    // itself cannot establish penetration.
+                    if outside(other.support(toward)) {
+                        if let Geometry::Mesh(m) = &body.geometry {
+                            if m.vertices.len() <= WORK_LIMIT.saturating_sub(*work)/2 {
+                                *work += m.vertices.len();
+                                if m.vertices.iter().copied().all(outside) { return true; }
+                            }
+                        }
+                    }
+                } else if outside(other.support(toward)) { return true; }
+            }
+        }
+        false
+    }
+
     fn support(self, axis: V3) -> V3 {
         match self {
             Self::Primitive(p) => primitive_world_support(&p.frame, p.half, p.kind, axis),
@@ -300,6 +346,34 @@ pub(super) fn finite_cframe_arg(lua: &Lua, value: &Value) -> mlua::Result<CFrame
 }
 
 impl Body {
+    fn inset_placement_sides(&mut self) {
+        let bounds = self.bounds;
+        let inset = |p: &mut V3| {
+            for k in [0,2] {
+                let extent = bounds.high[k]-bounds.low[k];
+                if extent > 0. {
+                    let center = bounds.low[k]+extent*0.5;
+                    p[k] += (center-p[k])*(16.*CONTACT_EPS/extent).min(1.);
+                }
+            }
+        };
+        match &mut self.geometry {
+            Geometry::Mesh(m) => m.vertices.iter_mut().for_each(inset),
+            Geometry::Hulls(h) => h.iter_mut().flatten().for_each(inset),
+            Geometry::Primitive(_) => return,
+        }
+        inset(&mut self.bounds.low);
+        inset(&mut self.bounds.high);
+    }
+
+    // Touching solids can share an edge without leaving an open boundary.
+    // Enable their interiors only on local bodies used for volume tests.
+    fn use_welded_volume(&mut self) {
+        if let Geometry::Mesh(mesh) = &mut self.geometry {
+            mesh.closed |= mesh.welded_shell;
+        }
+    }
+
     fn primitive(frame: CFrameValue, half: V3, kind: i64) -> Self {
         let half = collision_half(half, kind);
         let center = frame.position;
@@ -475,6 +549,7 @@ impl Body {
             // collapsed convex pieces without pretending they enclose volume.
             if actual_size.contains(&0.) {
                 mesh.closed = false;
+                mesh.welded_shell = false;
             }
             body.bounds = vertex_bounds(&mesh.vertices);
             if fidelity == Some(1) {
@@ -552,19 +627,24 @@ impl Body {
         let mut edges: HashMap<([u64; 3], [u64; 3]), usize> = HashMap::new();
         let mut faces = Vec::with_capacity(raw.len());
         let mut used = vec![false; vertices.len()];
+        let mut welded = false;
         for face in raw {
             let indices = checked_triangle(&vertices, face, [1.; 3])?;
             for i in 0..3 {
                 used[indices[i]] = true;
                 let a = key(vertices[indices[i]]);
                 let b = key(vertices[indices[(i + 1) % 3]]);
-                *edges
+                let count = edges
                     .entry(if a < b { (a, b) } else { (b, a) })
-                    .or_default() += 1;
+                    .or_default();
+                *count += 1;
+                welded |= *count > 2;
             }
             faces.push(indices);
         }
         let closed = closed_edges(&edges);
+        // Classify volume queries separately from strict manifold checks.
+        let welded_shell = welded && paired_edges(&edges, true);
         // Unreferenced vertices do not occupy space or establish containment.
         let mut remap = vec![0; vertices.len()];
         let mut next_index = 0;
@@ -591,6 +671,7 @@ impl Body {
                 vertices,
                 faces: std::sync::Arc::new(faces),
                 closed,
+                welded_shell,
             }),
         })
     }
@@ -633,19 +714,18 @@ impl Body {
                 }
                 Ok(false)
             }
-            Geometry::Mesh(m) if m.closed => {
+            Geometry::Mesh(m) if m.closed || m.welded_shell => {
                 // Odd/even containment preserves cavities and disconnected
                 // shells. Three directions avoid an edge-aligned parity ray.
                 let mut inside = 0;
-                let mut hits = Vec::new();
                 let axes = [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]];
                 for (i, axis) in axes.into_iter().enumerate() {
-                    hits.clear();
+                    let mut odd = false;
                     let candidates = index.ray_faces(self.bounds, p, axis, m.faces.len(), work)?;
                     for id in candidates {
                         charge(work, 1)?;
                         let face = &m.faces[id];
-                        if let Some((t, _)) = ray_triangle(
+                        if let Some((t, _)) = triangle_hit::<true>(
                             p,
                             axis,
                             m.vertices[face[0]],
@@ -656,12 +736,10 @@ impl Body {
                             if t <= CONTACT_EPS {
                                 return Ok(true);
                             }
-                            hits.push(t);
+                            odd = !odd;
                         }
                     }
-                    hits.sort_by(f64::total_cmp);
-                    hits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.));
-                    inside += usize::from(hits.len() % 2 == 1);
+                    inside += usize::from(odd);
                     // Only cast a third ray to break a split vote.
                     if i == 1 && inside != 1 {
                         return Ok(inside == 2);
@@ -899,7 +977,7 @@ impl PieceIndex {
         }))
     }
 
-    // Parity rays sort their hits by distance, so face order is irrelevant.
+    // Parity rays only toggle membership, so face order is irrelevant.
     // Clip the positive ray to the mesh box before looking up its axis span.
     fn ray_faces<'a>(&'a self, bounds: Bounds, p: V3, d: V3, count: usize, work: &mut usize)
         -> mlua::Result<impl Iterator<Item = usize> + 'a + use<'a>>
@@ -950,6 +1028,13 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
 
 fn overlap_indexed(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
     cached: Option<&PieceIndex>) -> mlua::Result<bool> {
+    overlap_volumes::<false>(a,b,tolerance,work,cached)
+}
+
+// Sensors share the collision cache with the motion solver. Include
+// welded interiors without cloning the mesh or changing its cached flags.
+fn overlap_volumes<const WELDED: bool>(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
+    cached: Option<&PieceIndex>) -> mlua::Result<bool> {
     if !a.bounds.overlaps(b.bounds, tolerance + CONTACT_EPS) {
         return Ok(false);
     }
@@ -978,7 +1063,7 @@ fn overlap_indexed(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
     // Intersecting surfaces miss the case where a closed mesh completely contains
     // the other body inside its shell without any triangle intersection.
     for (source, target, reverse) in [(a, b, false), (b, a, true)] {
-        if !matches!(&target.geometry, Geometry::Mesh(m) if m.closed) {
+        if !matches!(&target.geometry, Geometry::Mesh(m) if m.closed || (WELDED && m.welded_shell)) {
             continue;
         }
         let reversed;
@@ -988,7 +1073,7 @@ fn overlap_indexed(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
         } else { index };
         match &source.geometry {
             Geometry::Primitive(_) => {
-                if target.contains(source.center, work)? {
+                if target.contains_indexed(source.center, work, index)? {
                     return Ok(true);
                 }
             }
@@ -1417,6 +1502,35 @@ fn geometry_indexed_containment_matches_full_rays_on_each_axis() {
             }
         }
         assert!(indexed < full / 2, "{indexed} vs {full}");
+        let mut mesh = FixedGeometry(body, Default::default(), None);
+        let probe = |m: &FixedGeometry, work: &mut usize| {
+            let mut results = Vec::new();
+            for i in 0..40 {
+                for offset in [0., 0.5, 3., 7.] {
+                    let mut p = [1.;3];
+                    p[axis] = 10. * i as f64 + offset;
+                    let agent = Body::primitive(CFrameValue::new(p, IDENTITY_ROT),[0.05;3],1);
+                    results.push((m.interior(p),
+                        m.clearance_blocked(None,p[0],p[2],0.05,p[1]-0.05,p[1]+0.05),
+                        overlap_indexed(&agent,&m.0,0.,work,m.2.as_deref()).unwrap()));
+                }
+            }
+            results
+        };
+        let mut budget = 0;
+        mesh.index_navigation(&mut budget);
+        assert!(mesh.2.is_none());
+        let mut scan = 0;
+        let expected = probe(&mesh,&mut scan);
+        budget = 8192;
+        let before = mesh.bytes();
+        mesh.index_navigation(&mut budget);
+        assert!(mesh.2.is_some());
+        assert_eq!(mesh.bytes()-before,8192-budget);
+        let mut fast = 0;
+        assert_eq!(probe(&mesh,&mut fast),expected);
+        assert!(fast < scan / 2,"axis {axis}: {fast} vs {scan}");
+        eprintln!("navigation mesh axis {axis}: {scan} -> {fast} work units");
     }
 }
 
@@ -1496,7 +1610,24 @@ fn terrain_faces_index_matches_scan_with_contact_margin() {
         size:[0.3;3], shape:1 };
     let mut scan_work = 0;
     assert_eq!(mesh.within_motion(&probe, 0.001, &mut scan_work), Some(true));
+    let sweeps = |offset: f64| {
+        let post = PosedPrimitive { position:[offset,0.,0.], ..probe };
+        (0..64).map(|i| {
+            let x = (i/2) as f64 + if i%2==0 {0.1} else {0.9} + offset;
+            let start = PosedPrimitive { position:[x,-1.,6.1], size:[0.08;3], ..probe };
+            (start,post,[x,2.,6.1])
+        }).collect::<Vec<_>>()
+    };
+    let visits = |m:&FixedGeometry,offset| sweeps(offset).into_iter().map(|(p,q,end)|
+        FixedGeometry::translation_visits(&p,None,end,&q,Some(m)).unwrap()
+    ).collect::<Vec<_>>();
+    let baseline = visits(&mesh,0.);
+    for (i,visit) in baseline.iter().enumerate() {
+        assert_eq!(*visit,(usize::from(i%2==0),false,false));
+    }
     mesh.index_triangles(size*2);
+    assert_eq!(visits(&mesh,0.),baseline);
+    assert_eq!(visits(&mesh,100.),baseline);
     assert!(mesh.bytes() > size && mesh.bytes() <= size*2);
     assert_eq!(query(&mesh), expected);
     let mut indexed_work = 0;
@@ -1609,6 +1740,21 @@ fn indexed_nearby_hulls_keep_both_sides_and_clearance_margin() {
     assert_eq!(left.0.bounds.low[0],2539.5);
     assert!((right.0.bounds.low[0]-2542.500001).abs()<1e-8);
     assert!(work < 256*256, "indexed search cost {work}");
+}
+
+#[test]
+fn camera_hull_exit_merges_overlapping_pieces_but_stops_at_gaps() {
+    let cube = |x:f64| (0..8).map(|i| [
+        x + if i&1==0 {-1.} else {1.},
+        if i&2==0 {-1.} else {1.},
+        if i&4==0 {-1.} else {1.},
+    ]).collect();
+    let mesh = FixedGeometry::from_hulls(vec![cube(8.),cube(3.),cube(0.),cube(1.5)]);
+    let cast = |limit| mesh.camera_distance([0.;3],[1.,0.,0.],limit,&mut 0).unwrap();
+    assert_eq!(cast(3.99),None);
+    for limit in [4.,10.] {
+        assert!((cast(limit).unwrap()-4.).abs()<1e-6);
+    }
 }
 
 #[test]
@@ -1923,18 +2069,52 @@ impl FixedGeometry {
         part: &PosedPrimitive, source: Option<&Self>, end: V3,
         post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
     ) -> Option<f64> {
-        let closed = [source, target].into_iter().flatten().any(Self::closed_shell);
+        Self::sweep_intervals::<false>(part,source,end,post,target,intervals)
+    }
+
+    pub(in crate::rust_host) fn placement_intervals(
+        part: &PosedPrimitive, source: Option<&Self>, end: V3,
+        post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
+    ) -> Option<f64> {
+        Self::sweep_intervals::<true>(part,source,end,post,target,intervals)
+    }
+
+    fn sweep_intervals<const PLACEMENT: bool>(
+        part: &PosedPrimitive, source: Option<&Self>, end: V3,
+        post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
+    ) -> Option<f64> {
+        // A visit spans the interior of welded shells as well as ordinary solids.
+        let closed = [source, target].into_iter().flatten().any(|m|
+            matches!(&m.0.geometry, Geometry::Mesh(mesh) if mesh.closed || mesh.welded_shell));
         let first = intervals.len();
         let delta = sub3(end,part.position);
         let length = length3(delta);
         if length < 1e-9 { return None; }
         let direction = scale3(delta,length.recip());
+        // Sensors count sliding contact, but placement allows flush faces.
+        // Check a slightly inset primitive at the midpoint of each convex
+        // interval, retaining the original entry and exit for the lift.
+        let inset = |p:&PosedPrimitive| PosedPrimitive {
+            size:p.size.map(|s| (s-8.*CONTACT_EPS).max(0.)), ..*p
+        };
+        let inner_post = (PLACEMENT && target.is_none()).then(|| Self::source(&inset(post)));
         let body = |pose: &PosedPrimitive, mesh: Option<&Self>| {
             mesh.map_or_else(|| Self::source(pose), |m| m.at_pose(pose).0)
         };
         let a = body(part,source);
         let b = body(&PosedPrimitive { position:end, ..*part },source);
-        let fixed = body(post,target);
+        // Scene meshes and centered terrain already have the sweep frame.
+        // Borrow their vertices and index instead of allocating a posed
+        // copy per moving member. Never reuse an index after transforming.
+        let posed;
+        let (fixed,cached) = match target {
+            Some(m) if post.position == [0.;3] && post.rotation == IDENTITY_ROT =>
+                (&m.0,m.2.as_deref()),
+            _ => {
+                posed = body(post,target);
+                (&posed,None)
+            }
+        };
         let forward = Motion { center:part.position, direction, length, gradient:0., margin:0. };
         let reverse = Motion { center:end, direction:scale3(direction,-1.), ..forward };
         let mut work = 0;
@@ -1944,20 +2124,48 @@ impl FixedGeometry {
         let mut candidates = 0;
         let large = a.piece_count().saturating_mul(fixed.piece_count()) > MAX_PAIRS;
         if large { charge(&mut work, a.piece_count()).ok()?; }
-        let mut index = PieceIndex::new(&a, &fixed, &mut work).ok()?;
+        let built;
+        let index = if let Some(index) = cached { index } else {
+            built = PieceIndex::new(&a, fixed, &mut work).ok()?;
+            &built
+        };
         for i in 0..a.piece_count() {
             let moving = a.piece(i);
             let swept = moving.bounds().swept_to(part.position,direction,length,length,0.,0.);
+            if PLACEMENT && swept.grazes_side(fixed.bounds) { continue; }
             if large && !swept.overlaps(fixed.bounds, CONTACT_EPS) { continue; }
-            for j in index.query(swept, CONTACT_EPS, fixed.piece_count(), &mut work).ok()? {
+            // Intervals are merged by distance, independent of face order.
+            for j in PieceIndex::candidates(&index.spans,index.split,index.axis,index.secondary,
+                swept,CONTACT_EPS,fixed.piece_count(),&mut work).ok()? {
                 if large { charge(&mut work, 1).ok()?; }
                 let piece = fixed.piece(j);
                 if !swept.overlaps(piece.bounds(),CONTACT_EPS) { continue; }
+                if PLACEMENT && a.bounds.grazes_side(piece.bounds()) { continue; }
                 candidates += 1;
                 if candidates > MAX_PAIRS { return None; }
                 let Some(entry) = sweep_pair(moving,piece,forward,length,&mut work).ok()? else { continue };
+                if PLACEMENT && source.is_some() && target.is_some()
+                    && (piece.grazes_projected_edge(moving,&a,&mut work)
+                        || moving.grazes_projected_edge(piece,fixed,&mut work)) { continue; }
                 let exit = length - sweep_pair(b.piece(i),piece,reverse,length,&mut work).ok()??.distance;
                 if exit + CONTACT_EPS < entry.distance { return None; }
+                if PLACEMENT && (source.is_none() || target.is_none()) {
+                    let shift = scale3(direction,(entry.distance+exit)*0.5);
+                    let distance = if source.is_none() {
+                        let probe = Self::source(&PosedPrimitive {
+                            position:add3(part.position,shift), ..inset(part)
+                        });
+                        piece_distance(probe.piece(0),piece,&mut work)
+                    } else {
+                        // Move the primitive backwards rather than copying
+                        // all moving mesh vertices for each candidate face.
+                        let probe = Self::source(&PosedPrimitive {
+                            position:sub3(post.position,shift), ..inset(post)
+                        });
+                        piece_distance(moving,probe.piece(0),&mut work)
+                    };
+                    if distance.ok()? > CONTACT_EPS { continue; }
+                }
                 if intervals.len() >= 16384 { return None; }
                 intervals.push((entry.distance,exit));
             }
@@ -1972,12 +2180,18 @@ impl FixedGeometry {
             let mut cursor = 0_f64;
             let mut run_start = 0_f64;
             let mut write = first;
-            for index in first..=last {
-                let (start, stop) = if index == last { (length, length) } else { intervals[index] };
+            for slot in first..=last {
+                let (start, stop) = if slot == last { (length, length) } else { intervals[slot] };
                 if start > cursor + CONTACT_EPS {
                     let position = add3(part.position, scale3(direction, (cursor + start) * 0.5));
-                    let probe = body(&PosedPrimitive { position, ..*part }, source);
-                    if !overlap(&probe, &fixed, 0., &mut work).ok()? {
+                    let inner = if PLACEMENT && source.is_none() { inset(part) } else { *part };
+                    let mut probe = body(&PosedPrimitive { position, ..inner }, source);
+                    if PLACEMENT && source.is_some() && target.is_some() {
+                        // A flush side must not fill a gap between hits.
+                        probe.inset_placement_sides();
+                    }
+                    let against = inner_post.as_ref().unwrap_or(fixed);
+                    if !overlap_volumes::<true>(&probe,against,0.,&mut work,Some(index)).ok()? {
                         if cursor > run_start {
                             intervals[write] = (run_start, cursor);
                             write += 1;
@@ -2087,8 +2301,38 @@ impl FixedGeometry {
         matches!(&self.0.geometry, Geometry::Mesh(m) if m.closed)
     }
 
+    // Baked parts can touch along a welded edge. For volume checks, pairs
+    // of coincident edge uses cancel; still reject any unpaired boundary.
+    pub(in crate::rust_host) fn volume_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
+        -> mlua::Result<Option<Self>> {
+        let Some(mut geometry) = Self::query_mesh(ctx,id,work)? else { return Ok(None) };
+        geometry.0.use_welded_volume();
+        Ok(Some(geometry))
+    }
+
+    pub(in crate::rust_host) fn navigation_mesh(ctx: &WorldRef, id: &str, work: &mut usize,
+        index_budget: &mut usize, zone: bool)
+        -> mlua::Result<Option<Self>> {
+        let Some(mut geometry) = Self::volume_mesh(ctx,id,work)? else { return Ok(None) };
+        // Open obstacles only emit individual faces. Zones and closed
+        // shells also test the whole mesh repeatedly at route samples.
+        if zone || geometry.closed_shell() {
+            geometry.index_navigation(index_budget);
+        }
+        Ok(Some(geometry))
+    }
+
+    fn index_navigation(&mut self, remaining: &mut usize) {
+        let before = self.bytes();
+        self.index_triangles(before.saturating_add(*remaining));
+        *remaining -= self.bytes() - before;
+    }
+
     pub(in crate::rust_host) fn interior(&self, point: V3) -> bool {
-        self.0.contains(point, &mut 0).unwrap_or(true)
+        match self.2.as_deref() {
+            Some(index) => self.0.contains_indexed(point, &mut 0, index),
+            None => self.0.contains(point, &mut 0),
+        }.unwrap_or(true)
     }
 
     pub(in crate::rust_host) fn navigation_pieces(&self)
@@ -2099,6 +2343,18 @@ impl FixedGeometry {
             let triangle = match piece { Piece::Triangle(t) => Some(t), _ => None };
             (bounds.low, bounds.high, triangle)
         })
+    }
+
+    pub(in crate::rust_host) fn navigation_hull_faces(&self, index: usize) -> Box<[[V3;3]]> {
+        let Geometry::Hulls(pieces) = &self.0.geometry else { return Box::default() };
+        // A single convex piece has no neighbours to clip against. Keep
+        // only outward faces that can supply its upper vertical boundary.
+        let Some(faces) = crate::rust_host::editable::water_faces(
+            &pieces[index..=index], |_, _, _, _| Some(()),
+        ) else { return Box::default() };
+        let mut faces = faces.into_vec();
+        faces.retain(|[a,b,c]| (b[2]-a[2])*(c[0]-a[0]) > (b[0]-a[0])*(c[2]-a[2]));
+        faces.into_boxed_slice()
     }
 
     pub(in crate::rust_host) fn hull_column(&self, index: usize, x:f64, z:f64) -> Option<(f64,f64,f64)> {
@@ -2124,7 +2380,7 @@ impl FixedGeometry {
         match index {
             Some(i) => piece_distance(agent.piece(0),self.0.piece(i),&mut 0)
                 .map_or(true, |d| d <= CONTACT_EPS),
-            None => overlap(&agent,&self.0,0.,&mut 0).unwrap_or(true),
+            None => overlap_indexed(&agent,&self.0,0.,&mut 0,self.2.as_deref()).unwrap_or(true),
         }
     }
 
@@ -2163,7 +2419,7 @@ impl FixedGeometry {
             .collect::<mlua::Result<Vec<_>>>()?;
         // Double-sided surface rays don't require a closed-shell edge map.
         let bounds = vertex_bounds(&vertices);
-        let mesh = Mesh { vertices, faces: std::sync::Arc::new(faces), closed: false };
+        let mesh = Mesh { vertices, faces: std::sync::Arc::new(faces), closed: false, welded_shell: false };
         let body = Body { center: [0.;3], bounds, geometry: Geometry::Mesh(mesh) };
         let index = PieceIndex::for_queries(count, &body, work)?;
         let Geometry::Mesh(mesh) = body.geometry else { unreachable!() };
@@ -2192,7 +2448,9 @@ impl FixedGeometry {
         }
         let start = add3(origin,scale3(direction,near));
         let end = add3(origin,scale3(direction,far));
-        // Only distance matters, so equal-distance ties need no sorting.
+        // Ordinary meshes can stop at the first obstruction. Welded
+        // faces need all crossings to cancel internal boundaries.
+        let mut crossings = Vec::new();
         let mut best = None;
         let segment = Bounds {
             low: std::array::from_fn(|i| start[i].min(end[i])),
@@ -2202,10 +2460,19 @@ impl FixedGeometry {
             segment, CONTACT_EPS, mesh.faces.len(), work)? {
             charge(work,1)?;
             let [a,b,c] = mesh.faces[id].map(|i|mesh.vertices[i]);
-            if let Some((t, _)) = ray_triangle(origin,direction,a,b,c,best.unwrap_or(limit)) {
+            if mesh.welded_shell {
+                if let Some((t,_)) = triangle_hit::<true>(origin,direction,a,b,c,limit) {
+                    crossings.push(t);
+                }
+            } else if let Some((t, _)) = ray_triangle(origin,direction,a,b,c,best.unwrap_or(limit)) {
                 if any_hit { return Ok(Some(t)); }
                 best = Some(t);
             }
+        }
+        if mesh.welded_shell {
+            crossings.sort_unstable_by(f64::total_cmp);
+            retain_mesh_crossings(&mut crossings, |t| t);
+            return Ok(crossings.first().copied());
         }
         Ok(best)
     }
@@ -2214,19 +2481,47 @@ impl FixedGeometry {
         limit: f64, work: &mut usize) -> mlua::Result<Option<f64>> {
         if limit <= 0. { return Ok(None); }
         if let Geometry::Mesh(mesh) = &self.0.geometry {
-            charge(work, mesh.faces.len())?;
-            let mut best = None;
-            for &[a,b,c] in mesh.faces.iter() {
-                if let Some((t,_)) = ray_triangle(origin, direction, mesh.vertices[a],
-                    mesh.vertices[b], mesh.vertices[c], best.unwrap_or(limit)) {
-                    best = Some(t);
-                }
-            }
-            return Ok(best);
+            return Self::camera_faces(mesh,self.0.bounds,&PieceIndex::default(),
+                origin,direction,limit,false,work);
         }
         let point = Body::primitive(CFrameValue::new(origin,IDENTITY_ROT),[0.;3],0);
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
-        Ok(sweep(&point,&self.0,motion,limit,work)?.map(|h|h.distance))
+        let Some(first) = sweep_pieces(&point,&self.0,motion,limit,true,work)? else {
+            return Ok(None);
+        };
+        if first.distance > 0. { return Ok(Some(first.distance)); }
+        let (exit,_) = Self::hull_boundaries(&self.0,&point,motion,work)?;
+        Ok(segment_distance(exit,limit))
+    }
+
+    // Cameras need the first exit; workspace rays need the next entry.
+    fn hull_boundaries(body: &Body, point: &Body, motion: Motion, work: &mut usize)
+        -> mlua::Result<(f64,Option<(f64,V3)>)> {
+        let Motion { center: origin, direction, length: limit, .. } = motion;
+        // Start each reverse sweep
+        // beyond the hull, not at the target (which may still be inside).
+        // Merge connected intervals so a compound's internal faces are
+        // invisible, without crossing any gap to a separate piece.
+        let mut spans = Vec::new();
+        let mut exit = 0_f64;
+        for i in 0..body.piece_count() {
+            let piece = body.piece(i);
+            let Some(entry) = sweep_pair(point.piece(0),piece,motion,limit,work)? else { continue };
+            let far = dot3(sub3(piece.support(direction),origin),direction).max(0.) + 1.;
+            let end = add3(origin,scale3(direction,far));
+            let reverse = Motion { center:end, direction:scale3(direction,-1.), length:far, ..motion };
+            let back = Body::primitive(CFrameValue::new(end,IDENTITY_ROT),[0.;3],0);
+            let Some(hit) = sweep_pair(back.piece(0),piece,reverse,far,work)? else { continue };
+            let stop = far-hit.distance;
+            if entry.distance == 0. { exit = exit.max(stop); }
+            else { spans.push((entry.distance,stop,entry.normal)); }
+        }
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        for (start,stop,normal) in spans {
+            if start > exit+CONTACT_EPS { return Ok((exit,Some((start,normal)))); }
+            exit = exit.max(stop);
+        }
+        Ok((exit,None))
     }
 
     pub(super) fn ray_fidelity(ctx: &WorldRef, id: &str) -> Option<i64> {
@@ -2250,7 +2545,10 @@ impl FixedGeometry {
         }
         let point = Body::primitive(CFrameValue::new(origin,IDENTITY_ROT),[0.;3],0);
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
-        Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))
+        let Some(first) = sweep_pieces(&point,&body,motion,limit,true,work)? else { return Ok(None) };
+        if first.distance > 0. { return Ok(Some((first.distance,first.normal))); }
+        if body.piece_count()==1 { return Ok(None); }
+        Ok(Self::hull_boundaries(&body,&point,motion,work)?.1)
     }
     pub(in crate::rust_host) fn contact_piece_count(&self) -> usize {
         self.0.piece_count()
@@ -2381,7 +2679,8 @@ impl FixedGeometry {
             Geometry::Mesh(m) => {
                 let vertices: Vec<_> = m.vertices.iter().copied().map(transform).collect();
                 let bounds = vertex_bounds(&vertices);
-                (Geometry::Mesh(Mesh { vertices, faces: m.faces.clone(), closed: m.closed }), bounds)
+                (Geometry::Mesh(Mesh { vertices, faces: m.faces.clone(), closed: m.closed,
+                    welded_shell: m.welded_shell }), bounds)
             }
             Geometry::Hulls(pieces) => {
                 let mut bounds = Bounds { low: [f64::INFINITY;3], high: [f64::NEG_INFINITY;3] };
@@ -2443,6 +2742,22 @@ impl FixedGeometry {
 
     pub(in crate::rust_host) fn intersects_mesh(&self, other: &Self) -> Option<bool> {
         overlap(&self.0,&other.0,0.,&mut 0).ok()
+    }
+
+    pub(in crate::rust_host) fn touches_mesh(&self, other: &Self) -> Option<bool> {
+        self.sensor_mesh_within(other,0.,&mut 0)
+    }
+
+    pub(in crate::rust_host) fn touches_part(&self, part: &PosedPrimitive) -> Option<bool> {
+        self.sensor_part_within(part,0.,&mut 0)
+    }
+
+    pub(in crate::rust_host) fn sensor_mesh_within(&self, other: &Self, margin:f64, work:&mut usize) -> Option<bool> {
+        overlap_volumes::<true>(&self.0,&other.0,margin,work,other.2.as_deref()).ok()
+    }
+
+    pub(in crate::rust_host) fn sensor_part_within(&self, part:&PosedPrimitive, margin:f64, work:&mut usize) -> Option<bool> {
+        overlap_volumes::<true>(&Self::source(part),&self.0,margin,work,self.2.as_deref()).ok()
     }
 
     // Whole-body bounds don't prune interleaved compounds. Mark both
@@ -2892,8 +3207,9 @@ impl FixedGeometry {
 
     pub(super) fn closest_point(ctx: &WorldRef, id: &str, center: V3) -> mlua::Result<Option<V3>> {
         let mut work = 0;
-        let body = Body::load(ctx,id,None,None,&mut work)?;
+        let mut body = Body::load(ctx,id,None,None,&mut work)?;
         if matches!(body.geometry, Geometry::Primitive(_)) { return Ok(None); }
+        body.use_welded_volume();
         Self(body, Default::default(), None).closest_solid_point(center, &mut work).map(Some)
     }
 
@@ -3121,7 +3437,8 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
     // still returns the overlapping parts in this WorldRoot.
     let (filter, max_parts, tolerance) = params(ctx, arg1.as_ref(), true)?;
     let mut work = 0;
-    let source = Body::load(ctx, &id, None, None, &mut work)?;
+    let mut source = Body::load(ctx, &id, None, None, &mut work)?;
+    source.use_welded_volume();
     let query_aabb = source.bounds.to_aabb(tolerance + CONTACT_EPS);
 
     let out: Vec<String> = {
@@ -3179,7 +3496,8 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                         {
                             continue;
                         }
-                        let target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                        let mut target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                        target.use_welded_volume();
                         if overlap(&source, &target, tolerance, &mut work)? {
                             matched.push(candidate);
                         }
@@ -3303,7 +3621,8 @@ fn are_parts_touching_others(
     let mut sources = Vec::with_capacity(source_ids.len());
     for id in &source_ids {
         let orig_size = point(&world::get_property(ctx, id, "Size")?)?;
-        let unshrunk = Body::load(ctx, id, None, None, &mut work)?;
+        let mut unshrunk = Body::load(ctx, id, None, None, &mut work)?;
+        unshrunk.use_welded_volume();
         for k in 0..3 {
             union_low[k] = union_low[k].min(unshrunk.bounds.low[k]);
             union_high[k] = union_high[k].max(unshrunk.bounds.high[k]);
@@ -3312,7 +3631,9 @@ fn are_parts_touching_others(
             && orig_size.iter().all(|s| *s > overlap_ignored)
         {
             let shrunk = orig_size.map(|s| (s - overlap_ignored).max(0.));
-            Some(Body::load(ctx, id, None, Some(shrunk), &mut work)?)
+            let mut body = Body::load(ctx, id, None, Some(shrunk), &mut work)?;
+            body.use_welded_volume();
+            Some(body)
         } else {
             None
         };
@@ -3356,13 +3677,14 @@ fn are_parts_touching_others(
                     continue;
                 }
                 let s = point(&world::get_property_from_world(&world, candidate, "Size")?)?;
-                let b = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                let mut b = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                b.use_welded_volume();
                 (s, b)
             }
         };
         let mut cand_default_shrunk: Option<Body> = None;
 
-        for (_, src_size, src_unshrunk, src_default_shrunk) in &sources {
+        for (src_id, src_size, src_unshrunk, src_default_shrunk) in &sources {
             // Along any world axis k, if the minimum translation separating the
             // two unshrunk AABBs is <= overlap_ignored (or < -CONTACT_EPS when
             // overlap_ignored == 0), they cannot penetrate past tolerance.
@@ -3391,8 +3713,9 @@ fn are_parts_touching_others(
                 if cand_size.iter().all(|s| *s > overlap_ignored) {
                     if cand_default_shrunk.is_none() {
                         let shrunk = cand_size.map(|s| (s - overlap_ignored).max(0.));
-                        cand_default_shrunk =
-                            Some(Body::load_candidate(ctx, candidate, None, Some(shrunk), &mut work)?);
+                        let mut body = Body::load_candidate(ctx, candidate, None, Some(shrunk), &mut work)?;
+                        body.use_welded_volume();
+                        cand_default_shrunk = Some(body);
                     }
                     let tgt_shrunk = cand_default_shrunk.as_ref().unwrap();
                     if overlap_beyond(
@@ -3422,14 +3745,10 @@ fn are_parts_touching_others(
                 size_a[i] = (size_a[i] - take_a - extra_a).max(0.);
                 size_b[i] = (size_b[i] - take_b).max(0.);
             }
-            let body_a = Body::load(
-                ctx,
-                src_ids_for(src_unshrunk, &sources),
-                None,
-                Some(size_a),
-                &mut work,
-            )?;
-            let body_b = Body::load_candidate(ctx, candidate, None, Some(size_b), &mut work)?;
+            let mut body_a = Body::load(ctx, src_id, None, Some(size_a), &mut work)?;
+            let mut body_b = Body::load_candidate(ctx, candidate, None, Some(size_b), &mut work)?;
+            body_a.use_welded_volume();
+            body_b.use_welded_volume();
             if overlap_beyond(
                 src_unshrunk,
                 &cand_unshrunk,
@@ -3567,16 +3886,6 @@ fn overlap_beyond(
         }
     }
     Ok(false)
-}
-
-fn src_ids_for<'a>(
-    target: &Body,
-    sources: &[(&'a str, V3, Body, Option<Body>)],
-) -> &'a str {
-    sources
-        .iter()
-        .find_map(|(id, _, body, _)| std::ptr::eq(body, target).then_some(*id))
-        .expect("source body comes from sources slice")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3845,7 +4154,8 @@ fn sweep_world(
                                 }
                             }
                         } else {
-                            let target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                            let mut target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                            target.use_welded_volume();
                             if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)?
                             {
                                 if better(hit.distance, candidate, &best) {
@@ -3945,7 +4255,8 @@ fn shapecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
         ));
     }
     let mut work = 0;
-    let source = Body::load(ctx, &id, pose, size, &mut work)?;
+    let mut source = Body::load(ctx, &id, pose, size, &mut work)?;
+    source.use_welded_volume();
     sweep_world(
         lua,
         ctx,

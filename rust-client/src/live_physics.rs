@@ -469,7 +469,7 @@ pub struct LivePhysicsSimulator {
     sampled_support: Option<SupportSample>,
     replay_support: Option<SupportSample>,
     sampled_transfer: Option<SupportSample>,
-    sampled_takeoff: Option<[f64;3]>,
+    sampled_takeoff: Option<SurfaceMotion>,
     replay_transfer: Option<SupportSample>,
     // Horizontal floor velocity at the end of the last simulated step.
     // The live motion map and character dimensions may already be newer.
@@ -1225,9 +1225,6 @@ impl LivePhysicsSimulator {
                         || prediction_rewind::Rewind::matches_floor(jump_floor, self.state.center, foot)
                     {
                         let [x, y, z] = self.takeoff_velocity(support);
-                        if support.is_some() || self.replay_support.is_some_and(|s| s.collider == u32::MAX) {
-                            self.sampled_takeoff = Some([x,y,z]);
-                        }
                         self.launch_drift = [x, z];
                         self.motion.jump(speed + y);
                         jumped = true;
@@ -1335,17 +1332,30 @@ impl LivePhysicsSimulator {
     // different collider after streaming. Only a recorded takeoff can
     // supply motion for a missing floor during prediction replay.
     fn takeoff_velocity(&mut self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
+        let center = self.motion.position;
+        if support.is_some() || self.replay_support.is_some_and(|s| s.collider == u32::MAX) {
+            self.sampled_takeoff = Some(SurfaceMotion { linear: [0.;3], spin: [0.;3], center });
+        }
         if self.free_motion || !self.vertical_free() || self.velocity_pending
             || !matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED | humanoid_motion::FREEFALL)
         { return [0.; 3]; }
         let Some(floor) = support else {
-            return self.replay_support.filter(|s| s.collider == u32::MAX)
-                .and_then(|s| s.motion).map_or([0.;3], |m| m.linear);
+            if let Some(motion) = self.replay_support.filter(|s| s.collider == u32::MAX)
+                .and_then(|s| s.motion)
+            {
+                self.sampled_takeoff = Some(motion);
+                return motion.at(center);
+            }
+            return [0.;3];
         };
         let contact = SupportSample::resolve(floor.collider, &self.floor_motion, self.replay_support);
         self.sampled_support = Some(contact);
         let Some(motion) = contact.motion else { return [0.; 3] };
-        motion.at(floor.support_point(self.motion.position, self.dimensions().root_half))
+        let linear = motion.at(floor.support_point(center, self.dimensions().root_half));
+        // Anchor the foot probe's velocity at the original root so a corrected
+        // root displacement still contributes spin × displacement after removal.
+        self.sampled_takeoff = Some(SurfaceMotion { linear, spin: motion.spin, center });
+        linear
     }
 
     /// Take off relative to the seat's velocity at the rider's root.
@@ -2406,6 +2416,7 @@ pub(crate) struct ColliderMemo {
     pending_links: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     pending_parts: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     pair_rules: std::collections::HashSet<Arc<str>>,
+    physics_service: Option<Arc<str>>,
     terrain_ids: Vec<Arc<str>>,
     terrain_window: Option<([f64;3],f64)>,
     water_runs: Vec<Collider>,
@@ -3489,6 +3500,7 @@ fn received_surfaces_near(
     memo.pending_links.clear();
     memo.pending_parts.clear();
     memo.pair_rules.clear();
+    memo.physics_service = view.physics_service_id().map(Arc::from);
     let mut blocked = std::collections::HashSet::new();
     memo.terrain_ids.clear();
     let mut terrain_ranges = Vec::new();
@@ -5089,7 +5101,11 @@ impl LocalPrediction {
             && self.collider_memo.receive_links(view,class_parents,character.as_deref());
         let streamed = self.cached_colliders.is_some() && self.simulator.as_ref().is_some_and(|sim|
             self.collider_memo.streamed_into_path(sim,view,class_parents,character.as_deref()));
-        if recenter || links_changed || streamed { self.cached_colliders = None; }
+        if recenter || links_changed || streamed
+            || self.collider_memo.physics_service.as_deref() != view.physics_service_id()
+        {
+            self.cached_colliders = None;
+        }
         let collider_throttle_expired = self.cached_colliders.as_ref().is_none_or(|entry| {
             let age = now_monotonic - entry.built_at;
             !((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
@@ -6403,6 +6419,38 @@ mod tests {
             let (&index, motion) = sim.floor_motion.iter().next().unwrap();
             assert_eq!(sim.surfaces.collider(index).center, [60.,0.,0.]);
             assert_eq!(motion.linear, [8.,0.,0.]);
+        }
+    }
+
+    #[test]
+    fn prediction_tracks_service_collision_rules_across_streaming() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        assert_eq!(p.report()["ground_collider_count"], 1);
+        let service = json!({"id":"1:8","class_name":"PhysicsService","properties":{
+            "CollisionGroupData":{"$bytes_hex":"01010004000000000744656661756c74"}}});
+        for (seq, mut action, expected) in [
+            (11,json!({"kind":"create","node":service}),0),
+            (12,json!({"kind":"set","id":"1:8","fields":{"CollisionGroups":"Default^0^-1"}}),1),
+            (13,json!({"kind":"set","id":"1:8","fields":{"CollisionGroupData":
+                {"$bytes_hex":"01010004000000000744656661756c74"}}}),0),
+            (14,json!({"kind":"remove","id":"1:8"}),1),
+            (15,json!({"kind":"create","node":service}),0),
+            (16,json!({"kind":"set","id":"1:4","fields":{"CollisionGroups":""}}),1),
+        ] {
+            action["sequence"] = json!(seq);
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[action]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind: 131, world_sequence: seq, world_delta: delta.into(),
+                events: vec![], pings: vec![], tags: vec![], regions: vec![],
+                metadata: vec![], property_changes: vec![],
+            });
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + (seq-10) as f64 * 0.005).unwrap();
+            assert_eq!(p.report()["ground_collider_count"], expected, "sequence {seq}");
         }
     }
 
@@ -8668,6 +8716,15 @@ mod tests {
 
     #[test]
     fn replay_jump_from_removed_belt_keeps_takeoff_speed_change() {
+        check_removed_deck_jump(0.);
+    }
+
+    #[test]
+    fn replay_jump_from_removed_turntable_uses_corrected_radius() {
+        check_removed_deck_jump(2.);
+    }
+
+    fn check_removed_deck_jump(spin: f64) {
         use prediction_rewind::{Rewind, StepInput};
         let mut body = snapshot();
         body.body.center = [0.,0.5,0.];
@@ -8678,7 +8735,7 @@ mod tests {
         rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
         let pose = server_pose(102,[0.,0.5,1.],0.);
         sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
-            linear:[12.,3.,-7.], spin:[0.;3], center:[0.;3],
+            linear:[12.,3.,-7.], spin:[0.,spin,0.], center:[0.;3],
         })]));
         rewind.record_input(1,103,StepInput { direction:[0.;3], jump:Some(50.) });
         rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
@@ -8687,8 +8744,10 @@ mod tests {
         let expected = sim.state;
         assert_eq!(expected.velocity[0],12.);
         rewind.advance(&mut sim,110,Some(pose),0.,|_,_|{}).unwrap();
-        assert_eq!(sim.state.velocity,expected.velocity);
-        assert_eq!(sim.state.center[..2],expected.center[..2]);
+        assert_eq!(sim.state.velocity[0],12.+spin);
+        assert_eq!(sim.state.velocity[1..],expected.velocity[1..]);
+        assert!((sim.state.center[0]-expected.center[0]-spin*8./240.).abs()<1e-6);
+        assert_eq!(sim.state.center[1],expected.center[1]);
         assert!((sim.state.center[2]-expected.center[2]-1.).abs()<1e-6);
     }
 

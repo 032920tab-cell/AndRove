@@ -1372,6 +1372,51 @@ mod checks {
     }
 
     #[test]
+    fn opted_out_weld_keeps_gravity_timing_during_windy_rail_rebounds() {
+        let (lua,ctx,_) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx,"ws","FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),None).unwrap();
+        lua.load(r#"
+            local v=Vector3.new
+            workspace.Gravity=144
+            workspace.GlobalWind=v(100,0,0)
+            local function part(x,z,solid)
+                local p=Instance.new("Part",workspace)
+                p.Position=v(x,50,z)
+                p.Size=Vector3.one*.25
+                p.CanCollide=solid
+                p.EnableFluidForces=false
+                return p
+            end
+            local base=part(0,0,false)
+            base.Anchored=true
+            local slider=part(0,0,true)
+            local post=part(1.4,0,true)
+            local rail=Instance.new("PrismaticConstraint",workspace)
+            rail.Attachment0=Instance.new("Attachment",base)
+            rail.Attachment1=Instance.new("Attachment",slider)
+            rail.LimitsEnabled,rail.Restitution=true,1
+            rail.LowerLimit,rail.UpperLimit=-1,1
+            slider.AssemblyLinearVelocity=v(120,0,0)
+            local groups={}
+            for i=1,2 do
+                local hub=part(100,i*20,true)
+                local sail=part(100,i*20+2,false)
+                hub.RootPriority=100
+                sail.EnableFluidForces=i==2
+                local weld=Instance.new("WeldConstraint",hub)
+                weld.Part0,weld.Part1=hub,sail
+                groups[i]=hub
+            end
+            workspace:StepPhysics(1/60)
+            assert(math.abs(groups[1].Position.Y-49.96)<1e-4,tostring(groups[1].Position))
+            assert((groups[1].AssemblyLinearVelocity-v(0,-2.4,0)).Magnitude<1e-4)
+            assert(groups[2].AssemblyLinearVelocity.X>0,"enabled sail missed wind")
+            assert(math.abs(groups[2].AssemblyAngularVelocity.Y)>0,"missing sail torque")
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn automatic_wind_wakes_only_local_enabled_parts_and_samples_height() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
         world::set_engine_property(

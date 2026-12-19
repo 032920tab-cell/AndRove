@@ -428,6 +428,10 @@ impl Socket {
         Some(mul_mat(&axis_angle_matrix(axis, angle), a))
     }
 
+    pub(super) fn free_bearing(self) -> bool {
+        !self.has_stops() && self.friction == 0.
+    }
+
     pub(super) fn has_stops(self) -> bool {
         self.universal || self.cone.is_some() || self.twist.is_some()
     }

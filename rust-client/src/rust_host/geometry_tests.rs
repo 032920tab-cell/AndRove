@@ -111,7 +111,8 @@ fn projected_collision_group_queries_handle_default_and_named_records() {
     let w = World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap();
     for (id, expected) in [("p","Default"), ("q","Équipe")] {
         assert!(w.nodes.projected(id).is_some());
-        assert_eq!(super::read_collision_group_cow(&w,id,"Part"), expected);
+        let table = super::group_table_in_world(&w, id).unwrap();
+        assert_eq!(super::read_collision_group_cow(&w, id, "Part", &table), expected);
         assert!(!w.nodes.is_materialized(id));
     }
 }
@@ -124,7 +125,8 @@ fn collision_group_queries_follow_latest_received_spelling() {
     ]}),None).unwrap();
     let check=|w:&World,name:&str| {
         assert_eq!(super::world::get_property_from_world(w,"p","CollisionGroup").unwrap(),json!(name));
-        assert_eq!(super::read_collision_group_cow(w,"p","Part"),name);
+        let table = super::group_table_in_world(w, "p").unwrap();
+        assert_eq!(super::read_collision_group_cow(w, "p", "Part", &table), name);
         if name!="Default" { assert!(!super::part_has_default_group_fast(w,"p")); }
     };
     check(&w,"Default");
@@ -1714,6 +1716,45 @@ fn unknown_group_queries_do_not_use_the_default_mask_or_register_names() -> mlua
     "#).exec()?;
     assert_eq!(ctx.borrow().nodes.epoch(), before);
     Ok(())
+}
+
+#[test]
+fn spatial_queries_follow_service_groups_until_workspace_overrides() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,
+        "services":{"Workspace":"ws","PhysicsService":"phys"},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+            {"id":"phys","class_name":"PhysicsService","name":"PhysicsService","parent":"game",
+             "properties":{"CollisionGroups":"Default^0^1\\Ghost^1^2"}}
+        ]
+    });
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = mlua::Lua::new();
+    super::super::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        local phys = game:GetService("PhysicsService")
+        local model = Instance.new("WorldModel", workspace)
+        local part = Instance.new("Part", workspace)
+        part.Anchored = true
+        part.Position = Vector3.zero
+        part.CollisionGroup = "Ghost"
+        function check(allowed)
+            assert(phys:IsCollisionGroupRegistered("Ghost"))
+            assert(phys:CollisionGroupsAreCollidable("Default","Ghost") == allowed)
+            assert((workspace:Raycast(-Vector3.xAxis*8,Vector3.xAxis*16) ~= nil) == allowed)
+            assert(#workspace:GetPartBoundsInRadius(Vector3.zero,5) == (allowed and 1 or 0))
+            model.UseWorkspaceCollisionGroups = false
+            assert(not model:IsCollisionGroupRegistered("Ghost"))
+            model.UseWorkspaceCollisionGroups = true
+            assert(model:CollisionGroupsAreCollidable("Default","Ghost") == allowed)
+        end
+        check(false)
+    "#).exec()?;
+    super::world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^3\\Ghost^1^3"),None)?;
+    lua.load("check(true)").exec()?;
+    super::world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None)?;
+    lua.load("check(false)").exec()
 }
 
 #[test]
@@ -4122,6 +4163,19 @@ fn camera_obstruction_tracks_mesh_openings_and_ignores() -> mlua::Result<()> {
             assert(#hits==1 and hits[1]==part,part.Name.." side")
             assert(#cam:GetPartsObscuringTarget({target,side},{part})==0)
             assert(cam:GetLargestCutoffDistance({part})==0)
+            local x=if i==1 then 1.5 else 0
+            local half=if i==3 then 2 else .5
+            for _,dir in {-1,1} do
+                local inside=cf*CFrame.new(x,0,0)
+                local outside=cf*CFrame.new(x,0,dir*3)
+                cam.CFrame,cam.Focus=inside,outside
+                local short=(cf*CFrame.new(x,0,dir*.25)).Position
+                assert(#cam:GetPartsObscuringTarget({short},{})==0,part.Name.." inside")
+                assert(cam:GetPartsObscuringTarget({outside.Position},{})[1]==part,part.Name.." exit")
+                cam.CFrame,cam.Focus=outside,inside
+                local exit=cam:GetLargestCutoffDistance({})
+                assert(math.abs(exit-(3-half))<.001,part.Name.." exit cutoff "..exit)
+            end
         end
     "#).exec()
 }
@@ -4431,6 +4485,129 @@ fn corner_rays_stop_inside_mesh_solids_but_not_cavities() -> mlua::Result<()> {
 }
 
 #[test]
+fn shared_mesh_faces_do_not_split_solid_interiors() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v=Vector3.new
+        local model=Instance.new("Model")
+        for _,x in {0,8} do
+            local p=Instance.new("Part",model)
+            p.Size,p.Position=Vector3.one*8,v(x,0,0)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored,mesh.Parent=true,workspace
+        local probe=Instance.new("Part",workspace)
+        probe.Anchored,probe.Size=true,Vector3.one*.25
+        for _,x in {3.5,4.5} do
+            probe.Position=v(x,0,0)
+            assert(table.find(workspace:GetPartsInPart(probe),mesh),"lost interior "..x)
+            assert(workspace:ArePartsTouchingOthers({mesh},0),"missing contact")
+            assert(mesh:GetClosestPointOnSurface(probe.Position)==probe.Position,"projected onto seam")
+        end
+        probe:Destroy()
+        local cam=Instance.new("Camera",workspace)
+        for _,dir in {-1,1} do
+            for _,y in {0,.7} do
+                local origin=v(4-dir,y,0)
+                local delta=v(dir*24,0,0)
+                local across=v(4+dir,y,0)
+                cam.CFrame,cam.Focus=CFrame.new(origin),CFrame.new(across)
+                assert(#cam:GetPartsObscuringTarget({across},{})==0,"camera saw seam")
+                assert(cam:GetLargestCutoffDistance({})==0,"camera cutoff at seam")
+                local outside=v(4+dir*12,y,0)
+                assert(cam:GetPartsObscuringTarget({across,outside},{})[1]==mesh,"missing exit")
+                cam.CFrame,cam.Focus=CFrame.new(outside),CFrame.new(origin)
+                assert(math.abs(cam:GetLargestCutoffDistance({})-4)<.001,"wrong exit distance")
+                assert(not workspace:Raycast(origin,delta),"internal seam")
+                assert(not workspace:Spherecast(origin,.2,delta),"interior sweep")
+                local entry=workspace:Raycast(v(4-dir*12,y,0),delta)
+                assert(entry and entry.Instance==mesh and math.abs(entry.Distance-4)<.001,"outer face")
+            end
+        end
+        mesh.Size=v(32,4,12)
+        mesh.CFrame=CFrame.new(10,20,30)*CFrame.Angles(.2,.5,.9)
+        for _,x in {-1,1} do
+            local p=mesh.CFrame:PointToWorldSpace(v(x,0,0))
+            assert(mesh:GetClosestPointOnSurface(p)==p,"transformed interior")
+            local q=mesh.CFrame:PointToWorldSpace(v(x,3,0))
+            local hit=mesh.CFrame:PointToObjectSpace(mesh:GetClosestPointOnSurface(q))
+            assert((hit-v(x,2,0)).Magnitude<.001,"transformed exterior")
+        end
+    "#).exec()
+}
+
+#[test]
+fn touching_others_accounts_for_welded_interiors_at_each_tolerance() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v=Vector3.new
+        local model=Instance.new("Model")
+        for _,x in {0,8} do
+            local p=Instance.new("Part",model)
+            p.Size,p.Position=Vector3.one*8,v(x,0,x)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored,mesh.Parent=true,workspace
+        local probe=Instance.new("Part",workspace)
+        probe.Anchored=true
+        for _,size in {1,.05} do
+            probe.Size=Vector3.one*size
+            for _,eps in {0,.01,.1} do
+                local function check(x,z,expected)
+                    probe.Position=v(x,0,z)
+                    for _,part in {probe,mesh} do
+                        assert(workspace:ArePartsTouchingOthers({part},eps)==expected,
+                            part.ClassName.." size "..size.." tolerance "..eps.." at "..x..","..z)
+                    end
+                    assert(not workspace:ArePartsTouchingOthers({probe,mesh},eps))
+                end
+                check(0,0,true)
+                check(8,8,true)
+                check(0,8,false)
+                check(8,0,false)
+            end
+        end
+    "#).exec()
+}
+
+#[test]
+fn casts_skip_welded_mesh_exits_but_hit_entries() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v=Vector3.new
+        local model=Instance.new("Model")
+        for _,x in {0,8} do
+            local p=Instance.new("Part",model)
+            p.Size,p.Position=Vector3.one*8,v(x,0,x)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored,mesh.Parent=true,workspace
+        local wall=Instance.new("Part",workspace)
+        wall.Anchored,wall.Size,wall.Position=true,v(32,1,32),v(0,-12,0)
+        local probe=Instance.new("Part")
+        probe.Size=Vector3.one
+        local down=v(0,-24,0)
+        local function check(origin,expected)
+            probe.Position=origin
+            local function hit(kind,r)
+                assert(r and r.Instance==expected,kind.." from "..tostring(origin))
+            end
+            hit("block",workspace:Blockcast(probe.CFrame,probe.Size,down))
+            hit("sphere",workspace:Spherecast(origin,.5,down))
+            hit("shape",workspace:Shapecast(probe,down))
+            hit("ray",workspace:Raycast(origin,down))
+        end
+        for _,x in {0,8} do
+            check(v(x,0,x),wall)
+            check(v(x,8,x),mesh)
+            check(v(x,0,8-x),wall)
+        end
+        probe.Anchored,probe.Position,probe.Parent=true,Vector3.zero,workspace
+        assert(workspace:Shapecast(mesh,down).Instance==wall,"enclosing cast source")
+    "#).exec()
+}
+
+#[test]
 fn raycast_skips_the_mesh_it_starts_inside() -> mlua::Result<()> {
     // A closed box mesh around the origin (half size 2).
     let (solid_v, solid_f) = mesh_box([0., 0., 0.], 2., 0, false);
@@ -4659,6 +4836,32 @@ fn make_joints_matches_decoded_patches_not_empty_mesh_bounds() -> mlua::Result<(
         local moved=probe(2.5,-3)
         moved:MakeJoints({panel})
         assert(#moved:GetJoints()==1,"rotated and resized")
+    "#).exec()
+}
+
+#[test]
+fn compound_ray_can_reenter_after_an_air_gap() -> mlua::Result<()> {
+    let (lua,_world)=spatial_test_world(vec![json!({
+        "id":"1:55","class_name":"UnionOperation","name":"Platforms","parent":"ws",
+        "server_owned":true,"received_creation_complete":true,
+        "properties":{"Anchored":true,"Size":{"$vector3":[6,1,2]},
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(0)}}
+    })]);
+    lua.load(r#"
+        local p=workspace.Platforms
+        for _,cf in {CFrame.identity,CFrame.new(7,10,-5)*CFrame.Angles(.1,.7,.4)} do
+            p.CFrame=cf
+            for _,sign in {-1,1} do
+                local d=cf.RightVector*sign
+                local origin=cf.Position-d*2
+                local hit=workspace:Raycast(origin,d*6)
+                assert(hit and hit.Instance==p,"lost second platform")
+                assert(math.abs(hit.Distance-3)<.001 and hit.Normal:Dot(d)<-.999,"wrong entry")
+                assert(not workspace:Raycast(origin,d*2.99),"short ray")
+                assert(not workspace:Raycast(origin,-d*6),"exit")
+            end
+        end
     "#).exec()
 }
 

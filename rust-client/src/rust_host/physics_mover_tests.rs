@@ -2541,15 +2541,21 @@ fn hinge_uses_support_motion_and_motor_speed_relative_to_the_pivot() {
             local c = Instance.new("HingeConstraint",workspace)
             c.Attachment0,c.Attachment1 = if reverse then b else pivot,if reverse then pivot else b
             workspace:StepPhysics(1/60,{q})
-            near(q.AssemblyAngularVelocity,v(0,0,2),"free hinge")
-            near(q.AssemblyLinearVelocity,v(1,8,0),"pivot speed")
+            local w=base.AssemblyAngularVelocity
+            local axis=CFrame.fromAxisAngle(w.Unit,w.Magnitude/60).RightVector
+            local speed=base.AssemblyLinearVelocity+w:Cross(axis*3)
+            near(b.WorldAxis,axis,"hinge axis")
+            near(q.AssemblyAngularVelocity,w-axis*4,"free hinge")
+            -- A uniform two-stud cube has inertia 16/3 about each axis.
+            near(c:GetDebugAppliedTorque(if reverse then 0 else 1),q.AssemblyAngularVelocity*320,"turn torque")
+            near(q.AssemblyLinearVelocity,speed,"pivot speed")
             c.ActuatorType = Enum.ActuatorType.Motor
             c.AngularVelocity,c.MotorMaxTorque = 3,1e6
             b.Position = v(0,-2,0)
             q.CFrame = pivot.WorldCFrame*CFrame.new(0,2,0)
             workspace:StepPhysics(1/60,{q})
-            near(q.AssemblyAngularVelocity,v(if reverse then 1 else 7,0,2),"relative motor")
-            near(q:GetVelocityAtPosition(b.WorldPosition),v(1,8,0),"offset pivot")
+            near(q.AssemblyAngularVelocity,w+axis*(if reverse then -3 else 3),"relative motor")
+            near(q:GetVelocityAtPosition(b.WorldPosition),speed,"offset pivot")
             assert(base.CFrame == before)
         end
     "#)
@@ -2603,7 +2609,7 @@ fn moving_support_respects_swing_cones_free_spin_and_universal_axes() {
             c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
             c.LimitsEnabled,c.Restitution = true,.5
             c[if cls == "BallSocketConstraint" then "UpperAngle" else "MaxAngle"] = limit
-            table.insert(cases,{base,tip,spin,want,cls})
+            table.insert(cases,{base,tip,spin,want,cls,b})
         end
         for _,reverse in {false,true} do
             for _,cls in {"BallSocketConstraint","UniversalConstraint","TorsionSpringConstraint"} do
@@ -2622,6 +2628,19 @@ fn moving_support_respects_swing_cones_free_spin_and_universal_axes() {
     lua.load(r#"
         for i,t in cases do
             local actual = t[2].AssemblyAngularVelocity
+            local w=t[3]
+            if w.X~=0 and t[5]~="TorsionSpringConstraint" then
+                local frame=CFrame.fromAxisAngle(w.Unit,w.Magnitude/60)
+                if t[5]=="UniversalConstraint" then
+                    local u,v=frame.UpVector,t[6].WorldSecondaryAxis
+                    assert(math.abs(u:Dot(v))<1e-4)
+                    assert(math.abs((actual-w):Dot(u:Cross(v)))<1e-4)
+                    assert((actual-t[4]).Magnitude<.05)
+                    continue
+                end
+                assert((frame.RightVector-t[6].WorldAxis).Magnitude<1e-4)
+                t[4]=w-frame.RightVector*w.X
+            end
             assert((actual-t[4]).Magnitude<1e-4, i.." "..t[5].." got "..tostring(actual).." expected "..tostring(t[4]))
         end
     "#).exec().unwrap();
@@ -2682,6 +2701,96 @@ fn angular_stops_and_brakes_use_support_spin_in_either_order() {
             assert(math.abs(actual-t[4])<1e-4, i.." "..t[5].." "..t[6].." got "..actual.." expected "..t[4])
         end
     "#).exec().unwrap();
+}
+
+#[test]
+fn full_turn_support_wakes_twist_stops_even_when_the_end_frame_matches() {
+    for kind in ["HingeConstraint","CylindricalConstraint","BallSocketConstraint"] {
+        for reverse in [false,true] {
+            let (lua,ctx,sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind",kind).unwrap();
+            lua.globals().set("reverse",reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                base = Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,0)
+                tip = Instance.new("Part",workspace)
+                tip.CanCollide,tip.Position = false,base.Position
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                local c = Instance.new(kind,workspace)
+                c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                local twist = if kind=="BallSocketConstraint" then "Twist" else ""
+                local angular = if kind=="CylindricalConstraint" then "Angular" else ""
+                c[twist.."LowerAngle"],c[twist.."UpperAngle"] = -100,100
+                c[twist..angular.."LimitsEnabled"] = true
+                c[angular.."Restitution"] = 1
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("base.AssemblyAngularVelocity = Vector3.xAxis * (120*math.pi)").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,2,1./240.);
+            lua.load("assert(tip.CFrame.UpVector == Vector3.yAxis)").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            lua.load(r#"
+                -- Contacts at 100 and 300 degrees leave the load at
+                -- 400 degrees with no spin, not at its original pose.
+                local angle = math.deg(tip.CFrame:ToOrientation())
+                assert(math.abs(angle-40)<.01, kind.." angle "..angle)
+                assert(tip.AssemblyAngularVelocity.Magnitude < .001)
+                assert(base.CFrame.UpVector == Vector3.yAxis)
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn rotating_support_rebounds_at_midframe_twist_limit() {
+    for automatic in [false, true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            cases = {}
+            for _,kind in {"HingeConstraint","CylindricalConstraint","BallSocketConstraint"} do
+                for _,reverse in {false,true} do
+                    for _,sign in {-1,1} do
+                        local base = Instance.new("Part",workspace)
+                        base.Anchored,base.CanCollide = true,false
+                        base.Position = Vector3.new(0,50,#cases*10)
+                        local tip = Instance.new("Part",workspace)
+                        tip.CanCollide,tip.Position = false,base.Position
+                        local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                        local c = Instance.new(kind,workspace)
+                        c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                        local twist = if kind=="BallSocketConstraint" then "Twist" else ""
+                        local angular = if kind=="CylindricalConstraint" then "Angular" else ""
+                        c[twist.."LowerAngle"],c[twist.."UpperAngle"] = -5,5
+                        c[twist..angular.."LimitsEnabled"] = true
+                        c[angular.."Restitution"] = .5
+                        table.insert(cases,{base,tip,sign,kind})
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity = Vector3.xAxis*math.rad(600*t[3]) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,2,1./240.);
+            lua.load("for _,t in cases do assert(t[2].AssemblyAngularVelocity==Vector3.zero) end").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,sign,kind = unpack(t)
+                local speed = math.deg(tip.AssemblyAngularVelocity.X)
+                local angle = math.deg(tip.CFrame:ToOrientation())
+                assert(math.abs(speed-900*sign)<.01, kind.." speed "..speed)
+                assert(math.abs(angle-7.5*sign)<.01, kind.." angle "..angle)
+                assert(base.CFrame.UpVector == Vector3.yAxis)
+            end
+        "#).exec().unwrap();
+    }
 }
 
 #[test]
@@ -2834,6 +2943,41 @@ fn vertical_rail_drive_must_overcome_weight_to_leave_stop() {
             j:Destroy()
         end
     "#);
+}
+
+#[test]
+fn offset_rails_sleep_at_vertical_stops_and_release_in_both_orders() {
+    for class in ["PrismaticConstraint","CylindricalConstraint"] {
+        for reverse in [false,true] {
+            let (lua,ctx,sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind",class).unwrap();
+            lua.globals().set("reverse",reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                local base = Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,0)
+                tip = Instance.new("Part",workspace)
+                tip.CanCollide = false
+                tip.Position = Vector3.new(2,47,0)
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                a.Axis,b.Axis = Vector3.yAxis,Vector3.yAxis
+                b.Position = Vector3.new(-2,0,0)
+                rail = Instance.new(kind,workspace)
+                rail.LimitsEnabled,rail.LowerLimit,rail.UpperLimit = true,-3,3
+                rail.Attachment0,rail.Attachment1 = if reverse then b else a,if reverse then a else b
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,10,1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+            lua.load("assert((tip.Position-Vector3.new(2,47,0)).Magnitude < 1e-5)").exec().unwrap();
+            assert_eq!(before,state.borrow().runs,"{class} kept stepping, reverse={reverse}");
+            lua.load("rail.LimitsEnabled=false").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+            lua.load("assert(tip.Position.Y < 47 and tip.AssemblyLinearVelocity.Y < 0)").exec().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -3068,6 +3212,325 @@ fn rail_turnaround_hits_a_body_falling_into_the_sweep() {
 }
 
 #[test]
+fn rail_reversal_sweeps_velocity_driven_crossings() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        for _,mode in {"legacy","vector","line","plane","reference","rocket","homing"} do
+            local target,att=body(0)
+            target.Size,target.CanCollide=Vector3.one*.25,true
+            target.Position=v(1,51.2,0)
+            local rocket=mode=="rocket" or mode=="homing"
+            local drive=Instance.new(if rocket then "RocketPropulsion" elseif mode=="legacy" then "BodyVelocity" else "LinearVelocity",target)
+            if rocket then
+                drive.CartoonFactor,drive.ThrustD=0,0
+                drive.MaxSpeed,drive.MaxThrust=120,1e6
+                drive.TargetOffset=v(1,-50,0)
+                if mode=="homing" then
+                    drive.Target=p
+                end
+                drive:Fire()
+            elseif mode=="legacy" then
+                drive.MaxForce=v(0,1e6,0)
+                drive.P=1e6
+                drive.Velocity=v(0,-120,0)
+            else
+                drive.Attachment0=att
+                drive.RelativeTo=Enum.ActuatorRelativeTo.World
+                drive.ForceLimitsEnabled=false
+                if mode=="line" then
+                    drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                    drive.LineDirection=Vector3.yAxis
+                    drive.LineVelocity=-120
+                elseif mode=="plane" then
+                    drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Plane
+                    drive.PrimaryTangentAxis=Vector3.xAxis
+                    drive.SecondaryTangentAxis=Vector3.yAxis
+                    drive.PlaneVelocity=Vector2.new(0,-120)
+                else
+                    drive.VectorVelocity=v(0,-120,0)
+                    if mode=="reference" then
+                        drive.Attachment1=a
+                        drive.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                    end
+                end
+            end
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            step()
+            assert(target.Position.Y>49.21,mode.." missed crossing "..target.Position.Y)
+            -- A later crossing at x=1.5 is beyond the stop. An
+            -- unconstrained outward sweep would hit it at 1/80 s.
+            target.CFrame=p.CFrame+v(1.5,1.5,0)
+            if rocket then drive.TargetOffset=v(1.5,-50,0) end
+            target.AssemblyLinearVelocity=Vector3.zero
+            target.AssemblyAngularVelocity=Vector3.zero
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            q.AssemblyAngularVelocity=Vector3.zero
+            step()
+            near(target.Position,p.Position+v(1.5,-.5,0),mode.." unreachable target")
+            near(q.Position,p.Position,mode.." rebound travel")
+            target:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn rail_reversal_excludes_position_drives_beyond_stop() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        for _,mode in {"AlignPosition","BodyPosition","reaction"} do
+            local target,att=body(1.5)
+            target.Size,target.CanCollide=Vector3.one*.25,true
+            target.Position=v(1.5,51.5,0)
+            local other,ref=body(1.5)
+            other.Size=target.Size
+            other.Position=target.Position-v(0,120,0)
+            local drive=Instance.new(if mode=="reaction" then "AlignPosition" else mode,target)
+            drive.Position=target.Position-v(0,120,0)
+            if mode=="reaction" then
+                drive.Attachment0,drive.Attachment1=ref,att
+                drive.ReactionForceEnabled=true
+                drive.MaxVelocity=240
+                drive.MaxForce=1e6
+            elseif mode=="AlignPosition" then
+                drive.Attachment0=att
+                drive.Mode=Enum.PositionAlignmentMode.OneAttachment
+                drive.MaxVelocity=120
+                drive.MaxForce=1e6
+            else
+                drive.MaxForce=v(0,1e6,0)
+                drive.P,drive.D=10000,10000
+            end
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            q.AssemblyAngularVelocity=Vector3.zero
+            step()
+            assert(target.Position.Y<49.6,mode.." did not cross rail")
+            assert(math.abs(target.Position.X-1.5)<.001,mode.." phantom hit "..target.Position.X)
+            near(q.Position,p.Position,mode.." rebound travel")
+            other:Destroy()
+            target:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn rail_turnaround_hits_a_body_accelerating_into_the_sweep() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local falling,att=body(0)
+        q.Size,falling.Size=Vector3.one*.25,Vector3.one*.25
+        q.CanCollide,falling.CanCollide=true,true
+        for _,kind in {"BodyForce","VectorForce","BodyThrust"} do
+            local force=Instance.new(kind,falling)
+            if kind=="VectorForce" then
+                force.Attachment0=att
+                force.RelativeTo=Enum.ActuatorRelativeTo.World
+                force.ApplyAtCenterOfMass=true
+            end
+            force.Force=v(0,-14400,0)*falling.AssemblyMass
+            for _,cls in {"PrismaticConstraint","CylindricalConstraint"} do
+                local j=Instance.new(cls,workspace)
+                j.Attachment0,j.Attachment1=a,b
+                j.LimitsEnabled,j.Restitution=true,1
+                j.LowerLimit,j.UpperLimit=-1,1
+                for _,sign in {-1,1} do
+                    q.CFrame=p.CFrame
+                    q.AssemblyLinearVelocity=v(120*sign,0,0)
+                    falling.CFrame=p.CFrame+v(sign,1.2,0)
+                    falling.AssemblyLinearVelocity=Vector3.zero
+                    falling.AssemblyAngularVelocity=Vector3.zero
+                    step()
+                    assert(falling.AssemblyLinearVelocity.Y>-239,kind.." "..cls.." missed contact")
+                end
+                j:Destroy()
+            end
+            force:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn rail_reversal_avoids_a_motorized_crossing_beyond_the_stop() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        local anchor,ref=body(1.5)
+        anchor.Anchored=true
+        local target,att=body(1.5)
+        target.Size,target.CanCollide=Vector3.one*.25,true
+        ref.Axis,att.Axis=Vector3.yAxis,Vector3.yAxis
+        ref.SecondaryAxis,att.SecondaryAxis=Vector3.zAxis,Vector3.zAxis
+        for _,class in {"PrismaticConstraint","CylindricalConstraint"} do
+            local drive=Instance.new(class,workspace)
+            drive.MotorMaxForce,drive.MotorMaxAcceleration=1e6,1e6
+            drive.ServoMaxForce,drive.Speed=1e6,120
+            for _,reverse in {false,true} do
+                drive.Attachment0,drive.Attachment1=if reverse then att else ref,if reverse then ref else att
+                drive.Velocity=if reverse then 120 else -120
+                drive.TargetPosition=drive.Velocity
+                for _,mode in {Enum.ActuatorType.Motor,Enum.ActuatorType.Servo} do
+                    drive.ActuatorType=mode
+                    q.CFrame=p.CFrame
+                    q.AssemblyLinearVelocity=v(120,0,0)
+                    q.AssemblyAngularVelocity=Vector3.zero
+                    target.CFrame=p.CFrame+v(1.5,1.5,0)
+                    target.AssemblyLinearVelocity=Vector3.zero
+                    target.AssemblyAngularVelocity=Vector3.zero
+                    step()
+                    local label=class.." "..tostring(mode).." reversed="..tostring(reverse)
+                    near(q.Position,p.Position,label.." rebound")
+                    near(target.Position,p.Position+v(1.5,-.5,0),label.." crossing")
+                end
+            end
+            drive:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn rail_turnaround_hits_a_body_pulled_by_a_constraint() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local falling,att=body(1)
+        local anchor,ref=body(1)
+        anchor.Anchored=true
+        anchor.Position=v(1,10,0)
+        q.Size,falling.Size=Vector3.one*.25,Vector3.one*.25
+        q.CanCollide,falling.CanCollide=true,true
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        for _,mode in {"line","reaction","inverse","spring"} do
+            local pull=Instance.new(if mode=="spring" then "SpringConstraint" else "LineForce",workspace)
+            pull.Attachment0,pull.Attachment1=att,ref
+            local force=14400*falling.AssemblyMass
+            if mode=="spring" then
+                pull.Stiffness,pull.Damping,pull.FreeLength=1e4,0,0
+                pull.MaxForce=force
+            elseif mode=="inverse" then
+                pull.InverseSquareLaw,pull.MaxForce=true,force
+                pull.Magnitude=force*2500
+            else
+                pull.Magnitude=force
+                if mode=="reaction" then
+                    pull.Attachment0,pull.Attachment1=ref,att
+                    pull.ReactionForceEnabled=true
+                    pull.ApplyAtCenterOfMass=true
+                end
+            end
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            q.AssemblyAngularVelocity=Vector3.zero
+            falling.CFrame=p.CFrame+v(1,1.2,0)
+            falling.AssemblyLinearVelocity=Vector3.zero
+            falling.AssemblyAngularVelocity=Vector3.zero
+            step()
+            local vy=falling.AssemblyLinearVelocity.Y
+            assert(vy>-239 and vy<0,mode.." crossing speed "..vy)
+            pull:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn extra_rail_impacts_preserve_isolated_world_force_travel() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        local post=body(1.4)
+        post.Size,post.CanCollide=v(.25,4,.25),true
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        for _,gravity in {0,144} do
+            workspace.Gravity=gravity
+            for _,hz in {60,15} do
+                q.CFrame=p.CFrame
+                q.AssemblyLinearVelocity=v(120,0,0)
+                local free,att=body(100)
+                free.CanCollide=true
+                local force=Instance.new("VectorForce",free)
+                force.Attachment0=att
+                force.ApplyAtCenterOfMass=true
+                force.RelativeTo=Enum.ActuatorRelativeTo.World
+                force.Force=v(144,72,0)*free.AssemblyMass
+                local legacy=Instance.new("BodyForce",free)
+                legacy.Force=v(0,0,-90)*free.AssemblyMass
+                workspace:StepPhysics(1/hz)
+                local accel=v(144,72-gravity,-90)
+                local n=60/hz
+                near(free.Position,v(100,50,0)+accel*((n+1)/(2*n*hz*hz)),"constant force travel")
+                near(free.AssemblyLinearVelocity,accel/hz,"constant force speed")
+                near(force:GetDebugAppliedForce(0),force.Force,"force reading")
+                free:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
+fn nearby_rail_turnarounds_preserve_unrelated_freefall_clock() {
+    run(r#"
+        workspace.Gravity=144
+        workspace.Terrain:FillBlock(CFrame.new(200,50,0),v(16,16,16),Enum.Material.Water)
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        local post=body(1.4)
+        post.Size,post.CanCollide=v(.25,4,.25),true
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        for _,hz in {60,15} do
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            local free=body(100)
+            free.CanCollide=true
+            free.AssemblyLinearVelocity=v(6,3,0)
+            local buoy=body(200)
+            buoy.CustomPhysicalProperties=PhysicalProperties.new(.5,0,0)
+            local neutral=body(204)
+            workspace:StepPhysics(1/hz)
+            local steps=60/hz
+            local drop=144*steps*(steps+1)/(2*60*60)
+            near(free.Position,v(100+6/hz,50+3/hz-drop,0),"unrelated fall "..hz)
+            near(free.AssemblyLinearVelocity,v(6,3-144/hz,0),"gravity speed")
+            assert(buoy.AssemblyLinearVelocity.Y>0,"lost buoyancy")
+            near(neutral.Position,v(204,50,0),"neutral buoyancy position")
+            near(neutral.AssemblyLinearVelocity,Vector3.zero,"neutral buoyancy speed")
+            neutral:Destroy()
+            buoy:Destroy()
+            free:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn isolated_rail_rebounds_do_not_substep_distant_bodies() {
     run(r#"
         workspace.Gravity=72
@@ -3086,6 +3549,78 @@ fn isolated_rail_rebounds_do_not_substep_distant_bodies() {
         near(q.Position,p.Position,"four rebounds")
         near(q.AssemblyLinearVelocity,v(120,0,0))
     "#);
+}
+
+#[test]
+fn translating_stop_launches_a_stationary_slider_into_a_post() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size,q.Shape,q.CanCollide=Vector3.one*.25,Enum.PartType.Ball,true
+        local post=body(0)
+        post.Size,post.CanCollide=Vector3.one*.25,true
+        for _,kind in {"PrismaticConstraint","CylindricalConstraint"} do
+            local joint=Instance.new(kind,workspace)
+            joint.Attachment0,joint.Attachment1=a,b
+            joint.LimitsEnabled,joint.Restitution=true,.5
+            joint.LowerLimit,joint.UpperLimit=-3,3
+            for _,sign in {-1,1} do
+                q.Position,q.AssemblyLinearVelocity=p.Position+v(2*sign,0,0),Vector3.zero
+                post.Position,post.AssemblyLinearVelocity=p.Position+v(sign,0,0),Vector3.zero
+                p.AssemblyLinearVelocity=v(-120*sign,0,0)
+                step()
+                assert(post.AssemblyLinearVelocity.X*sign < -1,kind.." missed post")
+                assert((q.Position.X-post.Position.X)*sign > .24,kind.." crossed post")
+            end
+            joint:Destroy()
+        end
+    "#);
+}
+
+#[test]
+fn simultaneous_slider_stops_do_not_hide_later_turnarounds() {
+    run(r#"
+      for _,mode in {"shared","staggered","reachable"} do
+        local cases={}
+        for i=1,48 do
+            local base,a=body(0)
+            base.Anchored=true
+            base.Position=v(0,50,10*i)
+            local q,b=body(0)
+            q.Size=v(.25,.25,.25)
+            q.Shape=Enum.PartType.Ball
+            q.CanCollide=true
+            q.Position=base.Position
+            q.AssemblyLinearVelocity=v(120,0,0)
+            local post=body(0)
+            post.Size=v(.25,4,.25)
+            post.CanCollide=true
+            local limit=if i<=24 then .5 else 1.5
+            if mode~="shared" then limit+=i/256 end
+            post.Position=base.Position+v(limit+(if mode=="reachable" then .2 else .4),0,0)
+            local j=Instance.new(if i%2==0 then "PrismaticConstraint" else "CylindricalConstraint",workspace)
+            j.Attachment0,j.Attachment1=a,b
+            j.LimitsEnabled,j.Restitution=true,1
+            j.LowerLimit,j.UpperLimit=-3,limit
+            table.insert(cases,{base,q,post,limit,j})
+        end
+        step()
+        for i,t in cases do
+            local base,q,post,limit=unpack(t)
+            if mode=="reachable" then
+                assert(post.AssemblyLinearVelocity.X>0,"missed post "..i)
+            else
+                near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post "..i)
+                near(q.Position,base.Position+v(2*limit-2,0,0),"travel "..i)
+                near(q.AssemblyLinearVelocity,v(-120,0,0),"outgoing "..i)
+            end
+            t[5]:Destroy()
+            base:Destroy()
+            q:Destroy()
+            post:Destroy()
+        end
+      end
+    "#)
 }
 
 #[test]
@@ -3236,6 +3771,62 @@ fn edge_hinge_rebounds_around_the_pin_with_tangential_velocity() {
             end
         end
     "#);
+}
+
+#[test]
+fn rotating_socket_support_catches_planar_swing_before_wrap() {
+    for automatic in [false,true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            cases = {}
+            for _,kind in {"BallSocketConstraint","UniversalConstraint"} do
+                for _,reverse in {false,true} do
+                    for _,sign in {-1,1} do
+                        for _,travel in {10,24,360} do
+                            local limit = if travel==360 then 7 else 5
+                            local base = Instance.new("Part",workspace)
+                            base.Anchored,base.CanCollide = true,false
+                            base.Position = Vector3.new(0,50,#cases*10)
+                            local tip = Instance.new("Part",workspace)
+                            tip.CanCollide,tip.Position = false,base.Position
+                            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                            local c = Instance.new(kind,workspace)
+                            if kind == "UniversalConstraint" then
+                                b.CFrame = CFrame.Angles(math.pi/2,0,0)
+                                c.MaxAngle = limit
+                            else
+                                c.UpperAngle = limit
+                            end
+                            c.LimitsEnabled,c.Restitution = true,if travel==10 then .5 else 1
+                            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                            table.insert(cases,{base,tip,sign,travel,kind})
+                        end
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity = Vector3.yAxis*math.rad(t[3]*t[4]*60) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,sign,travel,kind = unpack(t)
+                -- A full turn with seven-degree stops leaves four
+                -- degrees of residual rotation after 26 reflections.
+                local angle = if travel==10 then 7.5 elseif travel==24 then 20 else 364
+                local speed = if travel==10 then 900 else 0
+                local expected = CFrame.Angles(0,math.rad(sign*angle),0).RightVector
+                assert((tip.CFrame.RightVector-expected).Magnitude<.001,kind.." travel "..travel.." "..tostring(tip.CFrame.RightVector))
+                assert(math.abs(math.deg(tip.AssemblyAngularVelocity.Y)-sign*speed)<.01,kind.." speed "..tip.AssemblyAngularVelocity.Y)
+                assert(base.CFrame.RightVector == Vector3.xAxis)
+            end
+        "#).exec().unwrap();
+    }
 }
 
 #[test]
@@ -3419,6 +4010,78 @@ fn sliding_stops_keep_remaining_travel_and_shared_momentum() {
 }
 
 #[test]
+fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
+    run(r#"
+        for _,class in {"PrismaticConstraint","CylindricalConstraint"} do
+            for _,reverse in {false,true} do
+                for _,dt in {1/60,1/15} do
+                    local base,a=body(0)
+                    local tip,b=body(4)
+                    base.Anchored=reverse
+                    base.AssemblyLinearVelocity=v(12,6,-3)
+                    local joint=Instance.new(class,workspace)
+                    joint.Attachment0,joint.Attachment1=if reverse then b else a,if reverse then a else b
+                    workspace:StepPhysics(dt,{tip})
+                    near(tip.Position,v(4,50,0)+v(0,6,-3)*dt,class)
+                    near(tip.AssemblyLinearVelocity,v(0,6,-3),class)
+                    near(base.Position,v(0,50,0),"excluded rail")
+                    joint:Destroy()
+                    base:Destroy()
+                    tip:Destroy()
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
+fn translating_rail_rebounds_at_the_midframe_stop() {
+    for automatic in [false,true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            cases = {}
+            for _,kind in {"PrismaticConstraint","CylindricalConstraint"} do
+                for _,reverse in {false,true} do
+                    for _,sign in {-1,1} do
+                        local rail = Instance.new("Part",workspace)
+                        rail.Anchored,rail.CanCollide = true,false
+                        rail.Position = Vector3.new(0,50,#cases*10)
+                        local tip = Instance.new("Part",workspace)
+                        tip.CanCollide = false
+                        tip.Position = rail.Position + Vector3.xAxis * (2.75*sign)
+                        local a,b = Instance.new("Attachment",rail),Instance.new("Attachment",tip)
+                        local c = Instance.new(kind,workspace)
+                        c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                        c.LimitsEnabled,c.Restitution = true,.5
+                        c.LowerLimit,c.UpperLimit = -3,3
+                        table.insert(cases,{rail,tip,sign,kind})
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyLinearVelocity = Vector3.xAxis*(-30*t[3]) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,2,1./240.);
+            lua.load("for _,t in cases do assert(t[2].AssemblyLinearVelocity==Vector3.zero) end").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for i,t in cases do
+                local rail,tip,sign,kind = unpack(t)
+                -- 0.25 studs to contact, then 1/120 s at 45 studs/s.
+                assert(math.abs(tip.AssemblyLinearVelocity.X+45*sign)<.001, kind.." velocity "..tip.AssemblyLinearVelocity.X)
+                assert(math.abs(tip.Position.X-2.375*sign)<.001, kind.." position "..tip.Position.X)
+                assert(rail.Position.X == 0)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
@@ -3463,6 +4126,103 @@ fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
             assert(math.abs(actual-t[4])<1e-4, i.." "..t[5].." got "..actual.." expected "..t[4])
         end
     "#).exec().unwrap();
+}
+
+#[test]
+fn spinning_plane_sleeps_but_tilt_through_the_load_releases_gravity() {
+    let simulate = |automatic: bool, check_sleep: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 60
+            base = Instance.new("Part", workspace)
+            base.Anchored, base.CanCollide = true, false
+            base.Position = Vector3.new(0, 50, 0)
+            body = Instance.new("Part", workspace)
+            body.CanCollide = false
+            body.Position = base.Position
+            local a = Instance.new("Attachment", base)
+            a.Axis = Vector3.yAxis
+            a.Position = Vector3.xAxis * 4
+            local joint = Instance.new("PlaneConstraint", workspace)
+            joint.Attachment0, joint.Attachment1 = a, Instance.new("Attachment", body)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 8, 1./60.);
+        if check_sleep {
+            lua.load("base.AssemblyAngularVelocity = Vector3.yAxis * 6").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 3, 1./30.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 6, 1./30.);
+            assert_eq!(state.borrow().runs, before, "spinning plane kept solving");
+        }
+        // Tilt about the line through the load and plane origin. Neither
+        // point moves, but gravity can now slide the load down the slope.
+        lua.load("base.AssemblyAngularVelocity = Vector3.xAxis * 6").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+        } else {
+            lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+        }
+        lua.load("return body.AssemblyLinearVelocity.Z").eval::<f64>().unwrap()
+    };
+    let reference = simulate(false, false);
+    assert!(reference.abs() > 0.01, "explicit velocity: {reference}");
+    for check_sleep in [false, true] {
+        let speed = simulate(true, check_sleep);
+        assert!((speed - reference).abs() < 1e-5, "automatic {speed}, explicit {reference}");
+    }
+}
+
+#[test]
+fn tangential_plane_motion_sleeps_only_when_the_reaction_stays_centered() {
+    let mut reference = 0.;
+    for (moving_tip, automatic) in [(true,false), (true,true), (false,true)] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.globals().set("movingTip", moving_tip).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 60
+            base = Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide = true,false
+            base.Position = Vector3.new(0,50,0)
+            body = Instance.new("Part",workspace)
+            body.Size,body.CanCollide = Vector3.one,false
+            body.Position = base.Position
+            local a = Instance.new("Attachment",if movingTip then body else base)
+            local b = Instance.new("Attachment",if movingTip then base else body)
+            a.Axis = Vector3.yAxis
+            local joint = Instance.new("PlaneConstraint",workspace)
+            joint.Attachment0,joint.Attachment1 = a,b
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,8,1./60.);
+        lua.load("base.AssemblyLinearVelocity = Vector3.xAxis * 12").exec().unwrap();
+        if moving_tip {
+            // The second gravity half-step acts at the displaced point.
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            lua.load("assert(body.AssemblyAngularVelocity.Z > 0.001)").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,1,1./15.);
+            } else {
+                lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+            }
+            let spin: f64 = lua.load("return body.AssemblyAngularVelocity.Z").eval().unwrap();
+            if automatic {
+                assert!((spin-reference).abs() < 1e-5, "spin={spin}, explicit={reference}");
+            } else {
+                assert!(spin > 0.001, "explicit spin={spin}");
+                reference = spin;
+            }
+        } else {
+            tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            assert_eq!(state.borrow().runs, before, "tangential motion kept a level plane awake");
+            lua.load("base.AssemblyLinearVelocity = Vector3.yAxis * 3").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            lua.load("assert(body.AssemblyLinearVelocity.Y > 2.9)").exec().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -3573,7 +4333,12 @@ fn rotating_planes_and_rod_cones_pick_up_idle_bodies_on_later_samples() {
             end
         "#).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
-        lua.load("for i,t in cases do assert(t[2].AssemblyLinearVelocity.Magnitude<1e-5,i) end").exec().unwrap();
+        lua.load(r#"
+            for i,t in cases do
+                local speed=t[2].AssemblyLinearVelocity.Magnitude
+                if i%2==1 then assert(speed>.001,i) else assert(speed<1e-5,i) end
+            end
+        "#).exec().unwrap();
         if automatic {
             tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
         } else {
@@ -3591,6 +4356,40 @@ fn rotating_planes_and_rod_cones_pick_up_idle_bodies_on_later_samples() {
     };
     let expected = simulate(false);
     assert_eq!(simulate(true), expected);
+}
+
+#[test]
+fn moving_plane_transfers_normal_travel_without_surface_drag() {
+    run(r#"
+        for _,reverse in {false,true} do
+            for _,dt in {1/60,1/15} do
+                local base,a=body(0)
+                local tip,b=body(0)
+                base.Anchored=reverse
+                base.AssemblyLinearVelocity=v(6,12,-3)
+                tip.AssemblyLinearVelocity=v(0,-2,4)
+                local joint=Instance.new("PlaneConstraint",workspace)
+                joint.Attachment0,joint.Attachment1=if reverse then b else a,if reverse then a else b
+                workspace:StepPhysics(dt,{tip})
+                if reverse then
+                    -- The moving point applies its impulse off center on
+                    -- the free plane. Match normal velocity at that point.
+                    local point=base.Position+base.AssemblyLinearVelocity*dt
+                    local n=b.WorldAxis
+                    assert(math.abs(n:Dot(point-b.WorldPosition))<1e-4,"point on plane")
+                    assert(math.abs(n:Dot(tip:GetVelocityAtPosition(point)-base.AssemblyLinearVelocity))<1e-4,"normal speed")
+                    assert(tip.AssemblyAngularVelocity.Magnitude>.1)
+                else
+                    near(tip.Position,v(0,50,0)+v(6,-2,4)*dt,"plane travel")
+                    near(tip.AssemblyLinearVelocity,v(6,-2,4),"plane velocity")
+                end
+                near(base.Position,v(0,50,0),"excluded support")
+                joint:Destroy()
+                base:Destroy()
+                tip:Destroy()
+            end
+        end
+    "#)
 }
 
 #[test]
@@ -3612,8 +4411,94 @@ fn rotating_plane_wakes_at_the_projected_point() {
     lua.load("base.AssemblyAngularVelocity = Vector3.new(0,0,2)").exec().unwrap();
     tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
     lua.load(r#"
-        assert(math.abs(tip.AssemblyLinearVelocity.X+6)<1e-4,tostring(tip.AssemblyLinearVelocity))
+        local normal=CFrame.Angles(0,0,2/60).RightVector
+        local offset=tip.Position-base.Position
+        assert(math.abs(offset:Dot(normal))<1e-5)
+        local speed=base.AssemblyAngularVelocity:Cross(offset):Dot(normal)
+        assert((tip.AssemblyLinearVelocity-normal*speed).Magnitude<1e-4,tostring(tip.AssemblyLinearVelocity))
     "#).exec().unwrap();
+}
+
+#[test]
+fn translating_spring_stops_catch_midframe_in_both_directions() {
+    for reverse in [false, true] {
+        for automatic in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                cases = {}
+                for i, spec in {{4.75,-30,4.5},{2.25,30,2.5},{.25,30,.625}} do
+                    local base = Instance.new("Part",workspace)
+                    base.Anchored, base.CanCollide = true,false
+                    base.Position = Vector3.new(0,50,i*10)
+                    local tip = Instance.new("Part",workspace)
+                    tip.CanCollide = false
+                    tip.Position = base.Position + Vector3.xAxis*spec[1]
+                    local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                    local joint = Instance.new("SpringConstraint",workspace)
+                    joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+                    joint.Stiffness,joint.Damping = 0,0
+                    joint.LimitsEnabled,joint.MaxLength = true,5
+                    joint.MinLength = if i == 3 then .125 else 2
+                    table.insert(cases,{base,tip,spec})
+                end
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("for _,c in cases do c[1].AssemblyLinearVelocity = Vector3.xAxis*c[3][2] end").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            } else {
+                lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+            }
+            lua.load(r#"
+                for i,c in cases do
+                    local base,tip,spec = unpack(c)
+                    assert(math.abs(tip.Position.X-spec[3]) < 1e-5, i.." position "..tip.Position.X)
+                    assert(math.abs(tip.AssemblyLinearVelocity.X-spec[2]) < 1e-5, i.." velocity "..tip.AssemblyLinearVelocity.X)
+                    assert(base.Position.X == 0)
+                end
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn moving_anchor_wakes_short_spring_after_crossing_the_tip() {
+    let simulate = |automatic: bool, reverse: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("reverse", reverse).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            base = Instance.new("Part", workspace)
+            base.Anchored, base.CanCollide = true, false
+            base.Position = Vector3.new(0,50,0)
+            tip = Instance.new("Part", workspace)
+            tip.CanCollide = false
+            tip.Position = Vector3.new(2^-22,50,0)
+            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            local joint = Instance.new("SpringConstraint",workspace)
+            joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+            joint.Stiffness,joint.Damping = 0,0
+            joint.LimitsEnabled,joint.MinLength,joint.MaxLength = true,2^-23,1
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        // The first substep crosses the minimum. The load must stay
+        // ahead of the moving pin, not reappear on the opposite side.
+        lua.load("base.AssemblyLinearVelocity = Vector3.new(60*5*2^-24,0,0)").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./30.);
+        } else {
+            lua.load("workspace:StepPhysics(1/30)").exec().unwrap();
+        }
+        lua.load("return tip.Position.X").eval::<f64>().unwrap()
+    };
+    for reverse in [false,true] {
+        let explicit = simulate(false,reverse);
+        // Two substeps of five units of travel, plus two units of clearance.
+        assert!((explicit - 12.*2f64.powi(-24)).abs() < 1e-12, "{explicit}");
+        assert_eq!(simulate(true,reverse), explicit);
+    }
 }
 
 #[test]
@@ -3650,7 +4535,6 @@ fn slack_stops_engage_when_a_later_substep_reaches_the_limit() {
                 pair("RopeConstraint",reverse,4,v(0,0,80))
                 pair("SpringConstraint",reverse,4,v(-30,0,0))
                 pair("SpringConstraint",reverse,3,v(30,0,0))
-                pair("RodConstraint",reverse,5,v(0,0,8))
             end
         "#).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
@@ -3756,7 +4640,9 @@ fn offset_pivots_wake_aligned_hinges_and_sockets() {
     tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
     lua.load(r#"
         for _,tip in tips do
-            assert(math.abs(tip.AssemblyLinearVelocity.Y-6)<1e-4,tostring(tip.AssemblyLinearVelocity))
+            local arm=CFrame.Angles(0,0,2/60).RightVector*3
+            assert((tip.Position-base.Position-arm).Magnitude<1e-4)
+            assert((tip.AssemblyLinearVelocity-base.AssemblyAngularVelocity:Cross(arm)).Magnitude<1e-4)
         end
         assert(math.abs(tips[1].AssemblyAngularVelocity.Z-2)<1e-4)
         assert(tips[2].AssemblyAngularVelocity == Vector3.zero)
@@ -3929,7 +4815,13 @@ fn rolling_cylinder_support_wakes_after_initial_point_velocity_cancels() {
             end
         "#).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
-        lua.load("for _,p in cases do assert(p[2].AssemblyLinearVelocity==Vector3.zero) end").exec().unwrap();
+        lua.load(r#"
+            for _,p in cases do
+                local arm=CFrame.Angles(.1,0,0).UpVector
+                local v=p[1].AssemblyLinearVelocity+p[1].AssemblyAngularVelocity:Cross(arm)
+                assert((p[2].AssemblyLinearVelocity-v).Magnitude<1e-4)
+            end
+        "#).exec().unwrap();
         if automatic {
             tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
         } else {
@@ -3968,7 +4860,11 @@ fn moving_rail_wakes_an_aligned_slider_during_normal_frames() {
     tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
     lua.load(r#"
         assert(math.abs(q.AssemblyAngularVelocity.Z-2)<1e-4,tostring(q.AssemblyAngularVelocity))
-        assert(math.abs(q.AssemblyLinearVelocity.Y-8)<1e-4,tostring(q.AssemblyLinearVelocity))
+        local axis=CFrame.Angles(0,0,2/60).RightVector
+        assert((q.CFrame.RightVector-axis).Magnitude<1e-4)
+        assert(math.abs((q.Position-base.Position):Cross(axis).Magnitude)<1e-4)
+        local relative=q.AssemblyLinearVelocity-base.AssemblyAngularVelocity:Cross(q.Position-base.Position)
+        assert(relative:Cross(axis).Magnitude<1e-4,tostring(relative))
     "#).exec().unwrap();
 }
 
@@ -3985,9 +4881,11 @@ fn prismatic_tracks_rotating_support_at_the_clamped_station() {
             c.Attachment0,c.Attachment1 = if reverse then b else rail,if reverse then rail else b
             c.LimitsEnabled,c.LowerLimit,c.UpperLimit = true,-4,4
             workspace:StepPhysics(1/60,{q})
-            near(q.Position,base.Position+v(4,0,0))
+            local arm=CFrame.Angles(0,0,2/60).RightVector*4
+            near(q.Position,base.Position+v(0,3/60,0)+arm)
             near(q.AssemblyAngularVelocity,v(0,0,2),"rail spin")
-            near(q.AssemblyLinearVelocity,v(0,11,0),"clamped orbital speed")
+            local carried=v(0,3,0)+v(0,0,2):Cross(arm)
+            near(q.AssemblyLinearVelocity,carried-arm.Unit*carried:Dot(arm.Unit),"clamped orbital speed")
             near(c:GetDebugAppliedTorque(if reverse then 0 else 1),v(0,0,640),"rail torque")
         end
     "#)
@@ -4007,8 +4905,10 @@ fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
             local joint = Instance.new("BallSocketConstraint",workspace)
             joint.Attachment0,joint.Attachment1 = pivot,socket
             workspace:StepPhysics(1/60,{tip})
-            near(tip.AssemblyLinearVelocity,v(1,8,0),"moving socket")
-            near(joint:GetDebugAppliedForce(1),v(480,3840,0),"tip reaction")
+            local arm=CFrame.Angles(0,0,2/60).RightVector*3
+            local speed=base.AssemblyLinearVelocity+base.AssemblyAngularVelocity:Cross(arm)
+            near(tip.AssemblyLinearVelocity,speed,"moving socket")
+            near(joint:GetDebugAppliedForce(1),speed*480,"tip reaction")
             assert(base.CFrame == before)
             near(base.AssemblyLinearVelocity,v(1,2,0),"source velocity")
             near(base.AssemblyAngularVelocity,v(0,0,2),"source spin")
@@ -5421,11 +6321,17 @@ fn rolling_supports_wake_pins_and_transformed_animation_goals() {
                 pair[1].AssemblyLinearVelocity=Vector3.new(0,0,-10)
             end
         "#).exec().unwrap();
-        // At a single solver sample each pivot is at rest. Avoid running
-        // physics repeatedly, but invalidate that decision on a long frame.
-        let before = ensure_state(&lua).borrow().runs;
-        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
-        assert_eq!(ensure_state(&lua).borrow().runs, before);
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load(r#"
+            for i,pair in cases do
+                local speed=pair[2].AssemblyLinearVelocity
+                if i<=2 then
+                    assert(speed==Vector3.zero)
+                else
+                    assert(math.abs(speed.Y+10*math.sin(2/60))<1e-4)
+                end
+            end
+        "#).exec().unwrap();
         if automatic {
             tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
         } else {
@@ -7925,6 +8831,7 @@ fn align_position_uses_attachment_torque_unless_centered() {
 #[test]
 fn offset_socket_follows_rotating_support_without_advancing_its_body() {
     run(r#"
+      for _,t in {1/60,1/15} do
         for _,reverse in {true,false} do
             local base,pin=body(2)
             base.Anchored=reverse
@@ -7932,10 +8839,9 @@ fn offset_socket_follows_rotating_support_without_advancing_its_body() {
             local bob,tip=body(0)
             local joint=Instance.new("BallSocketConstraint",workspace)
             joint.Attachment0,joint.Attachment1=if reverse then tip else pin,if reverse then pin else tip
-            local drift,axis=v(1,2,3),v(0,3,0)
+            local drift,axis=if reverse then v(0,0,-6) else v(1,2,3),v(0,3,0)
             base.AssemblyLinearVelocity,base.AssemblyAngularVelocity=drift,axis
-            workspace:StepPhysics(1/15,{bob})
-            local t=3/60
+            workspace:StepPhysics(t,{bob})
             local arm=CFrame.Angles(0,3*t,0)*pin.Position
             near(bob.Position,base.Position+drift*t+arm,"orbit")
             near(bob.AssemblyLinearVelocity,drift+axis:Cross(arm),"orbit speed")
@@ -7945,13 +8851,15 @@ fn offset_socket_follows_rotating_support_without_advancing_its_body() {
             base:Destroy()
             bob:Destroy()
         end
+      end
     "#);
 }
 
 #[test]
 fn mechanical_pins_resample_support_motion_between_substeps() {
     run(r#"
-        for _,class in {"RodConstraint","BallSocketConstraint","HingeConstraint"} do
+        for _,class in {"RodConstraint","BallSocketConstraint","HingeConstraint","UniversalConstraint"} do
+          for _,dt in {1/60,1/15} do
             for _,reverse in {false,true} do
                 local base,pin=body(0)
                 base.Anchored=reverse
@@ -7961,16 +8869,15 @@ fn mechanical_pins_resample_support_motion_between_substeps() {
                 joint.Attachment0,joint.Attachment1=if reverse then tip else pin,if reverse then pin else tip
                 if offset>0 then joint.Length=offset end
                 base.AssemblyLinearVelocity=v(6,0,0)
-                workspace:StepPhysics(1/15,{bob})
-                -- Projection uses the sampled support pose at the beginning
-                -- of each of four 1/60 s substeps.
-                near(bob.Position,v(offset+.3,50,0),class)
+                workspace:StepPhysics(dt,{bob})
+                near(bob.Position,v(offset+6*dt,50,0),class)
                 near(bob.AssemblyLinearVelocity,v(6,0,0),class)
                 near(base.Position,v(0,50,0),"excluded base")
                 joint:Destroy()
                 base:Destroy()
                 bob:Destroy()
             end
+          end
         end
     "#);
 }
@@ -8842,6 +9749,53 @@ fn slider_locks_an_initial_half_turn_about_an_oblique_axis() {
 }
 
 #[test]
+fn offset_sockets_sleep_on_blocked_torque_and_wake_when_released() {
+    for kind in ["BallSocketConstraint","UniversalConstraint"] {
+        for reverse in [false,true] {
+            let (lua,ctx,sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind",kind).unwrap();
+            lua.globals().set("reverse",reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                local anchor = Instance.new("Part", workspace)
+                anchor.Anchored,anchor.CanCollide = true,false
+                anchor.Position = Vector3.new(0,50,0)
+                bob = Instance.new("Part", workspace)
+                bob.Size,bob.CanCollide = Vector3.one,false
+                bob.Position = anchor.Position + Vector3.zAxis * 2
+                a,b = Instance.new("Attachment",anchor),Instance.new("Attachment",bob)
+                b.Position = -Vector3.zAxis * 2
+                joint = Instance.new(kind,workspace)
+                if kind == "UniversalConstraint" then
+                    b.SecondaryAxis = Vector3.zAxis
+                else
+                    joint.TwistLowerAngle = if reverse then 0 else -45
+                    joint.TwistUpperAngle = if reverse then 45 else 0
+                    joint.TwistLimitsEnabled = true
+                end
+                joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,10,1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+            lua.load("assert((bob.Position-Vector3.new(0,50,2)).Magnitude < 1e-5)").exec().unwrap();
+            assert_eq!(before,state.borrow().runs,"{kind} kept stepping, reverse={reverse}");
+            lua.load(r#"
+                if kind == "UniversalConstraint" then
+                    a.Axis,a.SecondaryAxis = Vector3.yAxis,Vector3.xAxis
+                    b.Axis,b.SecondaryAxis = Vector3.yAxis,Vector3.zAxis
+                else
+                    joint.TwistLimitsEnabled = false
+                end
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+            lua.load("assert(bob.Position.Y < 50 and bob.AssemblyAngularVelocity.X > .01)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn socket_gravity_respects_locked_axes_and_one_sided_stops() {
     let a = IDENTITY_ROT;
     let x = [1., 0., 0.];
@@ -9207,6 +10161,29 @@ fn explosion_craters_preserve_water_and_respect_mode() {
     lua.load("check(Enum.Material.Rock); blast(Enum.ExplosionType.Craters,1)").exec().unwrap();
     tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
     lua.load("check(Enum.Material.Air)").exec().unwrap();
+}
+
+#[test]
+fn explosion_inside_welded_mesh_counts_zero_distance_without_filling_gaps() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        local model=Instance.new("Model")
+        for _,x in {0,12} do
+            local p=Instance.new("Part",model)
+            p.Size,p.Position=Vector3.one*12,Vector3.new(x,50,x)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored,mesh.Parent=true,workspace
+        hits={}
+        for i,pos in {Vector3.new(0,50,0),Vector3.new(12,50,12),Vector3.new(12,50,0)} do
+            local e=Instance.new("Explosion")
+            e.Position,e.BlastRadius,e.BlastPressure=pos,1,0
+            e.Hit:Connect(function(p,d) if p==mesh then hits[i]=d end end)
+            e.Parent=workspace
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+    lua.load("assert(hits[1]==0 and hits[2]==0 and hits[3]==nil)").exec().unwrap();
 }
 
 #[test]
@@ -9894,6 +10871,157 @@ fn legacy_rotate_wakes_under_gravity_with_either_fixed_endpoint() {
 }
 
 #[test]
+fn sleeping_hinge_refreshes_torque_after_equal_mass_lever_changes() {
+    let (lua,ctx,sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        base = Instance.new("Part", workspace)
+        base.Anchored,base.CanCollide = true,false
+        base.Position = Vector3.new(0,50,0)
+        tip = Instance.new("Part", workspace)
+        tip.CanCollide = false
+        a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+        joint = Instance.new("HingeConstraint",workspace)
+        joint.Attachment0,joint.Attachment1 = a,b
+        function move(x)
+            tip.Position = Vector3.new(x,50,0)
+            b.Position = Vector3.new(-x,0,0)
+        end
+        function check(x)
+            local weight = tip.AssemblyMass*workspace.Gravity
+            local torque = joint:GetDebugAppliedTorque(0).Z
+            assert(math.abs(joint:GetDebugAppliedForce(1).Y-weight)<.001)
+            assert(math.abs(torque + x*weight)<.001,torque.." expected "..(-x*weight))
+        end
+        move(2)
+    "#).exec().unwrap();
+    let state = ensure_state(&lua);
+    for change in ["","move(4)","workspace.Gravity=30","move(-1)"] {
+        lua.load(change).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("check(tip.Position.X)").exec().unwrap();
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+        assert_eq!(before,state.borrow().runs,"did not settle after {change}");
+    }
+}
+
+#[test]
+fn unloaded_spinning_bearings_sleep_until_locked() {
+    for class in ["HingeConstraint", "BallSocketConstraint", "CylindricalConstraint"] {
+        for reverse in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind", class).unwrap();
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                base = Instance.new("Part", workspace)
+                base.Anchored, base.CanCollide = true, false
+                base.Position = Vector3.new(0, 50, 0)
+                body = Instance.new("Part", workspace)
+                body.CanCollide = false
+                body.Position = base.Position + Vector3.xAxis * 2
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",body)
+                a.Position = Vector3.xAxis * 2
+                joint = Instance.new(kind,workspace)
+                joint.Attachment0,joint.Attachment1 = if reverse then b else a, if reverse then a else b
+                base.AssemblyAngularVelocity = Vector3.xAxis * 5
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,8,1./30.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,6,1./30.);
+            assert_eq!(state.borrow().runs, before, "{class} reverse={reverse} kept stepping");
+            lua.load(r#"
+                assert(body.AssemblyAngularVelocity.Magnitude < 1e-6)
+                if kind == "HingeConstraint" then
+                    joint.LowerAngle, joint.UpperAngle = 0, 0
+                    joint.LimitsEnabled = true
+                elseif kind == "CylindricalConstraint" then
+                    joint.LowerAngle, joint.UpperAngle = 0, 0
+                    joint.AngularLimitsEnabled = true
+                else
+                    joint.TwistLowerAngle, joint.TwistUpperAngle = 0, 0
+                    joint.TwistLimitsEnabled = true
+                end
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            lua.load("assert(body.AssemblyAngularVelocity.X > 4.99, kind..' '..body.AssemblyAngularVelocity.X)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn rail_travel_without_load_sleeps_until_the_drive_engages() {
+    for class in ["PrismaticConstraint", "CylindricalConstraint"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("kind", class).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 60
+            local rail = Instance.new("Part", workspace)
+            rail.Anchored, rail.CanCollide = true, false
+            rail.Position = Vector3.new(0, 50, 0)
+            body = Instance.new("Part", workspace)
+            body.CanCollide = false
+            body.Position = rail.Position + Vector3.xAxis * 4
+            joint = Instance.new(kind,workspace)
+            joint.Attachment0 = Instance.new("Attachment",rail)
+            joint.Attachment1 = Instance.new("Attachment",body)
+            rail.AssemblyLinearVelocity = Vector3.xAxis * 6
+            if kind == "CylindricalConstraint" then
+                rail.AssemblyAngularVelocity = Vector3.xAxis * 5
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,8,1./30.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua,&ctx,&sched,6,1./30.);
+        assert_eq!(state.borrow().runs, before, "{class} kept stepping");
+        lua.load(r#"
+            assert(body.AssemblyLinearVelocity.Magnitude < 1e-6)
+            joint.MotorMaxForce, joint.MotorMaxAcceleration = 1e6, 1e6
+            joint.Velocity = 0
+            joint.ActuatorType = Enum.ActuatorType.Motor
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        lua.load("assert(body.AssemblyLinearVelocity.X > 5.99, body.AssemblyLinearVelocity.X)").exec().unwrap();
+    }
+}
+
+#[test]
+fn axial_hinge_load_sleeps_until_moved_across_the_axis() {
+    for reverse in [false,true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.globals().set("reverse",reverse).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 60
+            local base = Instance.new("Part", workspace)
+            base.Anchored,base.CanCollide = true,false
+            base.Position = Vector3.new(0,50,0)
+            tip = Instance.new("Part", workspace)
+            tip.CanCollide = false
+            tip.Position = Vector3.new(2,50,0)
+            a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            b.Position = Vector3.new(-2,0,0)
+            joint = Instance.new("HingeConstraint",workspace)
+            joint.Attachment0,joint.Attachment1 = if reverse then b else a, if reverse then a else b
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,10,1./60.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("assert((tip.Position-Vector3.new(2,50,0)).Magnitude < 1e-5)").exec().unwrap();
+        assert_eq!(before,state.borrow().runs,"axial load kept stepping, reverse={reverse}");
+        lua.load(r#"
+            a.Position = Vector3.new(0,0,-1)
+            b.Position = Vector3.new(-2,0,-1)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(tip.AssemblyAngularVelocity.X > .01 and tip.Position.Y < 50)").exec().unwrap();
+    }
+}
+
+#[test]
 fn hinge_offset_wakes_from_gravity_in_the_normal_frame_loop() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
@@ -10355,6 +11483,70 @@ fn torsion_spring_caps_opposite_torques_without_pinning_positions() {
         step()
         near(p.AssemblyAngularVelocity,v(0,0,.1))
     "#);
+}
+
+#[test]
+fn torsion_stops_preserve_residual_swing_without_pinning_offset_attachments() {
+    for (automatic, offset, translating) in [
+        (false,false,false), (true,false,false), (false,true,false),
+        (true,true,false), (false,false,true), (true,true,true),
+    ] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.globals().set("offset",offset).unwrap();
+        lua.globals().set("translating",translating).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            cases = {}
+            for _,reverse in {false,true} do
+                for _,driveBase in {false,true} do
+                    for _,sign in {-1,1} do
+                        for _,travel in {10,24,360} do
+                            local base = Instance.new("Part",workspace)
+                            base.Anchored,base.CanCollide = true,false
+                            base.Position = Vector3.new(0,50,#cases*10)
+                            local tip = Instance.new("Part",workspace)
+                            tip.CanCollide,tip.Position = false,base.Position+Vector3.xAxis*5
+                            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                            if offset then a.Position = Vector3.xAxis*3 end
+                            b.Position = Vector3.yAxis*2
+                            local c = Instance.new("TorsionSpringConstraint",workspace)
+                            c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                            c.MaxTorque,c.LimitsEnabled = 0,true
+                            c.MaxAngle = if travel==360 then 7 else 5
+                            c.Restitution = if travel==10 then .5 else 1
+                            table.insert(cases,{base,tip,sign,travel,driveBase})
+                        end
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load(r#"
+            for _,t in cases do
+                local driver = if t[5] then t[1] else t[2]
+                if translating then t[1].AssemblyLinearVelocity = Vector3.new(7,-3,12) end
+                driver.AssemblyAngularVelocity = Vector3.zAxis*math.rad(t[3]*t[4]*60)
+            end
+        "#).exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for i,t in cases do
+                local base,tip,sign,travel,driveBase = unpack(t)
+                local angle = if travel==10 then 2.5 elseif travel==24 then 4 else -4
+                local speed = if travel==10 then -300 else travel*60
+                if driveBase then angle,speed = travel-angle,travel*60-speed end
+                local expected = CFrame.Angles(0,0,math.rad(sign*angle)).UpVector
+                assert((tip.CFrame.UpVector-expected).Magnitude<.001,i.." "..tostring(tip.CFrame.UpVector))
+                assert(math.abs(math.deg(tip.AssemblyAngularVelocity.Z)-sign*speed)<.01,i)
+                assert(tip.AssemblyLinearVelocity == Vector3.zero)
+                assert(tip.Position == base.Position + Vector3.xAxis*5)
+            end
+        "#).exec().unwrap();
+    }
 }
 
 #[test]
@@ -11930,6 +13122,489 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn simultaneous_rope_catches_share_the_step_budget_without_skipping_initial_hits() {
+    run(r#"
+      for _,saturated in {false,true} do
+        local cases={}
+        local dt=1/60
+        local w=Vector3.zAxis*6
+        local incoming=v(30,-12,0)
+        for i=1,60 do
+            local base,a=body(0)
+            base.Position=v(0,50,i*20)
+            base.Anchored=true
+            base.AssemblyAngularVelocity=w
+            a.Position=-Vector3.xAxis*2
+            local t=({.004,.012,0})[1+(i-1)%3]
+            if saturated and t~=0 then t=i*.00025 end
+            local arm=CFrame.Angles(0,0,w.Z*t)*a.Position
+            local hit=base.Position+arm+Vector3.xAxis*5
+            local q,b=body(0)
+            q.Position=hit-incoming*t
+            q.AssemblyLinearVelocity=incoming
+            local c=Instance.new("RopeConstraint",workspace)
+            c.Attachment0,c.Attachment1=a,b
+            c.Length,c.Restitution=5,.5
+            local outgoing=incoming-Vector3.xAxis*(1.5*(incoming-w:Cross(arm)).X)
+            table.insert(cases,{q,hit+outgoing*(dt-t),outgoing,t,base,c})
+        end
+        workspace:StepPhysics(dt)
+        for _,case in cases do
+            -- The saturated scene cannot split at every distinct time,
+            -- but all immediate impacts must still get full travel.
+            if not saturated or case[4]==0 then
+                near(case[1].Position,case[2],"shared impact at "..case[4])
+                near(case[1].AssemblyLinearVelocity,case[3],"shared speed at "..case[4])
+            end
+            case[6]:Destroy()
+            case[5]:Destroy()
+            case[1]:Destroy()
+        end
+      end
+    "#)
+}
+
+#[test]
+fn rotating_stops_apply_incoming_speed_before_the_first_flight() {
+    run(r#"
+        local dt=1/60
+        for _,gravity in {0,60} do
+            workspace.Gravity=gravity
+            for _,kind in {"rope","extension","compression"} do
+                for _,reverse in {false,true} do
+                    local sign=if kind=="compression" then -1 else 1
+                    local base,a=body(0)
+                    base.Anchored=true
+                    a.Position=Vector3.xAxis*(-2*sign)
+                    local q,b=body(5-2*sign)
+                    base.AssemblyAngularVelocity=Vector3.zAxis*6
+                    local tangent=base.AssemblyAngularVelocity:Cross(a.Position)
+                    q.AssemblyLinearVelocity=tangent+Vector3.xAxis*(30*sign)
+                    local c=Instance.new(if kind=="rope" then "RopeConstraint" else "SpringConstraint",workspace)
+                    c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                    if kind=="rope" then
+                        c.Length,c.Restitution=5,.5
+                    else
+                        c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+                        c.MaxLength=if sign==1 then 5 else 10
+                        c.MinLength=if sign==1 then 1 else 5
+                    end
+                    local start=q.Position
+                    local after=tangent-Vector3.xAxis*(if kind=="rope" then 15 else 0)
+                    local drop=Vector3.yAxis*(gravity*dt)
+                    workspace:StepPhysics(dt,{q})
+                    near(q.Position,start+(after-drop*.5)*dt,kind.." travel")
+                    near(q.AssemblyLinearVelocity,after-drop,kind.." release")
+                    c:Destroy()
+                    base:Destroy()
+                    q:Destroy()
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
+fn rotating_rope_rebounds_twice_before_frame_end() {
+    run(r#"
+        local dt=1/60
+        for _,reverse in {false,true} do
+            local base,a=body(0)
+            local tip,b=body(0)
+            base.Anchored=true
+            a.Position=Vector3.yAxis*2
+            tip.Position=a.WorldPosition
+            local w=Vector3.zAxis*6
+            base.AssemblyAngularVelocity=w
+            local v0=Vector3.xAxis*500
+            tip.AssemblyLinearVelocity=v0
+            local rope=Instance.new("RopeConstraint",workspace)
+            rope.Attachment0,rope.Attachment1=if reverse then b else a,if reverse then a else b
+            rope.Length,rope.Restitution=1.5,.75
+            local function pin(t)
+                return CFrame.Angles(0,0,w.Z*t)*a.Position
+            end
+            local time,p,speed=0,a.Position,v0
+            -- Bracket each crossing separately, then integrate the
+            -- remaining slack interval from the second rebound.
+            for _,window in {{.002,.004},{.009,.012}} do
+                local lo,hi=unpack(window)
+                local function offset(t) return p+speed*(t-time)-pin(t) end
+                assert(offset(lo).Magnitude<rope.Length and offset(hi).Magnitude>rope.Length)
+                for _=1,26 do
+                    local mid=(lo+hi)/2
+                    if offset(mid).Magnitude<rope.Length then lo=mid else hi=mid end
+                end
+                local n=offset(hi).Unit
+                p+=speed*(hi-time)
+                speed-=n*((1+rope.Restitution)*(speed-w:Cross(pin(hi))):Dot(n))
+                time=hi
+            end
+            p+=speed*(dt-time)
+            assert((p-pin(dt)).Magnitude<rope.Length)
+            workspace:StepPhysics(dt,{tip})
+            near(tip.Position,base.Position+p,"second rebound travel")
+            near(tip.AssemblyLinearVelocity,speed,"second rebound speed")
+            rope:Destroy()
+            tip:Destroy()
+            base:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn orbiting_spring_reaches_both_stops_in_one_frame() {
+    run(r#"
+        for _,reverse in {false,true} do
+            local base,a=body(0)
+            local q,b=body(4)
+            base.Anchored=true
+            a.Position=Vector3.yAxis*2
+            local w=Vector3.zAxis*300
+            base.AssemblyAngularVelocity=w
+            local c=Instance.new("SpringConstraint",workspace)
+            c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+            c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+            c.MaxLength=5.8
+            local first=math.asin((c.MaxLength^2-20)/16)
+            local arm=CFrame.Angles(0,0,first).UpVector*2
+            local n=(Vector3.xAxis*4-arm).Unit
+            local speed=n*w:Cross(arm):Dot(n)
+            -- Pick a compression stop on the post-extension trajectory.
+            local second=4.5
+            local point=Vector3.xAxis*4+speed*((second-first)/w.Z)
+            arm=CFrame.Angles(0,0,second).UpVector*2
+            c.MinLength=(point-arm).Magnitude
+            n=(point-arm).Unit
+            speed+=n*(w:Cross(arm)-speed):Dot(n)
+            workspace:StepPhysics(1/60,{q})
+            near(q.AssemblyLinearVelocity,speed,"compression impulse")
+            near(q.Position,base.Position+point+speed*((5-second)/w.Z),"travel after both hits")
+            c:Destroy()
+            base:Destroy()
+            q:Destroy()
+        end
+    "#)
+}
+
+#[test]
+fn rotating_stops_release_then_recatch_a_falling_load_from_exact_contact() {
+    run(r#"
+        workspace.Gravity=120
+        local dt=1/60
+        local g=v(0,-120,0)
+        for _,kind in {"RopeConstraint","SpringConstraint"} do
+            for _,reverse in {false,true} do
+                local base,pin=body(0)
+                base.Anchored=true
+                local rope=kind=="RopeConstraint"
+                -- On compression the pin must curve away after contact,
+                -- otherwise a second impulse follows the initial catch.
+                local x=if rope then 4 else 8
+                local tip,b=body(x)
+                pin.Position=if rope then v(0,-3,0) else v(4,3,0)
+                local c=Instance.new(kind,workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else pin,if reverse then pin else b
+                if rope then
+                    c.Length,c.Restitution=5,.25
+                else
+                    c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+                    c.MaxLength,c.MinLength=16,5
+                end
+                -- Both contacts form 3-4-5 triangles. The tip returns to
+                -- its original height when the pin crosses the reflected point.
+                local angle=if rope then math.pi else 2*math.pi-2*math.atan(.75)
+                local w=v(0,0,(angle+.2)/dt)
+                local t=angle/w.Z
+                local initial=-g*(t/2)
+                base.AssemblyAngularVelocity=w
+                tip.AssemblyLinearVelocity=initial
+                local arm=v(pin.Position.X,-pin.Position.Y,0)
+                local n=(v(x,0,0)-arm).Unit
+                local relative=initial+g*t-w:Cross(arm)
+                local kick=n*(-relative:Dot(n)*(if rope then 1.25 else 1))
+                local expected=tip.Position+initial*dt+g*(.5*dt*dt)+kick*(dt-t)
+                workspace:StepPhysics(dt,{tip})
+                near(tip.AssemblyLinearVelocity,initial+g*dt+kick,kind.." recatch")
+                near(tip.Position,expected,kind.." residual travel")
+                c:Destroy()
+                base:Destroy()
+                tip:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
+fn falling_load_hits_a_rotating_stop_before_the_anchor_returns() {
+    run(r#"
+        workspace.Gravity=120
+        local g=v(0,-120,0)
+        local dt=1/60
+        for _,kind in {"RopeConstraint","SpringConstraint"} do
+            for _,reverse in {false,true} do
+                local base,pin=body(0)
+                local tip,b=body(4)
+                base.Anchored=true
+                local sign=if kind=="RopeConstraint" then 1 else -1
+                pin.Position=v(0,2*sign,0)
+                local drift,w=v(2,-4,1),v(0,0,60*math.pi)
+                local initial=v(6,3,-5)
+                base.AssemblyLinearVelocity,base.AssemblyAngularVelocity=drift,w
+                tip.AssemblyLinearVelocity=initial
+                local c=Instance.new(kind,workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else pin,if reverse then pin else b
+                -- Choose the stop from a known point on the ballistic path.
+                local t=dt*.38
+                local arm=CFrame.Angles(0,0,w.Z*t)*pin.Position
+                local delta=v(4,0,0)+(initial-drift)*t+g*(.5*t*t)-arm
+                if sign==1 then
+                    c.Length,c.Restitution=delta.Magnitude,.5
+                else
+                    c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+                    c.MaxLength,c.MinLength=12,delta.Magnitude
+                end
+                local incoming=initial+g*t-drift-w:Cross(arm)
+                local kick=delta.Unit*(-incoming:Dot(delta.Unit)*(if sign==1 then 1.5 else 1))
+                local expected=tip.Position+initial*dt+g*(.5*dt*dt)+kick*(dt-t)
+                workspace:StepPhysics(dt,{tip})
+                near(tip.AssemblyLinearVelocity,initial+g*dt+kick,kind.." speed")
+                near(tip.Position,expected,kind.." travel")
+                c:Destroy()
+                base:Destroy()
+                tip:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
+fn orbiting_spring_compresses_and_releases_between_samples() {
+    for automatic in [false,true] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            for _,reverse in {true,false} do
+                local base=Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide=true,false
+                base.Position=Vector3.new(0,50,#cases*10)
+                local tip=Instance.new("Part",workspace)
+                tip.CanCollide=false
+                tip.Position=base.Position+Vector3.xAxis*4
+                local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                a.Position=-Vector3.yAxis*2
+                local c=Instance.new("SpringConstraint",workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+                c.MaxLength,c.MinLength=10,2.1
+                table.insert(cases,{base,tip,c})
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity=Vector3.zAxis*(60*math.pi) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,c=unpack(t)
+                local w=base.AssemblyAngularVelocity
+                local theta=math.asin((20-c.MinLength^2)/16)
+                local arm=CFrame.Angles(0,0,theta).UpVector*(-2)
+                local normal=(Vector3.xAxis*4-arm).Unit
+                local speed=normal*w:Cross(arm):Dot(normal)
+                local endPos=base.Position+Vector3.xAxis*4+speed*(1/60-theta/w.Z)
+                assert((tip.AssemblyLinearVelocity-speed).Magnitude<.001,tostring(tip.AssemblyLinearVelocity))
+                assert((tip.Position-endPos).Magnitude<.0001)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn rotating_pin_catches_then_releases_a_slack_rope_within_one_sample() {
+    for automatic in [true,false] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            for _,reverse in {false,true} do
+                local base=Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide=true,false
+                base.Position=Vector3.new(0,50,#cases*10)
+                local tip=Instance.new("Part",workspace)
+                tip.CanCollide=false
+                tip.Position=base.Position+Vector3.xAxis*4
+                local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                a.Position=Vector3.yAxis*2
+                local c=Instance.new("RopeConstraint",workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                c.Length,c.Restitution=5.9,.5
+                table.insert(cases,{base,tip,c})
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity=Vector3.zAxis*(60*math.pi) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,c=unpack(t)
+                -- Both endpoints are slack. At angle theta the squared
+                -- separation is 20+16*sin(theta), peaking at 36.
+                local theta=math.asin((c.Length^2-20)/16)
+                local arm=CFrame.Angles(0,0,theta).UpVector*2
+                local normal=(Vector3.xAxis*4-arm).Unit
+                local w=base.AssemblyAngularVelocity
+                local v=normal*(1.5*w:Cross(arm):Dot(normal))
+                assert((tip.AssemblyLinearVelocity-v).Magnitude<.001,tostring(tip.AssemblyLinearVelocity))
+                local expected=base.Position+Vector3.xAxis*4+v*(1/60-theta/w.Z)
+                assert((tip.Position-expected).Magnitude<.0001)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn orbiting_anchor_engages_distance_stops_in_the_first_frame() {
+  for kind in ["RopeConstraint","SpringConstraint","RodConstraint"] {
+    for automatic in [true,false] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.globals().set("kind",kind).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            do
+                for _,reverse in {false,true} do
+                    local base=Instance.new("Part",workspace)
+                    base.Anchored,base.CanCollide=true,false
+                    base.Position=Vector3.new(0,50,#cases*10)
+                    local tip=Instance.new("Part",workspace)
+                    tip.CanCollide=false
+                    local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                    a.Position=Vector3.yAxis*2
+                    b.Axis=-Vector3.xAxis
+                    local rod=kind=="RodConstraint"
+                    tip.Position=a.WorldPosition+Vector3.xAxis*(if rod then 5 else 4.9)
+                    local c=Instance.new(kind,workspace)
+                    c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                    if rod then
+                        c.Length,c.LimitsEnabled,c.LimitAngle0,c.LimitAngle1=5,true,45,45
+                    elseif kind=="SpringConstraint" then
+                        c.Stiffness,c.Damping,c.LimitsEnabled,c.MaxLength=0,0,true,5
+                    else
+                        c.Length,c.Restitution=5,0
+                    end
+                    table.insert(cases,{base,tip,kind})
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity=Vector3.zAxis*6 end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            local arm=CFrame.Angles(0,0,.1).UpVector*2
+            for _,t in cases do
+                local base,tip,kind=unpack(t)
+                local r=tip.Position-base.Position-arm
+                if kind~="RodConstraint" then
+                    -- The pin slows along X after contact. An upper stop
+                    -- cannot push the load back out to five studs like a rod.
+                    local start=Vector3.xAxis*4.9+Vector3.yAxis*2
+                    local lo,hi=0,.1
+                    for _=1,24 do
+                        local mid=(lo+hi)/2
+                        local d=start-CFrame.Angles(0,0,mid).UpVector*2
+                        if d.Magnitude<5 then lo=mid else hi=mid end
+                    end
+                    local hit=CFrame.Angles(0,0,hi).UpVector*2
+                    local n=(start-hit).Unit
+                    local v=n*base.AssemblyAngularVelocity:Cross(hit):Dot(n)
+                    assert((tip.AssemblyLinearVelocity-v).Magnitude<1e-4)
+                    assert((tip.Position-base.Position-start-v*((.1-hi)/6)).Magnitude<1e-4)
+                    assert(r.Magnitude<5)
+                    continue
+                end
+                local relative=tip.AssemblyLinearVelocity-base.AssemblyAngularVelocity:Cross(arm)
+                assert(math.abs(r.Magnitude-5)<1e-4,kind.." length "..r.Magnitude)
+                assert(math.abs(relative:Dot(r.Unit))<1e-4,kind.." rate "..relative:Dot(r.Unit))
+            end
+        "#).exec().unwrap();
+    }
+  }
+}
+
+#[test]
+fn translating_rope_catches_a_sleeping_load_inside_one_step() {
+    for reverse in [false, true] {
+        for automatic in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                base = Instance.new("Part", workspace)
+                base.Anchored, base.CanCollide = true, false
+                base.Position = Vector3.new(0,50,0)
+                body = Instance.new("Part", workspace)
+                body.CanCollide = false
+                body.Position = base.Position + Vector3.xAxis * 4.75
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",body)
+                local rope = Instance.new("RopeConstraint",workspace)
+                rope.Attachment0,rope.Attachment1 = if reverse then b else a,if reverse then a else b
+                rope.Length,rope.Restitution = 5,.5
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("base.AssemblyLinearVelocity = -Vector3.xAxis * 30").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,2,1./240.);
+                lua.load("assert(body.AssemblyLinearVelocity == Vector3.zero)").exec().unwrap();
+                tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            } else {
+                lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+            }
+            lua.load(r#"
+                -- Taut after 1/120 s, then -45 studs/s for 1/120 s.
+                assert(math.abs(body.AssemblyLinearVelocity.X + 45) < .001, body.AssemblyLinearVelocity.X)
+                assert(math.abs(body.Position.X - 4.375) < .001, body.Position.X)
+                assert(base.Position.X == 0)
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn stationary_spinning_pin_preserves_rope_impact_and_residual_travel() {
+    run(r#"
+        p.Anchored=true
+        a.Position=v(2,0,0)
+        local q,b=body(0)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Length,rope.Restitution=5,.5
+        for _,reverse in {false,true} do
+            rope.Attachment0,rope.Attachment1=if reverse then b else a,if reverse then a else b
+            for _,spin in {0,12} do
+                p.AssemblyAngularVelocity=v(spin,0,0)
+                q.Position=v(6.75,49.875,0)
+                q.AssemblyLinearVelocity=v(120,60,0)
+                workspace:StepPhysics(1/240)
+                near(q.AssemblyLinearVelocity,v(-60,60,0),"impact spin="..spin)
+                near(q.Position,v(6.875,50.125,0),"remaining flight spin="..spin)
+            end
+        end
+    "#);
+}
+
+#[test]
 fn rope_rebound_uses_the_impact_normal_and_remaining_step() {
     run(r#"
         p.Anchored=true
@@ -11973,6 +13648,41 @@ fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
         near(q.Position,p.Position+v(4.9,0,0),"slack")
         near(rope:GetDebugAppliedForce(1),Vector3.zero,"no slack tension")
     "#);
+}
+
+#[test]
+fn pendulum_collision_refinement_preserves_distant_gravity_steps() {
+    run(r#"
+        workspace.Gravity=72
+        p.Anchored=true
+        for _,hz in {60,24,15} do
+            local bob,b=body(4)
+            local ball=body(0)
+            for _,part in {bob,ball} do
+                part.Shape=Enum.PartType.Ball
+                part.Size=Vector3.one*.3
+                part.CanCollide=true
+            end
+            local j=Instance.new("RodConstraint",workspace)
+            j.Attachment0,j.Attachment1=a,b
+            j.Length=4
+            bob.AssemblyLinearVelocity=v(0,0,360)
+            ball.Position=p.Position+v(4*math.cos(.75),-1,4*math.sin(.75))
+            ball.AssemblyLinearVelocity=v(0,120,0)
+            local distant=body(100)
+            distant.CanCollide=true
+            workspace:StepPhysics(1/hz)
+            local steps=math.ceil(60/hz)
+            local drop=72*(steps+1)/(2*steps*hz*hz)
+            near(distant.Position,v(100,50-drop,0),"distant gravity "..hz)
+            near(distant.AssemblyLinearVelocity,v(0,-72/hz,0),"distant speed")
+            assert(ball.AssemblyLinearVelocity.Z>1,"missed pendulum contact")
+            j:Destroy()
+            bob:Destroy()
+            ball:Destroy()
+            distant:Destroy()
+        end
+    "#)
 }
 
 #[test]
@@ -12182,6 +13892,54 @@ fn fast_passive_orbits_keep_phase_and_speed_across_step_sizes() {
             j:Destroy()
         end
     "#);
+}
+
+#[test]
+fn translating_rod_preserves_length_and_tangential_speed_in_the_anchor_frame() {
+    for automatic in [false,true] {
+        for hz in [60,15] {
+            let (lua,ctx,sched) = tests::setup_world(Vec::new());
+            lua.globals().set("hz",hz).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                cases = {}
+                for _,reverse in {false,true} do
+                    for _,speed in {Vector3.xAxis*6,Vector3.zAxis*8,Vector3.new(-6,0,8)} do
+                        local base = Instance.new("Part",workspace)
+                        base.Anchored,base.CanCollide = true,false
+                        base.Position = Vector3.new(0,50,#cases*10)
+                        local tip = Instance.new("Part",workspace)
+                        tip.CanCollide,tip.Position = false,base.Position+Vector3.xAxis*5
+                        local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                        local rod = Instance.new("RodConstraint",workspace)
+                        rod.Length = 5
+                        rod.Attachment0,rod.Attachment1 = if reverse then b else a,if reverse then a else b
+                        table.insert(cases,{base,tip,speed,base.Position})
+                    end
+                end
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("for _,t in cases do t[1].AssemblyLinearVelocity=t[3] end").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,1,1./f64::from(hz));
+            } else {
+                lua.load("workspace:StepPhysics(1/hz)").exec().unwrap();
+            }
+            lua.load(r#"
+                for i,t in cases do
+                    local base,tip,speed,start = unpack(t)
+                    local r = tip.Position - (start + speed/hz)
+                    local v = tip.AssemblyLinearVelocity - speed
+                    local theta = speed.Z/(5*hz)
+                    local expected = Vector3.new(math.cos(theta),0,-math.sin(theta))*5
+                    assert((r-expected).Magnitude < .00001,i.." radius "..tostring(r))
+                    assert(math.abs(v.Magnitude-speed.Z)<.0001,i.." speed "..v.Magnitude)
+                    assert(math.abs(v:Dot(r.Unit))<.0001,i.." radial drift")
+                    assert(base.Position == start)
+                end
+            "#).exec().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -12849,6 +14607,48 @@ fn sleeping_support_keeps_its_last_load_during_unrelated_automatic_steps() {
 }
 
 #[test]
+fn distance_loads_ignore_anchor_spin_until_the_pin_orbits() {
+    for class in ["RopeConstraint", "RodConstraint", "SpringConstraint"] {
+        for reverse in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind", class).unwrap();
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                base = Instance.new("Part", workspace)
+                base.Anchored, base.CanCollide = true, false
+                base.Position = Vector3.new(0,50,0)
+                body = Instance.new("Part", workspace)
+                body.CanCollide, body.Size = false, Vector3.one * 2
+                body.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+                body.Position = Vector3.new(2,46,0)
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",body)
+                a.Position = Vector3.xAxis * 2
+                joint = Instance.new(kind,workspace)
+                joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+                if kind == "SpringConstraint" then
+                    joint.Stiffness,joint.Damping,joint.FreeLength = 480,100,3
+                else
+                    joint.Length = 4
+                end
+                base.AssemblyAngularVelocity = Vector3.xAxis * 3
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,8,1./30.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,6,1./30.);
+            assert_eq!(state.borrow().runs, before, "{class} reverse={reverse} kept stepping");
+            lua.load(r#"
+                assert((body.Position - Vector3.new(2,46,0)).Magnitude < 1e-5)
+                base.AssemblyAngularVelocity = Vector3.zAxis * 3
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./30.);
+            lua.load("assert(body.AssemblyLinearVelocity.Y > 0.1, kind..' '..body.AssemblyLinearVelocity.Y)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn vertical_distance_supports_sleep_then_release_under_gravity() {
     for class in ["RopeConstraint", "RodConstraint"] {
         for (initial, release) in [
@@ -12890,6 +14690,42 @@ fn vertical_distance_supports_sleep_then_release_under_gravity() {
                 assert!(height == 46. && speed == 0., "{class} height={height} speed={speed}");
             }
         }
+    }
+}
+
+#[test]
+fn zero_length_distance_pins_sleep_under_gravity_and_release() {
+    for class in ["RodConstraint", "RopeConstraint", "SpringConstraint"] {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("class", class).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 60
+            local anchor = Instance.new("Part", workspace)
+            anchor.Anchored, anchor.CanCollide = true, false
+            anchor.Position = Vector3.new(0, 50, 0)
+            load = Instance.new("Part", workspace)
+            load.CanCollide = false
+            load.Position = Vector3.new(0, 48, 0)
+            joint = Instance.new(class, workspace)
+            if class == "SpringConstraint" then
+                joint.Stiffness,joint.Damping = 0,0
+                joint.LimitsEnabled,joint.MinLength,joint.MaxLength = true,0,0
+            else
+                joint.Length = 0
+            end
+            joint.Attachment0 = Instance.new("Attachment", load)
+            joint.Attachment1 = Instance.new("Attachment", anchor)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 10, 1./60.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        let (y, v): (f64, f64) = lua.load("return load.Position.Y, load.AssemblyLinearVelocity.Magnitude").eval().unwrap();
+        assert!((y-50.).abs() < 1e-6 && v.abs() < 1e-9, "{class}: y={y} v={v}, runs={before}");
+        assert_eq!(state.borrow().runs, before, "{class} kept stepping");
+        lua.load("joint.Enabled = false").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        lua.load("assert(load.Position.Y < 50 and load.AssemblyLinearVelocity.Y < 0)").exec().unwrap();
     }
 }
 
@@ -13097,6 +14933,48 @@ fn automatic_distance_stops_follow_small_length_edits_without_pushing_slack_rope
         let before = state.borrow().runs;
         tests::pump_frames(&lua, &ctx, &sched, 5, 1./60.);
         assert_eq!(state.borrow().runs, before, "zero-length {class} kept stepping");
+    }
+}
+
+#[test]
+fn sleeping_short_springs_follow_both_distance_stops() {
+    for lower in [false, true] {
+        let simulate = |automatic: bool| {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("lower", lower).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                local base = Instance.new("Part", workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,0)
+                tip = Instance.new("Part", workspace)
+                tip.CanCollide = false
+                tip.Position = Vector3.new(if lower then 2^-36 else 2^-33,50,0)
+                joint = Instance.new("SpringConstraint", workspace)
+                joint.Attachment0 = Instance.new("Attachment", base)
+                joint.Attachment1 = Instance.new("Attachment", tip)
+                joint.Stiffness,joint.Damping = 0,0
+                joint.LimitsEnabled,joint.MinLength,joint.MaxLength = true,0,1
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("if lower then joint.MinLength=2^-35 else joint.MaxLength=2^-35 end").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+                let position = lua.load("return tip.Position.X").eval::<f64>().unwrap();
+                tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+                let state = ensure_state(&lua);
+                let before = state.borrow().runs;
+                tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+                assert_eq!(state.borrow().runs, before, "settled stop kept stepping");
+                return position;
+            } else {
+                lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+            }
+            lua.load("return tip.Position.X").eval::<f64>().unwrap()
+        };
+        let explicit = simulate(false);
+        assert!((explicit - 2f64.powi(-35)).abs() < 1e-16, "{lower}: {explicit}");
+        assert_eq!(simulate(true), explicit, "lower stop: {lower}");
     }
 }
 

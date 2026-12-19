@@ -533,6 +533,39 @@ impl Drive {
         })
     }
 
+    // Bound travel from the same driven axes and force caps used by
+    // the solver. Include the opposite impulse on a dynamic reference.
+    pub(super) fn sweep_travel(&self, i: usize, bodies: &[SimulatedAssembly], dt: f64,
+                               travel: &mut [Aabb3]) {
+        let body = &bodies[i];
+        let reference = self.frame.bound_body();
+        if reference == Some(i) { return; }
+        let reaction = reference.filter(|_| self.frame.reaction_part().is_some());
+        let velocity = reference.map_or_else(|| self.frame.support_velocity(), |j| bodies[j].lin_vel);
+        let relative = sub3(body.lin_vel,velocity);
+        let inv = body.mass.recip();
+        let other = reaction.map_or(0., |j| bodies[j].mass.recip());
+        let basis = self.frame.basis(&body.rot);
+        let (change,_) = self.correction(&basis,relative,dt*(inv+other));
+        let mut extend = |index: usize, share: f64| {
+            if self.frame.fixed_world() {
+                travel[index] = travel[index].swept(scale3(change,dt*share));
+            } else {
+                // A turning attachment can redirect the entire drive.
+                let cap = match self.limit {
+                    Limit::Magnitude(f) => f,
+                    Limit::Axes(f) => len3(f),
+                };
+                let speed = (len3(self.target)+len3(relative)).min(cap*dt*(inv+other));
+                let radius = [speed*dt*share.abs();3];
+                travel[index].min = sub3(travel[index].min,radius);
+                travel[index].max = add3(travel[index].max,radius);
+            }
+        };
+        extend(i,inv/(inv+other));
+        if let Some(j) = reaction { extend(j,-other/(inv+other)); }
+    }
+
     fn correction(
         &self,
         basis: &[f64; 9],

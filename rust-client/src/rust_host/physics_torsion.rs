@@ -31,6 +31,11 @@ pub(super) fn axis(a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> [f64; 3] {
 }
 
 impl Spring {
+    pub(super) fn swing_limits(self) -> Option<(f64, f64, f64)> {
+        let max = self.limit?;
+        (max > 0. && max < std::f64::consts::PI).then_some((-max, max, self.restitution))
+    }
+
     pub(crate) fn received(field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
         let enabled = |key|field(key).and_then(|v|v.as_bool())==Some(true);
         let number = |key,default|field(key).and_then(|v|v.as_f64()).unwrap_or(default).max(0.);

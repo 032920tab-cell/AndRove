@@ -465,6 +465,15 @@ pub(super) struct Push {
 }
 
 impl Push {
+    pub(super) fn sweep_travel(&self, bodies: &[SimulatedAssembly], dt: f64, travel: &mut [Aabb3]) {
+        for (endpoint, sign) in [(Some(&self.first), 1.), (self.second.as_ref(), -1.)] {
+            if let Some(i) = endpoint.and_then(ConstraintEndpoint::body) {
+                let delta = scale3(self.impulse, sign * dt / bodies[i].mass);
+                travel[i] = travel[i].swept(delta);
+            }
+        }
+    }
+
     pub(super) fn update(&mut self, previous: &mut [f64; 3]) {
         let old = std::mem::replace(previous, self.impulse);
         self.impulse = sub3(self.impulse, old);

@@ -214,12 +214,18 @@ pub(super) fn read(
                 None => Some(Value::String(lua.create_string("")?)),
             })
         }
-        // Workspace always has its collision groups (Default at least); a world that was
-        // never sent the stored blob builds it from the groups it knows.
+        // Preserve received bytes unless the legacy rows superseded them.
         "CollisionGroupData"
-            if class_is(ctx, id, "Workspace") && world::stored_property(ctx, id, key).is_none() =>
+            if class_is(ctx, id, "WorldRoot")
+                && (world::stored_property(ctx, id, key).is_none()
+                    || super::geometry::prefers_text_groups(&ctx.borrow(), id)) =>
         {
-            Ok(Some(Value::String(lua.create_string(super::services::collision_group_data(ctx))?)))
+            let bytes = if class_is(ctx, id, "WorldModel") {
+                super::services::model_collision_group_data(ctx, id)?
+            } else {
+                super::services::collision_group_data(ctx)?
+            };
+            Ok(Some(Value::String(lua.create_string(bytes)?)))
         }
         // A model's pivot is stored only once it has been set.
         "WorldPivotData" if class_is(ctx, id, "Model") => {
@@ -403,6 +409,93 @@ fn set_accessories(lua: &Lua, ctx: &WorldRef, id: &str, args: mlua::MultiValue) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn workspace_group_save_checks_byte_lengths_and_preserves_boundary_rows() -> mlua::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+        let snapshot = |props: Json| json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},
+            "nodes":[{"id":"ws","class_name":"Workspace","name":"Workspace","properties":props}]});
+        let lua = Lua::new();
+        let save = |text: &str| -> mlua::Result<Vec<u8>> {
+            let input = snapshot(json!({"CollisionGroups":text}));
+            let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&input, None).unwrap()));
+            let Some(Value::String(blob)) = read(&lua, &ctx, &Value::Nil, "ws", "CollisionGroupData")?
+                else { panic!("missing saved groups") };
+            Ok(blob.as_bytes().to_vec())
+        };
+        assert!(save("Default^0^-1\\Broken").is_err());
+        assert!(save(&format!("Default^0^-1\\{}^1^-1", "é".repeat(128))).is_err());
+        // Header + Default = 16 bytes. Fifteen 262-byte rows leave 150 bytes.
+        let mut text = String::from("Default^0^-1");
+        for i in 1..=15 {
+            text.push_str(&format!("\\{i:02}{}^{i}^-1", "a".repeat(253)));
+        }
+        text.push_str(&format!("\\{}^16^-2", "z".repeat(143)));
+        let bytes = save(&text)?;
+        assert_eq!(bytes.len(), 4096);
+        let hex: String = bytes.iter().map(|v| format!("{v:02x}")).collect();
+        let saved = snapshot(json!({"CollisionGroupData":{"$bytes_hex":hex}}));
+        let loaded = world::World::from_snapshot(&saved, None).unwrap();
+        let table = super::super::geometry::query_groups(&loaded, "ws")?;
+        assert_eq!(table.rows[1].name.len(), 255);
+        assert_eq!(table.rows[16].mask, u32::MAX - 1);
+        assert!(save(&text.replace("^16^-2", "z^16^-2")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_groups_round_trip_newer_text_over_old_binary() -> mlua::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+        let snapshot = |data| json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},
+            "nodes":[{"id":"ws","class_name":"Workspace","name":"Workspace",
+                "properties":{"CollisionGroupData":data}}]});
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot(json!("")), None).unwrap()));
+        let lua = Lua::new();
+        let save = || read(&lua, &ctx, &Value::Nil, "ws", "CollisionGroupData");
+        assert!(save()?.is_none()); // Original binary still authoritative.
+        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"kind":"set","sequence":1,"id":"ws","property":"CollisionGroups",
+             "value":"Default^0^-9\\Ghost^3^-2"}
+        ]}), None).unwrap();
+        let Some(Value::String(blob)) = save()? else { panic!("stale binary would be saved") };
+        let hex: String = blob.as_bytes().iter().map(|v| format!("{v:02x}")).collect();
+        let restored = world::World::from_snapshot(&snapshot(json!({"$bytes_hex":hex})), None).unwrap();
+        let groups = super::super::geometry::query_groups(&restored, "ws")?;
+        assert_eq!(groups.rows.len(), 2);
+        assert_eq!(groups.rows[1].id, 3);
+        assert_eq!(groups.rows[1].name, "Ghost");
+        assert!(!groups.collidable("Default","Ghost"));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_model_groups_remain_local_while_using_workspace_rules() -> mlua::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+        let mut snapshot = json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},
+            "nodes":[
+                {"id":"ws","class_name":"Workspace","properties":{"CollisionGroups":"Default^0^-1"}},
+                {"id":"model","class_name":"WorldModel","parent":"ws","properties":{
+                    "UseWorkspaceCollisionGroups":true,"CollisionGroups":"Default^0^-5\\Preview^2^-2"}}
+            ]});
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        let active = || super::super::geometry::query_groups(&ctx.borrow(), "model");
+        assert_eq!(active()?.rows.len(), 1);
+        let Some(Value::String(bytes)) = read(&lua, &ctx, &Value::Nil, "model", "CollisionGroupData")?
+            else { panic!("model collision rules missing") };
+        assert_eq!(active()?.rows.len(), 1);
+        let hex: String = bytes.as_bytes().iter().map(|v| format!("{v:02x}")).collect();
+        snapshot["nodes"][1]["properties"] = json!({
+            "CollisionGroupData":{"$bytes_hex":hex},"UseWorkspaceCollisionGroups":true});
+        let loaded = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        assert_eq!(super::super::geometry::query_groups(&loaded.borrow(), "model")?.rows.len(), 1);
+        world::set_engine_property(&loaded, "model", "UseWorkspaceCollisionGroups", json!(false), None)?;
+        let groups = super::super::geometry::query_groups(&loaded.borrow(), "model")?;
+        assert_eq!(groups.rows[1].name, "Preview");
+        assert_eq!(groups.rows[1].id, 2);
+        assert!(!groups.collidable("Preview","Default"));
+        Ok(())
+    }
 
     #[test]
     fn attributes_are_written_in_the_form_studio_reads() {
