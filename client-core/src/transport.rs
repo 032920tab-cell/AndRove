@@ -765,8 +765,20 @@ async fn build_quinn_endpoint(
         }
     };
     client_config.transport_config(std::sync::Arc::new(transport));
+    let mut endpoint_config = quinn::EndpointConfig::default();
+    // The real 0.751 rbx-rtcio client uses a 20-byte source connection id
+    // (confirmed by a live-capture diff: TP 0x0f = 20 bytes, and the long-header
+    // SCID is 20 bytes); quinn defaults to 8. Match it on the raw path so the
+    // QUIC header SCID length and the initial_source_connection_id transport
+    // parameter fingerprint identically to the real client. The WebTransport
+    // path keeps the default.
+    #[cfg(feature = "rbx-rtcio")]
+    if transport_mode() == TransportMode::RbxRtcioRaw {
+        endpoint_config
+            .cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
+    }
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_config,
         None,
         socket.clone(),
         std::sync::Arc::new(quinn::TokioRuntime),
