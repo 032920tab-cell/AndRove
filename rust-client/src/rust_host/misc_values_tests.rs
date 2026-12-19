@@ -373,6 +373,50 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
 }
 
 #[test]
+fn restored_spatial_params_obey_live_field_and_list_limits() -> Result<()> {
+    let (lua, ctx) = runtime();
+    lua.set_app_data(ctx.clone());
+    for (ctor, tag) in [("RaycastParams", "$raycast_params"), ("OverlapParams", "$overlap_params")] {
+        let value: AnyUserData = lua.load(format!("return {ctor}.new()")).eval()?;
+        let original = enc_query(&value)?.unwrap();
+        for (key, bad) in [
+            ("margin", json!(-0.1)), ("size_gradient", json!(-1.1)),
+            ("filter_type", json!(2)), ("filter_type", json!(4294967296i64)),
+            ("collision_group", json!("")), ("collision_group", json!("a".repeat(101))),
+            ("brute_force", json!(1)), ("respect_can_collide", json!("true")),
+            ("ignore_water", Json::Null), ("tolerance", json!("oops")), ("max_parts", json!(1.5)),
+        ] {
+            let mut invalid = original.clone();
+            invalid[tag][key] = bad;
+            assert!(dec_query(&lua, &invalid).is_err(), "{ctor}.{key}");
+        }
+        for key in ["legacy", "include", "exclude"] {
+            let mut invalid = original.clone();
+            invalid[tag][key] = json!(vec!["missing"; 4097]);
+            let error = dec_query(&lua, &invalid).unwrap_err();
+            assert!(error.to_string().contains("filter limit"), "{error}");
+        }
+        let mut valid = original;
+        if ctor == "OverlapParams" {
+            valid[tag]["tolerance"] = json!(0.5);
+            valid[tag]["max_parts"] = json!(-1);
+            let restored = dec_query(&lua, &valid)?;
+            let cfg = query_config(&restored).unwrap();
+            assert_eq!(cfg.tolerance, 0.05);
+            assert_eq!(cfg.max_parts, 0);
+            lua.globals().set("restored", restored)?;
+            assert_eq!(lua.load("return restored.MaxParts").eval::<i32>()?, -1);
+        } else {
+            valid[tag]["margin"] = json!(2.5);
+            valid[tag]["size_gradient"] = json!(-1.);
+            let cfg = query_config(&dec_query(&lua, &valid)?).unwrap();
+            assert_eq!((cfg.margin, cfg.size_gradient), (2.5, -1.));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn catalog_search_params_all_fourteen_fields_enums_validation_and_codec() {
     let (lua, _) = runtime();
     lua.load(

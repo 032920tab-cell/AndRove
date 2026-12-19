@@ -1455,6 +1455,9 @@ fn strict_collision_group(value: Value) -> Result<String> {
     let text = s
         .to_str()
         .map_err(|_| err("invalid CollisionGroup name"))?;
+    checked_group_name(&text)
+}
+fn checked_group_name(text: &str) -> Result<String> {
     if text.is_empty() || text.len() > 100 || text.as_bytes().contains(&0) {
         return Err(err("invalid CollisionGroup name"));
     }
@@ -1855,16 +1858,19 @@ fn dec_query(lua: &Lua, j: &Json) -> Result<Value> {
     };
     let parse = |k: &str| b.get(k).ok_or_else(|| err(format!("missing {k}")));
     let list = |k: &str| -> Result<Vec<String>> {
-        Ok(parse(k)?
+        let values = parse(k)?
             .as_array()
-            .ok_or_else(|| err("invalid filter"))?
-            .iter()
+            .ok_or_else(|| err("invalid filter"))?;
+        if values.len() > 4096 {
+            return Err(err("spatial query filter limit exceeded"));
+        }
+        values.iter()
             .map(|x| {
                 x.as_str()
                     .map(str::to_owned)
                     .ok_or_else(|| err("invalid filter id"))
             })
-            .collect::<Result<Vec<_>>>()?)
+            .collect()
     };
     let legacy = list("legacy")?;
     let include = if parse("include")?.is_null() {
@@ -1882,33 +1888,36 @@ fn dec_query(lua: &Lua, j: &Json) -> Result<Value> {
         .map(|w| w.clone())
         .ok_or_else(|| err("spatial query params require a World"))?;
     let weak = Rc::downgrade(&context);
-    let all_ids = legacy
-        .iter()
-        .chain(include.iter().flatten())
-        .chain(exclude.iter().flatten())
-        .cloned()
-        .collect::<Vec<_>>();
-    validate_world_ids(&all_ids, &weak)?;
+    for ids in [Some(&legacy), include.as_ref(), exclude.as_ref()].into_iter().flatten() {
+        validate_world_ids(ids, &weak)?;
+    }
+    let boolean = |key: &str| parse(key)?.as_bool().ok_or_else(|| err(format!("invalid {key}")));
+    let number = |key: &str| parse(key)?.as_f64().filter(|n| n.is_finite())
+        .ok_or_else(|| err(format!("invalid {key}")));
+    let filter_type = parse("filter_type")?.as_i64().filter(|&v| matches!(v, 0 | 1))
+        .ok_or_else(|| err("invalid FilterType"))?;
+    let margin = number("margin")?;
+    let size_gradient = number("size_gradient")?;
+    if margin < 0. { return Err(err("invalid Margin")); }
+    if size_gradient < -1. { return Err(err("invalid SizeGradient")); }
     let p = QueryParams {
         world: weak,
-        filter_type: parse("filter_type")?.as_i64().unwrap_or(0) as i32,
+        filter_type: filter_type as i32,
         legacy: legacy.into(),
         include: include.map(Into::into),
         exclude: exclude.map(Into::into),
-        respect: parse("respect_can_collide")?.as_bool().unwrap_or(false),
-        brute: parse("brute_force")?.as_bool().unwrap_or(false),
-        group: parse("collision_group")?
-            .as_str()
-            .unwrap_or("Default")
-            .into(),
-        ignore_water: parse("ignore_water")?.as_bool().unwrap_or(false),
-        margin: parse("margin")?.as_f64().unwrap_or(0.),
-        size_gradient: parse("size_gradient")?.as_f64().unwrap_or(0.),
+        respect: boolean("respect_can_collide")?,
+        brute: boolean("brute_force")?,
+        group: checked_group_name(parse("collision_group")?.as_str()
+            .ok_or_else(|| err("invalid CollisionGroup name"))?)?,
+        ignore_water: boolean("ignore_water")?,
+        margin,
+        size_gradient,
         max_parts: parse("max_parts")?
             .as_i64()
-            .unwrap_or(0)
+            .ok_or_else(|| err("invalid MaxParts"))?
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-        tolerance: parse("tolerance")?.as_f64().unwrap_or(0.),
+        tolerance: number("tolerance")?.clamp(0., 0.05),
     };
     if j.get("$overlap_params").is_some() {
         Ok(Value::UserData(lua.create_userdata(OverlapParamsValue(p))?))
