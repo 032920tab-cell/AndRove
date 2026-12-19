@@ -3215,6 +3215,7 @@ fn rail_turnaround_hits_a_body_falling_into_the_sweep() {
 fn nearby_rail_turnarounds_preserve_unrelated_freefall_clock() {
     run(r#"
         workspace.Gravity=144
+        workspace.Terrain:FillBlock(CFrame.new(200,50,0),v(16,16,16),Enum.Material.Water)
         p.Anchored=true
         local q,b=body(0)
         q.Size,q.CanCollide=Vector3.one*.25,true
@@ -3230,11 +3231,19 @@ fn nearby_rail_turnarounds_preserve_unrelated_freefall_clock() {
             local free=body(100)
             free.CanCollide=true
             free.AssemblyLinearVelocity=v(6,3,0)
+            local buoy=body(200)
+            buoy.CustomPhysicalProperties=PhysicalProperties.new(.5,0,0)
+            local neutral=body(204)
             workspace:StepPhysics(1/hz)
             local steps=60/hz
             local drop=144*steps*(steps+1)/(2*60*60)
             near(free.Position,v(100+6/hz,50+3/hz-drop,0),"unrelated fall "..hz)
             near(free.AssemblyLinearVelocity,v(6,3-144/hz,0),"gravity speed")
+            assert(buoy.AssemblyLinearVelocity.Y>0,"lost buoyancy")
+            near(neutral.Position,v(204,50,0),"neutral buoyancy position")
+            near(neutral.AssemblyLinearVelocity,Vector3.zero,"neutral buoyancy speed")
+            neutral:Destroy()
+            buoy:Destroy()
             free:Destroy()
         end
     "#)

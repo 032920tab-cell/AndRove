@@ -738,6 +738,14 @@ impl<'a> Water<'a> {
         *bits |= 1 << (index % 64);
     }
 
+    pub(super) fn may_wet(&self, ctx: &world::WorldRef, area: Aabb3) -> bool {
+        // Don't turn a long flight into a large voxel query. Fall back
+        // to ordinary per-step forces for large swept volumes.
+        let span = sub3(area.max,area.min);
+        span.iter().any(|&d| d > 32.) ||
+            water::sample(ctx,self.terrain,area.min,area.max,false).fraction > 0.
+    }
+
     pub(super) fn depth(&self, ctx: &world::WorldRef, pos: [f64; 3], half: [f64; 3]) -> f64 {
         let bounds = Aabb3::from_center_extents(pos, half);
         water::sample(ctx, self.terrain, bounds.min, bounds.max, false).fraction

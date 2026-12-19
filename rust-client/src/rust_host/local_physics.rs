@@ -5859,7 +5859,7 @@ fn run_simulation(
     // free bodies. Extra impact times subdivide their drift, not the
     // gravity kick. Bodies near a contact still need every force sample.
     let gravity_h = dt / gravity_steps as f64;
-    let extra_steps = substeps > gravity_steps && gravity != 0. && water.is_none() && atmosphere.is_none();
+    let extra_steps = substeps > gravity_steps && gravity != 0. && atmosphere.is_none();
     if extra_steps {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
         for i in 0..assemblies.len() {
@@ -5867,12 +5867,16 @@ fn run_simulation(
             if body.joint_count != 0 || !body.movers.is_empty() || body.controller_driven
                 || body.humanoid_id.is_some() || body.walk.is_some() || body.grounded
                 || body.humanoid_flying || body.split_gravity { continue; }
-            if body.can_collide || (body.can_touch && sensors.is_some()) {
+            let check_contacts = body.can_collide || (body.can_touch && sensors.is_some());
+            if check_contacts || water.is_some() {
                 let extent = len3(body.collision_half()) + len3(sub3(body.center(),body.pos));
                 let area = Aabb3::from_center_extents(body.center(),[extent;3])
                     .swept(scale3(body.lin_vel,dt)).swept([0.,-gravity*dt*dt,0.]);
-                if rod::sweep_candidate(body,&assemblies,[Some(i),None],colliders,sensors,dt,gravity,
+                if check_contacts && rod::sweep_candidate(body,&assemblies,[Some(i),None],colliders,sensors,dt,gravity,
                     area, |bounds| area.overlaps(bounds,TOUCH_MARGIN)) { continue; }
+                // Buoyancy needs every gravity kick, including for a
+                // noncolliding body entering the water mid-frame.
+                if water.as_ref().is_some_and(|w| w.may_wet(ctx,area)) { continue; }
             }
             assemblies[i].regular_fall = true;
         }
