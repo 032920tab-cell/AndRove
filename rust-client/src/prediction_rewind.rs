@@ -343,6 +343,8 @@ pub(super) struct Rewind {
     // map per tick. Collider indices are valid only within one scene.
     supports: VecDeque<(u32, Option<super::SupportSample>)>,
     transfers: VecDeque<(u32, super::SupportSample)>,
+    // Sparse impulses survive scene replacement without retaining colliders.
+    takeoffs: VecDeque<(u32, [f64;3])>,
     support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
@@ -544,6 +546,7 @@ impl Rewind {
         self.controllers.clear();
         self.supports.clear();
         self.transfers.clear();
+        self.takeoffs.clear();
         self.support_scene = Default::default();
     }
 
@@ -594,6 +597,9 @@ impl Rewind {
             while self.transfers.front().is_some_and(|row| ahead(oldest,row.0) >= 0) {
                 self.transfers.pop_front();
             }
+            while self.takeoffs.front().is_some_and(|row| ahead(oldest,row.0) >= 0) {
+                self.takeoffs.pop_front();
+            }
             while self.movers.len() > 1 && ahead(oldest, self.movers[1].0) >= 0 {
                 self.movers.pop_front();
             }
@@ -629,6 +635,7 @@ impl Rewind {
         let hint = if self.mapped_floor { None } else { self.floor };
         simulator.sampled_support = None;
         simulator.sampled_transfer = None;
+        simulator.sampled_takeoff = None;
         let jumped = if let Some(RecordedInput { step: at, launch: Some(sample), .. }) = entry {
             // Unlike movement, the seat release is a one-step event.
             let release = *at == step && simulator.motion.allows_state(crate::humanoid_motion::JUMPING);
@@ -646,6 +653,9 @@ impl Rewind {
         };
         if jumped {
             self.consumed_jump = entry.map(|e| e.tick);
+            if let Some(speed) = simulator.sampled_takeoff {
+                self.takeoffs.push_back((step,speed));
+            }
         }
         self.apply_block(simulator, &input);
         if self.support_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces) {
@@ -998,6 +1008,7 @@ impl Rewind {
         // A removed deck may have supported several steps after the
         // correction. Limit its substitute to the recorded level run.
         let mut deck_end = None;
+        let mut deck_jump = None;
         if grounded && !confirmed_teleport && error <= SMOOTH_LIMIT
             && self.history[index].real_support
             && (pose.center[1] - self.history[index].body.center[1]).abs() < FLOOR_SNAP
@@ -1006,10 +1017,12 @@ impl Rewind {
             let end = self.history.iter().enumerate().skip(index + 1).find(|(_,p)|
                 !p.real_support || !p.body.grounded || (p.body.center[1]-height).abs() > 1e-5);
             if let Some((i, next)) = end {
-                if !next.body.grounded && next.motion_state == crate::humanoid_motion::FREEFALL
+                let jump = self.takeoffs.iter().rev().find(|row| row.0 == next.step).copied();
+                if !next.body.grounded && (next.motion_state == crate::humanoid_motion::FREEFALL || jump.is_some())
                     && !Self::has_support(simulator, pose.center, pose.center[1]-simulator.state.half_size[1])
                 {
                     deck_end = Some(i);
+                    deck_jump = jump;
                 }
             }
         }
@@ -1139,6 +1152,9 @@ impl Rewind {
             controller_change = self.controllers.len();
         } else {
             self.history.truncate(index);
+            while self.takeoffs.back().is_some_and(|row| ahead(row.0, step_at) > 0) {
+                self.takeoffs.pop_back();
+            }
         }
         self.push_history(self.snapshot(step_at, simulator));
         let live = current_mover(simulator);
@@ -1206,13 +1222,15 @@ impl Rewind {
                 support = changes.pop_front().unwrap().1;
             }
             simulator.replay_support = support;
-            let deck_velocity = deck.get(step.wrapping_sub(step_at).wrapping_sub(1) as usize);
-            if let Some(&[x,z]) = deck_velocity {
+            let deck_velocity = deck_jump.filter(|row| row.0 == step).map(|row| row.1)
+                .or_else(|| deck.get(step.wrapping_sub(step_at).wrapping_sub(1) as usize)
+                    .map(|&[x,z]| [f64::from(x),0.,f64::from(z)]));
+            if let Some(linear) = deck_velocity {
                 self.floor = Some((pose.center[1]-simulator.state.half_size[1], [pose.center[0],pose.center[2]]));
                 simulator.replay_support = Some(super::SupportSample {
                     collider: u32::MAX,
                     motion: Some(super::SurfaceMotion {
-                        linear: [f64::from(x),0.,f64::from(z)], spin:[0.;3], center:[0.;3],
+                        linear, spin:[0.;3], center:[0.;3],
                     }),
                 });
             }

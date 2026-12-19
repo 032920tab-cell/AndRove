@@ -469,6 +469,7 @@ pub struct LivePhysicsSimulator {
     sampled_support: Option<SupportSample>,
     replay_support: Option<SupportSample>,
     sampled_transfer: Option<SupportSample>,
+    sampled_takeoff: Option<[f64;3]>,
     replay_transfer: Option<SupportSample>,
     // Horizontal floor velocity at the end of the last simulated step.
     // The live motion map and character dimensions may already be newer.
@@ -569,6 +570,7 @@ impl LivePhysicsSimulator {
             sampled_support: None,
             replay_support: None,
             sampled_transfer: None,
+            sampled_takeoff: None,
             replay_transfer: None,
             running_base: [0.; 2],
             exit_base: [0.; 2],
@@ -1223,6 +1225,9 @@ impl LivePhysicsSimulator {
                         || prediction_rewind::Rewind::matches_floor(jump_floor, self.state.center, foot)
                     {
                         let [x, y, z] = self.takeoff_velocity(support);
+                        if support.is_some() || self.replay_support.is_some_and(|s| s.collider == u32::MAX) {
+                            self.sampled_takeoff = Some([x,y,z]);
+                        }
                         self.launch_drift = [x, z];
                         self.motion.jump(speed + y);
                         jumped = true;
@@ -1327,12 +1332,16 @@ impl LivePhysicsSimulator {
     }
 
     // Sample the actual contact, not a cached index that may refer to a
-    // different collider after streaming. Hinted floors have no velocity.
+    // different collider after streaming. Only a recorded takeoff can
+    // supply motion for a missing floor during prediction replay.
     fn takeoff_velocity(&mut self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
         if self.free_motion || !self.vertical_free() || self.velocity_pending
             || !matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED | humanoid_motion::FREEFALL)
         { return [0.; 3]; }
-        let Some(floor) = support else { return [0.; 3] };
+        let Some(floor) = support else {
+            return self.replay_support.filter(|s| s.collider == u32::MAX)
+                .and_then(|s| s.motion).map_or([0.;3], |m| m.linear);
+        };
         let contact = SupportSample::resolve(floor.collider, &self.floor_motion, self.replay_support);
         self.sampled_support = Some(contact);
         let Some(motion) = contact.motion else { return [0.; 3] };
@@ -8655,6 +8664,32 @@ mod tests {
             sim.step_once([0.; 3], None, None).unwrap();
             assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [12., 3.]);
         }
+    }
+
+    #[test]
+    fn replay_jump_from_removed_belt_keeps_takeoff_speed_change() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+        let pose = server_pose(102,[0.,0.5,1.],0.);
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[12.,3.,-7.], spin:[0.;3], center:[0.;3],
+        })]));
+        rewind.record_input(1,103,StepInput { direction:[0.;3], jump:Some(50.) });
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,110,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        assert_eq!(expected.velocity[0],12.);
+        rewind.advance(&mut sim,110,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert_eq!(sim.state.center[..2],expected.center[..2]);
+        assert!((sim.state.center[2]-expected.center[2]-1.).abs()<1e-6);
     }
 
     #[test]
