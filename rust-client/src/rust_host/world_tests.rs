@@ -1275,6 +1275,44 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn actor_snapshot_solver_motion_stays_silent_but_script_motion_notifies() -> mlua::Result<()> {
+    let root = fixture();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&actor)?;
+    let sync = || -> mlua::Result<()> {
+        super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&[])?;
+        let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        Ok(())
+    };
+    sync()?;
+    lua.load(r#"
+        events = {}
+        workspace.Part.Changed:Connect(function(key) table.insert(events,key) end)
+        workspace.Part:GetPropertyChangedSignal("Position"):Connect(function() table.insert(events,"moved") end)
+    "#).exec()?;
+    let motion = |x, authored| {
+        let mut world = root.borrow_mut();
+        let data = world.nodes.pose_data_mut("p").unwrap();
+        data.local_overrides.write_frame([x,0.,0.],[1.,0.,0.,0.,1.,0.,0.,0.,1.]);
+        data.local_overrides.write_vector("AssemblyLinearVelocity",[x,0.,0.]);
+        if authored { data.local_revision += 1; }
+    };
+    motion(1., false);
+    sync()?;
+    lua.load("assert(workspace.Part.Position.X==1 and #events==0,table.concat(events,','))").exec()?;
+    motion(2., true);
+    sync()?;
+    lua.load("assert(table.find(events,'CFrame') and table.find(events,'moved'),table.concat(events,',')); events={}").exec()?;
+    motion(3., false);
+    sync()?;
+    lua.load("assert(workspace.Part.Position.X==3 and #events==0,table.concat(events,','))").exec()
+}
+
+#[test]
 fn actor_snapshot_properties_publish_final_values_and_skip_unchanged_keys() -> mlua::Result<()> {
     let root = fixture();
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[

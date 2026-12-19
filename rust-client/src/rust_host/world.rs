@@ -3356,6 +3356,17 @@ fn root_owned_overlay_key(node: &Node, key: &str) -> bool {
             && matches!(key, "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence")
 }
 
+// Equal revisions can still have different solver poses. Do not lay the
+// previous step's motion over a fresh root frame on a snapshot-only sync.
+fn inherited_motion(root: &Node, actor: &Node, key: &str) -> bool {
+    root.local_revision == actor.local_revision
+        && matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation"
+            | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity")
+        && root.local_overrides.packed_frame().is_some()
+        && root.local_overrides.packed_vector("AssemblyLinearVelocity").is_some()
+        && class_is_a(&root.class_name, "BasePart")
+}
+
 /// Whether `apply_actor_overlay(root_node, actor_node)` would leave root's record
 /// as it is: the Actor holds no write of its own, only root's overrides (the
 /// record it got from root before root replaced it, or its own write after root
@@ -3363,7 +3374,8 @@ fn root_owned_overlay_key(node: &Node, key: &str) -> bool {
 fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
     root_node.local_revision == actor_node.local_revision
         && actor_node.local_overrides.iter().all(|(key, value)| {
-            root_owned_overlay_key(root_node, key) || root_node.local_overrides.get(key) == Some(value)
+            root_owned_overlay_key(root_node, key) || inherited_motion(root_node, actor_node, key)
+                || root_node.local_overrides.get(key) == Some(value)
         })
         && (!actor_node.local_overrides.contains_key("Name") || root_node.name == actor_node.name)
         && (!actor_node.local_overrides.contains_key("Parent") || root_node.parent == actor_node.parent)
@@ -3372,7 +3384,7 @@ fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
 /// Lay an Actor's overlay onto root's copy of the instance.
 fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
     for (key, value) in actor_node.local_overrides.iter() {
-        if root_owned_overlay_key(node, key) {
+        if root_owned_overlay_key(node, key) || inherited_motion(node, actor_node, key) {
             continue;
         }
         node.local_overrides.insert_ref(key, value);
@@ -3776,7 +3788,7 @@ pub fn sync_actor_fork_with_lua(
                 lua, actor_world, &actor, &root, &listened,
             );
             property_snapshot = Some(super::property_events::Snapshot::capture(
-                lua, actor_world, &actor, &root, &listened,
+                lua, actor_world, &actor, &root, &listened, previous.map(|state| state.root_cursor),
             ));
             if watches_tags {
                 let cursors = previous.filter(|state|
