@@ -6,6 +6,73 @@ use super::{add3, box_cut::cross, dot3, scale3, sub3, OwnedPool, PoolBranch, Poo
 type Face = [Vector; 3];
 
 impl PoolMesh {
+    // A corner cannot be represented by one half-space. Keep the original
+    // closed shore and remove only shared surfaces with the nearby tiles.
+    // Bound work per step and never rebuild the scene's spatial index.
+    pub(super) fn corner_tiles(
+        &self,
+        center: Vector,
+        ext: Vector,
+        tiles: &[super::box_cut::Slab],
+    ) -> Option<Self> {
+        if self.faces.len() > 512 || tiles.len() > 30 {
+            return None;
+        }
+        let padding = scale3(ext, 1.25);
+        let mut budget = 65536usize;
+        let mut result: Option<Self> = None;
+        let mut spare = Vec::new();
+        let mut tile = Self {
+            low: [0.; 3],
+            high: [0.; 3],
+            faces: Vec::with_capacity(12),
+            winding: self.winding,
+            index: Vec::new(),
+            drained: Vec::new(),
+        };
+        for &(a, b, _) in tiles {
+            tile.low = std::array::from_fn(|i| a[i].max(center[i] - padding[i]));
+            tile.high = std::array::from_fn(|i| b[i].min(center[i] + padding[i]));
+            tile.faces.clear();
+            let points: [Vector; 8] = std::array::from_fn(|j| {
+                std::array::from_fn(|i| {
+                    if j & (1 << i) == 0 {
+                        tile.low[i]
+                    } else {
+                        tile.high[i]
+                    }
+                })
+            });
+            for [a, b, c, d] in super::box_cut::Bounds::BOX_FACES {
+                let (b, d) = if self.winding > 0. { (b, d) } else { (d, b) };
+                tile.faces.push([points[a], points[b], points[c]]);
+                tile.faces.push([points[a], points[c], points[d]]);
+            }
+            let old = result.as_ref().unwrap_or(self);
+            spare.clear();
+            exterior(old, &tile, true, &mut spare, &mut budget)?;
+            exterior(&tile, old, false, &mut spare, &mut budget)?;
+            if spare.is_empty() || spare.len() > 512 {
+                return None;
+            }
+            let low = std::array::from_fn(|i| old.low[i].min(tile.low[i]));
+            let high = std::array::from_fn(|i| old.high[i].max(tile.high[i]));
+            let next = Self {
+                low,
+                high,
+                faces: spare,
+                winding: self.winding,
+                index: Vec::new(),
+                drained: Vec::new(),
+            };
+            spare = result
+                .replace(next)
+                .map(|prev| prev.faces)
+                .unwrap_or_default();
+        }
+        result
+    }
+
     // Build a local integration surface, not a query index. The shore and
     // each disjoint dry tile have opposite caps, so shared flux cancels.
     pub(super) fn with_tiles(
@@ -328,6 +395,53 @@ mod tests {
             }
         }
         PoolMesh::from_shell(&FixedGeometry::test_triangles(points, faces)).unwrap()
+    }
+
+    #[test]
+    fn mixed_shore_corner_preserves_dry_quadrants_and_spin() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let around_z = [s, -s, 0., s, s, 0., 0., 0., 1.];
+        let along_z = [0., 0., -1., 0., 1., 0., 1., 0., 0.];
+        for reverse in [false, true] {
+            let mut pool = OwnedPool::default();
+            pool.add_shell(ramp(0., reverse)).unwrap();
+            pool.add_grid(vec![([0., 0., -4.], [2., 4., 4.])]);
+            // The tile fills the left half. The ramp fills only the
+            // positive-Z half of the remaining region below y=x.
+            for (shape, r, size, expected) in [
+                (0, around_z, [2.; 3], 11. / 16.),
+                (2, along_z, [2.; 3], 11. / 16.),
+                (1, around_z, [1., 2., 2.], 23. / 32.),
+            ] {
+                let wet = pool
+                    .owned(
+                        &Default::default(),
+                        shape,
+                        [2., 2., 0.],
+                        &r,
+                        size,
+                        None,
+                        Some([0., 0., 1.]),
+                    )
+                    .unwrap();
+                assert!((wet.fraction - expected).abs() < 1e-7, "{shape}: {wet:?}");
+                if shape == 1 {
+                    // In box coordinates (u,v) the left tile covers v>u
+                    // at both depths; the ramp adds v<min(0,u) at z>0.
+                    // Their combined first moments are (-1/8,7/16,7/16)
+                    // for volume 23/8. The long axis tilts up to the left.
+                    let expected = [2. - 9. * s / 46., 2. + 5. * s / 46., 7. / 46.];
+                    assert!(length(sub3(wet.center, expected)) < 1e-9, "{wet:?}");
+                } else {
+                    assert!(
+                        wet.center[0] < 2. && wet.center[1] < 2. && wet.center[2] > 0.,
+                        "{shape}: {wet:?}"
+                    );
+                }
+                assert!(wet.spin_load.is_some_and(|v| v[2] > 0.), "{shape}: {wet:?}");
+                assert!(wet.gradient > 0., "{shape}: {wet:?}");
+            }
+        }
     }
 
     #[test]

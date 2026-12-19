@@ -568,7 +568,8 @@ impl PoolMesh {
                 Boundary::Uniform(false)=>return OwnedPool::integrate(shape,center,axes,half,mesh,omega,
                     |add|for &(a,b,s) in &tiles { add(a,b,s); }),
                 Boundary::Plane(n,d)=>combined=Self::with_tiles(center,ext,n,d,&tiles),
-                _=>{}
+                Boundary::Multiple=>combined=self.corner_tiles(center,ext,&tiles),
+                Boundary::Uniform(true)=>unreachable!(),
             }
         }
         if let Some(pool)=combined.as_ref().or_else(||tiles.is_empty().then_some(self)) {
@@ -588,8 +589,8 @@ impl PoolMesh {
                 if let Some(wet)=body.in_shell(pool,omega) { return Some(wet); }
             }
         }
-        // Multiple intersecting boundaries use the same box integral as
-        // local shell sampling. Fully immersed primitives retain their
+        // Over-budget boundaries use the same box integral as local
+        // shell sampling. Fully immersed primitives retain their
         // own center of mass and inertia, including tilted wedges.
         for (lower,upper,_) in tiles {
             let start=std::array::from_fn(|i|lo[i].max(lower[i]));
