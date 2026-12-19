@@ -2068,6 +2068,29 @@ fn ledge_drop_cannot_cross_a_low_exclusion_at_takeoff() {
 }
 
 #[test]
+fn climb_checks_thin_exclusions_at_approach_lip_and_landing() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local truss=Instance.new("TrussPart",workspace)
+        truss.Anchored,truss.Size,truss.Position=true,Vector3.new(2,16,2),Vector3.new(3,8,0)
+        zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide=true,false
+        zone.Size=Vector3.new(.1,.05,8)
+        local modifier=Instance.new("NavigationModifier",zone)
+        modifier.Mode=Enum.NavigationModifierMode.Excluded
+        modifier.ClearanceScale=.1
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    params.can_climb = true;
+    for (x,y,allowed) in [(3.,15.,true),(0.,0.025,false),(3.,16.025,false),
+                          (6.,16.025,false),(6.,17.,false),(6.,22.,true)] {
+        lua.load(format!("zone.Position=Vector3.new({x},{y},0)")).exec().unwrap();
+        let nav = NavWorld::build(&ctx, &params, Bounds { low: [-8.;3], high: [24.;3] }).unwrap();
+        assert_eq!(check_climb_step(&nav,&params,[0.;3],[6.,16.,0.]),allowed,"zone at {x}, {y}");
+    }
+}
+
+#[test]
 fn jump_exclusions_apply_at_both_feet_but_allow_clear_flight() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -3655,15 +3678,17 @@ fn check_climb_step(
         && !nav.rung_ladder_reaches(p1,p2,params.radius) { return false; }
     // Sweep up the approach column, then across the lip to the landing.
     let head = p2[1] + params.height - 0.02;
-    if !nav.cylinder_air_clear(p1[0], p1[2], params.radius, p1[1]+0.08, head) {
+    if !nav.cylinder_clear(p1[0], p1[2], params.radius, p1[1]+0.08, head, p1[1]-0.05) {
         return false;
     }
     let stride = probe_stride(nav, params.radius, params.radius.clamp(0.25, 1.), p1, p2);
     let steps = (dist_xz / stride).ceil() as usize;
-    (1..steps).all(|i| {
+    // Include the dismount: a narrow exclusion can start past the last
+    // interior sample, including on an otherwise clear platform.
+    (1..=steps).all(|i| {
         let t = i as f64 / steps as f64;
-        nav.cylinder_air_clear(p1[0]+(p2[0]-p1[0])*t, p1[2]+(p2[2]-p1[2])*t,
-            params.radius, p2[1]+0.08, head)
+        nav.cylinder_clear(p1[0]+(p2[0]-p1[0])*t, p1[2]+(p2[2]-p1[2])*t,
+            params.radius, p2[1]+0.08, head, p2[1]-0.05)
     })
 }
 
