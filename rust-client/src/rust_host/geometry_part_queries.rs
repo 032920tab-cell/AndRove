@@ -2276,7 +2276,9 @@ impl FixedGeometry {
         }
         let start = add3(origin,scale3(direction,near));
         let end = add3(origin,scale3(direction,far));
-        // Only distance matters, so equal-distance ties need no sorting.
+        // Ordinary meshes can stop at the first obstruction. Welded
+        // faces need all crossings to cancel internal boundaries.
+        let mut crossings = Vec::new();
         let mut best = None;
         let segment = Bounds {
             low: std::array::from_fn(|i| start[i].min(end[i])),
@@ -2286,10 +2288,19 @@ impl FixedGeometry {
             segment, CONTACT_EPS, mesh.faces.len(), work)? {
             charge(work,1)?;
             let [a,b,c] = mesh.faces[id].map(|i|mesh.vertices[i]);
-            if let Some((t, _)) = ray_triangle(origin,direction,a,b,c,best.unwrap_or(limit)) {
+            if mesh.welded_shell {
+                if let Some((t,_)) = triangle_hit::<true>(origin,direction,a,b,c,limit) {
+                    crossings.push(t);
+                }
+            } else if let Some((t, _)) = ray_triangle(origin,direction,a,b,c,best.unwrap_or(limit)) {
                 if any_hit { return Ok(Some(t)); }
                 best = Some(t);
             }
+        }
+        if mesh.welded_shell {
+            crossings.sort_unstable_by(f64::total_cmp);
+            retain_mesh_crossings(&mut crossings, |t| t);
+            return Ok(crossings.first().copied());
         }
         Ok(best)
     }
@@ -2298,15 +2309,8 @@ impl FixedGeometry {
         limit: f64, work: &mut usize) -> mlua::Result<Option<f64>> {
         if limit <= 0. { return Ok(None); }
         if let Geometry::Mesh(mesh) = &self.0.geometry {
-            charge(work, mesh.faces.len())?;
-            let mut best = None;
-            for &[a,b,c] in mesh.faces.iter() {
-                if let Some((t,_)) = ray_triangle(origin, direction, mesh.vertices[a],
-                    mesh.vertices[b], mesh.vertices[c], best.unwrap_or(limit)) {
-                    best = Some(t);
-                }
-            }
-            return Ok(best);
+            return Self::camera_faces(mesh,self.0.bounds,&PieceIndex::default(),
+                origin,direction,limit,false,work);
         }
         let point = Body::primitive(CFrameValue::new(origin,IDENTITY_ROT),[0.;3],0);
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };

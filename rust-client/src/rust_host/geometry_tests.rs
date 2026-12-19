@@ -4492,10 +4492,19 @@ fn shared_mesh_faces_do_not_split_solid_interiors() -> mlua::Result<()> {
             assert(mesh:GetClosestPointOnSurface(probe.Position)==probe.Position,"projected onto seam")
         end
         probe:Destroy()
+        local cam=Instance.new("Camera",workspace)
         for _,dir in {-1,1} do
             for _,y in {0,.7} do
                 local origin=v(4-dir,y,0)
                 local delta=v(dir*24,0,0)
+                local across=v(4+dir,y,0)
+                cam.CFrame,cam.Focus=CFrame.new(origin),CFrame.new(across)
+                assert(#cam:GetPartsObscuringTarget({across},{})==0,"camera saw seam")
+                assert(cam:GetLargestCutoffDistance({})==0,"camera cutoff at seam")
+                local outside=v(4+dir*12,y,0)
+                assert(cam:GetPartsObscuringTarget({across,outside},{})[1]==mesh,"missing exit")
+                cam.CFrame,cam.Focus=CFrame.new(outside),CFrame.new(origin)
+                assert(math.abs(cam:GetLargestCutoffDistance({})-4)<.001,"wrong exit distance")
                 assert(not workspace:Raycast(origin,delta),"internal seam")
                 assert(not workspace:Spherecast(origin,.2,delta),"interior sweep")
                 local entry=workspace:Raycast(v(4-dir*12,y,0),delta)

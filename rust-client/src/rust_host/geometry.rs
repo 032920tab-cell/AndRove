@@ -560,6 +560,24 @@ fn ray_mesh(
     })
 }
 
+// Two touching solids contribute an exit and an entry at the same
+// distance. Neither is a boundary of the combined volume.
+fn retain_mesh_crossings<T: Copy>(hits: &mut Vec<T>, distance: impl Fn(T) -> f64) {
+    let mut kept = 0;
+    let mut i = 0;
+    while i < hits.len() {
+        let start = i;
+        let t = distance(hits[i]);
+        i += 1;
+        while i < hits.len() && (distance(hits[i])-t).abs() <= 1e-9*t.abs().max(1.) { i += 1; }
+        if (i-start)%2 == 1 {
+            hits[kept] = hits[start];
+            kept += 1;
+        }
+    }
+    hits.truncate(kept);
+}
+
 fn ray_mesh_points(
     points: &[[f64; 3]], triangles: &[Json], o: [f64; 3], d: [f64; 3],
     limit: f64, front_faces_only: bool, blocked_origin: Option<&mut bool>, work: &mut usize,
@@ -616,21 +634,7 @@ fn ray_mesh_points(
     }
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
     if welded {
-        // Two touching solids contribute an exit and an entry at the
-        // same distance. Neither is a boundary of the combined volume.
-        let mut kept = 0;
-        let mut i = 0;
-        while i < hits.len() {
-            let start = i;
-            let t = hits[i].0;
-            i += 1;
-            while i < hits.len() && (hits[i].0-t).abs() <= 1e-9*t.abs().max(1.) { i += 1; }
-            if (i-start)%2 == 1 {
-                hits[kept] = hits[start];
-                kept += 1;
-            }
-        }
-        hits.truncate(kept);
+        retain_mesh_crossings(&mut hits, |h| h.0);
         if hits.is_empty() { return Ok(None); }
     } else {
         hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9 * a.0.abs().max(b.0.abs()).max(1.));
