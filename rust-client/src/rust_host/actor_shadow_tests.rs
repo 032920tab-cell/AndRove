@@ -273,7 +273,45 @@ fn worker_pivot_inputs_replay_in_order_and_reject_deleted_primary_targets() {
     }
     let mut status = json!({"actor_id":"worker","mutations":journal});
     strip_internal_fields(&mut status);
-    assert!(status["mutations"].as_array().unwrap().iter().all(|row| row.get("_base_pose_input").is_none()));
+    assert!(status["mutations"].as_array().unwrap().iter().all(|row| row.get("_base_physics_input").is_none()));
+}
+
+#[test]
+fn replicated_physics_changes_preempt_worker_toggles_without_blocking_unrelated_edits() {
+    for (key, initial, changed) in [
+        ("Anchored", json!(false), json!(true)),
+        ("CanCollide", json!(true), json!(false)),
+        ("CanTouch", json!(true), json!(false)),
+        ("CanQuery", json!(true), json!(false)),
+        ("Massless", json!(false), json!(true)),
+        ("RootPriority", json!(0), json!(12)),
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        let receive = |seq: u64, value: &Json| {
+            root.borrow_mut().apply_delta(&json!({
+                "version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":"part","property":key,"value":value}
+                ]
+            }), None).unwrap();
+        };
+        receive(1, &initial);
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.load(format!(r#"
+            local p=workspace.Part
+            p.{key}={changed}
+            p.{key}={initial}
+            workspace:SetAttribute("Done",true)
+        "#)).exec().unwrap();
+        receive(2, &changed);
+        let journal = actor_journal(&actor);
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+        assert_eq!(report.applied, 1, "{key}: {report:?}");
+        assert_eq!(report.conflicts.len(), 2, "{key}");
+        for ctx in [&root, &actor] {
+            assert_eq!(world::get_property(ctx, "part", key).unwrap(), changed, "{key}");
+        }
+        lua.load("assert(workspace:GetAttribute('Done'))").exec().unwrap();
+    }
 }
 
 #[test]

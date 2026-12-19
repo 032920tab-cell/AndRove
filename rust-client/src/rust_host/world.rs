@@ -7772,8 +7772,12 @@ fn set_property_value_watched(
     if world.local_namespace.starts_with("local:actor:") {
         if key == "Parent" {
             mutation["_base_parent"] = json!(old_parent);
-        } else if matches!(key, "PivotOffset" | "PrimaryPart" | "Part0" | "Part1" | "Attachment0" | "Attachment1") {
-            mutation["_base_pose_input"] = json!(old_value);
+        } else if matches!(
+            key,
+            "PivotOffset" | "PrimaryPart" | "Part0" | "Part1" | "Attachment0" | "Attachment1"
+            | "Anchored" | "Massless" | "RootPriority" | "CanCollide" | "CanTouch" | "CanQuery"
+        ) {
+            mutation["_base_physics_input"] = json!(old_value);
         }
         mutation["_base_local_revision"] = json!(base_local_revision);
         mutation["_result_local_revision"] = json!(revision);
