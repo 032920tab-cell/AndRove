@@ -1837,6 +1837,44 @@ fn pathfinding_drops_do_not_insert_floating_waypoints() -> mlua::Result<()> {
 }
 
 #[test]
+fn navigation_generator_coverage_tracks_position_only_receipts() -> mlua::Result<()> {
+    let nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}),
+        json!({"id":"base","class_name":"Part","name":"Base","parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}},
+            "Size":{"$vector3":[1,1,1]},"CanCollide":false,"Anchored":true}}),
+        json!({"id":"g","class_name":"NavigationGenerator","name":"Region","parent":"base",
+            "properties":{"Enabled":true,"Radius":12,"CFrame":{"$cframe":{"position":[30,0,0]}}}}),
+    ];
+    for projected in [false,true] {
+        let (lua, _world, _sched) = navigation_snapshot(projected, nodes.clone());
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part",workspace)
+            floor.Anchored, floor.Size, floor.Position = true, Vector3.new(100,2,100), Vector3.new(0,-1,0)
+            local base, cfg = workspace.Base, Instance.new("NavigationMeshConfiguration")
+            base.Region:AddNavigationMeshConfiguration(cfg)
+            local opts = {AutoGenerateNavigation=false, NavigationMeshConfiguration=cfg}
+            local function check(center, outside)
+                assert((base.Region.WorldPosition-center).Magnitude < .001)
+                assert(nav:ProjectToNavMesh(center,opts) ~= nil,"uncovered center")
+                assert(nav:ProjectToNavMesh(outside,opts) == nil,"stale coverage")
+                local path = nav:FindPathAsync(center,center+Vector3.new(5,0,0),opts)
+                assert(path.status.Name == "Success")
+            end
+            local x, z = Vector3.new(30,0,0), Vector3.new(0,0,-30)
+            check(x,z)
+            base.CFrame = CFrame.Angles(0,math.pi/2,0)
+            check(z,x)
+            base.Region.Enabled = false
+            assert(nav:ProjectToNavMesh(z,opts) == nil)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn pathfinding_reads_received_links_and_local_edits_without_expanding_the_map() -> mlua::Result<()> {
     let part = |id: &str, x: i32| json!({
         "id":id,"name":id,"class_name":"Part","parent":"ws",

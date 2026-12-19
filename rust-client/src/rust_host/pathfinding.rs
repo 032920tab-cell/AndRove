@@ -4642,7 +4642,10 @@ impl GeneratorRegion {
             prop("Radius")?.as_f64()?
         };
         if radius <= 0. { return None; }
-        Some(Self { center: super::movement::spatial_frame(ctx, generator)?.position, radius })
+        // Spherical coverage needs only the generator's world position.
+        // Its parent still rotates the offset while the local rotation streams in.
+        let center = super::movement::attachment_world_position(ctx, generator).ok()?;
+        Some(Self { center, radius })
     }
 }
 
