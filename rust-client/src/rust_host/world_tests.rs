@@ -5763,6 +5763,43 @@ fn terrain_is_always_anchored_as_on_roblox() {
 }
 
 #[test]
+fn actor_snapshot_does_not_restore_solver_fields_after_server_takeover() -> mlua::Result<()> {
+    for full in [false, true] {
+        for local_edit in [false, true] {
+            let root = fixture();
+            super::frame_phases::local_physics::publish_test_motion(&root, "p", 5.)?;
+            let mut actor = root.borrow().fork_for_actor("worker");
+            actor.sync_actor_fork(&root.borrow());
+            if local_edit {
+                let data = actor.nodes.data_mut("p").unwrap();
+                data.local_overrides.insert("Transparency".into(), json!(0.25));
+                data.local_revision += 1;
+            }
+            root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+                {"kind":"set","sequence":4,"id":"p","fields":{"ReplicationPV":{"$cframe":{
+                    "position":[42.0,5.0,54.0],"rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.],
+                    "decoded_velocities":[[7.,0.,0.],[0.,2.,0.]]}}}}
+            ]}), None).unwrap();
+            if full { actor.sync_actor_fork_full(&root.borrow()); }
+            else { actor.sync_actor_fork(&root.borrow()); }
+            let fields = &actor.nodes.get("p").unwrap().local_overrides;
+            for key in ["CFrame","AssemblyLinearVelocity","AssemblyAngularVelocity"] {
+                assert!(!fields.contains_key(key), "stale {key}: full={full} local={local_edit}");
+            }
+            assert_eq!(fields.contains_key("Transparency"), local_edit);
+            let frame = super::world::get_property_from_world(&actor,"p","CFrame")?;
+            assert_eq!(frame["$cframe"]["position"][0], 42.);
+            for (key, axis, value) in [("Position",0,42.),("AssemblyLinearVelocity",0,7.),
+                ("Velocity",0,7.),("AssemblyAngularVelocity",1,2.),("RotVelocity",1,2.)] {
+                let v = super::world::get_property_from_world(&actor,"p",key)?;
+                assert_eq!(v["$vector3"][axis], value, "{key}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_received_replication_pv_supersedes_a_local_pose_and_velocity() {
     // A server NPC moves by instance state replication (ReplicationPV). A local
     // pose written in between (in-VM physics stepping the part) must not hide

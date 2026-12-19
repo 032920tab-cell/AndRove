@@ -2477,6 +2477,11 @@ impl World {
                             node.revisions.insert(key.clone(), action_sequence);
                         }
                     }
+                    if projected.is_none() && !keeps_local_pose {
+                        if let Some(pv) = fields.get("ReplicationPV") {
+                            apply_received_motion(node, pv, action_sequence)?;
+                        }
+                    }
                     if let Some(snapshot) = a.get("attribute_snapshot") {
                         let (attrs, known) = validate_attribute_snapshot(snapshot)?;
                         if !attrs.is_empty()
@@ -3356,13 +3361,13 @@ fn root_owned_overlay_key(node: &Node, key: &str) -> bool {
             && matches!(key, "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence")
 }
 
-// Equal revisions can still have different solver poses. Do not lay the
-// previous step's motion over a fresh root frame on a snapshot-only sync.
+// Solver observations are not Actor edits. Root may have replaced them
+// with received motion, leaving no local frame or velocity at all.
 fn inherited_motion(root: &Node, actor: &Node, key: &str) -> bool {
-    root.local_revision == actor.local_revision
-        && matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation"
+    matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation"
             | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity")
-        && root.local_overrides.solver_field(key)
+        && (actor.local_overrides.solver_field(key)
+            || (root.local_revision == actor.local_revision && root.local_overrides.solver_field(key)))
 }
 
 /// Whether `apply_actor_overlay(root_node, actor_node)` would leave root's record
@@ -3371,9 +3376,9 @@ fn inherited_motion(root: &Node, actor: &Node, key: &str) -> bool {
 /// committed it). Then the Actor keeps sharing root's record.
 fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
     root_node.local_revision == actor_node.local_revision
-        && actor_node.local_overrides.iter().all(|(key, value)| {
+        && actor_node.local_overrides.keys().all(|key| {
             root_owned_overlay_key(root_node, key) || inherited_motion(root_node, actor_node, key)
-                || root_node.local_overrides.get(key) == Some(value)
+                || root_node.local_overrides.get(key) == actor_node.local_overrides.get(key)
         })
         && (!actor_node.local_overrides.contains_key("Name") || root_node.name == actor_node.name)
         && (!actor_node.local_overrides.contains_key("Parent") || root_node.parent == actor_node.parent)
@@ -3381,11 +3386,11 @@ fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
 
 /// Lay an Actor's overlay onto root's copy of the instance.
 fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
-    for (key, value) in actor_node.local_overrides.iter() {
+    for key in actor_node.local_overrides.keys() {
         if root_owned_overlay_key(node, key) || inherited_motion(node, actor_node, key) {
             continue;
         }
-        node.local_overrides.insert_ref(key, value);
+        node.local_overrides.insert_ref(key, &actor_node.local_overrides[key]);
     }
     if actor_node.local_overrides.contains_key("Name") {
         node.name = actor_node.name.clone();
@@ -3559,6 +3564,23 @@ fn other_group_format(key: &str) -> Option<&'static str> {
         "CollisionGroupData" => Some("CollisionGroups"),
         _ => None,
     }
+}
+
+// Packed views normalize ReplicationPV on read. A standalone delta has no
+// projected record, so resolve the same aliases while committing the row.
+fn apply_received_motion(node: &mut Node, pv: &Json, sequence: u64) -> Result<(), String> {
+    let mut row = json!({"properties":{"ReplicationPV":pv},
+        "property_revisions":{"ReplicationPV":sequence}});
+    rove_client_core::runtime_snapshot::normalize_node_values(&mut row, None)?;
+    let values = row["properties"].as_object_mut().unwrap();
+    for key in ["CFrame", "AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity"] {
+        if node.revisions.get(key).is_some_and(|rev| *rev >= sequence) { continue; }
+        if let Some(value) = values.remove(key) {
+            node.properties.insert(key.into(), value);
+            node.revisions.insert(key.into(), sequence);
+        }
+    }
+    Ok(())
 }
 
 /// A committed received property supersedes its script value and linked aliases.
