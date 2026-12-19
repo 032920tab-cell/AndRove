@@ -5763,6 +5763,46 @@ fn terrain_is_always_anchored_as_on_roblox() {
 }
 
 #[test]
+fn created_mass_reports_supersede_queued_geometry_until_next_shape_edit() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for (shared,early_mass,stale_report) in [
+        (false,false,false), (true,false,false), (false,true,false), (true,true,false),
+        (false,false,true), (true,false,true),
+    ] {
+        let ctx = fixture();
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let lua = Lua::new();
+        super::install_bindings(&lua,&ctx)?;
+        let mut queued = json!({"Size":{"$vector3":[2,2,2]},"shape":1});
+        let mut created = json!({"Mass":17});
+        if early_mass { std::mem::swap(&mut queued, &mut created); }
+        created["CustomPhysicalProperties"] = json!({"$physical_properties":[1,0.3,0.5,1,1]});
+        let mut node = json!({"id":"late","name":"Late","class_name":"Part","parent":"ws",
+            "properties":created});
+        if stale_report { node["property_revisions"] = json!({"Mass":3}); }
+        let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":5,"nodes":[
+            {"id":"ws","class_name":"Workspace","properties":{}},node]})).unwrap();
+        let view = SharedWorldView::projected(store.view(),projection.clone());
+        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"sequence":4,"kind":"set","id":"late","fields":queued},
+            {"sequence":5,"kind":"create","node":node}
+        ]}),shared.then_some(&view)).unwrap();
+        lua.globals().set("expected",if early_mass || stale_report { 8 } else { 17 })?;
+        lua.load(r#"
+            local p = workspace.Late
+            assert(p:GetMass() == expected and p.Mass == expected, tostring(p.Mass))
+            p.Shape = Enum.PartType.Ball
+            assert(math.abs(p:GetMass() - 4*math.pi/3) < 0.00001, tostring(p.Mass))
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlua::Result<()> {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
@@ -5777,6 +5817,7 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
     ] {
         let alternate = if shape_key == "Shape" { "shape" } else { "Shape" };
         let ctx = fixture();
+        ctx.borrow_mut().sequence = 2;
         ctx.borrow_mut().tolerate_unknown_sets = true;
         let lua = Lua::new();
         super::install_bindings(&lua,&ctx)?;

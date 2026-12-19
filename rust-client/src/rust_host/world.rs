@@ -2256,6 +2256,27 @@ impl World {
                             .unwrap_or_default()
                     };
                     let mut revisions = revisions_from_json(record.get("property_revisions"));
+                    // A mass report and the inputs used to derive it can
+                    // arrive on opposite sides of create. Date the fields in
+                    // the create packet, without overriding explicit revisions
+                    // or stamping later changes already in the shared view.
+                    if !early.is_empty() && class_is_a(class_str, "BasePart") {
+                        let mass_field = |key: &str| {
+                            super::geometry::part_mass_properties::is_input(key)
+                                || matches!(key, "AssemblyMass" | "AssemblyCenterOfMass" | "CenterOfMass")
+                        };
+                        if early.keys().any(|key| mass_field(key)) {
+                            if let Some(fields) = record.get("properties").and_then(Json::as_object) {
+                                for key in fields.keys().filter(|key| mass_field(key)) {
+                                    if !revisions.contains_key(key)
+                                        && !projected.as_ref().is_some_and(|p| p.revision(key).ok().flatten().is_some())
+                                    {
+                                        revisions.insert(key.clone(), action_sequence);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Queued fields carry their original sequence. A create
                     // often omits per-field revisions; its own motion values
                     // must still outrank older, differently named aliases.
