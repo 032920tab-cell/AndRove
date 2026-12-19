@@ -3209,7 +3209,12 @@ mod tests {
             end
             check(2,false)
             check(3,true)
+            cfg.AgentHeight=4
+            check(2,false)
+            check(3,true)
             part(Vector3.new(60,1,60),Vector3.new(0,8,0))
+            check(3,true)
+            cfg.AgentHeight=5
             check(3,false)
         "#).exec().unwrap();
     }

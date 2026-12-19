@@ -148,7 +148,12 @@ impl AgentParameters {
     // Nearby step faces may overlap the lower body during an ascent.
     // Keep the upper clearance check even for oversized step settings.
     fn step_band(&self) -> f64 {
-        STEP_CLIMB.max(self.max_step).min(self.height * 0.6)
+        let ordinary = STEP_CLIMB.min(self.height * 0.6);
+        // Reserve room for both 0.02 surface tolerances and a nonempty
+        // head probe. A shorter agent must not lose a configured step
+        // just because it extends above the ordinary leg clearance.
+        let configured = self.max_step.min(self.height - 0.08);
+        ordinary.max(configured)
     }
 
     pub(super) fn navigation_default() -> Self {
