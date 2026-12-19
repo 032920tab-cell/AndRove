@@ -1869,6 +1869,52 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn terrain_edit_combines_padding_trim_and_axis_selection() -> mlua::Result<()> {
+    for (replace, whole) in [(false, false), (true, false), (true, true)] {
+        // Neither shrinking the grid (26 * 200 * 200) nor splitting
+        // only Y (5200 * 200) suffices without the other optimization.
+        let mut cells = vec![false; 5200];
+        cells[2605..2631].fill(true);
+        let (lua, world) = spatial_test_world(vec![json!({
+            "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+            "properties":{"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[-800,0,-20],"cell_size":[800,800,4],
+                "dimensions":[2,1,2600],"occupancy":cells,"material":896
+            }}
+        })]);
+        lua.globals().set("replace", replace)?;
+        lua.globals().set("whole", whole)?;
+        lua.load(r#"
+            local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+            local function hit(y)
+                local h=workspace:Raycast(v(2,y,-4),v(0,0,7))
+                return h and h.Material
+            end
+            assert(hit(6)==m.Rock)
+            if whole then
+                t:ReplaceMaterial(Region3.new(v(0,0,0),v(800,800,4)),4,m.Rock,m.Sand)
+                assert(hit(6)==m.Sand and hit(798)==m.Sand)
+                local nextCell=workspace:Raycast(v(-4,6,6),v(8,0,0))
+                assert(nextCell and nextCell.Material==m.Rock)
+                return
+            elseif replace then
+                t:ReplaceMaterial(Region3.new(v(0,4,0),v(800,8,4)),4,m.Rock,m.Sand)
+                assert(hit(6)==m.Sand,"replacement failed")
+            else
+                t:FillBlock(CFrame.new(400,6,2),v(800,4,4),m.Air)
+                assert(not hit(6),"cut failed")
+            end
+            assert(hit(2)==m.Rock and hit(10)==m.Rock)
+        "#).exec()?;
+        let w = world.borrow();
+        let data = super::terrain_geometry(&w, "terrain")?;
+        let height = if whole { 1 } else { 200 };
+        assert_eq!(data["dimensions"], json!([1,height,26]));
+    }
+    Ok(())
+}
+
+#[test]
 fn dense_terrain_cut_across_gaps_keeps_unedited_material() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

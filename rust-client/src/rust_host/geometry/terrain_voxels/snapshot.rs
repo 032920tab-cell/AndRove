@@ -66,13 +66,12 @@ impl Cuts {
             if end[0] == 0 { return None; }
             let extent: [usize; 3] = std::array::from_fn(|i| end[i] - first[i]);
             let shifted = std::array::from_fn(|i| g.origin[i] + first[i] as f64 * g.cell_size[i]);
-            if extent.iter().product::<usize>() <= 1_000_000 / factor
-                && shifted.iter().all(|v| v.abs() <= f32::MAX as f64)
-            {
+            if shifted.iter().all(|v| v.abs() <= f32::MAX as f64) {
                 start = first;
                 shape = extent;
                 origin = shifted;
-            } else {
+            }
+            if shape.iter().product::<usize>() > 1_000_000 / factor {
                 // A large rectangular edit may align with whole source
                 // cells on one or more axes. Wait for its actual bounds.
                 pending = Some(Vec::new());
@@ -99,7 +98,10 @@ impl Cuts {
     }
 
     fn fit_budget(&mut self, edges: [Vec<i32>; 3]) -> bool {
-        let mut count = self.source_shape.iter().product::<usize>();
+        // Use the retained extent for budgeting and boundary tests.
+        // source_shape is the original stride for reading the receipt.
+        let extent: [usize; 3] = std::array::from_fn(|i| self.shape[i] / self.split[i]);
+        let mut count = extent.iter().product::<usize>();
         let mut exact = true;
         for (axis, mut boundaries) in edges.into_iter().enumerate() {
             let pitch = self.pitch[axis] * self.split[axis] as f64;
@@ -109,7 +111,7 @@ impl Cuts {
                 let unit = pitch / n as f64;
                 boundaries.iter().all(|&edge| {
                     let index = (f64::from(edge) * CELL_SIZE - self.origin[axis]) / unit;
-                    index <= 0. || index >= (self.source_shape[axis] * n) as f64
+                    index <= 0. || index >= (extent[axis] * n) as f64
                         || aligned_index(index).fract() == 0.
                 })
             }).unwrap_or_else(|| {
@@ -117,7 +119,7 @@ impl Cuts {
                 if count <= 1_000_000 / self.split[axis] { self.split[axis] } else { 1 }
             });
             self.pitch[axis] = pitch / split as f64;
-            self.shape[axis] = self.source_shape[axis] * split;
+            self.shape[axis] = extent[axis] * split;
             self.split[axis] = split;
             count *= split;
         }
@@ -284,7 +286,7 @@ impl Cuts {
         let Some(data) = node.local_overrides.collision_geometry_mut() else {
             return;
         };
-        if self.split != [1; 3] {
+        if self.split != [1; 3] || self.shape != self.source_shape {
             let [nx, ny, nz] = self.shape;
             let sz = self.split[2];
             for key in ["occupancy", "materials"] {
