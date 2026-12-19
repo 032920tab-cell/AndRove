@@ -1841,7 +1841,7 @@ pub(crate) struct RayCache {
 
 // Consecutive camera, ground and pointer rays often occupy one small
 // region. Retain row numbers in original order, not hits or filters. The
-// backing table may swap rows on removal; structural changes invalidate it.
+// backing table may swap rows on removal; mirror the swap in the window.
 #[derive(Default)]
 struct RayWindow {
     region: Option<WorldAabb>,
@@ -1862,16 +1862,29 @@ impl RayWindow {
             || self.region.unwrap().overlaps_center_extents(part.pos, part.ext)
     }
 
-    fn update(&mut self, parts: &[CachedPart], index: usize) {
-        if !self.populated || self.region.is_none() { return; }
-        // A capped list is incomplete. Never make it selectable by removing
-        // an entry without first scanning the omitted tail.
-        if self.rows.len() >= Self::MAX_ROWS.min(parts.len() / 2) {
+    fn can_patch(&mut self, old_len: usize) -> bool {
+        if !self.populated || self.region.is_none() { return false; }
+        // Check the pre-edit limit: even appending a distant part can
+        // raise the cap and make a formerly truncated list look complete.
+        if self.rows.len() >= Self::MAX_ROWS.min(old_len / 2) {
             self.region = None;
-            return;
+            return false;
         }
-        let row = index as u32;
-        match (self.includes(&parts[index]), self.rows.binary_search(&row)) {
+        true
+    }
+
+    fn swap_remove(&mut self, old_len: usize, index: usize) {
+        if !self.can_patch(old_len) { return; }
+        let last = (old_len - 1) as u32;
+        let included = self.rows.last() == Some(&last);
+        if included { self.rows.pop(); }
+        if index as u32 != last {
+            self.set_membership(index as u32, included);
+        }
+    }
+
+    fn set_membership(&mut self, row: u32, included: bool) {
+        match (included, self.rows.binary_search(&row)) {
             (true, Err(at)) => self.rows.insert(at, row),
             (false, Ok(at)) => { self.rows.remove(at); }
             _ => {}
@@ -2184,7 +2197,9 @@ impl RayCache {
 
     fn update_window(&mut self, index: usize) {
         if let Some(window) = self.window.as_deref_mut() {
-            window.update(&self.parts, index);
+            if window.can_patch(self.parts.len()) {
+                window.set_membership(index as u32, window.includes(&self.parts[index]));
+            }
         }
     }
 
@@ -2195,14 +2210,21 @@ impl RayCache {
                 self.update_window(i);
             }
             (Some((part_class, prep)), None) => {
-                if let Some(window) = self.window.as_deref_mut() { window.region = None; }
                 let Ok(row) = u32::try_from(self.parts.len()) else { return };
-                self.parts.push(CachedPart::prepared(id, part_class, prep));
+                let part = CachedPart::prepared(id, part_class, prep);
+                if let Some(window) = self.window.as_deref_mut() {
+                    if window.can_patch(self.parts.len()) && window.includes(&part) {
+                        window.rows.push(row);
+                    }
+                }
+                self.parts.push(part);
                 let (parts, hasher) = (&self.parts, &self.hasher);
                 self.index.insert_unique(hasher.hash_one(id), row, |&i| hasher.hash_one(&*parts[i as usize].id));
             }
             (None, Some(i)) => {
-                if let Some(window) = self.window.as_deref_mut() { window.region = None; }
+                if let Some(window) = self.window.as_deref_mut() {
+                    window.swap_remove(self.parts.len(), i);
+                }
                 let hasher = &self.hasher;
                 if let Ok(entry) = self.index.find_entry(hasher.hash_one(id), |&row| row as usize == i) {
                     entry.remove();

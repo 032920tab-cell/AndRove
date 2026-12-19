@@ -4291,6 +4291,59 @@ fn camera_obscuring_clips_each_target_at_solid_terrain() -> mlua::Result<()> {
 }
 
 #[test]
+fn spatial_window_tracks_streamed_insertions_and_swap_removals() -> mlua::Result<()> {
+    use super::RayCache;
+    let part = |id: &str, x: i32| json!({
+        "id":id,"name":id,"parent":"ws","class_name":"Part","properties":{
+            "Size":{"$vector3":[2,2,2]},"Shape":1,
+            "CFrame":{"$cframe":{"position":[x,0,0],"rotation_id":2}}
+        }
+    });
+    let (_, ctx) = spatial_test_world((0..2048).map(|i| part(&format!("p{i}"), 500+i)).collect());
+    let query = || {
+        let world = ctx.borrow();
+        let (cache, windowed) = RayCache::camera_rows(&world, [-5.;3], [5.;3]);
+        let ids = cache.camera_candidates(windowed, [-5.;3], [5.;3]).map(str::to_owned).collect::<Vec<_>>();
+        (windowed, ids)
+    };
+    query();
+    assert!(query().0);
+    let mut sequence = 0;
+    let mut change = |id: &str, x: Option<i32>| {
+        sequence += 1;
+        let action = match x {
+            Some(x) => json!({"kind":"create","sequence":sequence,"node":part(id,x)}),
+            None => json!({"kind":"remove","sequence":sequence,"id":id}),
+        };
+        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[action]}),None).unwrap();
+        query()
+    };
+    let start = std::time::Instant::now();
+    let mut reused = 0;
+    for i in 0..50 {
+        let id = format!("insert{i}");
+        let (cached, hits) = change(&id, Some(1));
+        assert_eq!(hits, [id.as_str()]);
+        reused += usize::from(cached);
+        let (cached, hits) = change(&id, None);
+        assert!(hits.is_empty());
+        reused += usize::from(cached);
+    }
+    eprintln!("100 streamed edits and queries: {:?}, reused {reused}", start.elapsed());
+    for (id, x) in [("a",Some(0)),("b",Some(300)),("c",Some(1)),("b",None),
+                    ("d",Some(2)),("a",None),("e",Some(400)),("c",None),("d",None)] {
+        let (cached, hits) = change(id, x);
+        let world = ctx.borrow();
+        let cache = world.ray_cache.borrow();
+        let full = cache.camera_candidates(false, [-5.;3], [5.;3]).collect::<Vec<_>>();
+        assert_eq!(hits, full, "{id}");
+        assert!(cached, "{id}");
+    }
+    assert_eq!(reused, 100);
+    Ok(())
+}
+
+#[test]
 fn camera_window_reuses_nearby_parts_and_refreshes_after_motion() -> mlua::Result<()> {
     let nodes = (0..2048).map(|i| json!({
         "id":format!("p{i}"), "name":format!("P{i}"), "parent":"ws", "class_name":"Part",
