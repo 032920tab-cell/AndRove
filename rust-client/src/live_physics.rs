@@ -8761,6 +8761,40 @@ mod tests {
     }
 
     #[test]
+    fn removed_turntable_replays_rotation_at_corrected_contact_until_release() {
+        use prediction_rewind::Rewind;
+        let run = |correct: bool| {
+            let mut body = snapshot();
+            body.body.center = [0.,0.5,if correct {0.} else {1.}];
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            let mut rewind = Rewind::default();
+            let start = sim.state.center;
+            rewind.advance(&mut sim,100,Some(server_pose(96,start,0.)),0.,|_,_|{}).unwrap();
+            rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+            for (step,spin) in [(105,3.),(108,-2.)] {
+                sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
+                    linear:[2.,0.,0.], spin:[0.,spin,0.], center:[0.;3],
+                })]));
+                rewind.advance(&mut sim,step,None,0.,|_,_|{}).unwrap();
+            }
+            sim.set_surfaces(Arc::new(CollisionWorld::default()));
+            rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+            if correct {
+                rewind.advance(&mut sim,112,Some(server_pose(102,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+            }
+            assert!(!sim.state.grounded);
+            sim.state
+        };
+        let expected = run(false);
+        let actual = run(true);
+        for i in 0..3 {
+            assert!((expected.center[i]-actual.center[i]).abs()<1e-6,"{expected:?} vs {actual:?}");
+            assert!((expected.velocity[i]-actual.velocity[i]).abs()<1e-6);
+        }
+    }
+
+    #[test]
     fn earlier_ground_correction_replays_belt_until_removal_not_beyond() {
         use prediction_rewind::Rewind;
         let mut body = snapshot();

@@ -448,6 +448,9 @@ pub(super) struct Rewind {
     transfers: VecDeque<(u32, super::SupportSample)>,
     // Sparse impulses survive scene replacement without retaining colliders.
     takeoffs: VecDeque<(u32, super::SurfaceMotion)>,
+    // A removed turntable's velocity depends on the corrected contact.
+    // Store only changes, without retaining the old scene or collider IDs.
+    turns: VecDeque<(u32, Option<super::SurfaceMotion>)>,
     support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
@@ -650,6 +653,7 @@ impl Rewind {
         self.supports.clear();
         self.transfers.clear();
         self.takeoffs.clear();
+        self.turns.clear();
         self.support_scene = Default::default();
     }
 
@@ -702,6 +706,9 @@ impl Rewind {
             }
             while self.takeoffs.front().is_some_and(|row| ahead(oldest,row.0) >= 0) {
                 self.takeoffs.pop_front();
+            }
+            while self.turns.len() > 1 && ahead(oldest,self.turns[1].0) >= 0 {
+                self.turns.pop_front();
             }
             while self.movers.len() > 1 && ahead(oldest, self.movers[1].0) >= 0 {
                 self.movers.pop_front();
@@ -761,6 +768,14 @@ impl Rewind {
             }
         }
         self.apply_block(simulator, &input);
+        // Keep the recorded clipped velocity for walls and seam transfers:
+        // a substitute floor cannot reconstruct those contacts.
+        let turn = simulator.sampled_support.and_then(|s|s.motion).filter(|m|
+            m.spin != [0.;3] && simulator.sampled_transfer.is_none()
+                && simulator.running_base == simulator.exit_base && simulator.state.grounded);
+        if self.turns.back().and_then(|row|row.1) != turn {
+            self.turns.push_back((step,turn));
+        }
         if self.support_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces) {
             self.supports.clear();
             self.transfers.clear();
@@ -1202,8 +1217,17 @@ impl Rewind {
         // would feed the label error back into every later comparison.
         let step_at = server_step;
         let at_step = at_step.clone();
-        let deck = deck_end.map(|end| self.history.range(index+1..end)
-            .map(|p| p.exit_base).collect::<Vec<_>>()).unwrap_or_default();
+        let deck = deck_end.map(|end| {
+            let mut change = self.turns.partition_point(|(at,_)| ahead(step_at,*at)>=0);
+            self.history.range(index+1..end).map(|p| {
+                if self.turns.get(change).is_some_and(|row|row.0==p.step) { change+=1; }
+                let [x,z] = p.exit_base;
+                self.turns.get(change.wrapping_sub(1)).and_then(|row|row.1)
+                    .unwrap_or(super::SurfaceMotion {
+                        linear:[f64::from(x),0.,f64::from(z)],spin:[0.;3],center:[0.;3],
+                    })
+            }).collect::<Vec<_>>()
+        }).unwrap_or_default();
         self.adopt(simulator, &pose, grounded, at_step.rotation);
         let live_rate = simulator.motor_rate;
         let live_elapsed = simulator.motor_elapsed;
@@ -1257,6 +1281,9 @@ impl Rewind {
             self.history.truncate(index);
             while self.takeoffs.back().is_some_and(|row| ahead(row.0, step_at) > 0) {
                 self.takeoffs.pop_back();
+            }
+            while self.turns.back().is_some_and(|row| ahead(row.0, step_at) > 0) {
+                self.turns.pop_back();
             }
         }
         self.push_history(self.snapshot(step_at, simulator));
@@ -1326,10 +1353,7 @@ impl Rewind {
             }
             simulator.replay_support = support;
             let deck_motion = deck_jump.filter(|row| row.0 == step).map(|row| row.1)
-                .or_else(|| deck.get(step.wrapping_sub(step_at).wrapping_sub(1) as usize)
-                    .map(|&[x,z]| super::SurfaceMotion {
-                        linear: [f64::from(x),0.,f64::from(z)], spin:[0.;3], center:[0.;3],
-                    }));
+                .or_else(|| deck.get(step.wrapping_sub(step_at).wrapping_sub(1) as usize).copied());
             if let Some(motion) = deck_motion {
                 self.floor = Some((pose.center[1]-simulator.state.half_size[1], [pose.center[0],pose.center[2]]));
                 simulator.replay_support = Some(super::SupportSample {
