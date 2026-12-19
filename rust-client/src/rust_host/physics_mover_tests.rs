@@ -10145,6 +10145,48 @@ fn sleeping_hinge_refreshes_torque_after_equal_mass_lever_changes() {
 }
 
 #[test]
+fn unloaded_spinning_bearings_sleep_until_locked() {
+    for class in ["HingeConstraint", "BallSocketConstraint"] {
+        for reverse in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind", class).unwrap();
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                base = Instance.new("Part", workspace)
+                base.Anchored, base.CanCollide = true, false
+                base.Position = Vector3.new(0, 50, 0)
+                body = Instance.new("Part", workspace)
+                body.CanCollide = false
+                body.Position = base.Position + Vector3.xAxis * 2
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",body)
+                a.Position = Vector3.xAxis * 2
+                joint = Instance.new(kind,workspace)
+                joint.Attachment0,joint.Attachment1 = if reverse then b else a, if reverse then a else b
+                base.AssemblyAngularVelocity = Vector3.xAxis * 5
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,8,1./30.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,6,1./30.);
+            assert_eq!(state.borrow().runs, before, "{class} reverse={reverse} kept stepping");
+            lua.load(r#"
+                assert(body.AssemblyAngularVelocity.Magnitude < 1e-6)
+                if kind == "HingeConstraint" then
+                    joint.LowerAngle, joint.UpperAngle = 0, 0
+                    joint.LimitsEnabled = true
+                else
+                    joint.TwistLowerAngle, joint.TwistUpperAngle = 0, 0
+                    joint.TwistLimitsEnabled = true
+                end
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            lua.load("assert(body.AssemblyAngularVelocity.X > 4.99, kind..' '..body.AssemblyAngularVelocity.X)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn axial_hinge_load_sleeps_until_moved_across_the_axis() {
     for reverse in [false,true] {
         let (lua,ctx,sched) = tests::setup_world(Vec::new());

@@ -3846,7 +3846,9 @@ impl MechanicalConstraintSpec {
         };
         let ConstraintEndpoint::Static { velocity, angular, .. } = fixed else { return None };
         let body = &bodies[i];
-        if *velocity != [0.;3] || *angular != [0.;3] || body.joint_count != 1
+        // A frictionless, unrestricted socket only sees point motion.
+        // Check it again each substep in case the pin starts orbiting.
+        if *velocity != [0.;3] || (*angular != [0.;3] && !socket.free_bearing()) || body.joint_count != 1
             || body.lin_vel != [0.,-gravity_step,0.] || body.ang_vel != [0.;3]
             || body.humanoid_id.is_some() || body.controller_driven || !body.movers.is_empty()
         { return None; }
@@ -3859,7 +3861,7 @@ impl MechanicalConstraintSpec {
 
     // Only a stationary, centered load has no remaining swing or torque.
     fn supported_body(
-        &self, bodies: &[SimulatedAssembly], gravity: f64,
+        &self, ctx: &world::WorldRef, bodies: &[SimulatedAssembly], gravity: f64,
     ) -> Option<usize> {
         use ConstraintEndpoint::{Assembly, Static};
         if !matches!(self.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { .. }
@@ -3879,6 +3881,27 @@ impl MechanicalConstraintSpec {
             (Static { world_pos, velocity, angular, .. }, end @ Assembly { .. })
             | (end @ Assembly { .. }, Static { world_pos, velocity, angular, .. })
                 if !non_zero_vec3(*velocity) && !non_zero_vec3(*angular) => (*world_pos, end),
+            (Static { world_pos, velocity, angular, world_rot }, end @ Assembly { .. })
+            | (end @ Assembly { .. }, Static { world_pos, velocity, angular, world_rot })
+                if *velocity == [0.; 3] => {
+                    // A free bearing transmits no torque from its spinning
+                    // support. Reject stops and drives even if unloaded at
+                    // this instant: the next sample can engage them.
+                    match &self.kind {
+                        ConstraintKind::Hinge(spin) if self.class == "HingeConstraint"
+                            && spin.free_bearing() && cross3(col0(world_rot), *angular) == [0.; 3] => {}
+                        ConstraintKind::Socket(socket) if socket.free_bearing() => {}
+                        _ => return None,
+                    }
+                    // Translation can cancel orbital speed at one instant.
+                    // A pin stays fixed only when both contributions vanish.
+                    let att = if self.ep0.body().is_none() { &self.att0_id } else { &self.att1_id };
+                    let part = resolve_attachment_part(ctx, att)?;
+                    if read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default() != [0.; 3] {
+                        return None;
+                    }
+                    (*world_pos, end)
+                }
             _ => return None,
         };
         let i = endpoint.body()?;
@@ -5956,7 +5979,7 @@ fn run_simulation(
             chains.resting(&mech_constraints, &assemblies, &mut suspended);
         }
         for mc in &mech_constraints {
-            let Some(i) = mc.supported_body(&assemblies, gravity) else { continue };
+            let Some(i) = mc.supported_body(ctx, &assemblies, gravity) else { continue };
             // A sleeping endpoint outside this pass looks static. When a
             // slack rope catches, keep the load awake for a coupled solve
             // before accepting that endpoint as a permanent support.

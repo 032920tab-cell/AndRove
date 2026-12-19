@@ -222,6 +222,10 @@ impl Spin {
         }
     }
 
+    pub(super) fn free_bearing(&self) -> bool {
+        self.limits.is_none() && (self.mode == 0 || self.torque == 0.)
+    }
+
     pub(super) fn has_stops(&self) -> bool {
         self.limits.is_some()
     }
