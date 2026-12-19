@@ -1430,6 +1430,43 @@ fn automatic_buoyancy_notices_initial_and_updated_snapshot_water() {
 }
 
 #[test]
+fn overlapping_snapshot_lakes_displace_each_volume_once() {
+    let lakes=[-6,-2,-2].into_iter().enumerate().map(|(i,x)|json!({
+        "id":format!("lake{i}"),"class_name":"Terrain","name":format!("Lake{i}"),
+        "parent":"ws","server_owned":true,"properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[x,8,-8],"cell_size":[4,4,4],
+            "dimensions":[2,8,4],"occupancy":vec![true;64],"materials":vec![2048;64]
+        }}
+    })).collect();
+    let (lua,_ctx,_sched)=tests::setup_world(lakes);
+    lua.load(r#"
+        workspace.Gravity=100
+        for _,shape in {Enum.PartType.Block,Enum.PartType.Ball,Enum.PartType.Cylinder} do
+            local p=Instance.new("Part",workspace)
+            p.Position=Vector3.new(0,20,0)
+            p.Shape=shape
+            p.Size=Vector3.one*8
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local f=Instance.new("FluidForceSensor",p)
+            assert(math.abs(f.BuoyancyForce.Y-100*p.Mass)<.1,tostring(f.BuoyancyForce))
+            assert(f.BuoyancyTorque.Magnitude<.1,tostring(f.BuoyancyTorque))
+            assert(Instance.new("BuoyancySensor",p).FullySubmerged)
+            workspace:StepPhysics(.05,{p})
+            assert(math.abs(p.Position.Y-20)<.001)
+            p:Destroy()
+        end
+        -- The union covers x=[-1,6] of an eight-stud block centered at 3.
+        local p=Instance.new("Part",workspace)
+        p.Position=Vector3.new(3,20,0)
+        p.Size=Vector3.one*8
+        local f=Instance.new("FluidForceSensor",p)
+        assert(math.abs(f.BuoyancyForce.Y-44800)<.1,tostring(f.BuoyancyForce))
+        assert(math.abs(f.BuoyancyTorque.Z+22400)<.1,tostring(f.BuoyancyTorque))
+        assert(not Instance.new("BuoyancySensor",p).FullySubmerged)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn independent_snapshot_lakes_drive_forces_in_each_pool() {
     let lakes = [-40,40].map(|x|json!({
         "id":format!("lake{x}"),"class_name":"Terrain","name":format!("Lake{x}"),

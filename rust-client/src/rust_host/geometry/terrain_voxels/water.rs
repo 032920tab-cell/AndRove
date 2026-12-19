@@ -1763,6 +1763,83 @@ fn water_runs(
     Some(runs)
 }
 
+// Resolve edits within each terrain before combining terrains: a dry edit
+// in one grid must not drain another grid sharing the same world cells.
+fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector)->Option<Vec<box_cut::Slab>> {
+    let w=ctx.borrow();
+    let source=if let Some(lake)=Snapshot::water(&w,id) {
+        let ranges=lake.range(low,high);
+        if ranges.iter().map(|r|r.len()).product::<usize>()>262144 {return None;}
+        water_runs(&lake,ranges)?
+    } else {
+        match pool(ctx,id) {
+            Some(Pool::Boxes(boxes))=>boxes.iter().copied().filter(|(a,b)|
+                (0..3).all(|i|a[i]<high[i] && b[i]>low[i])).map(|(a,b)|(a,b,1.)).collect(),
+            Some(Pool::Shell(shell)) if shell.overlaps(low,high)=>return None,
+            _=>Vec::new(),
+        }
+    };
+    with_grid(ctx,id,|grid|{
+        let mut edits=Vec::new();
+        let mut liquid=Vec::new();
+        if let Some(grid)=grid {
+            for_each_cell_in_grid_aabb(grid,low,high,|cell,voxel|{
+                let a=cell.map(|n|f64::from(n)*CELL_SIZE);
+                edits.push((a,a.map(|v|v+CELL_SIZE),1.));
+                if let Some((base,top))=layer(voxel) {
+                    let [x,y,z]=a;
+                    liquid.push(([x,y+base,z],[x+CELL_SIZE,y+top,z+CELL_SIZE],1.));
+                }
+                edits.len()<=4096
+            });
+            if edits.len()>4096 {return None;}
+        }
+        box_cut::replace_slabs(source,edits,liquid)
+    })
+}
+
+pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Option<&str>,
+    shape:u8,center:Vector,rot:&[f64;9],half:Vector,omega:Option<Vector>,sensor:bool)->Option<Immersion> {
+    let half=collision_half(half,shape.into());
+    let axes=axes_rot(rot);
+    let ext=std::array::from_fn(|i|(0..3).map(|j|axes[j][i].abs()*half[j]).sum());
+    let low=sub3(center,ext);
+    let mut high=add3(center,ext);
+    if sensor {high[1]+=CELL_SIZE;}
+    let mut slabs=Vec::new();
+    for id in pools {
+        let extra=pool_slabs(ctx,id,low,high)?;
+        if extra.is_empty() {continue;}
+        slabs=box_cut::replace_slabs(slabs,extra.clone(),extra)?;
+        if slabs.len()>8192 {return None;}
+    }
+    if slabs.len()>512 {return None;}
+    let visit=|add:&mut dyn FnMut(Vector,Vector,f64)|{
+        for &(a,b,s) in &slabs { add(a,b,s); }
+    };
+    let body=box_cut::Bounds{shape,center,axes,half};
+    let mesh=part.filter(|id|shape==1 && assembly_inertia::is_mesh(ctx,id));
+    let mut wet=if let Some(id)=mesh {
+        box_cut::mesh(&ctx.borrow(),id,center,*rot,half,omega,visit)?
+    } else {
+        OwnedPool::integrate(shape,center,axes,half,None,omega,visit)?
+    };
+    if sensor && wet.fraction>=1.-1e-9 {
+        let top=center[1]+ext[1];
+        wet.submerged=if let Some(id)=mesh {
+            box_cut::MeshProbe::new(&ctx.borrow(),id,center,*rot,half,slabs.len() as u64)?.overhead(top,visit)
+        } else if shape==0 {
+            let mut column=CylinderCut::default();
+            let p=[center[0],center[1]+half[0]+CELL_SIZE*0.5,center[2]];
+            let size=[2.*half[0],CELL_SIZE,2.*half[0]];
+            visit(&mut |a,b,s|column.add(1,p,size,a,b,s));
+            column.fraction>=1.-1e-9
+        } else if shape==2 { tilted::overhead(body,top,visit) }
+        else { body.overhead(top,visit) };
+    }
+    Some(wet)
+}
+
 pub(crate) fn sample_bounds(
     ctx: &WorldRef,
     id: &str,

@@ -745,27 +745,45 @@ pub(super) fn pools<'a>(ctx:&world::WorldRef,ids:&'a [Arc<str>])->std::borrow::C
 
 pub(super) fn pool_depth(ctx:&world::WorldRef,pools:&[Arc<str>],bounds:Aabb3)->(usize,f64) {
     let mut best=(0,0.);
+    let mut count=0;
     for (i,id) in pools.iter().enumerate() {
         let f=water::sample(ctx,id,bounds.min,bounds.max,false).fraction;
+        count+=usize::from(f>0.);
         if f>best.1 {best=(i,f);}
         if f>=1. {break;}
+    }
+    if count>1 && best.1<1. {
+        let pos=scale3(add3(bounds.min,bounds.max),0.5);
+        let half=scale3(sub3(bounds.max,bounds.min),0.5);
+        if let Some(wet)=water::combined_sample(ctx,pools,None,1,pos,&IDENTITY_ROT,half,None,false) {
+            best.1=wet.fraction;
+        }
     }
     best
 }
 
 // Select per member, not per assembly. Duplicate streamed lakes must not
-// multiply displacement. Partial overlap uses the larger wet sample.
+// multiply displacement. Fall back to the deepest sample on budget exhaustion.
 pub(super) fn pool_sample(ctx:&world::WorldRef,pools:&[Arc<str>],id:&str,shape:u8,
     pos:[f64;3],rot:&[f64;9],half:[f64;3],mut spin:Option<&mut MeshSpin>)->(usize,water::Immersion) {
     let mut best=(0,water::Immersion::default());
+    let mut count=0;
     let mut load=None;
     for (i,t) in pools.iter().enumerate() {
         if let Some(s)=spin.as_mut() {s.load=None;}
         let wet=sample_part(ctx,t,id,shape,pos,rot,half,false,spin.as_deref_mut());
+        count+=usize::from(wet.fraction>0.);
         if wet.fraction>best.1.fraction {
             best=(i,wet);
             load=spin.as_ref().and_then(|s|s.load);
             if best.1.fraction>=1. {break;}
+        }
+    }
+    if count>1 && best.1.fraction<1. {
+        if let Some(wet)=water::combined_sample(ctx,pools,Some(id),shape,pos,rot,half,
+            spin.as_ref().map(|s|s.world),false) {
+            best.1=wet;
+            load=None;
         }
     }
     if let Some(s)=spin {s.load=load;}

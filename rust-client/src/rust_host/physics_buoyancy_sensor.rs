@@ -32,12 +32,20 @@ fn probe(ctx: &world::WorldRef, id: &str) -> Option<[bool; 2]> {
         };
         if matches!(class, "Workspace" | "WorldModel") {
             let mut out = [false; 2];
-            for tid in w.nodes.class_ids("Terrain") {
-                if w.nodes.live_parent_str(&tid).as_deref() == Some(cur.as_ref()) {
-                    let wet = physics_water::probe_part(ctx, &tid, &part, true)?;
-                    out[0] |= wet.touches;
-                    out[1] |= wet.submerged;
-                }
+            let mut ids=w.nodes.class_ids("Terrain");
+            ids.retain(|tid|w.nodes.live_parent_str(tid).as_deref()==Some(cur.as_ref()));
+            for tid in &ids {
+                let wet = physics_water::probe_part(ctx, tid, &part, true)?;
+                out[0] |= wet.touches;
+                out[1] |= wet.submerged;
+            }
+            if ids.len()>1 && out[0] && !out[1] {
+                let pools=ids.iter().filter_map(|tid|w.nodes.shared_id(tid)).collect::<Vec<_>>();
+                let (pos,rot)=read_part_frame(ctx,&part)?;
+                let half=scale3(read_part_size(ctx,&part)?,0.5);
+                let shape=geometry::simulation_shape(&w,&part);
+                out[1]=geometry::terrain_voxels::water::combined_sample(ctx,&pools,Some(&part),
+                    shape,pos,&rot,half,None,true).is_some_and(|wet|wet.submerged);
             }
             return Some(out);
         }
