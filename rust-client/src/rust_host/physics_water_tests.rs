@@ -1430,6 +1430,29 @@ fn automatic_buoyancy_notices_initial_and_updated_snapshot_water() {
 }
 
 #[test]
+fn mixed_pool_round_headroom_excludes_dry_corners() {
+    for height in [10.,9.99] {
+        let (_,ctx,_)=tests::setup_world(vec![
+            json!({"id":"bank","class_name":"Terrain","parent":"ws","server_owned":true,
+                "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+                "vertices":[[-7,8,-4],[0,8,-4],[0,8,3],[-7,24,-4],[0,24,-4],[0,24,3]],
+                "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}}),
+            json!({"id":"tank","class_name":"Terrain","parent":"ws","server_owned":true,
+                "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[0,8,-4],
+                "cell_size":[4,height,8],"dimensions":[1,1,1],"occupancy":[true],"materials":[2048]}}})
+        ]);
+        // The diagonal bank z=x+3 clears the disk but cuts its bounding square.
+        let upright=[0.,-1.,0.,1.,0.,0.,0.,0.,1.];
+        for shape in [0,2] {
+            let wet=geometry::terrain_voxels::water::combined_sample(&ctx,
+                &["bank","tank"].map(Arc::from),None,shape,[0.,12.,0.],&upright,[2.;3],None,true).unwrap();
+            assert!(wet.fraction>=1.-1e-9,"{shape}: {}",wet.fraction);
+            assert_eq!(wet.submerged,height==10.,"{shape}: {height}");
+        }
+    }
+}
+
+#[test]
 fn sloped_and_voxel_lakes_share_wet_volume_without_internal_walls() {
     let (_,ctx,_)=tests::setup_world(vec![
         json!({"id":"ramp","class_name":"Terrain","parent":"ws","server_owned":true,

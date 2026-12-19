@@ -516,19 +516,27 @@ impl PoolMesh {
         self.owned_with_slabs(grid,shape,center,rotation,size,mesh,omega,&[])
     }
 
+    fn body_extents(shape:u8,axes:[Vector;3],half:Vector)->Vector {
+        match shape {
+            0=>half,
+            2=>std::array::from_fn(|i| half[0]*axes[0][i].abs()
+                +half[1]*axes[0][(i+1)%3].hypot(axes[0][(i+2)%3])),
+            _=>std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum()),
+        }
+    }
+
     fn owned_with_slabs(&self,grid:&crate::save_game::terrain::Liquid,shape:u8,
         center:Vector,rotation:&[f64;9],size:Vector,mesh:Option<&FixedGeometry>,
         omega:Option<Vector>,slabs:&[box_cut::Slab])->Option<Immersion> {
         let half=crate::rust_host::geometry::collision_half(scale3(size,0.5),shape.into());
         let axes=axes_rot(rotation);
-        let ext=match shape {
-            0=>half,
-            2=>std::array::from_fn(|i| half[0]*axes[0][i].abs()
-                +half[1]*axes[0][(i+1)%3].hypot(axes[0][(i+2)%3])),
-            _=>std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum()),
-        };
+        let ext=Self::body_extents(shape,axes,half);
         let (lo,hi)=(sub3(center,ext),add3(center,ext));
-        if !self.overlaps(lo,hi) { return None; }
+        if !self.overlaps(lo,hi) {
+            if slabs.is_empty() {return None;}
+            return OwnedPool::integrate(shape,center,axes,half,mesh,omega,
+                |add|for &(a,b,s) in slabs {add(a,b,s);});
+        }
         let mut tiles=Vec::new();
         let mut add=|lower:Vector,upper:Vector| {
             if (0..3).all(|i|lower[i]<hi[i] && upper[i]>lo[i]) {
@@ -1860,7 +1868,7 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
     shape:u8,center:Vector,rot:&[f64;9],half:Vector,omega:Option<Vector>,sensor:bool)->Option<Immersion> {
     let half=collision_half(half,shape.into());
     let axes=axes_rot(rot);
-    let ext=std::array::from_fn(|i|(0..3).map(|j|axes[j][i].abs()*half[j]).sum());
+    let ext=PoolMesh::body_extents(shape,axes,half);
     let low=sub3(center,ext);
     let mut high=add3(center,ext);
     if sensor {high[1]+=CELL_SIZE;}
@@ -1898,6 +1906,16 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
                 }
             }
             wet.submerged=volume>=sub3(high,base).iter().product::<f64>()*(1.-1e-9);
+            // A full box proves coverage, but a dry corner can miss the
+            // entire disk above a sphere or an upright cylinder.
+            if !wet.submerged && (shape==0 || (shape==2 && axes[0][0].hypot(axes[0][2])<1e-7)) {
+                let diameter=2.*half[1];
+                let p=[center[0],base[1]+CELL_SIZE*0.5,center[2]];
+                let upright=[0.,-1.,0.,1.,0.,0.,0.,0.,1.];
+                wet.submerged=shore.owned_with_slabs(&Default::default(),2,p,&upright,
+                    [CELL_SIZE,diameter,diameter],None,None,&slabs)
+                    .is_some_and(|column|column.fraction>=1.-1e-9);
+            }
         }
         return Some(wet);
     }
