@@ -260,7 +260,7 @@ fn destroy(lua: &Lua, root_world: &WorldRef, actor_id: &str, row: &Json) -> Resu
     if ids.len() > 100_000 {
         return Err(error("Actor destroy mutation exceeds the instance limit"));
     }
-    let mut selected = Vec::with_capacity(ids.len());
+    let mut remaining = HashSet::with_capacity(ids.len());
     for value in ids {
         let id = value
             .as_str()
@@ -272,34 +272,32 @@ fn destroy(lua: &Lua, root_world: &WorldRef, actor_id: &str, row: &Json) -> Resu
         if !revision_matches(root_world, id, base) {
             return Err(error(format!("stale Actor destroy mutation for {id}")));
         }
-        selected.push(id.to_owned());
+        if !remaining.insert(id) {
+            return Err(error("Actor destroy mutation has a duplicate ID"));
+        }
     }
-    let selected_set = selected.iter().collect::<std::collections::HashSet<_>>();
-    let roots = {
+    // destroy_with_journal emits one subtree, root first. Never promote a
+    // child moved out by replication to a second destruction target.
+    let root = ids.first().and_then(Json::as_str)
+        .ok_or_else(|| error("Actor destroy mutation needs a root"))?;
+    {
         let world = root_world.borrow();
-        // Destroy walks the live subtree. New children need not change their
-        // parent's revision, so validate every edge before deleting any root.
-        for id in &selected {
-            if world.live_children(id).iter().any(|child| !selected_set.contains(child)) {
-                return Err(error(format!("stale Actor destroy mutation for {id}: children changed")));
+        let mut pending = vec![root];
+        remaining.remove(root);
+        while let Some(id) = pending.pop() {
+            for child in world.live_children(id) {
+                let Some(recorded) = remaining.take(child.as_str()) else {
+                    return Err(error(format!("stale Actor destroy mutation for {id}: children changed")));
+                };
+                pending.push(recorded);
             }
         }
-        selected
-            .iter()
-            .filter(|id| {
-                !world
-                    .nodes
-                    .get(*id)
-                    .and_then(|node| node.parent.as_ref())
-                    .is_some_and(|parent| selected_set.contains(parent))
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let cursor = mutation_rows(root_world);
-    for id in roots {
-        world::destroy_instance(lua, root_world, &id)?;
+        if !remaining.is_empty() {
+            return Err(error(format!("stale Actor destroy mutation for {root}: descendants moved")));
+        }
     }
+    let cursor = mutation_rows(root_world);
+    world::destroy_instance(lua, root_world, root)?;
     tag_new_root_mutations(root_world, cursor, actor_id)
 }
 

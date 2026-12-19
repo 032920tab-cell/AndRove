@@ -661,6 +661,31 @@ fn revision_translation_does_not_accept_a_stale_actor_write_chain() {
 }
 
 #[test]
+fn actor_destroy_cannot_follow_a_replicated_child_out_of_its_subtree() {
+    let (lua, root, worker, actor) = setup_worlds();
+    root.borrow_mut().apply_delta(&json!({
+        "version":1,"delta":true,"sequence":1,"actions":[
+            {"kind":"create","sequence":1,"node":{"id":"child","class_name":"Folder",
+             "name":"Child","parent":"part","properties":{}}}
+        ]
+    }), None).unwrap();
+    actor.borrow_mut().sync_actor_fork(&root.borrow());
+    worker.load("assert(workspace.Part.Child); workspace.Part:Destroy()").exec().unwrap();
+    root.borrow_mut().apply_delta(&json!({
+        "version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"set","sequence":2,"id":"child","property":"Parent","value":{"$ref":"workspace"}}
+        ]
+    }), None).unwrap();
+    lua.load("assert(workspace.Child)").exec().unwrap();
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert_eq!(report.applied, 0);
+    assert_eq!(report.conflicts.len(), 1);
+    for vm in [&lua, &worker] {
+        vm.load("assert(workspace.Part and workspace.Child)").exec().unwrap();
+    }
+}
+
+#[test]
 fn actor_destroy_checks_new_descendants_but_allows_unrelated_additions() {
     for (parent, conflict) in [("workspace.Mover.A", true), ("workspace", false)] {
         let (lua, root, worker, actor) = setup_worlds();
