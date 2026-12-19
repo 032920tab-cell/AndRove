@@ -546,8 +546,10 @@ impl Graph {
                             continue;
                         };
                         for &(prior, peer) in group {
-                            if prior.gx == here.gx
-                                || (peer.pos[1] - stop.pos[1]).abs() > step_reach
+                            // A link restricts its custom action, not an ordinary
+                            // walk between its endpoints. Either stop may also
+                            // be the shared hub for an unrelated connecting ride.
+                            if (peer.pos[1] - stop.pos[1]).abs() > step_reach
                                 || (peer.pos[0] - stop.pos[0]).hypot(peer.pos[2] - stop.pos[2])
                                     > cell
                             {
