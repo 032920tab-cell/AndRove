@@ -3081,7 +3081,9 @@ fn moving_support_load(
     let [att, other_att] = if reversed { [attachments[1], attachments[0]] } else { attachments };
     let Some((point, frame)) = read_attachment_world_frame(ctx, att) else { return false };
     let Some((origin, _)) = read_part_frame(ctx, part) else { return false };
-    let (velocity, angular) = support_motion(ctx, part, origin, point);
+    let (velocity, angular) = if class == "TorsionSpringConstraint" {
+        torsion_support_motion(ctx, part)
+    } else { support_motion(ctx, part, origin, point) };
     if non_zero_vec3(angular) && matches!(class, "HingeConstraint" | "CylindricalConstraint"
         | "BallSocketConstraint" | "UniversalConstraint" | "TorsionSpringConstraint") {
         let Some((_, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
@@ -5466,7 +5468,9 @@ fn run_simulation(
                     for (side, ep) in [&spec.ep0, &spec.ep1].into_iter().enumerate() {
                         let ConstraintEndpoint::Static { velocity, angular, .. } = ep else { continue };
                         if *angular == [0.; 3] && *velocity == [0.; 3] { continue; }
-                        let linear = if *angular == [0.; 3] { *velocity } else {
+                        let linear = if *angular == [0.; 3] || matches!(spec.kind, ConstraintKind::Torsion(_)) {
+                            *velocity
+                        } else {
                             read_vec3_prop(ctx, parts[side], "AssemblyLinearVelocity").unwrap_or_default()
                         };
                         moving_pins.push((mech_constraints.len(), side, linear));
@@ -7583,8 +7587,9 @@ fn build_mechanical_constraint_spec(
 ) -> Option<MechanicalConstraintSpec> {
     let JointInputs { id, cls, att0: att0_id, att1: att1_id, part0, part1 } = joint;
     let legacy = legacy_axis(cls);
-    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, part0, member_lookup, bodies, legacy.then_some((id,"C0")))?;
-    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, part1, member_lookup, bodies, legacy.then_some((id,"C1")))?;
+    let torque_only = cls == "TorsionSpringConstraint";
+    let mut ep0 = resolve_constraint_endpoint(ctx, &att0_id, part0, member_lookup, bodies, legacy.then_some((id,"C0")), torque_only)?;
+    let mut ep1 = resolve_constraint_endpoint(ctx, &att1_id, part1, member_lookup, bodies, legacy.then_some((id,"C1")), torque_only)?;
     match (&ep0, &ep1) {
         (ConstraintEndpoint::Static { .. }, ConstraintEndpoint::Static { .. }) => return None,
         (
@@ -7710,6 +7715,7 @@ fn resolve_constraint_endpoint(
     member_lookup: &MemberLookup<'_>,
     bodies: &[SimulatedAssembly],
     legacy: Option<(&str,&str)>,
+    torque_only: bool,
 ) -> Option<ConstraintEndpoint> {
     // JointInputs already resolved both parts. Only walk back up the
     // hierarchy when a nested attachment contributes to the local pose.
@@ -7733,8 +7739,18 @@ fn resolve_constraint_endpoint(
     }
     let (pp, pr) = read_part_frame(ctx, part_id)?;
     let (world_pos, world_rot) = compose_frame(pp, pr, att_lp, att_lr);
-    let (velocity, angular) = support_motion(ctx, part_id, pp, world_pos);
+    let (velocity, angular) = if torque_only {
+        torsion_support_motion(ctx, part_id)
+    } else { support_motion(ctx, part_id, pp, world_pos) };
     Some(ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular })
+}
+
+// A torsion spring couples orientations, not attachment positions. Neither
+// translation nor orbital point speed changes the angular stop trajectory.
+fn torsion_support_motion(ctx: &world::WorldRef, part: &str) -> ([f64; 3], [f64; 3]) {
+    let angular = if ctx.borrow().nodes.class_name(part) == Some("Terrain") { [0.; 3] }
+        else { read_vec3_prop(ctx, part, "AssemblyAngularVelocity").unwrap_or_default() };
+    ([0.; 3], angular)
 }
 
 fn support_motion(

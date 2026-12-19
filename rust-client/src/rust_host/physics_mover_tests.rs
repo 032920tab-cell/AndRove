@@ -10989,8 +10989,13 @@ fn torsion_spring_caps_opposite_torques_without_pinning_positions() {
 
 #[test]
 fn torsion_stops_preserve_residual_swing_without_pinning_offset_attachments() {
-    for automatic in [false,true] {
+    for (automatic, offset, translating) in [
+        (false,false,false), (true,false,false), (false,true,false),
+        (true,true,false), (false,false,true), (true,true,true),
+    ] {
         let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.globals().set("offset",offset).unwrap();
+        lua.globals().set("translating",translating).unwrap();
         lua.load(r#"
             workspace.Gravity = 0
             cases = {}
@@ -11004,6 +11009,7 @@ fn torsion_stops_preserve_residual_swing_without_pinning_offset_attachments() {
                             local tip = Instance.new("Part",workspace)
                             tip.CanCollide,tip.Position = false,base.Position+Vector3.xAxis*5
                             local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                            if offset then a.Position = Vector3.xAxis*3 end
                             b.Position = Vector3.yAxis*2
                             local c = Instance.new("TorsionSpringConstraint",workspace)
                             c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
@@ -11020,6 +11026,7 @@ fn torsion_stops_preserve_residual_swing_without_pinning_offset_attachments() {
         lua.load(r#"
             for _,t in cases do
                 local driver = if t[5] then t[1] else t[2]
+                if translating then t[1].AssemblyLinearVelocity = Vector3.new(7,-3,12) end
                 driver.AssemblyAngularVelocity = Vector3.zAxis*math.rad(t[3]*t[4]*60)
             end
         "#).exec().unwrap();
@@ -11037,6 +11044,7 @@ fn torsion_stops_preserve_residual_swing_without_pinning_offset_attachments() {
                 local expected = CFrame.Angles(0,0,math.rad(sign*angle)).UpVector
                 assert((tip.CFrame.UpVector-expected).Magnitude<.001,i.." "..tostring(tip.CFrame.UpVector))
                 assert(math.abs(math.deg(tip.AssemblyAngularVelocity.Z)-sign*speed)<.01,i)
+                assert(tip.AssemblyLinearVelocity == Vector3.zero)
                 assert(tip.Position == base.Position + Vector3.xAxis*5)
             end
         "#).exec().unwrap();
