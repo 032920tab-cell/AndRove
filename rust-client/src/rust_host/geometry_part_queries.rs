@@ -3504,6 +3504,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
             let force_fallback_for_group = cf.blocks_fast_cull();
             let mut membership = HashMap::new();
             let mut root_work = 0usize;
+            let mut path = FilterPath::default();
             let mut matched = OverlapHits::new(max_parts);
             RayCache::refresh(&world);
             let windowed = !force_fallback_for_group && RayCache::select_window(&world, query_aabb, true);
@@ -3526,7 +3527,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                     FastCull::Culled => continue,
                     FastCull::Candidate(pose) => {
                         if !in_root_fast(&world, candidate, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, candidate, class_name, &cf)?
+                            || !filtered_in_world(&world, candidate, class_name, &cf, &mut path)?
                         {
                             continue;
                         }
@@ -3538,7 +3539,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                     }
                     FastCull::Fallback => {
                         if !in_root_fast(&world, candidate, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, candidate, class_name, &cf)?
+                            || !filtered_in_world(&world, candidate, class_name, &cf, &mut path)?
                         {
                             continue;
                         }
@@ -3983,6 +3984,7 @@ fn sweep_world(
 
             let mut membership = HashMap::new();
             let mut root_work = 0usize;
+            let mut path = FilterPath::default();
             let mut best: Option<(ConvexHit, &str, Option<i64>)> = None;
             RayCache::refresh(&world);
             let windowed = !force_fallback_for_group && RayCache::select_window(&world, swept_aabb, true);
@@ -4017,7 +4019,7 @@ fn sweep_world(
                     FastCull::Culled => continue,
                     FastCull::Candidate(pose) => {
                         if !in_root_fast(&world, candidate, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, candidate, class_name, &cf)?
+                            || !filtered_in_world(&world, candidate, class_name, &cf, &mut path)?
                         {
                             continue;
                         }
@@ -4043,7 +4045,7 @@ fn sweep_world(
                     }
                     FastCull::Fallback => {
                         if !in_root_fast(&world, candidate, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, candidate, class_name, &cf)?
+                            || !filtered_in_world(&world, candidate, class_name, &cf, &mut path)?
                         {
                             continue;
                         }
@@ -4224,7 +4226,9 @@ fn sweep_world(
             if let Some((hit, id, mat)) = best {
                 let material = match mat {
                     Some(code) => code,
-                    None => part_hit_material(&world, id)?,
+                    // A streamed part may have a pose before its material.
+                    // Use the same Plastic fallback as a zero-margin ray.
+                    None => part_hit_material(&world, id).unwrap_or(256),
                 };
                 Some((hit, id.to_owned(), material))
             } else {

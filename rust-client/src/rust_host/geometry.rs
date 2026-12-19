@@ -3161,49 +3161,57 @@ fn in_ray_root<'w>(
     in_root_fast(world, id, root, known, work)
 }
 
-fn instance_passes_ancestor_filters(
-    world: &world::World,
+// Cache only the shared portion of the last path. Leaf decisions must
+// never leak to siblings; either include requirement can be met at the leaf.
+#[derive(Default)]
+struct FilterPath<'w> {
+    parent: Option<&'w str>,
+    excluded: bool,
+    included: bool,
+    legacy: bool,
+}
+
+fn instance_passes_ancestor_filters<'w>(
+    world: &'w world::World,
     id: &str,
     cf: &CompiledFilter<'_>,
+    path: &mut FilterPath<'w>,
 ) -> bool {
-    let mut hit_include = !cf.include_active;
-    let mut hit_legacy = false;
-    let need_legacy = !cf.legacy.is_empty();
-
-    let mut cur = id;
-    let mut steps = 0usize;
-
-    loop {
-        if (!cf.exact_exclude || steps == 0) && cf.exclude.contains(cur) {
-            return false;
-        }
-        if !hit_include && cf.include.contains(cur) {
-            hit_include = true;
-        }
-        if need_legacy && !hit_legacy && cf.legacy.contains(cur) {
-            hit_legacy = true;
-            if !cf.legacy_include {
-                return false;
-            }
-        }
-        // Early exit if no exclusion sets exist and all positive requirements are satisfied.
-        if (cf.exact_exclude || cf.exclude.is_empty())
-            && hit_include
-            && (!need_legacy || (cf.legacy_include && hit_legacy))
-        {
-            break;
-        }
-        steps += 1;
-        if steps > 100_000 {
-            break;
-        }
-        let Some((_, _, Some(parent))) = world.nodes.ancestry_ref(cur) else {
-            break;
-        };
-        cur = parent;
+    if cf.exclude.contains(id) { return false; }
+    let included = !cf.include_active || cf.include.contains(id);
+    let legacy = cf.legacy.contains(id);
+    if legacy && !cf.legacy_include { return false; }
+    if included && (cf.exact_exclude || cf.exclude.is_empty())
+        && (cf.legacy.is_empty() || (legacy && cf.legacy_include)) {
+        return true;
     }
-
-    hit_include && (hit_legacy == cf.legacy_include)
+    let parent = world.nodes.ancestry_ref(id).and_then(|(_, _, p)| p);
+    if path.parent != parent {
+        *path = FilterPath { parent, ..Default::default() };
+        let mut current = parent;
+        let mut remaining = world.nodes.len();
+        while let Some(node) = current {
+            if remaining == 0 { break; }
+            remaining -= 1;
+            if !cf.exact_exclude && cf.exclude.contains(node) {
+                path.excluded = true;
+                break;
+            }
+            if cf.legacy.contains(node) {
+                if !cf.legacy_include {
+                    path.excluded = true;
+                    break;
+                }
+                path.legacy = true;
+            }
+            if cf.include_active && cf.include.contains(node) { path.included = true; }
+            if (cf.exact_exclude || cf.exclude.is_empty())
+                && (!cf.include_active || path.included)
+                && (cf.legacy.is_empty() || path.legacy) { break; }
+            current = world.nodes.ancestry_ref(node).and_then(|(_, _, p)| p);
+        }
+    }
+    !path.excluded && (included || path.included) && ((legacy || path.legacy) == cf.legacy_include)
 }
 
 fn read_bool_prop_fast(world: &world::World, id: &str, key: &str) -> Option<bool> {
@@ -3331,16 +3339,17 @@ fn read_collision_group_cow<'w>(
         .unwrap_or(std::borrow::Cow::Borrowed("Default"))
 }
 
-fn filtered_in_world(
-    world: &world::World,
+fn filtered_in_world<'w>(
+    world: &'w world::World,
     id: &str,
     class_name: &str,
     cf: &CompiledFilter<'_>,
+    path: &mut FilterPath<'w>,
 ) -> mlua::Result<bool> {
     if cf.impossible {
         return Ok(false);
     }
-    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf) {
+    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf, path) {
         return Ok(false);
     }
     if cf.brute_force {
@@ -3642,6 +3651,7 @@ fn cast_ray_rows<'a>(
     let mut membership = std::collections::HashMap::new();
     let mut first_parent = None;
     let mut root_work = 0usize;
+    let mut path = FilterPath::default();
 
     // Most hits use the part's own material. Resolve it only for the
     // winner; terrain cells and mesh overrides keep their exact values.
@@ -3704,10 +3714,10 @@ fn cast_ray_rows<'a>(
                 // modes. Instance filters still depend on current parents.
                 let common = PREP_SOLID | PREP_DEFAULT_GROUP;
                 if default_passes && part.flags & common == common {
-                    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf) {
+                    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf, &mut path) {
                         continue;
                     }
-                } else if !filtered_in_world(world, id, class_name(), cf)? {
+                } else if !filtered_in_world(world, id, class_name(), cf, &mut path)? {
                     continue;
                 }
                 // Replicated hulls fit the cached bounds. Decode only after
@@ -3762,7 +3772,7 @@ fn cast_ray_rows<'a>(
                 if !in_ray_root(world, id, root, &mut first_parent, &mut membership, &mut root_work)? {
                     continue;
                 }
-                if !filtered_in_world(world, id, class_name(), cf)? {
+                if !filtered_in_world(world, id, class_name(), cf, &mut path)? {
                     continue;
                 }
                 if part_class == PartClass::Terrain {
@@ -4192,6 +4202,7 @@ pub(crate) fn ladder_cuts(
     let mut membership = std::collections::HashMap::new();
     let mut first_parent = None;
     let mut root_work = 0;
+    let mut path = FilterPath::default();
     let any_truss = world.nodes.class_count(&["TrussPart"]) != 0;
     RayCache::refresh(&world);
     let mut bounds = WorldAabb::from_ray(origin, dir, reach);
@@ -4211,7 +4222,7 @@ pub(crate) fn ladder_cuts(
         }
         let class = world.nodes.class_name(&row.id).unwrap_or_default();
         if !in_ray_root(&world, &row.id, root, &mut first_parent, &mut membership, &mut root_work)?
-            || !filtered_in_world(&world, &row.id, class, &cf)? {
+            || !filtered_in_world(&world, &row.id, class, &cf, &mut path)? {
             return Ok(true);
         }
         needs_samples = true;
@@ -5697,6 +5708,7 @@ fn overlap_query(
             let force_fallback_for_group = cf_filter.blocks_fast_cull();
             let mut membership = std::collections::HashMap::new();
             let mut root_work = 0usize;
+            let mut path = FilterPath::default();
             let mut matched = OverlapHits::new(max_parts);
 
             RayCache::refresh(&world);
@@ -5727,7 +5739,7 @@ fn overlap_query(
                             if !in_root_fast(&world, id, root, &mut membership, &mut root_work)? {
                                 continue;
                             }
-                            if !filtered_in_world(&world, id, class_name, &cf_filter)? {
+                            if !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)? {
                                 continue;
                             }
                             if sphere_box_rot(
@@ -5743,7 +5755,7 @@ fn overlap_query(
                         }
                         FastCull::Fallback => {
                             if !in_root_fast(&world, id, root, &mut membership, &mut root_work)?
-                                || !filtered_in_world(&world, id, class_name, &cf_filter)?
+                                || !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)?
                             {
                                 continue;
                             }
@@ -5813,7 +5825,7 @@ fn overlap_query(
                             if !in_root_fast(&world, id, root, &mut membership, &mut root_work)? {
                                 continue;
                             }
-                            if !filtered_in_world(&world, id, class_name, &cf_filter)? {
+                            if !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)? {
                                 continue;
                             }
                             let bh = pose.half();
@@ -5837,7 +5849,7 @@ fn overlap_query(
                         }
                         FastCull::Fallback => {
                             if !in_root_fast(&world, id, root, &mut membership, &mut root_work)?
-                                || !filtered_in_world(&world, id, class_name, &cf_filter)?
+                                || !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)?
                             {
                                 continue;
                             }
@@ -6000,6 +6012,7 @@ fn region_query(
             let force_fallback_for_group = cf_filter.blocks_fast_cull();
             let mut membership = std::collections::HashMap::new();
             let mut root_work = 0usize;
+            let mut path = FilterPath::default();
             let mut matched = OverlapHits::new(limit);
 
             RayCache::refresh(&world);
@@ -6022,7 +6035,7 @@ fn region_query(
                         if !in_root_fast(&world, id, root, &mut membership, &mut root_work)? {
                             continue;
                         }
-                        if !filtered_in_world(&world, id, class_name, &cf_filter)? {
+                        if !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)? {
                             continue;
                         }
                         matched.push(id);
@@ -6032,7 +6045,7 @@ fn region_query(
                     }
                     FastCull::Fallback => {
                         if !in_root_fast(&world, id, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, id, class_name, &cf_filter)?
+                            || !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)?
                         {
                             continue;
                         }

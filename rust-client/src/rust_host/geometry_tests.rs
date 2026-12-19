@@ -1820,6 +1820,63 @@ fn raycast_skips_the_part_it_starts_inside() -> mlua::Result<()> {
 }
 
 #[test]
+fn sibling_filters_keep_individual_exclusions_and_inherited_requirements() -> mlua::Result<()> {
+    let mut nodes = Vec::new();
+    for i in 0..256 {
+        let parent = if i == 0 { "ws".to_owned() } else { format!("n{}", i-1) };
+        nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","parent":parent}));
+    }
+    for i in 0..512 {
+        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("P{i}"),
+            "parent":"n255","properties":{"Size":{"$vector3":[2,2,2]},"Shape":1,
+                "CFrame":{"$cframe":{"position":[6,0,0],"rotation_id":2}}}}));
+    }
+    let (lua, ctx) = spatial_test_world(nodes);
+    for (key,id) in [("outer","n0"),("inner","n254"),("first","p0"),("last","p511")] {
+        lua.globals().set(key, super::world::instance(&lua, &ctx, id)?)?;
+    }
+    let start = std::time::Instant::now();
+    lua.load(r#"
+        local ray, overlap = RaycastParams.new(), OverlapParams.new()
+        local dir = Vector3.xAxis * 12
+        for _, p in {ray, overlap} do
+            p.IncludeInstances = {outer}
+            p.FilterType = Enum.RaycastFilterType.Include
+            p.FilterDescendantsInstances = {inner}
+            p.ExcludeInstances = {first, last}
+        end
+        for i = 1, 8 do
+            local hits = workspace:GetPartBoundsInRadius(dir/2, 3, overlap)
+            assert(#hits == 510 and not table.find(hits,first) and not table.find(hits,last))
+            local hit = workspace:Raycast(Vector3.zero, dir, ray)
+            assert(hit and hit.Instance ~= first and hit.Instance ~= last)
+        end
+        ray.IncludeInstances = {last}
+        ray.ExcludeInstances = nil
+        local function checkMaterial(expected)
+            local sphere = workspace:Spherecast(Vector3.zero, .25, dir, ray)
+            local box = workspace:Blockcast(CFrame.identity, Vector3.one, dir, ray)
+            ray.Margin = .25
+            local thick = workspace:Raycast(Vector3.zero, dir, ray)
+            ray.Margin = 0
+            for _, hit in {sphere, box, thick, workspace:Raycast(Vector3.zero, dir, ray)} do
+                assert(hit.Instance == last and hit.Material == expected)
+            end
+            assert(sphere and box and thick)
+        end
+        checkMaterial(Enum.Material.Plastic)
+        last.Material = Enum.Material.Metal
+        checkMaterial(Enum.Material.Metal)
+        ray.ExcludeInstances = {outer}
+        assert(workspace:Raycast(Vector3.zero, dir, ray) == nil)
+        overlap.FilterType = Enum.RaycastFilterType.Exclude
+        assert(#workspace:GetPartBoundsInBox(CFrame.new(dir/2), Vector3.one*6, overlap) == 0)
+    "#).exec()?;
+    eprintln!("nested filter queries: {:?}", start.elapsed());
+    Ok(())
+}
+
+#[test]
 fn raycast_params_filtering_applies_to_blockcast_spherecast_and_raycast() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let ok: bool = lua
