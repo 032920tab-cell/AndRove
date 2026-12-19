@@ -214,10 +214,11 @@ pub(super) fn read(
                 None => Some(Value::String(lua.create_string("")?)),
             })
         }
-        // Workspace always has its collision groups (Default at least); a world that was
-        // never sent the stored blob builds it from the groups it knows.
+        // Preserve received bytes unless the legacy rows superseded them.
         "CollisionGroupData"
-            if class_is(ctx, id, "Workspace") && world::stored_property(ctx, id, key).is_none() =>
+            if class_is(ctx, id, "Workspace")
+                && (world::stored_property(ctx, id, key).is_none()
+                    || super::geometry::prefers_text_groups(&ctx.borrow(), id)) =>
         {
             Ok(Some(Value::String(lua.create_string(super::services::collision_group_data(ctx))?)))
         }
@@ -403,6 +404,31 @@ fn set_accessories(lua: &Lua, ctx: &WorldRef, id: &str, args: mlua::MultiValue) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn saved_groups_round_trip_newer_text_over_old_binary() -> mlua::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+        let snapshot = |data| json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},
+            "nodes":[{"id":"ws","class_name":"Workspace","name":"Workspace",
+                "properties":{"CollisionGroupData":data}}]});
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot(json!("")), None).unwrap()));
+        let lua = Lua::new();
+        let save = || read(&lua, &ctx, &Value::Nil, "ws", "CollisionGroupData");
+        assert!(save()?.is_none()); // Original binary still authoritative.
+        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"kind":"set","sequence":1,"id":"ws","property":"CollisionGroups",
+             "value":"Default^0^-9\\Ghost^3^-2"}
+        ]}), None).unwrap();
+        let Some(Value::String(blob)) = save()? else { panic!("stale binary would be saved") };
+        let hex: String = blob.as_bytes().iter().map(|v| format!("{v:02x}")).collect();
+        let restored = world::World::from_snapshot(&snapshot(json!({"$bytes_hex":hex})), None).unwrap();
+        let groups = super::super::geometry::query_groups(&restored, "ws")?;
+        assert_eq!(groups.rows.len(), 2);
+        assert_eq!(groups.rows[1].id, 3);
+        assert_eq!(groups.rows[1].name, "Ghost");
+        assert!(!groups.collidable("Default","Ghost"));
+        Ok(())
+    }
 
     #[test]
     fn attributes_are_written_in_the_form_studio_reads() {

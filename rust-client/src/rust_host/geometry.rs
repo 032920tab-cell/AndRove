@@ -6018,6 +6018,20 @@ fn group_table(ctx: &WorldRef, root: &str) -> mlua::Result<GroupTable> {
     group_table_in_world(&ctx.borrow(), root)
 }
 
+pub(super) fn prefers_text_groups(world: &world::World, target: &str) -> bool {
+    let data = world::local_data(world, target);
+    let binary = "CollisionGroupData";
+    let text = "CollisionGroups";
+    let local = |key| data.is_some_and(|d| d.local_overrides.contains_key(key));
+    if local(binary) || local(text) {
+        !local(binary)
+    } else if let Some(p) = world.nodes.projected(target) {
+        crate::physics_properties::latest_key(p.raw(), binary, text) == text
+    } else {
+        data.is_some_and(|d| d.revisions.get(text) > d.revisions.get(binary))
+    }
+}
+
 pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupTable> {
     let mut candidate = Some(root.to_owned());
     let mut resolved = None;
@@ -6053,19 +6067,8 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
         Some(root.as_str())
     };
     let read_group_prop = |target: &str| {
-        let data = world::local_data(world,target);
-        let binary = "CollisionGroupData";
-        let text = "CollisionGroups";
-        let local = |key| data.is_some_and(|d| d.local_overrides.contains_key(key));
-        let legacy = if local(binary) || local(text) {
-            !local(binary)
-        } else if let Some(p) = world.nodes.projected(target) {
-            crate::physics_properties::latest_key(p.raw(),binary,text) == text
-        } else {
-            data.is_some_and(|d| d.revisions.get(text) > d.revisions.get(binary))
-        };
-        if legacy {
-            return world::get_property_from_world(world,target,text).ok().map(|v| (v,true));
+        if prefers_text_groups(world, target) {
+            return world::get_property_from_world(world,target,"CollisionGroups").ok().map(|v| (v,true));
         }
         if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroupData") {
             Some((v, false))
