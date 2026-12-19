@@ -226,7 +226,7 @@ impl AgentParameters {
                 } else if b.low[1] > y + 0.08 {
                     air.high[1] = air.high[1].min(b.low[1] - 0.08 - 1e-4);
                 } else {
-                    return nav.supporting_storey(position, MAX_STEP_UP, 0.08, self, &mut Vec::new()).is_some();
+                    return nav.supporting_storey(position, MAX_STEP_UP, 0.08, self).is_some();
                 }
             }
             monitor.remember_air(air);
@@ -2056,10 +2056,11 @@ fn stacked_walk_probes_only_evaluate_the_reachable_storey() {
     assert_eq!(nav.layers_at(0.,0.,&params).len(),31);
     let mut surfaces = Vec::new();
     FLOOR_SPILLS.with(|count| count.set(0));
-    nav.standing_surfaces_at(0.,0.,0.,184.,&params,&mut surfaces);
+    nav.visit_standing(0.,0.,0.,184.,&params,|y, cost, label| surfaces.push((y,cost,label)));
     assert_eq!(surfaces.len(),24);
     assert_eq!(FLOOR_SPILLS.with(|count| count.get()),0);
-    nav.standing_surfaces_at(0.,0.,0.,240.,&params,&mut surfaces);
+    surfaces.clear();
+    nav.visit_standing(0.,0.,0.,240.,&params,|y, cost, label| surfaces.push((y,cost,label)));
     assert_eq!(surfaces.len(),31);
     assert_eq!(surfaces.last().unwrap().0,240.);
     assert_eq!(FLOOR_SPILLS.with(|count| count.get()),1);
@@ -3239,59 +3240,33 @@ impl NavWorld {
         }
     }
 
-    /// Every surface an agent can stand on in the column at `(x, z)` with a
-    /// top between `y_lo` and `y_hi`, as `(y, cost_mult, label)`.
-    fn standing_surfaces_at(
-        &self,
-        x: f64,
-        z: f64,
-        y_lo: f64,
-        y_hi: f64,
-        params: &AgentParameters,
-        out: &mut Vec<(f64, f64, String)>,
+    fn visit_standing(
+        &self, x: f64, z: f64, low: f64, high: f64, params: &AgentParameters,
+        mut visit: impl FnMut(f64, f64, String),
     ) {
-        self.standing_surfaces_at_with(x, z, y_lo, y_hi, params, true, out)
-    }
-
-    /// `standing_surfaces_at`; with `radius_clear` false, the surfaces the
-    /// agent's center can stand on however close a wall is. This endpoint
-    /// probe also retains infinite costs so a forbidden floor isn't skipped.
-    #[allow(clippy::too_many_arguments)]
-    fn standing_surfaces_at_with(
-        &self,
-        x: f64,
-        z: f64,
-        y_lo: f64,
-        y_hi: f64,
-        params: &AgentParameters,
-        radius_clear: bool,
-        out: &mut Vec<(f64, f64, String)>,
-    ) {
-        out.clear();
-        self.visit_floor_tops::<false>(x, z, y_lo, y_hi, |y| {
-            let standing = if radius_clear {
-                self.evaluate_standing(x, y, z, params)
-            } else {
-                self.standing_cost(x, y, z, params, false)
-            };
-            if let Some((cost, label)) = standing {
-                out.push((y, cost, label));
+        self.visit_floor_tops::<false>(x, z, low, high, |y| {
+            if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
+                visit(y, cost, label);
             }
         });
     }
 
-    // Identify the supporting storey before checking radius and costs.
-    // Prefer a floor below a marker to the top of a nearby ceiling, but
-    // still allow markers embedded in the floor itself.
+    // Prefer the nearest floor below the marker, even if forbidden or
+    // too close to a wall. Only check radius after choosing the storey.
     fn supporting_storey(
         &self, p: [f64; 3], below: f64, above: f64, params: &AgentParameters,
-        surfaces: &mut Vec<(f64, f64, String)>,
     ) -> Option<(f64, f64, String)> {
-        self.standing_surfaces_at_with(p[0], p[2], p[1]-below, p[1]+above, params, false, surfaces);
-        surfaces.drain(..).min_by(|a, b| {
-            (a.0 > p[1] + 0.08).cmp(&(b.0 > p[1] + 0.08))
-                .then_with(|| (p[1] - a.0).abs().total_cmp(&(p[1] - b.0).abs()))
-        })
+        let mut best = None;
+        let rank = |y: f64| (y > p[1] + 0.08, (p[1] - y).abs());
+        self.visit_floor_tops::<false>(p[0], p[2], p[1]-below, p[1]+above, |y| {
+            if let Some((floor, _, _)) = &best {
+                if rank(y) >= rank(*floor) { return; }
+            }
+            if let Some((cost, label)) = self.standing_cost(p[0], y, p[2], params, false) {
+                best = Some((y, cost, label));
+            }
+        });
+        best
     }
 
     /// Resolve a query endpoint (`start` or `finish`) onto the nearest walkable
@@ -3317,11 +3292,10 @@ impl NavWorld {
         params: &AgentParameters,
     ) -> Option<([f64; 3], f64, String, Option<[f64; 3]>)> {
         let (y_lo, y_hi) = (p[1] - SNAP_EXTENT, p[1] + SNAP_EXTENT);
-        let mut surfaces = Vec::new();
         let mut best: Option<(f64, [f64; 3], f64, String)> = None;
 
         let column_floor = self.supporting_storey(
-            p, SNAP_VERTICAL_ALLOWANCE, SNAP_VERTICAL_ALLOWANCE, params, &mut surfaces,
+            p, SNAP_VERTICAL_ALLOWANCE, SNAP_VERTICAL_ALLOWANCE, params,
         );
         if let Some((floor, cost, label)) = column_floor {
             if !cost.is_finite() { return None; }
@@ -3335,13 +3309,12 @@ impl NavWorld {
 
         // No close, usable floor in this column. Compare distant surfaces
         // against nearby spots in the surrounding rings.
-        self.standing_surfaces_at(p[0], p[2], y_lo, y_hi, params, &mut surfaces);
-        for (y, cost, label) in surfaces.drain(..) {
+        self.visit_standing(p[0], p[2], y_lo, y_hi, params, |y, cost, label| {
             let score = ((p[1] - y).abs() - SNAP_VERTICAL_ALLOWANCE).max(0.0).powi(2);
             if best.as_ref().is_none_or(|b| score < b.0) {
                 best = Some((score, [p[0], y, p[2]], cost, label));
             }
-        }
+        });
         if best.as_ref().is_some_and(|b| b.0 == 0.0) {
             return best.map(|(_, pos, cost, label)| (pos, cost, label, None));
         }
@@ -3369,14 +3342,14 @@ impl NavWorld {
                             continue;
                         }
                         let (x, z) = (p[0] + i as f64 * step, p[2] + j as f64 * step);
-                        self.standing_surfaces_at(x, z, y_lo, y_hi, params, &mut surfaces);
-                        let h = (x - p[0]).hypot(z - p[2]);
-                        for (y, cost, label) in surfaces.drain(..) {
-                            let score = (h - radius).max(0.0).powi(2) + (p[1] - y).powi(2);
+                        let horizontal = ((x - p[0]).hypot(z - p[2]) - radius).max(0.).powi(2);
+                        if best.as_ref().is_some_and(|b| horizontal >= b.0) { continue; }
+                        self.visit_standing(x, z, y_lo, y_hi, params, |y, cost, label| {
+                            let score = horizontal + (p[1] - y).powi(2);
                             if best.as_ref().is_none_or(|b| score < b.0) {
                                 best = Some((score, [x, y, z], cost, label));
                             }
-                        }
+                        });
                     }
                 }
                 ring += 1;
@@ -3396,7 +3369,6 @@ impl NavWorld {
         params: &AgentParameters,
     ) -> Option<([f64; 3], f64, String)> {
         const STEP: f64 = 0.5;
-        let mut surfaces = Vec::new();
         let mut best: Option<(f64, [f64; 3], f64, String)> = None;
         for ring in 1..=24i32 {
             let r = ring as f64 * STEP;
@@ -3409,13 +3381,13 @@ impl NavWorld {
                         continue;
                     }
                     let (x, z) = (p[0] + i as f64 * STEP, p[2] + j as f64 * STEP);
-                    self.standing_surfaces_at(x, z, floor - 0.5, floor + 0.5, params, &mut surfaces);
                     let h = (x - p[0]).hypot(z - p[2]);
-                    for (y, cost, label) in surfaces.drain(..) {
+                    if best.as_ref().is_some_and(|b| h >= b.0) { continue; }
+                    self.visit_standing(x, z, floor - 0.5, floor + 0.5, params, |y, cost, label| {
                         if best.as_ref().is_none_or(|b| h < b.0) {
                             best = Some((h, [x, y, z], cost, label));
                         }
-                    }
+                    });
                 }
             }
         }

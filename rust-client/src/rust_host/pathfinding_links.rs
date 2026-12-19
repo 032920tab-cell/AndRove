@@ -97,12 +97,11 @@ pub(super) fn project(
     params: &AgentParameters,
     anchors: Vec<Anchors>,
 ) -> Vec<Link> {
-    let mut surfaces = Vec::new();
-    let mut project_stop = |[x, y, z]: [f64; 3]| {
+    let project_stop = |[x, y, z]: [f64; 3]| {
         // Accept markers just above the deck or embedded in its floor.
         // Unlike a query endpoint, never search sideways across open space.
         let (floor, _, _) = nav.supporting_storey(
-            [x, y, z], params.height.clamp(4.0, 12.0), STEP_CLIMB, params, &mut surfaces,
+            [x, y, z], params.height.clamp(4.0, 12.0), STEP_CLIMB, params,
         )?;
         let (cost, label) = nav.evaluate_standing(x, floor, z, params)?;
         Some(Stop {
