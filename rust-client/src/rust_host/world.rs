@@ -2171,7 +2171,7 @@ impl World {
                     // Resolve alternate spellings before losing queue order.
                     // A create providing any spelling supersedes the whole set.
                     if !early.is_empty() {
-                        for &(class, keys) in PART_FIELD_ALIASES {
+                        for &(class, keys) in RECEIVED_FIELD_ALIASES {
                             let Some((_,winner)) = keys.iter().rev().copied()
                                 .filter_map(|key| early.get(key).map(|(seq,_)| (*seq,key)))
                                 .max_by_key(|(seq,_)| *seq) else { continue; };
@@ -2544,7 +2544,7 @@ impl World {
                         }
                         if projected.is_some() {
                             if node.data.is_some() {
-                                for &(class, keys) in PART_FIELD_ALIASES {
+                                for &(class, keys) in RECEIVED_FIELD_ALIASES {
                                     if node.revisions.is_empty() { break; }
                                     if keys.contains(&key.as_str()) && class_is_a(&node.class_name, class) {
                                         for &other in keys {
@@ -5645,7 +5645,8 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
 }
 
 // First spelling wins equal revisions, as in ReadOnlyNode::latest_key.
-const PART_FIELD_ALIASES: &[(&str, &[&str])] = &[
+const RECEIVED_FIELD_ALIASES: &[(&str, &[&str])] = &[
+    ("Instance", &["Archivable", "archivable"]),
     ("WeldConstraint", &["Part0Internal", "Part0"]),
     ("WeldConstraint", &["Part1Internal", "Part1"]),
     ("Part", &["Shape", "shape"]),
@@ -6900,6 +6901,7 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
 
 pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> {
     match key {
+        "Archivable" => Some("archivable"),
         "Part0" | "Part1" if class == "WeldConstraint" => super::world_aliases::wire_key(class, key),
         "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
         "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
@@ -9349,7 +9351,7 @@ pub fn clone_instance_tree(
         if !seen.insert(id.clone()) {
             continue;
         }
-        if respect_archivable && !is_archivable(ctx, &id)? {
+        if respect_archivable && id != root_id && !is_archivable(ctx, &id)? {
             continue;
         }
         let kids = children(ctx, &id);
@@ -9365,6 +9367,14 @@ pub fn clone_instance_tree(
     // copied source IDs large. Neither is needed during the clone peak.
     drop(pending);
     drop(seen);
+    clone_selected(lua, ctx, root_id, selected)
+}
+
+// Only selected instances receive new IDs. References to everything else
+// stay external, including children of an Instance.fromExisting source.
+fn clone_selected(
+    lua: &Lua, ctx: &WorldRef, root_id: &str, selected: Vec<String>,
+) -> mlua::Result<Value> {
     let mut id_map = HashMap::with_capacity(selected.len());
     {
         let mut world = ctx.borrow_mut();
@@ -9442,6 +9452,9 @@ pub fn clone_instance_tree(
             }
         }
         properties.extend(original.local_overrides.snapshots());
+        if newer_wire(&original, "Archivable", "archivable") {
+            properties.insert("Archivable".into(), get_property(ctx, source_id, "Archivable")?);
+        }
         let keys: &[&str] = match original.class_name.as_ref() {
             "WeldConstraint" => {
                 // Clones lose revision ordering. Store only the effective
@@ -11987,7 +12000,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     instance_table.set(
         "fromExisting",
         lua.create_function(|lua, args: MultiValue| {
-            use mlua::ObjectLike as _;
             let Some(first) = args.front() else {
                 return Err(mlua::Error::RuntimeError(
                     "missing argument #1 to 'fromExisting' (Instance expected)".into(),
@@ -11999,28 +12011,23 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     luau_typeof(lua, first)
                 )));
             };
-            if ud.borrow::<InstanceHandle>().is_err() {
+            let Ok(handle) = ud.borrow::<InstanceHandle>() else {
                 return Err(mlua::Error::RuntimeError(format!(
                     "invalid argument #1 to 'fromExisting' (Instance expected, got {})",
                     luau_typeof(lua, first)
                 )));
+            };
+            let ctx = handle.ctx()?;
+            let id = handle.id.clone();
+            drop(handle);
+            require_serial(lua, &ctx, "Instance.fromExisting")?;
+            if matches!(ctx.borrow().nodes.class_name(&id), Some("RunService" | "LogService")) {
+                return Ok(Value::Nil);
             }
-            let archivable: bool = ud.get("Archivable").unwrap_or(true);
-            if !archivable {
-                ud.set("Archivable", true)?;
+            if let Some(message) = locked_instance_error(&ctx, &id, LockedAction::Clone) {
+                return Err(mlua::Error::RuntimeError(message));
             }
-            let copy: Value = ud.call_method("Clone", ())?;
-            let copy = copy;
-            if !archivable {
-                ud.set("Archivable", false)?;
-            }
-            if let Value::UserData(c) = &copy {
-                c.call_method::<()>("ClearAllChildren", ())?;
-                if !archivable {
-                    c.set("Archivable", false)?;
-                }
-            }
-            Ok(copy)
+            clone_selected(lua, &ctx, &id, vec![id.to_string()])
         })?,
     )?;
     globals.set("Instance", instance_table)?;

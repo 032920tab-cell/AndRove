@@ -2184,7 +2184,9 @@ fn find_shared_field(
 fn is_revision_tracked_property(key: &str) -> bool {
     matches!(
         key,
-        "CFrame"
+        "Archivable"
+            | "archivable"
+            | "CFrame"
             | "ReplicationPV"
             | "Position"
             | "Orientation"

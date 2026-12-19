@@ -1311,20 +1311,23 @@ fn received_archivable_alias_tracks_server_changes_in_shared_and_eager_worlds() 
         let initial=command(&mut session,json!({"op":"execute","source":
             format!("p=game.Display;assert(p.Archivable and p.archivable);assert(p.Transparency=={});assert(not pcall(function() return game.Unknown.Archivable end));assert(not pcall(function() return game.Unknown.Transparency end)); changes=0;p:GetPropertyChangedSignal('Archivable'):Connect(function() changes+=1 end)", if omitted {0.0} else {0.4})}));
         assert_eq!(initial["ok"],true,"{initial}");
-        for sequence in 2..=3 {
+        for sequence in 2..=5 {
             if sequence==3 {
                 let changed=command(&mut session,json!({"op":"execute","source":"p.Archivable=true;assert(p.Archivable)"}));
                 assert_eq!(changed["ok"],true,"{changed}");
             }
             let delta=json!({"version":1,"delta":true,"sequence":sequence,"actions":[
-                {"kind":"set","sequence":sequence,"id":"p","fields":{"archivable":false}}
+                {"kind":"set","sequence":sequence,"id":"p","fields":if sequence==4 {
+                    json!({"Archivable":true})
+                } else { json!({"archivable":false}) }}
             ]});
             store.apply_delta(&delta).unwrap();
             let next=SharedWorldView::projected(store.view(),context.clone());
             let update=session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}),shared.then_some(&next)).unwrap();
             assert_eq!(update["ok"],true,"{update}");
-            let result=command(&mut session,json!({"op":"execute","source":"return p.Archivable,p.archivable,changes"}));
-            assert_eq!(result["values"],json!([false,false,if sequence==2 {1.} else {3.}]),"{result}");
+            let result=command(&mut session,json!({"op":"execute","source":"return p.Archivable,p.archivable,changes,p:Clone() ~= nil"}));
+            let enabled = sequence == 4;
+            assert_eq!(result["values"],json!([enabled,enabled,if sequence==2 {1.} else {sequence as f64},enabled]),"shared={shared} seq={sequence} {}",result["error"]);
         }
     }
     assert!(super::super::world_aliases::from_wire("Part","archivable",&json!("false")).is_err());

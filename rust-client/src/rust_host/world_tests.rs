@@ -5863,6 +5863,39 @@ fn created_mass_reports_supersede_queued_geometry_until_next_shape_edit() -> mlu
 }
 
 #[test]
+fn from_existing_copies_only_the_source_without_archivable_writes() -> mlua::Result<()> {
+    let ctx = fixture();
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua,&ctx)?;
+    lua.load(r#"
+        source = Instance.new("ObjectValue")
+        source.Name = "Template"
+        source.Archivable = false
+        source:SetAttribute("Score", 42)
+        source:AddTag("Tagged")
+        source.Value = Instance.new("Folder",source)
+        for i=1,64 do Instance.new("Folder",source.Value) end
+        changes=0
+        source:GetPropertyChangedSignal("Archivable"):Connect(function() changes+=1 end)
+        assert(source:Clone() == nil)
+    "#).exec()?;
+    let before = ctx.borrow().nodes.len();
+    lua.load(r#"
+        local copy = Instance.fromExisting(source)
+        assert(changes == 0 and not source.Archivable, "source modified")
+        assert(copy ~= source and copy.Parent == nil and copy.Name == source.Name)
+        assert(not copy.Archivable and #copy:GetChildren() == 0)
+        assert(copy.Value == source.Value and #source.Value:GetChildren() == 64)
+        assert(copy:GetAttribute("Score") == 42 and copy:HasTag("Tagged"))
+        assert(not pcall(Instance.fromExisting,Vector3.zero))
+    "#).exec()?;
+    assert_eq!(ctx.borrow().nodes.len(),before+1);
+    Ok(())
+}
+
+#[test]
 fn projected_clone_remaps_queued_references_and_preserves_local_edits() -> mlua::Result<()> {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
