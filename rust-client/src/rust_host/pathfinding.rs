@@ -2238,6 +2238,35 @@ fn snap_ring(ring: i32) -> impl Iterator<Item = (i32, i32)> {
 }
 
 #[test]
+fn flat_walk_skips_remote_exclusions_but_keeps_discounted_detours() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,Vector3.new(128,2,64),Vector3.new(0,-1,0)
+        strip=Instance.new("Part",workspace)
+        strip.Anchored,strip.CanCollide=true,false
+        strip.Size,strip.Position=Vector3.new(72,8,4),Vector3.new(0,4,10)
+        local modifier=Instance.new("PathfindingModifier",strip)
+        modifier.PassThrough,modifier.Label=true,"Road"
+    "#).exec().unwrap();
+    let check = |cost, direct| {
+        let mut params=AgentParameters::default();
+        params.can_jump=false;
+        params.costs.insert("Road".into(),cost);
+        ROUTE_EXPANSIONS.with(|n| n.set(0));
+        let (status, points) = navigation_compute(&ctx,&params,[-48.,0.,0.],[48.,0.,0.]);
+        assert_eq!(status,"Success");
+        assert_eq!(ROUTE_EXPANSIONS.with(|n| n.get())==0,direct);
+        points
+    };
+    check(f64::INFINITY,true);
+    check(2.,true);
+    assert!(check(0.1,false).iter().any(|p| p.label=="Road"));
+    lua.load("strip.Position=Vector3.new(0,4,2.5)").exec().unwrap();
+    assert!(check(f64::INFINITY,false).iter().any(|p| p.position[2]<0.));
+}
+
+#[test]
 fn flat_route_skips_remote_walls_but_respects_body_clearance() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -2328,12 +2357,11 @@ fn snap_rings_keep_original_tie_order_without_interior_points() {
 impl NavWorld {
     // Conservatively clip the centerline against an obstacle expanded
     // by the agent's footprint. A miss proves the entire walk is clear.
-    fn outside_walk(solid: &SolidObstacle, from: [f64;3], to: [f64;3], params: &AgentParameters) -> bool {
-        let b = solid.bounds;
-        if b.low[1] > from[1] + params.height + 1e-4 || b.high[1] < from[1] - 0.12 {
+    fn outside_walk(b: Bounds, from: [f64;3], to: [f64;3], height: f64, radius: f64) -> bool {
+        if b.low[1] > from[1] + height + 1e-4 || b.high[1] < from[1] - 0.12 {
             return true;
         }
-        let pad = (params.radius * f64::from(solid.clearance_scale)).max(0.05) + 1e-4;
+        let pad = radius.max(0.05) + 1e-4;
         let (mut lo, mut hi) = (0_f64, 1_f64);
         for axis in [0,2] {
             let d = to[axis] - from[axis];
@@ -2355,6 +2383,14 @@ impl NavWorld {
     // A clear line is only sufficient when the union supports every
     // point and all surfaces have the same cost and waypoint label.
     fn flat_walk(&self, from: [f64;3], to: [f64;3], cost: f64, label: &str, params: &AgentParameters) -> bool {
+        // Zone costs multiply the surface rate. Even an off-route
+        // discount may be cheaper than walking straight to the goal.
+        for zone in &self.zones {
+            let radius = zone_radius(params.radius, zone.clearance_scale);
+            if zone.cost_mult < 1. || !Self::outside_walk(zone.bounds, from, to, params.height, radius) {
+                return false;
+            }
+        }
         if self.solids.len() == 1 {
             return matches!(self.solids[0].geom, ShapeGeometry::AxisAlignedYBox { .. });
         }
@@ -2363,7 +2399,8 @@ impl NavWorld {
         for solid in &self.solids {
             // Even a distant discount can make a detour preferable.
             if solid.cost_mult < cost { return false; }
-            if Self::outside_walk(solid, from, to, params) { continue; }
+            let radius = params.radius * f64::from(solid.clearance_scale);
+            if Self::outside_walk(solid.bounds, from, to, params.height, radius) { continue; }
             let ShapeGeometry::AxisAlignedYBox { center, half, rot_xz: r } = &solid.geom else {
                 return false;
             };
@@ -4243,7 +4280,7 @@ fn run_compute(
 
     // Keep raw routes and alternate traversal choices on A*.
     if smooth && start_column.is_none() && finish_column.is_none()
-        && nav.zones.is_empty() && nav.links.is_empty()
+        && nav.links.is_empty()
         && start_snapped[1] == finish_snapped[1]
         && start_cost == finish_cost && start_label == finish_label
         && params.covered_edge(start_snapped, finish_snapped)
