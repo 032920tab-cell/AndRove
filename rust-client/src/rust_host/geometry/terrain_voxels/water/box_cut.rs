@@ -345,19 +345,21 @@ impl Cut {
             let b = sub3(pair[1], poly[0]);
             let area = sign * dot3(cross(a, b), normal).abs() * 0.5;
             let dv = area * h / 3.;
-            self.volume += dv;
-            let sum = add3(poly[0], add3(pair[0], pair[1]));
-            self.moment = add3(self.moment, scale3(sum, dv * 0.25));
-            if let Some(w) = self.omega {
-                // Signed tetrahedron with fourth vertex at the part origin.
-                let angular = |r| cross(r, cross(w, r));
-                let load = add3(add3(angular(poly[0]), angular(sum)),
-                                add3(angular(pair[0]), angular(pair[1])));
-                self.load = add3(self.load, scale3(load, dv / 20.));
-            }
+            self.tetra(poly[0], pair[0], pair[1], dv);
             if water {
                 self.slope += area * normal[1];
             }
+        }
+    }
+
+    fn tetra(&mut self, a: V, b: V, c: V, dv: f64) {
+        self.volume += dv;
+        let sum = add3(a, add3(b, c));
+        self.moment = add3(self.moment, scale3(sum, dv * 0.25));
+        if let Some(w) = self.omega {
+            let angular = |r| cross(r, cross(w, r));
+            let load = add3(add3(angular(a), angular(sum)), add3(angular(b), angular(c)));
+            self.load = add3(self.load, scale3(load, dv / 20.));
         }
     }
 
@@ -440,6 +442,45 @@ impl MeshProbe {
             rotated(faces,rotation).collect::<Option<_>>()?
         };
         Some(Self { center, triangles })
+    }
+
+    // Place the integration origin on the shore plane. The closing cap
+    // then has zero tetrahedral volume, and its area is the negative
+    // projected area of the remaining oriented surface.
+    pub(super) fn plane(&self, normal: V, height: f64, top: f64, omega: Option<V>) -> Option<Immersion> {
+        let origin = scale3(normal, height);
+        let mut cut = Cut::with_spin(omega);
+        let mut total = 0.;
+        let mut nearest = f64::INFINITY;
+        let mut farthest = f64::NEG_INFINITY;
+        let mut rim = f64::NEG_INFINITY;
+        for &tri in &self.triangles {
+            for p in tri {
+                let d = dot3(p, normal);
+                nearest = nearest.min(d);
+                farthest = farthest.max(d);
+                rim = rim.max(p[0]*normal[0] + p[2]*normal[2]);
+            }
+            let [a,b,c] = tri.map(|p| sub3(p, origin));
+            total += dot3(a, cross(b, c)) / 6.;
+            let mut poly = [[0.;3];10];
+            poly[..3].copy_from_slice(&[a,b,c]);
+            let n = Cut::clip(&mut poly, 3, &[(normal,0.)]);
+            if n < 3 { continue; }
+            for pair in poly[1..n].windows(2) {
+                let [a,b,c] = [poly[0],pair[0],pair[1]];
+                let area = cross(sub3(b,a), sub3(c,a));
+                cut.slope -= 0.5 * dot3(area,normal) * normal[1];
+                cut.tetra(a,b,c,dot3(a,area)/6.);
+            }
+        }
+        let mut wet = mesh_result(cut, add3(self.center,origin), total)?;
+        wet.shape_clipped = true;
+        wet.touches = nearest <= height + 1e-7;
+        wet.submerged = farthest <= height && rim + (top-self.center[1])*normal[1]
+            + CELL_SIZE*normal[1].max(0.) <= height;
+        if farthest <= height { wet.gradient = 0.; }
+        Some(wet)
     }
 
     pub(super) fn overhead(&self, top: f64, visit: impl FnOnce(&mut dyn FnMut(V, V, f64))) -> bool {
@@ -706,6 +747,10 @@ pub(super) fn integrate_complete(
             }
         }
     }
+    mesh_result(cut, center, total)
+}
+
+fn mesh_result(mut cut: Cut, center: V, total: f64) -> Option<Immersion> {
     if total == 0. || !total.is_finite() || !cut.volume.is_finite()
         || !cut.moment.iter().all(|v| v.is_finite()) || !cut.slope.is_finite() {
         return None;
@@ -715,6 +760,30 @@ pub(super) fn integrate_complete(
     cut.moment = scale3(cut.moment, total.signum());
     cut.slope *= total.signum();
     Some(cut.result(center, total.abs()))
+}
+
+#[test]
+fn mesh_water_plane_preserves_spin_gradient_and_reversed_winding() {
+    let mesh = crate::rust_host::geometry::FixedGeometry::from_hulls(vec![
+        (0..8).map(|i| std::array::from_fn(|j| if i & (1<<j) == 0 { -1. } else { 1. })).collect()
+    ]);
+    let mut probe = MeshProbe {
+        center: [1e6, 3., -1e6],
+        triangles: mesh.water_faces().unwrap().to_vec(),
+    };
+    for _ in 0..2 {
+        let wet = probe.plane(WORLD[1], 0., 4., Some([1.,2.,3.])).unwrap();
+        assert!((wet.fraction-0.5).abs() < 1e-12);
+        assert!((wet.gradient-0.5).abs() < 1e-12);
+        assert_eq!(wet.center, [1e6,2.5,-1e6]);
+        // The submerged box is 2 x 1 x 2, centered at y = 2.5.
+        assert!(length3(sub3(wet.spin_load.unwrap(), [5./12.,4./3.,1.25])) < 1e-12);
+        let wall = probe.plane(WORLD[0], -1., 4., None).unwrap();
+        assert!(wall.touches && wall.fraction == 0. && wall.gradient == 0.);
+        assert!(!probe.plane(WORLD[1], 4.99, 4., None).unwrap().submerged);
+        assert!(probe.plane(WORLD[1], 5., 4., None).unwrap().submerged);
+        for tri in &mut probe.triangles { tri.swap(1,2); }
+    }
 }
 
 #[test]

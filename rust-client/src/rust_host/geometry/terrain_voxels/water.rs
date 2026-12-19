@@ -1531,7 +1531,7 @@ pub(crate) fn sample_bounds(
         if let Some(Pool::Shell(shell)) = &pool {
             if shell.drains(lo,hi).next().is_some() {
                 cost += 1;
-            } else if cost > 0 && (primitive_cut.is_some() || sphere.is_some()) {
+            } else if cost > 0 && (primitive_cut.is_some() || sphere.is_some() || mesh.is_some()) {
                 // The grid estimate counts empty space between sparse edits.
                 // Only a real override in the probe (including sensor headroom)
                 // should disable the exact plane cut.
@@ -1554,6 +1554,11 @@ pub(crate) fn sample_bounds(
                     let center = scale3(add3(min,max),0.5);
                     let (normal,height) = shell.single_plane(center,lower,upper)?;
                     return Some(cut(normal,height));
+                }
+                if let Some((part,center,rotation,half)) = mesh {
+                    let (normal,height) = shell.single_plane(center,lower,upper)?;
+                    return box_cut::MeshProbe::new(&w,part,center,rotation,half,1)?
+                        .plane(normal,height,max[1],omega);
                 }
                 let (center,r) = sphere?;
                 if r <= 0. { return None; }
@@ -1582,7 +1587,7 @@ pub(crate) fn sample_bounds(
             // A second boundary or edit above the body can invalidate the
             // overhead test without changing contact. A partial cut already
             // rules out full submersion; a full cut still needs headroom.
-            if sensor && (primitive_cut.is_some() || sphere.is_some()) {
+            if sensor && (primitive_cut.is_some() || sphere.is_some() || mesh.is_some()) {
                 let top = max.map(|v| v+pad);
                 let mut clear = true;
                 if cost > 0 {

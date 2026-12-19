@@ -1137,6 +1137,27 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     let barrel = physics_water::immersion(&ctx,"pond","probe",2,[4.,11.,0.],&rot,[1.;3],false);
     assert!((barrel.fraction-0.5).abs()<1e-9 && barrel.gradient==0.,"{barrel:?}");
     lua.load(format!("{SETUP}\n{}",r#"
+        local assets=game:GetService("AssetService")
+        local m=assets:CreateEditableMesh()
+        local a,b,c,d=m:AddVertex(Vector3.zero),m:AddVertex(v(2,0,0)),m:AddVertex(v(0,2,0)),m:AddVertex(v(0,0,2))
+        m:AddTriangle(a,c,b);m:AddTriangle(a,b,d);m:AddTriangle(a,d,c);m:AddTriangle(b,c,d)
+        local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
+        mesh.Parent=workspace
+        mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+        local s=Instance.new("FluidForceSensor",mesh)
+        local weight=mesh.Mass*workspace.Gravity
+        -- Local Y follows the shore normal. Removing the upper half
+        -- of the height removes just 1/8 of this tetrahedron.
+        mesh.CFrame=cf(0,12,0)*CFrame.Angles(0,0,math.pi/4)
+        near(s.BuoyancyForce.Y/weight,7/8,.0001)
+        mesh.CFrame=cf(0,12,0)*CFrame.Angles(0,0,-3*math.pi/4)
+        near(s.BuoyancyForce.Y/weight,1/8,.0001)
+        local probe=Instance.new("BuoyancySensor",mesh)
+        mesh.CFrame=cf(0,13.25,0)*CFrame.Angles(0,0,-math.pi/2)
+        assert(not probe.TouchingSurface,"dry mesh corner")
+        mesh:Destroy()
+    "#)).exec().unwrap();
+    lua.load(format!("{SETUP}\n{}",r#"
         local p,s=part(0,12,.25)
         local _,dry=part(-2,14,1)
         assert(s.TouchingSurface and not s.FullySubmerged)
