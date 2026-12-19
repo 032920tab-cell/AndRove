@@ -2163,6 +2163,22 @@ impl World {
                         .or_else(|| early_parent.map(|(_, value)| value))
                         .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
+                    // Shape and its wire spelling describe one field. Resolve
+                    // queued revisions before the create loses their ordering.
+                    if (early.contains_key("Shape") || early.contains_key("shape"))
+                        && class_is_a(class_str, "Part")
+                    {
+                        let supplied = |key: &str| record.get("properties").and_then(|p| p.get(key)).is_some()
+                            || projected.as_ref().is_some_and(|p| p.has_property(key));
+                        if supplied("Shape") || supplied("shape") {
+                            early.remove("Shape");
+                            early.remove("shape");
+                        } else if let (Some((public, _)), Some((wire, _))) =
+                            (early.get("Shape"), early.get("shape"))
+                        {
+                            early.remove(if wire > public { "Shape" } else { "shape" });
+                        }
+                    }
                     // A projected create can omit fields sent before its record
                     // existed. Keep only those gaps, never shadow explicit nil.
                     early.retain(|key, _| {
@@ -2492,6 +2508,12 @@ impl World {
                         }
                         if projected.is_some() {
                             if node.data.is_some() {
+                                if matches!(key.as_str(), "Shape" | "shape") && class_is_a(&node.class_name, "Part") {
+                                    let other = if key == "Shape" { "shape" } else { "Shape" };
+                                    if node.revisions.remove(other).is_some() {
+                                        node.properties.remove(other);
+                                    }
+                                }
                                 if node.revisions.contains_key(key) {
                                     node.properties.remove(key);
                                 }
@@ -6357,11 +6379,11 @@ fn get_property_from_projected(
     projected: &ProjectedNode,
     key: &str,
 ) -> mlua::Result<Json> {
-    let received = projected.property(key).map_err(mlua::Error::RuntimeError)?;
+    let mut received = projected.property(key).map_err(mlua::Error::RuntimeError)?;
     if received.is_none() && !projected.has_property(key) {
-        if let Some(value) = local_properties.and_then(|props| props.local(key)) {
-            return Ok(value.clone());
-        }
+        // Queued fields are still received data: normalize enum numbers just
+        // as for a value read directly from the shared snapshot.
+        received = local_properties.and_then(|props| props.local(key)).cloned();
     }
     let received = received
         .filter(|value| !value.is_null() || value_object_default(class_name, key).is_none());
@@ -6393,6 +6415,11 @@ fn get_property_from_projected(
         if let Some(value) = projected
             .property(wire_key)
             .map_err(mlua::Error::RuntimeError)?
+            .or_else(|| {
+                let queued = local_properties?.local(wire_key)?;
+                (!projected.has_property(wire_key) && !projected.has_property(key))
+                    .then(|| queued.clone())
+            })
         {
             validate_wire_alias_value(class_name, wire_key, &value)
                 .map_err(mlua::Error::RuntimeError)?;

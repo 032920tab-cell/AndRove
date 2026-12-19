@@ -5771,22 +5771,28 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
     let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
     let frame = |x: f64| json!({"$cframe":{"position":[x,2.,3.],
         "rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]}});
-    for key in ["ReplicationPV","CFrame"] {
+    for (key,shape_key,create_block) in [
+        ("ReplicationPV","Shape",false), ("CFrame","shape",false),
+        ("ReplicationPV","Shape",true), ("CFrame","shape",true),
+    ] {
+        let alternate = if shape_key == "Shape" { "shape" } else { "Shape" };
         let ctx = fixture();
         ctx.borrow_mut().tolerate_unknown_sets = true;
         let lua = Lua::new();
         super::install_bindings(&lua,&ctx)?;
         for (seq,x) in [(5,4.),(6,12.)] {
             let mut fields = json!({"Anchored":true,
-                "CanQuery":true,"CanCollide":true,"Shape":1,"Material":256});
+                "CanQuery":true,"CanCollide":true,"Material":256});
             if seq == 6 { fields["ReplicationPV"] = frame(x); }
+            if seq == 6 || create_block { fields[alternate] = json!(1); }
             let node = json!({"id":"late","name":"Late","class_name":"Part","parent":"ws","properties":fields});
             let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":seq,"nodes":[
                 {"id":"ws","class_name":"Workspace","properties":{}},node]})).unwrap();
             let view = SharedWorldView::projected(store.view(),projection.clone());
             let actions = if seq == 5 {
-                json!([{"sequence":4,"kind":"set","id":"late","property":key,"value":frame(x),
-                    "fields":{"Size":{"$vector3":[2.,2.,2.]}}},
+                json!([{"sequence":3,"kind":"set","id":"late","property":alternate,"value":1},
+                    {"sequence":4,"kind":"set","id":"late","property":key,"value":frame(x),
+                    "fields":{"Size":{"$vector3":[2.,2.,2.]},(shape_key):0}},
                     {"sequence":5,"kind":"create","node":node}])
             } else {
                 json!([{"sequence":6,"kind":"set","id":"late","fields":fields}])
@@ -5794,6 +5800,7 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
             ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,
                 "actions":actions}),Some(&view)).unwrap();
             lua.globals().set("expected",x)?;
+            lua.globals().set("block",create_block || seq == 6)?;
             lua.load(r#"
                 local p = workspace.Late
                 assert(p.CFrame.Position.X == expected)
@@ -5809,6 +5816,13 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
                 camera.CFrame = CFrame.new(origin)
                 local hidden = camera:GetPartsObscuringTarget({Vector3.new(expected,-5,3)})
                 assert(table.find(hidden,p), "camera missed queued part")
+                local corner = origin + Vector3.new(0.8,0,0.8)
+                local down = Vector3.new(0,-20,0)
+                assert(p.Shape == (block and Enum.PartType.Block or Enum.PartType.Ball), tostring(p.Shape))
+                assert((workspace:Raycast(corner,down) ~= nil) == block, "ray shape at "..expected)
+                camera.CFrame = CFrame.new(corner)
+                local blockers = camera:GetPartsObscuringTarget({corner+down})
+                assert((table.find(blockers,p) ~= nil) == block, "camera shape at "..expected)
                 camera:Destroy()
                 if expected==12 then
                     assert(not workspace:Raycast(Vector3.new(4,10,3),Vector3.new(0,-20,0)))
@@ -5817,6 +5831,8 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
             if seq == 6 {
                 let w = ctx.borrow();
                 assert!(w.nodes["late"].properties.local("CFrame").is_none());
+                assert!(w.nodes["late"].properties.local(shape_key).is_none());
+                assert!(w.nodes["late"].revisions.get(shape_key).is_none());
                 assert!(w.nodes["late"].revisions.get("CFrame").is_none());
             }
         }
