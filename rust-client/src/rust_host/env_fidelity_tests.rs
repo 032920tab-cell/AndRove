@@ -61,6 +61,28 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
 }
 
 #[test]
+fn instance_metatable_is_locked_like_roblox() {
+    let (lua, _ctx, _sched) = setup();
+    // getmetatable on any Instance returns the locked-string sentinel, while
+    // getrawmetatable still reaches the real (table) metatable, matching Roblox.
+    let (game_mt, part_mt, raw_is_table): (String, String, bool) = lua
+        .load(
+            r#"
+            local part = Instance.new("Part")
+            return
+                tostring(getmetatable(game)),
+                tostring(getmetatable(part)),
+                type(getrawmetatable(game)) == "table"
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(game_mt, "The metatable is locked");
+    assert_eq!(part_mt, "The metatable is locked");
+    assert!(raw_is_table, "getrawmetatable must still return the real metatable");
+}
+
+#[test]
 fn collectgarbage_accepts_only_count_and_answers_whole_kilobytes() {
     let (lua, _ctx, sched) = setup();
     run(

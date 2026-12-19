@@ -19,6 +19,9 @@ struct Root {
 #[derive(Default)]
 struct Roots(HashMap<usize, Root>);
 
+/// Set once the shared Instance metatable has been locked (see refresh).
+struct InstanceMetatableLocked;
+
 // An Actor can receive a whole replacement snapshot without a create/remove
 // journal. A live non-provisional root remains preferred across such merges.
 pub(super) fn root_changed(lua: &Lua, ctx: &WorldRef) -> bool {
@@ -110,13 +113,18 @@ pub(super) fn refresh(
         roots.0.insert(key, root);
     }
     let globals = lua.globals();
-    globals.set(
-        "game",
-        match &game {
-            Some(id) => instance(lua, ctx, id)?,
-            None => Value::Nil,
-        },
-    )?;
+    let game_value = match &game {
+        Some(id) => instance(lua, ctx, id)?,
+        None => Value::Nil,
+    };
+    // Once a real DataModel exists, lock the shared Instance metatable so
+    // getmetatable(game) matches Roblox. Runs once: every Instance handle
+    // shares the metatable, and the DataModel can arrive after install.
+    if matches!(game_value, Value::UserData(_)) && lua.app_data_ref::<InstanceMetatableLocked>().is_none() {
+        super::lock_instance_metatable(lua, &game_value)?;
+        lua.set_app_data(InstanceMetatableLocked);
+    }
+    globals.set("game", game_value)?;
     globals.set(
         "workspace",
         match workspace {

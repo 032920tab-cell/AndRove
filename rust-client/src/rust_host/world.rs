@@ -4220,6 +4220,37 @@ fn instance_from_parts(
     Ok(Value::UserData(userdata))
 }
 
+/// Lock the shared Instance metatable so `getmetatable(game)` returns the
+/// string "The metatable is locked" like Roblox. mlua otherwise sets a
+/// userdata type's `__metatable` to `false`, and `add_meta_field` refuses to
+/// override it, so the field is set here on the live, shared metatable. Every
+/// Instance handle shares this metatable, so one patch covers all of them.
+/// `getrawmetatable` uses `lua_getmetatable` (see raw_vm_debug) which ignores
+/// `__metatable`, so executors still reach the real metatable.
+pub(super) fn lock_instance_metatable(lua: &Lua, instance: &Value) -> mlua::Result<()> {
+    let Value::UserData(userdata) = instance else {
+        return Ok(());
+    };
+    unsafe {
+        lua.exec_raw::<()>((userdata.clone(),), |state| {
+            use mlua::ffi;
+            // stack: [instance]
+            if ffi::lua_getmetatable(state, -1) == 0 {
+                ffi::lua_pop(state, 1);
+                return;
+            }
+            // stack: [instance, metatable]
+            let readonly = ffi::lua_getreadonly(state, -1) != 0;
+            ffi::lua_setreadonly(state, -1, 0);
+            ffi::lua_pushstring_(state, c"The metatable is locked".as_ptr());
+            // stack: [instance, metatable, "The metatable is locked"]
+            ffi::lua_rawsetfield(state, -2, c"__metatable".as_ptr());
+            ffi::lua_setreadonly(state, -1, readonly as _);
+            ffi::lua_pop(state, 2);
+        })
+    }
+}
+
 /// An array of the instances `ids` (GetChildren, GetDescendants). Handles that
 /// already exist are placed by one native call; only the rest go through
 /// `instance_from_parts`.
