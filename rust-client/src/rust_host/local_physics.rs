@@ -3292,7 +3292,7 @@ fn moving_support_load(
             } else { velocity };
             if matches!(class, "RopeConstraint" | "SpringConstraint") && hi.is_finite()
                 && !driven && linear == [0.;3]
-                && rod::orbital_catch(delta, velocity, angular, hi, dt).is_some() {
+                && rod::orbital_catch(delta, velocity, angular, lo, hi, dt).is_some() {
                 return true;
             }
             let mut offset = delta;
@@ -5727,10 +5727,11 @@ fn run_simulation(
         for &(index,side,linear) in &end_pins {
             if regular_steps + boundaries.len() >= cap { break; }
             let mc = &mech_constraints[index];
-            let length = match mc.kind {
-                ConstraintKind::Rope { length, winch: None, .. } => length,
-                ConstraintKind::Spring { limits_enabled: true, max_length, stiffness,
-                    damping, max_force, .. } if max_force == 0. || (stiffness == 0. && damping == 0.) => max_length,
+            let (lo, hi) = match mc.kind {
+                ConstraintKind::Rope { length, winch: None, .. } => (0., length),
+                ConstraintKind::Spring { limits_enabled: true, min_length, max_length, stiffness,
+                    damping, max_force, .. } if max_force == 0. || (stiffness == 0. && damping == 0.) =>
+                    (min_length, max_length),
                 _ => continue,
             };
             let (pin,load) = if side == 0 { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
@@ -5739,7 +5740,7 @@ fn run_simulation(
             let (position,_,speed,..) = eval_endpoint(load,&assemblies);
             if speed != linear { continue; }
             if let Some(time) = rod::orbital_catch(sub3(position,*world_pos),
-                sub3(*velocity,linear), *angular, length, dt) {
+                sub3(*velocity,linear), *angular, lo, hi, dt) {
                 boundaries.push(time);
             }
         }
@@ -8053,7 +8054,7 @@ fn project_distance_constraint(
     if only_when_greater && dist + 1e-12_f64.min(target_len * 1e-6) < target_len {
         return false;
     }
-    if only_when_less && (target_len == 0. || dist > target_len) {
+    if only_when_less && (target_len == 0. || dist > target_len + 1e-12_f64.min(target_len * 1e-6)) {
         return false;
     }
     let relative = sub3(v1, v0);

@@ -12734,6 +12734,52 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn orbiting_spring_compresses_and_releases_between_samples() {
+    for automatic in [false,true] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            for _,reverse in {true,false} do
+                local base=Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide=true,false
+                base.Position=Vector3.new(0,50,#cases*10)
+                local tip=Instance.new("Part",workspace)
+                tip.CanCollide=false
+                tip.Position=base.Position+Vector3.xAxis*4
+                local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                a.Position=-Vector3.yAxis*2
+                local c=Instance.new("SpringConstraint",workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+                c.MaxLength,c.MinLength=10,2.1
+                table.insert(cases,{base,tip,c})
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity=Vector3.zAxis*(60*math.pi) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,c=unpack(t)
+                local w=base.AssemblyAngularVelocity
+                local theta=math.asin((20-c.MinLength^2)/16)
+                local arm=CFrame.Angles(0,0,theta).UpVector*(-2)
+                local normal=(Vector3.xAxis*4-arm).Unit
+                local speed=normal*w:Cross(arm):Dot(normal)
+                local endPos=base.Position+Vector3.xAxis*4+speed*(1/60-theta/w.Z)
+                assert((tip.AssemblyLinearVelocity-speed).Magnitude<.001,tostring(tip.AssemblyLinearVelocity))
+                assert((tip.Position-endPos).Magnitude<.0001)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn rotating_pin_catches_then_releases_a_slack_rope_within_one_sample() {
     for automatic in [true,false] {
         let (lua,ctx,sched)=tests::setup_world(Vec::new());

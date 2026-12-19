@@ -1,25 +1,31 @@
 //! Fixed separation and optional independent cones at the rod ends.
 use super::*;
 
-// First outward crossing in the frame translating with the pin's center.
+// First exit from the allowed interval in the frame of the pin's center.
 // For a load at rest in that frame the squared separation is a sinusoid,
 // even when the load lies outside the plane of the orbit.
 pub(super) fn orbital_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3],
-                          length: f64, dt: f64) -> Option<f64> {
+                          lo: f64, hi: f64, dt: f64) -> Option<f64> {
     let omega = len3(angular);
-    if omega <= 1e-8 || dot3(delta,delta) >= length*length { return None; }
+    let start = dot3(delta,delta);
+    if omega <= 1e-8 || start < lo*lo || start > hi*hi { return None; }
     let axis = scale3(angular, 1./omega);
     let arm = scale3(cross3(tangent,axis), 1./omega);
     let center_to_load = add3(delta,arm);
     // d²(t) - d²(0) = a*(1-cos(theta)) + b*sin(theta).
     let a = 2.*dot3(center_to_load,arm);
     let b = -2.*dot3(delta,tangent)/omega;
-    let target = length*length - dot3(delta,delta) - a;
     let amplitude = a.hypot(b);
-    if target.abs() >= amplitude { return None; }
-    let angle = (b.atan2(-a) - (target/amplitude).acos()).rem_euclid(std::f64::consts::TAU);
-    let time = angle/omega;
-    (time > 0. && time < dt).then_some(time)
+    let mut first = dt;
+    for (length, direction) in [(hi,-1.),(lo,1.)] {
+        let target = length*length - start - a;
+        if length <= 0. || target.abs() >= amplitude { continue; }
+        // The positive phase is the inward crossing, negative outward.
+        let phase = b.atan2(-a) + direction * (target/amplitude).acos();
+        let time = phase.rem_euclid(std::f64::consts::TAU)/omega;
+        if time > 0. && time < first { first = time; }
+    }
+    (first < dt).then_some(first)
 }
 
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
