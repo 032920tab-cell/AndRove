@@ -407,6 +407,10 @@ impl Graph {
         mut layers: impl FnMut(i16, i16) -> ColumnLayers,
     ) -> Self {
         let mut graph = Self::default();
+        // Let off-grid transfers and grid approaches use the same step
+        // clearance as ordinary walks. Check each direction separately
+        // below, since a permitted descent need not be climbable.
+        let step_reach = STEP_CLIMB.max(params.step_band());
         let mut shared = HashMap::new();
         let mut stops: HashMap<(i16, i16), Vec<(NodeKey, &Stop)>> = HashMap::new();
         for (idx, link) in nav.links.iter().enumerate() {
@@ -447,7 +451,7 @@ impl Graph {
                                 break 'near;
                             }
                             if prior.gx == here.gx
-                                || (peer.pos[1] - stop.pos[1]).abs() > STEP_CLIMB
+                                || (peer.pos[1] - stop.pos[1]).abs() > step_reach
                                 || (peer.pos[0] - stop.pos[0]).hypot(peer.pos[2] - stop.pos[2])
                                     > cell
                             {
@@ -480,7 +484,7 @@ impl Graph {
                         let cols = layers(gx, gz);
                         for (layer, floor) in cols.iter().enumerate() {
                             let p = [x, floor.y as f64, z];
-                            if (p[1] - stop.pos[1]).abs() > STEP_CLIMB {
+                            if (p[1] - stop.pos[1]).abs() > step_reach {
                                 continue;
                             }
                             let grid = NodeKey { gx, gz, layer: layer as u16 };

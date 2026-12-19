@@ -3189,6 +3189,46 @@ mod tests {
     }
 
     #[test]
+    fn navigation_link_transfers_honor_configured_step_height() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav=game:GetService("NavigationService")
+            local function stop(x,y,width)
+                local p=Instance.new("Part",workspace)
+                p.Anchored=true
+                p.Size,p.Position=Vector3.new(width,4,10),Vector3.new(x,y-2,0)
+                local a=Instance.new("Attachment",p)
+                a.Position=Vector3.yAxis*2
+                return a
+            end
+            local function join(a,b,name)
+                local l=Instance.new("PathfindingLink",workspace)
+                l.Attachment0,l.Attachment1,l.Label=a,b,name
+                l.IsBidirectional=false
+            end
+            local start,goal=stop(-32,0,8),stop(32,3,8)
+            -- Neither landing contains an even X coordinate on the search grid.
+            join(start,stop(.6,0,.8),"West")
+            join(stop(1.4,3,.8),goal,"East")
+            local cfg=Instance.new("NavigationMeshConfiguration")
+            cfg.AgentRadius=2
+            local options={NavigationMeshConfiguration=cfg,AgentCanJump=false}
+            local function route()
+                return nav:FindPathAsync(start.WorldPosition,goal.WorldPosition,options)
+            end
+            cfg.AgentMaxStepHeight=2
+            assert(route().status==Enum.PathStatus.NoPath)
+            cfg.AgentMaxStepHeight=3
+            local result=route()
+            assert(result.status==Enum.PathStatus.Success,result.status.Name)
+            assert(result.waypoints[1].label=="West")
+            assert(result.waypoints[#result.waypoints-1].label=="East")
+            cfg.AgentMaxStepHeight=2
+            assert(route().status==Enum.PathStatus.NoPath)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn navigation_configured_high_step_keeps_head_clearance() {
         let (lua, _) = setup();
         lua.load(r#"
