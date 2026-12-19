@@ -280,8 +280,6 @@ fn worker_pivot_inputs_replay_in_order_and_reject_deleted_primary_targets() {
 fn worker_ground_sensor_range_cannot_reactivate_a_lost_floor() {
     let (lua, root, worker, actor) = setup_worlds();
     lua.load(r#"
-        -- The shared fixture's partial Part has no collision geometry.
-        workspace.Part.Parent=nil
         local floor=Instance.new("Part",workspace)
         floor.Anchored=true
         floor.Size=Vector3.new(20,1,20)
@@ -307,6 +305,17 @@ fn worker_ground_sensor_range_cannot_reactivate_a_lost_floor() {
     assert_eq!(report.conflicts.len(), 1);
     lua.load("assert(not g.Active)").exec().unwrap();
     worker.load("assert(sensor.SearchDistance==1)").exec().unwrap();
+    // The partial part becomes the closest support once both fields arrive.
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"set","sequence":1,"id":"part","fields":{
+            "Size":{"$vector3":[10,1,10]},"CanCollide":true,"Shape":1,"Material":256}}
+    ]}), None).unwrap();
+    lua.load("assert(not g.Active)").exec().unwrap();
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+        {"kind":"set","sequence":2,"id":"part","property":"CFrame",
+         "value":{"$cframe":{"position":[0,51.75,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}
+    ]}), None).unwrap();
+    lua.load("assert(g.Active and s.SensedPart==workspace.Part)").exec().unwrap();
 }
 
 #[test]

@@ -4103,6 +4103,7 @@ pub(crate) fn ladder_cuts(
     // Keep their regular samples even if the window has no candidates.
     let mut needs_samples = cf.blocks_fast_cull();
     let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3], displaced: bool| -> mlua::Result<bool> {
+        if !sensor_geometry_available(&world, row) { return Ok(true); }
         if row.flags & PREP_POSE != 0 && (!bounds.overlaps_center_extents(pos, ext)
             || !crate::humanoid_motion::ladder_strip_overlaps(origin, dir, pos, ext))
         {
@@ -4200,6 +4201,16 @@ pub(crate) fn ladder_cuts(
     Ok((if needs_samples { n } else { 0 }, nearby))
 }
 
+// A streamed part can enter the hierarchy before its spatial fields arrive.
+// Only sensor probes skip those rows. Keep terrain, validated fast poses,
+// and present-but-malformed fields on their normal paths.
+fn sensor_geometry_available(world: &world::World, row: &CachedPart) -> bool {
+    row.flags & PREP_POSE != 0 || row.part_class() == PartClass::Terrain
+        || ["Size", "CFrame"].iter().all(|key| {
+            world::get_property_from_world(world, &row.id, key).is_ok()
+        })
+}
+
 /// Share the compiled filter and geometry budget across a sensor's full
 /// footprint or vertical ladder scan.
 pub(crate) fn sensor_rays<'a>(
@@ -4215,7 +4226,8 @@ pub(crate) fn sensor_rays<'a>(
     Ok(move |origin, direction, corner| {
         cf.require_clear_origin = corner;
         let RayScan::Clear(mut hit) = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
-            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?
+            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref()))
+                && sensor_geometry_available(&world, p))?
         else { return Ok(None) };
         if let Some((scene, owner)) = moving.filter(|_| !cf.impossible) {
             // Map the ray into each moving part's original frame. This keeps
@@ -4227,6 +4239,7 @@ pub(crate) fn sensor_rays<'a>(
                 if !bounds.overlaps_center_extents(pose.pos, [pose.radius; 3]) { continue; }
                 let Some(i) = cache.find(pose.id) else { continue };
                 let row = &cache.parts[i];
+                if !sensor_geometry_available(&world, row) { continue; }
                 let rotate = |r: [f64; 9], v: [f64; 3]| {
                     std::array::from_fn(|j| r[j*3]*v[0]+r[j*3+1]*v[1]+r[j*3+2]*v[2])
                 };
