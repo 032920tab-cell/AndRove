@@ -3870,6 +3870,35 @@ impl MechanicalConstraintSpec {
             return None;
         }
         let (anchor, endpoint) = match (&self.ep0, &self.ep1) {
+            // Translating a free rail along itself leaves its line fixed.
+            // Only an axially aligned cylinder can also spin freely. Do
+            // not slide a fixed tip along a dynamic rail: that moves the
+            // reaction point relative to the center of mass.
+            (Static { world_pos, world_rot, velocity, angular }, end @ Assembly { .. })
+            | (end @ Assembly { .. }, Static { world_pos, world_rot, velocity, angular })
+                if matches!(self.kind, ConstraintKind::Prismatic { .. })
+                    && (*velocity != [0.; 3] || *angular != [0.; 3]) => {
+                    let ConstraintKind::Prismatic { spin, actuator_type: 0, limits_enabled: false, .. }
+                        = &self.kind else { return None };
+                    let axis = col0(world_rot);
+                    let rail_fixed = self.ep0.body().is_none();
+                    if cross3(axis, *velocity) != [0.; 3] || (!rail_fixed && *velocity != [0.; 3]) {
+                        return None;
+                    }
+                    if *angular != [0.; 3] {
+                        let spin = spin.as_ref()?;
+                        if !spin.free_bearing() || spin.incline != IDENTITY_ROT
+                            || cross3(axis, *angular) != [0.; 3] { return None; }
+                        // Reject translation that merely cancels the
+                        // instantaneous velocity of an orbiting pivot.
+                        let att = if rail_fixed { &self.att0_id } else { &self.att1_id };
+                        let part = resolve_attachment_part(ctx, att)?;
+                        if read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default() != *velocity {
+                            return None;
+                        }
+                    }
+                    (*world_pos, end)
+                }
             // Sliding or spinning attachment 0 in its own plane changes neither
             // the surface nor the point of application (attachment 1).
             // The reverse is not equivalent: a sliding point can tip a
