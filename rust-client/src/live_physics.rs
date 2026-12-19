@@ -823,6 +823,11 @@ impl LivePhysicsSimulator {
         let sampled = &mut self.sampled_support;
         let replay = self.replay_support;
         let previous_state = self.motion.state;
+        // The exit velocity of a rotating deck is known only after the
+        // sweep. Keep the first wall inline and preserve corner hit order.
+        let may_exit = !moving.is_empty() || replay.is_some_and(|s| s.motion.is_some());
+        let mut first_wall = None;
+        let mut other_walls = Vec::new();
         self.motion.step_with_contacts(&self.surfaces, dims, &params, &input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |floor| {
                 if let Some(f) = floor {
@@ -835,7 +840,13 @@ impl LivePhysicsSimulator {
                 let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
                 (base, 0., [0.; 2])
             }, |_, hit| {
-                if let Some(hit) = hit { hit.clip_launch(&mut self.launch_drift); }
+                if let Some(hit) = hit {
+                    hit.clip_launch(&mut self.launch_drift);
+                    if may_exit && hit.normal[1].abs() < 0.3 {
+                        if first_wall.is_none() { first_wall = Some(hit); }
+                        else { other_walls.push(hit); }
+                    }
+                }
             });
         if swimming {
             self.motion.grounded = false;
@@ -847,8 +858,7 @@ impl LivePhysicsSimulator {
         // Transport uses the starting contact. If its probe left that
         // collider, running feedback belongs to the new coplanar floor.
         if let Some(old) = self.motion.floor.filter(|f| f.collider != u32::MAX
-            && (!moving.is_empty() || replay.is_some_and(|s| s.motion.is_some())
-                || self.replay_transfer.is_some()))
+            && (may_exit || self.replay_transfer.is_some()))
         {
             let c = self.surfaces.collider(old.collider);
             let point = old.support_point(self.motion.position, dims.root_half);
@@ -892,7 +902,11 @@ impl LivePhysicsSimulator {
             // The last foot has left the deck. Keep the belt contribution
             // for airborne steering, but don't publish a stale support.
             if left_support && contact.motion.is_some() {
-                if !input.keep_velocity { self.inherit_floor_motion(); }
+                if !input.keep_velocity && self.inherit_floor_motion() {
+                    for hit in first_wall.iter().chain(&other_walls) {
+                        hit.clip_launch(&mut self.launch_drift);
+                    }
+                }
                 self.running_base = [0.; 2];
                 self.motion.clear_floor_after_pivot();
                 self.motion.set_state(humanoid_motion::FREEFALL);
@@ -1294,12 +1308,14 @@ impl LivePhysicsSimulator {
 
     // A failed takeoff can discover lost support before the walking step.
     // Carry horizontal transport just as for a walk-off, without lift.
-    fn inherit_floor_motion(&mut self) {
+    fn inherit_floor_motion(&mut self) -> bool {
         if !self.free_motion && !self.velocity_pending && (self.vertical_free() || self.mover_axes.vertical_line())
             && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED)
         {
             self.launch_drift = self.running_base;
+            return true;
         }
+        false
     }
 
     // Sample the actual contact, not a cached index that may refer to a
@@ -8629,6 +8645,27 @@ mod tests {
             sim.step_once([0.; 3], None, None).unwrap();
             assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [12., 3.]);
         }
+    }
+
+    #[test]
+    fn conveyor_exit_wall_does_not_restore_blocked_transport() {
+        let mut body = snapshot();
+        body.body.center = [-0.25,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces = vec![
+            Aabb::new([-10.,-1.,-10.],[0.,0.,10.]).unwrap(),
+            Aabb::new([1.25,-1.,-10.],[1.5,10.,10.]).unwrap(),
+        ];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[360.,0.,7.], spin:[0.;3], center:[0.;3],
+        })]));
+        sim.step_once([0.;3],None,None).unwrap();
+        assert!(!sim.state.grounded && sim.state.velocity[0].abs() < 1e-6, "{:?}", sim.state);
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        sim.step_once([0.;3],None,None).unwrap();
+        assert!(sim.state.velocity[0].abs() < 1e-6, "{:?}", sim.state);
+        assert!((sim.state.velocity[2] - 7.).abs() < 1e-6);
     }
 
     #[test]
