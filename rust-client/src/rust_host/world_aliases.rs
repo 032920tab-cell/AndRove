@@ -43,8 +43,17 @@ macro_rules! property_aliases {
     };
 }
 
-property_aliases! {
-    mover_public, mover_wire,
+// Emit the same ordered spellings for pre-create receipts as for getters.
+macro_rules! mover_aliases {
+    ($(($class:literal, $stored:literal, $public:literal)),+ $(,)?) => {
+        property_aliases! { mover_public, mover_wire, $(($class, $stored, $public)),+ }
+        pub(super) const MOVER_FIELDS: &[(&str, &[&str])] = &[
+            $(($class, &[$public, $stored])),+
+        ];
+    }
+}
+
+mover_aliases! {
     ("BodyForce", "force", "Force"),
     ("BodyThrust", "force", "Force"),
     ("BodyThrust", "location", "Location"),

@@ -2171,7 +2171,7 @@ impl World {
                     // Resolve alternate spellings before losing queue order.
                     // A create providing any spelling supersedes the whole set.
                     if !early.is_empty() {
-                        for &(class, keys) in RECEIVED_FIELD_ALIASES {
+                        for &(class, keys) in received_field_aliases(class_str) {
                             let Some((_,winner)) = keys.iter().rev().copied()
                                 .filter_map(|key| early.get(key).map(|(seq,_)| (*seq,key)))
                                 .max_by_key(|(seq,_)| *seq) else { continue; };
@@ -2544,7 +2544,7 @@ impl World {
                         }
                         if projected.is_some() {
                             if node.data.is_some() {
-                                for &(class, keys) in RECEIVED_FIELD_ALIASES {
+                                for &(class, keys) in received_field_aliases(&node.class_name) {
                                     if node.revisions.is_empty() { break; }
                                     if keys.contains(&key.as_str()) && class_is_a(&node.class_name, class) {
                                         for &other in keys {
@@ -5644,8 +5644,15 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
     Some(value.clone())
 }
 
+type FieldAliases = (&'static str, &'static [&'static str]);
+
+fn received_field_aliases(class: &str) -> impl Iterator<Item = &'static FieldAliases> + use<> {
+    let movers = if class.starts_with("Body") { super::world_aliases::MOVER_FIELDS } else { &[] };
+    RECEIVED_FIELD_ALIASES.iter().chain(movers)
+}
+
 // First spelling wins equal revisions, as in ReadOnlyNode::latest_key.
-const RECEIVED_FIELD_ALIASES: &[(&str, &[&str])] = &[
+const RECEIVED_FIELD_ALIASES: &[FieldAliases] = &[
     ("Instance", &["Archivable", "archivable"]),
     ("WeldConstraint", &["Part0Internal", "Part0"]),
     ("WeldConstraint", &["Part1Internal", "Part1"]),

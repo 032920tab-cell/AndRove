@@ -48,6 +48,93 @@ fn body_mover_legacy_snapshots_and_received_changes_share_force() {
 }
 
 #[test]
+fn queued_body_mover_aliases_drive_the_same_force_as_luau() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version:3, flags:0, enums:vec![], classes:vec![], properties:vec![], events:vec![],
+        strings:vec![], names:vec![], lr_types:vec![], parent_property_id:0, decoded_bytes:0 };
+    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for shared in [false,true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":0}}
+        ]})).unwrap();
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        let view = SharedWorldView::projected(store.view(),context.clone());
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}),shared.then_some(&view)).unwrap();
+        session.with_host_world(|_,ctx| {
+            ctx.borrow_mut().tolerate_unknown_sets = true;
+            Ok(())
+        }).unwrap().unwrap();
+        let create = json!({"kind":"create","sequence":4,"node":{"id":"f","name":"F","parent":"ws",
+            "class_name":"BodyForce","properties":{},"received_creation_complete":true}});
+        let queued = json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"set","sequence":2,"id":"f","fields":{"Force":{"$vector3":[0,0,0]}}},
+            {"kind":"set","sequence":3,"id":"f","fields":{"force":{"$vector3":[480,0,0]}}},create]});
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[create]})).unwrap();
+        let next = SharedWorldView::projected(store.view(),context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":queued}),shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"],true,"{}",update["error"]);
+        let vm = session.vm.as_ref().unwrap();
+        vm.lua.load(r#"
+            f=workspace.F
+            body=Instance.new("Part",workspace)
+            body.Size=Vector3.new(2,2,2)
+            body.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            body.CanCollide=false
+            f.Parent=body
+            function step(force)
+                assert(f.Force.X == force and f.force.X == force, tostring(f.Force))
+                assert(f:Clone().Force == f.Force)
+                -- Session updates can advance physics. Isolate one fixed step.
+                body.AssemblyLinearVelocity = Vector3.zero
+                workspace:StepPhysics(1/60)
+                assert(math.abs(body.AssemblyLinearVelocity.X-force/480)<.001,tostring(body.AssemblyLinearVelocity))
+            end
+            step(480)
+        "#).exec().unwrap();
+        let delta = json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","id":"f","sequence":5,"fields":{"Force":{"$vector3":[-480,0,0]}}}]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(),context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"],true,"{}",update["error"]);
+        session.vm.as_ref().unwrap().lua.load("step(-480)").exec().unwrap();
+        // Mix old and new spellings on both sides of creation. Check the
+        // remaining movers without attaching them to the simulated body.
+        let mut actions = Vec::new();
+        let mut creates = Vec::new();
+        let mut checks = String::new();
+        for (i, &(class,keys)) in super::super::world_aliases::MOVER_FIELDS.iter().enumerate() {
+            let id = format!("mover{i}");
+            let value = |x| if keys[0] == "CFrame" {
+                json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})
+            } else { json!({"$vector3":[x,0,0]}) };
+            let seq = 6 + 3*i;
+            actions.push(json!({"kind":"set","sequence":seq,"id":id,"fields":{(keys[0]):value(1)}}));
+            actions.push(json!({"kind":"set","sequence":seq+1,"id":id,"fields":{(keys[1]):value(2)}}));
+            let props = if i%2 == 0 { json!({(keys[0]):value(3)}) } else { json!({}) };
+            let create = json!({"kind":"create","sequence":seq+2,"node":{"id":id,"name":id,
+                "class_name":class,"parent":"ws","properties":props,"received_creation_complete":true}});
+            actions.push(create.clone());
+            creates.push(create);
+            let expected = if i%2 == 0 {3} else {2};
+            checks.push_str(&format!("do local m=workspace.{id}; assert(m.{}.X=={expected} and m.{}==m.{} and m:Clone().{}==m.{},'{class}.{}') end\n",
+                keys[0],keys[1],keys[0],keys[0],keys[0],keys[0]));
+        }
+        let seq = 5+actions.len();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":creates})).unwrap();
+        let next = SharedWorldView::projected(store.view(),context.clone());
+        let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":actions});
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"],true,"{}",update["error"]);
+        session.vm.as_ref().unwrap().lua.load(checks).exec().unwrap();
+    }
+}
+
+#[test]
 fn body_mover_legacy_properties_share_the_solver_value() {
     let mut session = Session::new();
     let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
