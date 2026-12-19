@@ -232,6 +232,65 @@ fn bounds_preserve_extents_after_large_world_translations() {
 }
 
 #[test]
+fn move_to_excludes_welded_followers_but_checks_their_destination() {
+    run(r#"
+    local a=part(nil,CFrame.new())
+    m.PrimaryPart=a
+    local b=part(workspace,CFrame.new(5,0,0))
+    b.Anchored=false
+    local link=Instance.new("WeldConstraint",a)
+    link.Part0,link.Part1=a,b
+    m:MoveTo(Vector3.new(5,0,0))
+    same(a.CFrame,CFrame.new(5,0,0))
+    same(b.CFrame,CFrame.new(10,0,0))
+    local block=part(workspace,CFrame.new(20,0,0))
+    m:MoveTo(Vector3.new(15,0,0))
+    near(a.Position.Y,2,.01)
+    same(b.CFrame,a.CFrame*CFrame.new(5,0,0))
+    m:TranslateBy(Vector3.new(0,5,0))
+    same(b.CFrame,a.CFrame*CFrame.new(5,0,0))
+    m:SetPrimaryPartCFrame(CFrame.new(0,10,0)*CFrame.Angles(0,.5,0))
+    same(b.CFrame,a.CFrame*CFrame.new(5,0,0))
+    same(block.CFrame,CFrame.new(20,0,0))
+"#);
+}
+
+#[test]
+fn pivot_carries_external_rigid_chains_once_and_rechecks_membership() {
+    run(r#"
+    local a=part(nil,CFrame.new())
+    local b=part(nil,CFrame.new(2,0,0))
+    local outside=Instance.new("Model",workspace)
+    local c=part(outside,CFrame.new(4,0,0))
+    local d=part(outside,CFrame.new(6,0,0))
+    local isolated=part(outside,CFrame.new(8,0,0))
+    b.Anchored,c.Anchored,d.Anchored=false,false,false
+    local function weld(x,y)
+        local w=Instance.new("WeldConstraint",x)
+        w.Part0,w.Part1=x,y
+        return w
+    end
+    weld(a,b)
+    local link=weld(b,c)
+    weld(c,d)
+    m.PrimaryPart=a
+    local goal=CFrame.new(3,4,5)*CFrame.Angles(0,.7,0)
+    m:PivotTo(goal)
+    same(b.CFrame,goal*CFrame.new(2,0,0))
+    same(c.CFrame,goal*CFrame.new(4,0,0))
+    same(d.CFrame,goal*CFrame.new(6,0,0))
+    same(isolated.CFrame,CFrame.new(8,0,0))
+    link.Enabled=false
+    m:PivotTo(CFrame.identity)
+    same(c.CFrame,goal*CFrame.new(4,0,0))
+    same(d.CFrame,goal*CFrame.new(6,0,0))
+    c:PivotTo(CFrame.new(10,0,0))
+    same(d.CFrame,CFrame.new(12,0,0))
+    same(b.CFrame,CFrame.new(2,0,0))
+"#);
+}
+
+#[test]
 fn primary_part_rotation_preserves_nearby_geometry_with_a_distant_root() {
     run(r#"
     local root=part(nil,CFrame.new(2^60,0,0))

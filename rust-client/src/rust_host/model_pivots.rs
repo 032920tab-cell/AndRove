@@ -697,6 +697,40 @@ fn records(ctx: &WorldRef, ids: &[String], legacy: bool) -> mlua::Result<Vec<Rec
             frame: pose,
         });
     }
+    // The hierarchy determines the pivot and bounds, but a pose change
+    // carries the entire rigid component, even across model boundaries.
+    if out.iter().any(|r| r.kind == Kind::Part) {
+        use crate::rust_host::joint_graph::{Graph, Scope};
+        let graph = Graph::build(ctx, Scope::Rigid)?;
+        if !graph.incident.is_empty() {
+            let mut covered = HashSet::default();
+            let mut connected = Vec::new();
+            let mut extra = Vec::new();
+            // Only incident parts can appear in a connected walk. Avoid
+            // indexing every loose part in a large scenery model.
+            let seeds = out.iter().filter(|r| {
+                r.kind == Kind::Part && graph.incident.contains_key(&r.id)
+            });
+            let members: HashSet<_> = seeds.clone()
+                .map(|r| r.id.as_str()).collect();
+            for record in seeds {
+                graph.connected_into(&record.id, &mut covered, &mut connected)?;
+                for &part in &connected {
+                    if members.contains(part) { continue; }
+                    if ids.len() + extra.len() >= MAX_NODES {
+                        return Err(err("model movement node limit exceeded"));
+                    }
+                    extra.push(Record {
+                        id: part.to_owned(),
+                        parent: ctx.borrow().nodes.parent(part).flatten(),
+                        kind: Kind::Part,
+                        frame: frame(ctx, part, "CFrame")?,
+                    });
+                }
+            }
+            out.extend(extra);
+        }
+    }
     Ok(out)
 }
 struct PivotBaseline {

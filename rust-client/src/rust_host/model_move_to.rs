@@ -502,7 +502,9 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
     }
     let mut tree = Vec::new();
     index_parts(&mut moving, 0, &mut tree);
-    let excluded: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut excluded: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    // Welded members outside the model move with it, not against it.
+    excluded.extend(next.iter().map(|record| record.id.as_str()));
     // Only test overhead obstacles once a lower collision can reach them.
     // A rotated box's projected bottom is a lower bound, not proof of contact.
     let mut overhead = Vec::new();
@@ -701,13 +703,13 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
         ..Frame::identity()
     };
     let source = frame(ctx, &root, "CFrame")?;
-    let delta = target.mul(Frame { p: [0.; 3], ..source }.inv())?;
+    let relocate = target.move_from(source)?;
     let mut next = records(ctx, &ids, false)?;
     for record in &mut next {
         record.frame = if record.id == root {
             target
         } else {
-            delta.mul(record.frame.relative_to(source.p))?
+            relocate(record.frame)?
         };
     }
     let height = lift(ctx, id, &ids, &next)?;
