@@ -3501,6 +3501,52 @@ fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
 }
 
 #[test]
+fn spinning_plane_sleeps_but_tilt_through_the_load_releases_gravity() {
+    let simulate = |automatic: bool, check_sleep: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 60
+            base = Instance.new("Part", workspace)
+            base.Anchored, base.CanCollide = true, false
+            base.Position = Vector3.new(0, 50, 0)
+            body = Instance.new("Part", workspace)
+            body.CanCollide = false
+            body.Position = base.Position
+            local a = Instance.new("Attachment", base)
+            a.Axis = Vector3.yAxis
+            a.Position = Vector3.xAxis * 4
+            local joint = Instance.new("PlaneConstraint", workspace)
+            joint.Attachment0, joint.Attachment1 = a, Instance.new("Attachment", body)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 8, 1./60.);
+        if check_sleep {
+            lua.load("base.AssemblyAngularVelocity = Vector3.yAxis * 6").exec().unwrap();
+            tests::pump_frames(&lua, &ctx, &sched, 3, 1./30.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua, &ctx, &sched, 6, 1./30.);
+            assert_eq!(state.borrow().runs, before, "spinning plane kept solving");
+        }
+        // Tilt about the line through the load and plane origin. Neither
+        // point moves, but gravity can now slide the load down the slope.
+        lua.load("base.AssemblyAngularVelocity = Vector3.xAxis * 6").exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        if automatic {
+            tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
+        } else {
+            lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+        }
+        lua.load("return body.AssemblyLinearVelocity.Z").eval::<f64>().unwrap()
+    };
+    let reference = simulate(false, false);
+    assert!(reference.abs() > 0.01, "explicit velocity: {reference}");
+    for check_sleep in [false, true] {
+        let speed = simulate(true, check_sleep);
+        assert!((speed - reference).abs() < 1e-5, "automatic {speed}, explicit {reference}");
+    }
+}
+
+#[test]
 fn tangential_plane_motion_sleeps_only_when_the_reaction_stays_centered() {
     let mut reference = 0.;
     for (moving_tip, automatic) in [(true,false), (true,true), (false,true)] {

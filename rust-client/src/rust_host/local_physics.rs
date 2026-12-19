@@ -3051,6 +3051,13 @@ fn support_point_moves(
     substep_count(dt) > 1
 }
 
+// Rotation about the normal keeps the entire plane invariant, even
+// when its attachment orbits the support's center. Do not round away
+// a tilt: its effect grows with distance from the axis of rotation.
+fn plane_normal_fixed(normal: [f64; 3], angular: [f64; 3]) -> bool {
+    angular == [0.; 3] || cross3(angular, normal) == [0.; 3]
+}
+
 // An aligned joint can still transmit motion. Ignore velocity along a
 // free axis so an idle slider or a centered bearing can stay asleep.
 fn moving_support_load(
@@ -3181,9 +3188,8 @@ fn moving_support_load(
                 else { return false };
             let delta = sub3(tip, point);
             let plane = class == "PlaneConstraint";
-            // Translation alone cannot change a plane's normal or turn
-            // tangential travel into a load, regardless of frame duration.
-            if plane && angular == [0.; 3] {
+            // A revolving point on a dynamic plane still needs sampling.
+            if plane && (angular == [0.; 3] || (!reversed && plane_normal_fixed(col0(&frame), angular))) {
                 let normal = if reversed { col0(&other) } else { col0(&frame) };
                 return dot3(velocity, normal).abs() > 1e-6;
             }
@@ -3862,13 +3868,13 @@ impl MechanicalConstraintSpec {
             return None;
         }
         let (anchor, endpoint) = match (&self.ep0, &self.ep1) {
-            // Sliding attachment 0 along its own plane changes neither
+            // Sliding or spinning attachment 0 in its own plane changes neither
             // the surface nor the point of application (attachment 1).
             // The reverse is not equivalent: a sliding point can tip a
             // dynamic plane by moving its reaction away from the center.
             (Static { world_pos, world_rot, velocity, angular }, end @ Assembly { .. })
                 if matches!(self.kind, ConstraintKind::Plane)
-                    && *angular == [0.; 3]
+                    && plane_normal_fixed(col0(world_rot), *angular)
                     && dot3(*velocity, col0(world_rot)).abs() <= 1e-12 => (*world_pos, end),
             (Static { world_pos, velocity, angular, .. }, end @ Assembly { .. })
             | (end @ Assembly { .. }, Static { world_pos, velocity, angular, .. })
