@@ -236,7 +236,7 @@ impl Builder {
                     self.channel
                 };
                 let Some(channel) = poses.channels.get(index) else { break };
-                let Some(key) = clip.repeated_key(self.channel)
+                let Some(mut key) = clip.repeated_key(self.channel)
                     .or_else(|| channel.key_at_frame(self.frame_index))
                     .or_else(|| clip.displaced_key(index, self.frame_index)) else {
                     self.channel += 1;
@@ -250,6 +250,7 @@ impl Builder {
                         id
                     }
                 };
+                clip.restore_authored_values(self.channel, &mut key);
                 let id = self.create(lua, ctx, "Pose", channel.path.last().unwrap(), Some(&parent),
                     json!({"CFrame":{"$cframe":{"position":key.frame.position,"rotation":key.frame.rotation}},
                     "Weight":key.weight,"MaskWeight":key.mask_weight,"EasingStyle":enum_value("PoseEasingStyle", key.style as i64),

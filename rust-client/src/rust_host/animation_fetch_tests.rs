@@ -437,6 +437,38 @@ fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
 }
 
 #[test]
+fn editable_pose_values_survive_playback_normalization() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        for i=1,2 do
+            local f=Instance.new("Keyframe",seq)
+            f.Name="Frame"..i
+            for j=1,2 do
+                local p=Instance.new("Pose",f)
+                p.Name="Root"
+                p.CFrame=CFrame.new(i,j,0, 1,0,0, 0,1,0, 0,0,1.001+i*j/1000)
+                p.Weight=i+j
+            end
+        end
+        local hash=provider:RegisterAnimationClip(seq)
+        local copy=provider:GetAnimationClipAsync(hash)
+        for i=1,2 do
+            local original=seq["Frame"..i]:GetPoses()
+            for j,p in copy["Frame"..i]:GetPoses() do
+                assert(p.CFrame==original[j].CFrame,"edited rotation changed")
+                assert(p.Weight==original[j].Weight,"edited weight changed")
+            end
+        end
+        assert(provider:RegisterAnimationClip(copy)==hash)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn local_facial_branches_keep_parents_empty_folders_and_sibling_order() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

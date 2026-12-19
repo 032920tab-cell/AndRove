@@ -7,6 +7,24 @@ fn input() -> Json {
     ]})
 }
 #[test]
+fn authored_corrections_never_change_playback_samples() {
+    let mut source = input();
+    let pose = &mut source["keyframes"][0]["poses"][0];
+    pose["rotation"][8] = json!(1.001);
+    pose["weight"] = json!(2.);
+    let clip = Clip::compile_preview(&source, false, true).unwrap();
+    assert_eq!(&*clip.originals, &[1.001, 2.]);
+    let poses = clip.poses();
+    let channel = &poses.channels[0];
+    let mut key = channel.key_at_frame(0).unwrap();
+    clip.restore_authored_values(0, &mut key);
+    assert_eq!((key.frame.rotation[8], key.weight), (1.001, 2.));
+    let (frame, weight) = channel.sample(0.).unwrap();
+    assert_eq!((frame.rotation[8], weight), (1., 1.));
+    assert!(Clip::compile(&source).unwrap().originals.is_empty());
+}
+
+#[test]
 fn replay_does_not_reenable_rejected_compression() {
     let clip = Clip::compile(&input()).unwrap();
     assert!(!clip.sweep(50., 30.));

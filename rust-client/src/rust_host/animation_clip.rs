@@ -28,6 +28,10 @@ pub(super) struct Clip {
     // occurrences of a repeated path within one frame need an extra key.
     pub authored_rows: Box<[(u16, u16)]>,
     repeated: Box<[(usize, Key)]>,
+    // (authored row, changed component mask, start in originals). Only local
+    // previews need to undo playback normalization, often for just one axis.
+    corrections: Box<[(u16, u16, u32)]>,
+    originals: Box<[f64]>,
     /// The keyframe times, shared by the narrow key columns.
     times: Rc<[f64]>,
     /// The pose channels: as columns while the clip is in use, else packed
@@ -612,6 +616,8 @@ impl Clip {
         let mut channels: BTreeMap<Vec<String>, BodyKeys> = BTreeMap::new();
         let mut authored_rows = Vec::new();
         let mut repeated = Vec::new();
+        let mut corrections = Vec::new();
+        let mut originals = Vec::new();
         // Store one path per channel, not one owned copy per facial sample.
         let mut numbers: BTreeMap<Vec<String>, (usize, Vec<NumberKey>)> = BTreeMap::new();
         let mut number_paths = Vec::new();
@@ -662,7 +668,8 @@ impl Clip {
                 {
                     return Err(err("pose rotation must be right handed"));
                 }
-                let weight = number(&pose["weight"], 1.)?.clamp(0., 1.);
+                let raw_weight = number(&pose["weight"], 1.)?;
+                let weight = raw_weight.clamp(0., 1.);
                 let key = Key {
                     frame_index: u32::try_from(frame_index)
                         .map_err(|_| err("animation keyframe limit exceeded"))?,
@@ -680,6 +687,20 @@ impl Clip {
                 if local {
                     let frame = u16::try_from(frame_index).map_err(|_| err("animation keyframe limit exceeded"))?;
                     authored_rows.push((frame, body.id as u16));
+                    let start = originals.len();
+                    let mut mask = 0u16;
+                    for (i, (raw, normalized)) in authored.into_iter().zip(rotation)
+                        .chain([(raw_weight, weight)]).enumerate()
+                    {
+                        if raw.to_bits() != normalized.to_bits() {
+                            mask |= 1 << i;
+                            originals.push(raw);
+                        }
+                    }
+                    if mask != 0 {
+                        // At most 65,536 rows and ten components per row.
+                        corrections.push((row as u16, mask, start as u32));
+                    }
                 }
                 let keys = &mut body.samples;
                 // Roblox keeps the later of two keys at the same time and
@@ -850,6 +871,8 @@ impl Clip {
             preview_keys: preview_keys.into_boxed_slice(),
             authored_rows: authored_rows.into_boxed_slice(),
             repeated: repeated.into_boxed_slice(),
+            corrections: corrections.into_boxed_slice(),
+            originals: originals.into_boxed_slice(),
             times,
             poses: RefCell::new(Poses::Hot(poses)),
             last_used: Cell::new(f64::NEG_INFINITY),
@@ -900,6 +923,18 @@ impl Clip {
         // a later key at the same time displaced the original parent.
         rows.sort_unstable();
         Some(rows)
+    }
+    pub fn restore_authored_values(&self, row: usize, key: &mut Key) {
+        let Ok(index) = self.corrections.binary_search_by_key(&row, |&(r, _, _)| usize::from(r))
+            else { return };
+        let (_, mask, start) = self.corrections[index];
+        let mut offset = start as usize;
+        for (i, value) in key.frame.rotation.iter_mut().chain([&mut key.weight]).enumerate() {
+            if mask & (1 << i) != 0 {
+                *value = self.originals[offset];
+                offset += 1;
+            }
+        }
     }
     pub fn repeated_key(&self, row: usize) -> Option<Key> {
         let index = self.repeated.binary_search_by_key(&row, |(i, _)| *i).ok()?;

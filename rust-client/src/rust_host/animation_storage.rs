@@ -75,6 +75,8 @@ impl Clip {
                 + size_of_val(&*self.preview_keys)
                 + size_of_val(&*self.authored_rows)
                 + size_of_val(&*self.repeated)
+                + size_of_val(&*self.corrections)
+                + size_of_val(&*self.originals)
                 + size_of_val(&*self.times);
             let mut names = HashSet::new();
             let mut lists = HashSet::new();
