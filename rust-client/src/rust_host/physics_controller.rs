@@ -690,11 +690,18 @@ impl Drive {
                 };
                 let grip_rate = traction.coefficient * stand / b.mass;
                 let grip = grip_rate * h;
-                let accel = acceleration_limit.min(grip_rate);
-                let brake = braking_limit.min(grip_rate);
+                // Stand force supplies a contact impulse, but timed steering
+                // cannot spend the airborne part of the step accelerating.
+                // An untimed drive may use the impulse even at final contact.
+                let grounded = (h - airborne).max(0.);
+                let budget = |rate: f64| {
+                    if rate.is_infinite() { grip } else { (rate * grounded).min(grip) }
+                };
+                let accel = budget(acceleration_limit);
+                let brake = budget(braking_limit);
                 let delta = sub3(desired, current);
                 let distance = len3(delta);
-                let mut limit = accel * h;
+                let mut limit = accel;
                 if accel != brake && distance > 0. {
                     // Along current + t*delta the speed falls until the
                     // velocity is perpendicular to delta. This can happen
@@ -702,10 +709,10 @@ impl Drive {
                     let projection = -dot3(current, delta);
                     if projection > 0. {
                         let slowing = projection / distance;
-                        limit = if slowing >= distance || slowing >= brake * h {
-                            brake * h
+                        limit = if slowing >= distance || slowing >= brake {
+                            brake
                         } else {
-                            slowing + accel * (h - slowing / brake)
+                            slowing + accel * (1. - slowing / brake)
                         };
                     }
                 }
@@ -748,7 +755,7 @@ impl Drive {
                 // A planted foot follows the rotating velocity field. Sweep
                 // the chord through collision detection and keep the exit
                 // tangent for the next step, including an immediate jump.
-                let angle = rate * (h - airborne);
+                let angle = rate * grounded;
                 if rotating && gap <= tolerance && traction.coefficient > 0.
                     && len3(sub3(lateral, desired)) < 1e-8
                 {
@@ -1394,6 +1401,40 @@ mod checks {
                     local exit=v(0,rate,0):Cross(radius)
                     assert((p.Position-v(0,3,0)-radius).Magnitude<.0001,tostring(p.Position))
                     assert((p.AssemblyLinearVelocity-exit).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+                end
+            end
+        "#)
+    }
+
+    #[test]
+    fn timed_ground_drive_uses_only_contact_time_on_a_moving_belt() {
+        run(r#"
+            workspace.Gravity=0
+            m.ActiveController=g
+            local h=1/240
+            local belt=workspace.Baseplate
+            belt.AssemblyLinearVelocity=v(4,0,0)
+            g.StandForce=p.AssemblyMass*100/h
+            g.AccelerationTime=1
+            g.DecelerationTime=.25
+            for _, fraction in {.25,.5,.75} do
+                local ground=h*(1-fraction)
+                for _, start in {0,9,-.025} do
+                    p.Position=v(0,3+24*h*fraction,0)
+                    p.AssemblyLinearVelocity=v(4+start,-24,0)
+                    workspace:StepPhysics(h)
+                    local exit
+                    if start>6 then
+                        exit=start-24*ground
+                    elseif start<0 then
+                        local stop=-start/24
+                        exit=math.min(0,start+24*ground)+6*math.max(0,ground-stop)
+                    else
+                        exit=6*ground
+                    end
+                    assert(math.abs(p.AssemblyLinearVelocity.X-4-exit)<.0001,
+                        tostring(p.AssemblyLinearVelocity).." expected "..(4+exit))
+                    assert(math.abs(p.Position.X-(4+start)*h*fraction-(4+exit)*ground)<.00001)
                 end
             end
         "#)
