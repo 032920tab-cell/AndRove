@@ -442,7 +442,7 @@ pub(super) fn mesh_patch(
     let region = (sub3(part.position,extent),add3(part.position,extent));
     let triangles = support_triangles(mesh, point, normal, region);
     if part.shape == 2 && dot3(col0(&part.rotation), normal).abs() < 4e-6 {
-        return drum::mesh_side(part, normal, triangles).unwrap_or(fallback);
+        return drum::mesh_side(part, normal, triangles, emit).unwrap_or(fallback);
     }
     let mut planes = [([0.; 3], 0.); 4];
     let (origin, n, sides) = match part.shape {

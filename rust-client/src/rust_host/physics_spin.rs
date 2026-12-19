@@ -1387,6 +1387,19 @@ pub(crate) fn owned_box_flight(
         None=>supports_foot(&obstacle(i),foot,tolerance),
     };
     let source=loads.moving_mesh.as_deref();
+    let axle_limits = |pose: &Solid, axle, index, face: summaries::Face| {
+        let offset = dot3(sub3(face.point,pose.position),axle);
+        let mut lo = offset-face.length*0.5;
+        let mut hi = offset+face.length*0.5;
+        if let Some(mesh) = hull(index).filter(|_| source.is_none() && face.length>0.) {
+            box_contact::mesh_patch(pose,mesh,face.point,face.normal,None,|p| {
+                let x = dot3(sub3(p,pose.position),axle);
+                lo = lo.min(x);
+                hi = hi.max(x);
+            });
+        }
+        (lo,hi)
+    };
     let member=|i,p:&Solid,velocity|match (source,hull(i)) {
         (None,None)=>round::member_contact(p,&obstacle(i),velocity),
         (None,Some(mesh))=>owned_mesh_contact(p,mesh),
@@ -1433,10 +1446,10 @@ pub(crate) fn owned_box_flight(
             && dot3(n,sub3(p.point,face.point)).abs()<1e-6);
         let mut total = 0.;
         let (mut lo,mut hi) = (f64::INFINITY,f64::NEG_INFINITY);
-        for (_,p) in plane() {
-            let offset = dot3(sub3(p.point,part.position),axle);
-            lo = lo.min(offset-p.length*0.5);
-            hi = hi.max(offset+p.length*0.5);
+        for &(i,p) in plane() {
+            let (left,right) = axle_limits(&part,axle,i,p);
+            lo = lo.min(left);
+            hi = hi.max(right);
             total += if rolling { p.length } else { 1. };
         }
         // A gap can support an axle, but a single overhanging end must tip.
@@ -1644,9 +1657,9 @@ pub(crate) fn owned_box_flight(
                     if depth.abs()>2e-6 || dot3(n,p.normal)<1.-1e-8 { continue; }
                     let weight = if cap { p.area } else if side { p.length } else { 1. };
                     if weight<=1e-9 { continue; }
-                    let offset = dot3(sub3(p.point,foot),axle);
-                    lo = lo.min(offset-p.length*0.5);
-                    hi = hi.max(offset+p.length*0.5);
+                    let (left,right) = axle_limits(&pose,axle,i,p);
+                    lo = lo.min(left);
+                    hi = hi.max(right);
                     total += weight;
                     hits.push((i,p,weight));
                 }
@@ -1734,10 +1747,10 @@ pub(crate) fn owned_box_flight(
                         return Ok(elapsed);
                     }
                 }
+                let (lo,hi) = axle_limits(&pose,axle,index,face);
                 if side {
-                    let offset = dot3(sub3(face.point,foot),axle);
                     if let Some((push,tilt)) = round::axle_tip(axle,n,tangent,radius,moments[1],moments[0],
-                        offset-face.length*0.5,offset+face.length*0.5,normal,mu) {
+                        lo,hi,normal,mu) {
                         frame.linear = add3(frame.linear,add3(scale3(n,normal),push));
                         frame.angular = add3(spin,tilt);
                         return Ok(elapsed);
@@ -1758,7 +1771,7 @@ pub(crate) fn owned_box_flight(
                         || (hull(index).is_some() && spans_center(&pose,center,n,source,
                             std::iter::once((fixed,hull(index),face.point)))))
                 } else {
-                    dot3(sub3(center,face.point),axle).abs()<=0.5*face.length+1e-7
+                    (lo-1e-7..=hi+1e-7).contains(&dot3(shift,axle))
                 };
                 if supported {
                     frame.linear = add3(frame.linear,add3(scale3(n,normal),drag));
@@ -1848,7 +1861,7 @@ pub(crate) fn owned_box_flight(
         // The center of a flat contact can be stationary while one edge
         // closes. Resolve that edge rather than discarding its torque.
         let mut check = |r| if closing(r) < closing(arm) - 1e-9 { arm = r; };
-        if let Some(mesh) = hull(index).filter(|_| source.is_none() && face.area>0.) {
+        if let Some(mesh) = hull(index).filter(|_| source.is_none() && (face.area>0. || face.length>0.)) {
             box_contact::mesh_patch(&pose,mesh,face.point,n,Some(pivot),|p| check(sub3(p,pivot)));
         } else if hull(index).is_none() && source.is_none() {
             if shape==2 || fixed.shape==2 {
@@ -2157,6 +2170,35 @@ pub(super) fn mesh_pair(
     cast_mesh(left, mesh, limit, Some(right), source)
         .ok()
         .flatten()
+}
+
+#[test]
+fn roller_spans_unequal_contact_strips_in_one_mesh() {
+    use rove_client_core::physics::{OrientedBox,OrientedSurface};
+    let deck = OrientedSurface { node_id:"deck".into(),
+        bounds:OrientedBox::new([0.,-1.,0.],[6.,1.,4.],IDENTITY_ROT).unwrap() };
+    for sign in [-1.,1.] {
+        let strip = |a:f64,b:f64| (0..8).map(|i| [
+            sign*if i&1==0 {a} else {b}, if i&2==0 {-2.} else {0.},
+            if i&4==0 {-4.} else {4.},
+        ]).collect();
+        // Total length 3.5, centroid -2.68: replacing the two strips
+        // with one segment around that centroid loses the right support.
+        let mesh = geometry::FixedGeometry::from_hulls(vec![strip(-5.,-2.),strip(2.,2.5)]);
+        let loads = crate::owned_part_dynamics::Loads {
+            primitive:Some(2),hulls:vec![(0,mesh)],..Default::default()
+        };
+        for falling in [false,true] {
+            let mut frame = crate::owned_part_poses::PartFrame {
+                id:1,position:[0.,if falling {1.01} else {1.},0.],rotation:IDENTITY_ROT,
+                linear:[0.,if falling {-5.} else {0.},0.],angular:[0.;3],
+            };
+            owned_box_flight(&mut frame,[12.,2.,2.],[0.,-120.,0.],[0.;3],None,
+                1./240.,std::slice::from_ref(&deck),&loads).unwrap();
+            assert!(len3(frame.angular)<1e-6 && len3(frame.linear)<1e-6 &&
+                (frame.position[1]-1.).abs()<1e-6,"{sign} {falling} {frame:?}");
+        }
+    }
 }
 
 #[test]

@@ -5559,10 +5559,15 @@ mod scene_cache_tests {
     }
 
     #[test]
-    fn owned_cylinder_cap_balances_across_a_mesh_opening() {
+    fn owned_cylinder_balances_across_a_mesh_opening_on_cap_and_side() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),
             ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
-        for kind in [1,5] {
+        for (kind,side) in [(1,false),(5,false),(1,true),(5,true)] {
+        let (size,rotation) = if side {
+            ([12,2,2],[1,0,0,0,1,0,0,0,1])
+        } else {
+            ([2,12,12],[0,-1,0,1,0,0,0,0,1])
+        };
         let store=created(json!([
             {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
             {"id":"deck","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
@@ -5571,7 +5576,7 @@ mod scene_cache_tests {
                     "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
                     "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
             {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
-                "properties":{"Anchored":false,"CanCollide":true,"Shape":2,"Size":{"$vector3":[2,12,12]},
+                "properties":{"Anchored":false,"CanCollide":true,"Shape":2,"Size":{"$vector3":size},
                     "NetworkOwnerV3":9,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
         ]));
         let view=store.view();
@@ -5580,10 +5585,10 @@ mod scene_cache_tests {
                 let mut owner=OwnedPartPoses::default();
                 owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
                     "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
-                    "cframe":{"$cframe":{"position":[x,height,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}})]);
+                    "cframe":{"$cframe":{"position":[x,height,0],"rotation":rotation}}})]);
                 owner.advance(&view,&parents,9,true,0.);
                 let step=owner.advance(&view,&parents,9,true,0.2);
-                assert_eq!(step.parts.len(),1,"{kind} {x} {height} {:?}",owner.simulation.skipped);
+                assert_eq!(step.parts.len(),1,"{kind} {side} {x} {height} {:?}",owner.simulation.skipped);
                 let p=&step.parts[0];
                 if x.abs()<2. {
                     assert!((p.position[1]-1.).abs()<1e-5 && p.angular.iter().all(|v|v.abs()<1e-5),
