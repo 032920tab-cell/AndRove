@@ -2042,6 +2042,22 @@ enum RayPrep {
 }
 
 impl RayCache {
+    // Camera queries ignore ray collision groups and CanQuery. Share only
+    // the conservative bounds and keep unprepared meshes and terrain.
+    pub(super) fn camera_rows(
+        world: &world::World, low: [f64; 3], high: [f64; 3],
+    ) -> (std::cell::Ref<'_, Self>, bool) {
+        Self::refresh(world);
+        let windowed = Self::select_window(world, WorldAabb { low, high }, false);
+        (world.ray_cache.borrow(), windowed)
+    }
+
+    pub(super) fn camera_candidates(
+        &self, windowed: bool, low: [f64; 3], high: [f64; 3],
+    ) -> impl Iterator<Item = &str> {
+        self.blast_candidates(windowed, WorldAabb { low, high }).map(|row| row.id.as_ref())
+    }
+
     /// Borrow the engine's existing broad phase for repeated navigation
     /// queries. Rows without a reliable box (terrain, detailed meshes and
     /// incomplete parts) stay in the candidate list for full validation.

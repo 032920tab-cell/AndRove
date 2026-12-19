@@ -4291,6 +4291,46 @@ fn camera_obscuring_clips_each_target_at_solid_terrain() -> mlua::Result<()> {
 }
 
 #[test]
+fn camera_window_reuses_nearby_parts_and_refreshes_after_motion() -> mlua::Result<()> {
+    let nodes = (0..2048).map(|i| json!({
+        "id":format!("p{i}"), "name":format!("P{i}"), "parent":"ws", "class_name":"Part",
+        "properties":{"Size":{"$vector3":[2,2,2]},"Shape":1,"CanCollide":true,"Transparency":0,
+            "CFrame":{"$cframe":{"position":[200+i,0,-4],"rotation_id":2}}}
+    })).collect();
+    let (lua, w) = spatial_test_world(nodes);
+    lua.load(r#"
+        cam=Instance.new("Camera",workspace)
+        cam.Focus=CFrame.new(0,0,-20)
+        cam.CFrame=CFrame.new()
+        wall=Instance.new("Part",workspace)
+        wall.Size=Vector3.new(4,4,2)
+        wall.CFrame=CFrame.new(0,0,-10)
+        function query()
+            local hits=cam:GetPartsObscuringTarget({Vector3.new(0,0,-20)},{})
+            assert(#hits==1 and hits[1]==wall)
+            assert(math.abs(cam:GetLargestCutoffDistance({})-11)<.001)
+        end
+        query()
+    "#).exec()?;
+    let start = std::time::Instant::now();
+    lua.load("for i=1,100 do query() end").exec()?;
+    eprintln!("100 camera query pairs: {:?}", start.elapsed());
+    assert!(w.borrow().ray_cache.borrow().window.as_ref().is_some_and(|window| {
+        window.populated && window.rows.len() == 1
+    }));
+    lua.load(r#"
+        local p=workspace.P2047
+        p.CFrame=CFrame.new(0,0,-4)
+        assert(#cam:GetPartsObscuringTarget({Vector3.new(0,0,-20)},{})==2)
+        assert(math.abs(cam:GetLargestCutoffDistance({})-11)<.001)
+        wall:Destroy()
+        assert(math.abs(cam:GetLargestCutoffDistance({})-5)<.001)
+        assert(cam:GetLargestCutoffDistance({p})==0)
+    "#).exec()?;
+    Ok(())
+}
+
+#[test]
 fn camera_cutoff_tracks_solid_terrain_edits_water_and_nearer_parts() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

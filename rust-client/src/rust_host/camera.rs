@@ -2334,8 +2334,9 @@ fn get_parts_obscuring_target(
             }
         }
 
-        for part_id in w.nodes.ids() {
-            if part_id == root || !w.nodes.is_live(part_id) {
+        let (cache, windowed) = super::geometry::RayCache::camera_rows(&w, union_aabb.low, union_aabb.high);
+        for part_id in cache.camera_candidates(windowed, union_aabb.low, union_aabb.high) {
+            if part_id == root {
                 continue;
             }
             let Some(class_name) = w.nodes.class_name(part_id) else {
@@ -2465,8 +2466,9 @@ fn get_largest_cutoff_distance(
         let mut mesh_work = 0;
         let mut terrain = Vec::new();
 
-        for part_id in w.nodes.ids() {
-            if part_id == root || !w.nodes.is_live(part_id) {
+        let (cache, windowed) = super::geometry::RayCache::camera_rows(&w, ray_aabb.low, ray_aabb.high);
+        for part_id in cache.camera_candidates(windowed, ray_aabb.low, ray_aabb.high) {
+            if part_id == root {
                 continue;
             }
             let Some(class_name) = w.nodes.class_name(part_id) else {
