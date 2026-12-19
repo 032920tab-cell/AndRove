@@ -2685,6 +2685,46 @@ fn angular_stops_and_brakes_use_support_spin_in_either_order() {
 }
 
 #[test]
+fn full_turn_support_wakes_twist_stops_even_when_the_end_frame_matches() {
+    for kind in ["HingeConstraint","CylindricalConstraint","BallSocketConstraint"] {
+        for reverse in [false,true] {
+            let (lua,ctx,sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind",kind).unwrap();
+            lua.globals().set("reverse",reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                base = Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,0)
+                tip = Instance.new("Part",workspace)
+                tip.CanCollide,tip.Position = false,base.Position
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                local c = Instance.new(kind,workspace)
+                c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                local twist = if kind=="BallSocketConstraint" then "Twist" else ""
+                local angular = if kind=="CylindricalConstraint" then "Angular" else ""
+                c[twist.."LowerAngle"],c[twist.."UpperAngle"] = -100,100
+                c[twist..angular.."LimitsEnabled"] = true
+                c[angular.."Restitution"] = 1
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("base.AssemblyAngularVelocity = Vector3.xAxis * (120*math.pi)").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,2,1./240.);
+            lua.load("assert(tip.CFrame.UpVector == Vector3.yAxis)").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            lua.load(r#"
+                -- Contacts at 100 and 300 degrees leave the load at
+                -- 400 degrees with no spin, not at its original pose.
+                local angle = math.deg(tip.CFrame:ToOrientation())
+                assert(math.abs(angle-40)<.01, kind.." angle "..angle)
+                assert(tip.AssemblyAngularVelocity.Magnitude < .001)
+                assert(base.CFrame.UpVector == Vector3.yAxis)
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn rotating_support_rebounds_at_midframe_twist_limit() {
     for automatic in [false, true] {
         let (lua,ctx,sched) = tests::setup_world(Vec::new());

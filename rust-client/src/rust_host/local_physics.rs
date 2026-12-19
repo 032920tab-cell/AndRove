@@ -3086,6 +3086,14 @@ fn moving_support_load(
         | "BallSocketConstraint" | "UniversalConstraint" | "TorsionSpringConstraint") {
         let Some((_, other)) = read_attachment_world_frame(ctx, other_att) else { return false };
         let relative = if reversed { angular } else { scale3(angular, -1.) };
+        let (a, b) = if reversed { (&other, &frame) } else { (&frame, &other) };
+        // End poses alone lose whole revolutions. For axial rotation the
+        // signed coordinate travels at a constant rate up to first impact.
+        let reaches_twist = |angle: f64, (lo, hi, _): (f64, f64, f64)| {
+            if cross3(col0(&frame), angular) != [0.; 3] { return false; }
+            let travel = dot3(relative, col0(&frame)) * dt;
+            if travel > 0. { angle + travel >= hi } else { angle + travel <= lo }
+        };
         // A free spin at the current sample can meet a cone or twist stop
         // later in the frame. Decode each joint only once for the sweep.
         let mut sweep = |limited: bool, test: &dyn Fn(&[f64; 9], &[f64; 9], bool) -> bool| {
@@ -3111,7 +3119,8 @@ fn moving_support_load(
             "HingeConstraint" | "CylindricalConstraint" => {
                 let spin = if class == "HingeConstraint" { cylinder::Spin::hinge(ctx, id) }
                     else { cylinder::Spin::read(ctx, id) };
-                sweep(spin.has_stops(), &|a, b, later| {
+                spin.limits.is_some_and(|limits| reaches_twist(spin.angle(a, b), limits))
+                || sweep(spin.has_stops(), &|a, b, later| {
                     spin.spin_load(a, b, relative) || (later && spin.wake(a, b))
                 })
             }
@@ -3125,12 +3134,15 @@ fn moving_support_load(
                 let socket = physics_socket::Socket::read(ctx, id, class);
                 // Test unwrapped travel: a fast swing can pass the stop
                 // and end inside the cone again before the next sample.
-                let (a,b) = if reversed { (&other,&frame) } else { (&frame,&other) };
+                let twists = socket.twist_limits().is_some_and(|limits| {
+                    socket.twist_reference(a, b).is_some_and(|reference|
+                        reaches_twist(hinge_angle_rad(&reference, b), limits))
+                });
                 let crosses = socket.swing_limits().is_some_and(|(_, max, _)| {
                     cylinder::AngularImpact::planar_swing(socket, a, b, relative)
                         .is_some_and(|(angle, rate)| angle + rate * dt >= max)
                 });
-                crosses || sweep(socket.has_stops(), &|a, b, later| {
+                twists || crosses || sweep(socket.has_stops(), &|a, b, later| {
                     socket.spin_load(a, b, relative) || (later && socket.wants_wake(a, b))
                 })
             }
