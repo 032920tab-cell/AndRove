@@ -2238,6 +2238,33 @@ fn snap_ring(ring: i32) -> impl Iterator<Item = (i32, i32)> {
 }
 
 #[test]
+fn flat_route_skips_remote_walls_but_respects_body_clearance() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,Vector3.new(128,2,128),Vector3.new(0,-1,0)
+        wall=Instance.new("Part",workspace)
+        wall.Anchored,wall.Size,wall.Position=true,Vector3.new(2,20,2),Vector3.new(-24,10,24)
+    "#).exec().unwrap();
+    let mut params=AgentParameters::default();
+    params.can_jump=false;
+    let check = |direct| {
+        ROUTE_EXPANSIONS.with(|n| n.set(0));
+        let (status, _) = navigation_compute(&ctx,&params,[-40.,0.,-40.],[40.,0.,40.]);
+        assert_eq!(status,"Success");
+        assert_eq!(ROUTE_EXPANSIONS.with(|n| n.get())==0,direct);
+    };
+    check(true);
+    // The centerline misses this corner, but the agent's radius does not.
+    lua.load("wall.Position=Vector3.new(-2,10,2)").exec().unwrap();
+    check(false);
+    lua.load("wall.Position=Vector3.new(0,16,0)").exec().unwrap();
+    check(true);
+    lua.load("wall.Position=Vector3.new(0,14,0)").exec().unwrap();
+    check(false);
+}
+
+#[test]
 fn tile_seams_skip_search_but_missing_tiles_and_walls_do_not() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -2299,16 +2326,44 @@ fn snap_rings_keep_original_tie_order_without_interior_points() {
 }
 
 impl NavWorld {
+    // Conservatively clip the centerline against an obstacle expanded
+    // by the agent's footprint. A miss proves the entire walk is clear.
+    fn outside_walk(solid: &SolidObstacle, from: [f64;3], to: [f64;3], params: &AgentParameters) -> bool {
+        let b = solid.bounds;
+        if b.low[1] > from[1] + params.height + 1e-4 || b.high[1] < from[1] - 0.12 {
+            return true;
+        }
+        let pad = (params.radius * f64::from(solid.clearance_scale)).max(0.05) + 1e-4;
+        let (mut lo, mut hi) = (0_f64, 1_f64);
+        for axis in [0,2] {
+            let d = to[axis] - from[axis];
+            let near = b.low[axis] - pad - from[axis];
+            let far = b.high[axis] + pad - from[axis];
+            if d == 0. {
+                if near > 0. || far < 0. { return true; }
+            } else {
+                let (a,b) = (near/d, far/d);
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+                if lo > hi { return true; }
+            }
+        }
+        false
+    }
+
     // Clip the route to each horizontal rectangle in its own XZ axes.
     // A clear line is only sufficient when the union supports every
     // point and all surfaces have the same cost and waypoint label.
-    fn flat_walk(&self, from: [f64;3], to: [f64;3], cost: f64, label: &str) -> bool {
+    fn flat_walk(&self, from: [f64;3], to: [f64;3], cost: f64, label: &str, params: &AgentParameters) -> bool {
         if self.solids.len() == 1 {
             return matches!(self.solids[0].geom, ShapeGeometry::AxisAlignedYBox { .. });
         }
         let mut spans = Vec::new();
         let mut reach = 0_f64;
         for solid in &self.solids {
+            // Even a distant discount can make a detour preferable.
+            if solid.cost_mult < cost { return false; }
+            if Self::outside_walk(solid, from, to, params) { continue; }
             let ShapeGeometry::AxisAlignedYBox { center, half, rot_xz: r } = &solid.geom else {
                 return false;
             };
@@ -4192,7 +4247,7 @@ fn run_compute(
         && start_snapped[1] == finish_snapped[1]
         && start_cost == finish_cost && start_label == finish_label
         && params.covered_edge(start_snapped, finish_snapped)
-        && nav.flat_walk(start_snapped, finish_snapped, start_cost, &start_label)
+        && nav.flat_walk(start_snapped, finish_snapped, start_cost, &start_label, params)
     {
         let direct = [
             RawNode { pos: start_snapped, action: ACTION_WALK, cost: start_cost, label: start_label },
