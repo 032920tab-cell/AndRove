@@ -10164,6 +10164,29 @@ fn explosion_craters_preserve_water_and_respect_mode() {
 }
 
 #[test]
+fn explosion_inside_welded_mesh_counts_zero_distance_without_filling_gaps() {
+    let (lua,ctx,sched)=tests::setup_world(Vec::new());
+    lua.load(r#"
+        local model=Instance.new("Model")
+        for _,x in {0,12} do
+            local p=Instance.new("Part",model)
+            p.Size,p.Position=Vector3.one*12,Vector3.new(x,50,x)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored,mesh.Parent=true,workspace
+        hits={}
+        for i,pos in {Vector3.new(0,50,0),Vector3.new(12,50,12),Vector3.new(12,50,0)} do
+            local e=Instance.new("Explosion")
+            e.Position,e.BlastRadius,e.BlastPressure=pos,1,0
+            e.Hit:Connect(function(p,d) if p==mesh then hits[i]=d end end)
+            e.Parent=workspace
+        end
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+    lua.load("assert(hits[1]==0 and hits[2]==0 and hits[3]==nil)").exec().unwrap();
+}
+
+#[test]
 fn explosion_hit_partial_overlap_once_without_pressure_and_unparents() {
     let (lua,ctx,sched)=tests::setup_world(Vec::new());
     lua.load(r#"

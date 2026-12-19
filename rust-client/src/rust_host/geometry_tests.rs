@@ -4489,6 +4489,7 @@ fn shared_mesh_faces_do_not_split_solid_interiors() -> mlua::Result<()> {
             probe.Position=v(x,0,0)
             assert(table.find(workspace:GetPartsInPart(probe),mesh),"lost interior "..x)
             assert(workspace:ArePartsTouchingOthers({mesh},0),"missing contact")
+            assert(mesh:GetClosestPointOnSurface(probe.Position)==probe.Position,"projected onto seam")
         end
         probe:Destroy()
         for _,dir in {-1,1} do
@@ -4500,6 +4501,15 @@ fn shared_mesh_faces_do_not_split_solid_interiors() -> mlua::Result<()> {
                 local entry=workspace:Raycast(v(4-dir*12,y,0),delta)
                 assert(entry and entry.Instance==mesh and math.abs(entry.Distance-4)<.001,"outer face")
             end
+        end
+        mesh.Size=v(32,4,12)
+        mesh.CFrame=CFrame.new(10,20,30)*CFrame.Angles(.2,.5,.9)
+        for _,x in {-1,1} do
+            local p=mesh.CFrame:PointToWorldSpace(v(x,0,0))
+            assert(mesh:GetClosestPointOnSurface(p)==p,"transformed interior")
+            local q=mesh.CFrame:PointToWorldSpace(v(x,3,0))
+            local hit=mesh.CFrame:PointToObjectSpace(mesh:GetClosestPointOnSurface(q))
+            assert((hit-v(x,2,0)).Magnitude<.001,"transformed exterior")
         end
     "#).exec()
 }

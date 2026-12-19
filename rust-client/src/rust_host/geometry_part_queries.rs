@@ -2977,8 +2977,9 @@ impl FixedGeometry {
 
     pub(super) fn closest_point(ctx: &WorldRef, id: &str, center: V3) -> mlua::Result<Option<V3>> {
         let mut work = 0;
-        let body = Body::load(ctx,id,None,None,&mut work)?;
+        let mut body = Body::load(ctx,id,None,None,&mut work)?;
         if matches!(body.geometry, Geometry::Primitive(_)) { return Ok(None); }
+        body.use_welded_volume();
         Self(body, Default::default(), None).closest_solid_point(center, &mut work).map(Some)
     }
 
