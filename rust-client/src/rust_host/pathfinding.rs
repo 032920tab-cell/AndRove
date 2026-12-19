@@ -1089,6 +1089,7 @@ enum ShapeGeometry {
     Hull {
         mesh: std::rc::Rc<super::geometry::FixedGeometry>,
         index: usize,
+        floors: std::cell::OnceCell<Box<[[[f64;3];3]]>>,
     },
     AxisAlignedYBox {
         center: [f64; 3],
@@ -1621,7 +1622,7 @@ impl ShapeGeometry {
     fn column<const SLOPE: bool>(&self, x: f64, z: f64) -> Option<(f64, f64, f64)> {
         match self {
             Self::Interior(_) | Self::MeshZone(_) => None,
-            Self::Hull { mesh, index } => mesh.hull_column(*index,x,z),
+            Self::Hull { mesh, index, .. } => mesh.hull_column(*index,x,z),
             Self::AxisAlignedYBox {
                 center,
                 rot_xz,
@@ -1770,7 +1771,7 @@ impl ShapeGeometry {
         match self {
             Self::Interior(mesh) => mesh.interior([cx,(y_lo+y_hi)*0.5,cz]),
             Self::MeshZone(mesh) => mesh.clearance_blocked(None,cx,cz,radius,y_lo,y_hi),
-            Self::Hull { mesh, index } => mesh.clearance_blocked(Some(*index),cx,cz,radius,y_lo,y_hi),
+            Self::Hull { mesh, index, .. } => mesh.clearance_blocked(Some(*index),cx,cz,radius,y_lo,y_hi),
             Self::AxisAlignedYBox {
                 center,
                 rot_xz,
@@ -2820,7 +2821,7 @@ impl NavWorld {
                 }
                 let geom = match triangle {
                     Some(pts) => ShapeGeometry::Triangle { pts },
-                    None => ShapeGeometry::Hull { mesh: mesh.clone(), index },
+                    None => ShapeGeometry::Hull { mesh: mesh.clone(), index, floors: Default::default() },
                 };
                 let piece = SolidObstacle {
                     clearance_scale: solids[slot].clearance_scale,
@@ -3337,40 +3338,55 @@ impl NavWorld {
                     }
                     continue;
                 }
-                let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
-                // Clip the parameter interval against a + b*t >= 0.
-                let mut clip = |a:f64,b:f64| {
-                    if b > 0. { lo = lo.max(-a/b); }
-                    else if b < 0. { hi = hi.min(-a/b); }
-                    else if a < 0. { return false; }
-                    lo <= hi
-                };
-                let (height, slope) = match &obs.geom {
-                    ShapeGeometry::AxisAlignedYBox {center,rot_xz:r,half} => {
-                        let axis = |x:f64,z:f64,h:f64| (
-                            x*(mid[0]-center[0])+z*(mid[2]-center[2]), x*delta[0]+z*delta[2],h);
-                        if ![axis(r[0],r[2],half[0]),axis(r[1],r[3],half[2])].into_iter()
-                            .all(|(a,b,h)| clip(h+a,b) && clip(h-a,-b)) { continue; }
-                        (center[1]+half[1],0.)
+                let mut crosses = |geom: &ShapeGeometry| {
+                    let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                    // Clip the parameter interval against a + b*t >= 0.
+                    let mut clip = |a:f64,b:f64| {
+                        if b > 0. { lo = lo.max(-a/b); }
+                        else if b < 0. { hi = hi.min(-a/b); }
+                        else if a < 0. { return false; }
+                        lo <= hi
+                    };
+                    let (height, slope) = match geom {
+                        ShapeGeometry::AxisAlignedYBox {center,rot_xz:r,half} => {
+                            let axis = |x:f64,z:f64,h:f64| (
+                                x*(mid[0]-center[0])+z*(mid[2]-center[2]), x*delta[0]+z*delta[2],h);
+                            if ![axis(r[0],r[2],half[0]),axis(r[1],r[3],half[2])].into_iter()
+                                .all(|(a,b,h)| clip(h+a,b) && clip(h-a,-b)) { return false; }
+                            (center[1]+half[1],0.)
+                        }
+                        ShapeGeometry::Triangle { pts:[a,b,c] } => {
+                            let u = [0,1,2].map(|k| b[k]-a[k]);
+                            let v = [0,1,2].map(|k| c[k]-a[k]);
+                            let det = u[0]*v[2]-u[2]*v[0];
+                            if det.abs() < 1e-9 { return false; }
+                            let coords = |x:f64,z:f64| ((x*v[2]-z*v[0])/det,(z*u[0]-x*u[2])/det);
+                            let (s,t) = coords(mid[0]-a[0],mid[2]-a[2]);
+                            let (ds,dt) = coords(delta[0],delta[2]);
+                            if !clip(s,ds) || !clip(t,dt) || !clip(1.-s-t,-ds-dt) { return false; }
+                            (a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1])
+                        }
+                        _ => return false,
+                    };
+                    let gap = mid[1]-height;
+                    let rate = delta[1]-slope;
+                    if clip(0.12+gap,rate) && clip(0.12-gap,-rate) {
+                        let t = |v| (i as f64 + 0.5 + v) / samples as f64;
+                        if visit(obs.cost_mult, t(lo), t(hi)) { return true; }
                     }
-                    ShapeGeometry::Triangle { pts:[a,b,c] } => {
-                        let u = [0,1,2].map(|k| b[k]-a[k]);
-                        let v = [0,1,2].map(|k| c[k]-a[k]);
-                        let det = u[0]*v[2]-u[2]*v[0];
-                        if det.abs() < 1e-9 { continue; }
-                        let coords = |x:f64,z:f64| ((x*v[2]-z*v[0])/det,(z*u[0]-x*u[2])/det);
-                        let (s,t) = coords(mid[0]-a[0],mid[2]-a[2]);
-                        let (ds,dt) = coords(delta[0],delta[2]);
-                        if !clip(s,ds) || !clip(t,dt) || !clip(1.-s-t,-ds-dt) { continue; }
-                        (a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1])
-                    }
-                    _ => continue,
+                    false
                 };
-                let gap = mid[1]-height;
-                let rate = delta[1]-slope;
-                if clip(0.12+gap,rate) && clip(0.12-gap,-rate) {
-                    let t = |v| (i as f64 + 0.5 + v) / samples as f64;
-                    if visit(obs.cost_mult, t(lo), t(hi)) { return true; }
+                if let ShapeGeometry::Hull { mesh, index, floors } = &obs.geom {
+                    if (0..3).any(|k| {
+                        let reach = delta[k].abs()*0.5 + if k == 1 { 0.12 } else { 0. };
+                        mid[k]+reach < obs.bounds.low[k] || mid[k]-reach > obs.bounds.high[k]
+                    }) { continue; }
+                    let faces = floors.get_or_init(|| mesh.navigation_hull_faces(*index));
+                    if faces.iter().any(|&pts| crosses(&ShapeGeometry::Triangle { pts })) {
+                        return true;
+                    }
+                } else if crosses(&obs.geom) {
+                    return true;
                 }
             }
         }

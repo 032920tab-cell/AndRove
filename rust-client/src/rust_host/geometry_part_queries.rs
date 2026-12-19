@@ -2101,6 +2101,18 @@ impl FixedGeometry {
         })
     }
 
+    pub(in crate::rust_host) fn navigation_hull_faces(&self, index: usize) -> Box<[[V3;3]]> {
+        let Geometry::Hulls(pieces) = &self.0.geometry else { return Box::default() };
+        // A single convex piece has no neighbours to clip against. Keep
+        // only outward faces that can supply its upper vertical boundary.
+        let Some(faces) = crate::rust_host::editable::water_faces(
+            &pieces[index..=index], |_, _, _, _| Some(()),
+        ) else { return Box::default() };
+        let mut faces = faces.into_vec();
+        faces.retain(|[a,b,c]| (b[2]-a[2])*(c[0]-a[0]) > (b[0]-a[0])*(c[2]-a[2]));
+        faces.into_boxed_slice()
+    }
+
     pub(in crate::rust_host) fn hull_column(&self, index: usize, x:f64, z:f64) -> Option<(f64,f64,f64)> {
         let piece = self.0.piece(index);
         let bounds = self.0.bounds;

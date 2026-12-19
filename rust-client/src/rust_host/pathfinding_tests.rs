@@ -2019,6 +2019,42 @@ fn thin_expensive_floor_affects_search_and_smoothing_without_blocking() -> mlua:
 }
 
 #[test]
+fn thin_hull_materials_affect_new_and_existing_routes() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(64,1,20),v(0,-.5,0)
+        local function route(cost)
+            local path=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=cost}
+            })
+            path:ComputeAsync(v(-20,1,0),v(20,1,0))
+            return path
+        end
+        local path=route(math.huge)
+        assert(#path:GetWaypoints()==2)
+        local source=Instance.new("Part")
+        source.Size=v(.06,1,40)
+        local strip=game:GetService("GeometryService"):BakeToMeshAsync(source,{
+            CollisionFidelity=Enum.CollisionFidelity.Hull
+        })
+        strip.Anchored,strip.Material=true,Enum.Material.Ice
+        strip.Position=v(.37,-.5,0)
+        strip.Parent=workspace
+        assert(path:CheckOcclusionAsync(1)==2,"missed mesh strip")
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath,"crossed forbidden mesh")
+        assert(route(1).Status==Enum.PathStatus.Success,"neutral mesh")
+        strip.Position=v(.37,-2,0)
+        assert(path:CheckOcclusionAsync(1)==-1,"buried mesh")
+        strip.Size=v(.06,1,8)
+        strip.Position=v(.37,-.5,0)
+        local detour=route(1000)
+        assert(detour.Status==Enum.PathStatus.Success and #detour:GetWaypoints()>2,"no detour")
+    "#).exec()
+}
+
+#[test]
 fn curved_material_crossings_track_caps_sides_and_elevation() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"
