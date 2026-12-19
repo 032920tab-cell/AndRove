@@ -6340,7 +6340,7 @@ fn run_simulation(
     // separated a pair between frames before this step swept it back.
     if track_visits && has_contacts && !visits.last.is_empty() {
         if let Some(sample)=state_rc.borrow().active_touches.get(world_root_id) {
-            visits.check_reentries(ctx,&scene,world_root_id,&sample.pairs);
+            visits.check_start_contacts(ctx,&scene,world_root_id,sample);
         }
     }
 
@@ -9569,6 +9569,7 @@ fn persistent_pair(w:&world::World,a:&str,b:&str)->Option<PersistentPair> {
 }
 
 struct ContactSample {
+    pose_epoch: u64,
     live_count: std::cell::Cell<Option<(u64, usize, i64)>>,
     topology: (u64, usize),
     pairs: BTreeSet<PersistentPair>,
@@ -9643,6 +9644,7 @@ fn sweep_pair(ctx:&world::WorldRef, contacts:&SensorCrossings,
 
 #[derive(Default)]
 struct SensorVisits {
+    separated: BTreeSet<PersistentPair>,
     check_resting: bool,
     current: SensorCrossings,
     last: std::collections::BTreeMap<PersistentPair,(usize,bool,f64,f64)>,
@@ -9650,13 +9652,15 @@ struct SensorVisits {
 }
 
 impl SensorVisits {
-    fn check_reentries(&mut self,ctx:&world::WorldRef,scene:&Scene,root:&str,
-        previous:&BTreeSet<PersistentPair>) {
+    fn check_start_contacts(&mut self,ctx:&world::WorldRef,scene:&Scene,root:&str,
+        sample:&ContactSample) {
+        // A frame without intervening edits starts at the published poses.
+        if sample.pose_epoch==ctx.borrow().nodes.epoch() {return;}
         // Avoid reusing meshes posed at the start after simulation writeback.
         let meshes=RefCell::new(precise::MeshCache::default());
-        for (pair,&(_,_,first,_)) in &self.last {
-            if self.repeated.len()>=MAX_SWEEP_PAIRS {break;}
-            if first<=0. || !previous.contains(pair) {continue;}
+        for pair in &sample.pairs {
+            let entry=self.last.get(pair).map(|visit|visit.2);
+            if entry.is_some_and(|t|t<=0.) {continue;}
             let (a,b)=pair;
             let terrain={
                 let world=ctx.borrow();
@@ -9673,7 +9677,13 @@ impl SensorVisits {
                 ba.overlaps(&bb,TOUCH_MARGIN) && precise::resting_touch(ctx,&meshes,a,ba,b,bb)
             };
             if !held {
-                self.repeated.push((pair.clone(),0.,first));
+                if let Some(first)=entry {
+                    if self.repeated.len()<MAX_SWEEP_PAIRS {
+                        self.repeated.push((pair.clone(),0.,first));
+                    }
+                } else {
+                    self.separated.insert(pair.clone());
+                }
             }
         }
     }
@@ -9845,7 +9855,12 @@ fn process_touch_events(
         }
         let mut departures=Vec::new();
         for pair in previous.difference(&new_overlaps) {
-            departures.push((transient.get(pair).map_or(f64::INFINITY,|v|v.3),false,pair.clone()));
+            if visits.separated.contains(pair) {
+                // Already apart before the step: dispatch before time-zero entries.
+                departures.push((f64::NEG_INFINITY,false,pair.clone()));
+            } else {
+                departures.push((transient.get(pair).map_or(f64::INFINITY,|v|v.3),false,pair.clone()));
+            }
         }
         for (a,b) in substep_contacts {
             if let Some(pair)=persistent_pair(&ctx.borrow(),a,b) {
@@ -9871,7 +9886,8 @@ fn process_touch_events(
     if new_overlaps.is_empty() {
         st.active_touches.remove(world_root_id);
     } else {
-        let sample = ContactSample { topology, pairs: new_overlaps, controller_contacts, live_count: Default::default() };
+        let sample = ContactSample { pose_epoch:ctx.borrow().nodes.epoch(), topology,
+            pairs: new_overlaps, controller_contacts, live_count: Default::default() };
         if let Some(slot) = st.active_touches.get_mut(world_root_id) {
             *slot = sample;
         } else {
@@ -15990,7 +16006,7 @@ mod tests {
 
     #[test]
     fn moved_sensor_separates_old_contact_before_crossing_again() {
-        for finish in [0,10] {
+        for finish in [-5,-2,0,10] {
             let (lua,_ctx,sched)=setup_world(Vec::new());
             lua.globals().set("finish",finish).unwrap();
             lua.load(r#"
@@ -16016,11 +16032,16 @@ mod tests {
                 p.Position=Vector3.new(-10,30,0)
                 p.AssemblyLinearVelocity=Vector3.xAxis*((finish+10)/.004)
                 workspace:StepPhysics(.004,{p})
-                assert(#p:GetTouchingParts()==(if finish==0 then 1 else 0))
+                assert(#p:GetTouchingParts()==(if finish==0 or finish==-5 then 1 else 0))
             "#).exec().unwrap();
             let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
             assert!(result.errors.is_empty());
-            let expected=if finish==0 {"+A-A+B-B+A"} else {"+A-A+B-B+A-A"};
+            let expected=match finish {
+                -5=>"+A-A+B",
+                -2=>"+A-A+B-B",
+                0=>"+A-A+B-B+A",
+                _=>"+A-A+B-B+A-A",
+            };
             assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"finish={finish}");
         }
     }
