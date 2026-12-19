@@ -1148,7 +1148,7 @@ impl LivePhysicsSimulator {
     // A failed takeoff can discover lost support before the walking step.
     // Carry horizontal transport just as for a walk-off, without lift.
     fn inherit_floor_motion(&mut self) {
-        if !self.free_motion && !self.velocity_pending && self.vertical_free()
+        if !self.free_motion && !self.velocity_pending && (self.vertical_free() || self.mover_axes.vertical_line())
             && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED)
         {
             self.launch_drift = self.running_base;
@@ -1369,6 +1369,9 @@ impl LivePhysicsSimulator {
                 let v = axes.apply(self.state.velocity, v);
                 self.state.velocity = v;
                 if v[1] > 0.0 {
+                    if self.state.grounded && axes.vertical_line() {
+                        self.inherit_floor_motion();
+                    }
                     self.state.grounded = false;
                 }
                 self.sync_motion_from_body();
@@ -10878,6 +10881,30 @@ mod tests {
                     "steer={steer} belt={belt} {:?}", sim.state);
                 assert_eq!(sim.state.velocity, [6., 0., walk + belt]);
             }
+        }
+    }
+
+    #[test]
+    fn vertical_lift_keeps_belt_motion_through_steering_and_release() {
+        use humanoid_motion::MoverAxes;
+        for jump_first in [false, true] {
+            let mut body = snapshot();
+            body.body.center[1] = 0.5;
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+                linear: [12., 0., 3.], spin: [0.; 3], center: [0.; 3],
+            })]));
+            sim.step_once([0.; 3], None, None).unwrap();
+            if jump_first { assert!(sim.step_once([0.; 3], Some(50.), None).unwrap()); }
+            sim.set_mover_target(Some([0., 20., 0.]), MoverAxes::Line([0., 1., 0.])).unwrap();
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert_eq!(sim.state.velocity, [12., 20., 3.]);
+            sim.step_once([1., 0., 0.], None, None).unwrap();
+            assert_eq!(sim.state.velocity, [22., 20., 3.], "jump_first={jump_first}");
+            sim.release_mover([0.; 3]).unwrap();
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [12., 3.]);
         }
     }
 

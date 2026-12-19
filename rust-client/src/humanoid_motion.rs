@@ -98,9 +98,13 @@ impl MoverAxes {
         }
     }
 
-    /// Retain only launch motion perpendicular to a horizontal line drive.
-    /// Other drive modes replace the walking controller's launch drift.
+    pub(crate) fn vertical_line(self) -> bool {
+        matches!(self, Self::Line([x, _, z]) if x == 0. && z == 0.)
+    }
+
+    /// A lift leaves both horizontal axes free; a horizontal line leaves one.
     pub(crate) fn free_launch_motion(self, drift: [f64; 2]) -> [f64; 2] {
+        if self.vertical_line() { return drift; }
         if !self.vertical_free() || drift == [0.; 2] {
             return [0.; 2];
         }
@@ -659,8 +663,7 @@ impl Motion {
             .flatten();
 
         // Horizontal control.
-        let vertical_line = input.mover_velocity.is_some()
-            && matches!(input.mover_axes, MoverAxes::Line([x, _, z]) if x == 0. && z == 0.);
+        let vertical_line = input.mover_velocity.is_some() && input.mover_axes.vertical_line();
         let mut steering = None;
         if !input.keep_velocity && !self.sliding {
             let speed = if input.may_walk { params.walk_speed } else { 0.0 };
@@ -684,8 +687,14 @@ impl Motion {
             && input.mover_axes.vertical_free();
         let mut launch = [0.; 2];
         if !was_grounded && climb.is_none() && !input.keep_velocity && !self.sliding {
-            if input.mover_velocity.is_none() {
+            if input.mover_velocity.is_none() || vertical_line {
                 launch = params.launch_drift;
+                // An idle lift already carries the incoming world velocity.
+                // Still track its inherited part for removal at touchdown.
+                if !vertical_line || steering.is_some() {
+                    v[0] += launch[0];
+                    v[2] += launch[1];
+                }
             } else if partial_ride && (steering.is_some() || self.state == JUMPING) {
                 // Set the free component absolutely: on takeoff the old
                 // platform speed may already be present in the body.
@@ -694,9 +703,6 @@ impl Motion {
                 input.mover_axes.steer(&mut v, sx + x, sz + z);
             }
         }
-        v[0] += launch[0];
-        v[2] += launch[1];
-
         // Tilted constraints project some gravity horizontally. Use the same
         // mean velocity for the foot cast, wall probe and integrated endpoint.
         // Keep the other half of the velocity change for the final tangent.

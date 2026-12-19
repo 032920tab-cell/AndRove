@@ -3379,6 +3379,10 @@ fn vertical_drive_hovers_walks_and_lands_on_a_belt() {
             drive.LineVelocity=-30
             steps(2)
             assert(root.Position.Y>13.5,tostring(root.Position))
+            assert(math.abs(root.AssemblyLinearVelocity.Z-6)<.001,tostring(root.AssemblyLinearVelocity))
+            drive:Destroy()
+            steps(1)
+            assert(math.abs(root.AssemblyLinearVelocity.Z-6)<.001,tostring(root.AssemblyLinearVelocity))
         "#));
     }
 }

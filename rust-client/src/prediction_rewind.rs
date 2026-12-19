@@ -1008,7 +1008,8 @@ impl Rewind {
             simulator.running_base = at_step.transport.map(f64::from);
         }
         if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.transport != [0.; 2]
-            && error <= SMOOTH_LIMIT && self.mover_at(step_at).is_none_or(|(_, axes, _)| axes.vertical_free())
+            && error <= SMOOTH_LIMIT && self.mover_at(step_at)
+                .is_none_or(|(_, axes, _)| axes.vertical_free() || axes.vertical_line())
             && !simulator.free_motion
         {
             simulator.launch_drift = [0, 2].map(|axis| {
