@@ -1830,6 +1830,11 @@ fn water_runs(
     Some(runs)
 }
 
+fn tank_slabs(boxes: &[Tank], low: Vector, high: Vector) -> Vec<box_cut::Slab> {
+    boxes.iter().copied().filter(|(a,b)|
+        (0..3).all(|i| a[i]<high[i] && b[i]>low[i])).map(|(a,b)| (a,b,1.)).collect()
+}
+
 // Resolve edits within each terrain before combining terrains: a dry edit
 // in one grid must not drain another grid sharing the same world cells.
 fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
@@ -1841,8 +1846,7 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
         water_runs(&lake,ranges)?
     } else {
         match pool(ctx,id) {
-            Some(Pool::Boxes(boxes))=>boxes.iter().copied().filter(|(a,b)|
-                (0..3).all(|i|a[i]<high[i] && b[i]>low[i])).map(|(a,b)|(a,b,1.)).collect(),
+            Some(Pool::Boxes(boxes))=>tank_slabs(&boxes,low,high),
             Some(Pool::Shell(shell)) if shell.overlaps(low,high)=>{
                 let edits=shell.sweep_edits(ctx,id,low,high);
                 if edits.is_empty() {
@@ -2316,10 +2320,14 @@ pub(crate) fn sample_bounds(
             cost = slabs.len() as u64;
         } else if (mesh.is_some() || (needs_shape && cost > direct_limit))
             && (sensor || cost > 512)
-            && (2..=limit).contains(&cost)
-            && tanks.is_empty()
+            && ((2..=limit).contains(&cost) || !tanks.is_empty())
         {
-            compact = if let (Some((l, ranges)), true) = (&lake, use_runs) {
+            compact = if !tanks.is_empty() {
+                // Rectilinear mesh pools already have disjoint boxes.
+                // Overlay edits before sampling, including extensions
+                // outside the original shell and cuts inside its banks.
+                apply_water_edits(tank_slabs(tanks,low,high),grid,low,high)
+            } else if let (Some((l, ranges)), true) = (&lake, use_runs) {
                 water_runs(l, ranges.clone())
                     .and_then(|source| apply_water_edits(source,grid,low,high))
             } else {

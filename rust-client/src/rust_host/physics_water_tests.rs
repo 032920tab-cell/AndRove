@@ -783,6 +783,32 @@ fn pool_geometry(centers: [i32; 2]) -> Json {
 }
 
 #[test]
+fn mesh_pool_and_scripted_extension_keep_narrow_drain_and_lift_arm() {
+    let mut mesh = pool_geometry([-8,8]);
+    for v in mesh["vertices"].as_array_mut().unwrap() {
+        for i in [0,2] { v[i] = json!(v[i].as_i64().unwrap()*64); }
+    }
+    let (lua,ctx,_) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":mesh}
+    })]);
+    // The original mesh ends at X=-256. Extend its top layer to -64.
+    lua.load(format!("{SETUP}\nt:FillBlock(cf(-160,22,0),v(192,4,384),Enum.Material.Water)"))
+        .exec().unwrap();
+    for material in ["Rock","Water","Air","Water"] {
+        lua.load(format!("{SETUP}\nt:FillBlock(cf(-66,22,0),v(4,4,384),Enum.Material.{material})"))
+            .exec().unwrap();
+        let dry = if material=="Water" {0.} else {4.};
+        let wet = geometry::terrain_voxels::water::sample(
+            &ctx,"pond",[-448.,23.,-192.],[-64.,25.,192.],false);
+        let fraction = (384.-dry)/768.;
+        assert!((wet.fraction-fraction).abs()<1e-9,"{material}: {wet:?}");
+        assert!((wet.gradient-fraction).abs()<1e-9);
+        assert!((wet.center[0]+256.+dry*0.5).abs()<1e-9);
+    }
+}
+
+#[test]
 fn closed_terrain_water_mesh_large_lake_edits() {
     let mut mesh = pool_geometry([-8,8]);
     for v in mesh["vertices"].as_array_mut().unwrap() {
