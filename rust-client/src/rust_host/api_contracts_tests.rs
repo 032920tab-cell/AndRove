@@ -2918,6 +2918,47 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
 }
 
 #[test]
+fn marketplace_pages_use_display_names_without_overriding_explicit_masks() -> Result<()> {
+    let (lua,w) = setup()?;
+    world::set_engine_property(&w,"game","GameId",json!(301),None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "developerProducts":{"301":{"data":[
+            {"productId":10,"displayName":"Coins","priceInRobux":0},
+            {"ProductId":11,"Name":null,"DisplayName":"Masked"},
+            {"ProductId":12,"DisplayName":"Old","displayName":"New"}
+        ],"nextPageCursor":"tail"}},
+        "developerProductPages":{"301":{"tail":{"data":[
+            {"productId":13,"DisplayName":"Paint","PriceInRobux":7},
+            {"productId":14,"DisplayName":"Foreign","UniverseId":302}
+        ]}}}
+    });
+    lua.load(r#"
+        local m=game:GetService("MarketplaceService")
+        local rows=m:GetDeveloperProductsAsync():GetCurrentPage()
+        assert(#rows==2 and rows[1].Name=="Coins" and rows[2].Name=="Paint")
+        for _,row in rows do
+            local info=m:GetProductInfoAsync(row.ProductId,Enum.InfoType.Product)
+            assert(info.Name==row.Name and info.PriceInRobux==row.PriceInRobux)
+        end
+        for _,id in {11,12,14} do assert(not pcall(m.GetProductInfo,m,id,Enum.InfoType.Product)) end
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "developerProducts":{"301":[10,11,12,{"ProductId":13,"DisplayName":"Fresh"}]},
+        "productInfo":{"Product":{
+            "10":{"displayName":"Coins","priceInRobux":0},
+            "11":{"DisplayName":"Wrong","targetId":12},
+            "12":{"DisplayName":"Foreign","universeId":302},
+            "13":{"Name":"Old","priceInRobux":7}
+        }}
+    });
+    lua.load(r#"
+        local rows=game.MarketplaceService:GetDeveloperProductsAsync():GetCurrentPage()
+        assert(#rows==2 and rows[1].Name=="Coins" and rows[1].PriceInRobux==0)
+        assert(rows[2].Name=="Fresh" and rows[2].PriceInRobux==7)
+    "#).exec()
+}
+
+#[test]
 fn marketplace_host_fields_accept_consistent_aliases_only() -> Result<()> {
     let (lua,w) = setup()?;
     w.borrow_mut().snapshot["client_api"] = json!({"productInfo":{"GamePass":{

@@ -101,12 +101,17 @@ pub(in crate::rust_host) fn field<'a>(row: &'a Json, key: &str, alias: &str) -> 
     page_field(row, key, alias).unwrap_or(&Json::Null)
 }
 
+// Absence permits fallback to another source. An explicit null or
+// conflicting alias is present and must not reveal an older name.
+pub(super) fn product_name(row: &Json) -> Option<&Json> {
+    page_field(row, "Name", "name")
+        .or_else(|| page_field(row, "DisplayName", "displayName"))
+}
+
 fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
     let target = validate_target(row, kind, id)?;
     let out = lua.create_table()?;
-    let name = page_field(row, "Name", "name")
-        .unwrap_or_else(|| field(row, "DisplayName", "displayName"));
-    out.raw_set("Name", name.as_str().ok_or_else(invalid)?)?;
+    out.raw_set("Name", product_name(row).and_then(Json::as_str).ok_or_else(invalid)?)?;
     out.raw_set(target, id)?;
     out.raw_set("TargetId", id)?;
     if let Some(description) = page_field(row, "Description", "description").and_then(Json::as_str) {
@@ -396,7 +401,7 @@ pub(super) fn lookup(
             }
             matched = true;
             if !valid_experience_row(row, kind, id, game)
-                || !page_field(row, "Name", "name").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
+                || !product_name(row).and_then(Json::as_str).is_some_and(|s| !s.is_empty())
             {
                 return Ok(true);
             }
@@ -416,7 +421,7 @@ pub(super) fn lookup(
         if client_data::visit_list(lua, ctx, game, "developerProducts", |row| {
             if page_field(row, "ProductId", "productId").and_then(Json::as_i64) == Some(id)
                 && valid_experience_row(row, kind, id, game)
-                && page_field(row, "Name", "name").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
+                && product_name(row).and_then(Json::as_str).is_some_and(|s| !s.is_empty())
             {
                 found = Some(public_info(lua, row, kind, id)?);
             }
