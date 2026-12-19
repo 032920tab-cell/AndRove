@@ -708,10 +708,17 @@ impl LivePhysicsSimulator {
             self.launch_drift = [0.; 2];
         }
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
+        // If this step finds no support, continue with the last contact's
+        // velocity. A new support replaces it, and a jump samples its own.
+        let leaving = self.motion.grounded && !swimming && !input.keep_velocity
+            && self.vertical_free() && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED);
+        if leaving {
+            self.launch_drift = self.running_base;
+        }
         let mut params = *params;
         params.launch_drift = self.launch_drift;
         // Line movers also need the absolute steering base after the cast.
-        let [x, z] = if input.mover_velocity.is_some() { self.launch_drift } else { [0.; 2] };
+        let [x, z] = if leaving || input.mover_velocity.is_some() { self.launch_drift } else { [0.; 2] };
         let position = self.motion.position;
         let moving = &self.floor_motion;
         let sampled = &mut self.sampled_support;
@@ -830,6 +837,7 @@ impl LivePhysicsSimulator {
         self.received_at_monotonic = received_at_monotonic;
         self.state = body;
         self.stroke_pending = false;
+        self.running_base = [0.; 2];
         self.launch_drift = [0.; 2];
         self.velocity_pending = false;
         self.gravity = gravity;
@@ -1237,6 +1245,7 @@ impl LivePhysicsSimulator {
             || self.last_call_at.is_some_and(|last|now<last)
         { return Err(LivePhysicsError::InvalidIntent); }
         self.state.center=position;
+        self.running_base = [0.; 2];
         self.stroke_pending = false;
         self.launch_drift = [0.; 2];
         self.state.grounded=false;
@@ -5667,6 +5676,7 @@ impl LocalPrediction {
                 self.seat_weld = Some(weld);
                 simulator.apply_humanoid_state(13);
                 simulator.motion.set_state(humanoid_motion::SEATED);
+                simulator.running_base = [0.; 2];
                 simulator.launch_drift = [0.; 2];
                 simulator.state.center = position;
                 simulator.state.velocity = velocity;
@@ -8293,6 +8303,51 @@ mod tests {
         let [vx,vy,vz] = jumping.state.velocity;
         assert!((vx-0.9).abs()<1e-7 && (vz+0.9).abs()<1e-7);
         assert!((vy-(51.8-jumping.gravity*jumping.stepper.step_seconds)).abs()<1e-7);
+    }
+
+    #[test]
+    fn corrected_last_grounded_step_preserves_belt_speed_for_departure() {
+        let mut body = snapshot();
+        body.body.center = [0., 0.5, 0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear: [12., 0., 0.], spin: [0.; 3], center: [0.; 3],
+        })]));
+        let mut rewind = prediction_rewind::Rewind::default();
+        rewind.advance(&mut sim, 100, Some(server_pose(96, [0., 0.5, 0.], 0.)), 0., |_, _| {}).unwrap();
+        rewind.advance(&mut sim, 108, None, 0., |_, _| {}).unwrap();
+        let mut pose = server_pose(108, sim.state.center, 0.);
+        pose.center[2] += 1.;
+        pose.velocity[0] = 12.;
+        rewind.advance(&mut sim, 108, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(sim.state.center[2], 1.);
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        sim.step_once([0.; 3], None, None).unwrap();
+        assert!(!sim.state.grounded);
+        assert_eq!(sim.state.velocity[0], 12.);
+    }
+
+    #[test]
+    fn walking_off_a_belt_retains_transport_but_not_released_steering() {
+        let mut body = snapshot();
+        body.body.center = [0., 4., 0.];
+        body.body.grounded = true;
+        body.surfaces = vec![Aabb::new([-5., 2., -5.], [0.1, 3.5, 5.]).unwrap()];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear: [12., 0., 3.], spin: [0.; 3], center: [0.; 3],
+        })]));
+        for _ in 0..20 {
+            sim.step_once([1., 0., 0.], None, None).unwrap();
+            if !sim.state.grounded { break; }
+        }
+        assert!(!sim.state.grounded);
+        assert_eq!(sim.state.velocity[0], 22.);
+        for _ in 0..3 {
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [12., 3.]);
+        }
     }
 
     #[test]

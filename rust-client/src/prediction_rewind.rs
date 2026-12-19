@@ -96,8 +96,8 @@ struct Predicted {
     motor_elapsed: f64,
     body: rove_client_core::physics::BodyState,
     rotation: [f64; 9],
-    /// Horizontal launch contribution, separate from walking input.
-    launch_drift: [f32; 2],
+    /// Ground contact velocity or airborne launch drift, excluding steering.
+    transport: [f32; 2],
 }
 
 #[derive(Debug)]
@@ -456,7 +456,8 @@ impl Rewind {
             motor_rate: simulator.motor_rate,
             motor_elapsed: simulator.motor_elapsed,
             reactions: (!simulator.reactions.is_empty()).then(|| simulator.reactions.clone().into_boxed_slice()),
-            launch_drift: simulator.launch_drift.map(|v| v as f32),
+            transport: if simulator.state.grounded { simulator.running_base }
+                else { simulator.launch_drift }.map(|v| v as f32),
         }
     }
 
@@ -705,6 +706,7 @@ impl Rewind {
     fn adopt(&mut self, simulator: &mut LivePhysicsSimulator, pose: &ServerPose, grounded: bool, fallback_rotation: [f64; 9]) {
         simulator.state.center = pose.center;
         simulator.motion.clear_floor_after_pivot();
+        simulator.running_base = [0.; 2];
         simulator.launch_drift = [0.; 2];
         simulator.state.velocity = pose.velocity;
         simulator.state.grounded = grounded;
@@ -940,7 +942,7 @@ impl Rewind {
         // A rider can be stopped before the position error grows. Compare
         // against the labeled step, since nearby steps can have other input.
         let at_step = &self.history[index];
-        let launch_mismatch = at_step.launch_drift != [0.; 2] && [0, 2].into_iter().any(|axis| {
+        let launch_mismatch = !at_step.body.grounded && at_step.transport != [0.; 2] && [0, 2].into_iter().any(|axis| {
             (pose.velocity[axis] - at_step.body.velocity[axis]).abs() > 0.1
         });
         // A motor can be turning in place. Compare against the labeled
@@ -1002,12 +1004,15 @@ impl Rewind {
         // the walking contribution from that step (not the current input)
         // so replay adds steering exactly once. Never create launch drift
         // on a normal jump or carry it through a landing or teleport.
-        if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.launch_drift != [0.; 2]
+        if !confirmed_teleport && grounded && at_step.body.grounded && error <= SMOOTH_LIMIT {
+            simulator.running_base = at_step.transport.map(f64::from);
+        }
+        if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.transport != [0.; 2]
             && error <= SMOOTH_LIMIT && self.mover_at(step_at).is_none_or(|(_, axes, _)| axes.vertical_free())
             && !simulator.free_motion
         {
             simulator.launch_drift = [0, 2].map(|axis| {
-                let old = f64::from(at_step.launch_drift[axis / 2]);
+                let old = f64::from(at_step.transport[axis / 2]);
                 // A matching zero can be steering against the launch.
                 // Only a change to zero is an authoritative stop.
                 let stopped = pose.velocity[axis] == 0. && at_step.body.velocity[axis] != 0.;
