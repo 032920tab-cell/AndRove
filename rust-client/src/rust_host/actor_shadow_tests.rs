@@ -277,6 +277,70 @@ fn worker_pivot_inputs_replay_in_order_and_reject_deleted_primary_targets() {
 }
 
 #[test]
+fn worker_constraint_settings_check_only_the_edited_input() {
+    for change in ["Length", "Enabled", "Thickness"] {
+        let (lua, root, worker, actor) = setup_worlds();
+        lua.load(r#"
+            rod=Instance.new("RodConstraint",workspace)
+            rod.Length=4
+            rod.Enabled=true
+        "#).exec().unwrap();
+        let id = world::instance_id(&lua.globals().get::<Value>("rod").unwrap()).unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        let edit = if change == "Enabled" { "Enabled=false" } else { "Length=8" };
+        worker.load(format!("workspace.RodConstraint.{edit}")).exec().unwrap();
+        let value = match change {
+            "Enabled" => json!(false),
+            "Length" => json!(12),
+            _ => json!(0.5),
+        };
+        world::set_engine_property(&root, &id, change, value.clone(), None).unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, usize::from(change == "Thickness"), "{change}");
+        assert_eq!(report.conflicts.len(), usize::from(change != "Thickness"));
+        for ctx in [&root, &actor] {
+            assert_eq!(world::get_property(ctx, &id, change).unwrap(), value);
+            if change == "Thickness" {
+                assert_eq!(world::get_property(ctx, &id, "Length").unwrap().as_f64(), Some(8.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn worker_force_edits_cannot_reverse_newer_engine_acceleration() {
+    for class in ["VectorForce", "BodyForce"] {
+        let (lua, root, worker, actor) = setup_worlds();
+        lua.load(format!(r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Name="Driven"
+            p.Position=Vector3.new(0,100,0)
+            p.CanCollide=false
+            f=Instance.new("{class}",p)
+            if f:IsA("VectorForce") then
+                f.Attachment0=Instance.new("Attachment",p)
+                f.RelativeTo=Enum.ActuatorRelativeTo.World
+            end
+            f.Force=Vector3.zero
+        "#)).exec().unwrap();
+        let id = world::instance_id(&lua.globals().get::<Value>("f").unwrap()).unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.load(format!("workspace.Driven.{class}.Force=Vector3.new(-100,0,0)")).exec().unwrap();
+        world::set_engine_property(&root, &id, "Force", json!({"$vector3":[100,0,0]}), None).unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, 0, "{class}");
+        assert_eq!(report.conflicts.len(), 1);
+        worker.load(format!("assert(workspace.Driven.{class}.Force.X==100)")).exec().unwrap();
+        lua.load(r#"
+            local p=workspace.Driven
+            workspace:StepPhysics(.05,{p})
+            assert(p.AssemblyLinearVelocity.X>0,tostring(p.AssemblyLinearVelocity))
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn worker_material_edits_preserve_replicated_mass() {
     for (target, edit, update, density) in [
         ("part", "p.CustomPhysicalProperties=PhysicalProperties.new(3,.3,.5)",

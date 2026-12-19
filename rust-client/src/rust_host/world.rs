@@ -4360,6 +4360,17 @@ fn interned_or_owned_class(class: &str) -> std::borrow::Cow<'static, str> {
     std::borrow::Cow::Owned(class.to_owned())
 }
 
+// Track the properties declared by physics classes, not inherited Instance
+// metadata such as names or tags. This includes legacy BodyMover aliases
+// after the setter has canonicalized them.
+fn actuator_input(class: &str, key: &str) -> bool {
+    let physics_class = |name: &str| {
+        class_is_a(name, "Constraint") || class_is_a(name, "BodyMover")
+    };
+    physics_class(class) && super::reflection::property(class, key)
+        .is_some_and(|(owner, _)| physics_class(owner.name))
+}
+
 fn mover_property<'a>(class: &str, key: &'a str) -> &'a str {
     super::world_aliases::mover_public(class, key).unwrap_or(key)
 }
@@ -7783,6 +7794,7 @@ fn set_property_value_watched(
         ) && class.as_deref().is_some_and(|c| class_is_a(c, "BasePart")))
             || (class.as_deref() == Some("MaterialVariant")
                 && matches!(key, "BaseMaterial" | "CustomPhysicalProperties"))
+            || class.as_deref().is_some_and(|c| actuator_input(c, key))
         {
             mutation["_base_physics_input"] = json!(old_value);
         }
