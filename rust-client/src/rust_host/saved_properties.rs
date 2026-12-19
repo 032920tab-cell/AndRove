@@ -216,11 +216,16 @@ pub(super) fn read(
         }
         // Preserve received bytes unless the legacy rows superseded them.
         "CollisionGroupData"
-            if class_is(ctx, id, "Workspace")
+            if class_is(ctx, id, "WorldRoot")
                 && (world::stored_property(ctx, id, key).is_none()
                     || super::geometry::prefers_text_groups(&ctx.borrow(), id)) =>
         {
-            Ok(Some(Value::String(lua.create_string(super::services::collision_group_data(ctx))?)))
+            let bytes = if class_is(ctx, id, "WorldModel") {
+                super::services::model_collision_group_data(ctx, id)?
+            } else {
+                super::services::collision_group_data(ctx)
+            };
+            Ok(Some(Value::String(lua.create_string(bytes)?)))
         }
         // A model's pivot is stored only once it has been set.
         "WorldPivotData" if class_is(ctx, id, "Model") => {
@@ -427,6 +432,35 @@ mod tests {
         assert_eq!(groups.rows[1].id, 3);
         assert_eq!(groups.rows[1].name, "Ghost");
         assert!(!groups.collidable("Default","Ghost"));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_model_groups_remain_local_while_using_workspace_rules() -> mlua::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+        let mut snapshot = json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},
+            "nodes":[
+                {"id":"ws","class_name":"Workspace","properties":{"CollisionGroups":"Default^0^-1"}},
+                {"id":"model","class_name":"WorldModel","parent":"ws","properties":{
+                    "UseWorkspaceCollisionGroups":true,"CollisionGroups":"Default^0^-5\\Preview^2^-2"}}
+            ]});
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        let active = || super::super::geometry::query_groups(&ctx.borrow(), "model");
+        assert_eq!(active()?.rows.len(), 1);
+        let Some(Value::String(bytes)) = read(&lua, &ctx, &Value::Nil, "model", "CollisionGroupData")?
+            else { panic!("model collision rules missing") };
+        assert_eq!(active()?.rows.len(), 1);
+        let hex: String = bytes.as_bytes().iter().map(|v| format!("{v:02x}")).collect();
+        snapshot["nodes"][1]["properties"] = json!({
+            "CollisionGroupData":{"$bytes_hex":hex},"UseWorkspaceCollisionGroups":true});
+        let loaded = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        assert_eq!(super::super::geometry::query_groups(&loaded.borrow(), "model")?.rows.len(), 1);
+        world::set_engine_property(&loaded, "model", "UseWorkspaceCollisionGroups", json!(false), None)?;
+        let groups = super::super::geometry::query_groups(&loaded.borrow(), "model")?;
+        assert_eq!(groups.rows[1].name, "Preview");
+        assert_eq!(groups.rows[1].id, 2);
+        assert!(!groups.collidable("Preview","Default"));
         Ok(())
     }
 

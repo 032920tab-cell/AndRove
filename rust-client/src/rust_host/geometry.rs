@@ -6066,6 +6066,19 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
     } else {
         Some(root.as_str())
     };
+    groups_from_source(world, source, independent)
+}
+
+// Saving a model must read its own rows even when queries inherit Workspace.
+pub(super) fn stored_model_groups(world: &world::World, id: &str) -> mlua::Result<GroupTable> {
+    groups_from_source(world, Some(id), true)
+}
+
+fn groups_from_source(
+    world: &world::World,
+    source: Option<&str>,
+    independent: bool,
+) -> mlua::Result<GroupTable> {
     let read_group_prop = |target: &str| {
         if prefers_text_groups(world, target) {
             return world::get_property_from_world(world,target,"CollisionGroups").ok().map(|v| (v,true));

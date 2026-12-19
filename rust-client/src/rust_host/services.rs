@@ -8868,6 +8868,16 @@ pub(super) fn collision_group_data(ctx: &WorldRef) -> Vec<u8> {
     }
 }
 
+pub(super) fn model_collision_group_data(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<u8>> {
+    let table = super::geometry::stored_model_groups(&ctx.borrow(), id)?;
+    if table.rows.iter().any(|row| row.name.len() > u8::MAX as usize)
+        || 2 + table.rows.iter().map(|row| 7 + row.name.len()).sum::<usize>() > 4096
+    {
+        return Err(mlua::Error::RuntimeError("model collision groups exceed binary format limits".into()));
+    }
+    Ok(encode_group_rows(&table.rows))
+}
+
 fn encode_group_rows(rows: &[PhysicsCollisionGroupRow]) -> Vec<u8> {
     let mut out = vec![1, rows.len() as u8];
     for row in rows {
