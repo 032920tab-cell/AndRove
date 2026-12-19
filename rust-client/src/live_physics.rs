@@ -2590,6 +2590,7 @@ impl ColliderMemo {
                 water = water.disjoint_water();
             }
             water.pools = std::mem::take(&mut self.pools);
+            crate::rust_host::geometry::terrain_voxels::water::PoolMesh::join_swimmer_pools(&mut water.pools);
             world.water = Some(Arc::new(water));
         }
         let world = Arc::new(world);
@@ -10760,6 +10761,43 @@ mod tests {
                 let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
                 let expected = 0.5*128./255. + (128.*128. - overlap_area)*32./(512.*256.*2.*z);
                 assert!((depth-expected).abs() < 1e-9, "nested={nested} z={z}: {depth} vs {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_sloped_water_sources_share_volume_in_prediction_and_replay() {
+        use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water::{PoolMesh, ReplayShell}};
+        let ramp = |x: f64, reverse: bool| {
+            let vertices = vec![[x,0.,0.],[x+4.,0.,0.],[x+4.,4.,0.],
+                [x,0.,4.],[x+4.,0.,4.],[x+4.,4.,4.]];
+            let mut faces = vec![[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]];
+            if reverse { for f in &mut faces { f.swap(1,2); } }
+            let data = serde_json::json!({"kind":"triangle_mesh","material":2048,
+                "vertices":vertices,"triangles":faces});
+            PoolMesh::from_shell(&received_water_shell(&data,None).unwrap()).unwrap()
+        };
+        for shift in [0.,2.] {
+            for reversed in [false,true] {
+                let mut memo = ColliderMemo::default();
+                memo.pools = vec![ramp(0.,false),ramp(shift,true),ramp(10.,false)];
+                if reversed { memo.pools.reverse(); }
+                let scene = memo.finish_world(Vec::new());
+                let water = scene.water.as_ref().unwrap();
+                let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+                sim.set_surfaces(scene.clone());
+                for replay in [false,true] {
+                    if replay {
+                        let mut restored = CollisionWorld::default();
+                        restored.pools = ReplayShell::capture(&water.pools).unwrap().restore();
+                        sim.replay_pool = Some(Some(Arc::new(restored)));
+                    }
+                    let wet = sim.immersion([3.,2.,2.],[3.,2.,2.]);
+                    let expected = if shift==0. {8./24.} else {14./24.};
+                    assert!((wet-expected).abs()<1e-9,"shift={shift} replay={replay}: {wet}");
+                    assert_eq!(sim.immersion([8.,2.,2.],[1.;3]),0.);
+                    assert!((sim.immersion([12.,2.,2.],[2.;3])-0.5).abs()<1e-9);
+                }
             }
         }
     }

@@ -302,7 +302,9 @@ impl ReplayShell {
         let mut ends = [0; 8];
         if pools.len() > ends.len() { return None; }
         let total = pools.iter().map(|pool| pool.faces.len()).sum::<usize>();
-        if total > 32 { return None; }
+        // Intersecting shores split triangles along the shared boundary.
+        // Keep compact history bounded even after that retriangulation.
+        if total > 64 { return None; }
         let mut vertices = Vec::new();
         let mut triangles = Vec::with_capacity(total);
         let mut end = 0;
@@ -318,7 +320,7 @@ impl ReplayShell {
                     vertices.push(*point);
                     vertices.len() - 1
                 });
-                if index >= 16 { return None; }
+                if index >= 32 { return None; }
                 *slot = index as u8;
             }
             triangles.push(indices);
