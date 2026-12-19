@@ -3996,9 +3996,9 @@ pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Res
 
 impl SensorFilter {
     // Immediately after a center ray the cache is current. Rule out
-    // higher contacts with one conservative query over the whole foot.
+    // remaining contacts with one conservative query over the whole foot.
     // Unknown bounds (including terrain) still require individual rays.
-    pub(crate) fn may_have_higher_floor(
+    pub(crate) fn may_have_floor(
         &self, ctx: &WorldRef, low: [f64;3], high: [f64;3],
         moving: Option<(&SensorScene<'_>,usize)>,
     ) -> bool {
@@ -4021,7 +4021,10 @@ impl SensorFilter {
             if moving.is_some_and(|(scene,_)| scene.displaced.contains(row.id.as_ref())) {
                 return false;
             }
-            !matches!(&self.filter.exclude, FilterIds::Local(ids) if ids.iter().any(|id| id == row.id.as_ref()))
+            match &self.filter.exclude {
+                FilterIds::Local(ids) => !ids.iter().any(|id| id == row.id.as_ref()),
+                FilterIds::Shared(ids) => !ids.contains_id(&row.id),
+            }
         })
     }
 

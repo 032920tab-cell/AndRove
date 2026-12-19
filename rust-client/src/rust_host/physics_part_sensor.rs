@@ -365,14 +365,20 @@ pub(super) fn probe_at(
         }
     } else {
         let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
-        if let Some((hit,point)) = &best {
-            if touching(bottom,&best) { return Ok(best); }
-            if hit.normal == [0.,1.,0.] {
-                let span = world_extents(&rot,scale3(size,0.5));
-                let low = [p[0]-span[0],point[1]+5e-8*bottom.max(1.),p[2]-span[2]];
-                let high = [p[0]+span[0],p[1],p[2]+span[2]];
-                if !filter.may_have_higher_floor(ctx,low,high,moving) { return Ok(best); }
-            }
+        if touching(bottom,&best) { return Ok(best); }
+        // Include the exact search limit after a miss. Only a level
+        // center hit can safely shorten the footprint query.
+        let lower = match &best {
+            None => Some(p[1]-reach),
+            Some((hit,point)) if hit.normal == [0.,1.,0.] =>
+                Some(point[1]+5e-8*bottom.max(1.)),
+            _ => None,
+        };
+        if let Some(y) = lower {
+            let span = world_extents(&rot,scale3(size,0.5));
+            let low = [p[0]-span[0],y,p[2]-span[2]];
+            let high = [p[0]+span[0],p[1],p[2]+span[2]];
+            if !filter.may_have_floor(ctx,low,high,moving) { return Ok(best); }
         }
         for offset in offsets {
             if touching(bottom,&best) { return Ok(best); }
@@ -1083,6 +1089,38 @@ mod checks {
             root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(.6,0,0)
             edge.Position = v(1.8,17.5,1.8)
             assert(s.SensedPart == edge, "horizontal cylinder lost cap edge")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn airborne_sensor_skips_empty_space_but_keeps_reach_boundary_and_weld_filters() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local foot=Instance.new("Part",workspace)
+            foot.Anchored=true
+            foot.Size=Vector3.new(4,2,4)
+            foot.Position=Vector3.new(0,20,0)
+            sensor=Instance.new("ControllerPartSensor",foot)
+            sensor.SearchDistance=5
+            for i=1,12 do
+                local child=Instance.new("Part",workspace)
+                child.Size=Vector3.one*.2
+                child.Position=foot.Position-Vector3.yAxis*(1+i*.25)
+                local weld=Instance.new("WeldConstraint",child)
+                weld.Part0,weld.Part1=foot,child
+            end
+        "#).exec().unwrap();
+        FLOOR_RAYS.with(|n| n.set(0));
+        lua.load("assert(sensor.SensedPart==nil)").exec().unwrap();
+        assert_eq!(FLOOR_RAYS.with(|n| n.get()),1);
+        lua.load(r#"
+            local edge=Instance.new("Part",workspace)
+            edge.Size=Vector3.new(.2,1,.2)
+            edge.Anchored=true
+            edge.Position=Vector3.new(1.8,14.5,0)
+            assert(sensor.SensedPart==edge,"exact reach")
+            edge.Position-=Vector3.yAxis*.01
+            assert(sensor.SensedPart==nil,"beyond reach")
         "#).exec().unwrap();
     }
 
