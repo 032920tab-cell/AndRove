@@ -4,7 +4,6 @@
 // then puts back the settings and script text it changed.
 import { demoEditor, dropModel } from "../components/Editor";
 import { call } from "../lib/ipc";
-import { logStore } from "../lib/logs";
 import { useStore } from "../lib/store";
 import type { Instance, ScriptMeta, Settings } from "../lib/types";
 import { startTour, useTour } from "./state";
@@ -115,7 +114,7 @@ async function press(key: string, label: string, opts: KeyboardEventInit = {}, t
 }
 
 /** Let the wizard finish typing, then give a viewer time to read the line. */
-async function read(scope = ".td-say, .ts-bubble p, .tf-line", min = 1100, max = 3400) {
+async function read(scope = ".td-say, .ts-bubble p, .tf-bubble", min = 1100, max = 3400) {
   await wait(250);
   await until("the wizard to finish talking", () => !document.querySelector(".td-caret"), 15000).catch(() => {});
   const text = document.querySelector(scope)?.textContent ?? "";
@@ -334,7 +333,7 @@ export async function runDemo() {
     const mine = useStore.getState().instances.filter((i) => i.id > firstId);
     for (const i of mine) {
       note(`client #${i.id} ${i.status} ended=${!!i.ended_at} reason=${i.end_reason ?? "-"}`);
-      const errors = logStore.snapshot().filter((l) => l.instance === i.id && (l.level === "error" || l.level === "warn")).slice(-6);
+      const errors = useStore.getState().logs.filter((l) => l.instance === i.id && (l.level === "error" || l.level === "warn")).slice(-6);
       for (const l of errors) note(`  ${l.level}: ${l.text.slice(0, 300)}`);
     }
   } finally {

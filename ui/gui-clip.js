@@ -3,25 +3,17 @@
  * on the same polygon without inserting wrappers that change stacking order. */
 (function () {
     'use strict';
-    function clipping(box, clip, polygon) {
-        const hidden={path:'polygon(0px 0px, 0px 0px, 0px 0px)', visible:false};
-        if (polygon!=null) {
-            if (!Array.isArray(polygon)||polygon.length<3||polygon.length>520||
-                polygon.some(p=>!Array.isArray(p)||p.length!==2||!p.every(Number.isFinite))) return hidden;
-        } else {
-            if (!Array.isArray(clip)) return {path:'', visible:true};
-            if (clip.length!==4 || !clip.every(Number.isFinite)) return hidden;
-            const [left,top,width,height]=clip;
-            if (width<=0||height<=0) return hidden;
-            polygon=[[left,top],[left+width,top],[left+width,top+height],[left,top+height]];
-        }
-        const [x,y,w,h,angle]=box;
+    function clipping(box, clip) {
+        if (!Array.isArray(clip)) return {path:'', visible:true};
+        if (clip.length!==4 || clip.some(v=>!Number.isFinite(v)))
+            return {path:'polygon(0px 0px, 0px 0px, 0px 0px)', visible:false};
+        const [x,y,w,h,angle]=box, [left,top,width,height]=clip;
         const radians=-angle*Math.PI/180, c=Math.cos(radians), s=Math.sin(radians);
         const local=([px,py])=>{
             const dx=px-x-w/2,dy=py-y-h/2;
             return [dx*c-dy*s+w/2,dx*s+dy*c+h/2];
         };
-        const points=polygon.map(local);
+        const points=[[left,top],[left+width,top],[left+width,top+height],[left,top+height]].map(local);
         // Intersect with the object's box only to decide visibility/focus. Keep
         // the original polygon for drawing so an in-bounds UIStroke survives.
         let visible=points;
@@ -43,10 +35,10 @@
             const a=visible[i],b=visible[(i+1)%visible.length];area+=a[0]*b[1]-b[0]*a[1];
         }
         return {path:'polygon('+points.map(p=>p.map(v=>`${v}px`).join(' ')).join(', ')+')',
-            visible:Math.abs(area)>1e-8};
+            visible:width>0&&height>0&&Math.abs(area)>1e-8};
     }
     function apply(element,frame) {
-        const result=clipping(frame.box,frame.clip,frame.clipPolygon);
+        const result=clipping(frame.box,frame.clip);
         element.style.clipPath=result.path;
         element.style.visibility=result.visible?'':'hidden';
         element.inert=!result.visible;

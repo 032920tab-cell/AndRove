@@ -58,7 +58,7 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
         metalness:metal?.75:clamp(finite(part.reflectance),0,1)*.7,transparent:opacity<.999,opacity,depthWrite:opacity>=.999,
         map:map||procedural,alphaTest:map?.02:0,side:map?T.DoubleSide:T.FrontSide});
     if(name==='Neon'){material.emissive.setRGB(1,1,1);material.emissiveIntensity=.65;material.roughness=.25;
-        material.onBeforeCompile=shader=>{shader.fragmentShader=shader.fragmentShader.replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\n#ifdef USE_INSTANCING_COLOR\n totalEmissiveRadiance *= vColor.rgb;\n#endif');};material.customProgramCacheKey=()=> 'rove-neon-v1';}
+        material.onBeforeCompile=shader=>{shader.fragmentShader=shader.fragmentShader.replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\n#ifdef USE_INSTANCING_COLOR\n totalEmissiveRadiance *= vColor;\n#endif');};material.customProgramCacheKey=()=> 'rove-neon-v1';}
     if(procedural&&!map){
         material.userData.tileSize=name==='Brick'?8:name.startsWith('Wood')?5:6;
         material.onBeforeCompile=shader=>{
@@ -79,14 +79,9 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
     if(appearance){
         material.normalMap=maps.normal||null;material.roughnessMap=maps.roughness||null;material.metalnessMap=maps.metalness||null;
         material.roughness=maps.roughness?1:.5;material.metalness=maps.metalness?1:0;
-        if(maps.emissive){
-            material.emissiveMap=maps.emissive;
-            material.emissive.setRGB(...vector(appearance.emissiveTint?.$color3,[1,1,1]),T.SRGBColorSpace);
-            material.emissiveIntensity=Math.max(0,finite(appearance.emissiveStrength,1));
-        }
         if(maps.color){
             const tint=new T.Color().setRGB(...vector(appearance.color?.$color3??appearance.color,[1,1,1]),T.SRGBColorSpace);
-            material.userData.surfaceAppearance={tint,overlay,pixelated:appearance.pixelated===true};
+            material.userData.surfaceAppearance={tint,overlay};
             material.transparent=opacity<.999||!overlay;material.depthWrite=opacity>=.999&&overlay;material.alphaTest=overlay?0:.02;
             material.onBeforeCompile=shader=>{
                 shader.uniforms.roveSurfaceTint={value:tint};
@@ -96,45 +91,11 @@ export function makeMaterial(part,map=null,procedural=null,maps={}) {
                     #if defined(USE_COLOR) || defined(USE_COLOR_ALPHA)
                         baseColor*=vColor.rgb;
                     #endif
-                    #ifdef USE_COLOR_ALPHA
-                        diffuseColor.a*=vColor.a;
-                    #endif
                     diffuseColor.rgb=${overlay?'mix(baseColor,surfaceTexel.rgb*roveSurfaceTint,surfaceTexel.a)':'surfaceTexel.rgb*roveSurfaceTint'};
                     ${overlay?'':'diffuseColor.a*=surfaceTexel.a;'}`);
                 shader.fragmentShader=shader.fragmentShader.replace('#include <color_fragment>','');
             };
             material.customProgramCacheKey=()=>`rove-appearance-${overlay?'overlay':'transparency'}-v1`;
-        }
-        if(maps.emissive||maps.metalness||maps.roughness||appearance.pixelated&&maps.color&&maps.normal){
-            // Each scalar map is independent, unlike Three's packed G/B
-            // convention. Read red directly so normal and scalar samplers
-            // can use the same buffer. Emission is modulated by the albedo.
-            const grid=appearance.pixelated===true&&!!maps.color;
-            const compile=material.onBeforeCompile.bind(material);
-            const program=material.customProgramCacheKey();
-            material.onBeforeCompile=(shader,renderer)=>{
-                compile(shader,renderer);
-                const uv=name=>grid?'roveCell':'v'+name+'MapUv';
-                let source=shader.fragmentShader;
-                if(grid){
-                    source=source.replace('#include <roughnessmap_fragment>',`
-                        vec2 roveGrid=vec2(textureSize(map,0));
-                        vec2 roveCell=(clamp(floor(vMapUv*roveGrid),vec2(0.0),roveGrid-1.0)+0.5)/roveGrid;
-                        #include <roughnessmap_fragment>`);
-                    // Keep the original continuous UVs for normal derivatives.
-                    if(maps.normal)source=source.replace('#include <normal_fragment_maps>',
-                        T.ShaderChunk.normal_fragment_maps.replaceAll('vNormalMapUv','roveCell'));
-                }
-                if(maps.roughness)source=source.replace('#include <roughnessmap_fragment>',
-                    `float roughnessFactor = roughness * texture2D(roughnessMap,${uv('Roughness')}).r;`);
-                if(maps.metalness)source=source.replace('#include <metalnessmap_fragment>',
-                    `float metalnessFactor = metalness * texture2D(metalnessMap,${uv('Metalness')}).r;`);
-                if(maps.emissive)source=source.replace('#include <emissivemap_fragment>',
-                    `totalEmissiveRadiance *= texture2D(emissiveMap,${uv('Emissive')}).r;
-                     totalEmissiveRadiance *= diffuseColor.rgb;`);
-                shader.fragmentShader=source;
-            };
-            material.customProgramCacheKey=()=>program+(grid?'-pixel-grid':'')+'-scalar-maps-v2';
         }
     }
     return material;
@@ -164,23 +125,8 @@ export function transformOf(part) {
 // missing gravity/animation replication into invented character movement.
 export class PoseTrack {
     constructor(pose,time){this.from=pose;this.to=pose;this.time=time;this.duration=0;this.received=time;}
-    moving(time){return time<this.time+this.duration;}
-    // Internal, read-only view: keep settled poses by reference and reuse one
-    // interpolation scratch object per moving track. Followers must not add
-    // their camera offsets to this position in place.
-    view(time){
-        if(!this.moving(time))return this.to;
-        const out=this.scratch??={position:new T.Vector3(),scale:new T.Vector3(),rotation:new T.Quaternion()};
-        const t=clamp((time-this.time)/this.duration,0,1);
-        out.position.lerpVectors(this.from.position,this.to.position,t);
-        out.scale.lerpVectors(this.from.scale,this.to.scale,t);
-        out.rotation.slerpQuaternions(this.from.rotation,this.to.rotation,t);
-        return out;
-    }
-    sample(time){
-        const pose=this.view(time);
-        return {position:pose.position.clone(),scale:pose.scale.clone(),rotation:pose.rotation.clone()};
-    }
+    sample(time){const t=clamp((time-this.time)/Math.max(1,this.duration),0,1);return {
+        position:this.from.position.clone().lerp(this.to.position,t),scale:this.from.scale.clone().lerp(this.to.scale,t),rotation:this.from.rotation.clone().slerp(this.to.rotation,t)};}
     update(pose,time,maxDuration=180){
         if(pose.position.equals(this.to.position)&&pose.rotation.angleTo(this.to.rotation)<1e-5&&pose.scale.equals(this.to.scale))return;
         const current=this.sample(time),teleport=current.position.distanceToSquared(pose.position)>64*64;

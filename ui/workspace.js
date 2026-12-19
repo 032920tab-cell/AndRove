@@ -7,11 +7,10 @@ window.addEventListener("rove:workspace", () => {
     let renderer,connected=false,stopped=false,moving=false,moveBusy=false,moveSequence=0,resizeBusy=false;
     let moveQueued=false,releaseQueued=false;
     let lastSize='',lastPlayers='',lastTick=0,resizeRetry=0,lastSample=null,hasFrame=false;
-    let shadowMetrics=false;
     let runtimeIdentity=null;
     const held=new Set(),nodes=new Map();
     async function post(path,data,keepalive=false) {
-        const timeout=path==='/api/runtime/move'?1000:path==='/api/runtime/render-asset'?20000:path==='/api/runtime/capture'?30000:12000;
+        const timeout=path==='/api/runtime/move'?1000:path==='/api/runtime/render-asset'?20000:12000;
         const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Console-Key':key},body:JSON.stringify(data),signal:AbortSignal.timeout(timeout),keepalive});
         const result=await response.json();if(!response.ok||!result.ok)throw new Error(result.error||'Session request failed');return result;
     }
@@ -21,7 +20,6 @@ window.addEventListener("rove:workspace", () => {
         for(const entry of nodes.values()){fonts.apply(entry.element,entry.font);if(entry.textFrame)RoveText.apply(entry,entry.textFrame,fonts,fontGeneration);}
     });
     try{renderer=RoveWorld.mount($('surface'),{
-        immutableFrames:true,
         forceSoftware:new URLSearchParams(location.search).get('renderer')==='software',
         loadAsset:(kind,reference)=>post('/api/runtime/render-asset',{kind,reference}),
         onBackendChange:backend=>{$('statistics').textContent=backend==='software'?'Software renderer · waiting for session':'GPU renderer · waiting for session';}
@@ -30,7 +28,6 @@ window.addEventListener("rove:workspace", () => {
         if(!result.ok)$('action-state').textContent=result.error;
     }});
     const scrolling=RoveGuiScroll.create({surface:$('game-gui'),
-        cancelButton:id=>{if(press?.pointerId===id)finishPress(false);},
         enabled:()=>connected&&!document.hidden&&!document.getElementById('workspace-page').hidden,
         send:action=>post('/api/runtime/gui',action),onError:error=>{$('action-state').textContent=error.message;}});
     function resetMovement(){held.clear();if(moving||moveBusy)void sendMovement(true);}
@@ -68,9 +65,8 @@ window.addEventListener("rove:workspace", () => {
         if(event.code==='Space'&&!event.repeat)void post('/api/runtime/jump',{action:'jump'}).catch(error=>{$('action-state').textContent=error.message;});
     });
     document.addEventListener('keyup',event=>{if(held.delete(event.code))void sendMovement();});
-    $('surface').addEventListener('blur',resetMovement);
-    window.addEventListener('blur',()=>{resetMovement();finishPress(false);hover?.leave();});
-    document.addEventListener('visibilitychange',()=>{if(document.hidden){resetMovement();scrolling.reset();finishPress(false);hover?.leave();}});
+    $('surface').addEventListener('blur',resetMovement);window.addEventListener('blur',resetMovement);
+    document.addEventListener('visibilitychange',()=>{if(document.hidden){resetMovement();scrolling.reset();}});
     setInterval(()=>{if(!moveBusy)void sendMovement();},200);
     function requestMessage(error) {
         return ['TimeoutError','AbortError'].includes(error?.name)?'The client is busy. Waiting for the next game frame…':error.message;
@@ -85,49 +81,7 @@ window.addEventListener("rove:workspace", () => {
     }
     const rgb=(value,alpha=1)=>{const c=value?.$color3;return Array.isArray(c)&&c.length===3?'rgba('+c.map(x=>Math.round(Math.max(0,Math.min(1,Number(x)||0))*255)).join(',')+','+alpha+')':'transparent';};
     const finite=(x,fallback=0)=>typeof x==='number'&&Number.isFinite(x)?x:fallback;
-    async function guiAction(data){try{await post('/api/runtime/gui',data,data.kind==='pointer_cancel');return true;}catch(error){$('action-state').textContent=error.message;return false;}}
-    // Input is ordered, including a release that arrives before the down
-    // request finishes. Never send a queued action to a replacement session.
-    let press=null,buttonQueue=Promise.resolve(),buttonEpoch=0;
-    const hover=RoveWorld.GuiHover?new RoveWorld.GuiHover($('game-gui'),()=>connected&&!stopped,
-        ({id,kind,position})=>queueButton(id,kind,null,position)):null;
-    function queueButton(id,kind,started,position){
-        const epoch=buttonEpoch;
-        buttonQueue=buttonQueue.then(async()=>{
-            if(started&&!(await started))return false;
-            if(epoch!==buttonEpoch||!connected)return false;
-            return guiAction(position?{id,kind,position}:{id,kind});
-        });
-        return buttonQueue;
-    }
-    function finishPress(inside){
-        if(!press)return;
-        const {id,started}=press;
-        press=null;
-        queueButton(id,inside?'pointer_up':'pointer_cancel',started);
-    }
-    function releasePress(event){
-        if(!event.isTrusted||!press||press.pointerId!==event.pointerId)return;
-        const e=press.element;
-        finishPress(event.type==='pointerup'&&!e.disabled&&!e.inert&&e.dataset.pointerTarget===press.id&&
-            e.contains(document.elementFromPoint(event.clientX,event.clientY)));
-    }
-    window.addEventListener('pointerup',releasePress);
-    window.addEventListener('pointercancel',releasePress);
-    function bindButton(element){
-        element.addEventListener('pointerdown',event=>{
-            const id=element.dataset.pointerTarget;
-            if(!event.isTrusted||!connected||!id||press||event.button!==0||element.disabled||element.inert)return;
-            press={id,element,pointerId:event.pointerId,started:queueButton(id,'pointer_down')};
-            try{element.setPointerCapture?.(event.pointerId);}catch{/* already detached */}
-        });
-        element.addEventListener('lostpointercapture',releasePress);
-        element.addEventListener('click',event=>{
-            const id=element.dataset.pointerTarget;
-            // Enter/Space and accessibility activation have no pointer pair.
-            if(event.isTrusted&&event.detail===0&&id&&!element.disabled&&!element.inert)queueButton(id,'click');
-        });
-    }
+    async function guiAction(data){try{await post('/api/runtime/gui',data);return true;}catch(error){$('action-state').textContent=error.message;return false;}}
     const reportImageLoaded=action=>post('/api/runtime/gui',action).then(()=>true,()=>false);
     const freshTextFocus=()=>({revision:-1,pending:0,tail:Promise.resolve(),mirroring:false});
     let textFocus=freshTextFocus();
@@ -452,8 +406,7 @@ window.addEventListener("rove:workspace", () => {
             appendPaintedRect(layer,attrs,filled?'fill':'stroke',{gradient:stroke.gradient,width,height,color:stroke.color,opacity,padding});
         }
     }
-    function removeGuiEntry(entry){if(entry.image)RoveImage.clear(entry);entry.gradientFill?.remove();entry.textGradient?.remove();entry.borders?.remove();RoveText.remove(entry);}
-    let guiEffects=null;
+    function removeGuiEntry(entry){entry.image=null;entry.gradientFill?.remove();entry.textGradient?.remove();entry.borders?.remove();RoveText.remove(entry);}
     function updateGui(frame) {
         fonts.observe(frame.gui);
         const seen=new Set();
@@ -462,26 +415,25 @@ window.addEventListener("rove:workspace", () => {
             seen.add(g.id);let entry=nodes.get(g.id);
             if(!entry) {
                 const element=document.createElement(g.class==='TextBox'?'textarea':g.interactive?'button':'div');element.className='game-node'+(g.interactive?' interactive':'');element.dataset.instance=g.id;element.setAttribute('aria-label',String(g.name));
-                if(g.class==='TextButton'||g.class==='ImageButton')bindButton(element);
+                element.addEventListener('click',async()=>{
+                    const id=element.dataset.pointerTarget;
+                    if(id&&await guiAction({id,kind:'pointer_down'}))await guiAction({id,kind:'pointer_up'});
+                });
                 // GUI controls own their input; world movement never steals focus.
                 for(const event of ['pointerdown','keydown','keyup'])element.addEventListener(event,e=>{if(g.interactive)e.stopPropagation();});
                 $('game-gui').append(element);entry={element,image:null};nodes.set(g.id,entry);
                 if(g.class==='TextBox')bindTextBox(entry);
             }
             const e=entry.element,[x,y,w,h,angle]=g.box;
-            if(g.class==='ImageButton'||g.class==='TextButton')
-                e.disabled=g.buttonEnabled===false||g.imageButtonEnabled===false;
+            if(g.class==='ImageButton')e.disabled=g.imageButtonEnabled===false;
             e.dataset.pointerTarget=g.pointerTarget||'';e.classList.toggle('interactive',!!g.interactive);
             e.setAttribute('aria-label',String(g.contentText||g.text||g.name));
             e.style.left=x+'px';e.style.top=y+'px';e.style.width=w+'px';e.style.height=h+'px';e.style.transform='rotate('+angle+'deg)';
             RoveGuiClip.apply(e,g);
-            if(press?.element===e&&(e.inert||e.disabled||e.dataset.pointerTarget!==press.id))finishPress(false);
             scrolling.update(e,g);
             // Background alpha must not fade text or children.
             e.style.borderRadius=Math.max(0,Math.min(w/2,h/2,finite(g.cornerRadius)))+'px';
-            // The host resolves nested sibling layers. Older frames only have the raw indices.
-            e.style.zIndex=String(Number.isInteger(g.paintOrder)?g.paintOrder:
-                Math.max(-100000,Math.min(100000,finite(g.displayOrder)*1000+finite(g.z,1))));
+            e.style.zIndex=String(Math.max(-100000,Math.min(100000,finite(g.displayOrder)*1000+finite(g.z,1))));
             const backgroundAlpha=Math.max(0,Math.min(1,1-finite(g.backgroundTransparency)));
             e.style.backgroundColor=updateGradientFill(entry,g,backgroundAlpha)?'transparent':rgb(g.background,backgroundAlpha);
             updateBorderStrokes(entry,g);
@@ -495,16 +447,10 @@ window.addEventListener("rove:workspace", () => {
                 updateTextGradient(entry,g);
             }
             else if(e.tagName==='INPUT'){e.readOnly=g.textEditable===false;if(document.activeElement!==e)e.value=String(g.text||'');}
-            else if(g.image||g.imageHover||g.imagePressed||g.localImage||g.localHover||g.localPressed||entry.image)RoveImage.apply(entry,g,gradientFilter,reportImageLoaded,frame.localImages);
+            else if(g.image||g.imageHover||g.imagePressed||entry.image)RoveImage.apply(entry,g,gradientFilter,reportImageLoaded);
             else if(e.textContent!==String(g.text||''))e.textContent=String(g.text||'');
         }
-        for(const [id,entry] of nodes)if(!seen.has(id)){
-            hover?.leave(id);
-            if(press?.element===entry.element)finishPress(false);
-            removeGuiEntry(entry);nodes.delete(id);
-        }
-        if(!guiEffects&&frame.effects?.some(e=>e?.kind==='gui'))guiEffects=new RoveWorld.GuiEffects($('game-gui'),RoveImage.sourceUrl);
-        guiEffects?.update(frame);
+        for(const [id,entry] of nodes)if(!seen.has(id)){removeGuiEntry(entry);nodes.delete(id);}
         applyTextFocus(frame.textFocus,frame.textEditor);
     }
     function updatePlayers(players) {
@@ -512,10 +458,6 @@ window.addEventListener("rove:workspace", () => {
         for(const player of players){const row=document.createElement('div');row.textContent=player.displayName||player.name;if(player.local){const own=document.createElement('small');own.textContent='You';row.append(own);}$('player-list').append(row);}
     }
     function clearFrame() {
-        shadowMetrics=false;
-        hover?.reset();
-        guiEffects?.clear();
-        press=null;buttonEpoch++;buttonQueue=Promise.resolve();
         scrolling.reset();
         fonts.clear();
         RoveText.clear();
@@ -529,21 +471,7 @@ window.addEventListener("rove:workspace", () => {
         renderer.frame(frame);updateGui(frame);updatePlayers(frame.players||[]);
         hasFrame=true;lastSample=sample;
         $('statistics').textContent=(renderer.backend==='software'?'Software · ':'GPU · ')+renderer.fps+' fps · '+frame.parts.length+' parts · '+frame.gui.length+' UI';
-        const a=renderer.stats;$('render-details').textContent=(renderer.backend==='software'?'Software rendering at reduced resolution; GPU shadows are unavailable. ':'')+(renderer.reducedDetail?'Geometry budget reached; some geometry is omitted. ':'')+a.ready+' loaded assets · '+a.pending+' loading · '+a.failed+' unavailable · '+a.meshBounds+' mesh bounds · '+frame.skippedParts+' omitted parts. '+(a.skinnedMeshes?a.skinnedMeshes+' meshes use their bind pose; bone deformation is not supported. ':'')+(frame.terrainUnsupported?'Terrain voxels are not rendered. ':'')+(frame.omittedEffects?frame.omittedEffects+' effects limited. ':'')+(frame.omittedLights?frame.omittedLights+' extra lights omitted. ':'')+(frame.lights?.length?'Local light shadows are not supported. ':'')+'R15 clothing composition, layered clothing deformation, and some GUI layouts remain unsupported.';
-    }
-    async function completeScreenshotRequests(requests) {
-        for(const request of requests||[]) {
-            let completion;
-            try {
-                completion={
-                    id:request.id,
-                    data:await renderer.capture($('game-gui'),await fonts.captureCss())
-                };
-            }
-            catch(error){completion={id:request.id,error:String(error?.message||error).slice(0,256)};}
-            try{await post('/api/runtime/capture',completion);}
-            catch(error){$('action-state').textContent=error.message;}
-        }
+        const a=renderer.stats;$('render-details').textContent=(renderer.backend==='software'?'Software rendering at reduced resolution; GPU shadows are unavailable. ':'')+(renderer.reducedDetail?'Geometry budget reached; some geometry is omitted. ':'')+a.ready+' loaded assets · '+a.pending+' loading · '+a.failed+' unavailable · '+a.meshBounds+' mesh bounds · '+frame.skippedParts+' omitted parts. '+(a.skinnedMeshes?a.skinnedMeshes+' meshes use their bind pose; bone deformation is not supported. ':'')+(frame.terrainUnsupported?'Terrain voxels are not rendered. ':'')+'R15 clothing composition, layered clothing deformation, particles, and some GUI layouts remain unsupported.';
     }
     async function tick() {
         if(stopped)return;
@@ -556,13 +484,9 @@ window.addEventListener("rove:workspace", () => {
                     connected=state.connected===true;if(!connected)lastSize='';$('leave').disabled=!connected;controls.setConnected(connected);lastTick=Date.now();}
                 if(!connected)throw new Error('Start a game from the launcher or terminal. This window attaches without rejoining.');
                 void syncSize();
-                const metrics=renderer.renderMetrics?renderer.renderMetrics(shadowMetrics):renderer.stats.render;
-                const request=lastSample==null?{}:{after:lastSample};if(metrics)request.metrics=metrics;
-                const result=await post('/api/runtime/render',request);if(stopped)return;
-                shadowMetrics=result.shadowMetrics===true;
+                const result=await post('/api/runtime/render',lastSample==null?{}:{after:lastSample});if(stopped)return;
                 if(moving||moveBusy||(!hasFrame&&result.pending))frameInterval=50;
                 if(result.frame&&(result.sample==null||result.sample!==lastSample))presentFrame(result.frame,result.sample);
-                await completeScreenshotRequests(result.screenshotRequests);
                 const delayed=!!result.message||(result.age_ms||0)>2000;
                 $('waiting').hidden=hasFrame;
                 $('waiting-text').textContent=result.message||'Preparing your game view. The client is still responding…';
@@ -587,8 +511,8 @@ window.addEventListener("rove:workspace", () => {
         available:()=>connected,submit:data=>post('/api/runtime/user-chat',data),
         onResult:()=>$('chat-state').textContent='Submitted · waiting for server delivery',
         onError:message=>$('chat-state').textContent=message});
-    window.addEventListener('pagehide',()=>{resetMovement();finishPress(false);stopped=true;hover?.destroy();scrolling.destroy();controls.destroy();renderer.dispose();fonts.dispose();RoveText.dispose();});
+    window.addEventListener('pagehide',()=>{resetMovement();stopped=true;scrolling.destroy();controls.destroy();renderer.dispose();fonts.dispose();RoveText.dispose();});
     $('scripts-toggle').onclick=()=>{const panel=document.getElementById('script-workspace');panel.hidden=!panel.hidden;$('scripts-toggle').setAttribute('aria-expanded',String(!panel.hidden));window.dispatchEvent(new Event('resize'));};
-    window.addEventListener('rove:navigate',()=>{resetMovement();finishPress(false);hover?.leave();scrolling.reset();controls.setConnected(false);lastSize='';});
+    window.addEventListener('rove:navigate',()=>{resetMovement();scrolling.reset();controls.setConnected(false);lastSize='';});
     void tick();
 });
