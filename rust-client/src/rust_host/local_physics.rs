@@ -20105,9 +20105,23 @@ mod tests {
         assert_ne!(ctx.borrow().nodes.terrain_epoch(),epoch);
         pump_frames(&lua,&ctx,&sched,3,1./60.);
         assert_eq!(state.borrow().runs,before,"distant material replacement");
+        lua.load(r#"
+            t:ReplaceMaterial(Region3.new(Vector3.new(0,20,0),Vector3.new(84,24,4)),
+                4,Enum.Material.Sand,Enum.Material.Grass)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(state.borrow().runs,before,"unmatched support inside replacement region");
         lua.load("t:FillBlock(CFrame.new(82,22,2),Vector3.one*4,Enum.Material.Air)").exec().unwrap();
         pump_frames(&lua,&ctx,&sched,3,1./60.);
         assert_eq!(state.borrow().runs,before,"distant cut");
+        let after_cut=ctx.borrow().nodes.terrain_epoch();
+        lua.load(r#"
+            t:FillBlock(CFrame.new(82,22,2),Vector3.one*4,Enum.Material.Air)
+            t:FillBlock(CFrame.new(2,26,2),Vector3.one*4,Enum.Material.Air)
+        "#).exec().unwrap();
+        assert_eq!(ctx.borrow().nodes.terrain_epoch(),after_cut,"empty cuts invalidated terrain");
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(state.borrow().runs,before,"clearing empty cells woke a sleeper");
         lua.load("t:FillBlock(CFrame.new(2,22,2),Vector3.one*4,Enum.Material.Air)").exec().unwrap();
         pump_frames(&lua,&ctx,&sched,3,1./60.);
         lua.load("assert(p.Position.Y<25)").exec().unwrap();

@@ -436,6 +436,8 @@ impl Cuts {
         to: i32,
     ) -> mlua::Result<()> {
         if !self.intersects(min, max) { return Ok(()); }
+        let mut first = [usize::MAX; 3];
+        let mut end = [0; 3];
         {
             let w = ctx.borrow();
             let Some(source) = Snapshot::read(&w, id) else {
@@ -455,14 +457,26 @@ impl Cuts {
                 for y in ys.clone() {
                     for z in zs.clone() {
                         let i = (x * self.shape[1] + y) * self.shape[2] + z;
-                        if matches(source.material(self.source_index(i))) {
+                        let material = source.material(self.source_index(i));
+                        if material != MATERIAL_AIR && material != to && matches(material) {
                             self.indices.append(i, 1);
+                            for (axis, n) in [x, y, z].into_iter().enumerate() {
+                                first[axis] = first[axis].min(n);
+                                end[axis] = end[axis].max(n + 1);
+                            }
                         }
                     }
                 }
             }
         }
-        let mut edited = Some([min, max.map(|x| x.saturating_sub(1))]);
+        if self.indices.0.is_empty() { return Ok(()); }
+        // The requested region may include unrelated supports. Convert
+        // the matched native extent to inclusive four-stud edit cells.
+        let edge = |i: usize, n: usize| (self.origin[i] + n as f64 * self.pitch[i]) / CELL_SIZE;
+        let mut edited = Some([
+            std::array::from_fn(|i| min[i].max(edge(i, first[i]).floor() as i32)),
+            std::array::from_fn(|i| (max[i] - 1).min((edge(i, end[i]).ceil() - 1.) as i32)),
+        ]);
         self.update(ctx, id, to, &mut edited);
         Ok(())
     }
