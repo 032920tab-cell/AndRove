@@ -11,6 +11,7 @@ const MAX_EXACT_RIDES: usize = 1024;
 const _: () = assert!(MAX_LINKS <= i16::MAX as usize);
 const STOP_LAYER: u16 = u16::MAX;
 
+#[derive(Clone)]
 pub(super) struct Stop {
     pub pos: [f64; 3],
     pub cost: f64,
@@ -49,6 +50,10 @@ pub(super) fn project<'w>(
     // Index the retained links instead of copying positions and labels.
     // Keep the first slot for each crossing and break equal fares by ID.
     let mut by_crossing = Vec::<u16>::new();
+    // Shared endpoints have the same pose, support and clearance throughout
+    // this build. Bound scratch space even if every link names a new stop.
+    let cache_stops = ids.len() >= 8;
+    let mut stops = HashMap::<String, Option<Stop>>::new();
     for id in ids {
         let prop = |key| world::get_property_from_world(world, id, key).ok();
         let label = route.map(|_| bounded_label(prop("Label")));
@@ -57,15 +62,23 @@ pub(super) fn project<'w>(
         ) { continue; }
         let mut anchor = |key| {
             let att = world::ref_id(&prop(key)?)?;
-            if !in_workspace_root(world, &att, workspace, membership)
-                || !world::is_a(ctx, &att, "Attachment")
-            {
-                return None;
+            if cache_stops {
+                if let Some(hit) = stops.get(&att) { return hit.clone(); }
             }
-            let p = movement::spatial_frame(ctx, &att)?.position;
-            (0..3)
-                .all(|i| p[i] >= bounds.low[i] && p[i] <= bounds.high[i])
-                .then_some(p)
+            let stop = (|| {
+                if !in_workspace_root(world, &att, workspace, membership)
+                    || !world::is_a(ctx, &att, "Attachment")
+                {
+                    return None;
+                }
+                let p = movement::spatial_frame(ctx, &att)?.position;
+                if !(0..3).all(|i| p[i] >= bounds.low[i] && p[i] <= bounds.high[i]) {
+                    return None;
+                }
+                project_stop(nav, params, p)
+            })();
+            if cache_stops && stops.len() < 256 { stops.insert(att, stop.clone()); }
+            stop
         };
         let modern = world.nodes.class_name(id) == Some("NavigationLink");
         if modern {
@@ -75,13 +88,6 @@ pub(super) fn project<'w>(
                 || (kind == "Jump" && !params.can_jump) || (kind == "Climb" && !params.can_climb)
             { continue; }
         }
-        let Some(a) = anchor(if modern { "StartAttachment" } else { "Attachment0" }) else {
-            continue;
-        };
-        let Some(b) = anchor(if modern { "EndAttachment" } else { "Attachment1" }) else {
-            continue;
-        };
-        if a == b { continue; }
         let label = label.unwrap_or_else(|| bounded_label(prop("Label")));
         let cost = resolve_cost(&params.costs, &label, None) as f32;
         if !cost.is_finite() {
@@ -89,8 +95,8 @@ pub(super) fn project<'w>(
         }
         // Only usable crossings consume graph slots. Project one pair at
         // a time so rejected markers never accumulate in a staging list.
-        let Some(first) = project_stop(nav, params, a) else { continue };
-        let Some(last) = project_stop(nav, params, b) else { continue };
+        let Some(first) = anchor(if modern { "StartAttachment" } else { "Attachment0" }) else { continue };
+        let Some(last) = anchor(if modern { "EndAttachment" } else { "Attachment1" }) else { continue };
         if coincident(first.pos, last.pos) { continue; }
         let both = prop(if modern { "Bidirectional" } else { "IsBidirectional" })
             .and_then(|v| v.as_bool())
@@ -474,6 +480,36 @@ fn crowded_transfer_skips_nearer_unreachable_island() {
         assert!(edges.iter().any(|edge| edge.to == key(b, 0)));
         assert!(!edges.iter().any(|edge| edge.action == ACTION_WALK && edge.to.gx < 16));
     }
+}
+
+#[test]
+fn shared_stops_project_once_per_build_and_refresh_after_edits() {
+    let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor = Instance.new("Part",workspace)
+        floor.Anchored, floor.Size, floor.Position = true, Vector3.new(80,2,80), Vector3.new(0,-1,0)
+        stations = {}
+        for i=1,16 do
+            local a = Instance.new("Attachment",floor)
+            a.Position = Vector3.new(i*2,1,0)
+            stations[i] = a
+            for j=1,i-1 do
+                local link = Instance.new("PathfindingLink",workspace)
+                link.Attachment0, link.Attachment1 = a, stations[j]
+            end
+        end
+    "#).exec().unwrap();
+    let build = || {
+        FLOOR_CHECKS.with(|c| c.set(0));
+        let nav = NavWorld::build(&ctx, &AgentParameters::default(),
+            Bounds { low: [-64.;3], high: [64.;3] }).unwrap();
+        (nav.links.len(), FLOOR_CHECKS.with(|c| c.get()))
+    };
+    assert_eq!(build(), (120,16));
+    lua.load("stations[1].Position = Vector3.new(50,1,0)").exec().unwrap();
+    assert_eq!(build(), (105,15));
+    lua.load("stations[1].Position = Vector3.new(2,1,0)").exec().unwrap();
+    assert_eq!(build(), (120,16));
 }
 
 #[test]
