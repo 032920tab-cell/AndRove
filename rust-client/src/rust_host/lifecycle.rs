@@ -527,6 +527,24 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
         )
         .set_name("=[C]")
         .eval()?;
+    // These extras are written as anonymous Luau functions, so debug.info
+    // reports an empty name where Roblox reports the global's own name (and an
+    // obfuscator's native-function check reads it). Wrap each in a named C
+    // closure, as native_executor_globals does for the executor's own built-ins.
+    for key in ["loadstring", "PluginManager"] {
+        if let Ok(Value::Function(f)) = engine_extras.raw_get::<Value>(key) {
+            engine_extras.raw_set(key, super::closures::wrap_builtin(lua, f, key)?)?;
+        }
+    }
+    for key in ["PluginDrag", "CellId"] {
+        if let Ok(Value::Table(datatype)) = engine_extras.raw_get::<Value>(key) {
+            if let Ok(Value::Function(new)) = datatype.raw_get::<Value>("new") {
+                datatype.raw_set("new", super::closures::wrap_builtin(lua, new, "new")?)?;
+            }
+            // Roblox's datatype tables are frozen (table.isfrozen is true).
+            datatype.set_readonly(true);
+        }
+    }
     for pair in engine_extras.pairs::<Value, Value>() {
         let (key, value) = pair?;
         if engine.raw_get::<Value>(key.clone())?.is_nil() {
