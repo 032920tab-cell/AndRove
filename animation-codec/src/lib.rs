@@ -437,6 +437,11 @@ mod curves {
             // Root rig records travel separately in rig_data, shared by
             // editable curve previews and the sampled keyframe view.
             if parent == 0 && node.class == "AnimationRigData" { continue; }
+            // These editor annotations are not animation channels. As in
+            // walk(), ignore the whole subtree, including any nested curves.
+            if matches!(node.class, "IntValue" | "NumberValue" | "StringValue" | "BoolValue" | "ObjectValue") {
+                continue;
+            }
             remaining = remaining.checked_sub(256 + node.name.len())?;
             let payload = match node.class {
                 "Folder" | "Vector3Curve" => Value::Null,

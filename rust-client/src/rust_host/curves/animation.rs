@@ -45,6 +45,9 @@ impl CurvePreview {
         let mut bytes = 256 + nodes[0].name.len();
         let mut joints = BTreeMap::<Vec<String>, Joint>::new();
         let mut numbers = BTreeMap::new();
+        // Keep auxiliary curves editable, but only bind axes below the
+        // corresponding named joint container, exactly as the codec does.
+        let mut axes_for = vec![None];
         for row in rows {
             let parent = usize::try_from(row[0].as_u64()?).ok()?;
             let owner = nodes.get(parent)?;
@@ -55,6 +58,7 @@ impl CurvePreview {
             }
             let mut properties = serde_json::Map::new();
             let mut keys = None;
+            let mut axis_kind = None;
             match class {
                 "Folder" => {}
                 "Vector3Curve" | "EulerRotationCurve" | "FloatCurve" => {
@@ -81,35 +85,49 @@ impl CurvePreview {
                         });
                         bytes += data.bytes();
                         keys = Some(data.clone());
-                        if owner.class == "Folder" && owner.name == "FaceControls" {
+                        if owner.class == "Folder"
+                            && owner.name == "FaceControls"
+                            && !row[3].is_null()
+                        {
                             path.push(name.into());
                             numbers.insert(path, data);
-                        } else if let Some(axis) = ["X", "Y", "Z"].iter().position(|&a| a == name) {
+                        } else if let (Some(rotation), Some(axis)) = (
+                            axes_for[parent],
+                            ["X", "Y", "Z"].iter().position(|&a| a == name),
+                        ) {
                             let joint = joints.get_mut(&path)?;
-                            let axes = match owner.class.as_str() {
-                                "Vector3Curve" => &mut joint.position,
-                                "EulerRotationCurve" => &mut joint.angles,
-                                _ => return None,
+                            let axes = if rotation {
+                                &mut joint.angles
+                            } else {
+                                &mut joint.position
                             };
                             axes[axis].get_or_insert(data);
                         }
                     } else {
-                        let joint = joints.entry(path).or_default();
-                        if class == "EulerRotationCurve" {
-                            if name != "Rotation" {
-                                return None;
-                            }
-                            let order = row[3].as_u64().unwrap_or(0);
+                        let rotation = class == "EulerRotationCurve";
+                        let order = row[3].as_u64().unwrap_or(0);
+                        if rotation {
                             if order > 5 {
                                 return None;
                             }
-                            joint.order = order as usize;
                             properties.insert(
                                 "RotationOrder".into(),
                                 json!({"$enum":{"type":"RotationOrder","value":order}}),
                             );
-                        } else if name != "Position" {
-                            return None;
+                        }
+                        if owner.class == "Folder"
+                            && owner.name != "FaceControls"
+                            && name == if rotation { "Rotation" } else { "Position" }
+                        {
+                            let joint = joints.entry(path).or_default();
+                            axis_kind = Some(rotation);
+                            // The last matching container replaces all axes.
+                            if rotation {
+                                joint.order = order as usize;
+                                joint.angles = Default::default();
+                            } else {
+                                joint.position = Default::default();
+                            }
                         }
                     }
                 }
@@ -119,6 +137,7 @@ impl CurvePreview {
             if bytes > MAX_BYTES {
                 return None;
             }
+            axes_for.push(axis_kind);
             nodes.push(PreviewNode {
                 parent: Some(parent),
                 class: class.into(),

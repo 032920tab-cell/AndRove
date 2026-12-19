@@ -357,6 +357,12 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
         <Item class="AnimationRigData" referent="rig"><Properties><string name="Name">Skeleton</string>
         <BinaryString name="Generic">gAD9</BinaryString></Properties></Item>
         <Item class="Folder" referent="b"><Properties><string name="Name">Head</string></Properties>
+        <Item class="IntValue" referent="note"><Properties><string name="Name">Null</string></Properties>
+        <Item class="FloatCurve" referent="unused"><Properties><string name="Name">X</string></Properties></Item>
+        </Item>
+        <Item class="Vector3Curve" referent="guide"><Properties><string name="Name">Guide</string></Properties>
+        <Item class="FloatCurve" referent="aux"><Properties><string name="Name">Y</string>
+        <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item>
         <Item class="Vector3Curve" referent="c"><Properties><string name="Name">Position</string></Properties>
         <Item class="FloatCurve" referent="d"><Properties><string name="Name">X</string>
         <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item>
@@ -370,8 +376,11 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
             local provider=game:GetService("AnimationClipProvider")
             local ev=provider:GetClipEvaluatorAsync("asset")
             assert(ev:Sample(.999).Head.X==0 and ev:Sample(1).Head.X==1)
+            assert(ev:Sample(1).Head.Y==0)
             local copy=provider:GetAnimationClipAsync("asset")
             assert(copy:IsA("CurveAnimation") and copy.Name=="Move")
+            assert(copy.Head.Guide:Y():GetValueAtTime(1)==1)
+            assert(copy.Head.Position:Y().Length==0)
             assert(copy.Skeleton:IsA("AnimationRigData"))
             local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync("asset")
             assert(seq.Skeleton:IsA("AnimationRigData"))
