@@ -167,6 +167,26 @@ fn local_list(
     Ok(Value::Table(out))
 }
 
+// Ranking fields use alternate names. An inline zero or null in either
+// spelling takes precedence over all matching detail fields.
+fn fill_ranking(item: &mlua::Table, source: &Json, detail: &Json) -> Result<()> {
+    use product_info::page_field;
+    for (key,alias,other,other_alias) in [
+        ("FavoriteCount","favoriteCount","Favorites","favorites"),
+        ("PurchaseCount","purchaseCount","Sales","sales"),
+    ] {
+        if page_field(source,key,alias).is_some() || page_field(source,other,other_alias).is_some() {
+            continue;
+        }
+        if let Some(n) = page_field(detail,key,alias)
+            .or_else(|| page_field(detail,other,other_alias))
+            .and_then(Json::as_u64).filter(|n| *n < 1<<53) {
+            item.raw_set(key,n)?;
+        }
+    }
+    Ok(())
+}
+
 // Named search rows stand on their own. Supplement only public search
 // fields, never copy an entire optional detail record into the result.
 fn fill_search_fields(
@@ -174,6 +194,31 @@ fn fill_search_fields(
 ) -> Result<()> {
     use product_info::page_field;
     let present = |key, alias| page_field(source, key, alias).is_some();
+    fill_ranking(item,source,detail)?;
+    if !present("Created","created") && !present("CreateTime","createTime") {
+        if let Some(time) = page_field(detail,"Created","created")
+            .or_else(|| page_field(detail,"CreateTime","createTime"))
+            .filter(|v| v.is_string() || v.is_number()) {
+            item.raw_set("Created",convert(lua,time,2)?)?;
+        }
+    }
+    if !present("Aggregates","aggregates") {
+        if let Some(stats) = page_field(detail,"Aggregates","aggregates").filter(|v|v.is_object()) {
+            let periods = lua.create_table()?;
+            for (key,alias) in [
+                ("Past12Hours","past12Hours"), ("PastDay","pastDay"),
+                ("Past3Days","past3Days"), ("PastWeek","pastWeek"),
+                ("PastMonth","pastMonth"), ("AllTime","allTime"),
+            ] {
+                if let Some(row) = page_field(stats,key,alias).filter(|v| v.is_object()) {
+                    let counts = lua.create_table()?;
+                    fill_ranking(&counts,&Json::Null,row)?;
+                    periods.raw_set(key,counts)?;
+                }
+            }
+            item.raw_set("Aggregates",periods)?;
+        }
+    }
     let (ty, alias, ty_id, id_alias) = if kind == "Bundle" {
         ("BundleType", "bundleType", "BundleTypeId", "bundleTypeId")
     } else {
@@ -338,6 +383,23 @@ fn append_rows(
                 fill_search_fields(lua, &item, source, detail, kind)?;
             }
             if reference && source.is_object() {
+                // Clear alternate spellings before applying the page. Otherwise
+                // Luau's preferred key can shadow a newer alias, even a null.
+                for (a,lower_a,b,lower_b) in [
+                    ("FavoriteCount","favoriteCount","Favorites","favorites"),
+                    ("PurchaseCount","purchaseCount","Sales","sales"),
+                    ("Created","created","CreateTime","createTime"),
+                    ("Price","price","LowestPrice","lowestPrice"),
+                    ("CreatorTargetId","creatorTargetId","CreatorId","creatorId"),
+                    ("AssetType","assetType","AssetTypeId","assetTypeId"),
+                    ("BundleType","bundleType","BundleTypeId","bundleTypeId"),
+                ] {
+                    if product_info::page_field(source,a,lower_a).is_some()
+                        || product_info::page_field(source,b,lower_b).is_some() {
+                        item.raw_set(a,Value::Nil)?;
+                        item.raw_set(b,Value::Nil)?;
+                    }
+                }
                 convert_into(lua, source, 1, Some(item.clone()))?;
             }
             item.raw_set("Name", name)?;

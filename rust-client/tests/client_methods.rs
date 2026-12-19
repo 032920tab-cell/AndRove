@@ -1945,6 +1945,45 @@ fn recommendation_chunks_follow_the_selected_context_and_deduplicate() {
 }
 
 #[test]
+fn catalog_detail_ranking_uses_period_and_preserves_inline_scores() {
+    let mut data=snapshot();
+    data["client_api"]=json!({
+        "avatarCatalog":{"data":[{"Id":7,"Favorites":0,"CreateTime":1},
+            {"Id":8,"Sales":null}],"nextPageCursor":"tail"},
+        "avatarCatalogPages":{"tail":{"data":[{"Id":9,"Name":"C"}]}},
+        "items":{
+            "7":{"id":7,"name":"A","favoriteCount":90,"purchaseCount":2,"created":100,
+                "aggregates":{"pastWeek":{"sales":10,"favorites":3,"debug":true}}},
+            "8":{"id":8,"name":"B","favorites":12,"purchaseCount":200,"created":3,
+                "Aggregates":{"PastWeek":{"Sales":5,"FavoriteCount":4}}},
+            "9":{"id":9,"favorites":1,"sales":30,"createTime":2,
+                "aggregates":{"pastWeek":{"purchaseCount":6,"favoriteCount":4}}}
+        }
+    });
+    let mut vm=Runtime::new(data,32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local orders=Enum.CatalogSortType
+        local function check(sort,period,ids)
+            local p=CatalogSearchParams.new()
+            p.SortType,p.SortAggregation=sort,period
+            local rows=a:SearchCatalogAsync(p):GetCurrentPage()
+            assert(#rows==3)
+            for i,id in ids do
+                assert(rows[i].Id==id,tostring(sort).." "..tostring(period).." at "..i)
+                assert(rows[i].Aggregates==nil and rows[i].Debug==nil)
+            end
+        end
+        local all,week=Enum.CatalogSortAggregation.AllTime,Enum.CatalogSortAggregation.PastWeek
+        check(orders.MostFavorited,all,{8,9,7})
+        check(orders.Bestselling,all,{9,7,8})
+        check(orders.RecentlyCreated,all,{8,9,7})
+        check(orders.MostFavorited,week,{8,9,7})
+        check(orders.Bestselling,week,{7,9,8})
+    "#);
+}
+
+#[test]
 fn named_catalog_results_fill_missing_filters_without_replacing_inline_fields() {
     let mut data=snapshot();
     data["client_api"]=json!({
