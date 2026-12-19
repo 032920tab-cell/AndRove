@@ -399,7 +399,7 @@ fn reference(value: &Json) -> Option<String> {
         .or_else(|| value.get("$ref").and_then(Json::as_str))
         .map(str::to_owned)
 }
-fn parent_field(action: &Json) -> Option<&Json> {
+pub(super) fn parent_field(action: &Json) -> Option<&Json> {
     if action
         .get("property")
         .or_else(|| action.get("key"))
