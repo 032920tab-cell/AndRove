@@ -111,7 +111,8 @@ fn projected_collision_group_queries_handle_default_and_named_records() {
     let w = World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap();
     for (id, expected) in [("p","Default"), ("q","Équipe")] {
         assert!(w.nodes.projected(id).is_some());
-        assert_eq!(super::read_collision_group_cow(&w,id,"Part"), expected);
+        let table = super::group_table_in_world(&w, id).unwrap();
+        assert_eq!(super::read_collision_group_cow(&w, id, "Part", &table), expected);
         assert!(!w.nodes.is_materialized(id));
     }
 }
@@ -124,7 +125,8 @@ fn collision_group_queries_follow_latest_received_spelling() {
     ]}),None).unwrap();
     let check=|w:&World,name:&str| {
         assert_eq!(super::world::get_property_from_world(w,"p","CollisionGroup").unwrap(),json!(name));
-        assert_eq!(super::read_collision_group_cow(w,"p","Part"),name);
+        let table = super::group_table_in_world(w, "p").unwrap();
+        assert_eq!(super::read_collision_group_cow(w, "p", "Part", &table), name);
         if name!="Default" { assert!(!super::part_has_default_group_fast(w,"p")); }
     };
     check(&w,"Default");

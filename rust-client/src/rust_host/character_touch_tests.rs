@@ -761,6 +761,49 @@ fn character_only_listener_finds_unobserved_parts_in_its_world() {
 }
 
 #[test]
+fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
+    let mut pad = part("pad","Pad","ws",true,[4.,1.,2.],[0.,3.,0.]);
+    pad["properties"]["CollisionGroupId"] = json!(3);
+    pad["properties"]["CanCollide"] = json!(true);
+    pad["server_owned"] = json!(true);
+    let (lua,ctx,sched) = setup_with(true,vec![pad,json!({
+        "id":"phys","class_name":"PhysicsService","parent":"game",
+        "properties":{"CollisionGroups":"Default^0^-9\\Ghost^3^-2"}
+    })]);
+    world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(true),None).unwrap();
+    lua.load(r#"
+        pad,root = workspace.Pad,workspace.Tester.HumanoidRootPart
+        events = ""
+        pad.Touched:Connect(function(p) if p == root then events ..= "+" end end)
+        pad.TouchEnded:Connect(function(p) if p == root then events ..= "-" end end)
+        function check(group, allowed)
+            assert(pad.CollisionGroup == group, tostring(pad.CollisionGroup))
+            assert(pad.CollisionGroupId == (if group=="Ghost" then 3 else 0))
+            assert(pad:CanCollideWith(root) == allowed)
+            local ray = workspace:Raycast(Vector3.new(1.75,6,0),-Vector3.yAxis*5)
+            assert((ray ~= nil and ray.Instance == pad) == allowed)
+        end
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,3);
+    lua.load("check('Ghost',false); assert(events=='',events)").exec().unwrap();
+    for (seq,key,v,group,events) in [
+        (1,"CollisionGroup",json!("Default"),"Default","+"),
+        (2,"CollisionGroupId",json!(3),"Ghost","+-"),
+        (3,"CollisionGroupReplicate",json!("\u{0}Default"),"Default","+-+"),
+        (4,"CollisionGroupId",json!(3),"Ghost","+-+-"),
+    ] {
+        world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":seq,
+            "actions":[{"kind":"set","sequence":seq,"id":"pad","fields":{(key):v}}]}),None).unwrap();
+        pump(&lua,&ctx,&sched,3);
+        lua.load(format!("check('{group}',{})",group=="Default")).exec().unwrap();
+        assert_eq!(eval::<String>(&lua,"return events"), events);
+    }
+    world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^-1\\Ghost^3^-1"),None).unwrap();
+    pump(&lua,&ctx,&sched,3);
+    lua.load("check('Ghost',true); assert(events=='+-+-+',events)").exec().unwrap();
+}
+
+#[test]
 fn live_character_queries_and_events_follow_collision_group_changes() {
     let (lua, ctx, sched) = setup(true);
     world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();

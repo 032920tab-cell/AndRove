@@ -5333,6 +5333,34 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
     Some(value.clone())
 }
 
+// A numeric membership can precede its group table. Resolve it at read
+// time, and prefer named rows on snapshots where revisions are tied.
+pub(super) fn received_group_id(world: &World, id: &str) -> Option<u8> {
+    let entry = world.nodes.entry(id)?;
+    let data = entry_local_data(entry);
+    if data.is_some_and(|d| d.local_overrides.contains_key("CollisionGroup")) {
+        return None;
+    }
+    let key = "CollisionGroupId";
+    let value = if let Some(projected) = entry.projected() {
+        let raw = projected.raw();
+        if !raw.has_property(key) { return None; }
+        let name = raw.latest_key("CollisionGroup", "CollisionGroupReplicate");
+        if raw.latest_key(name, key) != key { return None; }
+        raw.property(key)?.as_u64()?
+    } else {
+        let d = data?;
+        let number = d.properties.get(key)?.as_u64()?;
+        for name in ["CollisionGroup", "CollisionGroupReplicate"] {
+            if d.properties.contains_key(name) && d.revisions.get(name) >= d.revisions.get(key) {
+                return None;
+            }
+        }
+        number
+    };
+    (value < 32).then_some(value as u8)
+}
+
 pub(super) fn newer_group_wire(node: &Node) -> bool {
     newer_wire(node, "CollisionGroup", "CollisionGroupReplicate")
 }
@@ -5355,6 +5383,11 @@ fn read_entry_property(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     let class_name = entry.class_name();
+    if key == "CollisionGroup" && class_is_a(class_name, "BasePart") {
+        if let Some(number) = received_group_id(world, id) {
+            return Ok(Json::String(super::geometry::received_group_name(world, id, number)));
+        }
+    }
     if let Some(wire) = latest_wire_alias(key, class_name) {
         let use_wire = if let Some(node) = entry.full_node() {
             newer_wire(node, key, wire)

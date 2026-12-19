@@ -2654,6 +2654,9 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
             return true;
         };
         let raw = proj.raw();
+        if raw.has_property("CollisionGroupId") && raw.property("CollisionGroupId").and_then(|v| v.as_u64()) != Some(0) {
+            return false;
+        }
         if raw.has_property("CollisionGroup") && crate::physics_properties::latest_key(
             raw,"CollisionGroup","CollisionGroupReplicate") == "CollisionGroup" {
             return raw
@@ -2677,6 +2680,9 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
 }
 
 fn node_has_default_group(node: &world::Node) -> bool {
+    if node.properties.get("CollisionGroupId").is_some_and(|v| v.as_u64() != Some(0)) {
+        return false;
+    }
     if world::newer_group_wire(node) { return false; }
     if let Some(v) = node
         .local_overrides
@@ -3089,7 +3095,11 @@ fn read_collision_group_cow<'w>(
     world: &'w world::World,
     id: &str,
     class_name: &str,
+    table: &'w GroupTable,
 ) -> std::borrow::Cow<'w, str> {
+    if let Some(number) = world::received_group_id(world, id) {
+        return std::borrow::Cow::Borrowed(numeric_group_name(table, number));
+    }
     if !world.nodes.is_materialized(id) {
         let Some(proj) = world.nodes.projected(id) else {
             return std::borrow::Cow::Borrowed("Default");
@@ -3187,7 +3197,6 @@ fn filtered_in_world(
         return Ok(false);
     }
 
-    let part_group = read_collision_group_cow(world, id, class_name);
     let owned_table;
     let (table, default_mask, query_id, query_mask) = if let Some(t) = cf.groups {
         (t, cf.default_mask, cf.query_id, cf.query_mask)
@@ -3206,6 +3215,7 @@ fn filtered_in_world(
         (&owned_table, d.mask, q.id, q.mask)
     };
 
+    let part_group = read_collision_group_cow(world, id, class_name, table);
     // Without the server's collision group matrix, unknown groups behave
     // like Default (everything collides) rather than failing the query: the
     // camera's Popper raycasts against character parts in custom groups.
@@ -3871,7 +3881,8 @@ fn sensor_exclusions(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<Vec
 pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<SensorFilter> {
     let exclude = sensor_exclusions(ctx, root, part)?;
     let world = ctx.borrow();
-    let group = read_collision_group_cow(&world, part, world.nodes.class_name(part).unwrap_or("Part"));
+    let groups = query_groups(&world, root)?;
+    let group = read_collision_group_cow(&world, part, world.nodes.class_name(part).unwrap_or("Part"), &groups);
     let filter = Filter {
         exclude: if exclude.len() > 8 {
             FilterIds::Shared(exclude.into())
@@ -3883,7 +3894,6 @@ pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Res
         collision_group: if group == "Default" { "Default".into() } else { group.into_owned().into() },
         ..Filter::default()
     };
-    let groups = query_groups(&world, root)?;
     Ok(SensorFilter { filter, groups })
 }
 
@@ -6276,8 +6286,8 @@ impl PhysicsGroups {
 
     pub(super) fn excludes(&self, a: &str, b: &str) -> bool {
         let w = self.ctx.borrow();
-        let first = read_collision_group_cow(&w, a, w.nodes.class_name(a).unwrap_or("Part"));
-        let second = read_collision_group_cow(&w, b, w.nodes.class_name(b).unwrap_or("Part"));
+        let first = read_collision_group_cow(&w, a, w.nodes.class_name(a).unwrap_or("Part"), &self.table);
+        let second = read_collision_group_cow(&w, b, w.nodes.class_name(b).unwrap_or("Part"), &self.table);
         !self.table.collidable(&first, &second)
     }
 }
@@ -6320,6 +6330,18 @@ fn can_collide_with(
     // An incomplete matrix treats unknown groups as Default (see above).
     Ok(MultiValue::from_vec(vec![Value::Boolean(t.collidable(&g1,&g2))]))
 }
+fn numeric_group_name(table: &GroupTable, number: u8) -> &str {
+    if number == 0 { return "Default"; }
+    table.rows.iter().find(|row| row.id == number)
+        .map_or("Default", |row| row.name.as_str())
+}
+
+pub(super) fn received_group_name(world: &world::World, id: &str, number: u8) -> String {
+    if number == 0 { return "Default".into(); }
+    group_table_in_world(world, id)
+        .map_or_else(|_| "Default".into(), |table| numeric_group_name(&table, number).into())
+}
+
 pub(super) fn group_name_for_id(ctx: &WorldRef, id: &str, number: i64) -> mlua::Result<Option<String>> {
     if number == 0 { return Ok(Some("Default".into())); }
     Ok(group_table(ctx,id)?.rows.into_iter()
