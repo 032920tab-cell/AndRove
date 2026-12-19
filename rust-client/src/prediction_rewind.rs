@@ -453,7 +453,7 @@ pub(super) struct Rewind {
     turns: VecDeque<(u32, Option<super::SurfaceMotion>)>,
     support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
     // Only recently contacted shapes, never an owning reference to the scene.
-    support_shapes: VecDeque<(u32, crate::collision_world::Collider, Option<u64>)>,
+    support_shapes: VecDeque<(u32, crate::collision_world::Collider, u64)>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
     /// Ground height and position of the server's last grounded pose.
@@ -675,7 +675,7 @@ impl Rewind {
         self.support_shapes.retain_mut(|(id,shape,key)| {
             scene.query(shape.center,shape.center,&mut simulator.scratch);
             let mut matches = simulator.scratch.iter().copied().filter(|&i|
-                scene.support_keys.get(i as usize) == key.as_ref() && scene.collider(i)==shape);
+                scene.support_key(i) == *key && scene.collider(i)==shape);
             let Some(new) = matches.next() else { return false; };
             if matches.next().is_some() { return false; }
             remap[count] = (*id,new);
@@ -823,7 +823,7 @@ impl Rewind {
             } else if self.support_shapes.len()==16 {
                 self.support_shapes.pop_front();
             }
-            let key = simulator.surfaces.support_keys.get(id as usize).copied();
+            let key = simulator.surfaces.support_key(id);
             self.support_shapes.push_back((id,*simulator.surfaces.collider(id),key));
         }
         if self.supports.back().and_then(|row| row.1) != simulator.sampled_support {
@@ -2076,7 +2076,7 @@ mod tests {
             let contact = super::super::SupportSample {collider:0,motion:None};
             rewind.supports.push_back((1,Some(contact)));
             rewind.transfers.push_back((2,contact));
-            rewind.support_shapes.push_back((0,*sim.surfaces.collider(0),None));
+            rewind.support_shapes.push_back((0,*sim.surfaces.collider(0),0));
             sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&replacement)));
             rewind.rebind_supports(&mut sim);
             assert_eq!(rewind.supports[0].1,None);

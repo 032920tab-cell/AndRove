@@ -70,6 +70,8 @@ pub(crate) struct Collider {
     pub maximum: Vec3,
     /// A TrussPart: Humanoids climb it.
     pub climbable: bool,
+    // The remaining six bytes fit in the existing aligned collider layout.
+    source: [u8;6],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -686,7 +688,7 @@ impl Collider {
                 minimum[i] += (-y - base).min(top_min);
                 maximum[i] += (-y + base).max(top_max);
             }
-            return Self { kind, center, rotation, half, minimum, maximum, climbable };
+            return Self { kind, center, rotation, half, minimum, maximum, climbable, source:[0;6] };
         }
         // A cylinder projects to its axial segment plus the projected disk.
         let extent: Vec3 = match kind {
@@ -710,6 +712,7 @@ impl Collider {
             minimum: sub(center, extent),
             maximum: std::array::from_fn(|i| center[i] + extent[i]),
             climbable,
+            source: [0;6],
         }
     }
 
@@ -1053,8 +1056,8 @@ pub(crate) struct CollisionWorld {
     pub(crate) water: Option<std::sync::Arc<CollisionWorld>>,
     pub(crate) pools: Vec<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>,
     colliders: Vec<Collider>,
-    /// Received part identity for prediction contacts; absent on local scenes.
-    pub(crate) support_keys: Box<[u64]>,
+    /// Only scenes with a scope above u16 need extra identity storage.
+    support_high: Box<[u16]>,
     cell_keys: Vec<(i32, i32)>,
     packed: Vec<u32>,
     /// Optional per-X boundaries when cheaper than repeated full-grid searches.
@@ -1071,6 +1074,23 @@ pub(crate) struct CollisionWorld {
     large: Vec<u32>,
 }
 
+#[test]
+fn support_keys_fit_existing_collision_layout_and_keep_large_scopes() {
+    assert_eq!(std::mem::size_of::<Collider>(),176);
+    let bounds = Aabb::new([0.;3],[1.;3]).unwrap();
+    let mut scene = CollisionWorld::from_aabbs(&[bounds,bounds]);
+    let small = (1u64<<48)-1;
+    scene.set_support_key(0,small);
+    assert!(scene.support_high.is_empty());
+    assert_eq!(scene.support_key(0),small);
+    assert_eq!(scene.support_key(1),0);
+    scene.set_support_key(1,u64::MAX);
+    assert_eq!(scene.support_key(1),u64::MAX);
+    assert_eq!(scene.support_key(0),small);
+    scene.set_support_key(1,7);
+    assert_eq!(scene.support_key(1),7);
+}
+
 fn cell_of(v: f64) -> i64 {
     (v / CELL).floor().clamp(-f64::from(CELL_LIMIT), f64::from(CELL_LIMIT)) as i64
 }
@@ -1080,6 +1100,24 @@ fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
 }
 
 impl CollisionWorld {
+    pub(crate) fn set_support_key(&mut self, index: u32, key: u64) {
+        let high = (key >> 48) as u16;
+        if high != 0 && self.support_high.is_empty() {
+            self.support_high = vec![0;self.len()].into_boxed_slice();
+        }
+        if !self.support_high.is_empty() { self.support_high[index as usize] = high; }
+        self.colliders[index as usize].source.copy_from_slice(&key.to_le_bytes()[..6]);
+    }
+
+    pub(crate) fn support_key(&self, index: u32) -> u64 {
+        let mut bytes = [0;8];
+        bytes[..6].copy_from_slice(&self.collider(index).source);
+        if let Some(high) = self.support_high.get(index as usize) {
+            bytes[6..].copy_from_slice(&high.to_le_bytes());
+        }
+        u64::from_le_bytes(bytes)
+    }
+
     // Different terrain sources can contribute overlapping runs. Subtract
     // earlier original boxes (not their fragments) from each later one,
     // once at build time, so the swimmer and rewind both see disjoint runs.

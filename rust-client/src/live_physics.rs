@@ -2586,16 +2586,14 @@ impl ColliderMemo {
         // A collision index is local to one build. Keep the compact source
         // key alongside each part, including all pieces of a mesh floor.
         if !self.parts.is_empty() && world.len() != 0 {
-            let mut keys = vec![0;world.len()];
             for (id,part) in &self.parts {
                 if part.floor_index == u32::MAX { continue; }
                 let Some(key) = received_instance_key(id) else { continue };
-                keys[part.floor_index as usize] = key;
+                world.set_support_key(part.floor_index,key);
                 if let Some(mesh) = self.mesh_floors.get(&part.floor_index) {
-                    for i in mesh.extra.clone() { keys[i as usize] = key; }
+                    for i in mesh.extra.clone() { world.set_support_key(i,key); }
                 }
             }
-            world.support_keys = keys.into_boxed_slice();
         }
         world.floor_grids = std::mem::take(&mut self.floor_grids);
         if !self.water_runs.is_empty() || !self.pools.is_empty() {
@@ -6814,7 +6812,7 @@ mod tests {
             assert!(p.simulator.as_ref().unwrap().motion.floor.is_some());
             let sim = p.simulator.as_ref().unwrap();
             let index = sim.motion.floor.unwrap().collider as usize;
-            assert_eq!(sim.surfaces.support_keys[index],received_instance_key("1:7").unwrap());
+            assert_eq!(sim.surfaces.support_key(index as u32),received_instance_key("1:7").unwrap());
             for (seq, speed, spin) in [(11, 6., 0.), (12, -4., 0.), (13, 0., 0.),
                 (14, 0., 2.), (15, 0., 0.), (16, 0., 0.)] {
                 let pos = if seq == 16 { 100. } else { x };
@@ -9062,7 +9060,7 @@ mod tests {
         let mut rewind = Rewind::default();
         let scene = |id:u64| {
             let mut scene = CollisionWorld::from_aabbs(&[floor]);
-            scene.support_keys = vec![id].into_boxed_slice();
+            scene.set_support_key(0,id);
             Arc::new(scene)
         };
         sim.set_surfaces(scene(11));
@@ -9071,7 +9069,7 @@ mod tests {
         })]));
         rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
         rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
-        sim.set_surfaces(scene(12));
+        sim.set_surfaces(scene(11 | (1<<52)));
         rewind.advance(&mut sim,104,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
         assert_eq!(sim.state.center,[0.,0.5,1.]);
         assert_eq!(sim.state.velocity,[0.;3]);
