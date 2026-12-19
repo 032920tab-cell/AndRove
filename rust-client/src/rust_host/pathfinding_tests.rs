@@ -373,6 +373,45 @@ fn routes_around_tall_wall_and_ignores_non_collidable_parts() -> mlua::Result<()
 }
 
 #[test]
+fn thin_step_above_walk_limit_needs_a_jump_between_samples() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(48,1,16),v(0,-.5,0)
+        local function route(jump,dir)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=jump,WaypointSpacing=math.huge
+            })
+            p:ComputeAsync(v(-16*dir,1,0),v(16*dir,1,0))
+            return p
+        end
+        local clear=route(false,1)
+        assert(#clear:GetWaypoints()==2)
+        local curb=Instance.new("Part",workspace)
+        curb.Anchored=true
+        local function set(h)
+            curb.Size=v(.06,h,24)
+            curb.Position=v(.37,h/2,0)
+        end
+        set(1.4)
+        assert(clear:CheckOcclusionAsync(1)==2,"missed raised strip")
+        for _,dir in {-1,1} do
+            assert(route(false,dir).Status==Enum.PathStatus.NoPath,"walked through strip")
+            local jump=route(true,dir)
+            local jumped=false
+            for _,wp in jump:GetWaypoints() do
+                if wp.Action==Enum.PathWaypointAction.Jump then jumped=true end
+            end
+            assert(jumped and jump:CheckOcclusionAsync(1)==-1,"missing jump")
+        end
+        set(.8)
+        assert(clear:CheckOcclusionAsync(1)==-1,"walkable curb")
+        assert(route(false,1).Status==Enum.PathStatus.Success)
+    "#).exec()
+}
+
+#[test]
 fn rotated_bridge_checks_real_faces_instead_of_box_corners() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"

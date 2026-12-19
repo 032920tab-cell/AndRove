@@ -2727,6 +2727,42 @@ fn triangle_support(pts: &[[f64;3];3], mid: [f64;3], delta: [f64;3], band: f64, 
 }
 
 impl NavWorld {
+    // The upper-body cylinder leaves room for steps. A low, narrow wall
+    // can fit in that space and between two foot probes. Check the actual
+    // rotated footprint before trusting a clear pair of samples.
+    fn hidden_step(&self, from: [f64;3], to: [f64;3], samples: usize, params: &AgentParameters) -> bool {
+        if self.solids.len() < 2 { return false; }
+        let delta = [0,1,2].map(|k| (to[k]-from[k])/samples as f64);
+        for i in 0..samples {
+            let mid = [0,1,2].map(|k| from[k]+(i as f64+0.5)*delta[k]);
+            let Some(bucket) = self.bucket_index(mid[0],mid[2]) else { continue };
+            let feet = mid[1]+delta[1].abs()*0.5;
+            for &id in &self.solid_buckets[bucket] {
+                let solid = &self.solids[id as usize];
+                if solid.bounds.high[1] <= feet+params.max_step+1e-5
+                    || solid.bounds.low[1] >= feet+params.height-0.02 { continue; }
+                let ShapeGeometry::AxisAlignedYBox { center, half, rot_xz:r } = &solid.geom
+                    else { continue };
+                let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                for (x,z,h) in [(r[0],r[2],half[0]),(r[1],r[3],half[2])] {
+                    let a = x*(mid[0]-center[0])+z*(mid[2]-center[2]);
+                    let d = x*delta[0]+z*delta[2];
+                    if d == 0. {
+                        if a.abs() > h { hi = -1.; break; }
+                    } else {
+                        let (p,q) = ((-h-a)/d,(h-a)/d);
+                        lo = lo.max(p.min(q));
+                        hi = hi.min(p.max(q));
+                    }
+                }
+                // Steps reaching a probe are resolved by the usual layer
+                // solver, which knows the preceding stair height.
+                if lo > -0.5 && hi < 0.5 && lo < hi { return true; }
+            }
+        }
+        false
+    }
+
     // A point sample on either bank does not prove the space between
     // them is supported. Reject uncovered intervals, leaving actual
     // standing height and slope checks to the ordinary layer probes.
@@ -4290,7 +4326,7 @@ fn check_walk_step(
 
     if dy >= -STEP_CLIMB - 1e-4 {
         if nav.spans_gap(p1,p2,samples,rise+0.35,params.min_surface_up) { return false; }
-        if nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
+        if nav.hidden_step(p1,p2,samples,params) || nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
         // Walk on flat ground, ramps, or steps within the configured rise.
         let mut support = p1[1];
         for i in 1..samples {
@@ -5390,6 +5426,7 @@ fn walk_los_clear(
     let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
     if nav.spans_gap(p1,p2,n,0.25,params.min_surface_up) || nav.crosses_forbidden_floor(p1,p2,n) { return false; }
+    if nav.hidden_step(p1,p2,n,params) { return false; }
     let costly = |a,b,price:f64,fraction:f64| {
         let samples = (fraction * n as f64).ceil().max(1.) as usize;
         nav.floor_crossings(a, b, samples,
