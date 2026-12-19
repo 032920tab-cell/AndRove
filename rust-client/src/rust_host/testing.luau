@@ -21,12 +21,14 @@ local function registry(o)
     end
     return s
 end
-local function options(t,defaults)
+local defaults={TestService={Timeout=10,SimulateSecondsLag=0,AutoRuns=true},Runner={Enabled=true,TimeoutSec=30}}
+local function options(t,suite,state)
     t=t or {}
     assert(type(t)=="table","Expected options")
-    local timeout=t.TimeoutSec or (defaults and defaults.TimeoutSec) or 30
+    local runner=state and state.controls and state.controls.Runner or defaults.Runner
+    local timeout=t.TimeoutSec or (suite and suite.TimeoutSec) or runner.TimeoutSec
     assert(type(timeout)=="number" and timeout>=0 and timeout<=86400,"Invalid timeout")
-    local tags=if defaults then defaults:GetTestTags() else {}
+    local tags=if suite then suite:GetTestTags() else {}
     local l=t.Tags or {}
     assert(type(l)=="table" and #l<=128,"Invalid tags")
     local count=0
@@ -53,7 +55,7 @@ local function register(o,suite,name,fn,opts)
     local owner=if suite then suite.SuiteName else ""
     local key=owner.."\0"..name
     assert(not s.ids[key] and #s.tests<2048,"Duplicate test name or registry full")
-    local timeout,tags=options(opts,suite)
+    local timeout,tags=options(opts,suite,s)
     s.serial+=1
     local entry={fn=fn,tags=tags}
     local fields={TestName=name,SuiteName=owner,TestId=tostring(s.serial),TimeoutSec=timeout}
@@ -94,10 +96,11 @@ function M.RegisterTest(o,name,fn,opts) return register(o,nil,name,fn,opts) end
 function M.RegisterSuite(o,name,opts)
     local s=registry(o)
     validName(name)
-    local timeout,tags=options(opts)
     local existing=s.suites[name]
+    local timeout,tags=options(opts,nil,s)
     if existing then
         if opts and next(opts) then
+            if opts.TimeoutSec==nil then timeout=existing.TimeoutSec end
             local prior=existing:GetTestTags()
             assert(timeout==existing.TimeoutSec and #tags==#prior,"Conflicting suite options")
             for i,v in tags do assert(v==prior[i],"Conflicting suite options") end
@@ -276,7 +279,6 @@ function M.StopTestSession(o)
     s.session=false
     M.Done(o)
 end
-local defaults={TestService={Timeout=10,SimulateSecondsLag=0,AutoRuns=true},Runner={Enabled=true,TimeoutSec=30}}
 local function controls(o,provider)
     local s=internal(o)
     s.controls=s.controls or {}

@@ -1499,6 +1499,27 @@ fn test_runner_results_release_callbacks_after_registry_reset() -> Result<()> {
 }
 
 #[test]
+fn test_runner_timeout_control_applies_to_new_registrations() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local ts = game:GetService("TestService")
+        local function noop() end
+        ts:SetTestControl("Runner","TimeoutSec",2)
+        local suite = ts:RegisterSuite("group",{Tags={"slow"}})
+        assert(suite.TimeoutSec == 2)
+        assert(ts:RegisterTest("plain",noop).TimeoutSec == 2)
+        ts:SetTestControl("Runner","TimeoutSec",0)
+        assert(ts:RegisterSuite("group",{Tags={"slow"}}) == suite)
+        assert(ts:RegisterTest("unlimited",noop).TimeoutSec == 0)
+        assert(suite:RegisterTest("inherited",noop).TimeoutSec == 2)
+        assert(suite:RegisterTest("explicit",noop,{TimeoutSec=1}).TimeoutSec == 1)
+        ts:ResetTestControl("Runner","TimeoutSec")
+        assert(ts:RegisterTest("reset",noop).TimeoutSec == 30)
+        assert(ts:RunTestsAsync().Passed == 5)
+    "#).exec()
+}
+
+#[test]
 fn test_runner_isolates_errors_when_message_conversion_fails() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
