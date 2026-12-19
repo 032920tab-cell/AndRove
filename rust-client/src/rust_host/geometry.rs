@@ -3995,6 +3995,36 @@ pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Res
 }
 
 impl SensorFilter {
+    // Immediately after a center ray the cache is current. Rule out
+    // higher contacts with one conservative query over the whole foot.
+    // Unknown bounds (including terrain) still require individual rays.
+    pub(crate) fn may_have_higher_floor(
+        &self, ctx: &WorldRef, low: [f64;3], high: [f64;3],
+        moving: Option<(&SensorScene<'_>,usize)>,
+    ) -> bool {
+        if self.filter.collision_group != "Default" { return true; }
+        let bounds = WorldAabb { low, high };
+        if let Some((scene,owner)) = moving {
+            if scene.poses.iter().any(|p| p.owner != owner
+                && bounds.overlaps_center_extents(p.pos,[p.radius;3])) {
+                return true;
+            }
+        }
+        let world = ctx.borrow();
+        let windowed = RayCache::select_window(&world,bounds,false);
+        let cache = world.ray_cache.borrow();
+        let mut candidates = cache.candidates(windowed);
+        candidates.any(|row| {
+            if row.flags & PREP_POSE != 0 && !bounds.overlaps_center_extents(row.pos,row.ext) {
+                return false;
+            }
+            if moving.is_some_and(|(scene,_)| scene.displaced.contains(row.id.as_ref())) {
+                return false;
+            }
+            !matches!(&self.filter.exclude, FilterIds::Local(ids) if ids.iter().any(|id| id == row.id.as_ref()))
+        })
+    }
+
     pub(crate) fn exclude_character(&mut self, character: String) {
         self.filter.legacy.push(character);
     }

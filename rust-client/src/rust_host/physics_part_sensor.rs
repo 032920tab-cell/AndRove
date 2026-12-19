@@ -270,6 +270,8 @@ pub(super) fn probe_at(
     };
     let mut ray = geometry::sensor_rays(ctx, root, filter, reach, moving)?;
     let mut cast = |origin, dir, corner| -> mlua::Result<Option<Hit>> {
+        #[cfg(test)]
+        FLOOR_RAYS.with(|n| n.set(n.get()+1));
         Ok(ray(origin, dir, corner)?.map(|hit| {
             let pos = add3(origin, scale3(dir, hit.distance));
             (hit, pos)
@@ -363,6 +365,15 @@ pub(super) fn probe_at(
         }
     } else {
         let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
+        if let Some((hit,point)) = &best {
+            if touching(bottom,&best) { return Ok(best); }
+            if hit.normal == [0.,1.,0.] {
+                let span = world_extents(&rot,scale3(size,0.5));
+                let low = [p[0]-span[0],point[1]+5e-8*bottom.max(1.),p[2]-span[2]];
+                let high = [p[0]+span[0],p[1],p[2]+span[2]];
+                if !filter.may_have_higher_floor(ctx,low,high,moving) { return Ok(best); }
+            }
+        }
         for offset in offsets {
             if touching(bottom,&best) { return Ok(best); }
             check(bottom, offset, &mut best)?;
@@ -384,6 +395,7 @@ thread_local! {
     pub(super) static MESH_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LADDER_RAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FLOOR_RAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
@@ -1072,6 +1084,42 @@ mod checks {
             edge.Position = v(1.8,17.5,1.8)
             assert(s.SensedPart == edge, "horizontal cylinder lost cap edge")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn flat_floor_uses_one_ray_until_a_moving_ledge_enters_the_footprint() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            foot=Instance.new("Part",workspace)
+            foot.Anchored=true
+            foot.Size=Vector3.new(4,2,4)
+            foot.Position=Vector3.new(0,5,0)
+            sensor=Instance.new("ControllerPartSensor",foot)
+            sensor.SearchDistance=6
+            tile=Instance.new("Part",workspace)
+            tile.Size=Vector3.new(.2,1,.2)
+            tile.Position=Vector3.new(80,3.5,0)
+        "#).exec().unwrap();
+        let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+        let (sensor,foot,tile) = (id("sensor"),id("foot"),id("tile"));
+        let mut scene = geometry::SensorScene::default();
+        scene.displaced.insert(&tile);
+        scene.poses.push(geometry::SensorPose {
+            id:&tile, owner:1, member:0, pos:[80.,3.5,0.], rot:IDENTITY_ROT, radius:1.,
+        });
+        let mut cache = None;
+        for x in [80.,1.8,80.] {
+            scene.poses[0].pos[0]=x;
+            FLOOR_RAYS.with(|n| n.set(0));
+            let (hit,_) = probe_at(&ctx,&sensor,"ws",&foot,[0.,5.,0.],IDENTITY_ROT,
+                Some((&scene,0,&mut cache,None))).unwrap().unwrap();
+            if x==80. {
+                assert_eq!(hit.id,"floor");
+                assert_eq!(FLOOR_RAYS.with(|n| n.get()),1);
+            } else {
+                assert_eq!(hit.id,tile);
+            }
+        }
     }
 
     #[test]
