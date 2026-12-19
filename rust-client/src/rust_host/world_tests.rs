@@ -1275,6 +1275,54 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn actor_snapshot_attributes_notify_changed_keys_once_after_merge() -> mlua::Result<()> {
+    let root = fixture();
+    let update = |seq, values: Json| {
+        let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"sequence":seq,"kind":"set","id":"p","fields":{},"attribute_snapshot":{
+                "attributes_known":true,"attributes":values}}
+        ]});
+        root.borrow_mut().apply_delta(&delta,None).unwrap();
+        delta
+    };
+    update(4,json!({"Gone":1,"Score":2,"Stable":true}));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&actor)?;
+    lua.load(r#"
+        part = workspace.Part
+        events = {}
+        all = part.AttributeChanged:Connect(function(name) table.insert(events,name) end)
+        part:GetAttributeChangedSignal("Score"):Connect(function()
+            table.insert(events,"="..part:GetAttribute("Score"))
+        end)
+        part:GetAttributeChangedSignal("Stable"):Connect(function() error("unchanged") end)
+    "#).exec()?;
+    let sync = |rows: &[Json]| -> mlua::Result<()> {
+        super::world::sync_actor_fork_with_lua(&lua,&actor,&root,rows)?;
+        let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        Ok(())
+    };
+    update(5,json!({"Added":true,"Score":3,"Stable":true}));
+    sync(&[])?;
+    sync(&[])?;
+    lua.load(r#"
+        assert(table.concat(events,",")=="Added,Gone,Score,=3",table.concat(events,","))
+        all:Disconnect()
+        events = {}
+    "#).exec()?;
+    update(6,json!({"Score":4,"Stable":true}));
+    sync(&[])?;
+    let delta = update(7,json!({"Score":5,"Stable":true}));
+    sync(delta["actions"].as_array().unwrap())?;
+    sync(&[])?;
+    lua.load("assert(table.concat(events,',')=='=4,=5',table.concat(events,','))").exec()
+}
+
+#[test]
 fn actor_snapshot_destruction_releases_listeners_and_allows_recreation() -> mlua::Result<()> {
     let root = fixture();
     let apply = |seq, action: Json| {

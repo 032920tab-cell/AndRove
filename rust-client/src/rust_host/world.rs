@@ -3764,6 +3764,13 @@ pub fn sync_actor_fork_with_lua(
         let actor = actor_world.borrow();
         let root = root_world.borrow();
         let previous = actor.actor_sync.as_ref().filter(|state| state.root_uid == root.uid);
+        if actor.actor_sync_stamp != Some((root.nodes.epoch(), root.node_order.len(),
+            actor.nodes.epoch(), actor.node_order.len()))
+        {
+            attribute_events = super::attribute_events::prepare_snapshot(
+                lua, actor_world, &actor, &root, &listened,
+            );
+        }
         if previous.is_none_or(|state| state.root_header_epoch != root.nodes.header_epoch()) {
             hierarchy_events = super::hierarchy_events::prepare_snapshot(
                 lua, actor_world, &actor, &root, previous.and_then(|state| state.root_header_mark),
@@ -3927,6 +3934,7 @@ pub fn sync_actor_fork_with_lua(
         }
     }
     if journal.is_empty() {
+        attribute_events.publish(lua, actor_world, 0)?;
         for id in hierarchy_events.publish(lua, actor_world, 0)? {
             cleanup_received_destruction(lua, actor_world, &id);
         }

@@ -1034,7 +1034,7 @@ impl NodeMap {
     }
     /// True when both maps hold the very same record for `id` (one is an
     /// untouched copy of the other's), or neither has it.
-    pub(super) fn same_entry(&self, id: &str, other: &NodeMap) -> bool {
+    pub(in crate::rust_host) fn same_entry(&self, id: &str, other: &NodeMap) -> bool {
         let mine = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
         let theirs = other.records.find(other.hashes.hash_one(id), |entry| entry.id() == id);
         match (mine, theirs) {

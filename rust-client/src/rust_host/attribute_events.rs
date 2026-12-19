@@ -78,6 +78,47 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
     prepare_received(ctx, actions, previous, &Default::default())
 }
 
+/// Compare final snapshot values only for surviving listeners. A single-key
+/// listener must not force materialization of a projected instance's full map.
+pub(super) fn prepare_snapshot(
+    lua: &Lua, ctx: &WorldRef, actor: &world::World, root: &world::World,
+    listened: &std::collections::HashSet<std::sync::Arc<str>>,
+) -> Receipt {
+    let mut changes = Vec::new();
+    for id in listened {
+        if actor.nodes.same_entry(id, &root.nodes) { continue; }
+        let Some(class) = actor.nodes.live_class_name(id) else { continue };
+        if root.nodes.live_class_name(id) != Some(class) { continue; }
+        let all = super::signals::attribute_interest(lua, ctx, id, |key| {
+            let read = |w: &world::World| w.nodes.attribute(id, key)
+                .or_else(|| (w.nodes.attributes_known(id) == Some(true)).then_some(Json::Null));
+            if !equal(read(actor).as_ref(), read(root).as_ref()) {
+                changes.push((id.to_string(), key.to_owned()));
+            }
+        });
+        if all && (actor.nodes.may_have_attributes_or_tags(id) || root.nodes.may_have_attributes_or_tags(id)) {
+            actor.nodes.with_node(id, |before| {
+                root.nodes.with_node(id, |after| {
+                    let names: BTreeSet<_> = before.attributes.keys().chain(after.attributes.keys()).collect();
+                    for name in names {
+                        let old = before.attributes.get(name).or(before.attributes_known.then_some(&Json::Null));
+                        let new = after.attributes.get(name).or(after.attributes_known.then_some(&Json::Null));
+                        if !equal(old, new) {
+                            changes.push((id.to_string(), name.to_string()));
+                        }
+                    }
+                });
+            });
+        }
+    }
+    let mut receipt = Receipt::default();
+    if !changes.is_empty() {
+        changes.sort_unstable();
+        receipt.0.insert(0, changes);
+    }
+    receipt
+}
+
 pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
     hierarchy: &super::hierarchy_events::Receipt) -> Receipt {
     let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
