@@ -2710,6 +2710,47 @@ fn free_store_checks_all_price_and_identity_aliases_before_paging() {
 }
 
 #[test]
+fn partial_free_store_rows_join_only_matching_available_assets() {
+    let mut initial = snapshot();
+    initial["client_api"] = json!({
+        "freeModels":{"data":[
+            {"assetId":1,"creatorName":"Local"},
+            {"Id":2,"Name":"Tree New","Price":0},
+            {"Id":3,"Price":0},{"Id":4,"AssetTypeId":10},
+            {"Id":5,"assetVersionId":8},{"Id":6,"Price":0},
+            {"Id":7,"price":1},{"Id":8,"isForSale":false},
+            {"Id":9,"Price":0},{"Id":10,"name":null}
+        ]},
+        "freeDecals":[{"Id":11,"AssetVersionId":44}],
+        "items":{
+            "1":{"name":"Tree A","assetTypeId":10,"price":0,"creatorName":"Old","assetVersionId":3},
+            "2":{"name":"Old","assetTypeId":10,"creator":{"name":"Artist"}},
+            "3":{"name":"Tree Paid","assetTypeId":10,"price":4},
+            "4":{"name":"Tree Leaf","assetTypeId":13,"price":0},
+            "5":{"asset":{"id":5,"name":"Tree B","assetTypeId":10,"assetVersionId":1},
+                 "creatorStoreProduct":{"purchasePrice":{"quantity":{"significand":0}}}},
+            "6":{"id":99,"name":"Tree Bad","assetTypeId":10},
+            "7":{"name":"Tree Paid","assetTypeId":10,"price":0},
+            "8":{"name":"Tree Off","assetTypeId":10,"price":0},
+            "9":{"name":"Tree Unknown"},
+            "10":{"name":"Tree Masked","assetTypeId":10,"price":0},
+            "11":{"Name":"Tree Decal","AssetTypeId":13,"Price":0}
+        }
+    });
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local ins=game:GetService("InsertService")
+        local rows=ins:GetFreeModelsAsync("tree",0)[1].Results
+        assert(#rows==3,tostring(#rows))
+        assert(rows[1].AssetId==1 and rows[1].CreatorName=="Local" and rows[1].AssetVersionId==3)
+        assert(rows[2].Name=="Tree New" and rows[2].CreatorName=="Artist")
+        assert(rows[3].Name=="Tree B" and rows[3].AssetVersionId==8)
+        local decals=ins:GetFreeDecalsAsync("Tree",0)[1].Results
+        assert(#decals==1 and decals[1].AssetId==11 and decals[1].AssetVersionId==44)
+    "#);
+}
+
+#[test]
 fn store_references_resolve_local_assets_without_assuming_type_or_price() {
     let mut data = snapshot();
     data["client_api"] = json!({
