@@ -1318,6 +1318,35 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_terrain_mesh_lands_on_faces_but_not_the_gap() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        for rise in [0.,4.] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":100.}},
+                {"id":"land","class_name":"Terrain","parent":"ws","properties":{"CanCollide":true,
+                    "CollisionGroupId":0,"CollisionGeometry":{"kind":"triangle_mesh","material":1536,
+                        "vertices":[[-8,-rise,-12],[8,rise,-12],[8,rise,-4],[-8,-rise,-4],
+                            [-8,0,4],[8,0,4],[8,0,12],[-8,0,12]],
+                        "triangles":[[0,2,1],[0,3,2],[4,6,5],[4,7,6]]}}},
+                {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8}}
+            ]));
+            let view=store.view();
+            let scene=Scene::build(&view,&parents);
+            let drop_at=|z| {
+                let mut loads=scene.loads(&view,"box",[2.;3]).unwrap();
+                let frame=PartFrame {id:1,position:[0.,2.,z],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[0.;3],angular:[0.;3]};
+                step_in_scene(&scene,&view,"box","ws",&frame,[2.;3],0.25,100.,&mut loads,&mut Vec::new(),false,0.).unwrap()
+            };
+            let (bank,hole,flat)=(drop_at(-8.),drop_at(0.),drop_at(8.));
+            assert!(hole.position[1]<0.,"{hole:?}");
+            assert!((flat.position[1]-1.).abs()<0.1,"{flat:?}");
+            assert!(bank.position[1]>0. && (rise==0. || bank.linear[0]<0.),"{bank:?}");
+        }
+    }
+
+    #[test]
     fn owned_dry_voxels_preserve_holes_and_surface_friction() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
         let store=created(json!([
@@ -1331,7 +1360,7 @@ mod scene_cache_tests {
         ]));
         let view=store.view();
         let scene=Scene::build(&view,&parents);
-        assert!(scene.pool.is_none());
+        assert!(scene.pools.is_empty());
         let slide=|z| {
             let mut loads=scene.loads(&view,"box",[2.;3]).unwrap();
             assert!(loads.water.is_none());
@@ -1389,11 +1418,42 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_water_unions_overlapping_grids_and_keeps_banks_per_workspace() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        let grid=|id,root,x|json!({"id":id,"class_name":"Terrain","parent":root,
+            "properties":{"CanCollide":true,"CollisionGroupId":0,"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[x,0,0],"cell_size":[2,8,8],"dimensions":[1,1,2],
+                "occupancy":[true,true],"materials":[2048,896]}}});
+        let part=|id,root|json!({"id":id,"class_name":"Part","parent":root,
+            "received_creation_complete":true,"properties":{"Shape":1,"Size":{"$vector3":[4,2,2]},"Mass":16}});
+        for (x,y) in [(-2,-1),(-1,-2)] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"other","class_name":"Workspace","properties":{"Gravity":120.}},
+                grid("a","ws",x),grid("b","ws",y),grid("c","other",20),
+                part("one","ws"),part("two","other")
+            ]));
+            let view=store.view();
+            let scene=Scene::build(&view,&parents);
+            let sample=|id,x|scene.loads(&view,id,[4.,2.,2.]).unwrap().pool.unwrap()
+                .owned(&Default::default(),1,[x,4.,4.],&rove_client_core::physics::IDENTITY_ROTATION,
+                    [4.,2.,2.],None,None).unwrap_or_default();
+            let wet=sample("one",0.);
+            assert!((wet.fraction-0.75).abs()<1e-8 && (wet.center[0]+0.5).abs()<1e-8,"{wet:?}");
+            assert_eq!(sample("two",0.).fraction,0.);
+            assert!((sample("two",21.).fraction-0.5).abs()<1e-8);
+            let surfaces=scene.geometry_in(&view,"one","ws",[4.,2.,2.],([-6.;3],[24.;3]),&[]).unwrap();
+            assert_eq!(surfaces.len(),2);
+        }
+    }
+
+    #[test]
     fn owned_water_combines_sloping_snapshot_and_streamed_tiles() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
-        for (streamed,fraction) in [(false,0.5),(true,0.875)] {
+        for (streamed,voxel,fraction) in [(false,false,0.5),(true,false,0.875),
+            (false,true,0.875),(true,true,0.875)] {
             // The shell fills y <= x+4; the tile adds the dry portion of x < 0.
-            let store=created(json!([
+            let mut nodes=json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
                 {"id":"1:2","class_name":"Terrain","parent":"ws","properties":{
                     "CollisionGeometry":{"kind":"triangle_mesh","material":2048,
@@ -1401,7 +1461,13 @@ mod scene_cache_tests {
                         "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}},
                 {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8.*fraction,"NetworkOwnerV3":9}}
-            ]));
+            ]);
+            if voxel {
+                nodes.as_array_mut().unwrap().push(json!({"id":"1:3","class_name":"Terrain","parent":"ws",
+                    "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-4,0,0],
+                        "cell_size":[4,8,8],"dimensions":[1,1,1],"occupancy":[true],"materials":[2048]}}}));
+            }
+            let store=created(nodes);
             let view=store.view();
             let mut owner=OwnedPartPoses::default();
             if streamed { owner.receive_water(&water_packet(&[1,255,0,0,0,129,7,0])); }
@@ -1412,8 +1478,8 @@ mod scene_cache_tests {
             let out=owner.advance(&view,&parents,9,true,1./240.);
             let p=&out.parts[0];
             assert!(p.linear[1].abs()<1e-6,"streamed={streamed} {p:?}");
-            assert!(if streamed {p.angular[2]<0.} else {p.angular[2]>0.},"{p:?}");
-            let (_,pool)=owner.simulation.scene.pool.as_ref().unwrap();
+            assert!(if streamed || voxel {p.angular[2]<0.} else {p.angular[2]>0.},"{p:?}");
+            let pool=&owner.simulation.scene.pools["ws"];
             for shape in [3,4] {
                 let pos=[2.,2.,4.];
                 let wet=pool.owned(&Default::default(),shape,pos,&[1.,0.,0.,0.,1.,0.,0.,0.,1.],

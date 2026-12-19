@@ -2632,7 +2632,7 @@ impl FixedGeometry {
 
     // Build once for repeated controller sweeps, only when the scene can
     // retain both the mesh and its index. Never evict geometry for an index.
-    pub(in crate::rust_host) fn index_triangles(&mut self, budget: usize) {
+    pub(crate) fn index_triangles(&mut self, budget: usize) {
         if !matches!(self.0.geometry, Geometry::Mesh(_)) { return; }
         let extra = std::mem::size_of::<PieceIndex>()
             + self.0.piece_count() * std::mem::size_of::<(f64,f64,FaceSpan)>();
@@ -3094,7 +3094,7 @@ impl FixedGeometry {
             .map(|hit| (hit.distance,hit.point,hit.normal)))
     }
 
-    pub(in crate::rust_host) fn translated_bounds(&self, shift: V3) -> (V3,V3) {
+    pub(crate) fn translated_bounds(&self, shift: V3) -> (V3,V3) {
         let b = self.0.bounds;
         (add3(b.low,shift),add3(b.high,shift))
     }

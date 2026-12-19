@@ -5,6 +5,7 @@ mod sphere;
 mod box_cut;
 mod tilted;
 mod large;
+mod union;
 
 // Reuse the same cell intersections for terrain painting and displacement.
 // Brush centers are relative to the voxel's lower corner.
@@ -151,15 +152,34 @@ use super::snapshot::Snapshot;
 
 type Tank = ([f64; 3], [f64; 3]);
 
+#[derive(Default,Debug)]
+pub(crate) struct OwnedPool {
+    shell: Option<PoolMesh>,
+    grids: Vec<PoolGrid>,
+}
+
 #[derive(Debug)]
-pub(crate) enum OwnedPool {
-    Shell(PoolMesh),
-    Grid { low:Vector, high:Vector, axis:usize, span:f64, runs:Box<[Tank]> },
+struct PoolGrid {
+    low:Vector, high:Vector, axis:usize, span:f64, runs:Box<[Tank]>,
+}
+
+impl PoolGrid {
+    fn overlaps(&self,lo:Vector,hi:Vector)->bool {
+        (0..3).all(|i|lo[i]<self.high[i] && hi[i]>self.low[i])
+    }
+
+    fn nearby(&self,lo:Vector,hi:Vector)->impl Iterator<Item=Tank> + '_ {
+        let k=self.axis;
+        let start=self.runs.partition_point(|(a,_)|a[k]+self.span<lo[k]);
+        let end=self.runs.partition_point(|(a,_)|a[k]<hi[k]);
+        self.runs[start..end].iter().copied().filter(move |(a,b)|
+            (0..3).all(|i|lo[i]<b[i] && hi[i]>a[i]))
+    }
 }
 
 impl OwnedPool {
-    pub(crate) fn grid(mut runs:Vec<Tank>) -> Option<Self> {
-        let (mut low,mut high)=*runs.first()?;
+    pub(crate) fn add_grid(&mut self,mut runs:Vec<Tank>) {
+        let Some(&(mut low,mut high))=runs.first() else {return;};
         let mut longest=[0_f64;3];
         for &(a,b) in &runs {
             for i in 0..3 {
@@ -171,37 +191,44 @@ impl OwnedPool {
         // Pick the dimension where the largest merged run covers the
         // smallest fraction of the map. No second per-run index.
         let selectivity=|i:usize|(high[i]-low[i])/longest[i];
-        let axis=(0..3).max_by(|&a,&b| selectivity(a).total_cmp(&selectivity(b)))?;
+        let axis=(0..3).max_by(|&a,&b| selectivity(a).total_cmp(&selectivity(b))).unwrap();
         runs.sort_unstable_by(|a,b|a.0[axis].total_cmp(&b.0[axis]));
-        Some(Self::Grid {low,high,axis,span:longest[axis],runs:runs.into_boxed_slice()})
+        self.grids.push(PoolGrid {low,high,axis,span:longest[axis],runs:runs.into_boxed_slice()});
     }
 
     pub(crate) fn overlaps(&self, lo:Vector, hi:Vector) -> bool {
-        match self {
-            Self::Shell(shell)=>shell.overlaps(lo,hi),
-            Self::Grid {low,high,..}=>(0..3).all(|i|lo[i]<high[i] && hi[i]>low[i]),
-        }
+        self.shell.as_ref().is_some_and(|s|s.overlaps(lo,hi))
+            || self.grids.iter().any(|g|g.overlaps(lo,hi))
     }
 
     pub(crate) fn owned(&self,grid:&crate::save_game::terrain::Liquid,shape:u8,
         center:Vector,rotation:&[f64;9],size:Vector,mesh:Option<&FixedGeometry>,
         omega:Option<Vector>) -> Option<Immersion> {
-        let (runs,k,span)=match self {
-            Self::Shell(shell)=>return shell.owned(grid,shape,center,rotation,size,mesh,omega),
-            Self::Grid {runs,axis,span,..}=>(runs,*axis,*span),
-        };
+        if self.grids.is_empty() {
+            return self.shell.as_ref()?.owned(grid,shape,center,rotation,size,mesh,omega);
+        }
         let half=crate::rust_host::geometry::collision_half(scale3(size,0.5),shape.into());
         let axes=axes_rot(rotation);
         let ext=std::array::from_fn(|i|(0..3).map(|j|axes[j][i].abs()*half[j]).sum());
         let (lo,hi)=(sub3(center,ext),add3(center,ext));
-        if !self.overlaps(lo,hi) {return None;}
+        let shell=self.shell.as_ref().filter(|s|s.overlaps(lo,hi));
+        let mut regions=self.grids.iter().filter(|g|g.overlaps(lo,hi))
+            .map(|g|g.nearby(lo,hi).peekable()).filter_map(|mut it|{it.peek()?;Some(it)});
+        let Some(mut nearby)=regions.next() else {
+            return shell?.owned(grid,shape,center,rotation,size,mesh,omega);
+        };
         let intersects=|(a,b):&Tank|(0..3).all(|i|lo[i]<b[i] && hi[i]>a[i]);
-        let start=runs.partition_point(|(a,_)|a[k]+span<lo[k]);
-        let end=runs.partition_point(|(a,_)|a[k]<hi[k]);
-        let mut nearby=runs[start..end].iter().filter(|run|intersects(run));
-        let &first=nearby.next()?;
-        let mut slabs=Vec::new();
-        let mut snapshot=Some(first);
+        // Keep the single-region path allocation free. Across regions
+        // subtract overlaps before integration, including streamed tiles.
+        let mut slabs:Option<Vec<box_cut::Slab>>=None;
+        let mut union=|extra:Vec<box_cut::Slab>|->Option<()> {
+            let old=slabs.take().unwrap_or_else(||nearby.by_ref().map(|(a,b)|(a,b,1.)).collect());
+            slabs=Some(box_cut::replace_slabs(old,extra.clone(),extra)?);
+            Some(())
+        };
+        for region in regions {
+            union(region.map(|(a,b)|(a,b,1.)).collect())?;
+        }
         if grid.may_overlap(lo,hi) {
             let (start,end)=aabb_cell_bounds(lo,hi)?;
             let mut streamed=Vec::new();
@@ -212,19 +239,29 @@ impl OwnedPool {
             if !streamed.is_empty() {
                 // Union, not replacement: streamed liquid adds to map
                 // water. Subtract its footprint before adding it once.
-                let old=std::iter::once(&first).chain(nearby.by_ref()).map(|&(a,b)|(a,b,1.)).collect();
-                slabs=box_cut::replace_slabs(old,streamed.clone(),streamed)?;
-                snapshot=None;
+                union(streamed)?;
             }
         }
-        let visit=|add:&mut dyn FnMut(Vector,Vector,f64)| {
-            if let Some((a,b))=snapshot {
-                add(a,b,1.);
-                for &(a,b) in nearby { add(a,b,1.); }
-            } else {
-                for (a,b,sign) in slabs { add(a,b,sign); }
+        if let Some(shell)=shell {
+            let slabs=slabs.unwrap_or_else(||nearby.by_ref().map(|(a,b)|(a,b,1.)).collect());
+            if let Some(wet)=shell.owned_with_slabs(&Default::default(),shape,center,rotation,size,mesh,omega,&slabs) {
+                return Some(wet);
             }
-        };
+            return Self::integrate(shape,center,axes,half,mesh,omega,|add|{
+                for (a,b,sign) in slabs { add(a,b,sign); }
+            });
+        }
+        Self::integrate(shape,center,axes,half,mesh,omega,|add|{
+            if let Some(slabs)=slabs {
+                for (a,b,sign) in slabs { add(a,b,sign); }
+            } else {
+                for (a,b) in nearby {add(a,b,1.);}
+            }
+        })
+    }
+
+    fn integrate(shape:u8,center:Vector,axes:[Vector;3],half:Vector,mesh:Option<&FixedGeometry>,
+        omega:Option<Vector>,visit:impl FnOnce(&mut dyn FnMut(Vector,Vector,f64))) -> Option<Immersion> {
         if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
             let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
             return box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),omega,visit);
@@ -476,6 +513,12 @@ impl PoolMesh {
     pub(crate) fn owned(&self, grid:&crate::save_game::terrain::Liquid, shape:u8,
         center:Vector, rotation:&[f64;9], size:Vector, mesh:Option<&FixedGeometry>,
         omega:Option<Vector>) -> Option<Immersion> {
+        self.owned_with_slabs(grid,shape,center,rotation,size,mesh,omega,&[])
+    }
+
+    fn owned_with_slabs(&self,grid:&crate::save_game::terrain::Liquid,shape:u8,
+        center:Vector,rotation:&[f64;9],size:Vector,mesh:Option<&FixedGeometry>,
+        omega:Option<Vector>,slabs:&[box_cut::Slab])->Option<Immersion> {
         let half=crate::rust_host::geometry::collision_half(scale3(size,0.5),shape.into());
         let axes=axes_rot(rotation);
         let ext=match shape {
@@ -486,30 +529,22 @@ impl PoolMesh {
         };
         let (lo,hi)=(sub3(center,ext),add3(center,ext));
         if !self.overlaps(lo,hi) { return None; }
-        let mut cuts=Columns::default();
-        let mut streamed=false;
+        let mut tiles=Vec::new();
+        let mut add=|lower:Vector,upper:Vector| {
+            if (0..3).all(|i|lower[i]<hi[i] && upper[i]>lo[i]) {
+                tiles.push((lower,upper,1.));
+            }
+        };
+        for &(a,b,_) in slabs {add(a,b);}
         if grid.may_overlap(lo,hi) {
             let (first,last)=aabb_cell_bounds(lo,hi)?;
             if !grid.visit(first,last,512,|a,b,h| {
-                let (lower,upper)=slab(a,b,h);
-                let start=std::array::from_fn(|i|lo[i].max(lower[i]));
-                let end=std::array::from_fn(|i|hi[i].min(upper[i]));
-                if (0..3).any(|i|start[i]>=end[i]) {return;}
-                streamed=true;
-                // Add only the dry portion of each disjoint streamed slab.
-                let shared=self.columns::<true>(start,end);
-                let span=sub3(end,start);
-                let volume=span.into_iter().product::<f64>();
-                let extra=volume-shared.volume;
-                cuts.volume+=extra;
-                cuts.moment=add3(cuts.moment,add3(scale3(sub3(start,lo),extra),
-                    sub3(scale3(span,volume*0.5),shared.moment)));
-                if end[1]<hi[1] && start[1]==lo[1] { cuts.area+=span[0]*span[2]; }
-                if start[1]==lo[1] { cuts.area-=shared.area; }
+                let (a,b)=slab(a,b,h);
+                add(a,b);
             }) {return None;}
         }
-        if !streamed {
-            let boundary=self.boundary(center,lo,hi);
+        let boundary=self.boundary(center,lo,hi);
+        if tiles.is_empty() || matches!(boundary,Boundary::Uniform(true)) {
             if let Boundary::Uniform(full)=boundary {
                 return Some(if full {
                     crate::rust_host::frame_phases::local_physics::owned_shore_cut(
@@ -524,25 +559,58 @@ impl PoolMesh {
                 return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
                     shape,rotation,half,center,normal,height,omega));
             }
+        }
+        // Preserve the shape solver's face budget for the actual contact
+        // region, even when the snapshot contains many distant islands.
+        let local=if matches!(boundary,Boundary::Multiple) && self.faces.len()>128 {
+            self.local_shore(center,ext)
+        } else {None};
+        let shore=local.as_ref().unwrap_or(self);
+        let mut cuts=Columns::default();
+        let mut combined=None;
+        if !tiles.is_empty() {
+            box_cut::merge_slabs(&mut tiles,1);
+            match boundary {
+                Boundary::Uniform(false)=>return OwnedPool::integrate(shape,center,axes,half,mesh,omega,
+                    |add|for &(a,b,s) in &tiles { add(a,b,s); }),
+                Boundary::Plane(n,d)=>combined=Self::with_tiles(center,ext,n,d,&tiles),
+                Boundary::Multiple=>combined=shore.corner_tiles(center,ext,&tiles),
+                Boundary::Uniform(true)=>unreachable!(),
+            }
+        }
+        if let Some(pool)=combined.as_ref().or_else(||tiles.is_empty().then_some(shore)) {
             if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
                 let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
-                if let Some(wet)=box_cut::mesh_shell(center,faces.iter().map(|t|t.map(rotate)),self,omega) {
+                if let Some(wet)=box_cut::mesh_shell(center,faces.iter().map(|t|t.map(rotate)),pool,omega) {
                     return Some(wet);
                 }
             } else if mesh.is_none() {
                 if shape==0 {
-                    if let Some(wet)=sphere::shell(self,center,half[0],omega) { return Some(wet); }
+                    if let Some(wet)=sphere::shell(pool,center,half[0],omega) { return Some(wet); }
                 }
                 if shape==2 {
-                    if let Some(wet)=tilted::shell(self,center,axes[0],half[0],half[1],omega) { return Some(wet); }
+                    if let Some(wet)=tilted::shell(pool,center,axes[0],half[0],half[1],omega) { return Some(wet); }
                 }
                 let body=box_cut::Bounds {shape,center,axes,half};
-                if let Some(wet)=body.in_shell(self,omega) { return Some(wet); }
+                if let Some(wet)=body.in_shell(pool,omega) { return Some(wet); }
             }
         }
-        // Multiple intersecting boundaries use the same box integral as
-        // local shell sampling. Fully immersed primitives retain their
+        // Over-budget boundaries use the same box integral as local
+        // shell sampling. Fully immersed primitives retain their
         // own center of mass and inertia, including tilted wedges.
+        for (lower,upper,_) in tiles {
+            let start=std::array::from_fn(|i|lo[i].max(lower[i]));
+            let end=std::array::from_fn(|i|hi[i].min(upper[i]));
+            let shared=self.columns::<true>(start,end);
+            let span=sub3(end,start);
+            let volume=span.into_iter().product::<f64>();
+            let extra=volume-shared.volume;
+            cuts.volume+=extra;
+            cuts.moment=add3(cuts.moment,add3(scale3(sub3(start,lo),extra),
+                sub3(scale3(span,volume*0.5),shared.moment)));
+            if end[1]<hi[1] && start[1]==lo[1] { cuts.area+=span[0]*span[2]; }
+            if start[1]==lo[1] { cuts.area-=shared.area; }
+        }
         let base=self.columns::<true>(lo,hi);
         if base.volume<=0. {return None;}
         let total=8.*ext.into_iter().product::<f64>();

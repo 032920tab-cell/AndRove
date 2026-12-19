@@ -296,6 +296,7 @@ pub(super) fn controller_contacts(
     controller_contacts: &mut Vec<ControllerContact>,
 ) {
     let mut record = |surface: &Arc<str>, floor: bool| {
+        if ignore.suppresses_touch(&rider.root_id,surface) {return false;}
         let before = contacts.len();
         insert_ordered_pair(contacts, &rider.root_id, surface);
         if contacts.len() != before {

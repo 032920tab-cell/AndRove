@@ -39,7 +39,7 @@ impl Cone {
 }
 
 impl Bounds {
-    const BOX_FACES: [[usize; 4]; 6] = [
+    pub(super) const BOX_FACES: [[usize; 4]; 6] = [
         [0, 1, 5, 4],
         [2, 6, 7, 3],
         [0, 2, 3, 1],

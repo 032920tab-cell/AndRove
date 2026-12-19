@@ -700,6 +700,34 @@ fn terrain_only_listener_tracks_live_character_without_limb_listeners() {
 }
 
 #[test]
+fn terrain_contacts_reuse_unchanged_meshes_across_edits() {
+    let surface=|y|json!({"kind":"triangle_mesh","material":896,
+        "vertices":[[-4,y,-4],[-4,y,4],[4,y,4],[4,y,-4]],
+        "triangles":[[0,1,2],[0,2,3]]});
+    let (lua,ctx,_sched)=setup_with(true,["west","east"].map(|id|json!({
+        "id":id,"class_name":"Terrain","name":id,"parent":"ws",
+        "properties":{"CanTouch":true,"CollisionGeometry":surface(2)}
+    })).into());
+    let get=|id:&str|terrain_surface(&lua,&ctx,id).unwrap();
+    let west=get("west");
+    let east=get("east");
+    assert!(Rc::ptr_eq(&west,&get("west")));
+    world::set_engine_property(&ctx,"east","CollisionGeometry",surface(20),None).unwrap();
+    assert!(Rc::ptr_eq(&west,&get("west")));
+    let moved=get("east");
+    assert!(!Rc::ptr_eq(&east,&moved));
+    assert_eq!(moved.translated_bounds([0.;3]).0[1],20.);
+    let mut water=surface(2);
+    water["material"]=json!(2048);
+    world::set_engine_property(&ctx,"east","CollisionGeometry",water,None).unwrap();
+    assert!(terrain_surface(&lua,&ctx,"east").is_none());
+    assert_eq!(lua.app_data_ref::<TouchTerrain>().unwrap().bytes,west.bytes());
+    world::set_engine_property(&ctx,"east","CollisionGeometry",surface(2),None).unwrap();
+    assert_eq!(get("east").translated_bounds([0.;3]).0[1],2.);
+    assert!(Rc::ptr_eq(&west,&get("west")));
+}
+
+#[test]
 fn character_mesh_terrain_contacts_track_seams_gaps_and_replacements() {
     let platform = |material| json!({
         "kind":"triangle_mesh","material":material,

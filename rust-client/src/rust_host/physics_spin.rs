@@ -1442,7 +1442,7 @@ pub(crate) fn owned_box_flight(
     // Match the midpoint angular velocity used by the swept sensor path.
     let kick = mul_mat_vec(&frame.rotation, local_angular_accel);
     let mid = add3(frame.angular, scale3(kick, 0.5 * dt));
-    let hull=|index:usize|loads.hulls.binary_search_by_key(&index,|p|p.0).ok().map(|k|&loads.hulls[k].1);
+    let hull=|index:usize|loads.hulls.binary_search_by_key(&index,|p|p.0).ok().map(|k|loads.hulls[k].1.as_ref());
     let obstacle = |index: usize| {
         let b = surfaces[index].bounds;
         Solid { position: b.center, rotation: b.rotation, size: scale3(b.half_size, 2.),
@@ -2272,7 +2272,7 @@ fn roller_spans_unequal_contact_strips_in_one_mesh() {
         // with one segment around that centroid loses the right support.
         let mesh = geometry::FixedGeometry::from_hulls(vec![strip(-5.,-2.),strip(2.,2.5)]);
         let loads = crate::owned_part_dynamics::Loads {
-            primitive:Some(2),hulls:vec![(0,mesh)],..Default::default()
+            primitive:Some(2),hulls:vec![(0,mesh.into())],..Default::default()
         };
         for falling in [false,true] {
             let mut frame = crate::owned_part_poses::PartFrame {
