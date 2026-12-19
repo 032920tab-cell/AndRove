@@ -116,6 +116,35 @@ fn actor_model_pivots_merge_as_atomic_batches_with_matching_revision_fences() {
 }
 
 #[test]
+fn queued_move_to_rechecks_obstacle_lift_without_rejecting_unrelated_motion() {
+    for (start, end, stale) in [(30, 10, true), (10, 30, true), (30, 40, false), (10, 10, false)] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        lua.load(format!(r#"
+            local m=workspace.Mover
+            m.PrimaryPart=m.A
+            m.A.Size=Vector3.new(2,2,2)
+            obstacle=Instance.new("Part",workspace)
+            obstacle.Anchored=true
+            obstacle.Size=Vector3.new(2,2,2)
+            obstacle.CFrame=CFrame.new({start},0,0)
+        "#)).exec().unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.load("workspace.Mover:MoveTo(Vector3.new(10,0,0))").exec().unwrap();
+        lua.load(format!("obstacle.CFrame=CFrame.new({end},0,0)")).exec().unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.conflicts.len(), usize::from(stale), "{start} -> {end}");
+        let x = if stale { -2 } else { 10 };
+        let y = if !stale && end == 10 { 2 } else { 0 };
+        lua.load(format!(r#"
+            local m=workspace.Mover
+            assert((m.A.Position-Vector3.new({x},{y},0)).Magnitude<.01,tostring(m.A.Position))
+            assert((m.B.Position-m.A.Position)==Vector3.new(4,0,0))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn queued_model_moves_reject_newer_engine_poses_without_revision_changes() {
     for command in [
         "workspace.Mover:PivotTo(CFrame.new(10,0,0))",

@@ -679,6 +679,23 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
         return Ok(MultiValue::new());
     }
     let ids = descendants(ctx, id)?;
+    let Some(root) = move_root(ctx, id, &ids)? else {
+        return Ok(MultiValue::new());
+    };
+    let mut next = records(ctx, &ids, false)?;
+    let digest = actor_pose_digest(ctx, &next);
+    place(ctx, id, &ids, &root, position, &mut next)?;
+    // Prepare before committing any pose, including queue capacity validation.
+    let intent = prepare_character_pivot(lua, ctx, id, &next)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), false, id, false, digest, Some(position))?;
+    if let Some(intent) = intent {
+        queue_intent(lua, ctx, intent)?;
+    }
+    world::pose_events(lua, ctx, changes)?;
+    Ok(MultiValue::new())
+}
+
+pub(super) fn move_root(ctx: &WorldRef, id: &str, ids: &[String]) -> mlua::Result<Option<String>> {
     let primary = primary(ctx, id)?;
     if primary.as_ref().is_some_and(|part| !ids.contains(part)) {
         return Err(err("MoveTo requires PrimaryPart inside the model"));
@@ -693,39 +710,33 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
                 .find(|part| world::is_a(ctx, part, "BasePart"))
                 .cloned()
         });
-    let Some(root) = root else {
-        return Ok(MultiValue::new());
-    };
+    Ok(root)
+}
+
+pub(super) fn place(
+    ctx: &WorldRef, id: &str, ids: &[String], root: &str, position: [f64; 3], next: &mut [Record],
+) -> mlua::Result<()> {
     // MoveTo targets the part origin, not its PivotOffset, and resets the root
     // orientation. Every other part keeps its transform relative to that root.
     let target = Frame {
         p: position,
         ..Frame::identity()
     };
-    let source = frame(ctx, &root, "CFrame")?;
+    let source = frame(ctx, root, "CFrame")?;
     let relocate = target.move_from(source)?;
-    let mut next = records(ctx, &ids, false)?;
-    let digest = actor_pose_digest(ctx, &next);
-    for record in &mut next {
+    for record in next.iter_mut() {
         record.frame = if record.id == root {
             target
         } else {
             relocate(record.frame)?
         };
     }
-    let height = lift(ctx, id, &ids, &next)?;
-    for record in &mut next {
+    let height = lift(ctx, id, ids, next)?;
+    for record in next {
         record.frame.p[1] += height;
         record.frame = Frame::from_cf(&record.frame.value())?;
     }
-    // Prepare before committing any pose, including queue capacity validation.
-    let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_model_pose(ctx, writes(&next), false, id, false, digest)?;
-    if let Some(intent) = intent {
-        queue_intent(lua, ctx, intent)?;
-    }
-    world::pose_events(lua, ctx, changes)?;
-    Ok(MultiValue::new())
+    Ok(())
 }
 
 #[test]

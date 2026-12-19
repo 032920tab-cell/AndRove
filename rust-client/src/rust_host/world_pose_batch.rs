@@ -97,8 +97,9 @@ pub(crate) fn apply_model_pose(
     root: &str,
     legacy: bool,
     digest: Option<String>,
+    destination: Option<[f64; 3]>,
 ) -> mlua::Result<Vec<(String, String)>> {
-    commit_pose(ctx, &mut writes, cframe_only, None, digest.map(|d| (root, legacy, d)))
+    commit_pose(ctx, &mut writes, cframe_only, None, digest.map(|d| (root, legacy, d, destination)))
 }
 
 fn commit_pose(
@@ -106,7 +107,7 @@ fn commit_pose(
     writes: &mut [PoseWrite],
     cframe_only: bool,
     command: Option<Json>,
-    model_move: Option<(&str, bool, String)>,
+    model_move: Option<(&str, bool, String, Option<[f64; 3]>)>,
 ) -> mlua::Result<Vec<(String, String)>> {
     let error = |s: &str| mlua::Error::RuntimeError(s.into());
     // Roblox takes a NaN or infinite CFrame write without error (the object
@@ -306,7 +307,10 @@ fn commit_pose(
     if actor && (!writes.is_empty() || command.is_some()) {
         rows.push(command.unwrap_or_else(|| {
             let mut row = json!({"kind":"pose_batch","writes":actor_writes,"cframe_only":cframe_only});
-            if let Some((root, legacy, digest)) = model_move {
+            if let Some((root, legacy, digest, destination)) = model_move {
+                if let Some(position) = destination {
+                    row["move_to"] = json!(position);
+                }
                 row["pose_digest"] = Json::String(digest);
                 row["move_root"] = json!(root);
                 row["legacy"] = json!(legacy);

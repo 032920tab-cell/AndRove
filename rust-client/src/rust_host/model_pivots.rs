@@ -754,10 +754,24 @@ fn actor_pose_digest(ctx: &WorldRef, records: &[Record]) -> Option<String> {
 
 pub(crate) fn move_members_match(
     ctx: &WorldRef, root: &str, legacy: bool, writes: &[world::PoseWrite], digest: &str,
+    destination: Option<&Json>,
 ) -> bool {
     let Ok(ids) = descendants(ctx, root) else { return false };
-    let Ok(current) = records(ctx, &ids, legacy) else { return false };
+    let Ok(mut current) = records(ctx, &ids, legacy) else { return false };
     if current.len() != writes.len() || pose_digest(&current) != digest { return false; }
+    if let Some(destination) = destination {
+        // MoveTo also depends on obstacles outside the model. Recompute
+        // placement without publishing any fields or movement intents.
+        let Ok(position) = serde_json::from_value::<[f64; 3]>(destination.clone()) else { return false };
+        let Ok(Some(anchor)) = move_to::move_root(ctx, root, &ids) else { return false };
+        if move_to::place(ctx, root, &ids, &anchor, position, &mut current).is_err() {
+            return false;
+        }
+        return current.iter().zip(writes).all(|(record, write)| {
+            let key = if record.kind == Kind::Model { "WorldPivot" } else { "CFrame" };
+            record.id == write.id && write.fields.get(key) == Some(&record.frame.json())
+        });
+    }
     let mut expected: HashSet<_> = writes.iter().map(|w| w.id.as_str()).collect();
     current.iter().all(|r| expected.remove(r.id.as_str()))
 }
@@ -1027,7 +1041,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         }
     }
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_model_pose(ctx, writes(&next), true, id, false, digest)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), true, id, false, digest, None)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
@@ -1093,7 +1107,7 @@ fn legacy_move(
     } else {
         None
     };
-    let changes = world::apply_model_pose(ctx, writes(&next), false, id, true, digest)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), false, id, true, digest, None)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }

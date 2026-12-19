@@ -373,7 +373,7 @@ pub(crate) fn merge_actor_journal_traced(
                     let digest = row.get("pose_digest").and_then(Json::as_str)
                         .ok_or_else(|| error("Actor move needs its original pose digest"))?;
                     conflict = conflict || !super::movement::move_members_match(
-                        root_world, id, legacy, &writes, digest,
+                        root_world, id, legacy, &writes, digest, row.get("move_to"),
                     );
                 }
                 if conflict {
