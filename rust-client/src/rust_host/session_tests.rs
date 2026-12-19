@@ -1292,6 +1292,56 @@ fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
 }
 
 #[test]
+fn streamed_part_color_tracks_wire_changes_and_brick_palette() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for shared in [false,true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"p","class_name":"Part","name":"Target","parent":"game","received_creation_complete":true,
+                "properties":{"Color":{"$color3":[1,0,0]}}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":store.to_snapshot()}), shared.then_some(&view)).unwrap();
+        let initial = command(&mut session,json!({"op":"execute","source":r#"
+            p=game.Target
+            colors, bricks = 0, 0
+            p:GetPropertyChangedSignal("Color"):Connect(function() colors+=1 end)
+            p:GetPropertyChangedSignal("BrickColor"):Connect(function() bricks+=1 end)
+            function checkColor(r,g,b)
+                local expected=Color3.fromRGB(r,g,b)
+                local copy=p:Clone()
+                assert(copy.Color == p.Color and copy.BrickColor == p.BrickColor, "stale clone color")
+                copy:Destroy()
+                return p.Color == expected,p.BrickColor == BrickColor.new(expected),colors,bricks
+            end
+        "#}));
+        assert_eq!(initial["ok"],true,"{}",initial["error"]);
+        for (sequence,fields,rgb,colors,bricks) in [
+            (2,json!({"Color3uint8":[0,0,255]}),"0,0,255",1.,1.),
+            (3,json!({"Color":{"$color3":[0,1,0]}}),"0,255,0",2.,2.),
+            (4,json!({"Color3uint8":{"$color3":[0,1,0]}}),"0,255,0",2.,2.),
+            (5,json!({"Color3uint8":[0,254,0]}),"0,254,0",3.,2.),
+            (6,json!({"Color":{"$color3":[1,0,0]},"Color3uint8":[0,0,255]}),"255,0,0",4.,3.),
+            (7,json!({"Color3uint8":{"r":0,"g":0,"b":255}}),"0,0,255",5.,4.),
+        ] {
+            let delta=json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"p","fields":fields}]});
+            store.apply_delta(&delta).unwrap();
+            let next=SharedWorldView::projected(store.view(),context.clone());
+            let update=session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"],true,"{}",update["error"]);
+            let result=command(&mut session,json!({"op":"execute","source":format!("return checkColor({rgb})")}));
+            assert_eq!(result["values"],json!([true,true,colors,bricks]),"shared={shared} seq={sequence}: {}",result["error"]);
+        }
+    }
+}
+
+#[test]
 fn received_archivable_alias_tracks_server_changes_in_shared_and_eager_worlds() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

@@ -5651,6 +5651,7 @@ const RECEIVED_FIELD_ALIASES: &[(&str, &[&str])] = &[
     ("WeldConstraint", &["Part1Internal", "Part1"]),
     ("Part", &["Shape", "shape"]),
     ("BasePart", &["MaterialVariant", "MaterialVariantSerialized"]),
+    ("BasePart", &["Color", "Color3uint8"]),
     ("BasePart", &["CollisionGroup", "CollisionGroupReplicate", "CollisionGroupId"]),
 ];
 
@@ -6902,6 +6903,7 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
 pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> {
     match key {
         "Archivable" => Some("archivable"),
+        "Color" if class_is_a(class, "BasePart") => Some("Color3uint8"),
         "Part0" | "Part1" if class == "WeldConstraint" => super::world_aliases::wire_key(class, key),
         "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
         "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
@@ -9473,7 +9475,7 @@ fn clone_selected(
             "BodyAngularVelocity" => &["AngularVelocity", "MaxTorque"],
             "BodyPosition" => &["Position", "MaxForce"],
             "BodyVelocity" => &["Velocity", "MaxForce"],
-            _ => &["CollisionGroup", "Shape", "MaterialVariant"],
+            _ => &["CollisionGroup", "Shape", "MaterialVariant", "Color"],
         };
         for &key in keys {
             if latest_wire_alias(key, &original.class_name)

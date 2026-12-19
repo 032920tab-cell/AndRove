@@ -2282,6 +2282,13 @@ fn apply_set_to_record<'a>(
     let mut revision_keys = Vec::new();
     for key in fields.keys() {
         let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
+        // Only competing spellings need ordering. Avoid adding metadata
+        // to unrelated Color properties (lights, effects, and sequences).
+        let color_alias = match key.as_str() {
+            "Color" => changed.properties.contains_key("Color3uint8"),
+            "Color3uint8" => changed.properties.contains_key("Color"),
+            _ => false,
+        };
         let weld_endpoint = changed.class_name.as_ref() == "WeldConstraint"
             && matches!(key.as_str(), "Part0" | "Part1" | "Part0Internal" | "Part1Internal");
         // BodyMovers can switch between modern and legacy spellings without
@@ -2296,7 +2303,7 @@ fn apply_set_to_record<'a>(
             | ("BodyPosition", "position")
             | ("BodyVelocity", "velocity")
         );
-        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override || weld_endpoint || mover_alias) {
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override || weld_endpoint || mover_alias || color_alias) {
             revision_keys.push(key);
         }
     }

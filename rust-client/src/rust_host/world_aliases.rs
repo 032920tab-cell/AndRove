@@ -139,32 +139,23 @@ fn color3uint8(value: &Value) -> Result<Value, String> {
     if value.is_null() {
         return Ok(Value::Null);
     }
-    let err = format!("received Color3uint8 must be a tagged Color3 (got {value})");
-    let body = if let Some(tagged) = value.get("$color3") {
-        tagged
-    } else if value.is_array() || value.get("r").is_some() {
-        value
-    } else {
-        return Err(err.clone());
-    };
-    let raw: Vec<&Value> = match body {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(map) => {
-            let mut out = Vec::with_capacity(3);
-            for key in ["r", "g", "b"] {
-                out.push(map.get(key).ok_or_else(|| err.clone())?);
-            }
-            out
+    let err = || format!("received Color3uint8 must be a tagged Color3 (got {value})");
+    let raw = match value.get("$color3").unwrap_or(value) {
+        Value::Array(items) => {
+            let [r,g,b] = items.as_slice() else { return Err(err()); };
+            [r,g,b]
         }
-        _ => return Err(err.into()),
+        Value::Object(map) => [
+            map.get("r").ok_or_else(err)?,
+            map.get("g").ok_or_else(err)?,
+            map.get("b").ok_or_else(err)?,
+        ],
+        _ => return Err(err()),
     };
-    if raw.len() != 3 {
-        return Err(err.clone());
-    }
     let mut out = [0f64; 3];
     let mut byte_scale = false;
     for (i, item) in raw.iter().enumerate() {
-        let number = item.as_f64().ok_or_else(|| err.clone())?;
+        let number = item.as_f64().ok_or_else(err)?;
         if !number.is_finite() {
             return Err("received Color3uint8 component is out of range".into());
         }
