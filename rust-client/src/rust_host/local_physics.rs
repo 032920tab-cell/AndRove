@@ -5633,7 +5633,8 @@ fn run_simulation(
     let manual_supports: Vec<_> = bound_controllers.iter().enumerate()
         .filter_map(|(slot, (index, _, drive))| {
             let floor = drive.manual_body(&member_lookup)?;
-            (floor != *index).then_some((slot, floor))
+            if floor == *index { return None; }
+            Some((slot, floor, drive.manual_frame(&assemblies[floor])?))
         }).collect();
     let controller_lookup = (!bound_controllers.is_empty()).then_some(member_lookup);
 
@@ -6045,8 +6046,8 @@ fn run_simulation(
                 drive.refresh(ctx, world_root_id, *index, &assemblies, lookup, scene)?;
             }
         }
-        for &(slot, floor) in &manual_supports {
-            bound_controllers[slot].2.refresh_manual(&assemblies[floor]);
+        for &(slot, floor, ref frame) in &manual_supports {
+            bound_controllers[slot].2.refresh_manual(&assemblies[floor], frame);
         }
         for (index, member, drive) in &mut bound_controllers {
             if drive.active() {

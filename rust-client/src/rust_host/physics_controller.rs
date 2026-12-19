@@ -118,6 +118,11 @@ struct Contact {
     transport: V,
 }
 
+pub(super) struct ManualFrame {
+    point: V,
+    normal: V,
+}
+
 fn floor_motion(ctx: &world::WorldRef, floor: &str, point: V) -> (V, V) {
     support_point_motion(ctx, floor, point, || {
         read_part_frame(ctx, floor).map_or(point, |(p, _)| p)
@@ -478,17 +483,40 @@ impl Drive {
         }))
     }
 
-    // Keep the script's hit frame fixed, but evaluate the velocity field
-    // at that point using the current assembly pose, without a sensor scan.
+    // The script owns the sensor outputs. Bind a private copy to the support
+    // for this solve so the contact plane moves between substeps.
     pub(super) fn manual_body(&self, lookup: &MemberLookup<'_>) -> Option<usize> {
         lookup.get(self.manual_support.as_deref()?).map(|&(index, _)| index)
     }
 
-    pub(super) fn refresh_manual(&mut self, floor: &SimulatedAssembly) {
-        if let Mode::Ground { contact: Some(c), .. } | Mode::Climb { contact: Some(c), .. } = &mut self.mode {
-            c.transport = floor.lin_vel;
-            c.spin = floor.ang_vel;
-            c.base = add3(floor.lin_vel, cross3(floor.ang_vel, sub3(c.point, floor.center())));
+    pub(super) fn manual_frame(&self, floor: &SimulatedAssembly) -> Option<ManualFrame> {
+        let c = match self.mode {
+            Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact?,
+            _ => return None,
+        };
+        let inverse = transpose_mat(&floor.rot);
+        Some(ManualFrame {
+            point: mul_mat_vec(&inverse, sub3(c.point, floor.pos)),
+            normal: mul_mat_vec(&inverse, c.normal),
+        })
+    }
+
+    pub(super) fn refresh_manual(&mut self, floor: &SimulatedAssembly, frame: &ManualFrame) {
+        let point = add3(floor.pos, mul_mat_vec(&floor.rot, frame.point));
+        let normal = normalize3(mul_mat_vec(&floor.rot, frame.normal));
+        let sample = Contact {
+            point, normal, transport: floor.lin_vel, spin: floor.ang_vel,
+            base: add3(floor.lin_vel, cross3(floor.ang_vel, sub3(point, floor.center()))),
+        };
+        match &mut self.mode {
+            Mode::Ground { contact, .. } => {
+                *contact = (dot3(normal, self.up) > 1e-6).then_some(sample);
+            }
+            Mode::Climb { contact, .. } => {
+                self.facing = scale3(normalize3(plane(normal, self.up)), -1.);
+                *contact = (self.facing != [0.; 3]).then_some(sample);
+            }
+            _ => {}
         }
     }
 
@@ -1908,6 +1936,30 @@ mod checks {
                 assert(controller.Active,"destroyed weld")
             "#))
         }
+    }
+
+    #[test]
+    fn manual_elevator_closes_the_gap_before_carrying_the_rider() {
+        run(r#"
+            workspace.Gravity=0
+            local floor=Instance.new("Part",workspace)
+            floor.Size=v(30,1,30)
+            floor.Position=v(0,10,0)
+            floor.AssemblyLinearVelocity=v(4,10,0)
+            p.Position=v(0,14.5,0)
+            s.UpdateType=Enum.SensorUpdateType.Manual
+            s.SensedPart=floor
+            s.HitFrame=CFrame.new(0,10.5,0)
+            s.HitNormal=Vector3.yAxis
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            g.StandForce=p.AssemblyMass*10000
+            workspace:StepPhysics(.25)
+            -- One stud of clearance: 0.1 s airborne, 0.15 s of carriage.
+            assert((p.Position-v(.6,16,0)).Magnitude<.002,tostring(p.Position))
+            assert((p.AssemblyLinearVelocity-v(4,10,0)).Magnitude<.002,tostring(p.AssemblyLinearVelocity))
+            assert(s.HitFrame.Position==v(0,10.5,0) and s.HitNormal==Vector3.yAxis)
+        "#)
     }
 
     #[test]
