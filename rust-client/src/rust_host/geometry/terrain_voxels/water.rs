@@ -416,7 +416,12 @@ impl PoolMesh {
                 return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
                     shape,rotation,half,center,normal,height,omega));
             }
-            if mesh.is_none() {
+            if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
+                let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+                if let Some(wet)=box_cut::mesh_shell(center,faces.iter().map(|t|t.map(rotate)),self,omega) {
+                    return Some(wet);
+                }
+            } else if mesh.is_none() {
                 let body=box_cut::Bounds {shape,center,axes,half};
                 if let Some(wet)=body.in_shell(self,omega) { return Some(wet); }
             }
@@ -1657,6 +1662,10 @@ pub(crate) fn sample_bounds(
             if cost == 0 {
                 if let Some(cut) = plane_cut(high) { return cut; }
                 if !sensor {
+                    if let Some((part,center,rotation,half))=mesh {
+                        if let Some(wet)=box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
+                            .and_then(|probe|probe.in_shell(shell,omega)) { return wet; }
+                    }
                     if let Some((center,rotation,half,shape))=oriented {
                         let body=box_cut::Bounds {center,axes:axes_rot(&rotation),half,shape};
                         if let Some(wet)=body.in_shell(shell,omega) { return wet; }

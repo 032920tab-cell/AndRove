@@ -1162,6 +1162,11 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         -- of the height removes just 1/8 of this tetrahedron.
         mesh.CFrame=cf(0,12,0)*CFrame.Angles(0,0,math.pi/4)
         near(s.BuoyancyForce.Y/weight,7/8,.0001)
+        -- The slope and the end wall each cut away a distinct 1/8 tip.
+        mesh.CFrame=cf(0,12,4)*CFrame.Angles(0,0,math.pi/4)
+        near(s.BuoyancyForce.Y/weight,3/4,.0001)
+        mesh.CFrame=cf(0,12,-4)*CFrame.Angles(0,0,math.pi/4)
+        near(s.BuoyancyForce.Y/weight,1/8,.0001)
         mesh.CFrame=cf(0,12,0)*CFrame.Angles(0,0,-3*math.pi/4)
         near(s.BuoyancyForce.Y/weight,1/8,.0001)
         local probe=Instance.new("BuoyancySensor",mesh)
