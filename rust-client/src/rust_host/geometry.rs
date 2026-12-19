@@ -4801,6 +4801,159 @@ pub(crate) struct PosedPrimitive {
     pub shape: i64,
 }
 
+// Sweep the ball center against the ramp expanded by its radius. The
+// boundary consists of translated faces, round edges and vertex spheres.
+// The expanded ramp is convex, so the extreme hits bound one interval.
+pub(super) fn sphere_ramp_heights(
+    [x,y,z]: [f64;3], radius: f64, r: [f64;9], [w,h,d]: [f64;3], corner: bool,
+) -> Option<(f64,f64)> {
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut hit = |t: f64| {
+        let lift = t-y;
+        low = low.min(lift);
+        high = high.max(lift);
+    };
+    // Intersect each offset plane, then check that its contact point
+    // lies on the finite face. All half-space normals point outwards.
+    let planes = [
+        ([1.,0.,0.],w), ([-1.,0.,0.],w), ([0.,-1.,0.],h),
+        ([0.,0.,if corner { -1. } else { 1. }],d),
+        ([0.,d,if corner { h } else { -h }],0.), ([-h,w,0.],0.),
+    ];
+    let planes = &planes[..if corner { 6 } else { 5 }];
+    let dot = |u: [f64;3], v: [f64;3]| u[0]*v[0]+u[1]*v[1]+u[2]*v[2];
+    let base = [0,1,2].map(|i| x*r[i]+z*r[i+6]);
+    let up = [r[3],r[4],r[5]];
+    for &(n,offset) in planes {
+        let len = dot(n,n).sqrt();
+        let speed = dot(n,up);
+        let gap = offset + radius*len - dot(n,base);
+        if speed.abs() <= 1e-12*len {
+            if gap <= 1e-10*len { return None; }
+            continue;
+        }
+        let t = gap/speed;
+        let point = std::array::from_fn(|i| base[i]+up[i]*t-n[i]*radius/len);
+        if planes.iter().all(|&(m,k)| dot(m,point) <= k+1e-9) { hit(t); }
+    }
+    let vertices = [
+        [-w,-h,-d],[w,-h,-d],[w,-h,d],[-w,-h,d],
+        if corner { [w,h,-d] } else { [-w,h,d] },[w,h,d],
+    ].map(|p| [0,1,2].map(|i| dot(p,[r[3*i],r[3*i+1],r[3*i+2]])));
+    for &[vx,vy,vz] in &vertices[..if corner { 5 } else { 6 }] {
+        let slack = radius*radius - (x-vx).powi(2) - (z-vz).powi(2);
+        if slack > 0. {
+            hit(vy-slack.sqrt());
+            hit(vy+slack.sqrt());
+        }
+    }
+    let edges: &[(usize,usize)] = if corner {
+        &[(0,1),(1,2),(2,3),(3,0),(0,4),(1,4),(2,4),(3,4)]
+    } else {
+        &[(0,1),(1,2),(2,3),(3,0),(0,4),(1,5),(2,5),(3,4),(4,5)]
+    };
+    for &(i,j) in edges {
+        let [ax,ay,az] = vertices[i];
+        let [bx,by,bz] = vertices[j];
+        let (dx,dy,dz) = (bx-ax,by-ay,bz-az);
+        let length = dx.hypot(dz);
+        if length < 1e-12 { continue; } // vertical: endpoints suffice
+        let along = ((x-ax)*dx+(z-az)*dz)/length;
+        let across = ((x-ax)*dz-(z-az)*dx)/length;
+        let slack = radius*radius-across*across;
+        if slack <= 0. { continue; }
+        let span = slack.sqrt()*length.hypot(dy)/length;
+        let mid = along*dy/length;
+        for t in [mid-span,mid+span] {
+            let projection = along*length+t*dy;
+            if projection >= 0. && projection <= length*length+dy*dy {
+                hit(ay+t);
+            }
+        }
+    }
+    (high > 0. && high > low+1e-8).then_some((low,high))
+}
+
+// The sphere center must stay one radius from the finite cylinder. For
+// vertical and horizontal axes, either the radial or axial gap is constant
+// throughout the lift, including at the circular rim.
+pub(super) fn sphere_cylinder_heights(
+    [x,y,z]: [f64;3], radius: f64, r: [f64;9], size: [f64;3],
+) -> Option<(f64,f64)> {
+    let half = size[0];
+    let side = size[1].min(size[2]);
+    // CFrame.Angles rounds the quarter turn to single precision.
+    let epsilon = f32::EPSILON as f64;
+    let norm = r[0].hypot(r[6]);
+    let span = if norm <= epsilon {
+        let gap = (x.hypot(z) - side).max(0.);
+        if gap >= radius { return None; }
+        half + ((radius - gap) * (radius + gap)).sqrt()
+    } else if r[3].abs() <= epsilon {
+        let gap = ((x * r[0] + z * r[6]).abs() / norm - half).max(0.);
+        if gap >= radius { return None; }
+        let reach = side + ((radius - gap) * (radius + gap)).sqrt();
+        let across = (x * r[6] - z * r[0]).abs() / norm;
+        if across >= reach { return None; }
+        ((reach - across) * (reach + across)).sqrt()
+    } else {
+        // In the vertical plane of the axis, rotate (along, height)
+        // into axial and radial coordinates. The perpendicular horizontal
+        // component stays constant. Squared distance to this convex solid
+        // has a monotone derivative, even across cap/side transitions.
+        let length = norm.hypot(r[3]);
+        let (cos, sin) = (norm / length, r[3] / length);
+        let along = (x * r[0] + z * r[6]) / norm;
+        let across = (x * r[6] - z * r[0]) / norm;
+        // Intersect the expanded infinite cylinder and cap slab first.
+        // Only the rounded rim can shorten this interval.
+        let reach = side + radius;
+        if across.abs() >= reach { return None; }
+        let width = ((reach - across) * (reach + across)).sqrt();
+        let base = sin * along;
+        let cap = -(cos * along) / sin;
+        let span = (half + radius) / sin.abs();
+        let low = ((base - width) / cos).max(cap - span);
+        let high = ((base + width) / cos).min(cap + span);
+        if high <= low || high <= y { return None; }
+        let at_rim = |h: f64| {
+            let radial = cos * h - base;
+            (cos * along + sin * h).abs() > half &&
+                across * across + radial * radial > side * side
+        };
+        let (trim_low, trim_high) = (at_rim(low), at_rim(high));
+        if !trim_low && !trim_high { return Some((low - y, high - y)); }
+        let distance = |height: f64| {
+            let axial = cos * along + sin * height;
+            let radial = cos * height - sin * along;
+            let rho = (across * across + radial * radial).sqrt();
+            let end_gap = axial - axial.clamp(-half, half);
+            let side_gap = (rho - side).max(0.);
+            let slope = if side_gap > 0. { radial * (side_gap / rho) } else { 0. };
+            (end_gap * end_gap + side_gap * side_gap, sin * end_gap + cos * slope)
+        };
+        fn bisect(mut lo: f64, mut hi: f64, left: impl Fn(f64) -> bool) -> f64 {
+            for _ in 0..48 {
+                let mid = (lo + hi) * 0.5;
+                if hi - lo < 1e-10 { break; }
+                if left(mid) { lo = mid; } else { hi = mid; }
+            }
+            (lo + hi) * 0.5
+        }
+        let limit = radius * radius;
+        let closest = if !trim_low { low } else if !trim_high { high } else {
+            let h = bisect(low, high, |h| distance(h).1 < 0.);
+            if distance(h).0 >= limit { return None; }
+            h
+        };
+        let low = if trim_low { bisect(low, closest, |h| distance(h).0 >= limit) } else { low };
+        let high = if trim_high { bisect(closest, high, |h| distance(h).0 < limit) } else { high };
+        return (high > y).then_some((low - y, high - y));
+    };
+    (span > y).then_some((-span - y, span - y))
+}
+
 // In box coordinates each face crossing changes which components
 // contribute to the squared distance. Solve the quadratic on each
 // segment. Placement allows grazing; physics and sensors count it.
