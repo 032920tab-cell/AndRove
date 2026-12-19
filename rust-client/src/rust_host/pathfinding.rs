@@ -174,9 +174,7 @@ impl AgentParameters {
         // A vertical separation alone may just be a jump. Unlike endpoint
         // snapping, require a supporting surface directly under the feet.
         let [x, y, z] = position;
-        if monitor.clear_air.is_some_and(|area| {
-            (0..3).all(|i| position[i] >= area.low[i] && position[i] <= area.high[i])
-        }) {
+        if monitor.in_clear_air(position) {
             return false;
         }
         let bounds = Bounds {
@@ -207,7 +205,7 @@ impl AgentParameters {
                     return nav.supporting_storey(position, MAX_STEP_UP, 0.08, self, &mut Vec::new()).is_some();
                 }
             }
-            monitor.clear_air = Some(air);
+            monitor.remember_air(air);
             false
         })
     }

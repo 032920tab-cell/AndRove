@@ -2770,6 +2770,31 @@ mod tests {
     }
 
     #[test]
+    fn navigation_falling_crowd_shares_independent_landing_probes() {
+        let (lua, _, _) = crate::rust_host::pathfinding_tests::setup();
+        pathfinding::LANDING_PROBES.with(|count| count.set(0));
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local t = workspace.Terrain
+            t:FillBlock(CFrame.new(0,-2,0),Vector3.new(80,4,80),Enum.Material.Grass)
+            local crowd={}
+            for _,z in {-24,-8,8,24} do
+                local f=nav:CreatePathFollower({AgentCanJump=false})
+                f:SetDestination(Vector3.new(30,0,z))
+                f:Update(Vector3.new(0,0,z))
+                table.insert(crowd,{f,z})
+            end
+            for i=1,12 do
+                for _,entry in crowd do
+                    entry[1]:Update(Vector3.new(0,18-i/4,entry[2]))
+                    assert(entry[1].Status.Name=="TraversingPath")
+                end
+            end
+        "#).exec().unwrap();
+        assert_eq!(pathfinding::LANDING_PROBES.with(|count| count.get()),4);
+    }
+
+    #[test]
     fn navigation_fall_ignores_remote_edits_but_detects_new_terrain_underfoot() {
         let (lua, _, _) = crate::rust_host::pathfinding_tests::setup();
         pathfinding::LANDING_PROBES.with(|count| count.set(0));

@@ -257,16 +257,21 @@ fn landing_cache_checks_the_support_band_below_the_feet() -> mlua::Result<()> {
     lua.load("t=workspace.Terrain").exec()?;
     let mut monitor = Monitor::default();
     monitor.sample(&ctx.borrow());
-    monitor.clear_air = Some(Bounds { low: [-1., 12.5, -1.], high: [1., 20., 1.] });
+    monitor.remember_air(Bounds { low: [-1., 12.5, -1.], high: [1., 20., 1.] });
+    monitor.remember_air(Bounds { low: [49., 12.5, -1.], high: [51., 20., 1.] });
     lua.load("t:FillBlock(CFrame.new(2,6,2),Vector3.one*4,Enum.Material.Rock)").exec()?;
     monitor.sample(&ctx.borrow());
-    assert!(monitor.clear_air.is_some(), "distant floor reset landing cache");
+    assert!(monitor.in_clear_air([0.,13.,0.]), "distant floor reset landing cache");
     lua.load(r#"
         t:FillBlock(CFrame.new(202,10,2),Vector3.one*4,Enum.Material.Rock)
         t:FillBlock(CFrame.new(2,10,2),Vector3.one*4,Enum.Material.Rock)
     "#).exec()?;
     monitor.sample(&ctx.borrow());
-    assert!(monitor.clear_air.is_none(), "missed floor half a stud below feet");
+    assert!(!monitor.in_clear_air([0.,13.,0.]), "missed floor half a stud below feet");
+    assert!(monitor.in_clear_air([50.,13.,0.]), "unrelated landing area lost");
+    lua.load("Instance.new('Part',workspace).Anchored=true").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert!(monitor.clear_air.is_empty());
     Ok(())
 }
 
@@ -429,7 +434,7 @@ pub(in crate::rust_host) struct Monitor {
     // Only allocate for multiple regions. The physics journal bounds
     // the number of regional entries retained in one sample.
     other_terrain_edits: Vec<Bounds>,
-    pub(super) clear_air: Option<Bounds>,
+    clear_air: std::collections::VecDeque<Bounds>,
     rigs: Option<Box<RigFilter>>,
     #[cfg(test)]
     rig_builds: usize,
@@ -535,6 +540,18 @@ pub(super) fn only_character_changes(
 }
 
 impl Monitor {
+    pub(super) fn in_clear_air(&self, position: [f64; 3]) -> bool {
+        self.clear_air.iter().rev().any(|area| {
+            (0..3).all(|i| position[i] >= area.low[i] && position[i] <= area.high[i])
+        })
+    }
+
+    pub(super) fn remember_air(&mut self, area: Bounds) {
+        // Shared across followers, independent of the crowd size.
+        if self.clear_air.len() == 8 { self.clear_air.pop_front(); }
+        self.clear_air.push_back(area);
+    }
+
     fn terrain_misses(&self, region: Bounds) -> bool {
         self.last_terrain_edit.is_some_and(|first| !region.overlaps(&first))
             && !self.other_terrain_edits.iter().any(|edit| region.overlaps(edit))
@@ -587,6 +604,7 @@ impl Monitor {
         if self.world != owner { return 0; }
         self.rigs.as_ref().map_or(0, |rigs| rigs.storage_bytes())
             + self.other_terrain_edits.capacity() * std::mem::size_of::<Bounds>()
+            + self.clear_air.capacity() * std::mem::size_of::<Bounds>()
             + self.pending.capacity() * std::mem::size_of::<PathKey>()
             + self.pending.iter().map(|(_,id)| id.capacity()).sum::<usize>()
             + self.scans.capacity() * std::mem::size_of::<PathKey>()
@@ -664,15 +682,18 @@ impl Monitor {
             self.last_terrain_edit = if dirty { None } else { edits };
             // The cache describes foot positions. A new floor just below
             // those positions can support the agent without entering it.
-            if let Some(mut probe) = self.clear_air {
+            let mut air = std::mem::take(&mut self.clear_air);
+            air.retain(|area| {
+                let mut probe = *area;
                 for axis in [0, 2] {
                     probe.low[axis] -= 1e-4;
                     probe.high[axis] += 1e-4;
                 }
                 probe.low[1] -= MAX_STEP_UP + 1e-4;
                 probe.high[1] += 0.08 + 1e-4;
-                if !self.terrain_misses(probe) { self.clear_air = None; }
-            }
+                self.terrain_misses(probe)
+            });
+            self.clear_air = air;
             self.revision = self.revision.wrapping_add(1).max(1);
         }
         self.header = Some(header);
