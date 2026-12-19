@@ -423,15 +423,45 @@ pub(super) fn sensor_fixed(
 // Keep the actual time offsets of both bodies. A pair of paths may
 // cross in space without touching at the same instant.
 #[derive(Default)]
-struct VisitTrace {
-    runs: usize,
+pub(super) struct VisitTrace {
+    first: Option<f64>,
+    last: f64,
+    gaps: Vec<(f64,f64)>,
     starts: Option<bool>,
     held: bool,
     work: usize,
 }
 
 impl VisitTrace {
-    fn segment(&mut self, a:Flight, b:Flight, dt:f64, left:Option<&geometry::FixedGeometry>,
+    fn transition(&mut self, time:f64, hit:bool) {
+        if hit == self.held { return; }
+        if hit {
+            if self.first.is_some() {
+                self.gaps.push((self.last,time));
+            } else {
+                self.first=Some(time);
+            }
+        } else {
+            self.last=time;
+        }
+        self.held=hit;
+    }
+
+    pub(super) fn record(self,ctx:&world::WorldRef,contacts:&mut super::SensorCrossings,
+        a:&str,b:&str,h:f64) {
+        let Some(first)=self.first else {return};
+        let Some(pair)=super::sweep_pair(ctx,contacts,a,b) else {return};
+        let fraction=|t:f64| (t/h).clamp(0.,1.);
+        let window=(fraction(first),if self.held {1.} else {fraction(self.last)});
+        let start=contacts.gaps.len();
+        contacts.gaps.extend(self.gaps.into_iter().take(super::MAX_SWEEP_PAIRS-start)
+            .map(|(exit,entry)|(fraction(exit),fraction(entry))));
+        let gaps=start..contacts.gaps.len();
+        let info=(1+gaps.len(),self.starts.unwrap_or(false),self.held);
+        contacts.pairs.insert(pair,super::SweepWindow{info,window,gaps});
+    }
+
+    fn segment(&mut self, a:Flight, b:Flight, start:f64, dt:f64, left:Option<&geometry::FixedGeometry>,
         right:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
         let rate = |f:Flight| f.tumble.as_ref().map_or_else(||len3(f.angular),|s|s.angular_bounds().0);
         let speed = a.speed_bound()+b.speed_bound()+len3(sub3(a.linear,b.linear));
@@ -466,17 +496,44 @@ impl VisitTrace {
         };
         let mut hit=within(0.,0.,&mut self.work)?;
         self.starts.get_or_insert(hit);
-        self.runs+=usize::from(hit && !self.held);
+        self.transition(start,hit);
+        // Refine only intervals containing an edge. A time budget or mesh
+        // work limit should not discard an already established crossing.
+        let boundary=|mut lo:f64,mut hi:f64,inside:bool,work:&mut usize| {
+            for _ in 0..10 {
+                let mid=(lo+hi)*0.5;
+                let Some(state)=within(mid,0.,work) else {break};
+                if state==inside {lo=mid;} else {hi=mid;}
+            }
+            (lo+hi)*0.5
+        };
         let mut budget=256;
         for i in 0..count {
             let t=h*i as f64;
             let next=within(t+h,0.,&mut self.work)?;
-            if !hit && next {
-                self.runs+=1;
+            if hit!=next {
+                let edge=boundary(t,t+h,hit,&mut self.work);
+                self.transition(start+edge,next);
             } else if !hit {
+                let mut witness=None;
                 if left.is_none() && right.is_none() && cells.is_empty() {
                     let advance=|f:Flight| Flight {offset:f.offset+t,..f};
-                    self.runs+=usize::from(sensor_crosses(advance(a),advance(b),h));
+                    let (p,q)=(advance(a),advance(b));
+                    if p.angular==[0.;3] && q.angular==[0.;3] {
+                        if sensor_crosses(p,q,h) {
+                            let mut intervals=Vec::new();
+                            let part=sample(a,t);
+                            let end=add3(part.position,scale3(sub3(a.linear,b.linear),h));
+                            if let Some((length,(lo,hi)))=geometry::FixedGeometry::translation_intervals(
+                                &part,None,end,&sample(b,t),None,&mut intervals)
+                                .zip(intervals.first().copied()) {
+                                self.transition(start+t+h*lo/length,true);
+                                self.transition(start+t+h*hi/length,false);
+                            } else {witness=Some(t+h*0.5);}
+                        }
+                    } else if let Ok(Some((time,_)))=cast(p,q,h,false) {
+                        witness=Some(t+time);
+                    }
                 } else {
                     // The maximum distance either surface can close over
                     // half this interval bounds a missed short visit.
@@ -492,7 +549,7 @@ impl VisitTrace {
                         let margin=speed*(hi-lo)*0.5;
                         if !within(mid,margin,&mut self.work)? {continue;}
                         if margin<=1e-7 || within(mid,0.,&mut self.work)? {
-                            self.runs+=1;
+                            witness=Some(mid);
                             break;
                         }
                         if n+2>pending.len() {return None;}
@@ -500,6 +557,12 @@ impl VisitTrace {
                         pending[n+1]=(lo,mid);
                         n+=2;
                     }
+                }
+                if let Some(mid)=witness {
+                    let lo=boundary(t,mid,false,&mut self.work);
+                    let hi=boundary(mid,t+h,true,&mut self.work);
+                    self.transition(start+lo,true);
+                    self.transition(start+hi,false);
                 }
             }
             hit=next;
@@ -510,26 +573,26 @@ impl VisitTrace {
 }
 
 pub(super) fn sensor_visits(ctx:&world::WorldRef, body:&SimulatedAssembly, member:MemberView<'_>,
-    fixed:Solid, target:Option<&geometry::FixedGeometry>)->Option<(usize,bool,bool)> {
+    fixed:Solid, target:Option<&geometry::FixedGeometry>)->Option<VisitTrace> {
     let mut trace=VisitTrace::default();
     let source=body.local_geometry(ctx,member.id).map(|(_,m)|m);
     let post=Flight {part:fixed,center:fixed.position,linear:[0.;3],angular:[0.;3],offset:0.,tumble:None};
     for step in body.arcs.as_ref()?.iter() {
-        trace.segment(step.flight(member),post,step.duration,source,target,&[])?;
+        trace.segment(step.flight(member),post,step.start,step.duration,source,target,&[])?;
     }
-    Some((trace.runs,trace.starts?,trace.held))
+    trace.starts.map(|_|trace)
 }
 
 pub(super) fn terrain_visits(ctx:&world::WorldRef, body:&SimulatedAssembly,
-    member:MemberView<'_>, cells:&[Solid]) -> Option<(usize,bool,bool)> {
+    member:MemberView<'_>, cells:&[Solid]) -> Option<VisitTrace> {
     let fixed = *cells.first()?;
     let mut trace = VisitTrace::default();
     let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
     let post = Flight {part:fixed,center:fixed.position,linear:[0.;3],angular:[0.;3],offset:0.,tumble:None};
     for step in body.arcs.as_ref()?.iter() {
-        trace.segment(step.flight(member),post,step.duration,source,None,cells)?;
+        trace.segment(step.flight(member),post,step.start,step.duration,source,None,cells)?;
     }
-    Some((trace.runs,trace.starts?,trace.held))
+    trace.starts.map(|_|trace)
 }
 
 pub(super) fn sensor_pair(
@@ -539,7 +602,7 @@ pub(super) fn sensor_pair(
     b: &SimulatedAssembly,
     n: MemberView<'_>,
     h: f64,
-    mut visits: Option<&mut (usize,bool,bool)>,
+    mut visits: Option<&mut Option<VisitTrace>>,
 ) -> bool {
     let mut trace=VisitTrace::default();
     // Intersect time intervals, not just spatial paths.
@@ -578,13 +641,13 @@ pub(super) fn sensor_pair(
             };
             let (p, q) = (at(x, a, m), at(y, b, n));
             if visits.is_some() {
-                if trace.segment(p,q,dt,first,second,&[]).is_some() {
+                if trace.segment(p,q,start,dt,first,second,&[]).is_some() {
                     if end_x <= end_y {i+=1;}
                     if end_y <= end_x {j+=1;}
                     continue;
                 }
                 visits=None;
-                if trace.runs>0 {return true;}
+                if trace.first.is_some() {return true;}
             }
             let hit = if let Some((mesh, flip, source)) = mesh {
                 let (moving, other) = if flip { (q, p) } else { (p, q) };
@@ -617,10 +680,9 @@ pub(super) fn sensor_pair(
             j += 1;
         }
     }
-    if let Some(out)=visits {
-        *out=(trace.runs,trace.starts.unwrap_or(false),trace.held);
-    }
-    trace.runs>0
+    let hit=trace.first.is_some();
+    if let Some(out)=visits { *out=Some(trace); }
+    hit
 }
 
 type SpinGeometry<'a> = ([f64;3], Option<&'a [[f64;3];3]>);

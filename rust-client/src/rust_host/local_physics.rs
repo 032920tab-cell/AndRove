@@ -6776,12 +6776,12 @@ fn swept_trigger_contacts(
                         for target in targets {
                             let bounds=spin::sensor_bounds(other,target).unwrap_or_else(||
                                 swept_member_bounds(other,target).swept(sub3(other.pos,other.step_start)));
-                            let mut info=(0,false,false);
+                            let mut info=None;
                             if area.overlaps(&bounds,TOUCH_MARGIN)
                                 && !filter.suppresses_touch(member.id,target.id)
                                 && spin::sensor_pair(ctx,body,member,other,target,h,track.then_some(&mut info)) {
-                                if track && info.0>0 {
-                                    record_visits(ctx,contacts,member.id,target.id,info);
+                                if let Some(trace)=info {
+                                    trace.record(ctx,contacts,member.id,target.id,h);
                                 } else {record_crossing(ctx,contacts,member.id,target.id);}
                             }
                         }
@@ -6826,7 +6826,7 @@ fn swept_trigger_contacts(
                             let post=geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,
                                 size:sub3(col.bounds.max,col.bounds.min),shape:1};
                             if let Some(info)=spin::sensor_visits(ctx,body,member,post,Some(&mesh)) {
-                                record_visits(ctx,contacts,member.id,&col.id,info);
+                                info.record(ctx,contacts,member.id,&col.id,h);
                                 return;
                             }
                         }
@@ -6842,7 +6842,7 @@ fn swept_trigger_contacts(
                         if ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
                             if terrain.collect_arc(col,p) { return; }
                         } else if let Some(info)=spin::sensor_visits(ctx,body,member,p,None) {
-                            record_visits(ctx,contacts,member.id,&col.id,info);
+                            info.record(ctx,contacts,member.id,&col.id,h);
                             return;
                         }
                     }
@@ -6896,7 +6896,7 @@ fn swept_trigger_contacts(
                 contacts.pairs.len() < MAX_SWEEP_PAIRS
             });
             if track {
-                terrain.finish(ctx,body,member,contacts);
+                terrain.finish(ctx,body,member,contacts,h);
             }
         }
     }
@@ -9526,14 +9526,14 @@ impl TerrainVisits {
     }
 
     fn finish(mut self, ctx:&world::WorldRef, body:&SimulatedAssembly, part:MemberView<'_>,
-        contacts: &mut SensorCrossings,
+        contacts: &mut SensorCrossings, h:f64,
     ) {
         let Some(id) = self.id else { return };
         let member = part.id;
         if !self.cells.is_empty() {
             if !self.overflow {
                 if let Some(info) = spin::terrain_visits(ctx,body,part,&self.cells) {
-                    record_visits(ctx,contacts,member,&id,info);
+                    info.record(ctx,contacts,member,&id,h);
                     return;
                 }
             }
@@ -9612,12 +9612,7 @@ fn record_intervals(ctx:&world::WorldRef, contacts:&mut SensorCrossings,
 }
 
 fn record_crossing(ctx:&world::WorldRef, contacts:&mut SensorCrossings, a:&str,b:&str) {
-    record_visits(ctx,contacts,a,b,(1,true,true));
-}
-
-fn record_visits(ctx:&world::WorldRef, contacts:&mut SensorCrossings,
-    a:&str,b:&str,info:(usize,bool,bool)) {
-    record_window(ctx,contacts,a,b,info,(0.,1.));
+    record_window(ctx,contacts,a,b,(1,true,true),(0.,1.));
 }
 
 fn record_window(ctx:&world::WorldRef, contacts:&mut SensorCrossings,
@@ -9671,10 +9666,6 @@ impl SensorVisits {
                 self.repeated.extend(self.current.gaps[gaps].iter()
                     .take(MAX_SWEEP_PAIRS-self.repeated.len())
                     .map(|&(exit,entry)|(pair.clone(),base+exit,base+entry)));
-            } else if track && repeats>0 {
-                // Curved traces currently provide counts, not individual times.
-                let mid=(first+end)*0.5;
-                self.repeated.extend(std::iter::repeat_n((pair,mid,mid),repeats.min(MAX_SWEEP_PAIRS-self.repeated.len())));
             }
         }
         self.current.gaps.clear();
@@ -19896,6 +19887,41 @@ mod tests {
                 assert(table.concat(list,",")=="fixed,moving",i..": "..table.concat(list,","))
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn rotating_sensor_orders_distinct_probes_between_repeated_passes() {
+        for fixed in [true,false] {
+            let (lua,_ctx,sched)=setup_world(Vec::new());
+            lua.globals().set("fixed",fixed).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local beam=Instance.new("Part",workspace)
+                beam.CanCollide=false
+                beam.Position=Vector3.yAxis*40
+                beam.Size=Vector3.new(12,.1,.1)
+                local bodies={beam}
+                for name,offset in {B=Vector3.new(1,4,0),A=Vector3.new(4,1,0)} do
+                    local probe=Instance.new("Part",workspace)
+                    probe.Name=name
+                    probe.Anchored=fixed
+                    probe.Size=Vector3.one*.1
+                    probe.Position=beam.Position+offset
+                    if not fixed then
+                        probe.AssemblyLinearVelocity=Vector3.yAxis
+                        table.insert(bodies,probe)
+                    end
+                end
+                seen=""
+                beam.Touched:Connect(function(p) seen..="+"..p.Name end)
+                beam.TouchEnded:Connect(function(p) seen..="-"..p.Name end)
+                beam.AssemblyAngularVelocity=Vector3.zAxis*950
+                workspace:StepPhysics(.004,bodies)
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+A-A+B-B+A-A","fixed={fixed}");
+        }
     }
 
     #[test]
