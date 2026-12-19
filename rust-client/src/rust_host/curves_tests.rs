@@ -590,6 +590,45 @@ fn invalid_input_and_budget_failures_are_atomic() {
 }
 
 #[test]
+fn received_float_keys_drive_sampling_cloning_and_clip_duration() {
+    let (lua, ctx, _) = setup();
+    let payload = |ticks:u32| {
+        let mut bytes = Vec::new();
+        for word in [2u32,2] { bytes.extend(word.to_le_bytes()); }
+        for (mode, value, right) in [(2,1_f32,4_f32),(1,5.,0.)] {
+            bytes.extend([mode,0]);
+            for number in [value,0.,right] { bytes.extend(number.to_le_bytes()); }
+        }
+        for word in [1,2,0,ticks] { bytes.extend(word.to_le_bytes()); }
+        json!({"$bytes_hex":values::hex_encode(&bytes)})
+    };
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"received","class_name":"FloatCurve","name":"Received",
+        "parent":"workspace","properties":{"Archivable":true,"ValuesAndTimes":payload(4800)},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Received
+        assert(c.Length==2 and c:GetValueAtTime(1)==4)
+        local clip=Instance.new("CurveAnimation")
+        local folder=Instance.new("Folder",clip)
+        local copy=c:Clone()
+        copy.Parent=folder
+        assert(clip.Length==2 and not pcall(function() clip.Length=3 end))
+        copy:InsertKey(FloatCurveKey.new(3.5,6))
+        assert(clip.Length==3.5 and c.Length==2)
+        copy:RemoveKeyAtIndex(3)
+        assert(clip.Length==2)
+        folder.Parent=nil
+        assert(clip.Length==0)
+    "#).exec().unwrap();
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":2,"actions":[
+        {"kind":"set","sequence":2,"id":"received","property":"ValuesAndTimes","value":payload(2400)}
+    ]}),None).unwrap();
+    lua.load("assert(workspace.Received:GetValueAtTime(1)==5)").exec().unwrap();
+}
+
+#[test]
 fn received_curves_remain_unknown_until_explicitly_replaced() {
     let (lua, ctx, _) = setup();
     world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":1,"actions":[{"kind":"create","sequence":1,"node":{"id":"received","class_name":"FloatCurve","name":"Received","parent":"workspace","properties":{"Archivable":true},"attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}]}),None).unwrap();

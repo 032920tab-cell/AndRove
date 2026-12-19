@@ -255,6 +255,24 @@ fn class(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| err("curve instance is unavailable or destroyed"))
 }
+fn received_float(ctx: &WorldRef, id: &str) -> Option<Data> {
+    let raw = world::get_property(ctx, id, "ValuesAndTimes").ok()?;
+    let bytes = values::decode_hex(raw.get("$bytes_hex")?.as_str()?, 16 + MAX_KEYS * 18).ok()?;
+    let keys = animation_codec::decode_float_keys(&bytes)?;
+    let mut result = Vec::with_capacity(keys.len());
+    for k in keys {
+        let left = result.last().is_some_and(|prev: &FloatCurveKey| prev.interpolation == 2)
+            || k.mode == 2;
+        result.push(FloatCurveKey {
+            time: k.time, value: k.value, interpolation: i32::from(k.mode),
+            left: left.then_some(k.left), right: (k.mode == 2).then_some(k.right),
+        });
+    }
+    let result = Data::Float(result);
+    result.validate("FloatCurve", false).ok()?;
+    Some(result)
+}
+
 fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
     let class = class(ctx, id)?;
     if !stores_keys(&class) {
@@ -272,7 +290,20 @@ fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
     {
         return Ok(entry.data.clone());
     }
-    Ok(Arc::new(if w.nodes.get(id).unwrap().server_owned {
+    let received = w.nodes.get(id).unwrap().server_owned;
+    drop(w);
+    if received && class == "FloatCurve" {
+        if let Some(keys) = received_float(ctx, id) {
+            let data = Arc::new(keys);
+            // A read is not a local edit: cache only against this revision,
+            // without journaling or displacing edits when the cache is full.
+            if let Ok(mut w) = ctx.try_borrow_mut() {
+                let _ = w.curve_state.put(id, Entry { data: data.clone(), received_revision: revision });
+            }
+            return Ok(data);
+        }
+    }
+    Ok(Arc::new(if received {
         Data::Unknown
     } else if class == "FloatCurve" {
         Data::Float(vec![])
@@ -526,13 +557,25 @@ fn args_count(args: &MultiValue, n: usize) -> mlua::Result<()> {
     }
 }
 fn length(_: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    if !stores_keys(&class(ctx, id)?) {
+    let kind = class(ctx, id)?;
+    if kind == "CurveAnimation" {
+        let mut duration = 0_f64;
+        for child in world::descendants(ctx, id) {
+            if !ctx.borrow().nodes.class_name(&child).is_some_and(stores_keys) { continue; }
+            let keys = data(ctx, &child)?;
+            let Ok(count) = keys.len() else { return Ok(None) };
+            if count > 0 { duration = duration.max(keys.time(count - 1)); }
+        }
+        return Ok(Some(Value::Number(duration)));
+    }
+    if !stores_keys(&kind) {
         return Ok(None);
     }
     Ok(Some(Value::Integer(data(ctx, id)?.len()? as i64)))
 }
 fn set_length(_: &Lua, ctx: &WorldRef, id: &str, _: Value) -> mlua::Result<bool> {
-    if stores_keys(&class(ctx, id)?) {
+    let kind = class(ctx, id)?;
+    if kind == "CurveAnimation" || stores_keys(&kind) {
         return Err(err("curve Length is read-only"));
     }
     Ok(false)

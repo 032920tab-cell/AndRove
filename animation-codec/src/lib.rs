@@ -401,6 +401,8 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
 }
 
+pub use curves::{decode_float_keys, Key as FloatKey};
+
 mod curves {
     //! CurveAnimation: per-joint Folder hierarchy with Vector3Curve
     //! "Position" and EulerRotationCurve "Rotation" (FloatCurve X/Y/Z), plus
@@ -411,12 +413,12 @@ mod curves {
     /// FloatCurve key: interpolation (0 Constant, 1 Linear, 2 Cubic), value,
     /// left/right tangent (value per second), time in seconds.
     #[derive(Clone, Copy)]
-    struct Key {
-        mode: u8,
-        value: f64,
-        left: f64,
-        right: f64,
-        time: f64,
+    pub struct Key {
+        pub mode: u8,
+        pub value: f64,
+        pub left: f64,
+        pub right: f64,
+        pub time: f64,
     }
 
     const TICKS_PER_SECOND: f64 = 2400.0;
@@ -437,11 +439,15 @@ mod curves {
             PropRef::Bin(v) => v,
             _ => return None,
         };
+        decode_float_keys(bytes)
+    }
+
+    pub fn decode_float_keys(bytes: &[u8]) -> Option<Vec<Key>> {
         if u32_at(bytes, 0)? != 2 {
             return None;
         }
         let n = u32_at(bytes, 4)?;
-        if n > 100_000 {
+        if n > 100_000 || bytes.len() < 16 + n * 18 {
             return None;
         }
         let times_at = 8 + n * 14;
