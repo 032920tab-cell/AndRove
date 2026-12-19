@@ -5559,17 +5559,24 @@ mod scene_cache_tests {
     }
 
     #[test]
-    fn owned_compound_mesh_tips_when_only_one_foot_reaches_the_deck() {
+    fn owned_compound_mesh_balances_only_when_both_feet_reach_the_deck() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),
             ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
         for (sign,height) in [(-1.,2.),(1.,2.),(-1.,1.),(1.,1.)] {
-            // The deck covers the center of mass but ends inside the gap.
+          for (round,offset) in [(false,6.),(true,6.),(true,2.)] {
+            // At offset 2 the cap reaches both feet with unequal areas.
+            // At offset 6 the deck ends inside the gap for either shape.
+            let (shape,size,rotation) = if round {
+                (2,[2,16,16],[0,-1,0,1,0,0,0,0,1])
+            } else {
+                (1,[16,2,12],[1,0,0,0,1,0,0,0,1])
+            };
             let store=created(json!([
                 {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
                 {"id":"deck","class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[16,2,12]},
+                    "properties":{"Anchored":true,"CanCollide":true,"Shape":shape,"Size":{"$vector3":size},
                         "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
-                        "CFrame":{"position":[sign*6.,-1,0],"rotation_id":2}}},
+                        "CFrame":{"position":[sign*offset,-1,0],"rotation":rotation}}},
                 {"id":"1:1","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
                     "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[24,2,8]},
                         "PhysicalConfigData":{"$bytes_hex":platform_hex(5)},"NetworkOwnerV3":9,
@@ -5584,7 +5591,13 @@ mod scene_cache_tests {
             let step=owner.advance(&view,&parents,9,true,0.2);
             assert_eq!(step.parts.len(),1,"{:?}",owner.simulation.skipped);
             let p=&step.parts[0];
-            assert!(sign*p.angular[2]>0.1 && p.position[1]<0.99,"{sign} {height} {p:?}");
+            if offset == 2. {
+                assert!(p.angular.iter().all(|v|v.abs()<1e-5) && (p.position[1]-1.).abs()<1e-5,
+                    "{sign} {height} {p:?}");
+            } else {
+                assert!(sign*p.angular[2]>0.1 && p.position[1]<0.99,"{sign} {height} {p:?}");
+            }
+          }
         }
     }
 

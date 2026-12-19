@@ -1236,12 +1236,13 @@ fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
                 let inv = transpose_mat(&part.rotation);
                 let origin = mul_mat_vec(&inv,sub3(point,part.position));
                 let axis = mul_mat_vec(&inv,scale3(n,-1.));
-                box_contact::mesh_patch(&local,mesh,origin,axis,|p| {
+                let pivot = mul_mat_vec(&inv,sub3(center,part.position));
+                box_contact::mesh_patch(&local,mesh,origin,axis,Some(pivot),|p| {
                     emit(add3(sub3(part.position,center),mul_mat_vec(&part.rotation,p)));
                 });
             }
             (None,Some(mesh)) => {
-                box_contact::mesh_patch(part,mesh,point,n,|p| emit(sub3(p,center)));
+                box_contact::mesh_patch(part,mesh,point,n,Some(center),|p| emit(sub3(p,center)));
             }
             (Some(mesh),Some(fixed)) => {
                 let moving = posed.get_or_insert_with(|| mesh.at_pose(part));
