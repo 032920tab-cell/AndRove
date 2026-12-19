@@ -431,6 +431,25 @@ mod tests {
     }
 
     #[test]
+    fn stream_decoder_caps_frames_per_feed() {
+        // A hostile peer could stream a long run of zero-length frames (one
+        // 0x00 byte each) to grow the output vector without bound. The decoder
+        // must stop with an error instead. MAX_MESSAGES_PER_FEED is 4096, and
+        // the limit is checked after each push, so the 4097th frame trips it.
+        let mut decoder = FrameDecoder::default();
+        assert_eq!(
+            decoder.feed(&vec![0u8; 4097]),
+            Err(ChannelError("too many frames in one feed"))
+        );
+        // The error path resets, so the decoder keeps working afterwards.
+        assert_eq!(
+            decoder.feed(&[0, 1, b'x']),
+            Ok(vec![b"".to_vec(), b"x".to_vec()])
+        );
+        decoder.finish().unwrap();
+    }
+
+    #[test]
     fn reliable_header_matches_python_vectors() {
         let header = reliable_header(4, 0x1020_3040).unwrap();
         assert_eq!(header, [6, 1, 4, 0x10, 0x20, 0x30, 0x40]);
