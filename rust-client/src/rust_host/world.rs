@@ -7776,7 +7776,9 @@ fn set_property_value_watched(
             key,
             "PivotOffset" | "PrimaryPart" | "Part0" | "Part1" | "Attachment0" | "Attachment1"
             | "Anchored" | "Massless" | "RootPriority" | "CanCollide" | "CanTouch" | "CanQuery"
-        ) {
+        ) || (matches!(key, "Size" | "Shape" | "CollisionGroup" | "CollisionGroupId")
+            && class.as_deref().is_some_and(|c| class_is_a(c, "BasePart")))
+        {
             mutation["_base_physics_input"] = json!(old_value);
         }
         mutation["_base_local_revision"] = json!(base_local_revision);

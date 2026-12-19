@@ -277,6 +277,38 @@ fn worker_pivot_inputs_replay_in_order_and_reject_deleted_primary_targets() {
 }
 
 #[test]
+fn worker_geometry_checks_effective_replicated_part_fields() {
+    for (key, initial, wire, newer, edit, expected) in [
+        ("Size", json!({"$vector3":[2,2,2]}), "Size", json!({"$vector3":[6,2,2]}),
+            "Vector3.new(3,3,3)", "p.Size.X==6"),
+        ("Shape", json!(1), "shape", json!(0), "Enum.PartType.Cylinder", "p.Shape==Enum.PartType.Ball"),
+        ("CollisionGroup", json!("Default"), "CollisionGroupReplicate", json!("\u{1}Ghost"),
+            "'Players'", "p.CollisionGroup=='Ghost'"),
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        let receive = |seq: u64, property: &str, value: &Json| {
+            root.borrow_mut().apply_delta(&json!({
+                "version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":"part","property":property,"value":value}
+                ]
+            }), None).unwrap();
+        };
+        receive(1, key, &initial);
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.load(format!("workspace.Part.{key}={edit}")).exec().unwrap();
+        receive(2, wire, &newer);
+        let check = format!("local p=workspace.Part; assert({expected}, '{key}')");
+        lua.load(&check).exec().unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, 0, "{key}");
+        assert_eq!(report.conflicts.len(), 1, "{key}");
+        for vm in [&lua, &worker] {
+            vm.load(&check).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn replicated_physics_changes_preempt_worker_toggles_without_blocking_unrelated_edits() {
     for (key, initial, changed) in [
         ("Anchored", json!(false), json!(true)),
