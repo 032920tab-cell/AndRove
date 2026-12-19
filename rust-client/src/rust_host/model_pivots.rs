@@ -795,18 +795,28 @@ pub(crate) fn move_members_match(
     current.iter().all(|r| expected.remove(r.id.as_str()))
 }
 
-// Scale and bulk commands replay deterministic writes, advancing the world
-// counter once per field. Only map the nodes actually written, before events.
+// Keep the worker's actual output fences even if replay rejects the batch
+// or the root solver writes a different subset of the model.
+fn batch_results(ctx: &WorldRef, writes: &[world::PoseWrite]) -> Json {
+    let mut stamp = ctx.borrow().local_revision_stamp();
+    let mut results = serde_json::Map::new();
+    for write in writes {
+        for _ in &write.fields {
+            stamp = stamp.wrapping_add(1).max(1);
+        }
+        results.insert(write.id.clone(), json!(stamp));
+    }
+    Json::Object(results)
+}
+
 fn reconcile_batch(
-    ctx: &WorldRef, actor: &WorldRef, writes: &[world::PoseWrite], mut stamp: u64,
+    ctx: &WorldRef, actor: &WorldRef, writes: &[world::PoseWrite], results: &Json,
     revisions: &mut HashMap<(String, u64), u64>,
 ) {
     let root = ctx.borrow();
     let mut worker = actor.borrow_mut();
     for write in writes {
-        for _ in &write.fields {
-            stamp = stamp.wrapping_add(1).max(1);
-        }
+        let Some(stamp) = results[&write.id].as_u64() else { continue };
         let Some(actual) = root.nodes.local_revision(&write.id) else { continue };
         if actual != stamp {
             revisions.insert((write.id.clone(), stamp), actual);

@@ -551,6 +551,40 @@ fn sequential_actor_writes_survive_independent_revision_counters() {
 }
 
 #[test]
+fn rejected_scale_and_bulk_moves_fence_all_follow_up_writes() {
+    for operation in [
+        "m:ScaleTo(amount)",
+        "workspace:BulkMoveTo({m.A,m.B},{CFrame.new(-amount,0,0),CFrame.new(amount,0,0)})",
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        worker.load(format!(r#"
+            local m,amount=workspace.Mover,4
+            {operation}
+            m.A.Transparency=.25
+            m.B.Transparency=.5
+            workspace.Part.Anchored=true
+        "#)).exec().unwrap();
+        lua.load(format!("local m,amount=workspace.Mover,6; {operation}")).exec().unwrap();
+        let journal = actor_journal(&actor);
+        for write in &journal[1..3] {
+            let id = write["id"].as_str().unwrap();
+            assert_eq!(root.borrow().nodes.local_revision(id), write["_base_local_revision"].as_u64());
+        }
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+        assert_eq!(report.applied, 1, "{operation}: {report:?}");
+        assert_eq!(report.conflicts.len(), 3);
+        for vm in [&lua, &worker] {
+            vm.load(r#"
+                local m=workspace.Mover
+                assert(m.A.Transparency==0 and m.B.Transparency==0)
+                assert(workspace.Part.Anchored)
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn rejected_pivot_cannot_authorize_a_later_property_write() {
     let (lua, root, worker, actor) = setup_worlds();
     prepare_pivot_model(&lua, &root, &actor);

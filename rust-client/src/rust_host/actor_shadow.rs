@@ -129,7 +129,7 @@ fn remember_rejected(row: &Json, rejected: &mut HashMap<String, HashSet<u64>>) {
             rejected.entry(id.to_owned()).or_default().insert(n);
         }
     }
-    if let Some(results) = row["_joint_results"].as_object() {
+    if let Some(results) = row["_batch_results"].as_object() {
         for (id, n) in results {
             if let Some(n) = n.as_u64() {
                 rejected.entry(id.clone()).or_default().insert(n);
@@ -507,7 +507,7 @@ pub(crate) fn merge_actor_journal_traced(
                     // A motor may drive several limbs. Only translate revisions
                     // for objects actually written by both solvers: a checkpoint
                     // can produce a different set after root motion.
-                    if let Some(results) = row.get("_joint_results").and_then(Json::as_object) {
+                    if let Some(results) = row.get("_batch_results").and_then(Json::as_object) {
                         let root = root_world.borrow();
                         let mut worker = actor_world.borrow_mut();
                         for (id, result) in results {

@@ -252,7 +252,7 @@ fn commit(
     let command = if actor {
         Some(
             json!({"kind":"bulk_move","receiver":root,"cframe_only":cframe_only,
-        "revision_start":ctx.borrow().local_revision_stamp(),
+        "_batch_results":batch_results(ctx, &prepared.writes),
         "requests":requests.iter().map(|r|json!({"id":r.id,"target":r.target.json()})).collect::<Vec<_>>(),
         "affected":prepared.writes.iter().map(|w|&w.id).collect::<Vec<_>>(),"fingerprint":prepared.fingerprint}),
         )
@@ -374,9 +374,8 @@ pub(crate) fn replay(
         return Ok(false);
     }
     let mut prepared = prepared?;
-    let stamp = row["revision_start"].as_u64().ok_or_else(|| err("missing bulk move revision"))?;
     let changes = world::apply_pose_batch(ctx, &mut prepared.writes, mode)?;
-    reconcile_batch(ctx, actor, &prepared.writes, stamp, revisions);
+    reconcile_batch(ctx, actor, &prepared.writes, &row["_batch_results"], revisions);
     world::pose_events(lua, ctx, changes)?;
     Ok(true)
 }
