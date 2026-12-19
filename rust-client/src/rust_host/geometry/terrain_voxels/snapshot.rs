@@ -78,6 +78,73 @@ fn terrain_cut_runs_round_trip_full_grid_and_scattered_indices() {
     assert!(sparse.ranges().flatten().eq([999999, 2, 4, 5, 6, 3, 0]));
 }
 
+// FillBlock and FillRegion visit X/Y/Z in order. A complete box needs
+// only its bounds; the first row and slab establish the two inner strides.
+#[derive(Default)]
+enum PendingCuts {
+    #[default]
+    Empty,
+    Ordered { min: [i32; 3], max: [i32; 3], last: [i32; 3] },
+    Scattered(Vec<[i32; 3]>),
+}
+
+impl PendingCuts {
+    fn push(&mut self, p: [i32; 3]) {
+        match self {
+            Self::Empty => *self = Self::Ordered { min: p, max: p, last: p },
+            Self::Scattered(cells) => cells.push(p),
+            Self::Ordered { min, max, last } => {
+                let [x, y, z] = *last;
+                let next = if p[0] == x && p[1] == y {
+                    z.checked_add(1) == Some(p[2]) && (z < max[2] || (x == min[0] && y == min[1]))
+                } else if p[0] == x {
+                    z == max[2] && p[2] == min[2] && y.checked_add(1) == Some(p[1])
+                        && (y < max[1] || x == min[0])
+                } else {
+                    last[1..] == max[1..] && p[1..] == min[1..] && x.checked_add(1) == Some(p[0])
+                };
+                if next {
+                    for i in 0..3 { max[i] = max[i].max(p[i]); }
+                    *last = p;
+                } else {
+                    let mut cells = Self::prefix(*min, *max, *last);
+                    cells.push(p);
+                    *self = Self::Scattered(cells);
+                }
+            }
+        }
+    }
+
+    fn prefix(min: [i32; 3], max: [i32; 3], last: [i32; 3]) -> Vec<[i32; 3]> {
+        let mut cells = Vec::new();
+        for x in min[0]..=max[0] {
+            for y in min[1]..=max[1] {
+                for z in min[2]..=max[2] {
+                    cells.push([x,y,z]);
+                    if [x,y,z] == last { return cells; }
+                }
+            }
+        }
+        cells
+    }
+}
+
+#[test]
+fn terrain_pending_box_preserves_partial_rows_and_gaps() {
+    let mut full = PendingCuts::default();
+    for x in -32..32 {
+        for y in -32..32 {
+            for z in -32..32 { full.push([x,y,z]); }
+        }
+    }
+    assert!(matches!(full, PendingCuts::Ordered { min, max, last }
+        if min == [-32;3] && max == [31;3] && last == max));
+    let mut edits = PendingCuts::default();
+    let points = [[0,0,0],[0,0,1],[0,1,0],[0,1,1],[1,0,0],[1,1,0]];
+    for p in points { edits.push(p); }
+    assert!(matches!(edits, PendingCuts::Scattered(cells) if cells == points));
+}
+
 // A sparse edit supersedes the decoded geometry inside its four-stud
 // footprint. Keep the received property immutable and copy it only on
 // the first actual cut. All spatial consumers read the same override.
@@ -89,7 +156,7 @@ pub(super) struct Cuts {
     shape: [usize; 3],
     split: [usize; 3],
     indices: CutRuns,
-    pending: Option<Vec<[i32; 3]>>,
+    pending: Option<PendingCuts>,
 }
 
 impl Cuts {
@@ -120,7 +187,7 @@ impl Cuts {
         let factor = split.iter().product::<usize>();
         // Even below the memory limit an aligned edit may need no
         // subdivision at all. Keep the direct path for native grids.
-        let pending = (needs_edges || factor > 1).then(Vec::new);
+        let pending = (needs_edges || factor > 1).then(PendingCuts::default);
         if needs_edges || g.occupancy.len() > 1_000_000 / factor {
             let [_, ny, nz] = g.shape;
             let mut first = g.shape;
@@ -215,8 +282,18 @@ impl Cuts {
     }
 
     pub(super) fn apply(mut self, ctx: &WorldRef, id: &str) {
-        if let Some(mut cells) = self.pending.take() {
-            if cells.is_empty() { return; }
+        if let Some(pending) = self.pending.take() {
+            let mut cells = match pending {
+                PendingCuts::Empty => return,
+                PendingCuts::Ordered { min, max, last } if last == max => {
+                    let end = max.map(|x| x.saturating_add(1));
+                    self.fit_budget(std::array::from_fn(|i| vec![min[i], end[i]]));
+                    self.record_box(min, end);
+                    return self.update(ctx, id, MATERIAL_AIR);
+                }
+                PendingCuts::Ordered { min, max, last } => PendingCuts::prefix(min, max, last),
+                PendingCuts::Scattered(cells) => cells,
+            };
             cells.sort_unstable();
             cells.dedup();
             let mut min = cells[0];
