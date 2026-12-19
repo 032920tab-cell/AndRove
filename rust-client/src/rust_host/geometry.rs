@@ -3990,7 +3990,11 @@ pub(crate) fn ladder_cuts(
     let cache = world.ray_cache.borrow();
     let mut nearby = false;
     let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3]| -> mlua::Result<bool> {
-        if row.flags & PREP_POSE != 0 && !bounds.overlaps_center_extents(pos, ext) { return Ok(true); }
+        if row.flags & PREP_POSE != 0 && (!bounds.overlaps_center_extents(pos, ext)
+            || !crate::humanoid_motion::ladder_strip_overlaps(origin, dir, pos, ext))
+        {
+            return Ok(true);
+        }
         let class = world.nodes.class_name(&row.id).unwrap_or_default();
         if !in_ray_root(&world, &row.id, root, &mut first_parent, &mut membership, &mut root_work)?
             || !filtered_in_world(&world, &row.id, class, &cf)? {

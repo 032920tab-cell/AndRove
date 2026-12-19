@@ -717,6 +717,28 @@ mod checks {
     }
 
     #[test]
+    fn diagonal_ladder_scan_skips_side_clutter() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v=Vector3.new
+            local function part(x,y,z)
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.Size,p.Position=true,v(1,.0625,.25),v(x,y,z)
+                return p
+            end
+            local root=part(0,20,0)
+            root.CFrame=CFrame.lookAt(root.Position,v(3,20,-4))
+            for i=1,100 do part(2,26+i*.25,-.25) end
+            local lower=part(1.5,21,-2)
+            part(1.5,22,-2)
+            local s=Instance.new("ControllerPartSensor",root)
+            s.SensorMode=Enum.SensorMode.Ladder
+            s.LadderSearchHeight,s.LadderSearchOffset,s.SearchDistance=64,0,4
+            assert(s.SensedPart==lower,"off-axis blocks crowded out diagonal ladder")
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn ladder_scan_ignores_decorations_and_repeated_edges_before_thin_rungs() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"

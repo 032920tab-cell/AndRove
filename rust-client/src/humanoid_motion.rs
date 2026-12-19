@@ -2061,6 +2061,17 @@ pub(crate) fn rung_faces(
     })
 }
 
+/// The broad phase already checked the X and Z axes of the segment's
+/// bounds. The remaining separating axis is perpendicular to the path.
+/// Vertical ray pitch doesn't change this horizontal projection.
+pub(crate) fn ladder_strip_overlaps(
+    origin: Vec3, dir: Vec3, center: Vec3, extent: Vec3,
+) -> bool {
+    let across = (center[0] - origin[0]) * dir[2] - (center[2] - origin[2]) * dir[0];
+    let radius = extent[0] * dir[2].abs() + extent[2] * dir[0].abs();
+    across.abs() <= radius + 1e-8
+}
+
 /// Reserve the fixed scan budget for distinct boundaries, including the
 /// regular grid. Coincident faces should never crowd out a later thin rung.
 pub(crate) fn insert_ladder_cut(cuts: &mut [f64], n: &mut usize, y: f64) -> bool {
@@ -2118,6 +2129,13 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
     let x = p[0] + dir[0] * reach;
     let z = p[2] + dir[2] * reach;
     world.query([p[0].min(x), foot, p[2].min(z)], [p[0].max(x), top, p[2].max(z)], scratch);
+    if dir[0] != 0. && dir[2] != 0. {
+        scratch.retain(|&id| {
+            let c = world.collider(id);
+            let extent = std::array::from_fn(|i| (c.maximum[i] - c.minimum[i]) * 0.5);
+            ladder_strip_overlaps(p, dir, c.center, extent)
+        });
+    }
     if scratch.is_empty() { return None; }
     let count = (((top - foot) / LADDER_RAY_SPACING).ceil() as usize).clamp(2, 64);
     let mut cuts = [0.; 129];
@@ -3347,6 +3365,19 @@ mod tests {
                 assert_eq!(hit.is_some(), expected, "x={x} spacing={spacing}");
             }
         }
+    }
+
+    #[test]
+    fn diagonal_ladder_scan_skips_side_clutter() {
+        let dir = [0.6, 0., -0.8];
+        let mut parts: Vec<_> = (0..100).map(|i|
+            block([0.8, 3. + i as f64 * 0.015, -0.1], [0.1, 0.01, 0.1])
+        ).collect();
+        for y in [1.,2.] {
+            parts.push(block([0.6,y,-0.8], [1.,0.0625,0.25]));
+        }
+        let world = floor_world(parts);
+        assert_eq!(ladder_ahead(&world, [0.,3.,0.], &r15(), dir, &mut vec![]), Some([0.,0.,1.]));
     }
 
     #[test]
