@@ -10572,6 +10572,32 @@ mod tests {
     }
 
     #[test]
+    fn position_only_correction_keeps_launch_motion_cancelled_by_steering() {
+        use prediction_rewind::{Rewind, SeatLaunch, StepInput};
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        rewind.record_input(1, 101, StepInput { direction: [-1., 0., 0.], jump: Some(50.) });
+        rewind.record_seat_launch(SeatLaunch {
+            position: [0., 10., 0.], rotation: sim.rotation, velocity: [10., 0., 0.], speed: 50.,
+        });
+        rewind.record_input(2, 106, StepInput::default());
+        rewind.advance(&mut sim, 104, None, 0., |_, _| {}).unwrap();
+        assert_eq!(sim.state.velocity[0], 0.);
+        let mut corrected = sim.state.center;
+        corrected[2] += 1.;
+        let pose = server_pose(104, corrected, sim.state.velocity[1]);
+        rewind.advance(&mut sim, 110, None, 0., |_, _| {}).unwrap();
+        let before = sim.state;
+        assert_eq!(before.velocity[0], 10.);
+        rewind.advance(&mut sim, 110, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.report()["replayed_steps"], 6);
+        assert_eq!(sim.state.velocity[0], before.velocity[0]);
+        assert!((sim.state.center[0] - before.center[0]).abs() < 1e-7);
+        assert_eq!(sim.state.center[2], corrected[2]);
+    }
+
+    #[test]
     fn midair_vehicle_correction_preserves_only_the_server_confirmed_drift() {
         use prediction_rewind::{Rewind, SeatLaunch, StepInput};
         let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();

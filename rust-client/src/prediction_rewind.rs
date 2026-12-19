@@ -1008,9 +1008,12 @@ impl Rewind {
         {
             simulator.launch_drift = [0, 2].map(|axis| {
                 let old = f64::from(at_step.launch_drift[axis / 2]);
+                // A matching zero can be steering against the launch.
+                // Only a change to zero is an authoritative stop.
+                let stopped = pose.velocity[axis] == 0. && at_step.body.velocity[axis] != 0.;
                 let steering = at_step.body.velocity[axis] - old;
                 let drift = pose.velocity[axis] - steering;
-                if pose.velocity[axis] == 0. || !drift.is_finite() || drift.abs() > 1.0e6 {
+                if stopped || !drift.is_finite() || drift.abs() > 1.0e6 {
                     0.
                 } else {
                     drift
