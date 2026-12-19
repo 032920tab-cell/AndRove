@@ -2057,14 +2057,26 @@ fn stacked_walk_probes_only_evaluate_the_reachable_storey() {
     let a = [-1.,120.,0.];
     let b = [1.,120.,0.];
     FLOOR_CHECKS.with(|count| count.set(0));
+    FLOOR_CANDIDATES.with(|count| count.set(0));
     assert!(check_walk_step(&nav,&params,a,b));
     assert!(walk_los_clear(&nav,&params,a,b,1.,""));
     assert_eq!(FLOOR_CHECKS.with(|count| count.get()),3);
+    assert_eq!(FLOOR_CANDIDATES.with(|count| count.get()),3);
+    // A top just beyond the band can hide an otherwise valid floor.
+    // Keep the same deduplication result as an unrestricted query.
+    lua.load(r#"
+        local p=Instance.new("Part",workspace)
+        p.Anchored,p.Size,p.Position=true,Vector3.new(40,.25,20),Vector3.new(0,120.125,0)
+    "#).exec().unwrap();
+    let nav = NavWorld::build(&ctx,&params,Bounds { low: [-20.;3], high: [20.,250.,20.] }).unwrap();
+    assert!(nav.layers_between(0.,0.,&params,119.9,120.1).is_empty());
+    assert_eq!(nav.layers_between(0.,0.,&params,120.2,120.3)[0].y,120.25);
 }
 
 #[cfg(test)]
 thread_local! {
     static FLOOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FLOOR_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[test]
@@ -3149,7 +3161,12 @@ impl NavWorld {
         let mut overflow = Vec::new();
         for &obs_idx in &self.solid_buckets[bidx] {
             let obs = &self.solids[obs_idx as usize];
-            if x < obs.bounds.low[0] - 1e-4
+            // Keep the next 0.4 studs above the band: a higher top
+            // suppresses its lower neighbor even if it isn't selectable.
+            // Round after subtracting the margin to match FloorLayer.
+            if f64::from((obs.bounds.high[1] + 1e-4) as f32) < low
+                || f64::from((obs.bounds.low[1] - 0.4001) as f32) > high
+                || x < obs.bounds.low[0] - 1e-4
                 || x > obs.bounds.high[0] + 1e-4
                 || z < obs.bounds.low[2] - 1e-4
                 || z > obs.bounds.high[2] + 1e-4
@@ -3157,6 +3174,9 @@ impl NavWorld {
                 continue;
             }
             if let Some((_, y_top)) = obs.geom.vertical_span_at(x, z) {
+                if f64::from(y_top as f32) < low || f64::from((y_top - 0.4) as f32) > high {
+                    continue;
+                }
                 if cand_len < candidate_ys.len() {
                     candidate_ys[cand_len] = y_top;
                     cand_len += 1;
@@ -3175,6 +3195,8 @@ impl NavWorld {
             overflow.as_mut_slice()
         };
         let cand_len = candidate_ys.len();
+        #[cfg(test)]
+        FLOOR_CANDIDATES.with(|count| count.set(count.get()+cand_len));
         candidate_ys.sort_unstable_by(|a, b| a.total_cmp(b));
         let mut out = ColumnLayers::default();
         // Deduplicate close surfaces (preferring the highest surface within 0.4 studs).
