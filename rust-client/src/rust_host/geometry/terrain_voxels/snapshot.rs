@@ -1,5 +1,17 @@
 use super::*;
 
+// A decoded fractional pitch can put an aligned edit boundary a few
+// floating-point steps either side of an integer. Keep genuinely partial
+// cells out of the cut, including when refinement hits the grid budget.
+fn aligned_index(index: f64) -> f64 {
+    let nearest = index.round();
+    if (index - nearest).abs() <= 4. * f64::EPSILON * index.abs() {
+        nearest
+    } else {
+        index
+    }
+}
+
 // A sparse edit supersedes the decoded geometry inside its four-stud
 // footprint. Keep the received property immutable and copy it only on
 // the first actual cut. All spatial consumers read the same override.
@@ -21,7 +33,7 @@ impl Cuts {
         let mut count = g.occupancy.len();
         for i in 0..3 {
             let pitch = g.cell_size[i];
-            let aligned = |v: f64| v.is_finite() && v.fract() == 0.;
+            let aligned = |v: f64| v.is_finite() && aligned_index(v).fract() == 0.;
             for n in 1..=256 {
                 if count * n > 1_000_000 {
                     break;
@@ -46,8 +58,8 @@ impl Cuts {
     pub(super) fn record(&mut self, pos: [i32; 3]) {
         let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
             let low = f64::from(pos[i]) * CELL_SIZE - self.origin[i];
-            let first = (low / self.pitch[i]).ceil() as usize;
-            let end = ((low + CELL_SIZE) / self.pitch[i]).floor() as usize;
+            let first = aligned_index(low / self.pitch[i]).ceil() as usize;
+            let end = aligned_index((low + CELL_SIZE) / self.pitch[i]).floor() as usize;
             first..end.min(self.shape[i])
         });
         if xs.is_empty() || ys.is_empty() || zs.is_empty() {
@@ -91,7 +103,7 @@ impl Cuts {
                 return;
             };
             let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
-                let index = |v: i32| (f64::from(v) * CELL_SIZE - self.origin[i]) / self.pitch[i];
+                let index = |v: i32| aligned_index((f64::from(v) * CELL_SIZE - self.origin[i]) / self.pitch[i]);
                 (index(min[i]).ceil() as usize)..(index(max[i]).floor() as usize).min(self.shape[i])
             });
             if xs.is_empty() || ys.is_empty() || zs.is_empty() {

@@ -1869,6 +1869,33 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn fractional_snapshot_pitch_leaves_no_strip_after_a_cut() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[2.4,4,4],
+            "dimensions":[10,1,1],"occupancy":vec![true;10],"material":896
+        }}
+    })]);
+    lua.load(r#"
+        local t,v=workspace.Terrain,Vector3.new
+        local function hit(x)
+            return workspace:Raycast(v(x,8,2),v(0,-12,0))
+        end
+        assert(hit(12.25))
+        local region = Region3.new(v(12,0,0),v(16,4,4))
+        t:ReplaceMaterial(region,4,Enum.Material.Rock,Enum.Material.Sand)
+        assert(hit(12.25).Material==Enum.Material.Sand and hit(15.75).Material==Enum.Material.Sand)
+        assert(hit(11.75).Material==Enum.Material.Rock and hit(16.25).Material==Enum.Material.Rock)
+        t:FillBlock(CFrame.new(14,2,2),v(4,4,4),Enum.Material.Air)
+        assert(not hit(12.25), "left edge still blocks ray")
+        assert(not hit(15.75), "right edge still blocks ray")
+        assert(hit(11.75) and hit(16.25), "neighbor lost")
+        assert((t:GetClosestPointOnSurface(v(12.25,2,2))-v(12,2,2)).Magnitude<.001)
+    "#).exec()
+}
+
+#[test]
 fn closest_terrain_point_uses_solid_layers_and_live_edits() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
