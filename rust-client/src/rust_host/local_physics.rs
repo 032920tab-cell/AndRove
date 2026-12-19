@@ -3253,6 +3253,11 @@ fn moving_support_load(
             if !plane && cones.is_none() && stationary_pin(ctx, part, velocity) {
                 return false;
             }
+            // A rigid link has no slack. Even a purely transverse
+            // translation starts an arc during the first substep.
+            if class == "RodConstraint" && cones.is_none() && angular == [0.; 3] {
+                return non_zero_vec3(velocity);
+            }
             // A translating pin can exhaust the slack during the last
             // substep. The squared distance is convex over a straight
             // flight, so only the two endpoints can be farthest away.

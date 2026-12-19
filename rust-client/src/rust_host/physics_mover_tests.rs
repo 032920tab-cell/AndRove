@@ -4082,7 +4082,6 @@ fn slack_stops_engage_when_a_later_substep_reaches_the_limit() {
                 pair("RopeConstraint",reverse,4,v(0,0,80))
                 pair("SpringConstraint",reverse,4,v(-30,0,0))
                 pair("SpringConstraint",reverse,3,v(30,0,0))
-                pair("RodConstraint",reverse,5,v(0,0,8))
             end
         "#).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 6, 1./60.);
@@ -8394,9 +8393,10 @@ fn mechanical_pins_resample_support_motion_between_substeps() {
                 if offset>0 then joint.Length=offset end
                 base.AssemblyLinearVelocity=v(6,0,0)
                 workspace:StepPhysics(1/15,{bob})
-                -- Projection uses the sampled support pose at the beginning
-                -- of each of four 1/60 s substeps.
-                near(bob.Position,v(offset+.3,50,0),class)
+                -- Rods follow the pin through the last substep. Hinges and
+                -- sockets still project against its pose at substep start.
+                local elapsed=if class=="RodConstraint" then 1/15 else 3/60
+                near(bob.Position,v(offset+6*elapsed,50,0),class)
                 near(bob.AssemblyLinearVelocity,v(6,0,0),class)
                 near(base.Position,v(0,50,0),"excluded base")
                 joint:Destroy()
@@ -12936,6 +12936,54 @@ fn fast_passive_orbits_keep_phase_and_speed_across_step_sizes() {
             j:Destroy()
         end
     "#);
+}
+
+#[test]
+fn translating_rod_preserves_length_and_tangential_speed_in_the_anchor_frame() {
+    for automatic in [false,true] {
+        for hz in [60,15] {
+            let (lua,ctx,sched) = tests::setup_world(Vec::new());
+            lua.globals().set("hz",hz).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                cases = {}
+                for _,reverse in {false,true} do
+                    for _,speed in {Vector3.xAxis*6,Vector3.zAxis*8,Vector3.new(-6,0,8)} do
+                        local base = Instance.new("Part",workspace)
+                        base.Anchored,base.CanCollide = true,false
+                        base.Position = Vector3.new(0,50,#cases*10)
+                        local tip = Instance.new("Part",workspace)
+                        tip.CanCollide,tip.Position = false,base.Position+Vector3.xAxis*5
+                        local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                        local rod = Instance.new("RodConstraint",workspace)
+                        rod.Length = 5
+                        rod.Attachment0,rod.Attachment1 = if reverse then b else a,if reverse then a else b
+                        table.insert(cases,{base,tip,speed,base.Position})
+                    end
+                end
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("for _,t in cases do t[1].AssemblyLinearVelocity=t[3] end").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,1,1./f64::from(hz));
+            } else {
+                lua.load("workspace:StepPhysics(1/hz)").exec().unwrap();
+            }
+            lua.load(r#"
+                for i,t in cases do
+                    local base,tip,speed,start = unpack(t)
+                    local r = tip.Position - (start + speed/hz)
+                    local v = tip.AssemblyLinearVelocity - speed
+                    local theta = speed.Z/(5*hz)
+                    local expected = Vector3.new(math.cos(theta),0,-math.sin(theta))*5
+                    assert((r-expected).Magnitude < .00001,i.." radius "..tostring(r))
+                    assert(math.abs(v.Magnitude-speed.Z)<.0001,i.." speed "..v.Magnitude)
+                    assert(math.abs(v:Dot(r.Unit))<.0001,i.." radial drift")
+                    assert(base.Position == start)
+                end
+            "#).exec().unwrap();
+        }
+    }
 }
 
 #[test]

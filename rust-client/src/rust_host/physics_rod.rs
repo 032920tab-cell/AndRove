@@ -6,6 +6,7 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
         ConstraintEndpoint::Static { velocity, angular, .. } =>
             (!non_zero_vec3(*velocity) && !non_zero_vec3(*angular))
                 || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { winch: None, .. }
+                    | ConstraintKind::Rod { limits: None, .. }
                     | ConstraintKind::Spring { limits_enabled: true, .. }
                     | ConstraintKind::Prismatic { limits_enabled: true, .. })),
         ConstraintEndpoint::Assembly { .. } => true,
