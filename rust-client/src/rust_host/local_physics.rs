@@ -2950,7 +2950,7 @@ fn active_mechanical_constraint_parts(
             let moving = part_has_active_local_velocity(ctx, base) && {
                 let (origin,_) = read_part_frame(ctx, base)?;
                 let (v,w) = support_motion(ctx, base, origin, pivot);
-                support_point_moves(ctx, base, v, w, dt, idle_support_dt) || spin.spin_load(&r,&s,w)
+                pivot_moves(ctx, base, v, w) || spin.spin_load(&r,&s,w)
             };
             if !moving {
                 if read_gravity(ctx, world_root_id) == 0. {
@@ -3033,16 +3033,19 @@ fn active_mechanical_constraint_parts(
     Some([u0.then_some(part0), u1.then_some(part1)])
 }
 
-// If translation cancels orbital velocity at this instant, only the latter
-// rotates on the next substep.
+// A pivot samples the end of flight, so even one step breaks an
+// instantaneous cancellation between orbital and linear velocities.
+fn pivot_moves(ctx: &world::WorldRef, part: &str, speed: [f64; 3], angular: [f64; 3]) -> bool {
+    non_zero_vec3(speed) || (non_zero_vec3(angular)
+        && read_vec3_prop(ctx, part, "AssemblyLinearVelocity").is_some_and(non_zero_vec3))
+}
+
 fn support_point_moves(
     ctx: &world::WorldRef, part: &str, speed: [f64; 3], angular: [f64; 3],
     dt: f64, idle_support_dt: &mut Option<f64>,
 ) -> bool {
     if non_zero_vec3(speed) { return true; }
-    if !non_zero_vec3(angular)
-        || !read_vec3_prop(ctx, part, "AssemblyLinearVelocity").is_some_and(non_zero_vec3)
-    {
+    if !pivot_moves(ctx, part, speed, angular) {
         return false;
     }
     // Virtual supports start at the source pose each frame. A single
@@ -3216,7 +3219,7 @@ fn moving_support_load(
         }
         "TorsionSpringConstraint" => false,
         "HingeConstraint" | "BallSocketConstraint" | "UniversalConstraint" =>
-            support_point_moves(ctx, part, velocity, angular, dt, idle_support_dt),
+            pivot_moves(ctx, part, velocity, angular),
         _ => {
             let Some((tip, other)) = read_attachment_world_frame(ctx, other_att)
                 else { return false };
@@ -3893,6 +3896,28 @@ fn spring_tolerance(length: f64) -> f64 {
 }
 
 impl MechanicalConstraintSpec {
+    fn advance_pin(&mut self, side: usize, linear: [f64; 3], h: f64,
+                   bodies: &mut [SimulatedAssembly], sample: Option<&mut loads::Sample>) {
+        let (ep, other) = if side == 0 { (&mut self.ep0, &self.ep1) } else { (&mut self.ep1, &self.ep0) };
+        if let ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular } = ep {
+            let old_axis = col0(world_rot);
+            let travel = advance_support(world_rot, *angular, Some((velocity, linear)), h);
+            *world_pos = add3(*world_pos, travel);
+            // fixed_drive solved the free speed about the old axis. Carry
+            // it to the new axis before projection, otherwise each turn
+            // attenuates even a constant motor speed by cos(turn).
+            if matches!(self.kind, ConstraintKind::Hinge(_)) && old_axis != col0(world_rot) {
+                if let Some(i) = other.body() {
+                    let speed = dot3(old_axis, sub3(bodies[i].ang_vel, *angular));
+                    let delta = scale3(sub3(col0(world_rot), old_axis), speed);
+                    loads::solve(sample, self, bodies, h, |b| {
+                        b[i].ang_vel = add3(b[i].ang_vel, delta);
+                    });
+                }
+            }
+        }
+    }
+
     fn has_pivot_pin(&self) -> bool {
         matches!(self.kind, ConstraintKind::Hinge(_)) || pivots::pivot(self)
     }
@@ -5621,7 +5646,7 @@ fn run_simulation(
     // Exact impacts use the relative velocity of both ends. Advance
     // the virtual pin alongside the load before checking the predicted
     // impact, not again at the beginning of the next substep.
-    let mut translating_pins = Vec::new();
+    let mut end_pins = Vec::new();
     let mut spinning_pins = Vec::new();
     moving_pins.retain(|&(index, side, linear)| {
         let mc = &mech_constraints[index];
@@ -5653,11 +5678,9 @@ fn run_simulation(
         }
         // Pivot projection enforces coincident attachment positions at
         // the end of flight, even when the frame has only one substep.
-        let translating_pivot = mc.has_pivot_pin()
-            && matches!(pin, ConstraintEndpoint::Static { angular, .. } if *angular == [0.; 3]);
-        if translating_pivot || pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok()
+        if mc.has_pivot_pin() || pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok()
             || bouncing_rails.binary_search(&index).is_ok() {
-            translating_pins.push((index, side));
+            end_pins.push((index, side, linear));
             false
         } else { true }
     });
@@ -5801,12 +5824,7 @@ fn run_simulation(
         }
         if previous_h > 0. {
             for &(index, side, linear) in &moving_pins {
-                let mc = &mut mech_constraints[index];
-                let ep = if side == 0 { &mut mc.ep0 } else { &mut mc.ep1 };
-                if let ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular } = ep {
-                    let travel = advance_support(world_rot, *angular, Some((velocity, linear)), previous_h);
-                    *world_pos = add3(*world_pos, travel);
-                }
+                mech_constraints[index].advance_pin(side, linear, previous_h, &mut assemblies, None);
             }
         }
         previous_h = h;
@@ -6011,12 +6029,9 @@ fn run_simulation(
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| hit.resolve(mc, b));
         }
-        for &(index, side) in &translating_pins {
-            let mc = &mut mech_constraints[index];
-            let ep = if side == 0 { &mut mc.ep0 } else { &mut mc.ep1 };
-            if let ConstraintEndpoint::Static { world_pos, velocity, .. } = ep {
-                *world_pos = add3(*world_pos, scale3(*velocity, h));
-            }
+        for &(index, side, linear) in &end_pins {
+            mech_constraints[index].advance_pin(side, linear, h, &mut assemblies,
+                joint_loads.get_mut(index).map(|r| &mut r.1));
         }
         for (index, hit) in limit_impacts.drain(..) {
             let mc = &mech_constraints[index];
@@ -6056,7 +6071,7 @@ fn run_simulation(
         pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
         for (index, ((binding, sample), joint)) in joint_loads.iter_mut().zip(&mech_constraints).enumerate() {
-            let at_end = translating_pins.binary_search_by_key(&index, |&(i, _)| i).is_ok();
+            let at_end = end_pins.binary_search_by_key(&index, |&(i, _, _)| i).is_ok();
             sample.finish_support(ctx, joint, binding, &scan.parts, if at_end { elapsed } else { elapsed - h });
         }
         for (index, _, drive) in &mut bound_controllers {

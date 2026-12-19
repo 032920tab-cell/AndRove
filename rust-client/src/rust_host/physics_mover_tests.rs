@@ -2541,15 +2541,21 @@ fn hinge_uses_support_motion_and_motor_speed_relative_to_the_pivot() {
             local c = Instance.new("HingeConstraint",workspace)
             c.Attachment0,c.Attachment1 = if reverse then b else pivot,if reverse then pivot else b
             workspace:StepPhysics(1/60,{q})
-            near(q.AssemblyAngularVelocity,v(0,0,2),"free hinge")
-            near(q.AssemblyLinearVelocity,v(1,8,0),"pivot speed")
+            local w=base.AssemblyAngularVelocity
+            local axis=CFrame.fromAxisAngle(w.Unit,w.Magnitude/60).RightVector
+            local speed=base.AssemblyLinearVelocity+w:Cross(axis*3)
+            near(b.WorldAxis,axis,"hinge axis")
+            near(q.AssemblyAngularVelocity,w-axis*4,"free hinge")
+            -- A uniform two-stud cube has inertia 16/3 about each axis.
+            near(c:GetDebugAppliedTorque(if reverse then 0 else 1),q.AssemblyAngularVelocity*320,"turn torque")
+            near(q.AssemblyLinearVelocity,speed,"pivot speed")
             c.ActuatorType = Enum.ActuatorType.Motor
             c.AngularVelocity,c.MotorMaxTorque = 3,1e6
             b.Position = v(0,-2,0)
             q.CFrame = pivot.WorldCFrame*CFrame.new(0,2,0)
             workspace:StepPhysics(1/60,{q})
-            near(q.AssemblyAngularVelocity,v(if reverse then 1 else 7,0,2),"relative motor")
-            near(q:GetVelocityAtPosition(b.WorldPosition),v(1,8,0),"offset pivot")
+            near(q.AssemblyAngularVelocity,w+axis*(if reverse then -3 else 3),"relative motor")
+            near(q:GetVelocityAtPosition(b.WorldPosition),speed,"offset pivot")
             assert(base.CFrame == before)
         end
     "#)
@@ -2603,7 +2609,7 @@ fn moving_support_respects_swing_cones_free_spin_and_universal_axes() {
             c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
             c.LimitsEnabled,c.Restitution = true,.5
             c[if cls == "BallSocketConstraint" then "UpperAngle" else "MaxAngle"] = limit
-            table.insert(cases,{base,tip,spin,want,cls})
+            table.insert(cases,{base,tip,spin,want,cls,b})
         end
         for _,reverse in {false,true} do
             for _,cls in {"BallSocketConstraint","UniversalConstraint","TorsionSpringConstraint"} do
@@ -2622,6 +2628,19 @@ fn moving_support_respects_swing_cones_free_spin_and_universal_axes() {
     lua.load(r#"
         for i,t in cases do
             local actual = t[2].AssemblyAngularVelocity
+            local w=t[3]
+            if w.X~=0 and t[5]~="TorsionSpringConstraint" then
+                local frame=CFrame.fromAxisAngle(w.Unit,w.Magnitude/60)
+                if t[5]=="UniversalConstraint" then
+                    local u,v=frame.UpVector,t[6].WorldSecondaryAxis
+                    assert(math.abs(u:Dot(v))<1e-4)
+                    assert(math.abs((actual-w):Dot(u:Cross(v)))<1e-4)
+                    assert((actual-t[4]).Magnitude<.05)
+                    continue
+                end
+                assert((frame.RightVector-t[6].WorldAxis).Magnitude<1e-4)
+                t[4]=w-frame.RightVector*w.X
+            end
             assert((actual-t[4]).Magnitude<1e-4, i.." "..t[5].." got "..tostring(actual).." expected "..tostring(t[4]))
         end
     "#).exec().unwrap();
@@ -4187,7 +4206,9 @@ fn offset_pivots_wake_aligned_hinges_and_sockets() {
     tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
     lua.load(r#"
         for _,tip in tips do
-            assert(math.abs(tip.AssemblyLinearVelocity.Y-6)<1e-4,tostring(tip.AssemblyLinearVelocity))
+            local arm=CFrame.Angles(0,0,2/60).RightVector*3
+            assert((tip.Position-base.Position-arm).Magnitude<1e-4)
+            assert((tip.AssemblyLinearVelocity-base.AssemblyAngularVelocity:Cross(arm)).Magnitude<1e-4)
         end
         assert(math.abs(tips[1].AssemblyAngularVelocity.Z-2)<1e-4)
         assert(tips[2].AssemblyAngularVelocity == Vector3.zero)
@@ -4438,8 +4459,10 @@ fn socket_follows_unstepped_attachment_velocity_without_moving_its_owner() {
             local joint = Instance.new("BallSocketConstraint",workspace)
             joint.Attachment0,joint.Attachment1 = pivot,socket
             workspace:StepPhysics(1/60,{tip})
-            near(tip.AssemblyLinearVelocity,v(1,8,0),"moving socket")
-            near(joint:GetDebugAppliedForce(1),v(480,3840,0),"tip reaction")
+            local arm=CFrame.Angles(0,0,2/60).RightVector*3
+            local speed=base.AssemblyLinearVelocity+base.AssemblyAngularVelocity:Cross(arm)
+            near(tip.AssemblyLinearVelocity,speed,"moving socket")
+            near(joint:GetDebugAppliedForce(1),speed*480,"tip reaction")
             assert(base.CFrame == before)
             near(base.AssemblyLinearVelocity,v(1,2,0),"source velocity")
             near(base.AssemblyAngularVelocity,v(0,0,2),"source spin")
@@ -5852,11 +5875,17 @@ fn rolling_supports_wake_pins_and_transformed_animation_goals() {
                 pair[1].AssemblyLinearVelocity=Vector3.new(0,0,-10)
             end
         "#).exec().unwrap();
-        // At a single solver sample each pivot is at rest. Avoid running
-        // physics repeatedly, but invalidate that decision on a long frame.
-        let before = ensure_state(&lua).borrow().runs;
-        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
-        assert_eq!(ensure_state(&lua).borrow().runs, before);
+        tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        lua.load(r#"
+            for i,pair in cases do
+                local speed=pair[2].AssemblyLinearVelocity
+                if i<=2 then
+                    assert(speed==Vector3.zero)
+                else
+                    assert(math.abs(speed.Y+10*math.sin(2/60))<1e-4)
+                end
+            end
+        "#).exec().unwrap();
         if automatic {
             tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
         } else {
@@ -8356,6 +8385,7 @@ fn align_position_uses_attachment_torque_unless_centered() {
 #[test]
 fn offset_socket_follows_rotating_support_without_advancing_its_body() {
     run(r#"
+      for _,t in {1/60,1/15} do
         for _,reverse in {true,false} do
             local base,pin=body(2)
             base.Anchored=reverse
@@ -8363,10 +8393,9 @@ fn offset_socket_follows_rotating_support_without_advancing_its_body() {
             local bob,tip=body(0)
             local joint=Instance.new("BallSocketConstraint",workspace)
             joint.Attachment0,joint.Attachment1=if reverse then tip else pin,if reverse then pin else tip
-            local drift,axis=v(1,2,3),v(0,3,0)
+            local drift,axis=if reverse then v(0,0,-6) else v(1,2,3),v(0,3,0)
             base.AssemblyLinearVelocity,base.AssemblyAngularVelocity=drift,axis
-            workspace:StepPhysics(1/15,{bob})
-            local t=3/60
+            workspace:StepPhysics(t,{bob})
             local arm=CFrame.Angles(0,3*t,0)*pin.Position
             near(bob.Position,base.Position+drift*t+arm,"orbit")
             near(bob.AssemblyLinearVelocity,drift+axis:Cross(arm),"orbit speed")
@@ -8376,6 +8405,7 @@ fn offset_socket_follows_rotating_support_without_advancing_its_body() {
             base:Destroy()
             bob:Destroy()
         end
+      end
     "#);
 }
 
