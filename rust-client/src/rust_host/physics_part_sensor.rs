@@ -337,6 +337,14 @@ pub(super) fn probe_at(
     // the foot touches a floor: any higher corner hit is a side wall.
     let touching = |bottom: f64, best: &Option<Hit>| best.as_ref()
         .is_some_and(|b| b.0.distance <= bottom + 1e-7 * bottom.max(1.));
+    // Include the exact search limit after a miss. Only a level
+    // center hit can safely shorten the footprint query.
+    let lower = |bottom: f64, best: &Option<Hit>| match best {
+        None => Some(p[1]-reach),
+        Some((hit,point)) if hit.normal == [0.,1.,0.] =>
+            Some(point[1]+5e-8*bottom.max(1.)),
+        _ => None,
+    };
     let mut check = |bottom: f64, offset: Point, best: &mut Option<Hit>| -> mlua::Result<()> {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
             let eps = 1e-7 * bottom.max(1.);
@@ -359,6 +367,21 @@ pub(super) fn probe_at(
         Ok(())
     };
     if let Some(mesh) = mesh {
+        if touching(mesh.bottom,&best) { return Ok(best); }
+        if let Some(y) = lower(mesh.bottom,&best) {
+            // Collision vertices can extend beyond the authored part size.
+            // Bound exactly the rays we are about to cast.
+            let mut low = [f64::INFINITY,y,f64::INFINITY];
+            let mut high = [f64::NEG_INFINITY,p[1],f64::NEG_INFINITY];
+            for offset in &mesh.points[..mesh.count] {
+                for axis in [0,2] {
+                    let x = p[axis] + offset[axis];
+                    low[axis] = low[axis].min(x);
+                    high[axis] = high[axis].max(x);
+                }
+            }
+            if !filter.may_have_floor(ctx,low,high,moving) { return Ok(best); }
+        }
         for &offset in &mesh.points[..mesh.count] {
             if touching(mesh.bottom,&best) { break; }
             check(mesh.bottom, offset, &mut best)?;
@@ -366,15 +389,7 @@ pub(super) fn probe_at(
     } else {
         let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
         if touching(bottom,&best) { return Ok(best); }
-        // Include the exact search limit after a miss. Only a level
-        // center hit can safely shorten the footprint query.
-        let lower = match &best {
-            None => Some(p[1]-reach),
-            Some((hit,point)) if hit.normal == [0.,1.,0.] =>
-                Some(point[1]+5e-8*bottom.max(1.)),
-            _ => None,
-        };
-        if let Some(y) = lower {
+        if let Some(y) = lower(bottom,&best) {
             let span = world_extents(&rot,scale3(size,0.5));
             let low = [p[0]-span[0],y,p[2]-span[2]];
             let high = [p[0]+span[0],p[1],p[2]+span[2]];
@@ -985,6 +1000,40 @@ mod checks {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn split_mesh_foot_skips_empty_space_and_refreshes_without_a_center_ray() {
+        let (lua, _, _) = tests::setup_world(vec![json!({
+            "id":"feet","class_name":"UnionOperation","name":"Feet","parent":"ws",
+            "properties":{"Anchored":true,"Size":{"$vector3":[24,2,8]},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+        })]);
+        lua.load(r#"
+            local foot=workspace.Feet
+            foot.CFrame=CFrame.new(0,20,0)*CFrame.Angles(0,.4,0)
+            sensor=Instance.new("ControllerPartSensor",foot)
+            sensor.SearchDistance=5
+        "#).exec().unwrap();
+        FLOOR_RAYS.with(|n| n.set(0));
+        lua.load("assert(sensor.SensedPart==nil)").exec().unwrap();
+        assert_eq!(FLOOR_RAYS.with(|n| n.get()),0);
+        lua.load(r#"
+            local foot=workspace.Feet
+            edge=Instance.new("Part",workspace)
+            edge.Anchored=true
+            edge.Size=Vector3.one
+            edge.Position=foot.CFrame*Vector3.new(12,-5.5,4)
+            assert(sensor.SensedPart==edge,"new support at reach boundary")
+            edge.Position=Vector3.new(0,18,0)
+            assert(sensor.SensedPart==nil,"gap")
+            edge.Position=foot.CFrame*Vector3.new(-12,-2,-4)
+            assert(sensor.SensedPart==edge,"moved support")
+            edge:Destroy()
+        "#).exec().unwrap();
+        FLOOR_RAYS.with(|n| n.set(0));
+        lua.load("assert(sensor.SensedPart==nil)").exec().unwrap();
+        assert_eq!(FLOOR_RAYS.with(|n| n.get()),0);
     }
 
     #[test]

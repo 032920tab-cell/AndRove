@@ -3995,8 +3995,7 @@ pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Res
 }
 
 impl SensorFilter {
-    // Immediately after a center ray the cache is current. Rule out
-    // remaining contacts with one conservative query over the whole foot.
+    // Rule out remaining contacts with one conservative query over the foot.
     // Unknown bounds (including terrain) still require individual rays.
     pub(crate) fn may_have_floor(
         &self, ctx: &WorldRef, low: [f64;3], high: [f64;3],
@@ -4011,6 +4010,9 @@ impl SensorFilter {
             }
         }
         let world = ctx.borrow();
+        // A split mesh may not have cast a center ray. Refresh before
+        // selecting its footprint; this is an epoch check on a warm cache.
+        RayCache::refresh(&world);
         let windowed = RayCache::select_window(&world,bounds,false);
         let cache = world.ray_cache.borrow();
         let mut candidates = cache.candidates(windowed);
