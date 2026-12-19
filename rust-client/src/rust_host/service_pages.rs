@@ -217,50 +217,65 @@ impl FriendList {
     }
 }
 
+// A present null or conflicting spelling suppresses fallback for this field.
+fn page_field<'a>(row: &'a Json, key: &str, alias: &str) -> Option<&'a Json> {
+    match (row.get(key), row.get(alias)) {
+        (Some(a), Some(b)) if a != b => Some(&Json::Null),
+        (a, b) => a.or(b),
+    }
+}
+
 pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result<Value> {
     let game = scoped_user::experience(ctx);
     let mut pages = LocalPages::empty("StandardPages");
     let place = topic == "gamePlaces";
-    let (field, kind) = if place {
-        ("PlaceId", "Asset")
+    let (field, alias, kind) = if place {
+        ("PlaceId", "placeId", "Asset")
     } else {
-        ("ProductId", "Product")
+        ("ProductId", "productId", "Product")
     };
     let mut seen = std::collections::HashSet::new();
     client_data::visit_list(lua, ctx, game, topic, |source| {
-        let Some(id) = source.as_i64().or_else(|| source[field].as_i64()) else {
+        let Some(id) = source.as_i64().or_else(|| page_field(source, field, alias)?.as_i64()) else {
             return Ok(true);
         };
         let valid = |row: &Json| product_info::valid_experience_row(row, kind, id, game);
         if seen.contains(&id) || !valid(source) {
             return Ok(true);
         }
-        let project = |row: &Json| {
-            let name = row["Name"].as_str().filter(|s| !s.is_empty())?;
+        let numbers = [("PriceInRobux","priceInRobux"), ("IconImageAssetId","iconImageAssetId"),
+            ("DeveloperProductId","developerProductId")];
+        let project = |record: &Json| {
+            let get = |key, alias| page_field(source, key, alias).or_else(|| page_field(record, key, alias));
+            let name = get("Name", "name")?.as_str().filter(|s| !s.is_empty())?;
             if place {
                 return Some(json!({"PlaceId":id,"Name":name}));
             }
             let mut item = json!({"ProductId":id,"Name":name});
-            for key in ["PriceInRobux", "IconImageAssetId", "DeveloperProductId"] {
-                if let Some(n) = row[key].as_u64().filter(|n| *n <= 9_007_199_254_740_991) {
+            for (key, alias) in numbers {
+                if let Some(n) = get(key, alias).and_then(Json::as_u64).filter(|n| *n <= 9_007_199_254_740_991) {
                     item[key] = json!(n);
                 }
             }
-            if let Some(s) = row["Description"].as_str() {
+            if let Some(s) = get("Description", "description").and_then(Json::as_str) {
                 item["Description"] = json!(s);
             }
             Some(item)
         };
-        let entry = if source.get("Name").is_some() {
-            project(source)
+        let complete = page_field(source, "Name", "name").is_some()
+            && (place || (page_field(source, "Description", "description").is_some()
+                && numbers.iter().all(|&(k,a)| page_field(source,k,a).is_some())));
+        let entry = if complete {
+            project(&Json::Null)
         } else {
             product_info::metadata(lua, ctx, kind, id, |record| {
-                if !valid(record) || (place && record["AssetTypeId"].as_i64() != Some(9)) {
+                if !valid(record) || (place && page_field(record, "AssetTypeId", "assetTypeId").and_then(Json::as_i64) != Some(9)) {
                     return None;
                 }
                 project(record)
             })
             .flatten()
+            .or_else(|| project(&Json::Null))
         };
         if let Some(item) = entry {
             seen.insert(id);

@@ -327,6 +327,9 @@ pub(super) fn matches_universe(row: &Json, game: i64) -> bool {
 
 pub(super) fn valid_experience_row(row: &Json, kind: &str, id: i64, game: i64) -> bool {
     validate_target(row, kind, id).is_ok()
+        && row.get("infoType").is_none_or(|v| v == kind)
+        && (kind != "Product" || ["productId", "targetId"].iter()
+            .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id))))
         && matches_universe(row, game)
         && (kind != "Asset" || (
             ["PlaceId", "placeId", "assetId", "targetId"].iter()

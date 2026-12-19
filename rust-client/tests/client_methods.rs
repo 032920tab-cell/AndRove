@@ -1404,6 +1404,41 @@ fn experience_chunks_share_universe_checks_with_product_lookup() {
 }
 
 #[test]
+fn experience_pages_fill_only_absent_fields_from_matching_metadata() {
+    let mut source = snapshot();
+    source["client_api"] = json!({
+        "developerProducts":{"12":[
+            {"ProductId":31,"Name":"Current","PriceInRobux":0,"IconImageAssetId":null},
+            {"ProductId":32,"Description":"Inline","PriceInRobux":7},
+            {"ProductId":33,"Name":"Local"},
+            {"ProductId":34,"Name":"Other","productId":35},
+            {"ProductId":35,"Name":"Visible"}
+        ]},
+        "gamePlaces":{"12":[{"placeId":51,"name":"Lobby"},52,{"PlaceId":53,"placeId":54,"Name":"Wrong"}]},
+        "productInfo":{
+            "Product":{
+                "31":{"Name":"Old","PriceInRobux":15,"IconImageAssetId":3,"Description":"Details","Extra":true},
+                "32":{"Name":"Coins","PriceInRobux":8,"Description":"Old"},
+                "33":{"Name":"Foreign","UniverseId":99,"PriceInRobux":2},
+                "35":{"Name":"Wrong","targetId":36,"PriceInRobux":5}
+            },
+            "Asset":{"52":{"assetTypeId":9,"name":"Park","universeId":12}}
+        }
+    });
+    let mut vm = Runtime::new(source,32).unwrap();
+    run(&mut vm,r#"
+        local rows=game:GetService("MarketplaceService"):GetDeveloperProductsAsync():GetCurrentPage()
+        assert(rows[1].Description=="Details" and rows[1].Name=="Current")
+        assert(rows[1].PriceInRobux==0 and rows[1].IconImageAssetId==nil and rows[1].Extra==nil)
+        assert(rows[2].Name=="Coins" and rows[2].PriceInRobux==7 and rows[2].Description=="Inline")
+        assert(rows[3].Name=="Local" and rows[3].PriceInRobux==nil)
+        assert(#rows==4 and rows[4].Name=="Visible" and rows[4].PriceInRobux==nil)
+        local places=game:GetService("AssetService"):GetGamePlacesAsync():GetCurrentPage()
+        assert(#places==2 and places[1].Name=="Lobby" and places[2].Name=="Park")
+    "#);
+}
+
+#[test]
 fn experience_pages_resolve_typed_ids_and_reject_foreign_records() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
