@@ -366,6 +366,12 @@ pub(crate) fn merge_actor_journal_traced(
                         fields: fields.clone(),
                     });
                 }
+                if let Some(root) = row.get("move_root") {
+                    let id = root.as_str().ok_or_else(|| error("Actor move needs a root ID"))?;
+                    let legacy = row.get("legacy").and_then(Json::as_bool)
+                        .ok_or_else(|| error("Actor move needs a traversal mode"))?;
+                    conflict = conflict || !super::movement::move_members_match(root_world, id, legacy, &writes);
+                }
                 if conflict {
                     for write in writes {
                         for key in write.fields.keys() {

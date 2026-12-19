@@ -36,7 +36,7 @@ pub(crate) mod live_collections;
 #[path = "live_collection_tests.rs"]
 mod live_collection_tests;
 pub(crate) use world_pose_batch::{
-    apply_pose_batch, apply_pose_command, pose_events, PoseWrite, EXPLICIT_PIVOT,
+    apply_model_pose, apply_pose_batch, apply_pose_command, pose_events, PoseWrite, EXPLICIT_PIVOT,
 };
 #[path = "world_frame_poses.rs"]
 mod world_frame_poses;

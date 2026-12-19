@@ -733,6 +733,17 @@ fn records(ctx: &WorldRef, ids: &[String], legacy: bool) -> mlua::Result<Vec<Rec
     }
     Ok(out)
 }
+// Revisions on the parts alone cannot detect a changed joint or a new child.
+pub(crate) fn move_members_match(
+    ctx: &WorldRef, root: &str, legacy: bool, writes: &[world::PoseWrite],
+) -> bool {
+    let Ok(ids) = descendants(ctx, root) else { return false };
+    let Ok(current) = records(ctx, &ids, legacy) else { return false };
+    if current.len() != writes.len() { return false; }
+    let mut expected: HashSet<_> = writes.iter().map(|w| w.id.as_str()).collect();
+    current.iter().all(|r| expected.remove(r.id.as_str()))
+}
+
 struct PivotBaseline {
     pivot: Frame,
     frames: Vec<Frame>,
@@ -997,7 +1008,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         }
     }
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_pose_batch(ctx, writes(&next), true)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), true, id, false)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
@@ -1062,7 +1073,7 @@ fn legacy_move(
     } else {
         None
     };
-    let changes = world::apply_pose_batch(ctx, writes(&next), false)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), false, id, true)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }

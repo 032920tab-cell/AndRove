@@ -116,6 +116,37 @@ fn actor_model_pivots_merge_as_atomic_batches_with_matching_revision_fences() {
 }
 
 #[test]
+fn actor_pivot_rechecks_connected_parts_before_moving_anything() {
+    for (initial, change) in [(true, true), (false, true), (true, false)] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        lua.load(format!(r#"
+            local m=workspace.Mover
+            local p=Instance.new("Part",workspace)
+            p.Name="Follower"
+            p.CFrame=CFrame.new(6,0,0)
+            link=Instance.new("WeldConstraint",m.A)
+            link.Enabled={initial}
+            link.Part0,link.Part1=m.A,p
+        "#)).exec().unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.load("workspace.Mover:PivotTo(CFrame.new(10,0,0))").exec().unwrap();
+        if change {
+            lua.load("link.Enabled=not link.Enabled").exec().unwrap();
+        }
+        let journal = actor_journal(&actor);
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+        assert_eq!(report.conflicts.len(), usize::from(change));
+        let dx = if change { 0 } else { 10 };
+        lua.load(format!(r#"
+            local m=workspace.Mover
+            assert(m:GetPivot().X=={dx} and m.A.Position.X=={dx}-2 and m.B.Position.X=={dx}+2)
+            assert(workspace.Follower.Position.X=={dx}+6)
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn stale_actor_pivot_rejects_the_entire_batch_without_moving_other_parts() {
     let (root_lua, root, actor_lua, actor) = setup_worlds();
     prepare_pivot_model(&root_lua, &root, &actor);
