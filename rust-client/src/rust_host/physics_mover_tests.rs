@@ -12734,6 +12734,58 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn orbiting_anchor_engages_distance_stops_in_the_first_frame() {
+    for automatic in [true,false] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            for _,kind in {"RopeConstraint","SpringConstraint","RodConstraint"} do
+                for _,reverse in {false,true} do
+                    local base=Instance.new("Part",workspace)
+                    base.Anchored,base.CanCollide=true,false
+                    base.Position=Vector3.new(0,50,#cases*10)
+                    local tip=Instance.new("Part",workspace)
+                    tip.CanCollide=false
+                    local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                    a.Position=Vector3.yAxis*2
+                    b.Axis=-Vector3.xAxis
+                    local rod=kind=="RodConstraint"
+                    tip.Position=a.WorldPosition+Vector3.xAxis*(if rod then 5 else 4.9)
+                    local c=Instance.new(kind,workspace)
+                    c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                    if rod then
+                        c.Length,c.LimitsEnabled,c.LimitAngle0,c.LimitAngle1=5,true,45,45
+                    elseif kind=="SpringConstraint" then
+                        c.Stiffness,c.Damping,c.LimitsEnabled,c.MaxLength=0,0,true,5
+                    else
+                        c.Length,c.Restitution=5,0
+                    end
+                    table.insert(cases,{base,tip,kind})
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity=Vector3.zAxis*6 end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            local arm=CFrame.Angles(0,0,.1).UpVector*2
+            for _,t in cases do
+                local base,tip,kind=unpack(t)
+                local r=tip.Position-base.Position-arm
+                local relative=tip.AssemblyLinearVelocity-base.AssemblyAngularVelocity:Cross(arm)
+                assert(math.abs(r.Magnitude-5)<1e-4,kind.." length "..r.Magnitude)
+                assert(math.abs(relative:Dot(r.Unit))<1e-4,kind.." rate "..relative:Dot(r.Unit))
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn translating_rope_catches_a_sleeping_load_inside_one_step() {
     for reverse in [false, true] {
         for automatic in [false, true] {

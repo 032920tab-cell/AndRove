@@ -3274,7 +3274,8 @@ fn moving_support_load(
             }
             // Test the same virtual pin samples as the solver without
             // advancing the anchored part or waking a still-slack joint.
-            // Plane projection also samples the end of the last substep.
+            // Hard stops project at frame end. Drives apply at the
+            // start of each substep, so don't wake for a later drive alone.
             *idle_support_dt = Some(dt);
             let steps = substep_count(dt);
             let h = dt / steps as f64;
@@ -3285,7 +3286,7 @@ fn moving_support_load(
             } else {
                 (lo - distance_stop_tolerance(lo), hi + distance_stop_tolerance(hi))
             };
-            let samples = steps + usize::from(plane);
+            let samples = steps + usize::from(hi.is_finite());
             let linear = if samples > 1 && angular != [0.; 3] {
                 read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default()
             } else { velocity };
@@ -3320,7 +3321,7 @@ fn moving_support_load(
                     || (step > 0 && (dist < lower || dist > upper))
                     || (dist <= lo && lo > 0. && rate < -1e-6)
                     || (dist >= hi && rate > 1e-6)
-                    || (driven && rate.abs() > 1e-6)
+                    || (step < steps && driven && rate.abs() > 1e-6)
                 {
                     return true;
                 }
@@ -3916,8 +3917,11 @@ impl MechanicalConstraintSpec {
         }
     }
 
-    fn has_pivot_pin(&self) -> bool {
-        matches!(self.kind, ConstraintKind::Hinge(_)) || pivots::pivot(self)
+    fn projects_at_end(&self) -> bool {
+        matches!(self.kind, ConstraintKind::Hinge(_) | ConstraintKind::Socket(_)
+            | ConstraintKind::Prismatic { .. } | ConstraintKind::Plane
+            | ConstraintKind::Rod { .. } | ConstraintKind::Rope { .. }
+            | ConstraintKind::Spring { limits_enabled: true, .. })
     }
 
     // A fixed socket can react to gravity at the pin and to its moment at
@@ -5496,7 +5500,7 @@ fn run_simulation(
                             .motor(ctx, &spec.id, parts[0], parts[1], Some((&member_lookup, &assemblies)));
                     }
                 }
-                if may_substep || spec.has_pivot_pin() || matches!(spec.kind, ConstraintKind::Plane)
+                if may_substep || spec.projects_at_end()
                     || cylinder::AngularImpact::enabled(&spec.kind) {
                     for (side, ep) in [&spec.ep0, &spec.ep1].into_iter().enumerate() {
                         let ConstraintEndpoint::Static { velocity, angular, .. } = ep else { continue };
@@ -5675,10 +5679,9 @@ fn run_simulation(
                 return false;
             }
         }
-        // Pivots, planes and rails project against the final support frame,
-        // including unrestricted rails with no stop to predict.
-        if mc.has_pivot_pin() || matches!(mc.kind, ConstraintKind::Prismatic { .. } | ConstraintKind::Plane)
-            || pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok() {
+        // Coupled and rotating links still need the final support pose
+        // even when they cannot use the isolated impact predictor.
+        if mc.projects_at_end() {
             end_pins.push((index, side, linear));
             false
         } else { true }
