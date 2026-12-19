@@ -678,7 +678,7 @@ fn prepare_where<'a>(
         }
     }
     let mut retired = HashSet::new();
-    let mut pending = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
+    let mut pending = HashMap::<&str, world::QueuedFields<'_>>::new();
     let mut consumed = HashSet::new();
     let mut aliases = HashMap::<String, HashMap<&'static str, Alias<'_>>>::new();
     let mut basepart_classes = HashMap::<String, bool>::new();
@@ -721,7 +721,7 @@ fn prepare_where<'a>(
                     let mut early = pending.remove(id).unwrap_or_default();
                     if consumed.insert(id) {
                         for (key, update) in world.queued_properties(id) {
-                            early.entry(key).or_insert(update);
+                            early.entry(key).or_insert((update.0, Cow::Borrowed(update.1)));
                         }
                     }
                     world::resolve_queued_aliases(&mut early, &action["node"], None);
@@ -761,12 +761,12 @@ fn prepare_where<'a>(
                             "Parent" => (),
                             "Name" => {
                                 if node.get("name").is_none() && value.is_string() {
-                                    node.to_mut()["name"] = value.clone();
+                                    node.to_mut()["name"] = value.into_owned();
                                 }
                             }
                             _ if node["properties"].get(key).is_none()
                                 && (node["properties"].is_null() || node["properties"].is_object()) => {
-                                node.to_mut()["properties"][key] = value.clone();
+                                node.to_mut()["properties"][key] = value.into_owned();
                                 if date_mass && geometry::part_mass_properties::is_input(key) {
                                     node.to_mut()["property_revisions"][key] = Json::from(sequence);
                                 }
@@ -821,8 +821,10 @@ fn prepare_where<'a>(
         let Some(class) = class else {
             if last_write.get(id).is_some_and(|&last| last > index) {
                 let sequence = action["sequence"].as_u64().unwrap_or_default();
-                pending.entry(id).or_default().extend(fields(action).into_iter()
-                    .map(|(key,value)| (key, (sequence,value))));
+                let queued = pending.entry(id).or_default();
+                queued.extend(fields(action).into_iter()
+                    .map(|(key,value)| (key, (sequence,Cow::Borrowed(value)))));
+                world::queue_motion_samples(queued, sequence);
             }
             continue;
         };

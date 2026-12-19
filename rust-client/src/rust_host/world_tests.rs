@@ -6128,6 +6128,43 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
 }
 
 #[test]
+fn queued_position_only_packet_preserves_previous_velocity_samples() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let frame = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    let mut first = frame(4);
+    first["$cframe"]["decoded_velocities"] = json!([[4,0,0],[0,9,0]]);
+    let actions = [
+        json!({"sequence":4,"kind":"set","id":"late","fields":{"ReplicationPV":first}}),
+        json!({"sequence":5,"kind":"set","id":"late","fields":{"AssemblyLinearVelocity":{"$vector3":[8,0,0]}}}),
+        json!({"sequence":6,"kind":"set_property","id":"late","key":"ReplicationPV","value":frame(12)}),
+        json!({"sequence":7,"kind":"create","node":{"id":"late","class_name":"Part","parent":"ws","properties":{}}}),
+    ];
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":7,"nodes":[
+        {"id":"ws","class_name":"Workspace","properties":{}},actions[3]["node"]]})).unwrap();
+    let view = SharedWorldView::projected(store.view(),ProjectionContext::new(&schema,Default::default()).unwrap());
+    for (split, shared) in (0..=3).flat_map(|split| [false,true].map(|shared| (split, shared))) {
+        let ctx = fixture();
+        let mut w = ctx.borrow_mut();
+        w.tolerate_unknown_sets = true;
+        for batch in [&actions[..split],&actions[split..]] {
+            if let Some(last) = batch.last() {
+                let projected = (shared && last["sequence"] == 7).then_some(&view);
+                w.apply_delta(&json!({"version":1,"delta":true,"sequence":last["sequence"],"actions":batch}),projected).unwrap();
+            }
+        }
+        let read = |key| super::world::get_property_from_world(&w,"late",key).unwrap();
+        assert_eq!(read("Position")["$vector3"][0].as_f64(),Some(12.));
+        assert_eq!(read("AssemblyLinearVelocity")["$vector3"][0].as_f64(),Some(8.));
+        for key in ["AssemblyAngularVelocity","RotVelocity"] {
+            assert_eq!(read(key)["$vector3"][1].as_f64(),Some(9.),"{key} split={split}");
+        }
+    }
+}
+
+#[test]
 fn queued_motion_fills_only_gaps_in_newer_creation_fields() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

@@ -334,7 +334,7 @@ impl PendingSets {
         }
     }
 
-    fn replace_fields(&mut self, staged: HashMap<&str, HashMap<&str, (u64, &Json)>>) {
+    fn replace_fields<V: std::borrow::Borrow<Json>>(&mut self, staged: HashMap<&str, HashMap<&str, (u64, V)>>) {
         // Credit every replaced field before charging any new one. Otherwise
         // hash iteration order could evict unrelated fields during a shrink.
         for (&id, fields) in &staged {
@@ -353,7 +353,7 @@ impl PendingSets {
         }
         for (id, fields) in staged {
             for (key, (seq, value)) in fields {
-                self.insert_new(id, key, seq, value);
+                self.insert_new(id, key, seq, value.borrow());
             }
         }
     }
@@ -2021,7 +2021,7 @@ impl World {
         let root = delta.as_object().ok_or("world delta must be an object")?;
         let display = super::camera::display_update(root)?;
         // Stage changes until even the service references have been validated.
-        let mut staged = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
+        let mut staged = HashMap::<&str, QueuedFields<'_>>::new();
         let mut rearm_rockets = Vec::new();
         // None cancels a prior queued tag list without declaring an empty known list.
         let mut staged_tags = HashMap::<&str, Option<(u64, &Json)>>::new();
@@ -2163,7 +2163,7 @@ impl World {
                     }
                     if let Some(fields) = prior {
                         for (key, saved) in fields {
-                            early.entry(key.as_ref()).or_insert((saved.sequence, saved.value.as_ref()));
+                            early.entry(key.as_ref()).or_insert((saved.sequence, std::borrow::Cow::Borrowed(saved.value.as_ref())));
                         }
                     }
                     let early_name = early.remove("Name");
@@ -2174,7 +2174,7 @@ impl World {
                         .or_else(|| early_name.as_ref()?.1.as_str())
                         .unwrap_or(class_str);
                     let parent_str = record.get("parent")
-                        .or_else(|| early_parent.map(|(_, value)| value))
+                        .or_else(|| early_parent.as_ref().map(|(_, value)| value.as_ref()))
                         .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
                     // Resolve alternate spellings before losing queue order.
@@ -2300,7 +2300,7 @@ impl World {
                     }
                     for (key, (seq, value)) in early {
                         revisions.insert(key.to_owned(), seq);
-                        properties.insert(key.to_owned(), value.clone());
+                        properties.insert(key.to_owned(), value.into_owned());
                     }
                     // The shared view may omit a pre-create motion packet.
                     // Keep only its derived fields not supplied by that view.
@@ -2382,12 +2382,13 @@ impl World {
                             let fields = staged.entry(target_id).or_default();
                             if let Some(map) = set_fields {
                                 for (key, value) in map {
-                                    fields.insert(key, (action_sequence, value));
+                                    fields.insert(key, (action_sequence, std::borrow::Cow::Borrowed(value)));
                                 }
                             }
                             if let (Some(key), Some(value)) = (single_key, single_val) {
-                                fields.insert(key, (action_sequence, value));
+                                fields.insert(key, (action_sequence, std::borrow::Cow::Borrowed(value)));
                             }
+                            queue_motion_samples(fields, action_sequence);
                             continue;
                         }
                         return Err("set references unknown node".to_string());
@@ -5640,8 +5641,27 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
 
 type FieldAliases = (&'static str, &'static [&'static str]);
 
+pub(super) type QueuedFields<'a> = HashMap<&'a str, (u64, std::borrow::Cow<'a, Json>)>;
+
+// A later PV may update only the frame. Retain each sampled velocity at
+// its own revision, just as for a live part. Already expanded rows and
+// explicit same-packet writes need neither decoding nor replacement.
+pub(super) fn queue_motion_samples(fields: &mut QueuedFields<'_>, sequence: u64) {
+    let Some((seq, pv)) = fields.get("ReplicationPV") else { return };
+    if *seq != sequence { return; }
+    let missing = |key: &str| fields.get(key).is_none_or(|(date, _)| *date < sequence);
+    if !MOTION_FIELDS[1..].iter().any(|key| missing(key)) { return; }
+    let Some(mut row) = motion_row(pv.as_ref().clone(), sequence).ok() else { return };
+    for &key in &MOTION_FIELDS[1..] {
+        if fields.get(key).is_some_and(|(date, _)| *date >= sequence) { continue; }
+        if let Some(value) = row.remove(key) {
+            fields.insert(key, (sequence, std::borrow::Cow::Owned(value)));
+        }
+    }
+}
+
 pub(super) fn resolve_queued_aliases(
-    early: &mut HashMap<&str, (u64, &Json)>, node: &Json, projected: Option<&ProjectedNode>,
+    early: &mut QueuedFields<'_>, node: &Json, projected: Option<&ProjectedNode>,
 ) {
     if early.is_empty() { return; }
     let Some(class_name) = node["class_name"].as_str() else { return; };
