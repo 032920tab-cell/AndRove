@@ -10013,6 +10013,42 @@ fn legacy_rotate_wakes_under_gravity_with_either_fixed_endpoint() {
 }
 
 #[test]
+fn sleeping_hinge_refreshes_torque_after_equal_mass_lever_changes() {
+    let (lua,ctx,sched) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 60
+        base = Instance.new("Part", workspace)
+        base.Anchored,base.CanCollide = true,false
+        base.Position = Vector3.new(0,50,0)
+        tip = Instance.new("Part", workspace)
+        tip.CanCollide = false
+        a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+        joint = Instance.new("HingeConstraint",workspace)
+        joint.Attachment0,joint.Attachment1 = a,b
+        function move(x)
+            tip.Position = Vector3.new(x,50,0)
+            b.Position = Vector3.new(-x,0,0)
+        end
+        function check(x)
+            local weight = tip.AssemblyMass*workspace.Gravity
+            local torque = joint:GetDebugAppliedTorque(0).Z
+            assert(math.abs(joint:GetDebugAppliedForce(1).Y-weight)<.001)
+            assert(math.abs(torque + x*weight)<.001,torque.." expected "..(-x*weight))
+        end
+        move(2)
+    "#).exec().unwrap();
+    let state = ensure_state(&lua);
+    for change in ["","move(4)","workspace.Gravity=30","move(-1)"] {
+        lua.load(change).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("check(tip.Position.X)").exec().unwrap();
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+        assert_eq!(before,state.borrow().runs,"did not settle after {change}");
+    }
+}
+
+#[test]
 fn axial_hinge_load_sleeps_until_moved_across_the_axis() {
     for reverse in [false,true] {
         let (lua,ctx,sched) = tests::setup_world(Vec::new());

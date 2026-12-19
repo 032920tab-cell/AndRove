@@ -1580,6 +1580,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
                 && scan.current(&w)
         });
     let mut workspace_changed = state.idle_workspace_revision != w.snapshot.workspace_revision;
+    let mut service_changed = false;
     let mut leg_changed = false;
     let mut constraints_changed = false;
     let mut regions = Vec::new();
@@ -1599,7 +1600,12 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             // their ids. An unavailable header might mean a removed floor.
             if !changed.contains(id) {
                 match w.nodes.class_name(id) {
-                    None => { changed.insert(Arc::from(id)); }
+                    None => {
+                        // A removed service no longer has a readable class.
+                        service_changed = true;
+                        changed.insert(Arc::from(id));
+                    }
+                    Some("PhysicsService") => service_changed = true,
                     Some("NoCollisionConstraint") => constraints_changed = true,
                     Some(class) if matches!(class, "Terrain" | "Humanoid") || world::class_is_a_pub(class, "BasePart") => {
                         leg_changed |= w.nodes.header_name(id).as_deref() == Some("Left Leg");
@@ -1654,7 +1660,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     // Matrix edits can remove support without touching either part. Only
     // invalidate the sleep graph when the rules themselves changed.
-    let known = known && (!workspace_changed ||
+    let known = known && (!(workspace_changed || service_changed) ||
         state.sleep_rules == CollisionFilter::read(ctx, workspace).rules());
     let mut wake = HashSet::new();
     // A raised or re-enabled cutoff can reach stationary bodies without
@@ -15243,6 +15249,35 @@ mod tests {
         expected[4] = 3;
         expected[18] = 3;
         assert_eq!(crate::rust_host::services::collision_group_data(&ctx), expected);
+    }
+
+    #[test]
+    fn sleeping_body_rechecks_physics_service_floor_rules() {
+        let (lua, ctx, sched) = setup_world(vec![json!({
+            "id":"phys","class_name":"PhysicsService","name":"PhysicsService","parent":"game",
+            "properties":{"CollisionGroups":"Default^0^3\\Platform^1^3"}
+        })]);
+        lua.load(r#"
+            workspace.Baseplate.CollisionGroup = "Platform"
+            box = Instance.new("Part",workspace)
+            box.Size = Vector3.one*2
+            box.Position = Vector3.yAxis*4
+            box.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        pump_frames(&lua,&ctx,&sched,4,1./60.);
+        assert_eq!(before,state.borrow().runs);
+        lua.load("assert(math.abs(box.Position.Y-1)<.01)").exec().unwrap();
+        // Equivalent masks must not wake an otherwise idle world.
+        world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^-1\\Platform^1^-1"),None).unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(before,state.borrow().runs);
+        world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^1\\Platform^1^2"),None).unwrap();
+        lua.load("assert(not workspace:CollisionGroupsAreCollidable('Default','Platform'))").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(box.Position.Y < .9 and box.AssemblyLinearVelocity.Y < 0, box.Position.Y)").exec().unwrap();
     }
 
     #[test]
