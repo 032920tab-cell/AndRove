@@ -1890,7 +1890,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         && st.idle_topology_revision == topology_rev
         && st.idle_header_epoch == header_epoch
         && st.idle_node_count == node_count
-        && st.idle_support_dt.is_none_or(|dt| dt == elapsed.clamp(MAX_SUBSTEP_DT, MAX_AUTO_DT))
+        && st.idle_support_dt.is_none_or(|dt| dt == elapsed.min(MAX_AUTO_DT))
         && st.last_mutations_stamp == mutations_stamp
         && intents_max_seq <= st.last_intent_sequence
     {
@@ -2992,7 +2992,7 @@ fn active_mechanical_constraint_parts(
             // At coincident points the first sample applies no impulse.
             // Keep the gravity path: waking the receiver can itself move it.
             if read_gravity(ctx, world_root_id) > 0. { return true; }
-            *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+            *idle_support_dt = Some(dt);
             substep_count(dt) > 1
         }) {
             return None;
@@ -3047,7 +3047,7 @@ fn support_point_moves(
     }
     // Virtual supports start at the source pose each frame. A single
     // sample never advances to the point where cancellation breaks.
-    *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+    *idle_support_dt = Some(dt);
     substep_count(dt) > 1
 }
 
@@ -3090,7 +3090,7 @@ fn moving_support_load(
         // later in the frame. Decode each joint only once for the sweep.
         let mut sweep = |limited: bool, test: &dyn Fn(&[f64; 9], &[f64; 9], bool) -> bool| {
             let steps = if limited {
-                *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+                *idle_support_dt = Some(dt);
                 substep_count(dt)
             } else {
                 1
@@ -3145,7 +3145,7 @@ fn moving_support_load(
             // Translation may cancel its orbital speed only at the first
             // sample. Check subsequent virtual support poses before sleeping.
             if class == "CylindricalConstraint" && non_zero_vec3(angular) {
-                *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+                *idle_support_dt = Some(dt);
                 let steps = substep_count(dt);
                 if steps > 1 {
                     let linear = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
@@ -3174,7 +3174,7 @@ fn moving_support_load(
                 // With no transverse motion the coordinate changes at a
                 // constant rate. Check the last sampled pose, not the end
                 // of the frame, which has not been solved yet.
-                *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+                *idle_support_dt = Some(dt);
                 let steps = substep_count(dt);
                 let last = dt / steps as f64 * (steps - 1) as f64;
                 let stop = slider::Stop::at(dot3(delta, axis) + speed * last, a.min(b), a.max(b));
@@ -3226,10 +3226,18 @@ fn moving_support_load(
             if !plane && cones.is_none() && stationary_pin(ctx, part, velocity) {
                 return false;
             }
+            // A translating pin can exhaust the slack during the last
+            // substep. The squared distance is convex over a straight
+            // flight, so only the two endpoints can be farthest away.
+            if class == "RopeConstraint" && !driven && angular == [0.; 3] {
+                *idle_support_dt = Some(dt);
+                let end = sub3(delta, scale3(velocity, dt));
+                if dot3(end, end) > hi * hi { return true; }
+            }
             // Test the same virtual pin samples as the solver without
             // advancing the anchored part or waking a still-slack joint.
             // Single-step frames all sample the same initial pose.
-            *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
+            *idle_support_dt = Some(dt);
             let steps = substep_count(dt);
             let h = dt / steps as f64;
             // A moving pin can already be receding when sampled inside a
@@ -5564,6 +5572,18 @@ fn run_simulation(
         }
     }
     pendulums.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    // Exact rope drift uses the relative velocity of both ends. Advance
+    // its virtual pin alongside the bob before checking the predicted
+    // impact, not again at the beginning of the next substep.
+    let mut translating_ropes = Vec::new();
+    moving_pins.retain(|&(index, side, _)| {
+        if matches!(mech_constraints[index].kind, ConstraintKind::Rope { .. })
+            && pendulums.binary_search(&index).is_ok()
+        {
+            translating_ropes.push((index, side));
+            false
+        } else { true }
+    });
     bouncing_rails.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     spring_stops.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
@@ -5908,6 +5928,13 @@ fn run_simulation(
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| hit.resolve(mc, b));
         }
+        for &(index, side) in &translating_ropes {
+            let mc = &mut mech_constraints[index];
+            let ep = if side == 0 { &mut mc.ep0 } else { &mut mc.ep1 };
+            if let ConstraintEndpoint::Static { world_pos, velocity, .. } = ep {
+                *world_pos = add3(*world_pos, scale3(*velocity, h));
+            }
+        }
         for (index, hit) in limit_impacts.drain(..) {
             let mc = &mech_constraints[index];
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
@@ -5945,8 +5972,10 @@ fn run_simulation(
         }
         pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
-        for ((binding, sample), joint) in joint_loads.iter_mut().zip(&mech_constraints) {
-            sample.finish_support(ctx, joint, binding, &scan.parts, elapsed - h);
+        for (index, ((binding, sample), joint)) in joint_loads.iter_mut().zip(&mech_constraints).enumerate() {
+            let at_end = !translating_ropes.is_empty() && matches!(joint.kind, ConstraintKind::Rope { .. })
+                && translating_ropes.binary_search_by_key(&index, |&(i, _)| i).is_ok();
+            sample.finish_support(ctx, joint, binding, &scan.parts, if at_end { elapsed } else { elapsed - h });
         }
         for (index, _, drive) in &mut bound_controllers {
             drive.finish_arc(&mut assemblies[*index]);

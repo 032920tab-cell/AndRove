@@ -12296,6 +12296,44 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn translating_rope_catches_a_sleeping_load_inside_one_step() {
+    for reverse in [false, true] {
+        for automatic in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                base = Instance.new("Part", workspace)
+                base.Anchored, base.CanCollide = true, false
+                base.Position = Vector3.new(0,50,0)
+                body = Instance.new("Part", workspace)
+                body.CanCollide = false
+                body.Position = base.Position + Vector3.xAxis * 4.75
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",body)
+                local rope = Instance.new("RopeConstraint",workspace)
+                rope.Attachment0,rope.Attachment1 = if reverse then b else a,if reverse then a else b
+                rope.Length,rope.Restitution = 5,.5
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("base.AssemblyLinearVelocity = -Vector3.xAxis * 30").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,2,1./240.);
+                lua.load("assert(body.AssemblyLinearVelocity == Vector3.zero)").exec().unwrap();
+                tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            } else {
+                lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+            }
+            lua.load(r#"
+                -- Taut after 1/120 s, then -45 studs/s for 1/120 s.
+                assert(math.abs(body.AssemblyLinearVelocity.X + 45) < .001, body.AssemblyLinearVelocity.X)
+                assert(math.abs(body.Position.X - 4.375) < .001, body.Position.X)
+                assert(base.Position.X == 0)
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn stationary_spinning_pin_preserves_rope_impact_and_residual_travel() {
     run(r#"
         p.Anchored=true

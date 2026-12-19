@@ -10,7 +10,8 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
         && (mc.ep0.body().is_none() != mc.ep1.body().is_none());
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
-            !non_zero_vec3(*velocity) && !non_zero_vec3(*angular),
+            (!non_zero_vec3(*velocity) && !non_zero_vec3(*angular))
+                || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { winch: None, .. })),
         ConstraintEndpoint::Assembly { asm_idx, local_pos, .. } => {
             let body = &bodies[*asm_idx];
             let center = body.inertia.as_ref().map_or([0.; 3], |mass| mass.center);
@@ -454,7 +455,7 @@ pub(super) fn drift(
         _ => return None,
     };
     let state = |ep: &ConstraintEndpoint| match *ep {
-        ConstraintEndpoint::Static { world_pos, .. } => (world_pos, [0.; 3], 0.),
+        ConstraintEndpoint::Static { world_pos, velocity, .. } => (world_pos, velocity, 0.),
         ConstraintEndpoint::Assembly { asm_idx, .. } => {
             let body = &bodies[asm_idx];
             (body.center(), body.lin_vel, body.mass.recip())
