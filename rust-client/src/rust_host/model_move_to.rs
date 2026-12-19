@@ -187,143 +187,227 @@ fn sphere_box_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     let p = [0, 1, 2].map(|i| x * r[i] + z * r[6 + i]);
     let v = [r[3], r[4], r[5]];
     let extent = radius + (0..3).map(|i| block.half[i] * v[i].abs()).sum::<f64>();
-    let mut cuts = [-extent; 8];
-    cuts[1] = extent;
-    let mut count = 2;
-    for i in 0..3 {
-        if v[i] == 0. { continue; }
-        for face in [-block.half[i], block.half[i]] {
-            let t = (face - p[i]) / v[i];
-            if t > -extent && t < extent {
-                cuts[count] = t;
-                count += 1;
-            }
-        }
-    }
-    cuts[..count].sort_unstable_by(f64::total_cmp);
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for pair in cuts[..count].windows(2) {
-        let (mut start, mut end) = (pair[0], pair[1]);
-        if start >= end { continue; }
-        let mid = (start + end) * 0.5;
-        let mut speed2 = 0.;
-        let mut dot = 0.;
-        let mut gap = [0.; 3];
-        let mut slope = [0.; 3];
-        for i in 0..3 {
-            let q = p[i] + v[i] * mid;
-            if q.abs() > block.half[i] {
-                gap[i] = q - block.half[i].copysign(q);
-                slope[i] = v[i];
-                speed2 += v[i] * v[i];
-                dot += gap[i] * v[i];
-            }
-        }
-        let offset = if speed2 > 0. { -dot / speed2 } else { 0. };
-        let distance2 = (0..3).map(|i| (gap[i] + slope[i] * offset).powi(2)).sum::<f64>();
-        let slack = radius * radius - distance2;
-        if slack <= 0. { continue; }
-        if speed2 > 0. {
-            let span = (slack / speed2).sqrt();
-            start = start.max(mid + offset - span);
-            end = end.min(mid + offset + span);
-        }
-        if start < end {
-            low = low.min(start);
-            high = high.max(end);
-        }
-    }
+    let (low,high) = geometry::sphere_box_interval(p,v,block.half,radius,-extent,extent,false)?;
     (high > y).then_some((low - y, high - y))
 }
 
-// The sphere center must stay one radius from the finite cylinder. For
-// vertical and horizontal axes, either the radial or axial gap is constant
-// throughout the lift, including at the circular rim.
-fn sphere_cylinder_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
-    let (ball, cylinder) = if a.shape == 0 { (a, b) } else { (b, a) };
+fn sphere_obstacle_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    let (ball, part, sign) = if a.shape == 0 { (a,b,1.) } else { (b,a,-1.) };
     let radius = ball.half.into_iter().fold(f64::INFINITY, f64::min);
-    let half = cylinder.half[0];
-    let side = cylinder.half[1].min(cylinder.half[2]);
-    let [x, y, z] = a.frame.relative_to(b.frame.p).p;
-    let r = cylinder.frame.r;
-    // CFrame.Angles rounds the quarter turn to single precision.
-    let epsilon = f32::EPSILON as f64;
-    let norm = r[0].hypot(r[6]);
-    let span = if norm <= epsilon {
-        let gap = (x.hypot(z) - side).max(0.);
-        if gap >= radius { return None; }
-        half + ((radius - gap) * (radius + gap)).sqrt()
-    } else if r[3].abs() <= epsilon {
-        let gap = ((x * r[0] + z * r[6]).abs() / norm - half).max(0.);
-        if gap >= radius { return None; }
-        let reach = side + ((radius - gap) * (radius + gap)).sqrt();
-        let across = (x * r[6] - z * r[0]).abs() / norm;
-        if across >= reach { return None; }
-        ((reach - across) * (reach + across)).sqrt()
+    let start = ball.frame.relative_to(part.frame.p).p;
+    // When the obstacle moves, reflect the vertical axis so that the
+    // stationary ball moves upward relative to the obstacle instead.
+    let mut r = part.frame.r;
+    for v in &mut r[3..6] { *v *= sign; }
+    let p = [start[0],start[1]*sign,start[2]];
+    if part.shape == 2 {
+        geometry::sphere_cylinder_heights(p,radius,r,part.half)
     } else {
-        // In the vertical plane of the axis, rotate (along, height)
-        // into axial and radial coordinates. The perpendicular horizontal
-        // component stays constant. Squared distance to this convex solid
-        // has a monotone derivative, even across cap/side transitions.
-        let length = norm.hypot(r[3]);
-        let (cos, sin) = (norm / length, r[3] / length);
-        let along = (x * r[0] + z * r[6]) / norm;
-        let across = (x * r[6] - z * r[0]) / norm;
-        // Intersect the expanded infinite cylinder and cap slab first.
-        // Only the rounded rim can shorten this interval.
-        let reach = side + radius;
-        if across.abs() >= reach { return None; }
-        let width = ((reach - across) * (reach + across)).sqrt();
-        let base = sin * along;
-        let cap = -(cos * along) / sin;
-        let span = (half + radius) / sin.abs();
-        let low = ((base - width) / cos).max(cap - span);
-        let high = ((base + width) / cos).min(cap + span);
-        if high <= low || high <= y { return None; }
-        let at_rim = |h: f64| {
-            let radial = cos * h - base;
-            (cos * along + sin * h).abs() > half &&
-                across * across + radial * radial > side * side
+        geometry::sphere_ramp_heights(p,radius,r,part.half,part.shape == 4)
+    }
+}
+
+// Upright prisms have constant horizontal sections. A sweep can report
+// contact for the entire height of a tangent side, even with no penetration.
+fn upright_cylinder_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    let (drum, other) = if a.shape == 2 { (a, b) } else { (b, a) };
+    let [x, y, z] = a.frame.relative_to(b.frame.p).p;
+    let radius = drum.half[1].min(drum.half[2]);
+    let height = if other.shape == 2 {
+        if x.hypot(z) >= radius + other.half[1].min(other.half[2]) { return None; }
+        other.half[0]
+    } else {
+        let r = other.frame.r;
+        let gap = |i: usize| {
+            let projection = (x*r[i] + z*r[6+i]) / r[i].hypot(r[6+i]);
+            (projection.abs() - other.half[i]).max(0.)
         };
-        let (trim_low, trim_high) = (at_rim(low), at_rim(high));
-        if !trim_low && !trim_high { return Some((low - y, high - y)); }
-        let distance = |height: f64| {
-            let axial = cos * along + sin * height;
-            let radial = cos * height - sin * along;
-            let rho = (across * across + radial * radial).sqrt();
-            let end_gap = axial - axial.clamp(-half, half);
-            let side_gap = (rho - side).max(0.);
-            let slope = if side_gap > 0. { radial * (side_gap / rho) } else { 0. };
-            (end_gap * end_gap + side_gap * side_gap, sin * end_gap + cos * slope)
-        };
-        fn bisect(mut lo: f64, mut hi: f64, left: impl Fn(f64) -> bool) -> f64 {
-            for _ in 0..48 {
-                let mid = (lo + hi) * 0.5;
-                if hi - lo < 1e-10 { break; }
-                if left(mid) { lo = mid; } else { hi = mid; }
+        if gap(0).hypot(gap(2)) >= radius { return None; }
+        other.half[1]
+    };
+    let span = height + drum.half[0];
+    (span > y).then_some((-span - y, span - y))
+}
+
+// At each height a horizontal drum is a rectangle with constant length
+// and variable half-width. Find the narrowest section that reaches the
+// other footprint, then invert the circular profile to get the lift.
+fn horizontal_drum_heights(drum: &BoxPose, other: &BoxPose, delta: [f64; 3]) -> Option<(f64, f64)> {
+    let [x, y, z] = delta;
+    let r = drum.frame.r;
+    let norm = r[0].hypot(r[6]);
+    let (u, v) = (r[0] / norm, r[6] / norm);
+    let along = (x*u + z*v).abs();
+    let across = (z*u - x*v).abs();
+    let half = drum.half[0];
+    let radius = drum.half[1].min(drum.half[2]);
+    let chord = |radius: f64, gap: f64| {
+        (gap < radius).then(|| ((radius-gap)*(radius+gap)).sqrt())
+    };
+    let rot = other.frame.r;
+    let span = if other.shape == 1 {
+        // Separating axes: drum length, drum width and both block axes.
+        // All four must overlap simultaneously, even at a rotated cap.
+        let mut reach = [0.; 2];
+        let mut gap = 0_f64;
+        for i in [0, 2] {
+            let len = rot[i].hypot(rot[6+i]);
+            let (a, b) = (rot[i] / len, rot[6+i] / len);
+            let parallel = (u*a + v*b).abs();
+            let cross = (u*b - v*a).abs();
+            reach[0] += parallel * other.half[i];
+            reach[1] += cross * other.half[i];
+            let remaining = (x*a + z*b).abs() - other.half[i] - parallel * half;
+            if cross > f32::EPSILON as f64 {
+                gap = gap.max(remaining / cross);
+            } else if remaining >= 0. {
+                return None;
             }
-            (lo + hi) * 0.5
         }
-        let limit = radius * radius;
-        let closest = if !trim_low { low } else if !trim_high { high } else {
-            let h = bisect(low, high, |h| distance(h).1 < 0.);
-            if distance(h).0 >= limit { return None; }
-            h
-        };
-        let low = if trim_low { bisect(low, closest, |h| distance(h).0 >= limit) } else { low };
-        let high = if trim_high { bisect(closest, high, |h| distance(h).0 < limit) } else { high };
-        return (high > y).then_some((low - y, high - y));
+        if along >= half + reach[0] { return None; }
+        other.half[1] + chord(radius, gap.max(across - reach[1]))?
+    } else {
+        let side = other.half[1].min(other.half[2]);
+        let cap = other.half[0];
+        if rot[0].hypot(rot[6]) <= f32::EPSILON as f64 {
+            let width = chord(side, (along - half).max(0.))?;
+            cap + chord(radius, (across - width).max(0.))?
+        } else if (u*rot[6] - v*rot[0]).abs() <= f32::EPSILON as f64 {
+            if along >= half + cap { return None; }
+            chord(radius + side, across)?
+        } else if (u*rot[0] + v*rot[6]).abs() <= f32::EPSILON as f64 {
+            chord(radius, (across - cap).max(0.))? + chord(side, (along - half).max(0.))?
+        } else {
+            // For two horizontal sections with half-widths p and q, the
+            // four rectangle axes give two independent lower bounds and
+            // two coupled ones: p+c*q >= d and c*p+q >= e.
+            let len = rot[0].hypot(rot[6]);
+            let (a, b) = (rot[0]/len, rot[6]/len);
+            let c = (u*a + v*b).abs();
+            let s = (u*b - v*a).abs();
+            let p_min = (((x*a + z*b).abs() - cap - half*c)/s).max(0.);
+            let q_min = ((along - half - cap*c)/s).max(0.);
+            let d = across - cap*s;
+            let e = (z*a - x*b).abs() - half*s;
+            let mut low = p_min.max(d - c*side).max((e - side)/c);
+            if low >= radius || q_min >= side { return None; }
+            // The sum of the two chord heights is concave. At the
+            // minimum feasible q for each p, its maximum is either an
+            // endpoint, a change of active constraint or a stationary
+            // point. Bisect the slope, including the corners.
+            let mut high = radius.min(low.max(d - c*q_min).max((e - q_min)/c));
+            let width = |p: f64| q_min.max((d-p)/c).max(e-c*p);
+            let height = |r: f64, w: f64| ((r-w).max(0.)*(r+w)).sqrt();
+            for _ in 0..48 {
+                if high - low <= 1e-12 { break; }
+                let p = (low + high)*0.5;
+                let q = width(p);
+                let slope = if q == q_min { 0. } else if q == e-c*p { c } else { c.recip() };
+                if slope*q*height(radius,p) > p*height(side,q) {
+                    low = p;
+                } else {
+                    high = p;
+                }
+            }
+            height(radius,high) + height(side,width(high))
+        }
     };
     (span > y).then_some((-span - y, span - y))
+}
+
+// For wedges the top edge (or corner) is offset from the center. Project
+// the base and top separately; a symmetric box radius loses the slope.
+fn ramp_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    type Axis = [f64; 3];
+    let dot = |u: Axis, v: Axis| u[0]*v[0] + u[1]*v[1] + u[2]*v[2];
+    let cross = |u: Axis, v: Axis| [
+        u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0],
+    ];
+    let features = |p: &BoxPose| {
+        let r = p.frame.r;
+        let [x,y,z]: [Axis;3] = std::array::from_fn(|i| [r[i], r[i+3], r[i+6]]);
+        let scaled: [Axis;3] = std::array::from_fn(|i| [x,y,z][i].map(|v| v*p.half[i]));
+        let [dx,dy,dz] = scaled;
+        let mut faces = [x,y,z,[0.;3],[0.;3]];
+        let mut edges = [x,y,z,[0.;3],[0.;3],[0.;3]];
+        let (nf,ne) = match p.shape {
+            3 => {
+                edges[3] = std::array::from_fn(|i| dy[i]+dz[i]);
+                faces[3] = cross(x,edges[3]);
+                (4,4)
+            }
+            4 => {
+                edges[3] = std::array::from_fn(|i| dy[i]+dx[i]);
+                edges[4] = std::array::from_fn(|i| dy[i]-dz[i]);
+                edges[5] = std::array::from_fn(|i| dy[i]+dx[i]-dz[i]);
+                faces[3] = cross(z,edges[3]);
+                faces[4] = cross(x,edges[4]);
+                (5,6)
+            }
+            _ => (3,3),
+        };
+        let shape = p.shape;
+        let project = move |axis: Axis| {
+            let [x,y,z] = scaled.map(|v| dot(v,axis));
+            let base = x.abs()+z.abs();
+            match shape {
+                3 => ((-base-y).min(y+z-x.abs()), (base-y).max(y+z+x.abs())),
+                4 => ((-base-y).min(x+y-z), (base-y).max(x+y-z)),
+                _ => (-base-y.abs(), base+y.abs()),
+            }
+        };
+        (faces,nf,edges,ne,project)
+    };
+    let (fa,na,ea,ma,pa) = features(a);
+    let (fb,nb,eb,mb,pb) = features(b);
+    let delta = a.frame.relative_to(b.frame.p).p;
+    let mut low = f64::NEG_INFINITY;
+    let mut high = f64::INFINITY;
+    let edge_axes = ea[..ma].iter().flat_map(|&u| eb[..mb].iter().map(move |&v| cross(u,v)));
+    for axis in fa[..na].iter().chain(&fb[..nb]).copied().chain(edge_axes) {
+        let len = dot(axis,axis).sqrt();
+        if len < 1e-12 { continue; }
+        let axis = axis.map(|v| v/len);
+        let (amin,amax) = pa(axis);
+        let (bmin,bmax) = pb(axis);
+        let offset = dot(delta,axis);
+        let start = bmin-amax-offset;
+        let end = bmax-amin-offset;
+        if axis[1].abs() < 1e-12 {
+            if start >= -1e-9 || end <= 1e-9 { return None; }
+        } else {
+            let (u,v) = (start/axis[1],end/axis[1]);
+            low = low.max(u.min(v));
+            high = high.min(u.max(v));
+            if high <= low+1e-8 || high <= 0. { return None; }
+        }
+    }
+    Some((low,high))
 }
 
 // Intersect all 15 separating-axis constraints to get the open interval of
 // upward translations that would intersect two oriented part bounds. Touching
 // faces are allowed, so a model on a floor does not move on every call.
 fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
-    if matches!((a.shape, b.shape), (0, 2) | (2, 0)) {
-        return sphere_cylinder_heights(a, b);
+    if matches!((a.shape,b.shape), (0,2..=4) | (2..=4,0)) {
+        return sphere_obstacle_heights(a,b);
+    }
+    if matches!((a.shape,b.shape), (3 | 4, 1 | 3 | 4) | (1, 3 | 4)) {
+        return ramp_heights(a,b);
+    }
+    if matches!((a.shape, b.shape), (1, 2) | (2, 1 | 2)) {
+        let upright = |p: &BoxPose| {
+            let axis = usize::from(p.shape == 1);
+            p.frame.r[axis].hypot(p.frame.r[6 + axis]) <= f32::EPSILON as f64
+        };
+        if upright(a) && upright(b) {
+            return upright_cylinder_heights(a, b);
+        }
+        let horizontal = |p: &BoxPose| p.shape == 2 && p.frame.r[3].abs() <= f32::EPSILON as f64;
+        let (drum, other) = if horizontal(a) { (a, b) } else { (b, a) };
+        if horizontal(drum) && (upright(other) || horizontal(other)) {
+            return horizontal_drum_heights(drum, other, a.frame.relative_to(b.frame.p).p);
+        }
     }
     if matches!((a.shape, b.shape), (0, 1) | (1, 0)) {
         return sphere_box_heights(a, b);
@@ -639,6 +723,127 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     }
     world::pose_events(lua, ctx, changes)?;
     Ok(MultiValue::new())
+}
+
+#[test]
+fn model_move_to_rotated_ramps_stop_at_their_support_vertices() {
+    for i in 0..48 {
+        let part = |shape, t: f64| {
+            let (s, c) = t.sin_cos();
+            let (u, v) = (t * 1.7).sin_cos();
+            BoxPose {
+                mesh: None,
+                shape,
+                frame: Frame { p: [0.;3], r: [c,-s*v,s*u, s,c*v,-c*u, 0.,u,v] },
+                half: [1., 2., 3.],
+            }
+        };
+        let support = |p: &BoxPose, normal: [f64;3]| {
+            let mut best = [0.;3];
+            let mut score = f64::NEG_INFINITY;
+            for j in 0..8 {
+                let [x,y,z] = [0,1,2].map(|k| if j & (1<<k) == 0 { -p.half[k] } else { p.half[k] });
+                if y > 0. && ((p.shape == 3 && z < 0.) || (p.shape == 4 && (z > 0. || x < 0.))) {
+                    continue;
+                }
+                let r = p.frame.r;
+                let q = [0,1,2].map(|k| r[k*3]*x + r[k*3+1]*y + r[k*3+2]*z);
+                let value = -(normal[0]*q[0]+normal[1]*q[1]+normal[2]*q[2]);
+                if value > score {
+                    best = q;
+                    score = value;
+                }
+            }
+            best
+        };
+        for first in [1,3,4] {
+            for second in [3,4] {
+                let mut a = part(first, 0.13*i as f64 + 0.07);
+                let b = part(second, (i as f64-24.)*0.02);
+                // Align the lowest vertex along the slope normal with
+                // the centroid of a sloped face, away from every edge.
+                let r = b.frame.r;
+                let rotate = |[x,y,z]: [f64;3]| [0,1,2].map(|k| r[k*3]*x+r[k*3+1]*y+r[k*3+2]*z);
+                let (normal,q) = if second == 3 {
+                    (rotate([0.,3.,-2.]), [0.;3])
+                } else {
+                    (rotate([0.,3.,2.]), rotate([1./3.,-2./3.,1.]))
+                };
+                let p = support(&a, normal);
+                a.frame.p = std::array::from_fn(|k| q[k]-p[k]);
+                a.frame.p[1] -= 1.;
+                let (_, high) = blocked_heights(&a, &b).unwrap();
+                assert!((high-1.).abs()<1e-8, "{first} {second} {i} {high}");
+            }
+        }
+    }
+}
+
+#[test]
+fn model_move_to_crossed_drums_match_common_support_planes() {
+    // A plane with normal (nx,1,nz) touches a horizontal cylinder on
+    // its rim. Align two such points to construct an exact contact,
+    // independently of the section overlap calculation.
+    for i in 1..36 {
+        for j in 0..24 {
+            let (nz, nx) = (j as f64 * 0.31 + 0.17).sin_cos();
+            let drum = |angle: f64, half: f64, radius: f64| {
+                let (s, c) = angle.sin_cos();
+                let end = half.copysign(nx*c + nz*s);
+                let lateral = nz*c - nx*s;
+                let height = radius / lateral.hypot(1.);
+                let offset = height * lateral;
+                let pose = BoxPose {
+                    mesh: None,
+                    shape: 2,
+                    half: [half, radius, radius],
+                    frame: Frame { p: [0.; 3], r: [c,0.,-s, 0.,1.,0., s,0.,c] },
+                };
+                (pose, [end*c - offset*s, height, end*s + offset*c])
+            };
+            let (mut a, p) = drum(0.3, 2., 4.);
+            let (b, q) = drum(0.3 + (i as f64 * 5.).to_radians(), 3., 1.5);
+            a.frame.p = [p[0]+q[0], 0., p[2]+q[2]];
+            for (first, second) in [(&a,&b), (&b,&a)] {
+                let (low, high) = blocked_heights(first, second).unwrap();
+                assert!((high - p[1] - q[1]).abs() < 1e-8, "{i} {j}: {high}");
+                assert_eq!(low, -high);
+            }
+        }
+    }
+}
+
+#[test]
+fn model_move_to_ball_ramp_intervals_match_signed_distance_in_both_orders() {
+    for shape in [3,4] {
+        for i in 0..16 {
+            let (s,c) = (i as f64*0.37).sin_cos();
+            let (u,v) = (i as f64*0.23).sin_cos();
+            let r = [c,-s*v,s*u, s,c*v,-c*u, 0.,u,v];
+            let ramp = BoxPose {
+                frame: Frame { p: [0.;3], r }, shape, half: [1.,2.,3.], mesh: None,
+            };
+            for x in -4..=4 {
+                let mut ball = BoxPose {
+                    frame: Frame { p: [x as f64,-6.,1.2], ..Frame::identity() },
+                    shape: 0, half: [1.25;3], mesh: None,
+                };
+                let forward = blocked_heights(&ball,&ramp);
+                ball.frame.p[1] = 6.;
+                let reverse = blocked_heights(&ramp,&ball);
+                for step in 0..=48 {
+                    let y = step as f64*0.25-6.;
+                    let point = [0,1,2].map(|k| x as f64*r[k]+y*r[k+3]+1.2*r[k+6]);
+                    let (_,gap) = geometry::wedge_distance(point,ramp.half,shape.into());
+                    if (gap-1.25).abs() < 1e-7 { continue; }
+                    for (interval,t) in [(forward,6.+y),(reverse,6.-y)] {
+                        assert_eq!(interval.is_some_and(|(lo,hi)| lo<t && t<hi),gap<1.25,
+                            "shape={shape} rotation={i} x={x} y={y} gap={gap} interval={interval:?}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

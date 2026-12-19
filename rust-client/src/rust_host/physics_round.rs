@@ -94,6 +94,13 @@ pub(super) fn member_contact(
 }
 
 pub(super) fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], shape: u8) -> ([f64; 3], f64) {
+    if shape == 0 {
+        // Ball collision geometry uses the inscribed sphere regardless
+        // of orientation. At the center all radial directions tie.
+        let length = len3(delta);
+        let normal = if length > 0. { scale3(delta, length.recip()) } else { [1.,0.,0.] };
+        return (normal, length - h[0].min(h[1]).min(h[2]));
+    }
     if shape == 2 {
         return drum::distance(delta, rot, h);
     }
@@ -131,6 +138,97 @@ pub(super) fn cast_simple(
     cast_sphere(body.pos, radius(body), other, dir, limit)
 }
 
+#[test]
+fn embedded_ball_sweeps_only_resist_inward_motion() {
+    for (shape, point, outward) in [
+        (2,[1.,1.,0.],[3.,4.,0.]),
+        (3,[0.,0.,0.],[0.,1.,-1.]),
+        (4,[0.,0.,0.],[-1.,2.,1.]),
+    ] {
+        let part = geometry::PosedPrimitive {
+            position: [0.;3], size: [2.;3], shape, rotation: IDENTITY_ROT,
+        };
+        let n = normalize3(outward);
+        let start = add3(point,scale3(n,0.25));
+        let cast = |dir| cast_sphere(start,0.75,&part,dir,1.);
+        assert!(cast(n).is_none());
+        assert!(cast(normalize3(cross3(n,[0.,0.,1.]))).is_none());
+        let (travel,normal,depth) = cast(scale3(n,-1.)).unwrap();
+        assert_eq!(travel,0.);
+        assert!((depth-0.5).abs()<1e-9 && dot3(normal,n)>0.999999);
+    }
+}
+
+#[test]
+fn free_ball_oblique_impacts_match_ramp_and_cylinder_surface_normals() {
+    for (shape, point, outward) in [
+        (2, [1.,1.,0.], [3.,4.,0.]),
+        (2, [0.,1.,0.], [0.,1.,0.]),
+        (2, [1.,0.,0.], [1.,0.,0.]),
+        (3, [0.,0.,0.], [0.,1.,-1.]),
+        (4, [0.5,0.,0.], [0.,1.,1.]),
+        (4, [0.,0.,0.], [-1.,2.,1.]),
+    ] {
+        let part = geometry::PosedPrimitive {
+            position: [0.;3], size: [2.;3], shape,
+            rotation: [1.,0.,0., 0.,1.,0., 0.,0.,1.],
+        };
+        let n = normalize3(outward);
+        let center = add3(point,scale3(n,0.75));
+        for i in 0..32 {
+            let (s,c) = (i as f64*0.41).sin_cos();
+            let dir = normalize3(sub3([c,s,c*s],scale3(n,2.)));
+            let start = sub3(center,scale3(dir,25.));
+            let (t,normal,_) = cast_sphere(start,0.75,&part,dir,25.).unwrap();
+            assert!((t-25.).abs()<1e-7 && dot3(normal,n)>0.999999,
+                "{shape} {point:?} {i}: {t} {normal:?}");
+            assert!(cast_sphere(start,0.75,&part,dir,24.999).is_none());
+        }
+    }
+}
+
+#[test]
+fn free_ball_sweeps_distinguish_cylinder_and_ramp_grazes() {
+    for shape in [2,3,4] {
+        let part = geometry::PosedPrimitive {
+            position: [0.;3], size: [2.;3], shape,
+            rotation: [1.,0.,0., 0.,1.,0., 0.,0.,1.],
+        };
+        let cast = |x| cast_sphere([x,100.,0.],5.,&part,[0.,-1.,0.],200.);
+        assert!(cast(6.).is_none(), "shape {shape}: {:?}",cast(6.));
+        assert!(cast(6.001).is_none());
+        let (t,n,_) = cast(5.999).unwrap();
+        let rise = (25.-4.999_f64.powi(2)).sqrt();
+        let expected = if shape == 2 { 1.+rise } else { rise*2_f64.sqrt() };
+        assert!((100.-t-expected).abs()<1e-7,"shape {shape}: {t}");
+        assert!(n[1]>0.);
+    }
+}
+
+#[test]
+fn free_ball_block_sweep_distinguishes_grazes_from_impacts() {
+    let block = geometry::PosedPrimitive {
+        position: [0.;3], size: [2.;3], shape: 1,
+        rotation: [1.,0.,0., 0.,1.,0., 0.,0.,1.],
+    };
+    let down = [0.,-1.,0.];
+    let cast = |x,y,limit| cast_sphere([x,y,0.],5.,&block,down,limit);
+    assert!(cast(6.,1000.,2000.).is_none());
+    assert!(cast(6.00001,1000.,2000.).is_none());
+    for lateral in [0_f64,3.,4.99,4.99999] {
+        let height = ((5.-lateral)*(5.+lateral)).sqrt();
+        let expected = 999.-height;
+        let (distance,n,depth) = cast(1.+lateral,1000.,expected).unwrap();
+        assert!((distance-expected).abs()<1e-8,"{lateral}: {distance}");
+        assert!((n[1]-height/5.).abs()<1e-8);
+        assert_eq!(depth,0.);
+        assert!(cast(1.+lateral,1000.,expected-1e-5).is_none());
+    }
+    assert_eq!(cast(0.,5.,1.),Some((0.,[0.,1.,0.],1.)));
+    assert_eq!(cast(0.,0.5,1.),Some((0.,[0.,1.,0.],5.5)));
+    assert!(cast(0.,-5.,1.).is_none());
+}
+
 pub(super) fn cast_sphere(
     pos: [f64; 3],
     r: f64,
@@ -140,22 +238,52 @@ pub(super) fn cast_sphere(
 ) -> Option<(f64, [f64; 3], f64)> {
     let start = sub3(pos, other.position);
     let half = scale3(other.size, 0.5);
+    if other.shape == 0 {
+        let combined = r + half[0].min(half[1]).min(half[2]);
+        // Tangency counts for sensors, but only closing contacts need
+        // a physical response. Preserve the initial penetration depth.
+        return geometry::ball_pair_hit(start, combined, dir, limit + 1e-7)
+            .filter(|(_,normal,_)| dot3(dir,*normal) < -1e-8);
+    }
+    if matches!(other.shape, 1..=4) {
+        // An iterative approach can stop just before a tangent edge,
+        // while its approximate normal still has a closing component.
+        // Solve for the entry into the radius-expanded solid instead.
+        let (enter, _) = if other.shape == 1 {
+            let inverse = transpose_mat(&other.rotation);
+            geometry::sphere_box_interval(
+                mul_mat_vec(&inverse, start), mul_mat_vec(&inverse, dir),
+                half, r, 0., limit + 1e-7, false,
+            )?
+        } else {
+            // Align the sweep with +Y so arbitrary travel can use the
+            // same finite rim and ramp boundaries as model placement.
+            let axis = if dir[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
+            let x = normalize3(cross3(dir,axis));
+            let z = cross3(x,dir);
+            let frame = [x[0],x[1],x[2],dir[0],dir[1],dir[2],z[0],z[1],z[2]];
+            let p = mul_mat_vec(&frame,start);
+            let rot = mul_mat(&frame,&other.rotation);
+            if other.shape == 2 {
+                geometry::sphere_cylinder_heights(p,r,rot,half)?
+            } else {
+                geometry::sphere_ramp_heights(p,r,rot,half,other.shape == 4)?
+            }
+        };
+        if enter > limit + 1e-7 { return None; }
+        let travel = enter.max(0.);
+        let delta = add3(start, scale3(dir, travel));
+        let (normal, distance) = surface_distance(delta, &other.rotation, half, other.shape as u8);
+        if dot3(dir, normal) >= -1e-8 { return None; }
+        let depth = if travel == 0. { (r - distance).max(0.) } else { 0. };
+        return Some((travel, normal, depth));
+    }
     let mut travel = 0.;
     // Advance to the separating plane at the closest point. One step for
     // a face, more for a rounded edge or corner; never jump past contact.
     for _ in 0..32 {
         let delta = add3(start, scale3(dir, travel));
-        let (normal, distance) = if other.shape == 0 {
-            let d = len3(delta);
-            let n = if d > 1e-10 {
-                scale3(delta, 1. / d)
-            } else {
-                scale3(dir, -1.)
-            };
-            (n, d - half[0].min(half[1]).min(half[2]))
-        } else {
-            surface_distance(delta, &other.rotation, half, other.shape as u8)
-        };
+        let (normal, distance) = surface_distance(delta, &other.rotation, half, other.shape as u8);
         let closing = -dot3(dir, normal);
         if closing <= 1e-8 {
             return None;

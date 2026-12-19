@@ -255,6 +255,13 @@ pub(super) fn translated_mesh_pair_face(
     source: &geometry::FixedGeometry, target: &geometry::FixedGeometry,
     point: V, normal: V, translation: V,
 ) -> summaries::Face {
+    mesh_pair_patch(source,target,point,normal,translation, |_| {})
+}
+
+pub(super) fn mesh_pair_patch(
+    source: &geometry::FixedGeometry, target: &geometry::FixedGeometry,
+    point: V, normal: V, translation: V, mut emit: impl FnMut(V),
+) -> summaries::Face {
     let fallback=summaries::Face{point,normal,area:0.,length:0.};
     let mut fixed=Vec::new();
     let footprint = source.translated_bounds(translation);
@@ -292,7 +299,7 @@ pub(super) fn translated_mesh_pair_face(
         if fixed.is_empty() {return fallback;}
         let index = SupportIndex::new(&fixed);
         for tri in coplanar(streamed) {
-            if !accumulate_patch(&index,tri,normal,&mut budget,&mut area,&mut moment) {
+            if !accumulate_patch(&index,tri,normal,&mut budget,&mut area,&mut moment,&mut emit) {
                 return fallback;
             }
         }
@@ -306,7 +313,7 @@ pub(super) fn translated_mesh_pair_face(
 }
 
 fn accumulate_patch(index: &SupportIndex<'_>, tri: [V;3], normal: V,
-    budget: &mut usize, area: &mut f64, moment: &mut V) -> bool {
+    budget: &mut usize, area: &mut f64, moment: &mut V, emit: &mut impl FnMut(V)) -> bool {
     let fixed = index.triangles;
     for i in index.candidates(&tri,fixed.len()) {
         if *budget==0 {return false;}
@@ -328,6 +335,7 @@ fn accumulate_patch(index: &SupportIndex<'_>, tri: [V;3], normal: V,
         for i in 2..count {
             let (a,b,c)=(poly[0],poly[i-1],poly[i]);
             let weight=0.5*dot3(normal,cross3(sub3(b,a),sub3(c,a))).abs();
+            if weight>0. { emit(a); emit(b); emit(c); }
             *moment=add3(*moment,scale3(add3(a,add3(b,c)),weight/3.));
             *area+=weight;
         }
@@ -344,6 +352,83 @@ pub(super) fn mesh_face(
     point: V,
     normal: V,
 ) -> summaries::Face {
+    mesh_patch(part,mesh,point,normal,None, |_| {})
+}
+
+// For balance we need the angular extent of the clipped patch as seen
+// from the projected mass center. Its extreme rays meet a triangle edge
+// endpoint, a rim crossing, or a tangent point on the circular arc.
+fn cap_support_points(tri: [V;3], n: V, radius: f64, pivot: V, mut emit: impl FnMut(V)) {
+    let r2 = radius * radius;
+    let inside = |p: V| {
+        (0..3).all(|i| {
+            let a = tri[i];
+            let edge = sub3(tri[(i+1)%3],a);
+            let side = cross3(n,edge);
+            dot3(side,sub3(p,a))*dot3(side,sub3(tri[(i+2)%3],a)) >= 0.
+        })
+    };
+    for i in 0..3 {
+        let a = tri[i];
+        if dot3(a,a) <= r2 { emit(a); }
+        let edge = sub3(tri[(i+1)%3],a);
+        let len2 = dot3(edge,edge);
+        if len2 <= 1e-24 { continue; }
+        let t = -dot3(a,edge)/len2;
+        let nearest = add3(a,scale3(edge,t));
+        let slack = r2-dot3(nearest,nearest);
+        if slack < 0. { continue; }
+        let span = (slack/len2).sqrt();
+        for u in [t-span,t+span] {
+            if (0.0..=1.0).contains(&u) { emit(add3(a,scale3(edge,u))); }
+        }
+    }
+    let radial = sub3(pivot,scale3(n,dot3(n,pivot)));
+    let d2 = dot3(radial,radial);
+    if d2 > r2 {
+        let base = scale3(radial,r2/d2);
+        let tangent = scale3(cross3(n,radial),radius*(d2-r2).sqrt()/d2);
+        for p in [add3(base,tangent),sub3(base,tangent)] {
+            if inside(p) { emit(p); }
+        }
+    } else {
+        // Include the nearest arc and its transverse extrema, even
+        // when the entire disc is contained in one large triangle.
+        let x = if d2 > 1e-20 { normalize3(radial) } else {
+            normalize3(sub3(tri[1],tri[0]))
+        };
+        for axis in [x,cross3(n,x)] {
+            for s in [-radius,radius] {
+                let p = scale3(axis,s);
+                if inside(p) { emit(p); }
+            }
+        }
+    }
+}
+
+#[test]
+fn cap_support_points_include_tangents_and_reject_empty_corners() {
+    let n = [0.,1.,0.];
+    let full = [[-5.,0.,-5.],[5.,0.,-5.],[0.,0.,5.]];
+    let mut points = Vec::new();
+    cap_support_points(full,n,1.,[2.,1.,0.],|p| points.push(p));
+    assert_eq!(points.len(),2);
+    for p in points {
+        assert!((p[0]-0.5).abs()<1e-10 && (dot3(p,p)-1.).abs()<1e-10);
+    }
+    let strip = [[0.8,0.,-2.],[0.8,0.,2.],[3.,0.,0.]];
+    for tri in [strip,[strip[1],strip[0],strip[2]]] {
+        let mut points = Vec::new();
+        cap_support_points(tri,n,1.,[0.;3],|p| points.push(p));
+        assert_eq!(points.len(),3);
+        assert!(points.iter().all(|p| p[0]>=0.8 && (dot3(*p,*p)-1.).abs()<1e-10));
+    }
+}
+
+pub(super) fn mesh_patch(
+    part: &geometry::PosedPrimitive, mesh: &geometry::FixedGeometry,
+    point: V, normal: V, pivot: Option<V>, mut emit: impl FnMut(V),
+) -> summaries::Face {
     let fallback = summaries::Face {
         point,
         normal,
@@ -357,7 +442,7 @@ pub(super) fn mesh_face(
     let region = (sub3(part.position,extent),add3(part.position,extent));
     let triangles = support_triangles(mesh, point, normal, region);
     if part.shape == 2 && dot3(col0(&part.rotation), normal).abs() < 4e-6 {
-        return drum::mesh_side(part, normal, triangles).unwrap_or(fallback);
+        return drum::mesh_side(part, normal, triangles, emit).unwrap_or(fallback);
     }
     let mut planes = [([0.; 3], 0.); 4];
     let (origin, n, sides) = match part.shape {
@@ -404,6 +489,10 @@ pub(super) fn mesh_face(
             if let Some((center, weight)) =
                 poly::disc_patch([0.; 3], half[1].min(half[2]), n, &local)
             {
+                if let Some(p) = pivot {
+                    cap_support_points(local,n,half[1].min(half[2]),sub3(p,origin),
+                        |v| emit(add3(origin,v)));
+                }
                 sum = add3(sum, scale3(center, weight));
                 area += weight;
             }
@@ -418,6 +507,9 @@ pub(super) fn mesh_face(
         for i in 2..count {
             let (a, b, c) = (poly[0], poly[i - 1], poly[i]);
             let weight = 0.5 * dot3(n, cross3(sub3(b, a), sub3(c, a))).abs();
+            if weight > 0. {
+                for v in [a,b,c] { emit(add3(origin,v)); }
+            }
             sum = add3(sum, scale3(add3(a, add3(b, c)), weight / 3.));
             area += weight;
         }

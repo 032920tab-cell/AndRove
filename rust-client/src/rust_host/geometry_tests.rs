@@ -287,6 +287,104 @@ fn swept_oriented_box_reports_first_contact_and_surface_normal() {
 }
 
 #[test]
+fn embedded_balls_have_no_separating_plane_until_clear() {
+    for (shape, point, normal) in [
+        (1, [1.,0.,0.], [1.,0.,0.]),
+        (2, [1.,1.,0.], [0.6,0.8,0.]),
+        (3, [0.,0.,0.], super::scale3([0.,1.,-1.],0.5_f64.sqrt())),
+        (4, [0.,0.,0.], super::scale3([-1.,2.,1.],1./6_f64.sqrt())),
+    ] {
+        let fixed = super::PosedPrimitive {
+            position: [0.;3], size: [2.;3], shape, rotation: identity().rotation,
+        };
+        for gap in [-0.25,0.,0.00001,0.5] {
+            let ball = super::PosedPrimitive {
+                position: add3(point,super::scale3(normal,0.5+gap)),
+                size:[1.,2.,3.], shape:0, ..fixed
+            };
+            for (a,b,sign) in [(ball,fixed,1.),(fixed,ball,-1.)] {
+                assert_eq!(super::primitives_overlap(&a,&b),Some(gap<=0.));
+                let (d,n) = a.separating_plane(&b).unwrap();
+                assert!((d-gap.max(0.)).abs()<1e-9,"{shape} {gap}: {d}");
+                if gap>0. {
+                    assert!(sign*super::dot3(n,normal)>1.-1e-10);
+                } else {
+                    assert_eq!(n,[0.;3]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ball_pair_sweeps_resolve_grazing_contact_and_segment_limits() {
+    let fixed = super::PosedPrimitive {
+        position: [0.;3], size: [4.,6.,8.], shape: 0, rotation: identity().rotation,
+    };
+    let mut ball = super::PosedPrimitive { size:[8.,6.,10.], ..fixed };
+    for offset in [0_f64, 3., 4.99999, 5.] {
+        ball.position = [offset,1000.,0.];
+        let height = ((5.-offset)*(5.+offset)).sqrt();
+        let distance = 1000.-height;
+        assert_eq!(ball.crosses(&fixed,[0.,-distance,0.]),Some(true));
+        assert_eq!(ball.crosses(&fixed,[0.,-distance+0.00001,0.]),Some(false));
+        let (t,point,n) = ball.sweep_direction(&fixed,[0.,-1.,0.],distance).unwrap().unwrap();
+        assert!((t-distance).abs()<1e-8,"{offset}: {t} vs {distance}");
+        assert!((n[1]-height/5.).abs()<1e-8);
+        assert!((point[0]-offset*0.4).abs()<1e-8);
+    }
+    ball.position = [5.00001,1000.,0.];
+    assert_eq!(ball.crosses(&fixed,[0.,-2000.,0.]),Some(false));
+}
+
+#[test]
+fn sphere_hits_block_edge_at_cast_limit() {
+    let target = super::PosedPrimitive {
+        position: [0.;3], size: [2.;3], shape: 1, rotation: identity().rotation,
+    };
+    let mut moving = super::PosedPrimitive { size:[10.;3], shape:0, ..target };
+    for lateral in (1..100).map(|i| i as f64*0.05).chain([4.99,4.999,4.9999,4.99999]) {
+        let i = lateral;
+        let vertical = (25.-lateral*lateral).sqrt();
+        let expected = 12.-vertical;
+        moving.position = [1.+lateral,13.,0.25];
+        let cast = |limit| moving.translation_hit(&target,[0.,-1.,0.],limit);
+        let hit = cast(expected).unwrap_or_else(|e| panic!("{i}: {e}"))
+            .unwrap_or_else(|| panic!("missed at {i}"));
+        assert!((hit.normal[1]-vertical/5.).abs()<0.001,"normal {i}: {:?}",hit.normal);
+        assert!((hit.distance-expected).abs() < 1e-6, "{i}: {} vs {expected}",hit.distance);
+        assert!(cast(expected-0.00001).unwrap().is_none(), "false hit at {i}");
+        let reverse = target.translation_hit(&moving,[0.,1.,0.],expected).unwrap().unwrap();
+        assert_eq!(reverse.distance,hit.distance);
+        assert_eq!(reverse.normal,hit.normal.map(|v| -v));
+        assert!((reverse.point[1]-1.-expected).abs()<1e-8);
+    }
+}
+
+#[test]
+fn gjk_curved_sweeps_stop_at_oblique_contacts() {
+    let mut moving = identity();
+    let mut target = identity();
+    let direction = [0.,-1.,0.];
+    for (shape,position,half,obstacle,size,expected) in [
+        (0,[11.,13.,0.],[5.;3],3,[8.;3],13.-4.*2_f64.sqrt()),
+        (2,[0.,10.8309518948453,6.6],[3.,5.,5.],2,[2.,34_f64.sqrt(),34_f64.sqrt()],1.8309518948453),
+    ] {
+        moving.position = position;
+        if obstacle == 2 {
+            target.rotation = [0.8,0.,-0.6, 0.,1.,0., 0.6,0.,0.8];
+        }
+        let cast = |limit| cast_convex(direction,limit,
+            |axis| primitive_world_support(&moving,half,shape,axis),
+            |axis| primitive_world_support(&target,size,obstacle,axis),&mut 0);
+        let hit = cast(30.).unwrap().unwrap();
+        assert!((hit.distance-expected).abs()<1e-6,"shape {shape}: {}",hit.distance);
+        assert!(hit.normal[1]>0.5);
+        assert!(cast(expected-0.0001).unwrap().is_none());
+    }
+}
+
+#[test]
 fn gjk_block_sweep_hits_sphere_target_at_exact_axis_contact() {
     let moving = identity();
     let mut target = identity();

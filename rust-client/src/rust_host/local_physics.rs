@@ -17819,6 +17819,158 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_ball_contacts_ramp_faces_edges_and_corners() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model", workspace)
+            local p = Instance.new("Part", model)
+            p.Anchored, p.Size, p.Shape = true, v(10,10,10), Enum.PartType.Ball
+            model.PrimaryPart = p
+            for _,class in {"WedgePart","CornerWedgePart"} do
+                local ramp = Instance.new(class,workspace)
+                ramp.Anchored, ramp.Size = true, v(16,16,16)
+                local sign = if class == "WedgePart" then 1 else -1
+                local function check(x,z,lift)
+                    model:MoveTo(v(x,20,z*sign))
+                    assert(math.abs(p.Position.Y-20-lift)<.0001, class.." "..tostring(p.Position).." expected lift "..lift)
+                end
+                ramp.CFrame = CFrame.new(0,20,0)
+                check(6,0,5*math.sqrt(2))
+                check(11,0,4*math.sqrt(2))
+                check(11,12,0)
+                check(11,11,8+math.sqrt(7))
+                check(13,5,0)
+                ramp.CFrame = CFrame.fromMatrix(v(0,20,0),v(0,1,0),v(-1,0,0))
+                check(-3,-4.1,0)
+                check(-3,-4,8+math.sqrt(.5))
+                ramp:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn model_move_to_distinguishes_sloped_wedge_contact_from_penetration() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model", workspace)
+            local p = Instance.new("Part", model)
+            p.Anchored, p.Size = true, v(2,2,2)
+            model.PrimaryPart = p
+            for _,class in {"WedgePart","CornerWedgePart"} do
+                local ramp = Instance.new(class,workspace)
+                ramp.Anchored, ramp.Size = true, v(8,8,8)
+                local sign = if class == "WedgePart" then 1 else -1
+                local function check(x,z,y)
+                    model:MoveTo(v(x,20,z*sign))
+                    assert(math.abs(p.Position.Y-y)<.0001, class.." "..tostring(p.Position).." expected "..y)
+                end
+                ramp.CFrame = CFrame.new(0,20,0)
+                check(2,0,22)
+                check(2,2,24)
+                check(2,-2,20)
+                ramp.CFrame = CFrame.fromMatrix(v(0,20,0),v(0,1,0),v(-1,0,0))
+                check(-1,-1,20)
+                check(-1.001,-1,20)
+                check(-.999,-1,25)
+                ramp:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn model_move_to_horizontal_drum_uses_round_side_and_flat_caps() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model", workspace)
+            local drum = Instance.new("Part", model)
+            drum.Anchored, drum.Shape = true, Enum.PartType.Cylinder
+            drum.Size = v(6,10,10)
+            model.PrimaryPart = drum
+            local fixed = Instance.new("Part", workspace)
+            fixed.Anchored = true
+            local function place(x,z,lift)
+                model:MoveTo(v(x,20,z))
+                assert(math.abs(drum.Position.Y-20-lift)<.0001,
+                    tostring(drum.Position).." expected lift "..lift)
+            end
+            fixed.Size = v(2,2,2)
+            fixed.Position = v(0,20,0)
+            place(4,0,0)
+            place(3.999,5,4)
+            place(0,5.999,1+math.sqrt(25-4.999^2))
+            fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,math.pi/4,0)
+            place(4,5,1+math.sqrt(25-(6-math.sqrt(2))^2))
+            fixed.Shape = Enum.PartType.Cylinder
+            fixed.Size = v(4,10,10)
+            fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,0,math.pi/2)
+            place(6,9,0)
+            place(6,8,5)
+            place(8,0,0)
+            fixed.CFrame = CFrame.new(0,20,0)
+            place(0,8,6)
+            place(5,0,0)
+            fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,math.pi/2,0)
+            place(6,6,7)
+            place(8,6,0)
+            fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,-math.atan2(3,4),0)
+            -- Both caps constrain the contact: lateral offsets 3 and 4.
+            place(7,1,7)
+            place(-7,-1,7)
+            place(7.601,1,0)
+            place(7.54,1,math.sqrt(25-3.72^2)+math.sqrt(25-4.9^2))
+            place(0,0,10)
+            -- One cap against a curved side. The shared supporting
+            -- plane touches the two sections at heights 4 and 5.
+            fixed.Size = v(4,2*math.sqrt(34),2*math.sqrt(34))
+            place(0,6.6,9)
+            place(0,-6.6,9)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn model_move_to_vertical_cylinder_grazes_block_corner_in_either_order() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model", workspace)
+            local drum = Instance.new("Part", workspace)
+            drum.Anchored = true
+            drum.Shape = Enum.PartType.Cylinder
+            drum.Size = v(6,10,10)
+            drum.CFrame = CFrame.Angles(0,0,math.pi/2)
+            local block = Instance.new("Part", workspace)
+            block.Anchored, block.Size = true, v(2,2,2)
+            local root = Instance.new("Part", model)
+            root.Anchored, root.Size = true, v(1,1,1)
+            model.PrimaryPart = root
+            for _,moving in {drum,block} do
+                local fixed = if moving == drum then block else drum
+                fixed.Parent, moving.Parent = workspace, model
+                fixed.Position = v(0,20,0)
+                root.Position = moving.Position
+                for _,dx in {4,4.001,3.999,3,5} do
+                    model:MoveTo(v(dx,20,5))
+                    local expected = if dx < 4 then 24 else 20
+                    assert(math.abs(moving.Position.Y-expected) < .001,
+                        tostring(moving.Shape).." "..dx.." "..tostring(moving.Position))
+                end
+            end
+            drum.Position = v(0,20,0)
+            block.Shape = Enum.PartType.Cylinder
+            block.Size = v(2,10,10)
+            block.CFrame = CFrame.new(root.Position)*CFrame.Angles(0,0,math.pi/2)
+            for _,dx in {6,6.001,5.999} do
+                model:MoveTo(v(dx,20,8))
+                local expected = if dx < 6 then 24 else 20
+                assert(math.abs(block.Position.Y-expected) < .001, tostring(block.Position))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn model_move_to_respects_received_terrain_faces_and_openings() {
         let (lua,_,_)=setup_world(vec![terrain_platforms(1280)]);
         lua.load(r#"

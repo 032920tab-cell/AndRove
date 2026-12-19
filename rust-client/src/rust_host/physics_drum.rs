@@ -2,17 +2,25 @@
 use super::*;
 type V = [f64; 3];
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SIDE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn mesh_side(
     part: &geometry::PosedPrimitive,
     normal: V,
     triangles: impl Iterator<Item = [V; 3]>,
+    emit: impl FnMut(V),
 ) -> Option<summaries::Face> {
+    #[cfg(test)]
+    SIDE_SCANS.with(|count| count.set(count.get()+1));
     let axis = normalize3(col0(&part.rotation));
     let axial = dot3(normal, axis);
     let n = normalize3(sub3(normal, scale3(axis, axial)));
     let (half, r) = posed_dimensions(part);
     let origin = sub3(part.position, scale3(n, r));
-    poly::mesh_line(origin, axis, half, normal, triangles)
+    poly::mesh_line(origin, axis, half, normal, triangles, emit)
 }
 
 #[test]
@@ -32,7 +40,9 @@ fn mesh_side_counts_shared_edges_once_and_clips_to_caps() {
         [[-3., 0., -1.], [1., 0., -1.], [0., 1., -1.]],
     ];
     for _ in 0..2 {
-        let face = mesh_side(&roller, [0., 0., 1.], triangles.into_iter()).unwrap();
+        let mut ends = Vec::new();
+        let face = mesh_side(&roller, [0., 0., 1.], triangles.into_iter(), |p| ends.push(p)).unwrap();
+        assert_eq!(ends,[[-5.,0.,0.],[2.,0.,0.]]);
         assert!((face.length - 3.).abs() < 1e-10);
         assert!(len3(sub3(face.point, [-6.5 / 3., 0., 0.])) < 1e-10);
         triangles.reverse();

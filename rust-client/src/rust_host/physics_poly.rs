@@ -156,6 +156,7 @@ pub(super) fn mesh_edge(
         length * 0.5,
         normal,
         triangles,
+        |_| {},
     )
 }
 
@@ -188,6 +189,7 @@ pub(super) fn mesh_line(
     half: f64,
     normal: V,
     triangles: impl Iterator<Item = [V; 3]>,
+    mut emit: impl FnMut(V),
 ) -> Option<summaries::Face> {
     let axial = dot3(normal, axis);
     let n = normalize3(sub3(normal, scale3(axis, axial)));
@@ -227,6 +229,7 @@ pub(super) fn mesh_line(
         }
     }
     spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let first = spans.first()?.0;
     let mut end = -half;
     let mut length = 0.;
     let mut moment = 0.;
@@ -242,6 +245,10 @@ pub(super) fn mesh_line(
     if length < 1e-8 {
         return None;
     }
+    // Balance uses the outermost supports; friction and pressure still
+    // use only the actual contact length and its weighted centroid.
+    emit(add3(origin,scale3(axis,first)));
+    emit(add3(origin,scale3(axis,end)));
     Some(summaries::Face {
         point: add3(origin, scale3(axis, moment / length)),
         normal: n,
