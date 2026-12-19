@@ -39,14 +39,17 @@ pub(in crate::rust_host) fn start(
             _ => return Err(invalid()),
         })),
         std::rc::Rc::new(move |lua, row| {
+            let identifier = |key, alias| field(row, key, alias).as_i64()
+                .filter(|n| (1..=9_007_199_254_740_991).contains(n));
             let info = match kind {
                 "Bundle" => catalog_info(lua, row, kind, id)?,
-                "Asset" if positive(row, "AssetId") == Some(id)
+                "Asset" if identifier("AssetId", "assetId") == Some(id)
                     && catalog_fields_match(row, kind, id) => public_info(lua, row, kind, id)?,
                 // A pass's ProductId is a separate identifier, not the pass ID.
-                "GamePass" if positive(row, "TargetId").or_else(|| positive(row, "GamePassId")) == Some(id)
-                    && positive(row, "ProductId").is_some() => public_info(lua, row, kind, id)?,
-                "Product" if positive(row, "ProductId") == Some(id) => {
+                "GamePass" if identifier("TargetId", "targetId")
+                    .or_else(|| identifier("GamePassId", "gamePassId")) == Some(id)
+                    && identifier("ProductId", "productId").is_some() => public_info(lua, row, kind, id)?,
+                "Product" if identifier("ProductId", "productId") == Some(id) => {
                     let ctx = weak.upgrade().ok_or_else(invalid)?;
                     if !matches_universe(row, scoped_user::experience(&ctx)) { return Err(invalid()); }
                     public_info(lua, row, kind, id)?
@@ -101,68 +104,61 @@ pub(in crate::rust_host) fn field<'a>(row: &'a Json, key: &str, alias: &str) -> 
 fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
     let target = validate_target(row, kind, id)?;
     let out = lua.create_table()?;
-    let name = page_field(row, "Name", "name").unwrap_or(&row["DisplayName"]);
+    let name = page_field(row, "Name", "name")
+        .unwrap_or_else(|| field(row, "DisplayName", "displayName"));
     out.raw_set("Name", name.as_str().ok_or_else(invalid)?)?;
     out.raw_set(target, id)?;
     out.raw_set("TargetId", id)?;
     if let Some(description) = page_field(row, "Description", "description").and_then(Json::as_str) {
         out.raw_set("Description", description)?;
     }
-    for key in [
-        "ProductType",
-        "Created",
-        "Updated",
-        "CollectibleItemId",
-        "CollectibleProductId",
-        "SaleLocationType",
-        "PriceStatus",
+    for (key, alias) in [
+        ("ProductType", "productType"),
+        ("Created", "created"),
+        ("Updated", "updated"),
+        ("CollectibleItemId", "collectibleItemId"),
+        ("CollectibleProductId", "collectibleProductId"),
+        ("SaleLocationType", "saleLocationType"),
+        ("PriceStatus", "priceStatus"),
     ] {
-        if let Some(value) = row[key].as_str() {
+        if let Some(value) = field(row, key, alias).as_str() {
             out.raw_set(key, value)?;
         }
     }
-    for key in [
-        "AssetId",
-        "ProductId",
-        "DeveloperProductId",
-        "AssetTypeId",
-        "IconImageAssetId",
-        "PriceInRobux",
-        "PriceInTickets",
-        "Sales",
-        "Remaining",
-        "MinimumMembershipLevel",
-        "ContentRatingTypeId",
-        "UserBasePriceInRobux",
-        "PriceDiscountPercentage",
-        "UniverseId",
+    for (key, alias) in [
+        ("AssetId", "assetId"),
+        ("ProductId", "productId"),
+        ("DeveloperProductId", "developerProductId"),
+        ("AssetTypeId", "assetTypeId"),
+        ("IconImageAssetId", "iconImageAssetId"),
+        ("PriceInRobux", "priceInRobux"),
+        ("PriceInTickets", "priceInTickets"),
+        ("Sales", "sales"),
+        ("Remaining", "remaining"),
+        ("MinimumMembershipLevel", "minimumMembershipLevel"),
+        ("ContentRatingTypeId", "contentRatingTypeId"),
+        ("UserBasePriceInRobux", "userBasePriceInRobux"),
+        ("PriceDiscountPercentage", "priceDiscountPercentage"),
+        ("UniverseId", "universeId"),
     ] {
-        let field = match key {
-            "ProductId" => page_field(row, key, "productId"),
-            "AssetTypeId" => page_field(row, key, "assetTypeId"),
-            "UniverseId" => page_field(row, key, "universeId"),
-            "DeveloperProductId" => page_field(row, key, "developerProductId"),
-            "IconImageAssetId" => page_field(row, key, "iconImageAssetId"),
-            "PriceInRobux" => page_field(row, key, "priceInRobux"),
-            _ => row.get(key),
-        };
+        let field = page_field(row, key, alias);
         if let Some(value) = field.and_then(Json::as_i64)
             .filter(|v| (0..=9_007_199_254_740_991).contains(v))
         {
             out.raw_set(key, value)?;
         }
     }
-    for key in [
-        "IsForSale",
-        "IsPublicDomain",
-        "IsLimited",
-        "IsLimitedUnique",
-        "IsNew",
-        "IsContentDeleted",
-        "IsRegionalPricingEnabled",
-        "CanBeSoldInThisGame",
+    for (key, alias) in [
+        ("IsForSale", "isForSale"),
+        ("IsPublicDomain", "isPublicDomain"),
+        ("IsLimited", "isLimited"),
+        ("IsLimitedUnique", "isLimitedUnique"),
+        ("IsNew", "isNew"),
+        ("IsContentDeleted", "isContentDeleted"),
+        ("IsRegionalPricingEnabled", "isRegionalPricingEnabled"),
+        ("CanBeSoldInThisGame", "canBeSoldInThisGame"),
     ] {
-        if let Some(value) = row[key].as_bool() {
+        if let Some(value) = field(row, key, alias).as_bool() {
             out.raw_set(key, value)?;
         }
     }

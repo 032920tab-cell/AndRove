@@ -2918,6 +2918,32 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
 }
 
 #[test]
+fn marketplace_host_fields_accept_consistent_aliases_only() -> Result<()> {
+    let (lua,w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({"productInfo":{"GamePass":{
+        "12":{"gamePassId":12,"displayName":"Access","productId":123,"assetId":99,
+            "isForSale":false,"isLimited":true,"created":"yesterday","sales":0,
+            "priceStatus":"OffSale","hasVerifiedBadge":true,"owned":true,
+            "creator":{"name":"Studio","creatorType":"Group","creatorTargetId":7}},
+        "13":{"gamePassId":13,"name":"Other","IsForSale":true,"isForSale":false,
+            "Sales":9,"sales":3,"Created":"A","created":"B","priceInRobux":-1},
+        "14":{"GamePassId":14,"gamePassId":15,"Name":"Wrong"}
+    }}});
+    lua.load(r#"
+        local m=game:GetService("MarketplaceService")
+        local kind=Enum.InfoType.GamePass
+        local p=m:GetProductInfo(12,kind)
+        assert(p.Name=="Access" and p.GamePassId==12 and p.AssetId==99 and p.ProductId==123)
+        assert(p.IsForSale==false and p.IsLimited and p.Created=="yesterday" and p.Sales==0)
+        assert(p.PriceStatus=="OffSale" and p.Creator.CreatorTargetId==7)
+        assert(p.owned==nil and p.Owned==nil and p.hasVerifiedBadge==nil)
+        local q=m:GetProductInfoAsync(13,kind)
+        assert(q.IsForSale==nil and q.Sales==nil and q.Created==nil and q.PriceInRobux==nil)
+        assert(not pcall(m.GetProductInfo,m,14,kind))
+    "#).exec()
+}
+
+#[test]
 fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::Arc;
@@ -2926,11 +2952,11 @@ fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
         fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
             Ok(match req.url() {
                 "https://apis.roblox.com/game-passes/v1/game-passes/42/product-info" =>
-                    json!({"TargetId":42,"ProductId":100,"Name":"Access","PriceInRobux":5,"Owned":true}),
+                    json!({"targetId":42,"productId":100,"name":"Access","priceInRobux":5,"Owned":true}),
                 "https://apis.roblox.com/game-passes/v1/game-passes/43/product-info" =>
                     json!({"TargetId":42,"ProductId":43,"Name":"Wrong pass"}),
                 "https://apis.roblox.com/developer-products/v1/developer-products/42/details" =>
-                    json!({"ProductId":42,"DisplayName":"Paint","UniverseId":301,"PriceInRobux":3}),
+                    json!({"productId":42,"displayName":"Paint","universeId":301,"priceInRobux":3}),
                 "https://apis.roblox.com/developer-products/v1/developer-products/43/details" =>
                     json!({"ProductId":43,"Name":"Wrong game","UniverseId":302}),
                 "https://apis.roblox.com/developer-products/v1/developer-products/44/details" =>
