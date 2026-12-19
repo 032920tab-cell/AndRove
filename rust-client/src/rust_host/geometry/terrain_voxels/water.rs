@@ -1837,16 +1837,32 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
         let mut edits=Vec::new();
         let mut liquid=Vec::new();
         if let Some(grid)=grid {
+            // With no snapshot slabs to subtract, only the final liquid
+            // matters. Reuse the grid's edit-invalidated runs, but never
+            // scan a whole large grid just for a small, cold query.
+            let cached = |slabs: &[box_cut::Slab]| slabs.iter().copied()
+                .filter(|(a,b,_)| (0..3).all(|i| a[i]<high[i] && b[i]>low[i]))
+                .collect::<Vec<_>>();
+            if source.is_empty() {
+                if let Some(Some(slabs)) = grid.water.slabs.get() {
+                    return Some(cached(slabs));
+                }
+            }
             for_each_cell_in_grid_aabb(grid,low,high,|cell,voxel|{
                 let a=cell.map(|n|f64::from(n)*CELL_SIZE);
-                edits.push((a,a.map(|v|v+CELL_SIZE),1.));
+                if !source.is_empty() {
+                    edits.push((a,a.map(|v|v+CELL_SIZE),1.));
+                }
                 if let Some((base,top))=layer(voxel) {
                     let [x,y,z]=a;
                     liquid.push(([x,y+base,z],[x+CELL_SIZE,y+top,z+CELL_SIZE],1.));
                 }
-                edits.len()<=4096
+                edits.len().max(liquid.len())<=4096
             });
             if edits.len()>4096 {return None;}
+            if liquid.len()>4096 {
+                return local_slabs(grid).map(|slabs| cached(&slabs));
+            }
         }
         box_cut::replace_slabs(source,edits,liquid)
     })

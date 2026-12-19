@@ -2933,6 +2933,39 @@ fn distant_raft_lift_is_independent_of_world_origin() {
 }
 
 #[test]
+fn joined_scripted_pools_track_large_fills_drains_and_refills() {
+    let lakes = ["Left","Right"].map(|name| json!({
+        "id":name,"class_name":"Terrain","name":name,"parent":"ws","server_owned":true
+    }));
+    let (lua,ctx,_) = tests::setup_world(lakes.into());
+    lua.load(r#"
+        local v,cf=Vector3.new,CFrame.new
+        workspace.Left:FillBlock(cf(-96,40,0),v(192,8,256),Enum.Material.Water)
+        workspace.Right:FillBlock(cf(96,40,0),v(192,8,256),Enum.Material.Water)
+        local p=Instance.new("Part",workspace)
+        p.Anchored,p.Size,p.Position=true,v(384,4,256),v(0,38,0)
+        sensor=Instance.new("BuoyancySensor",p)
+        function strip(material)
+            workspace.Right:FillBlock(cf(180,40,0),v(24,8,256),material)
+        end
+    "#).exec().unwrap();
+    let ids = ["Left","Right"].map(Arc::from);
+    let center = [0.,40.,0.];
+    let half = [192.,4.,128.];
+    let check = |dry:f64| {
+        let (_,wet) = physics_water::pool_sample(&ctx,&ids,"probe",1,center,&IDENTITY_ROT,half,None);
+        assert!((wet.fraction-(384.-dry)/384.).abs()<1e-9,"wet fraction {}",wet.fraction);
+        assert!((wet.center[0]+dry/2.).abs()<1e-8);
+        assert_eq!(lua.load("return sensor.FullySubmerged").eval::<bool>().unwrap(),dry==0.);
+    };
+    check(0.);
+    for material in ["Air","Water","Rock","Water"] {
+        lua.load(format!("strip(Enum.Material.{material})")).exec().unwrap();
+        check(if material=="Water" {0.} else {24.});
+    }
+}
+
+#[test]
 fn wide_scripted_pool_keeps_shores_and_refreshes_after_edits() {
     let (lua, ctx, _) = tests::setup_world(vec![json!({
         "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
