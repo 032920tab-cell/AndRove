@@ -4364,6 +4364,10 @@ impl Excluded<'_> {
 }
 
 impl CollisionFilter {
+    fn suppresses_touch(&self, a: &str, b: &str) -> bool {
+        self.filter_touches && self.groups.as_ref().is_some_and(|g| g.excludes(a,b))
+    }
+
     // Exclusions between scenery or sleeping bodies cannot generate a
     // crossing. Decide once per step, including welded child endpoints.
     fn needs_moving_trace(&self, bodies: &[SimulatedAssembly]) -> bool {
@@ -6582,6 +6586,7 @@ fn run_simulation(
         if !sample.controller_contacts.is_empty() {
             for contact in &sample.controller_contacts {
                 if !stepped.contains(contact.root.as_ref()) && !stepped.contains(contact.surface.as_ref())
+                    && !no_collide.suppresses_touch(&contact.root,&contact.surface)
                     && contact.persists(ctx, &scan, colliders, &graph, &no_collide)
                 {
                     insert_ordered_pair(&mut controller_pairs, &contact.root, &contact.surface);
@@ -6744,7 +6749,7 @@ fn swept_trigger_contacts(
         for member in body.parts().filter(|m| m.can_touch) {
             // Solid pairs skipped by the impulse solver can still touch.
             // Only trace members with a relevant exclusion; the final
-            // contact pass still suppresses group-filtered events.
+            // contact pass also checks the group policy for resting pairs.
             let excluded = filter.get(member.id).filter(|e| e.pairs.is_some() || !filter.filter_touches);
             if member.can_collide && excluded.is_none()
                 && (!moved || (!colliders.has_triggers() && passive.is_empty())) {
@@ -6772,6 +6777,7 @@ fn swept_trigger_contacts(
                                 swept_member_bounds(other,target).swept(sub3(other.pos,other.step_start)));
                             let mut info=(0,false,false);
                             if area.overlaps(&bounds,TOUCH_MARGIN)
+                                && !filter.suppresses_touch(member.id,target.id)
                                 && spin::sensor_pair(ctx,body,member,other,target,h,runs.as_ref().map(|_|&mut info)) {
                                 if let Some(map)=runs.as_deref_mut().filter(|_|info.0>0) {
                                     record_visits(map,contacts,member.id,target.id,info);
@@ -6785,7 +6791,7 @@ fn swept_trigger_contacts(
                     }
                     for target in targets {
                         let bounds = swept_member_bounds(other, target);
-                        if !crosses(start, relative, bounds) { continue; }
+                        if !crosses(start, relative, bounds) || filter.suppresses_touch(member.id,target.id) { continue; }
                         if let Some(map) = runs.as_deref_mut().filter(|_|body.local_mesh.is_some() || other.local_mesh.is_some()) {
                             let a = body.local_geometry(ctx,member.id).map(|(_,m)|m);
                             let b = other.local_geometry(ctx,target.id).map(|(_,m)|m);
@@ -6808,8 +6814,9 @@ fn swept_trigger_contacts(
                     && !excluded.is_some_and(|e| e.contains(&col.id)) {
                     return;
                 }
+                if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN)
+                    || filter.suppresses_touch(member.id,&col.id) {return;}
                 if rotating && col.shape & precise::MESH != 0 {
-                    if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) { return; }
                     if let Some(mesh) = precise::MeshCache::lookup(meshes,ctx,col) {
                         if let Some(map)=runs.as_deref_mut() {
                             let post=geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,
@@ -6826,7 +6833,6 @@ fn swept_trigger_contacts(
                     }
                 }
                 if rotating && col.shape & precise::MESH == 0 {
-                    if !col.can_touch || !area.overlaps(&col.bounds,TOUCH_MARGIN) {return;}
                     let Some(p)=precise::posed(ctx,&col.id,col.shape,col.bounds) else {return};
                     if let Some(map)=runs.as_deref_mut() {
                         if ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
@@ -6841,7 +6847,7 @@ fn swept_trigger_contacts(
                     }
                     return;
                 }
-                if !col.can_touch || !crosses(start, delta, col.bounds) { return; }
+                if !crosses(start, delta, col.bounds) { return; }
                 if runs.is_some() && ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
                     let part = precise::sensor(body,member);
                     let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
@@ -9615,6 +9621,7 @@ fn process_touch_events(
     let mut others = Vec::new();
     for (a, b) in existing.into_iter().flatten() {
         if !stepped.contains(a.as_str()) && !stepped.contains(b.as_str())
+            && !filter.suppresses_touch(a,b)
             && read_bool(ctx, a, "CanTouch") != Some(false)
             && read_bool(ctx, b, "CanTouch") != Some(false)
         {
@@ -9662,19 +9669,22 @@ fn process_touch_events(
         }
     }
 
-    // 2. Check stepped assembly members against all touch candidates.
+    // Reject masked pairs before they can exhaust MAX_ACTIVE_TOUCHES
+    // and starve later candidates, including in dense trigger fields.
     for (i, ca) in candidates.iter().enumerate() {
         for (_, part) in colliders.nearby(ca.bounds) {
             if new_overlaps.len() >= MAX_ACTIVE_TOUCHES {
                 break;
             }
             if part.can_touch && ca.bounds.overlaps(&part.bounds, TOUCH_MARGIN)
+                && !filter.suppresses_touch(ca.id,&part.id)
                 && precise::fixed_touch(ctx,&colliders.scene.meshes,ca,part,&assemblies[ca.assembly_idx as usize]) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, &part.id);
             }
         }
         passive.visit(ca.bounds, |id, bounds| {
             if ca.bounds.overlaps(&bounds, TOUCH_MARGIN)
+                && !filter.suppresses_touch(ca.id,id)
                 && StaticCollider::passive(ctx,id,bounds).is_some_and(|col| precise::fixed_touch(
                     ctx,&passive.meshes,ca,&col,&assemblies[ca.assembly_idx as usize])) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, id);
@@ -9689,17 +9699,14 @@ fn process_touch_events(
                 break;
             }
             if ca.bounds.overlaps(&cb.bounds, TOUCH_MARGIN)
+                && !filter.suppresses_touch(ca.id,cb.id)
                 && precise::moving_touch(ctx,assemblies,ca,cb) {
                 insert_ordered_pair(&mut new_overlaps, ca.id, cb.id);
             }
         }
     }
 
-    let suppress = |a: &str, b: &str| filter.filter_touches
-        && filter.groups.as_ref().is_some_and(|g| g.excludes(a,b));
-    if filter.filter_touches {
-        new_overlaps.retain(|(a,b)| !suppress(a,b));
-    }
+    let suppress = |a: &str, b: &str| filter.suppresses_touch(a,b);
     // Check after simulation and property callbacks: a listener can have
     // been installed during this very step. Keep tracking the final pairs
     // for GetTouchingParts and for listeners connected on subsequent frames.
@@ -15853,6 +15860,41 @@ mod tests {
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();
         patch(json!({"CollisionGroupData":{"$bytes_hex":"invalid"}}));
         lua.load("assert(not hit(), 'received matrix lost priority')").exec().unwrap();
+    }
+
+    #[test]
+    fn excluded_sensors_do_not_consume_the_touch_pair_budget() {
+        let (lua,ctx,_sched)=setup_world(Vec::new());
+        world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
+        world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(true),None).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            local probes={}
+            for i=1,65 do
+                local sensor=Instance.new("Part",workspace)
+                sensor.Anchored=true
+                sensor.CanCollide=false
+                sensor.CollisionGroup="Ghost"
+                sensor.Size=Vector3.new(260,4,4)
+                sensor.Position=Vector3.new(130,30,0)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one
+                p.Position=Vector3.new(i*4,30,0)
+                probes[i]=p
+            end
+            local valid=Instance.new("Part",workspace)
+            valid.Anchored=true
+            valid.CanCollide=false
+            valid.Size=Vector3.new(266,4,4)
+            valid.Position=Vector3.new(130,30,0)
+            valid.Touched:Connect(function() end)
+            workspace:StepPhysics(.004,probes)
+            assert(#valid:GetTouchingParts()==65,"allowed contacts: "..#valid:GetTouchingParts())
+            for _,p in probes do
+                local hits=p:GetTouchingParts()
+                assert(#hits==1 and hits[1]==valid)
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
