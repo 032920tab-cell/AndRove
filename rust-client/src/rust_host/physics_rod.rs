@@ -95,15 +95,15 @@ pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3]
     None
 }
 
-// A passive spring can hit the opposite stop before the next regular
-// sample. Predict from the post-impulse velocity, not the original path.
+// A rope can rebound repeatedly and a passive spring can hit its
+// opposite stop. Predict from the post-impulse velocity at each hit.
 // These times only subdivide the step; the solver rechecks the actual
 // geometry at every boundary, including after intervening collisions.
-pub(super) fn spring_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angular: [f64;3],
-    mut drift: [f64;3], gravity: f64, limits: (f64,f64), dt: f64,
+pub(super) fn rebound_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angular: [f64;3],
+    mut drift: [f64;3], gravity: f64, limits: (f64,f64), restitution: f64, dt: f64,
     first: f64, boundaries: &mut Vec<f64>, cap: usize) {
     let (lo,hi) = limits;
-    if lo <= 0. || lo >= hi { return; }
+    if lo >= hi || (lo == 0. && restitution == 0.) { return; }
     let omega = len3(angular);
     let axis = scale3(angular,1./omega);
     let mut elapsed = 0.;
@@ -119,15 +119,24 @@ pub(super) fn spring_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angula
         tangent = next;
         let n = normalize3(delta);
         let rate = dot3(sub3(drift,tangent),n);
-        drift = sub3(drift,scale3(n,rate));
-        // An inelastic impact has zero radial speed. Only continue a
-        // free flight when radial acceleration separates the contact.
-        let relative = sub3(drift,tangent);
-        let accel = dot3(relative,relative)/len3(delta)
-            - gravity*n[1] - dot3(n,cross3(angular,tangent));
-        if rate*accel >= 0. { break; }
-        let opposite = if rate > 0. { (lo,f64::INFINITY) } else { (0.,hi) };
-        let Some(time) = ballistic_catch(delta,tangent,angular,drift,gravity,opposite,dt-elapsed)
+        let bounce = if rate > BOUNCE_VELOCITY_THRESHOLD { restitution } else { 0. };
+        drift = sub3(drift,scale3(n,rate*(1.+bounce)));
+        let next_limits = if bounce > 0. {
+            // The crossing search returns the first outside sample.
+            // Restart just inside the shell to absorb roundoff.
+            delta = scale3(n,hi*(1.-4.*f64::EPSILON));
+            limits
+        } else {
+            // An inelastic impact has zero radial speed. Only continue a
+            // free flight when radial acceleration separates the contact.
+            if lo == 0. { break; }
+            let relative = sub3(drift,tangent);
+            let accel = dot3(relative,relative)/len3(delta)
+                - gravity*n[1] - dot3(n,cross3(angular,tangent));
+            if rate*accel >= 0. { break; }
+            if rate > 0. { (lo,f64::INFINITY) } else { (0.,hi) }
+        };
+        let Some(time) = ballistic_catch(delta,tangent,angular,drift,gravity,next_limits,dt-elapsed)
             else { break };
         if time <= 1e-9 { break; }
         boundaries.push(elapsed+time);

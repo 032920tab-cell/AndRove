@@ -5729,11 +5729,11 @@ fn run_simulation(
         for &(index,side,linear) in &end_pins {
             if regular_steps + boundaries.len() >= cap { break; }
             let mc = &mech_constraints[index];
-            let (lo, hi) = match mc.kind {
-                ConstraintKind::Rope { length, winch: None, .. } => (0., length),
+            let (lo, hi, restitution) = match mc.kind {
+                ConstraintKind::Rope { length, winch: None, restitution } => (0., length, restitution),
                 ConstraintKind::Spring { limits_enabled: true, min_length, max_length, stiffness,
                     damping, max_force, .. } if max_force == 0. || (stiffness == 0. && damping == 0.) =>
-                    (min_length, max_length),
+                    (min_length, max_length, 0.),
                 _ => continue,
             };
             let (pin,load) = if side == 0 { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
@@ -5745,10 +5745,8 @@ fn run_simulation(
             let drift = sub3(speed,linear);
             if let Some(time) = rod::ballistic_catch(delta,tangent,*angular,drift,gravity,(lo,hi),dt) {
                 boundaries.push(time);
-                if lo > 0. {
-                    rod::spring_boundaries(delta,tangent,*angular,drift,gravity,(lo,hi),dt,
-                        time,&mut boundaries,cap-regular_steps);
-                }
+                rod::rebound_boundaries(delta,tangent,*angular,drift,gravity,(lo,hi),restitution,
+                    dt,time,&mut boundaries,cap-regular_steps);
                 if gravity != 0. {
                     if let Some(i) = load.body() {
                         assemblies[i].split_gravity = true;

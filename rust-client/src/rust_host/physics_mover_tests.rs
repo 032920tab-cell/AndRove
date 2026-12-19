@@ -12734,6 +12734,54 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn rotating_rope_rebounds_twice_before_frame_end() {
+    run(r#"
+        local dt=1/60
+        for _,reverse in {false,true} do
+            local base,a=body(0)
+            local tip,b=body(0)
+            base.Anchored=true
+            a.Position=Vector3.yAxis*2
+            tip.Position=a.WorldPosition
+            local w=Vector3.zAxis*6
+            base.AssemblyAngularVelocity=w
+            local v0=Vector3.xAxis*500
+            tip.AssemblyLinearVelocity=v0
+            local rope=Instance.new("RopeConstraint",workspace)
+            rope.Attachment0,rope.Attachment1=if reverse then b else a,if reverse then a else b
+            rope.Length,rope.Restitution=1.5,.75
+            local function pin(t)
+                return CFrame.Angles(0,0,w.Z*t)*a.Position
+            end
+            local time,p,speed=0,a.Position,v0
+            -- Bracket each crossing separately, then integrate the
+            -- remaining slack interval from the second rebound.
+            for _,window in {{.002,.004},{.009,.012}} do
+                local lo,hi=unpack(window)
+                local function offset(t) return p+speed*(t-time)-pin(t) end
+                assert(offset(lo).Magnitude<rope.Length and offset(hi).Magnitude>rope.Length)
+                for _=1,26 do
+                    local mid=(lo+hi)/2
+                    if offset(mid).Magnitude<rope.Length then lo=mid else hi=mid end
+                end
+                local n=offset(hi).Unit
+                p+=speed*(hi-time)
+                speed-=n*((1+rope.Restitution)*(speed-w:Cross(pin(hi))):Dot(n))
+                time=hi
+            end
+            p+=speed*(dt-time)
+            assert((p-pin(dt)).Magnitude<rope.Length)
+            workspace:StepPhysics(dt,{tip})
+            near(tip.Position,base.Position+p,"second rebound travel")
+            near(tip.AssemblyLinearVelocity,speed,"second rebound speed")
+            rope:Destroy()
+            tip:Destroy()
+            base:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn orbiting_spring_reaches_both_stops_in_one_frame() {
     run(r#"
         for _,reverse in {false,true} do
