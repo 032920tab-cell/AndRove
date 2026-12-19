@@ -1987,19 +1987,11 @@ fn read_node_part_pose(
         if local_size.is_none() && local_cf.is_none() {
             return read_projected_part_pose(world, proj, class_name, node.server_owned);
         }
-        let size = match local_size {
-            Some(v) => parse_size_json(v)?,
-            None => read_projected_part_pose(world, proj, class_name, node.server_owned)?.0,
-        };
-        let (pos, rot, is_id) = match local_cf {
-            Some(v) => parse_cframe_json(v)?,
-            None => {
-                let (_, p, r, id) =
-                    read_projected_part_pose(world, proj, class_name, node.server_owned)?;
-                (p, r, id)
-            }
-        };
-        return Some((size, pos, rot, is_id));
+        return super::geometry::projected_pose_with_overrides(
+            world, proj, class_name, node.server_owned,
+            match local_size { Some(v) => Some(parse_size_json(v)?), None => None },
+            match local_cf { Some(v) => Some(parse_cframe_json(v)?), None => None },
+        );
     }
 
     let size = if let Some(v) = local_size.or_else(|| node.properties.get("Size")) {

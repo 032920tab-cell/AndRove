@@ -1040,6 +1040,42 @@ fn query_groups_follow_edits_and_do_not_shadow_other_roots() -> mlua::Result<()>
 }
 
 #[test]
+fn projected_camera_and_casts_accept_a_locally_completed_pose() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let size = json!({"$vector3":[2,2,2]});
+    let frame = json!({"$cframe":{"position":[0,0,-6],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    for (received, initial, missing, value) in [("Size", &size, "CFrame", &frame), ("CFrame", &frame, "Size", &size)] {
+        let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"p","class_name":"Part","name":"P","parent":"ws","server_owned":true,
+             "properties":{(received):initial,"Shape":1,"CanCollide":true,"CanQuery":true,"Transparency":0}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+        let w = Rc::new(RefCell::new(World::from_snapshot(&json!({"version":1,"sequence":1,
+            "services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap()));
+        let lua = mlua::Lua::new();
+        super::super::install_bindings(&lua, &w)?;
+        lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;
+        lua.load(r#"
+            cam=Instance.new("Camera",ws)
+            cam.CFrame=CFrame.new()
+            d=Vector3.new(0,0,-12)
+            assert(#cam:GetPartsObscuringTarget({d},{})==0)
+        "#).exec()?;
+        super::world::set_engine_property(&w, "p", missing, value.clone(), None)?;
+        lua.load(r#"
+            assert(cam:GetPartsObscuringTarget({d},{})[1]==ws.P)
+            assert(ws:Raycast(Vector3.zero,d).Instance==ws.P)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn public_casts_skip_partial_parts_until_their_geometry_arrives() -> mlua::Result<()> {
     let (lua, w) = spatial_test_world(vec![json!({
         "id":"near","class_name":"Part","name":"Near","parent":"ws",

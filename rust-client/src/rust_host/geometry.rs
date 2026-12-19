@@ -2452,6 +2452,19 @@ fn read_projected_size_and_frame(
     class_name: &str,
     server_owned: bool,
 ) -> Option<([f64; 3], [f64; 3], [f64; 9], bool)> {
+    projected_pose_with_overrides(world, proj, class_name, server_owned, None, None)
+}
+
+// A local field can complete a streamed pose. Do not require the snapshot
+// to also contain the field already supplied by the overlay.
+pub(super) fn projected_pose_with_overrides(
+    world: &world::World,
+    proj: &crate::engine_world_projection::ProjectedNode,
+    class_name: &str,
+    server_owned: bool,
+    size_override: Option<[f64; 3]>,
+    frame_override: Option<([f64; 3], [f64; 9], bool)>,
+) -> Option<([f64; 3], [f64; 3], [f64; 9], bool)> {
     let raw = proj.raw();
     let mut complete_cached: Option<bool> = None;
     let mut is_complete = || {
@@ -2466,7 +2479,9 @@ fn read_projected_size_and_frame(
             .then_some(s)
     };
 
-    let size = if let Some(key) = proj.size_key().ok()? {
+    let size = if let Some(size) = size_override {
+        size
+    } else if let Some(key) = proj.size_key().ok()? {
         raw.property_vec3(key).and_then(check_size)?
     } else if class_name == "Terrain" {
         [2048., 512., 2048.]
@@ -2483,7 +2498,9 @@ fn read_projected_size_and_frame(
         }
     };
 
-    let (pos, rot, is_identity) = if !raw.has_property("ReplicationPV") {
+    let (pos, rot, is_identity) = if let Some(frame) = frame_override {
+        frame
+    } else if !raw.has_property("ReplicationPV") {
         if raw.has_property("CFrame") {
             if let Some((pos, opt_rot)) = proj.property_cframe("CFrame") {
                 if !pos.iter().all(|x| x.is_finite()) {
@@ -2556,17 +2573,11 @@ fn read_node_size_and_frame(
             .map(|v| parse_frame_ref(v, false))
     });
     if let Some(proj) = &node.projected {
-        let read = || read_projected_size_and_frame(world, proj, class_name, node.server_owned);
-        let (size, transform) = match (local_size, local_cf) {
-            (None, None) => return read(),
-            (Some(size), Some(frame)) => (size?, frame?),
-            (None, Some(frame)) => (read()?.0, frame?),
-            (Some(size), None) => {
-                let (_, p, r, id) = read()?;
-                (size?, (p, r, id))
-            }
-        };
-        return Some((size, transform.0, transform.1, transform.2));
+        return projected_pose_with_overrides(
+            world, proj, class_name, node.server_owned,
+            match local_size { Some(size) => Some(size?), None => None },
+            match local_cf { Some(frame) => Some(frame?), None => None },
+        );
     }
 
     let defaults = !node.server_owned || node.received_creation_complete || world.tolerate_unknown_sets;
