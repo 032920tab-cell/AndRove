@@ -17760,6 +17760,21 @@ mod tests {
             place(8,21)
             place(3,20)
             place(3.2,20.6)
+            p.Shape=Enum.PartType.Block
+            local source=p
+            source.Parent=nil
+            for _,opts in {{},{CollisionFidelity=Enum.CollisionFidelity.Hull}} do
+                p=game:GetService("GeometryService"):BakeToMeshAsync(source,opts)
+                p.Anchored,p.Parent=true,model
+                model.PrimaryPart=p
+                for _,dir in {-1,1} do
+                    place(dir*8,21)
+                    place(dir*3,20)
+                    place(dir*3.01,21)
+                    place(dir*2.99,20)
+                end
+                p:Destroy()
+            end
         "#).exec().unwrap();
     }
 

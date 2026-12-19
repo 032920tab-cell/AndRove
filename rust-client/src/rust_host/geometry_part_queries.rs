@@ -98,6 +98,13 @@ struct Bounds {
     high: V3,
 }
 impl Bounds {
+    // Compare each face against the opposite body's full footprint.
+    // A side face inside the footprint may itself have zero width.
+    fn grazes_side(self, other: Self) -> bool {
+        [0,2].into_iter().any(|k| self.high[k] <= other.low[k]+CONTACT_EPS
+            || other.high[k] <= self.low[k]+CONTACT_EPS)
+    }
+
     // A zero-distance simplex has no reliable normal. An interval boundary
     // can still certify a supporting plane. Ignore that pair only when the
     // motion bound rules out approach for the entire remaining sweep.
@@ -301,6 +308,23 @@ pub(super) fn finite_cframe_arg(lua: &Lua, value: &Value) -> mlua::Result<CFrame
 }
 
 impl Body {
+    fn inset_placement_sides(&mut self) {
+        let bounds = self.bounds;
+        let inset = |p: &mut V3| {
+            for k in [0,2] {
+                let pad = (4.*CONTACT_EPS).min((bounds.high[k]-bounds.low[k])*0.5);
+                p[k] = p[k].max(bounds.low[k]+pad).min(bounds.high[k]-pad);
+            }
+        };
+        match &mut self.geometry {
+            Geometry::Mesh(m) => m.vertices.iter_mut().for_each(inset),
+            Geometry::Hulls(h) => h.iter_mut().flatten().for_each(inset),
+            Geometry::Primitive(_) => return,
+        }
+        inset(&mut self.bounds.low);
+        inset(&mut self.bounds.high);
+    }
+
     // Touching solids can share an edge without leaving an open boundary.
     // Enable their interiors only on local bodies used for volume tests.
     fn use_welded_volume(&mut self) {
@@ -2067,6 +2091,7 @@ impl FixedGeometry {
         for i in 0..a.piece_count() {
             let moving = a.piece(i);
             let swept = moving.bounds().swept_to(part.position,direction,length,length,0.,0.);
+            if PLACEMENT && swept.grazes_side(fixed.bounds) { continue; }
             if large && !swept.overlaps(fixed.bounds, CONTACT_EPS) { continue; }
             // Intervals are merged by distance, independent of face order.
             for j in PieceIndex::candidates(&index.spans,index.split,index.axis,index.secondary,
@@ -2074,6 +2099,7 @@ impl FixedGeometry {
                 if large { charge(&mut work, 1).ok()?; }
                 let piece = fixed.piece(j);
                 if !swept.overlaps(piece.bounds(),CONTACT_EPS) { continue; }
+                if PLACEMENT && a.bounds.grazes_side(piece.bounds()) { continue; }
                 candidates += 1;
                 if candidates > MAX_PAIRS { return None; }
                 let Some(entry) = sweep_pair(moving,piece,forward,length,&mut work).ok()? else { continue };
@@ -2115,7 +2141,11 @@ impl FixedGeometry {
                 if start > cursor + CONTACT_EPS {
                     let position = add3(part.position, scale3(direction, (cursor + start) * 0.5));
                     let inner = if PLACEMENT && source.is_none() { inset(part) } else { *part };
-                    let probe = body(&PosedPrimitive { position, ..inner }, source);
+                    let mut probe = body(&PosedPrimitive { position, ..inner }, source);
+                    if PLACEMENT && source.is_some() && target.is_some() {
+                        // A flush side must not fill a gap between hits.
+                        probe.inset_placement_sides();
+                    }
                     let against = inner_post.as_ref().unwrap_or(fixed);
                     if !overlap_volumes::<true>(&probe,against,0.,&mut work,Some(index)).ok()? {
                         if cursor > run_start {
