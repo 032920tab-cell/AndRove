@@ -915,7 +915,12 @@ impl Drive {
                 // Brake toward rest, never interpret signed zero as a half turn.
                 0.
             } else {
-                let look = normalize3(plane([-rot[2], -rot[5], -rot[8]], up));
+                let mut look = plane([-rot[2], -rot[5], -rot[8]], up);
+                if dot3(look, look) <= (f32::EPSILON as f64).powi(2) {
+                    // A vertical CFrame can retain float32 pitch roundoff.
+                    // Recover the heading that leveling about right would give.
+                    look = cross3(up, [rot[0], rot[3], rot[6]]);
+                }
                 let yaw = dot3(up, cross3(look, self.facing)).atan2(dot3(look, self.facing));
                 (yaw / h).clamp(-self.turn, self.turn)
             };
@@ -2409,6 +2414,27 @@ mod checks {
             m.MovingDirection=v(.0001,0,0)
             workspace:StepPhysics(.1)
             assert(math.abs(p.AssemblyLinearVelocity.X-.0012)<.0001)
+        "#)
+    }
+
+    #[test]
+    fn air_controller_steers_from_vertical_look_using_body_right() {
+        run(r#"
+            workspace.Gravity=0
+            m.ActiveController=a
+            m.MovingDirection=Vector3.zero
+            m.BaseTurnSpeed=5
+            a.TurnMaxTorque=10000
+            for _, pitch in {-math.pi/2,math.pi/2} do
+                for _, sign in {-1,1} do
+                    p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(pitch,0,0)
+                    p.AssemblyAngularVelocity=Vector3.zero
+                    m.FacingDirection=Vector3.xAxis*sign
+                    workspace:StepPhysics(1/240)
+                    local yaw=p.AssemblyAngularVelocity.Y
+                    assert(math.abs(yaw+sign*5)<.001,tostring(yaw))
+                end
+            end
         "#)
     }
 
