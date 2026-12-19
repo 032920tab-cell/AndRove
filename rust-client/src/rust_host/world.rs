@@ -7770,6 +7770,9 @@ fn set_property_value_watched(
     }
     let mut mutation = json!({"kind":"set","id":id,"property":key,"value":value});
     if world.local_namespace.starts_with("local:actor:") {
+        if key == "Parent" {
+            mutation["_base_parent"] = json!(old_parent);
+        }
         mutation["_base_local_revision"] = json!(base_local_revision);
         mutation["_result_local_revision"] = json!(revision);
     }
@@ -9778,6 +9781,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
     let seats = super::seats::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = journal && uses_actor_namespace(ctx);
+    let base_parent = actor_internal_revision.then(|| ctx.borrow().nodes.parent(root_id).flatten());
     let base_revisions = if actor_internal_revision {
         let world = ctx.borrow();
         selected
@@ -9925,7 +9929,8 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     drop(seen);
     if journal {
         let mut mutation = json!({"kind":"destroy","ids":selected});
-        if actor_internal_revision {
+        if let Some(parent) = base_parent {
+            mutation["_base_parent"] = json!(parent);
             mutation["_base_local_revisions"] = Json::Object(base_revisions);
         }
         emit(ctx, "mutations", mutation);

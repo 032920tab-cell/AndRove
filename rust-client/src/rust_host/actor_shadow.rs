@@ -73,6 +73,13 @@ fn revision_matches(root_world: &WorldRef, id: &str, base: u64) -> bool {
         .is_some_and(|node| !node.destroyed && node.local_revision == base)
 }
 
+// Replicated hierarchy edits do not advance the local revision counter.
+fn parent_changed(root: &WorldRef, id: &str, row: &Json) -> bool {
+    row.get("_base_parent").is_some_and(|base| {
+        root.borrow().nodes.parent_str(id).flatten().as_deref() != base.as_str()
+    })
+}
+
 fn translate_revision_fences(row: &mut Json, revisions: &HashMap<(String, u64), u64>) {
     if row.get("kind").and_then(Json::as_str) == Some("model_scale") {
         if let Some(reads) = row.get_mut("reads").and_then(Json::as_array_mut) {
@@ -280,6 +287,9 @@ fn destroy(lua: &Lua, root_world: &WorldRef, actor_id: &str, row: &Json) -> Resu
     // child moved out by replication to a second destruction target.
     let root = ids.first().and_then(Json::as_str)
         .ok_or_else(|| error("Actor destroy mutation needs a root"))?;
+    if parent_changed(root_world, root, row) {
+        return Err(error(format!("stale Actor destroy mutation for {root}: parent changed")));
+    }
     {
         let world = root_world.borrow();
         let mut pending = vec![root];
@@ -399,6 +409,7 @@ pub(crate) fn merge_actor_journal_traced(
                 if !source_node_matches(actor_world, root_world, id, retiring(id))
                     || !revision_matches(root_world, id, base)
                     || invalid_parent
+                    || (property == "Parent" && parent_changed(root_world, id, row))
                 {
                     clear_stale_override(actor_world, id, property);
                     report.first_conflict.get_or_insert(index);
@@ -652,6 +663,7 @@ pub fn strip_internal_fields(status: &mut Json) {
     fn strip_fences(row: &mut Json) {
         if let Some(object) = row.as_object_mut() {
             object.remove("_base_local_revision");
+            object.remove("_base_parent");
             object.remove("_base_local_revisions");
             object.remove("_result_local_revision");
             object.remove("_batch_results");

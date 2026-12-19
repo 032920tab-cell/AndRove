@@ -661,6 +661,32 @@ fn revision_translation_does_not_accept_a_stale_actor_write_chain() {
 }
 
 #[test]
+fn replicated_reparent_preempts_queued_detach_move_and_destroy() {
+    for edit in ["p.Parent=nil", "p.Parent=workspace.worker", "p:Destroy()"] {
+        let (lua, root, worker, actor) = setup_worlds();
+        worker.load(format!("local p=workspace.Part; {edit}")).exec().unwrap();
+        root.borrow_mut().apply_delta(&json!({
+            "version":1,"delta":true,"sequence":2,"actions":[
+                {"kind":"create","sequence":1,"node":{"id":"new","class_name":"Folder",
+                 "name":"New","parent":"workspace","properties":{}}},
+                {"kind":"set","sequence":2,"id":"part","property":"Parent","value":{"$ref":"new"}}
+            ]
+        }), None).unwrap();
+        let journal = actor_journal(&actor);
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+        assert_eq!(report.applied, 0, "{edit}");
+        assert_eq!(report.conflicts.len(), 1);
+        for vm in [&lua, &worker] {
+            vm.load("assert(workspace.New.Part)").exec().unwrap();
+        }
+        assert_eq!(journal[0]["_base_parent"], "workspace");
+        let mut status = json!({"actor_id":"worker","mutations":journal});
+        strip_internal_fields(&mut status);
+        assert!(status["mutations"][0].get("_base_parent").is_none());
+    }
+}
+
+#[test]
 fn actor_constructor_keeps_new_instance_unparented_when_destination_disappears() {
     let (lua, root, worker, actor) = setup_worlds();
     worker.load("fresh=Instance.new('Folder',workspace.Part)").exec().unwrap();
