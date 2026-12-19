@@ -5920,7 +5920,6 @@ fn run_simulation(
     let mut substep_contacts = BTreeSet::<(String, String)>::new();
     let mut visits = SensorVisits::default();
     let mut blocks = ContactBlocks::default();
-    blocks.summaries = summaries::Frame::new(lua, ctx, world_root_id);
     let mut contact_order = Vec::new();
     let has_hulls = !graph.incident.is_empty()
         && assemblies.iter().any(|a| a.can_collide && a.compound());
@@ -5936,6 +5935,8 @@ fn run_simulation(
     let trace = moving_sensor || (moving != 0 && (colliders.has_triggers() || !passive.is_empty()));
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
     let track_visits = trace && signals::may_observe_touches(lua);
+    blocks.summaries = summaries::Frame::with_impacts(lua,ctx,world_root_id,
+        track_visits && assemblies.iter().any(|a|a.can_collide && a.can_touch));
     let mut previous_h = 0.;
     let mut gravity_clock = 0.;
     for substep in 0..substeps {
@@ -6292,6 +6293,9 @@ fn run_simulation(
                 visits.check_resting, track_visits,
             );
             visits.finish(substep,track_visits);
+            if let Some(frame)=blocks.summaries.as_deref_mut() {
+                frame.finish_impacts(&mut visits,substep,start_time+elapsed,h);
+            }
         }
     }
 
@@ -9644,6 +9648,7 @@ fn sweep_pair(ctx:&world::WorldRef, contacts:&SensorCrossings,
 
 #[derive(Default)]
 struct SensorVisits {
+    impacts: std::collections::BTreeMap<PersistentPair,(f64,f64)>,
     separated: BTreeSet<PersistentPair>,
     check_resting: bool,
     current: SensorCrossings,
@@ -9850,6 +9855,14 @@ fn process_touch_events(
         let empty = BTreeSet::new();
         let previous = existing.unwrap_or(&empty);
         let mut transient=std::mem::take(&mut visits.last);
+        // Only solver-approved touch pairs may use a collision timestamp.
+        // Summary patches also include non-touchable contacts.
+        for (a,b) in substep_contacts {
+            if let Some(pair)=persistent_pair(&ctx.borrow(),a,b) {
+                let (start,end)=visits.impacts.get(&pair).copied().unwrap_or((0.,f64::INFINITY));
+                transient.entry(pair).or_insert((0,false,start,end));
+            }
+        }
         for pair in new_overlaps.difference(previous) {
             events.push((transient.get(pair).map_or(0.,|v|v.2),true,pair.clone()));
         }
@@ -9860,11 +9873,6 @@ fn process_touch_events(
                 departures.push((f64::NEG_INFINITY,false,pair.clone()));
             } else {
                 departures.push((transient.get(pair).map_or(f64::INFINITY,|v|v.3),false,pair.clone()));
-            }
-        }
-        for (a,b) in substep_contacts {
-            if let Some(pair)=persistent_pair(&ctx.borrow(),a,b) {
-                transient.entry(pair).or_insert((0,false,0.,f64::INFINITY));
             }
         }
         for (pair,(_,_,start,end)) in transient {
@@ -16121,6 +16129,39 @@ mod tests {
                 let expected=if direction==1 {"+L-L+M-M+R-R"} else {"+R-R+M-M+L-L"};
                 assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"{dt} {direction}");
             }
+        }
+    }
+
+    #[test]
+    fn solid_rebound_events_fall_between_sensor_passes() {
+        for dt in [0.004,0.008,0.032] {
+            let (lua,_ctx,sched)=setup_world(Vec::new());
+            lua.globals().set("dt",dt).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local function cube(name,x)
+                    local p=Instance.new("Part",workspace)
+                    p.Name=name
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,30,0)
+                    p.Anchored=name~="P"
+                    p.CanCollide=name~="S"
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1,100,100)
+                    return p
+                end
+                cube("W",11)
+                cube("S",5)
+                local p=cube("P",0)
+                seen=""
+                p.Touched:Connect(function(o) seen..="+"..o.Name end)
+                p.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                p.AssemblyLinearVelocity=Vector3.xAxis*(20/dt)
+                workspace:StepPhysics(dt,{p})
+                assert(p.Position.X<1 and p.AssemblyLinearVelocity.X<0)
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+S-S+W-W+S-S","dt={dt}");
         }
     }
 

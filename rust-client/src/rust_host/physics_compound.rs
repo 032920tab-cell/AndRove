@@ -1381,7 +1381,7 @@ impl Shapes {
         mut summaries: Option<&mut summaries::Frame>,
         ctx: &world::WorldRef,
     ) -> (f64, Option<AxisHit>) {
-        let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
+        let mark = summaries.as_deref().map_or((0,0), summaries::Frame::mark);
         let mut next = body.pos[AXIS] + delta;
         let mut surface: Option<AxisHit> = None;
         let mut hits = SweepContacts::default();

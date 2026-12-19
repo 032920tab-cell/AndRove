@@ -1749,7 +1749,7 @@ pub(super) fn advance(
             scale3(body.lin_vel, 1. / speed)
         };
         let path = scale3(body.lin_vel, remaining);
-        let mark = summaries.as_deref().map_or(0, summaries::Frame::mark);
+        let mark = summaries.as_deref().map_or((0,0), summaries::Frame::mark);
         let mut hits = SweepContacts::default();
         let mut best = distance;
         let mut selected: Option<(usize, summaries::Face, f64)> = None;

@@ -30,8 +30,8 @@ fn last_collision_patch_reaches_both_subscribers() {
         frame.pair(&a, &c, still, still, Face { point: [i as f64,0.,0.], ..face });
     }
     frame.pair(&a, &b, still, moving, face);
-    assert_eq!(frame.mark(), MAX_PATCHES);
-    frame.rollback(0);
+    assert_eq!(frame.mark().0, MAX_PATCHES);
+    frame.rollback((0,0));
     // A rejected sweep must not suppress the next hit. Reversed duplicate
     // support samples must not crowd a later impact out of the frame.
     let reverse = Face { normal: [-1., -0., 0.], ..face };
@@ -39,7 +39,7 @@ fn last_collision_patch_reaches_both_subscribers() {
         frame.pair(&a, &c, still, still, face);
         frame.pair(&c, &a, still, still, reverse);
     }
-    assert_eq!(frame.mark(), 1);
+    assert_eq!(frame.mark().0, 1);
     frame.time = 0.01;
     frame.pair(&a, &c, still, still, face);
     frame.pair(&a, &b, still, moving, face);
@@ -113,6 +113,8 @@ impl Patch {
 }
 
 pub(super) struct Frame {
+    track_impacts: bool,
+    impacts: Vec<(PersistentPair,f64)>,
     ctx: world::WorldRef,
     watched: HashSet<String>,
     patches: Vec<Patch>,
@@ -231,18 +233,24 @@ impl Face {
 }
 
 impl Frame {
+    #[cfg(test)]
     pub(super) fn new(lua: &Lua, ctx: &world::WorldRef, root: &str) -> Option<Box<Self>> {
-        let mut watched = signals::observed_ids(lua, ctx, &[SIGNAL]).remove(SIGNAL)?;
+        Self::with_impacts(lua,ctx,root,false)
+    }
+    pub(super) fn with_impacts(lua:&Lua,ctx:&world::WorldRef,root:&str,track_impacts:bool)->Option<Box<Self>> {
+        let mut watched = signals::observed_ids(lua, ctx, &[SIGNAL]).remove(SIGNAL).unwrap_or_default();
         if !world::is_a(ctx, root, "Workspace") && !in_workspace(ctx, root) {
-            return None;
+            watched.clear();
         }
         // Subscriptions follow Workspace ancestry, but contact sets and
         // timestamps belong only to the nearest simulated WorldRoot.
         watched.retain(|id| in_world_root(&ctx.borrow(), id, root));
-        if watched.is_empty() {
+        if watched.is_empty() && !track_impacts {
             return None;
         }
         Some(Box::new(Self {
+            track_impacts,
+            impacts: Vec::new(),
             ctx: ctx.clone(),
             watched,
             patches: Vec::new(),
@@ -252,10 +260,11 @@ impl Frame {
             substep: 0.,
         }))
     }
-    pub(super) fn mark(&self) -> usize {
-        self.patches.len()
+    pub(super) fn mark(&self) -> (usize,usize) {
+        (self.patches.len(),self.impacts.len())
     }
-    pub(super) fn rollback(&mut self, mark: usize) {
+    pub(super) fn rollback(&mut self, (mark,impacts): (usize,usize)) {
+        self.impacts.truncate(impacts);
         if !self.index.is_empty() {
             for i in mark..self.patches.len() {
                 let hash = self.patches[i].hash(&self.hashes);
@@ -266,7 +275,26 @@ impl Frame {
         }
         self.patches.truncate(mark);
     }
+    fn impact(&mut self,a:&str,b:&str) {
+        if self.track_impacts && self.impacts.len()<MAX_PATCHES {
+            if let Some(pair)=persistent_pair(&self.ctx.borrow(),a,b) {
+                self.impacts.push((pair,self.time));
+            }
+        }
+    }
+    pub(super) fn finish_impacts(&mut self,visits:&mut SensorVisits,step:usize,end:f64,h:f64) {
+        for (pair,time) in self.impacts.drain(..) {
+            let t=step as f64+(1.+(time-end)/h).clamp(0.,1.);
+            if let Some((start,stop))=visits.impacts.get_mut(&pair) {
+                *start=start.min(t);
+                *stop=stop.max(t);
+            } else if visits.impacts.len()<MAX_ACTIVE_TOUCHES {
+                visits.impacts.insert(pair,(t,t));
+            }
+        }
+    }
     pub(super) fn pair(&mut self, a: &str, b: &str, ma: Motion, mb: Motion, face: Face) {
+        self.impact(a,b);
         if self.patches.len() >= MAX_PATCHES || (!self.watched.contains(a) && !self.watched.contains(b)) {
             return;
         }
@@ -315,7 +343,13 @@ impl Frame {
         &mut self, a: &SimulatedAssembly, b: &SimulatedAssembly, aid: &str, bid: &str,
         fraction: f64, mut face: Face, surface_velocity: Option<[f64; 3]>, shared_fall: bool,
     ) {
-        if !self.watched.contains(aid) && !self.watched.contains(bid) { return; }
+        if !self.watched.contains(aid) && !self.watched.contains(bid) {
+            let end=self.time;
+            self.time-=self.substep*(1.-fraction);
+            self.impact(aid,bid);
+            self.time=end;
+            return;
+        }
         let end = self.time;
         let remaining = 1. - fraction;
         let rewind = |body: &SimulatedAssembly| {
@@ -355,6 +389,7 @@ impl Frame {
     }
     pub(super) fn fixed(&mut self, a: &str, ma: Motion, b: &StaticCollider, face: Face) {
         if !self.watched.contains(a) && !self.watched.contains(b.id.as_ref()) {
+            self.impact(a,&b.id);
             return;
         }
         let mb = Motion::fixed(&self.ctx, b);
