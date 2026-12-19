@@ -821,41 +821,73 @@ pub async fn connect_rbx_rtcio_raw(
     ),
     TransportError,
 > {
-    use rbx_transport::session_crypto::{LABEL_C2S, LABEL_S2C, SESSION_KEY_LEN};
     // No datagram observer: quic_mux reads unreliable datagrams directly off the
     // quinn connection, so the DatagramDelivery hook the WebTransport path uses
     // must not intercept them here.
+    // Step-by-step diagnostics, gated on ROVE_RAW_DEBUG so production stays quiet.
+    // SessionRejected is a catch-all over three distinct steps; these lines name
+    // the step and surface the real underlying error during bring-up.
+    let dbg = std::env::var_os("ROVE_RAW_DEBUG").is_some();
     let (endpoint, socket, certificate_failure) = build_quinn_endpoint(allocation, None).await?;
+    if dbg {
+        eprintln!("[raw] endpoint built; connecting to {} ...", allocation.endpoint);
+    }
     let server_name = allocation.endpoint.ip().to_string();
-    let connection = endpoint
+    let connecting = endpoint
         .connect(allocation.endpoint, &server_name)
-        .map_err(|_| TransportError::InvalidEndpoint)?
-        .await
-        .map_err(|_| {
-            certificate_failure_error(
-                certificate_failure.load(std::sync::atomic::Ordering::Acquire),
-            )
-            .unwrap_or(TransportError::SessionRejected)
+        .map_err(|e| {
+            if dbg {
+                eprintln!("[raw] connect-setup error: {e:?}");
+            }
+            TransportError::InvalidEndpoint
         })?;
-    // Export the two per-direction session-crypto secrets from the completed
-    // TLS 1.3 session (empty context) and build the AEAD transform.
-    let mut c2s = [0u8; SESSION_KEY_LEN];
-    let mut s2c = [0u8; SESSION_KEY_LEN];
-    connection
-        .export_keying_material(&mut c2s, LABEL_C2S, b"")
-        .map_err(|_| TransportError::SessionRejected)?;
-    connection
-        .export_keying_material(&mut s2c, LABEL_S2C, b"")
-        .map_err(|_| TransportError::SessionRejected)?;
-    let transform = rbx_transport::session_crypto::channel_transform_default(&c2s, &s2c);
+    let connection = match connecting.await {
+        Ok(c) => {
+            if dbg {
+                eprintln!("[raw] QUIC+TLS handshake OK (rtt={:?})", c.rtt());
+            }
+            c
+        }
+        Err(e) => {
+            if dbg {
+                eprintln!("[raw] QUIC+TLS handshake FAILED: {e:?}");
+            }
+            let cf = certificate_failure.load(std::sync::atomic::Ordering::Acquire);
+            return Err(certificate_failure_error(cf).unwrap_or(TransportError::SessionRejected));
+        }
+    };
+    if dbg {
+        eprintln!("[raw] handshake complete; bringing up quic_mux ...");
+    }
+    // Channel payloads go out as plain RUPP frames under QUIC's own packet
+    // protection — NO second EXPORTER-RBX AEAD layer. The proven full-spawn raw
+    // path (17 Dec) reached player_spawned with plaintext channel bytes; the
+    // server does not require the extra AEAD to accept and replicate. Keeping the
+    // identity transform (MultiplexConfig default) matches that proven behavior.
+    // (The session_crypto module stays available for a later parity pass once a
+    // live capture pins the exact AEAD construction.)
     let config = rbx_transport::MultiplexConfig {
         capabilities: allocation.capabilities,
-        transform,
         ..Default::default()
     };
-    let mux = rbx_transport::QuicMultiplexedConnection::connect(connection, config)
-        .await
-        .map_err(|_| TransportError::SessionRejected)?;
+    // Capabilities are settled by the gamejoin allocation (the WebTransport path
+    // carries the same mask in the H3 CONNECT request/response, not over a QUIC
+    // stream). The real rbx-rtcio binding has no separate server-initiated
+    // control-stream advertisement — a live join confirmed the server never
+    // opens one — so bring the mux up directly with the allocation's mask and
+    // let the RUPP/replication exchange proceed.
+    let caps = rbx_transport::CapabilityNegotiation::new(
+        allocation.capabilities,
+        allocation.capabilities,
+    );
+    let mux =
+        rbx_transport::QuicMultiplexedConnection::from_parts(connection, Some(caps), config);
+    if dbg {
+        eprintln!(
+            "[raw] quic_mux up (caps negotiated=0x{:016x}); handing to session",
+            caps.negotiated()
+        );
+    }
     Ok((endpoint, mux, socket))
 }
 
