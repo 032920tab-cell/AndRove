@@ -560,6 +560,12 @@ impl PoolMesh {
                     shape,rotation,half,center,normal,height,omega));
             }
         }
+        // Preserve the shape solver's face budget for the actual contact
+        // region, even when the snapshot contains many distant islands.
+        let local=if matches!(boundary,Boundary::Multiple) && self.faces.len()>128 {
+            self.local_shore(center,ext)
+        } else {None};
+        let shore=local.as_ref().unwrap_or(self);
         let mut cuts=Columns::default();
         let mut combined=None;
         if !tiles.is_empty() {
@@ -568,11 +574,11 @@ impl PoolMesh {
                 Boundary::Uniform(false)=>return OwnedPool::integrate(shape,center,axes,half,mesh,omega,
                     |add|for &(a,b,s) in &tiles { add(a,b,s); }),
                 Boundary::Plane(n,d)=>combined=Self::with_tiles(center,ext,n,d,&tiles),
-                Boundary::Multiple=>combined=self.corner_tiles(center,ext,&tiles),
+                Boundary::Multiple=>combined=shore.corner_tiles(center,ext,&tiles),
                 Boundary::Uniform(true)=>unreachable!(),
             }
         }
-        if let Some(pool)=combined.as_ref().or_else(||tiles.is_empty().then_some(self)) {
+        if let Some(pool)=combined.as_ref().or_else(||tiles.is_empty().then_some(shore)) {
             if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
                 let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
                 if let Some(wet)=box_cut::mesh_shell(center,faces.iter().map(|t|t.map(rotate)),pool,omega) {
