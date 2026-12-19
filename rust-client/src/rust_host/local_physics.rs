@@ -194,6 +194,16 @@ fn walk_goal_pending(height: f64, feet: f64, climbing: bool, grounded: bool) -> 
 const MOVE_TO_TIMEOUT_SECONDS: f64 = 8.0;
 const MAX_AUTO_DT: f64 = 0.25;
 const MAX_SUBSTEP_DT: f64 = 1.0 / 60.0;
+const TIME_EPS: f64 = 1e-9;
+
+// All predictors share the same clock. Charge the step budget only
+// once per distinct time, before adding the regular grid and deadlines.
+fn insert_boundary(times: &mut Vec<f64>, time: f64) {
+    let i = times.partition_point(|&other| other < time-TIME_EPS);
+    if times.get(i).is_none_or(|&other| other > time+TIME_EPS) {
+        times.insert(i,time);
+    }
+}
 // Manual calls run synchronously. Bound both duration and aggregate work
 // without silently discarding time or enlarging the integrator's timestep.
 const MAX_EXPLICIT_SUBSTEPS: usize = 60 * 60;
@@ -5718,7 +5728,6 @@ fn run_simulation(
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let mut regular_steps = substep_count(dt);
     let mut boundaries = Vec::new();
-    const TIME_EPS: f64 = 1e-9;
     // A rotating pin can exhaust the slack and return within one
     // sample. Split at contact so the ordinary impulse and collision
     // solvers get the remaining flight, including the rebound.
@@ -5761,7 +5770,7 @@ fn run_simulation(
                 rod::ballistic_catch(delta,tangent,*angular,drift,gravity,(lo,hi),dt)
             };
             if let Some(time) = impact {
-                if !initial { rod::insert_boundary(&mut boundaries,time,TIME_EPS); }
+                if !initial { insert_boundary(&mut boundaries,time); }
                 rod::rebound_boundaries(delta,tangent,*angular,drift,gravity,(lo,hi),restitution,
                     dt,time,&mut boundaries,cap);
                 if gravity != 0. {
@@ -5813,7 +5822,7 @@ fn run_simulation(
                 let MoverSpec::LinearVelocity(d) = mover else { continue };
                 d.ramp_times(body, &assemblies, drive_gravity, |time| {
                     if time > TIME_EPS && time < dt - TIME_EPS && regular_steps + boundaries.len() < cap {
-                        boundaries.push(time);
+                        insert_boundary(&mut boundaries,time);
                     }
                 });
             }

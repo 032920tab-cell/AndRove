@@ -208,8 +208,11 @@ pub(super) fn crossings(
         time = right;
     }
     let mut speed = if time > 0. { driven_rate(time).abs() } else { rate.abs() };
-    while time < dt && times.len() < cap {
-        if time > 0. { times.push(time); }
+    // Duplicate times don't consume slots, so bound the number of
+    // predictions separately for short rails with elastic rebounds.
+    for _ in 0..=cap {
+        if time >= dt || times.len() >= cap { break; }
+        if time > 0. { insert_boundary(times,time); }
         if speed <= BOUNCE_VELOCITY_THRESHOLD || restitution == 0. { break; }
         speed *= restitution;
         let next = time + (hi - lo) / speed;

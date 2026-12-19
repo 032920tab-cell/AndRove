@@ -3259,6 +3259,41 @@ fn translating_stop_launches_a_stationary_slider_into_a_post() {
 }
 
 #[test]
+fn simultaneous_slider_stops_do_not_hide_later_turnarounds() {
+    run(r#"
+        local cases={}
+        for i=1,48 do
+            local base,a=body(0)
+            base.Anchored=true
+            base.Position=v(0,50,10*i)
+            local q,b=body(0)
+            q.Size=v(.25,.25,.25)
+            q.Shape=Enum.PartType.Ball
+            q.CanCollide=true
+            q.Position=base.Position
+            q.AssemblyLinearVelocity=v(120,0,0)
+            local post=body(0)
+            post.Size=v(.25,4,.25)
+            post.CanCollide=true
+            local limit=if i<=24 then .5 else 1.5
+            post.Position=base.Position+v(limit+.4,0,0)
+            local j=Instance.new(if i%2==0 then "PrismaticConstraint" else "CylindricalConstraint",workspace)
+            j.Attachment0,j.Attachment1=a,b
+            j.LimitsEnabled,j.Restitution=true,1
+            j.LowerLimit,j.UpperLimit=-3,limit
+            table.insert(cases,{base,q,post,limit})
+        end
+        step()
+        for i,t in cases do
+            local base,q,post,limit=unpack(t)
+            near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post "..i)
+            near(q.Position,base.Position+v(2*limit-2,0,0),"travel "..i)
+            near(q.AssemblyLinearVelocity,v(-120,0,0),"outgoing "..i)
+        end
+    "#)
+}
+
+#[test]
 fn slider_sweep_respects_stops_before_transferring_momentum() {
     run(r#"
         p.Anchored=true

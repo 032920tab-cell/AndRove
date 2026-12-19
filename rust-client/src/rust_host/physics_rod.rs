@@ -95,15 +95,6 @@ pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3]
     None
 }
 
-// The orbital pass runs first, with sorted times. Share a substep
-// across simultaneous impacts before charging it to the pair budget.
-pub(super) fn insert_boundary(times: &mut Vec<f64>, time: f64, epsilon: f64) {
-    let i = times.partition_point(|&other| other < time-epsilon);
-    if times.get(i).is_none_or(|&other| other > time+epsilon) {
-        times.insert(i,time);
-    }
-}
-
 // A rope can rebound repeatedly and a passive spring can hit its
 // opposite stop. Predict from the post-impulse velocity at each hit.
 // These times only subdivide the step; the solver rechecks the actual
@@ -150,7 +141,7 @@ pub(super) fn rebound_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angul
         let Some(time) = ballistic_catch(delta,tangent,angular,drift,gravity,next_limits,dt-elapsed)
             else { break };
         if time <= 1e-9 { break; }
-        insert_boundary(boundaries,elapsed+time,1e-9);
+        insert_boundary(boundaries,elapsed+time);
         h = time;
     }
 }
@@ -453,7 +444,7 @@ pub(super) fn sweep_steps(
         }
     }
     if required > 0 {
-        if let Some(time) = catch { catches.push(time); }
+        if let Some(time) = catch { insert_boundary(catches,time); }
     }
     required.max(1)
 }
