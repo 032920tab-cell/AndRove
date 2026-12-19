@@ -6357,6 +6357,11 @@ fn collision_group_id_getter(
     if key != "CollisionGroupId" || !world::is_a(ctx, id, "BasePart") {
         return Ok(None);
     }
+    Ok(Some(Value::Integer(current_group_id(ctx, id)?)))
+}
+
+pub(super) fn current_group_id(ctx: &WorldRef, id: &str) -> mlua::Result<i64> {
+    let key = "CollisionGroupId";
     // Studio retains explicitly assigned IDs even without a named row.
     if let Some(number) = ctx.borrow().nodes.get(id).and_then(|n| {
         if let Some(value) = n.local_overrides.get(key) { return value.as_i64(); }
@@ -6365,29 +6370,25 @@ fn collision_group_id_getter(
         if n.server_owned || n.local_overrides.contains_key("CollisionGroup") { return None; }
         n.properties.get(key)?.as_i64().filter(|id| *id != 0)
     }) {
-        return Ok(Some(Value::Integer(number)));
+        return Ok(number);
     }
     let name = world::get_property(ctx, id, "CollisionGroup")
         .ok()
         .and_then(|v| v.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "Default".into());
-    if name == "Default" {
-        return Ok(Some(Value::Integer(0)));
-    }
+    group_id_for_name(ctx, id, &name)
+}
+
+pub(super) fn group_id_for_name(ctx: &WorldRef, id: &str, name: &str) -> mlua::Result<i64> {
+    if name == "Default" { return Ok(0); }
     let t = group_table(ctx, id)?;
     // Without the place's group definitions a named group has no id, the same answer as
     // for a name the definitions do not list. A property read never fails on one part
     // and succeeds on the next.
     if !t.complete {
-        return Ok(Some(Value::Integer(-1)));
+        return Ok(-1);
     }
-    Ok(Some(Value::Integer(
-        t.rows
-            .iter()
-            .find(|r| r.name == name)
-            .map(|r| r.id as i64)
-            .unwrap_or(-1),
-    )))
+    Ok(t.rows.iter().find(|r| r.name == name).map_or(-1, |r| i64::from(r.id)))
 }
 fn no_collision_constraints(
     lua: &Lua,

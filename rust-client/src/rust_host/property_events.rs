@@ -39,6 +39,10 @@ impl Receipt<'_> {
     }
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         for change in self.0.remove(&index).unwrap_or_default() {
+            if change.key == "CollisionGroupId" && change.value.is_none() {
+                world::emit_group_id_alias(lua, ctx, &change.id)?;
+                continue;
+            }
             world::emit_property_changed_value(lua, ctx, &change.id, &change.key, change.value.as_deref())?;
         }
         Ok(())
@@ -122,6 +126,9 @@ fn initial(ctx: &WorldRef, id: &str, key: &str, created: Option<&Json>) -> Optio
 }
 
 fn public_alias(class: &str, key: &str) -> Option<&'static str> {
+    if key == "CollisionGroupId" && world_aliases::wire_key(class, "CollisionGroup").is_some() {
+        return Some("CollisionGroup");
+    }
     world_aliases::canonical_key(class, key).or_else(|| {
         world_aliases::wire_key(class, key)
             .and_then(|wire| world_aliases::canonical_key(class, wire))
@@ -188,6 +195,8 @@ impl<'a> Alias<'a> {
     }
     fn update(
         &mut self,
+        ctx: &WorldRef,
+        id: &str,
         class: &str,
         public: &str,
         wire: &str,
@@ -214,6 +223,11 @@ impl<'a> Alias<'a> {
             })
         } else if let Some(value) = explicit {
             Some(Cow::Borrowed(value))
+        } else if public == "CollisionGroup" && received {
+            let Some(number) = fields.get("CollisionGroupId").and_then(|v| v.as_u64()).filter(|n| *n < 32)
+                else { return false };
+            self.base = None;
+            Some(Cow::Owned(Json::String(super::geometry::received_group_name(&ctx.borrow(), id, number as u8))))
         } else {
             // Local writes to hidden wire fields are not public overrides.
             return false;
@@ -479,6 +493,7 @@ fn prepare_where<'a>(
             .filter(|_| received && is_basepart);
         let mut public_aliases = BTreeMap::new();
         for key in fields.keys() {
+            if !received && *key == "CollisionGroupId" { continue; }
             if let Some(public) = public_alias(&class, key) {
                 public_aliases.insert(public, world_aliases::wire_key(&class, public).unwrap());
             }
@@ -487,7 +502,7 @@ fn prepare_where<'a>(
             if key == "Mass" && is_basepart {
                 continue; // Compare the resolved mass once below, including derived changes.
             }
-            if public_alias(&class, key).is_some() {
+            if (received || key != "CollisionGroupId") && public_alias(&class, key).is_some() {
                 continue;
             }
             // A received canonical frame clears local aliases. Equal-revision
@@ -597,7 +612,19 @@ fn prepare_where<'a>(
                     )
                 });
             let old_brick = alias.brick.clone();
-            if alias.update(&class, public, wire, &fields, received) {
+            // Only resolve numeric IDs for listeners. Keep the intermediate
+            // ID across actions, even when a batch ends where it started.
+            let watch_id = public == "CollisionGroup"
+                && super::signals::has_receivers(lua, ctx, id, "property:CollisionGroupId").unwrap_or(false);
+            let old_id = watch_id.then(|| {
+                values.get("CollisionGroupId").and_then(Option::as_deref).and_then(Json::as_i64)
+                    .or_else(|| (!created.contains_key(id)).then(|| super::geometry::current_group_id(ctx, id).ok()).flatten())
+                    .unwrap_or_else(|| {
+                        let name = alias.current.as_deref().and_then(Json::as_str).unwrap_or("Default");
+                        super::geometry::group_id_for_name(ctx, id, name).unwrap_or(-1)
+                    })
+            });
+            if alias.update(ctx, id, &class, public, wire, &fields, received) {
                 changes.push(Change {
                     id: id.to_owned(),
                     key: public.to_owned(),
@@ -605,6 +632,14 @@ fn prepare_where<'a>(
                     // not the final value after the entire batch is applied.
                     value: if public == "Value" { alias.current.clone() } else { None },
                 });
+            }
+            if let Some(old) = old_id {
+                let name = alias.current.as_deref().and_then(Json::as_str).unwrap_or("Default");
+                let new = super::geometry::group_id_for_name(ctx, id, name).unwrap_or(-1);
+                if new != old {
+                    values.insert("CollisionGroupId".into(), Some(Cow::Owned(Json::from(new))));
+                    changes.push(Change { id: id.to_owned(), key: "CollisionGroupId".into(), value: None });
+                }
             }
             if watch_brick && old_brick != alias.brick {
                 changes.push(Change {

@@ -773,6 +773,12 @@ fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
     world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(true),None).unwrap();
     lua.load(r#"
         pad,root = workspace.Pad,workspace.Tester.HumanoidRootPart
+        names,ids,changed = 0,0,0
+        pad.Changed:Connect(function(key)
+            if key == "CollisionGroup" or key == "CollisionGroupId" then changed += 1 end
+        end)
+        pad:GetPropertyChangedSignal("CollisionGroup"):Connect(function() names += 1 end)
+        pad:GetPropertyChangedSignal("CollisionGroupId"):Connect(function() ids += 1 end)
         events = ""
         pad.Touched:Connect(function(p) if p == root then events ..= "+" end end)
         pad.TouchEnded:Connect(function(p) if p == root then events ..= "-" end end)
@@ -806,7 +812,18 @@ fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
         pump(&lua,&ctx,&sched,3);
         lua.load(format!("check('{group}',{})",group=="Default")).exec().unwrap();
         assert_eq!(eval::<String>(&lua,"return events"), events);
+        let changes = if seq == 4 { 6 } else { seq };
+        assert_eq!(eval::<(i32,i32)>(&lua,"return names,ids"), (changes,changes));
     }
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":7,
+        "actions":[
+            {"kind":"set","sequence":5,"id":"pad","fields":{"CollisionGroup":"Ghost","CollisionGroupId":0}},
+            {"kind":"set","sequence":6,"id":"pad","fields":{"CollisionGroupId":0}},
+            {"kind":"set","sequence":7,"id":"pad","fields":{"CollisionGroupId":3}}
+        ]}),None).unwrap();
+    pump(&lua,&ctx,&sched,3);
+    assert_eq!(eval::<(i32,i32)>(&lua,"return names,ids"), (8,8));
+    assert_eq!(eval::<i32>(&lua,"return changed"), 8);
     world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^-1\\Ghost^3^-1"),None).unwrap();
     pump(&lua,&ctx,&sched,3);
     lua.load("check('Ghost',true); assert(events=='+-+-+',events)").exec().unwrap();

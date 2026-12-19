@@ -6731,6 +6731,12 @@ pub fn emit_property_changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> 
     emit_property_changed_direct(lua, ctx, id, key)?;
     refresh_derived_properties(lua)
 }
+// The public name already produces Changed. Notify listeners on the
+// legacy numeric alias without duplicating that public change.
+pub(super) fn emit_group_id_alias(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    super::signals::fire(lua, ctx, id, "property:CollisionGroupId", MultiValue::new())
+}
+
 pub(crate) fn emit_property_changed_direct(
     lua: &Lua,
     ctx: &WorldRef,
@@ -7094,6 +7100,11 @@ fn set_property_value_watched(
     if part_color {
         super::sequences::color_json(&value)?;
     }
+    let old_group_id = if key == "CollisionGroup" && is_a(ctx, id, "BasePart")
+        && super::signals::has_receivers(lua, ctx, id, "property:CollisionGroupId")?
+    {
+        super::geometry::current_group_id(ctx, id).ok()
+    } else { None };
     let watch_brick = part_color
         && (super::signals::has_receivers(lua, ctx, id, "Changed")?
             || super::signals::has_receivers(lua, ctx, id, "property:BrickColor")?);
@@ -7410,6 +7421,11 @@ fn set_property_value_watched(
             }
         }
         super::audio_wiring::publish(lua, ctx, wiring)?;
+    }
+    if let Some(old) = old_group_id {
+        if super::geometry::current_group_id(ctx, id).is_ok_and(|new| new != old) {
+            emit_group_id_alias(lua, ctx, id)?;
+        }
     }
     if watch_brick {
         let new_brick = super::sequences::closest_brick_json(&value)?;
