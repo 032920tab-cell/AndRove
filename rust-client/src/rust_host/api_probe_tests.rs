@@ -140,6 +140,39 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn bone_follow_defaults_and_clones_preserve_rig_references() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local rig = Instance.new("Folder")
+        local driver = Instance.new("Bone",rig)
+        driver.Name = "DriverBone"
+        local follower = Instance.new("Bone",rig)
+        follower.Name = "Follower"
+        local external = Instance.new("Bone")
+        local rotation = Instance.new("FollowRotationBoneBehavior",follower)
+        local twist = Instance.new("FollowTwistBoneBehavior",follower)
+        for _,b in {rotation,twist} do
+            assert(b.Driver == nil and b.CounterRotate == false and b.Weight == .5)
+            b.Driver,b.CounterRotate,b.Weight = driver,true,.75
+        end
+        assert(twist.StartBone == nil and twist.EndBone == nil)
+        assert(twist.Axis == Enum.Axis.X and twist.AxisMode == Enum.FollowTwistBoneAxisMode.Local)
+        twist.StartBone,twist.EndBone = driver,external
+        twist.Axis,twist.AxisMode = Enum.Axis.Z,Enum.FollowTwistBoneAxisMode.StartToEndBone
+        local copy = rig:Clone()
+        local t = copy.Follower.FollowTwistBoneBehavior
+        assert(t.Axis == Enum.Axis.Z and t.AxisMode == Enum.FollowTwistBoneAxisMode.StartToEndBone)
+        assert(t.StartBone == copy.DriverBone and t.EndBone == external)
+        for _,b in {t,copy.Follower.FollowRotationBoneBehavior} do
+            assert(b.Driver == copy.DriverBone and b.Driver ~= driver and b.CounterRotate and b.Weight == .75)
+            b.Driver = nil
+            assert(b.Driver == nil)
+        end
+        assert(rotation.Driver == driver and twist.Driver == driver)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
     use super::scheduler;
     use std::time::{Duration,Instant};
@@ -152,6 +185,12 @@ fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
         assert(binding.Name=="AnimationBinding" and binding.Archivable)
         assert(not pcall(function() return binding.SlotName end))
         assert(not pcall(function() binding.Target=folder end))
+        for _,class in {"FollowRotationBoneBehavior","FollowTwistBoneBehavior"} do
+            local behavior=Instance.new(class)
+            local ok,why=pcall(function() return behavior.Weight end)
+            assert(not ok and string.find(tostring(why),"InternalTest",1,true))
+            assert(not pcall(function() behavior.Driver=folder end))
+        end
         local effect=Instance.new("AvatarEffectDescription",folder)
         assert(effect.AssetId==0 and effect.EffectType==Enum.AvatarEffectType.None)
         effect.AssetId=4294967311

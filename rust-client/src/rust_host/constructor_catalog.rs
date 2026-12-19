@@ -56,6 +56,32 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
             }
         })));
     }
+    if matches!(name, "FollowRotationBoneBehavior" | "FollowTwistBoneBehavior") {
+        static ROTATION: OnceLock<Value> = OnceLock::new();
+        static TWIST: OnceLock<Value> = OnceLock::new();
+        let twist = name == "FollowTwistBoneBehavior";
+        let slot = if twist { &TWIST } else { &ROTATION };
+        return Some(slot.get_or_init(|| {
+            let mut properties = serde_json::json!({
+                "archivable":{"value":true,"writable":true},
+                "CounterRotate":{"value":false,"writable":true},
+                "Driver":{"value":null,"writable":true},
+                "Weight":{"value":0.5,"writable":true}
+            });
+            if twist {
+                properties["Axis"] = serde_json::json!({
+                    "value":{"$enum":{"type":"Axis","name":"X","value":0}},"writable":true
+                });
+                properties["AxisMode"] = serde_json::json!({
+                    "value":{"$enum":{"type":"FollowTwistBoneAxisMode","name":"Local","value":0}},"writable":true
+                });
+                for key in ["StartBone","EndBone"] {
+                    properties[key] = serde_json::json!({"value":null,"writable":true});
+                }
+            }
+            serde_json::json!({"name":name,"creatable":true,"properties":properties})
+        }));
+    }
     if name == "AvatarEffectDescription" {
         static EFFECT: OnceLock<Value> = OnceLock::new();
         return Some(EFFECT.get_or_init(|| serde_json::json!({
