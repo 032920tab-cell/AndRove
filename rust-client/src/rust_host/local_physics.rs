@@ -327,6 +327,7 @@ struct HumanoidController {
 
 #[derive(Default)]
 struct LocalPhysicsState {
+    manual_samples: HashMap<String, controller::ManualSample>,
     positions: HashMap<String, position::Record>,
     loads: HashMap<Arc<str>, loads::Reading>,
     // Braking impulses are observable for their final step, not a static
@@ -5630,12 +5631,21 @@ fn run_simulation(
             bound_controllers.push((index, member, drive));
         }
     }
-    let manual_supports: Vec<_> = bound_controllers.iter().enumerate()
+    let manual_supports: Vec<_> = {
+        let mut state = state_rc.borrow_mut();
+        let samples = &mut state.manual_samples;
+        if !samples.is_empty() {
+            let w = ctx.borrow();
+            samples.retain(|id, sample| w.nodes.is_live(id) && w.nodes.is_live(&sample.support));
+            trim_samples(samples);
+        }
+        bound_controllers.iter().enumerate()
         .filter_map(|(slot, (index, _, drive))| {
-            let floor = drive.manual_body(&member_lookup)?;
+            let (floor, member, frame) = drive.manual_frame(ctx, &member_lookup, &assemblies, samples)?;
             if floor == *index { return None; }
-            Some((slot, floor, drive.manual_frame(&assemblies[floor])?))
-        }).collect();
+            Some((slot, floor, member, frame))
+        }).collect()
+    };
     let controller_lookup = (!bound_controllers.is_empty()).then_some(member_lookup);
 
     // Only the bound endpoints need angular response. Unrelated boxes
@@ -6046,8 +6056,8 @@ fn run_simulation(
                 drive.refresh(ctx, world_root_id, *index, &assemblies, lookup, scene)?;
             }
         }
-        for &(slot, floor, ref frame) in &manual_supports {
-            bound_controllers[slot].2.refresh_manual(&assemblies[floor], frame);
+        for &(slot, floor, member, ref frame) in &manual_supports {
+            bound_controllers[slot].2.refresh_manual(&assemblies[floor], member, frame);
         }
         for (index, member, drive) in &mut bound_controllers {
             if drive.active() {
@@ -9385,6 +9395,7 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     let Ok(st) = state.0.try_borrow() else { return (0, 0) };
     if st.world_uid != ctx.borrow().uid { return (0, 0); }
     let mut parts = st.positions.capacity() * size_of::<(String, position::Record)>()
+        + st.manual_samples.capacity() * size_of::<(String, controller::ManualSample)>()
         + st.model_times.capacity() * size_of::<(Arc<str>, f64)>()
         + st.loads.capacity() * size_of::<(Arc<str>, loads::Reading)>()
         + st.sleeping_brakes.capacity() * size_of::<Arc<str>>()

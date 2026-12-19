@@ -118,9 +118,18 @@ struct Contact {
     transport: V,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ManualFrame {
     point: V,
     normal: V,
+}
+
+pub(super) struct ManualSample {
+    pub(super) support: String,
+    revision: Option<u64>,
+    point: V,
+    normal: V,
+    local: ManualFrame,
 }
 
 fn floor_motion(ctx: &world::WorldRef, floor: &str, point: V) -> (V, V) {
@@ -187,7 +196,7 @@ pub(super) struct Drive {
     pub(super) root: String,
     arc: Option<(V, V)>,
     sensor: Option<Probe>,
-    manual_support: Option<String>,
+    manual_support: Option<(String, String)>,
     mode: Mode,
     up: V,
     facing: V,
@@ -410,7 +419,10 @@ impl Drive {
                     transport,
                 })
             });
-            if read_enum_val(ctx, &sensor, "UpdateType") != Some(1) {
+            let manual = read_enum_val(ctx, &sensor, "UpdateType") == Some(1);
+            if manual {
+                manual_support = sensed.map(|floor| (sensor, floor));
+            } else {
                 automatic = ctx
                     .borrow()
                     .nodes
@@ -420,9 +432,6 @@ impl Drive {
             }
             if automatic.is_none() && contact.is_none() {
                 return Ok(None);
-            }
-            if automatic.is_none() {
-                manual_support = sensed;
             }
             if climbing {
                 Mode::Climb {
@@ -483,27 +492,42 @@ impl Drive {
         }))
     }
 
-    // The script owns the sensor outputs. Bind a private copy to the support
-    // for this solve so the contact plane moves between substeps.
-    pub(super) fn manual_body(&self, lookup: &MemberLookup<'_>) -> Option<usize> {
-        lookup.get(self.manual_support.as_deref()?).map(|&(index, _)| index)
-    }
-
-    pub(super) fn manual_frame(&self, floor: &SimulatedAssembly) -> Option<ManualFrame> {
+    // Keep the sample in the sensed member's coordinates, not the assembly
+    // root's: the latter can change when a weld joins or splits the platform.
+    pub(super) fn manual_frame(
+        &self, ctx: &world::WorldRef, lookup: &MemberLookup<'_>, bodies: &[SimulatedAssembly],
+        samples: &mut HashMap<String, ManualSample>,
+    ) -> Option<(usize, usize, ManualFrame)> {
+        let (sensor, support) = self.manual_support.as_ref()?;
+        let &(index, member) = lookup.get(support.as_str())?;
         let c = match self.mode {
             Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact?,
             _ => return None,
         };
-        let inverse = transpose_mat(&floor.rot);
-        Some(ManualFrame {
-            point: mul_mat_vec(&inverse, sub3(c.point, floor.pos)),
+        let revision = ctx.borrow().nodes.local_revision(sensor);
+        if let Some(old) = samples.get(sensor) {
+            if old.support == *support && old.revision == revision
+                && old.point == c.point && old.normal == c.normal
+            {
+                return Some((index, member, old.local));
+            }
+        }
+        let (pos, rot) = Self::frame(&bodies[index], member);
+        let inverse = transpose_mat(&rot);
+        let local = ManualFrame {
+            point: mul_mat_vec(&inverse, sub3(c.point, pos)),
             normal: mul_mat_vec(&inverse, c.normal),
-        })
+        };
+        samples.insert(sensor.clone(), ManualSample {
+            support: support.clone(), revision, point: c.point, normal: c.normal, local,
+        });
+        Some((index, member, local))
     }
 
-    pub(super) fn refresh_manual(&mut self, floor: &SimulatedAssembly, frame: &ManualFrame) {
-        let point = add3(floor.pos, mul_mat_vec(&floor.rot, frame.point));
-        let normal = normalize3(mul_mat_vec(&floor.rot, frame.normal));
+    pub(super) fn refresh_manual(&mut self, floor: &SimulatedAssembly, member: usize, frame: &ManualFrame) {
+        let (pos, rot) = Self::frame(floor, member);
+        let point = add3(pos, mul_mat_vec(&rot, frame.point));
+        let normal = normalize3(mul_mat_vec(&rot, frame.normal));
         let sample = Contact {
             point, normal, transport: floor.lin_vel, spin: floor.ang_vel,
             base: add3(floor.lin_vel, cross3(floor.ang_vel, sub3(point, floor.center()))),
@@ -1940,7 +1964,8 @@ mod checks {
 
     #[test]
     fn manual_elevator_closes_the_gap_before_carrying_the_rider() {
-        run(r#"
+        for steps in [1, 5, 60] {
+            run(&format!(r#"
             workspace.Gravity=0
             local floor=Instance.new("Part",workspace)
             floor.Size=v(30,1,30)
@@ -1954,12 +1979,17 @@ mod checks {
             m.MovingDirection=Vector3.zero
             m.ActiveController=g
             g.StandForce=p.AssemblyMass*10000
-            workspace:StepPhysics(.25)
+            for i=1,{steps} do workspace:StepPhysics(.25/{steps}) end
             -- One stud of clearance: 0.1 s airborne, 0.15 s of carriage.
             assert((p.Position-v(.6,16,0)).Magnitude<.002,tostring(p.Position))
             assert((p.AssemblyLinearVelocity-v(4,10,0)).Magnitude<.002,tostring(p.AssemblyLinearVelocity))
             assert(s.HitFrame.Position==v(0,10.5,0) and s.HitNormal==Vector3.yAxis)
-        "#)
+            s.HitFrame=CFrame.new(0,8,0)
+            p.AssemblyLinearVelocity=Vector3.zero
+            workspace:StepPhysics(.01)
+            assert(p.AssemblyLinearVelocity.Magnitude<.001,"stale manual support")
+        "#))
+        }
     }
 
     #[test]
