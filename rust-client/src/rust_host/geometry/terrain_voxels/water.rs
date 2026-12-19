@@ -109,12 +109,16 @@ pub(super) struct Counts {
     liquid: u32,
     pure: u32,
     slabs: std::cell::OnceCell<Option<std::rc::Rc<[box_cut::Slab]>>>,
+    overrides: std::cell::OnceCell<Option<Box<[box_cut::Slab]>>>,
     disks: RefCell<Vec<DiskRegion>>,
 }
 
 impl Counts {
     pub(super) fn change(&mut self, cell: [i32; 3], old: Option<Voxel>, new: Option<Voxel>) {
         if old == new { return; }
+        // Adding or removing dry rock changes the replacement mask even
+        // when the local liquid itself is unchanged.
+        if old.is_some() != new.is_some() { self.overrides.take(); }
         if let Some(v) = old { self.remove(v); }
         if let Some(v) = new { self.add(v); }
         if old.and_then(layer) == new.and_then(layer) { return; }
@@ -1258,10 +1262,15 @@ fn local_slabs(grid: &TerrainGrid) -> Option<std::rc::Rc<[box_cut::Slab]>> {
 }
 
 fn local_runs(grid: &TerrainGrid, include: impl Fn(&mut Vector, &mut Vector) -> bool) -> Option<Vec<box_cut::Slab>> {
+    grid_runs(grid, layer, include)
+}
+
+fn grid_runs(grid: &TerrainGrid, interval: impl Fn(Voxel) -> Option<(f64,f64)>,
+    include: impl Fn(&mut Vector, &mut Vector) -> bool) -> Option<Vec<box_cut::Slab>> {
     let mut runs = Vec::new();
     for (&[x, y, z], &voxel) in &grid.cells {
-        let Some((base, top)) = layer(voxel) else { continue };
-        let same = |k| grid.cells.get(&[x, y, k]).copied().and_then(layer) == Some((base, top));
+        let Some((base, top)) = interval(voxel) else { continue };
+        let same = |k| grid.cells.get(&[x, y, k]).copied().and_then(&interval) == Some((base, top));
         if z.checked_sub(1).is_some_and(same) { continue; }
         let mut end = z;
         while let Some(next) = end.checked_add(1).filter(|&k| same(k)) {
@@ -1437,6 +1446,20 @@ fn water_edits_only_retire_intersecting_cached_regions() {
     // The cached margin and overhead are part of the coverage guarantee.
     grid.set_voxel([11, 8, 0], MATERIAL_WATER, 255).unwrap();
     assert!(!Rc::ptr_eq(&middle, &sample(&grid, 0.)));
+}
+
+#[test]
+fn dry_override_changes_invalidate_the_mask_but_not_liquid_runs() {
+    let mut grid = TerrainGrid::default();
+    let cell = [1,2,3];
+    grid.set_voxel(cell,256,255).unwrap();
+    let dry = local_slabs(&grid).unwrap();
+    let runs = grid_runs(&grid, |_| Some((0.,CELL_SIZE)), |_,_| true).unwrap();
+    assert_eq!(runs.len(),1);
+    grid.water.overrides.set(Some(runs.into_boxed_slice())).unwrap();
+    grid.set_voxel(cell,MATERIAL_AIR,0).unwrap();
+    assert!(grid.water.overrides.get().is_none());
+    assert!(std::rc::Rc::ptr_eq(&dry,&local_slabs(&grid).unwrap()));
 }
 
 #[test]
@@ -1847,6 +1870,9 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
                 if let Some(Some(slabs)) = grid.water.slabs.get() {
                     return Some(cached(slabs));
                 }
+            } else if let (Some(Some(mask)),Some(Some(slabs))) =
+                (grid.water.overrides.get(),grid.water.slabs.get()) {
+                return box_cut::replace_slabs(source,cached(mask),cached(slabs));
             }
             for_each_cell_in_grid_aabb(grid,low,high,|cell,voxel|{
                 let a=cell.map(|n|f64::from(n)*CELL_SIZE);
@@ -1859,7 +1885,30 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
                 }
                 edits.len().max(liquid.len())<=4096
             });
-            if edits.len()>4096 {return None;}
+            if edits.len()>4096 {
+                // All edits replace the entire received cell, even when
+                // only part of it contains liquid. Merge the replacement
+                // mask separately so dry solids still displace old water.
+                drop(edits);
+                drop(liquid);
+                let overlaps = |a:&mut Vector,b:&mut Vector|
+                    (0..3).all(|i| a[i]<high[i] && b[i]>low[i]);
+                let mask = grid.water.overrides.get_or_init(|| {
+                    let runs = grid_runs(grid, |_| Some((0.,CELL_SIZE)), |_,_| true)?;
+                    (runs.len()<=512).then(|| runs.into_boxed_slice())
+                });
+                let mask = if let Some(runs) = mask {
+                    cached(runs)
+                } else {
+                    grid_runs(grid, |_| Some((0.,CELL_SIZE)), overlaps)?
+                };
+                let water = if let Some(slabs) = local_slabs(grid) {
+                    cached(&slabs)
+                } else {
+                    local_runs(grid, overlaps)?
+                };
+                return box_cut::replace_slabs(source,mask,water);
+            }
             if liquid.len()>4096 {
                 return local_slabs(grid).map(|slabs| cached(&slabs));
             }

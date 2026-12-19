@@ -2933,6 +2933,32 @@ fn distant_raft_lift_is_independent_of_world_origin() {
 }
 
 #[test]
+fn large_scripted_overrides_keep_unedited_snapshot_water() {
+    let lakes = [("Left",-384),("Right",0)].map(|(name,x)| json!({
+        "id":name,"class_name":"Terrain","name":name,"parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[x,36,-128],
+            "cell_size":[4,4,4],"dimensions":[96,2,64],"occupancy":vec![true;96*2*64],
+            "material":{"$enum":{"type":"Material","value":2048}}}}
+    }));
+    let (lua,ctx,_) = tests::setup_world(lakes.into());
+    let check = |dry:f64| {
+        for ids in [["Left","Right"],["Right","Left"]] {
+            let ids=ids.map(Arc::from);
+            let (_,wet)=physics_water::pool_sample(&ctx,&ids,"probe",1,
+                [0.,40.,0.],&IDENTITY_ROT,[384.,4.,128.],None);
+            assert!((wet.fraction-(768.-dry)/768.).abs()<1e-9,"dry {dry}: {wet:?}");
+            assert!((wet.center[0]+dry/2.).abs()<1e-8);
+        }
+    };
+    check(0.);
+    for material in ["Rock","Air","Rock","Water","Air","Water"] {
+        lua.load(format!("workspace.Right:FillBlock(CFrame.new(240,40,0),Vector3.new(288,8,256),Enum.Material.{material})"))
+            .exec().unwrap();
+        check(if material=="Water" {0.} else {288.});
+    }
+}
+
+#[test]
 fn joined_scripted_pools_track_large_fills_drains_and_refills() {
     let lakes = ["Left","Right"].map(|name| json!({
         "id":name,"class_name":"Terrain","name":name,"parent":"ws","server_owned":true
