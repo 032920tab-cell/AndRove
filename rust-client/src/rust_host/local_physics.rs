@@ -17819,6 +17819,36 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_distinguishes_sloped_wedge_contact_from_penetration() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model", workspace)
+            local p = Instance.new("Part", model)
+            p.Anchored, p.Size = true, v(2,2,2)
+            model.PrimaryPart = p
+            for _,class in {"WedgePart","CornerWedgePart"} do
+                local ramp = Instance.new(class,workspace)
+                ramp.Anchored, ramp.Size = true, v(8,8,8)
+                local sign = if class == "WedgePart" then 1 else -1
+                local function check(x,z,y)
+                    model:MoveTo(v(x,20,z*sign))
+                    assert(math.abs(p.Position.Y-y)<.0001, class.." "..tostring(p.Position).." expected "..y)
+                end
+                ramp.CFrame = CFrame.new(0,20,0)
+                check(2,0,22)
+                check(2,2,24)
+                check(2,-2,20)
+                ramp.CFrame = CFrame.fromMatrix(v(0,20,0),v(0,1,0),v(-1,0,0))
+                check(-1,-1,20)
+                check(-1.001,-1,20)
+                check(-.999,-1,25)
+                ramp:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn model_move_to_horizontal_drum_uses_round_side_and_flat_caps() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"

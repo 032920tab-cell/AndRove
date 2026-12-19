@@ -426,10 +426,83 @@ fn horizontal_drum_heights(drum: &BoxPose, other: &BoxPose, delta: [f64; 3]) -> 
     (span > y).then_some((-span - y, span - y))
 }
 
+// For wedges the top edge (or corner) is offset from the center. Project
+// the base and top separately; a symmetric box radius loses the slope.
+fn ramp_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    type Axis = [f64; 3];
+    let dot = |u: Axis, v: Axis| u[0]*v[0] + u[1]*v[1] + u[2]*v[2];
+    let cross = |u: Axis, v: Axis| [
+        u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0],
+    ];
+    let features = |p: &BoxPose| {
+        let r = p.frame.r;
+        let [x,y,z]: [Axis;3] = std::array::from_fn(|i| [r[i], r[i+3], r[i+6]]);
+        let scaled: [Axis;3] = std::array::from_fn(|i| [x,y,z][i].map(|v| v*p.half[i]));
+        let [dx,dy,dz] = scaled;
+        let mut faces = [x,y,z,[0.;3],[0.;3]];
+        let mut edges = [x,y,z,[0.;3],[0.;3],[0.;3]];
+        let (nf,ne) = match p.shape {
+            3 => {
+                edges[3] = std::array::from_fn(|i| dy[i]+dz[i]);
+                faces[3] = cross(x,edges[3]);
+                (4,4)
+            }
+            4 => {
+                edges[3] = std::array::from_fn(|i| dy[i]+dx[i]);
+                edges[4] = std::array::from_fn(|i| dy[i]-dz[i]);
+                edges[5] = std::array::from_fn(|i| dy[i]+dx[i]-dz[i]);
+                faces[3] = cross(z,edges[3]);
+                faces[4] = cross(x,edges[4]);
+                (5,6)
+            }
+            _ => (3,3),
+        };
+        let shape = p.shape;
+        let project = move |axis: Axis| {
+            let [x,y,z] = scaled.map(|v| dot(v,axis));
+            let base = x.abs()+z.abs();
+            match shape {
+                3 => ((-base-y).min(y+z-x.abs()), (base-y).max(y+z+x.abs())),
+                4 => ((-base-y).min(x+y-z), (base-y).max(x+y-z)),
+                _ => (-base-y.abs(), base+y.abs()),
+            }
+        };
+        (faces,nf,edges,ne,project)
+    };
+    let (fa,na,ea,ma,pa) = features(a);
+    let (fb,nb,eb,mb,pb) = features(b);
+    let delta = a.frame.relative_to(b.frame.p).p;
+    let mut low = f64::NEG_INFINITY;
+    let mut high = f64::INFINITY;
+    let edge_axes = ea[..ma].iter().flat_map(|&u| eb[..mb].iter().map(move |&v| cross(u,v)));
+    for axis in fa[..na].iter().chain(&fb[..nb]).copied().chain(edge_axes) {
+        let len = dot(axis,axis).sqrt();
+        if len < 1e-12 { continue; }
+        let axis = axis.map(|v| v/len);
+        let (amin,amax) = pa(axis);
+        let (bmin,bmax) = pb(axis);
+        let offset = dot(delta,axis);
+        let start = bmin-amax-offset;
+        let end = bmax-amin-offset;
+        if axis[1].abs() < 1e-12 {
+            if start >= -1e-9 || end <= 1e-9 { return None; }
+        } else {
+            let (u,v) = (start/axis[1],end/axis[1]);
+            low = low.max(u.min(v));
+            high = high.min(u.max(v));
+            if high <= low+1e-8 || high <= 0. { return None; }
+        }
+    }
+    Some((low,high))
+}
+
 // Intersect all 15 separating-axis constraints to get the open interval of
 // upward translations that would intersect two oriented part bounds. Touching
 // faces are allowed, so a model on a floor does not move on every call.
 fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    if matches!((a.shape,b.shape), (3 | 4, 1 | 3 | 4) | (1, 3 | 4)) {
+        return ramp_heights(a,b);
+    }
     if matches!((a.shape, b.shape), (1, 2) | (2, 1 | 2)) {
         let upright = |p: &BoxPose| {
             let axis = usize::from(p.shape == 1);
@@ -761,6 +834,60 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     }
     world::pose_events(lua, ctx, changes)?;
     Ok(MultiValue::new())
+}
+
+#[test]
+fn model_move_to_rotated_ramps_stop_at_their_support_vertices() {
+    for i in 0..48 {
+        let part = |shape, t: f64| {
+            let (s, c) = t.sin_cos();
+            let (u, v) = (t * 1.7).sin_cos();
+            BoxPose {
+                mesh: None,
+                shape,
+                frame: Frame { p: [0.;3], r: [c,-s*v,s*u, s,c*v,-c*u, 0.,u,v] },
+                half: [1., 2., 3.],
+            }
+        };
+        let support = |p: &BoxPose, normal: [f64;3]| {
+            let mut best = [0.;3];
+            let mut score = f64::NEG_INFINITY;
+            for j in 0..8 {
+                let [x,y,z] = [0,1,2].map(|k| if j & (1<<k) == 0 { -p.half[k] } else { p.half[k] });
+                if y > 0. && ((p.shape == 3 && z < 0.) || (p.shape == 4 && (z > 0. || x < 0.))) {
+                    continue;
+                }
+                let r = p.frame.r;
+                let q = [0,1,2].map(|k| r[k*3]*x + r[k*3+1]*y + r[k*3+2]*z);
+                let value = -(normal[0]*q[0]+normal[1]*q[1]+normal[2]*q[2]);
+                if value > score {
+                    best = q;
+                    score = value;
+                }
+            }
+            best
+        };
+        for first in [1,3,4] {
+            for second in [3,4] {
+                let mut a = part(first, 0.13*i as f64 + 0.07);
+                let b = part(second, (i as f64-24.)*0.02);
+                // Align the lowest vertex along the slope normal with
+                // the centroid of a sloped face, away from every edge.
+                let r = b.frame.r;
+                let rotate = |[x,y,z]: [f64;3]| [0,1,2].map(|k| r[k*3]*x+r[k*3+1]*y+r[k*3+2]*z);
+                let (normal,q) = if second == 3 {
+                    (rotate([0.,3.,-2.]), [0.;3])
+                } else {
+                    (rotate([0.,3.,2.]), rotate([1./3.,-2./3.,1.]))
+                };
+                let p = support(&a, normal);
+                a.frame.p = std::array::from_fn(|k| q[k]-p[k]);
+                a.frame.p[1] -= 1.;
+                let (_, high) = blocked_heights(&a, &b).unwrap();
+                assert!((high-1.).abs()<1e-8, "{first} {second} {i} {high}");
+            }
+        }
+    }
 }
 
 #[test]
