@@ -748,6 +748,7 @@ impl Sweep {
                     &self.ties,
                     contacts,
                     summaries.as_deref_mut(),
+                    dt,
                     (remaining > 1e-12).then_some((duration - remaining, trace)),
                 ) {
                     for &(x, y, _) in &self.ties {
@@ -770,7 +771,7 @@ impl Sweep {
             // A fixed obstacle can interrupt either flight before the
             // predicted time. Never transfer an impulse across a gap.
             if let Some(hit) = self.member.take() {
-                hit.apply(ctx, a, b, i, j, contacts, summaries.as_deref_mut(), Some((colliders, ignore)));
+                hit.apply(ctx, a, b, i, j, contacts, summaries.as_deref_mut(), dt, Some((colliders, ignore)));
                 self.after_impact(i, a);
                 self.after_impact(j, b);
                 continue;
@@ -783,12 +784,13 @@ impl Sweep {
                 insert_ordered_pair(contacts, &a.root_id, &b.root_id);
             }
             if let Some(frame) = summaries.as_deref_mut() {
-                frame.pair(
+                frame.moving_sweep(
                     &a.root_id,
                     &b.root_id,
                     summaries::Motion::of(a),
                     summaries::Motion::of(b),
                     face,
+                    dt,
                 );
             }
             resolve(ctx, a, b, i, j, face, depth.max(0.), Some((colliders, ignore)));
@@ -1270,6 +1272,7 @@ fn resolve_batch(
     pairs: &[(usize, usize, Option<compound::Impact>)],
     contacts: &mut BTreeSet<(String, String)>,
     mut summaries: Option<&mut summaries::Frame>,
+    flight: f64,
     waypoint: Option<(f64, bool)>,
 ) -> bool {
     let BatchScratch {
@@ -1420,19 +1423,20 @@ fn resolve_batch(
             if trace || b.walk_target { spin::waypoint(b, t); }
         }
         if let Some(member) = member {
-            member.report(a, b, contacts, summaries.as_deref_mut());
+            member.report(a, b, contacts, summaries.as_deref_mut(), flight);
             continue;
         }
         if a.can_touch && b.can_touch {
             insert_ordered_pair(contacts, &a.root_id, &b.root_id);
         }
         if let Some(frame) = summaries.as_deref_mut() {
-            frame.pair(
+            frame.moving_sweep(
                 &a.root_id,
                 &b.root_id,
                 summaries::Motion::of(a),
                 summaries::Motion::of(b),
                 hit.face,
+                flight,
             );
         }
     }

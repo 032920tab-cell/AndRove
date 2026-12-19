@@ -300,6 +300,16 @@ impl Frame {
             }
         }
     }
+    // Only the uninterrupted flight leading into this impact establishes
+    // separation. A whole substep can include other changes of direction.
+    pub(super) fn moving_sweep(&mut self,a:&str,b:&str,ma:Motion,mb:Motion,face:Face,flight:f64) {
+        let before=self.impacts.len();
+        self.pair(a,b,ma,mb,face);
+        if let Some((_,_,approached))=self.impacts.get_mut(before) {
+            let closing=dot3(sub3(mb.linear,ma.linear),face.normal);
+            *approached=closing*flight>TOUCH_MARGIN;
+        }
+    }
     pub(super) fn pair(&mut self, a: &str, b: &str, ma: Motion, mb: Motion, face: Face) {
         self.impact(a,b);
         if self.patches.len() >= MAX_PATCHES || (!self.watched.contains(a) && !self.watched.contains(b)) {

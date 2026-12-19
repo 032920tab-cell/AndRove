@@ -14597,6 +14597,40 @@ mod tests {
     }
 
     #[test]
+    fn repeated_dynamic_impacts_separate_after_wall_rebounds() {
+        for dt in [0.004,1./60.] {
+            let (lua,_ctx,sched)=setup_world(vec![]);
+            lua.globals().set("dt",dt).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local function make(x,name)
+                    local p=Instance.new("Part",workspace)
+                    p.Name=name
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,40,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    p.Anchored=math.abs(x)>1
+                    if not p.Anchored then p.Shape=Enum.PartType.Ball end
+                    return p
+                end
+                make(-3,"L")
+                make(3,"R")
+                local a,b=make(-1,"A"),make(1,"B")
+                a.AssemblyLinearVelocity=Vector3.xAxis*(4/dt)
+                b.AssemblyLinearVelocity=-a.AssemblyLinearVelocity
+                seen=""
+                a.Touched:Connect(function(o) seen..="+"..o.Name end)
+                a.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                workspace:StepPhysics(dt,{a,b})
+                assert(#a:GetTouchingParts()==0 and a.AssemblyLinearVelocity.X<0)
+            "#).exec().unwrap();
+            let poll=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(poll.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+B-B+L-L+B-B","dt={dt}");
+        }
+    }
+
+    #[test]
     fn repeated_wall_impacts_separate_without_trigger_parts() {
         for dt in [0.004,1./60.] {
             let (lua,_ctx,sched)=setup_world(vec![]);

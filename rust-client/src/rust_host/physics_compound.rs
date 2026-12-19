@@ -1044,10 +1044,11 @@ impl Impact {
         j: usize,
         contacts: &mut BTreeSet<(String, String)>,
         frame: Option<&mut summaries::Frame>,
+        flight: f64,
         limits: round::Limits<'_>,
     ) {
         if let Some((face, depth, material)) = self.prepare(ctx, a, b) {
-            self.report(a, b, contacts, frame);
+            self.report(a, b, contacts, frame, flight);
             round::resolve_material(ctx, a, b, i, j, face, depth, material, limits, Some(&self));
         }
     }
@@ -1078,6 +1079,7 @@ impl Impact {
         b: &SimulatedAssembly,
         contacts: &mut BTreeSet<(String, String)>,
         mut frame: Option<&mut summaries::Frame>,
+        flight: f64,
     ) {
         let shift = sub3(b.center(), self.origin);
         for (left, right, mut patch) in self
@@ -1093,12 +1095,13 @@ impl Impact {
                 insert_ordered_pair(contacts, aid, bid);
             }
             if let Some(frame) = frame.as_deref_mut() {
-                frame.pair(
+                frame.moving_sweep(
                     aid,
                     bid,
                     summaries::Motion::of(a),
                     summaries::Motion::of(b),
                     patch,
+                    flight,
                 );
             }
         }
