@@ -17735,6 +17735,32 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_respects_received_terrain_faces_and_openings() {
+        let (lua,_,_)=setup_world(vec![terrain_platforms(1280)]);
+        lua.load(r#"
+            local v=Vector3.new
+            local model=Instance.new("Model",workspace)
+            local p=Instance.new("Part",model)
+            p.Anchored,p.Size=true,v(2,2,2)
+            model.PrimaryPart=p
+            local function place(x,y,expected)
+                model:MoveTo(v(x,y,0))
+                assert((p.Position-v(x,expected,0)).Magnitude<.001,tostring(p.Position).." expected "..expected)
+            end
+            place(-8,20,21)
+            place(8,18,19)
+            place(0,20,20)
+            place(-8,18,18)
+            place(8,19,19)
+            local shelf=Instance.new("Part",workspace)
+            shelf.Anchored,shelf.Size,shelf.Position=true,v(4,1,4),v(-8,21.5,0)
+            place(-8,20,23)
+            workspace.Terrain.CanCollide=false
+            place(8,18,18)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn model_move_to_respects_union_openings_in_either_order() {
         let (lua, _, _) = setup_world(vec![json!({
             "id":"union","class_name":"UnionOperation","name":"Union","parent":"ws",

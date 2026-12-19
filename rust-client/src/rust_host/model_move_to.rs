@@ -497,6 +497,27 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
             continue;
         }
         if terrain {
+            // Received terrain faces are already in world space. Recenter
+            // them once so the same relative sweeps used for mesh parts
+            // preserve holes, slopes and disconnected decks.
+            if let Some(mesh) = FixedGeometry::load(ctx, &candidate) {
+                let (low,high) = mesh.translated_bounds([0.;3]);
+                let center = std::array::from_fn(|i| (low[i]+high[i])*0.5);
+                let mut obstacle = BoxPose {
+                    mesh: None,
+                    shape: 1,
+                    frame: Frame { p:center, ..Frame::identity() },
+                    half: std::array::from_fn(|i| (high[i]-low[i])*0.5),
+                };
+                if span.can_reach(obstacle.footprint()) {
+                    let local = mesh.at_pose(&obstacle.primitive(center.map(|v| -v)));
+                    obstacle.mesh = Some(Box::new(MeshRef {
+                        id: candidate.clone(),
+                        local: std::cell::OnceCell::from(Some(local)),
+                    }));
+                    visit(obstacle)?;
+                }
+            }
             // A lift onto one obstacle may reach another above it. Include
             // the whole column, but only within the model's horizontal span.
             let area = tree[0].bounds;
