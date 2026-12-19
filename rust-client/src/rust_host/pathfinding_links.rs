@@ -408,6 +408,35 @@ fn crowded_transfer_keeps_nearby_stop_across_bin_boundary() {
     }
 }
 
+#[test]
+fn crowded_transfer_skips_nearer_unreachable_island() {
+    let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
+    lua.load(r#"
+        for _,spec in {{-0.75,0.5},{1.25,2}} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(spec[2],2,1),Vector3.new(spec[1],-1,1)
+        end
+    "#).exec().unwrap();
+    let params = AgentParameters::default();
+    let bounds = Bounds { low: [-16.; 3], high: [16.; 3] };
+    let mut nav = NavWorld::build(&ctx, &params, bounds).unwrap();
+    let stop = |x| Stop { pos: [x, 0., 1.], cost: 1., label: String::new() };
+    for x in (0..16).map(|i| -0.75 + i as f64 * 0.01).chain([1.9, 0.3]) {
+        nav.links.push(Link {
+            stops: [stop(x), stop(-0.9)],
+            cost: 1.,
+            label: String::new(),
+            both: false,
+        });
+    }
+    let graph = Graph::build(&nav, &params, [0.; 3], 2., bounds, |_, _| ColumnLayers::default());
+    for (a, b) in [(16, 17), (17, 16)] {
+        let edges = graph.from(key(a, 0));
+        assert!(edges.iter().any(|edge| edge.to == key(b, 0)));
+        assert!(!edges.iter().any(|edge| edge.action == ACTION_WALK && edge.to.gx < 16));
+    }
+}
+
 impl Graph {
     fn connect(&mut self, from: NodeKey, to: NodeKey, position: [f64; 3], cost: f32, action: i32) {
         self.edges.entry(from).or_default().push(Edge {
@@ -484,25 +513,35 @@ impl Graph {
                             {
                                 continue;
                             }
-                            candidates.push((prior, peer));
+                            candidates.push((prior, peer, distance(peer.pos, stop.pos)));
                         }
                     }
                 }
-                // Bin order is unrelated to reachability. Keep the nearest
-                // candidates when crowded, with deterministic ties.
-                if candidates.len() > 16 {
-                    candidates.select_nth_unstable_by(16, |(ka,a),(kb,b)| {
-                        distance(a.pos,stop.pos).total_cmp(&distance(b.pos,stop.pos))
-                            .then_with(|| (ka.gx,ka.gz).cmp(&(kb.gx,kb.gz)))
-                    });
-                    candidates.truncate(16);
-                }
-                for &(prior, peer) in &candidates {
-                    if check_walk_step(nav, params, peer.pos, stop.pos) {
-                        graph.connect(prior, here, stop.pos, stop.cost as f32, ACTION_WALK);
+                // Only reachable peers spend the edge budget. Partition in
+                // batches so a dense, open deck needs no full sort.
+                let mut remaining = 16;
+                let mut pending = candidates.as_mut_slice();
+                while remaining > 0 && !pending.is_empty() {
+                    let count = remaining.min(pending.len());
+                    if count < pending.len() {
+                        pending.select_nth_unstable_by(count, |(ka, _, da), (kb, _, db)| {
+                            da.total_cmp(db).then_with(|| (ka.gx, ka.gz).cmp(&(kb.gx, kb.gz)))
+                        });
                     }
-                    if check_walk_step(nav, params, stop.pos, peer.pos) {
-                        graph.connect(here, prior, peer.pos, peer.cost as f32, ACTION_WALK);
+                    let (batch, rest) = pending.split_at_mut(count);
+                    pending = rest;
+                    for &(prior, peer, _) in batch.iter() {
+                        let inbound = check_walk_step(nav, params, peer.pos, stop.pos);
+                        let outbound = check_walk_step(nav, params, stop.pos, peer.pos);
+                        if inbound {
+                            graph.connect(prior, here, stop.pos, stop.cost as f32, ACTION_WALK);
+                        }
+                        if outbound {
+                            graph.connect(here, prior, peer.pos, peer.cost as f32, ACTION_WALK);
+                        }
+                        if inbound || outbound {
+                            remaining -= 1;
+                        }
                     }
                 }
                 stops.entry(bin).or_default().push((here, stop));
