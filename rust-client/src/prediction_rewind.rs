@@ -744,6 +744,26 @@ impl Rewind {
             *shape = *scene.collider(new);
             true
         });
+        // A unique destination for each old shape isn't enough: two
+        // coincident floors can collapse into one after streaming. Discard
+        // every claim on that slot, including the first, before replay.
+        let remap = &mut remap[..count];
+        if count > 1 {
+            remap.sort_unstable_by_key(|row| row.1);
+            let mut unique = 0;
+            for i in 0..count {
+                let id = remap[i].1;
+                if (i == 0 || remap[i-1].1 != id) && (i+1 == count || remap[i+1].1 != id) {
+                    remap[unique] = remap[i];
+                    unique += 1;
+                }
+            }
+            if unique != count {
+                self.support_shapes.retain(|row|
+                    remap[..unique].binary_search_by_key(&row.0, |pair| pair.1).is_ok());
+                count = unique;
+            }
+        }
         let remap = &mut remap[..count];
         if count > 16 { remap.sort_unstable_by_key(|row| row.0); }
         let update = |contact: &mut super::SupportSample| {
@@ -2214,6 +2234,44 @@ mod tests {
             rewind.rebind_supports(&mut sim);
             assert_eq!(rewind.supports[0].1.is_some(),keep);
             assert_eq!(!rewind.transfers.is_empty(),keep);
+        }
+    }
+
+    #[test]
+    fn support_rebind_rejects_many_to_one_matches_without_losing_neighbors() {
+        use crate::collision_world::CollisionWorld;
+        use rove_client_core::physics::Aabb;
+        use std::sync::Arc;
+        for neighbors in [1, 20] {
+            let floor = |x: f64| Aabb::new([x-2.,-1.,-2.],[x+2.,0.,2.]).unwrap();
+            let mut old = vec![floor(0.),floor(0.),floor(0.)];
+            old.extend((1..=neighbors).map(|i| floor(i as f64 * 8.)));
+            let mut sim = test_simulator([0.,2.,0.]);
+            sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&old)));
+            let mut rewind = Rewind::default();
+            for id in 0..old.len() as u32 {
+                let sample = super::super::SupportSample {
+                    collider:id,
+                    motion:Some(super::super::SurfaceMotion {
+                        linear:[f64::from(id),0.,0.], spin:[0.;3], center:[0.;3],
+                    }),
+                };
+                rewind.support_shapes.push_back((id,*sim.surfaces.collider(id),0));
+                rewind.supports.push_back((id,Some(sample)));
+                rewind.transfers.push_back((id,sample));
+            }
+            for _ in 0..2 {
+                sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&old[2..])));
+                rewind.rebind_supports(&mut sim);
+                assert!(rewind.supports.iter().take(3).all(|row| row.1.is_none()));
+                assert_eq!(rewind.support_shapes.len(),neighbors);
+                assert_eq!(rewind.transfers.len(),neighbors);
+                for (i, &(step, sample)) in rewind.transfers.iter().enumerate() {
+                    assert_eq!(sample.collider, i as u32 + 1);
+                    assert_eq!(sample.motion.unwrap().linear[0], f64::from(step));
+                    assert_eq!(rewind.supports[step as usize].1, Some(sample));
+                }
+            }
         }
     }
 
