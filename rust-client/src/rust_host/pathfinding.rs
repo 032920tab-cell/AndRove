@@ -2762,13 +2762,12 @@ impl NavWorld {
                     || solid.bounds.low[1] >= feet+params.height-0.02 { continue; }
                 let ShapeGeometry::AxisAlignedYBox { center, half, rot_xz:r } = &solid.geom
                     else {
-                        // Only inspect surfaces entirely between probes on at
-                        // least one horizontal axis. The bounding box alone
-                        // overstates the height at the low end of a wedge.
+                        // A long diagonal strip can cross only a tiny part
+                        // of the step even when its bounds cover both probes.
                         let b = solid.bounds;
-                        if ![0,2].into_iter().any(|k| {
+                        if [0,2].into_iter().any(|k| {
                             let radius = delta[k].abs()*0.5;
-                            mid[k]-radius < b.low[k] && b.high[k] < mid[k]+radius
+                            mid[k]+radius < b.low[k] || mid[k]-radius > b.high[k]
                         }) { continue; }
                         let low = feet+params.max_step+1e-5;
                         let high = feet+params.height-0.02;
@@ -2776,19 +2775,29 @@ impl NavWorld {
                         let center = [mid[0],(low+high)*0.5,mid[2]];
                         let step = [delta[0],0.,delta[2]];
                         let band = (high-low)*0.5;
-                        let raised = |pts: &[[f64;3];3]| triangle_support(pts,center,step,band,0.)
-                            .is_some_and(|(a,b)| a < b);
-                        let hit = match &solid.geom {
+                        // Adjacent faces and curved surface cuts belong to
+                        // one obstacle. A seam isn't a separate hidden step.
+                        let (mut lo,mut hi) = (0.5_f64,-0.5_f64);
+                        let mut include = |a:f64,b:f64| {
+                            if a < b {
+                                lo = lo.min(a);
+                                hi = hi.max(b);
+                            }
+                            lo <= -0.5 || hi >= 0.5
+                        };
+                        let mut raised = |pts: &[[f64;3];3]| triangle_support(pts,center,step,band,0.)
+                            .is_some_and(|(a,b)| include(a,b));
+                        match &solid.geom {
                             ShapeGeometry::Polyhedron { .. } =>
-                                solid.geom.poly_crossings(center,step,band,0.,|a,b| a < b),
+                                solid.geom.poly_crossings(center,step,band,0.,include),
                             ShapeGeometry::Curved { .. } =>
-                                solid.geom.curved_crossings(center,step,band,0.,|a,b| a < b),
+                                solid.geom.curved_crossings(center,step,band,0.,include),
                             ShapeGeometry::Triangle { pts, .. } => raised(pts),
                             ShapeGeometry::Hull { mesh,index,floors } => floors
                                 .get_or_init(|| mesh.navigation_hull_faces(*index)).iter().any(raised),
                             _ => false,
                         };
-                        if hit { return true; }
+                        if lo > -0.5 && hi < 0.5 && lo < hi { return true; }
                         continue;
                     };
                 let (mut lo,mut hi) = (-0.5_f64,0.5_f64);

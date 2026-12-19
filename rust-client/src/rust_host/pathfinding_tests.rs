@@ -414,11 +414,18 @@ fn thin_step_above_walk_limit_needs_a_jump_between_samples() -> mlua::Result<()>
         curb.Shape=Enum.PartType.Cylinder
         curb.Size=v(.06,1.4,1.4)
         assert(clear:CheckOcclusionAsync(1)==2,"round curb")
+        local function diagonal()
+            curb.CFrame=CFrame.new(curb.Position)*CFrame.Angles(0,math.pi/6,0)
+        end
+        diagonal()
+        assert(clear:CheckOcclusionAsync(1)==2,"diagonal cylinder")
         curb:Destroy()
         curb=Instance.new("WedgePart",workspace)
         curb.Anchored=true
         set(2.4)
         assert(clear:CheckOcclusionAsync(1)==2,"raised wedge")
+        diagonal()
+        assert(clear:CheckOcclusionAsync(1)==2,"diagonal wedge")
         set(1.4)
         assert(clear:CheckOcclusionAsync(1)==-1,"low side of wedge")
         curb:Destroy()
@@ -429,6 +436,8 @@ fn thin_step_above_walk_limit_needs_a_jump_between_samples() -> mlua::Result<()>
             curb.Anchored,curb.Parent=true,workspace
             set(1.4)
             assert(clear:CheckOcclusionAsync(1)==2,"raised mesh")
+            diagonal()
+            assert(clear:CheckOcclusionAsync(1)==2,"diagonal mesh")
             set(.8)
             assert(clear:CheckOcclusionAsync(1)==-1,"low mesh")
             for _,dir in {-1,1} do
