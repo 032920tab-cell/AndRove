@@ -1270,7 +1270,7 @@ struct SolidMoments {
 #[derive(Default)]
 pub(crate) struct Scene {
     pub water: Option<Arc<crate::save_game::terrain::Liquid>>,
-    pub(crate) pool: Option<(Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::OwnedPool>)>,
+    pub(crate) pools: HashMap<Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::OwnedPool>>,
     pub disjoint_flight: bool,
     // Only populated for the current physical step. Unresolved local
     // bodies still block nearby sweeps at their last authoritative pose.
@@ -1309,7 +1309,7 @@ impl Scene {
     pub fn discard_colliders(&mut self) {
         self.terrain_runs = Vec::new();
         self.terrain_meshes = HashMap::new();
-        self.pool = None;
+        self.pools = HashMap::new();
         self.colliders=Vec::new();
         self.mesh_pieces=HashMap::new();
         self.moving_meshes=HashMap::new();
@@ -1367,17 +1367,16 @@ impl Scene {
     }
 
     pub fn pool_overlaps(&self, lo:[f64;3], hi:[f64;3]) -> bool {
-        self.pool.as_ref().is_some_and(|(_,pool)| pool.overlaps(lo,hi))
+        self.pools.values().any(|pool| pool.overlaps(lo,hi))
     }
 
     fn add_terrain(&mut self,view:&WorldView, n:&ReadOnlyNode) -> Option<()> {
-        use crate::rust_host::geometry::{received_water_shell,terrain_voxels::water::{PoolMesh,OwnedPool}};
+        use crate::rust_host::geometry::{received_water_shell,terrain_voxels::water::PoolMesh};
         if n.property_bool("CanCollide")==Some(false) { return None; }
         let data=n.property("CollisionGeometry")?;
         let root=node_workspace(view,n)?;
         if self.colliders.len()>=65536 {self.overflow=true; return None;}
         if data["kind"]=="voxel_grid" {
-            if self.pool.is_some() {return None;}
             let mut water=Vec::new();
             let mut solids=Vec::new();
             let budget=65536-self.colliders.len();
@@ -1406,7 +1405,9 @@ impl Scene {
                     bounds,supported:true,anchored:true,shape:None,hulls:None});
             }
             if !materials.is_empty() { self.terrain_runs.push((first,materials.into_boxed_slice())); }
-            if let Some(pool)=OwnedPool::grid(water) { self.pool=Some((root,Arc::new(pool))); }
+            if !water.is_empty() {
+                Arc::get_mut(self.pools.entry(root).or_default())?.add_grid(water);
+            }
             return Some(());
         }
         let material=&data["material"];
@@ -1420,8 +1421,10 @@ impl Scene {
         } else {None};
         let mut shell=received_water_shell(&data,pose)?;
         if code==2048 {
-            if self.pool.is_some() {return None;}
-            self.pool=Some((root, Arc::new(OwnedPool::Shell(PoolMesh::from_shell(&shell)?))));
+            let mesh=PoolMesh::from_shell(&shell)?;
+            let pool=Arc::get_mut(self.pools.entry(root).or_default())?;
+            if pool.shell.is_some() {return None;}
+            pool.shell=Some(mesh);
             return Some(());
         }
         // Pad flat axes only for broad-phase culling. The narrow phase
@@ -1855,8 +1858,8 @@ impl Scene {
         let primitive = (shape!=1).then_some(shape);
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
-        let pool=self.pool.as_ref().filter(|(root,_)| !self.disjoint_flight
-            && workspace(view,id).as_ref()==Some(root)).map(|(_,pool)|pool.clone());
+        let pool=if self.disjoint_flight || self.pools.is_empty() { None }
+            else { workspace(view,id).and_then(|root|self.pools.get(&root).cloned()) };
         let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned()
             .or_else(||pool.as_ref().map(|_| {
                 static EMPTY: OnceLock<Arc<crate::save_game::terrain::Liquid>> = OnceLock::new();
