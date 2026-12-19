@@ -20009,6 +20009,39 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_voxel_operations_keep_sleeping_supports_idle() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            t=workspace.Terrain
+            function paint(mat) t:FillBlock(CFrame.new(2,22,2),Vector3.one*4,mat) end
+            paint(Enum.Material.Rock)
+            p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.Position=Vector3.new(2,28,2)
+            p.AssemblyLinearVelocity=-Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),1);
+        let before=state.borrow().runs;
+        let epoch=ctx.borrow().nodes.terrain_epoch();
+        for edit in [
+            "paint(Enum.Material.Rock)",
+            "t:FillBlock(CFrame.new(6,22,2),Vector3.one*4,Enum.Material.Air)",
+            "t:ReplaceMaterial(Region3.new(Vector3.new(0,20,0),Vector3.new(4,24,4)),4,Enum.Material.Sand,Enum.Material.Grass)",
+        ] {
+            lua.load(edit).exec().unwrap();
+            assert_eq!(ctx.borrow().nodes.terrain_epoch(),epoch,"{edit}");
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            assert_eq!(state.borrow().runs,before,"{edit}");
+        }
+        lua.load("t:Clear()").exec().unwrap();
+        assert_ne!(ctx.borrow().nodes.terrain_epoch(),epoch);
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(p.Position.Y<25)").exec().unwrap();
+    }
+
+    #[test]
     fn rejected_terrain_cut_keeps_support_cache_and_sleepers_idle() {
         let (lua,ctx,sched) = setup_world(vec![json!({
             "id":"land","name":"Terrain","class_name":"Terrain","parent":"ws","server_owned":true,

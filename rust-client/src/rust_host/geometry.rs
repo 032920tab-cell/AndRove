@@ -6661,18 +6661,23 @@ pub(crate) mod terrain_voxels {
         }
 
         fn set_cell(&mut self, cell: [i32; 3], voxel: Voxel) -> mlua::Result<()> {
+            // An absent sparse cell can still be solid in the snapshot.
+            // Only skip an empty write when no snapshot cut is needed.
+            let old = self.cells.get(&cell).copied();
+            let empty = voxel.material == MATERIAL_AIR || voxel.occupancy == 0;
+            if old == Some(voxel) || (old.is_none() && self.cuts.is_none() && empty) {
+                return Ok(());
+            }
             let [lo, hi] = self.edited.get_or_insert([cell; 2]);
             for i in 0..3 {
                 lo[i] = lo[i].min(cell[i]);
                 hi[i] = hi[i].max(cell[i]);
             }
             if let Some(cuts) = &mut self.cuts {
-                if self.cells.len() < MAX_TERRAIN_CELLS || self.cells.contains_key(&cell)
-                    || voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
+                if self.cells.len() < MAX_TERRAIN_CELLS || old.is_some() || empty {
                     cuts.record(cell);
                     if let Some(undo) = &mut cuts.undo {
-                        let old = self.cells.get(&cell).copied();
-                        if old.is_some() || (voxel.material != MATERIAL_AIR && voxel.occupancy != 0) {
+                        if old.is_some() || !empty {
                             undo.push((cell, old));
                         }
                     }
@@ -6878,6 +6883,7 @@ pub(crate) mod terrain_voxels {
             }
             let grid = entry.grids.entry(terrain_id.to_owned()).or_default();
             grid.cuts = cuts;
+            let initially_empty = grid.is_empty();
             let res = f(grid);
             let edited = grid.edited.take();
             let mut rollback_error = None;
@@ -6893,6 +6899,7 @@ pub(crate) mod terrain_voxels {
                     rollback_error = Some(error);
                 }
             }
+            let cleared = !initially_empty && grid.is_empty();
             if grid.is_empty() {
                 grid.clear();
                 entry.grids.remove(terrain_id);
@@ -6916,7 +6923,7 @@ pub(crate) mod terrain_voxels {
             // write may already have changed the cells under a body.
             if let Some(bounds) = edited {
                 ctx.borrow_mut().nodes.note_terrain_region(terrain_id, bounds);
-            } else {
+            } else if cleared {
                 ctx.borrow_mut().nodes.note_terrain_edit(terrain_id);
             }
             res.map(Some)
@@ -8401,9 +8408,16 @@ pub(crate) mod terrain_voxels {
         }
         let volume = (0..3).map(|i| (c_max_excl[i] - c_min[i]) as usize).product::<usize>();
         mutate_grid(ctx, id, false, |grid| {
-            grid.edited = Some([c_min, c_max_excl.map(|v| v - 1)]);
-            let replace = |cell, voxel: &mut Voxel, water: &mut water::Counts| {
+            let before = grid.len();
+            let edited = &mut grid.edited;
+            let mut replace = |cell: [i32; 3], voxel: &mut Voxel, water: &mut water::Counts| {
                 let Some(next) = transform(*voxel) else { return true };
+                if next == *voxel { return true; }
+                let [lo, hi] = edited.get_or_insert([cell; 2]);
+                for i in 0..3 {
+                    lo[i] = lo[i].min(cell[i]);
+                    hi[i] = hi[i].max(cell[i]);
+                }
                 water.change(cell, Some(*voxel), (next.occupancy != 0).then_some(next));
                 if next.occupancy == 0 {
                     return false;
@@ -8411,7 +8425,7 @@ pub(crate) mod terrain_voxels {
                 *voxel = next;
                 true
             };
-            if volume <= grid.len() {
+            if volume <= before {
                 for x in c_min[0]..c_max_excl[0] {
                     for y in c_min[1]..c_max_excl[1] {
                         for z in c_min[2]..c_max_excl[2] {
@@ -8426,7 +8440,6 @@ pub(crate) mod terrain_voxels {
                     }
                 }
             } else {
-                let before = grid.len();
                 grid.cells.retain(|cell, v| {
                     (0..3).any(|i| cell[i] < c_min[i] || cell[i] >= c_max_excl[i])
                         || replace(*cell, v, &mut grid.water)
