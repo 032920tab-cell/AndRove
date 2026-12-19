@@ -495,6 +495,11 @@ pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[Mechanic
     for (i,body) in bodies.iter().enumerate() {
         for mover in &body.movers {
             // Sample the solver without applying impulses or updating servo telemetry.
+            if let MoverSpec::Rocket(drive) = mover {
+                if travel.is_empty() { travel.resize(bodies.len(), zero); }
+                drive.sweep_travel(body, dt, &mut travel[i]);
+                continue;
+            }
             if let MoverSpec::BodyPosition(servo) = mover {
                 if servo.powered() {
                     let impulse = servo.project(body, dt, [0.; 3], 1.);

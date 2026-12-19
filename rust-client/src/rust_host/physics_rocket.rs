@@ -37,6 +37,27 @@ pub(super) struct Drive {
 }
 
 impl Drive {
+    fn thrust_change(&self, body: &SimulatedAssembly, source: [f64;3], error: [f64;3], h: f64) -> [f64;3] {
+        let desired = desired_velocity(error, self.p, self.d, self.speed, h);
+        let point_velocity = add3(body.lin_vel, cross3(body.ang_vel, sub3(source, body.center())));
+        align::cap(sub3(desired, point_velocity), self.thrust * h / body.mass)
+    }
+
+    pub(super) fn sweep_travel(&self, body: &SimulatedAssembly, dt: f64, travel: &mut Aabb3) {
+        let source = add3(body.pos, mul_mat_vec(&body.rot, self.offset));
+        let arm = sub3(source, body.center());
+        if self.target.is_some() || arm != [0.;3] {
+            // A moving goal or rotating launch point can redirect the thrust.
+            let speed = self.speed + len3(body.lin_vel) + len3(body.ang_vel) * len3(arm);
+            let radius = [dt * speed.min(self.thrust * dt / body.mass); 3];
+            travel.min = sub3(travel.min, radius);
+            travel.max = add3(travel.max, radius);
+        } else {
+            let change = self.thrust_change(body, source, sub3(self.goal, source), dt);
+            *travel = travel.swept(scale3(change, dt));
+        }
+    }
+
     pub fn read(ctx: &world::WorldRef, id: &str) -> Option<Self> {
         if read_bool(ctx, id, "Active") != Some(true) {
             return None;
@@ -250,11 +271,7 @@ impl Bound {
         let b = &bodies[self.body];
         let [source, goal] = self.points(bodies, d);
         let error = sub3(goal, source);
-        let desired = desired_velocity(error,d.p,d.d,d.speed,h);
-        // Implicit drag keeps high damping from reversing velocity under gravity.
-        let point_velocity = add3(b.lin_vel, cross3(b.ang_vel, sub3(source, b.center())));
-        let change = sub3(desired, point_velocity);
-        let velocity = add3(b.lin_vel, align::cap(change, d.thrust * h / b.mass));
+        let velocity = add3(b.lin_vel, d.thrust_change(b, source, error, h));
         if d.turn > 0. && len3(error) > 1e-9 {
             let rot = mul_mat(&b.rot, &d.rotation);
             let motor = b.legacy_motor(

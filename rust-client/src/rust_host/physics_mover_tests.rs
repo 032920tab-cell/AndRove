@@ -3221,12 +3221,21 @@ fn rail_reversal_sweeps_velocity_driven_crossings() {
         j.LimitsEnabled,j.Restitution=true,1
         j.LowerLimit,j.UpperLimit=-1,1
         q.Size,q.CanCollide=Vector3.one*.25,true
-        for _,mode in {"legacy","vector","line","plane","reference"} do
+        for _,mode in {"legacy","vector","line","plane","reference","rocket","homing"} do
             local target,att=body(0)
             target.Size,target.CanCollide=Vector3.one*.25,true
             target.Position=v(1,51.2,0)
-            local drive=Instance.new(if mode=="legacy" then "BodyVelocity" else "LinearVelocity",target)
-            if mode=="legacy" then
+            local rocket=mode=="rocket" or mode=="homing"
+            local drive=Instance.new(if rocket then "RocketPropulsion" elseif mode=="legacy" then "BodyVelocity" else "LinearVelocity",target)
+            if rocket then
+                drive.CartoonFactor,drive.ThrustD=0,0
+                drive.MaxSpeed,drive.MaxThrust=120,1e6
+                drive.TargetOffset=v(1,-50,0)
+                if mode=="homing" then
+                    drive.Target=p
+                end
+                drive:Fire()
+            elseif mode=="legacy" then
                 drive.MaxForce=v(0,1e6,0)
                 drive.P=1e6
                 drive.Velocity=v(0,-120,0)
@@ -3258,6 +3267,7 @@ fn rail_reversal_sweeps_velocity_driven_crossings() {
             -- A later crossing at x=1.5 is beyond the stop. An
             -- unconstrained outward sweep would hit it at 1/80 s.
             target.CFrame=p.CFrame+v(1.5,1.5,0)
+            if rocket then drive.TargetOffset=v(1.5,-50,0) end
             target.AssemblyLinearVelocity=Vector3.zero
             target.AssemblyAngularVelocity=Vector3.zero
             q.CFrame=p.CFrame
