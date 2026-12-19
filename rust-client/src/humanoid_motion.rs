@@ -615,22 +615,24 @@ impl Motion {
         let mut acceleration = [0., if input.no_gravity { 0. } else { -params.gravity }, 0.];
         let mut v = self.velocity;
         let mut independent_lift = false;
+        let mut rising_cap = None;
         if let Some(target) = input.mover_velocity {
             let driven = input.mover_axes.apply(v, target);
             let free = input.mover_axes.apply(acceleration, [0.; 3]);
             if let Some(limit) = input.mover_max_accel {
                 limit.drive(&mut v, &mut acceleration, driven, free, dt);
                 // The equivalent full-step ramp preserves displacement but
-                // shifts the turning point. A reversing independent lift already
-                // has a separate coast phase below, so retain its true ramp.
+                // shifts impact times. Retain the actual acceleration until
+                // the lift reaches its target, then coast for the rest.
                 if let Some(cap) = limit.vertical_ramp_cap(input.mover_axes, dt)
-                    .filter(|_| self.velocity[1] < 0. && target[1] > 0.)
+                    .filter(|_| target[1] > self.velocity[1].max(0.) && target[1] <= AXIS_SPEED_LIMIT)
                 {
                     let rate = cap + if input.no_gravity { 0. } else { -params.gravity };
                     independent_lift = rate > 0.;
                     if rate * dt > target[1] - self.velocity[1] {
                         v[1] = self.velocity[1];
                         acceleration[1] = rate;
+                        if v[1] >= 0. { rising_cap = Some(target[1]); }
                     }
                 }
             } else {
@@ -886,6 +888,11 @@ impl Motion {
         // A hover or downward target must not rebound from braking alone.
         let interrupted = floor.is_some() && gravity < 0. && v[1] < 0.
             && input.mover_velocity.is_none_or(|target| (vertical_line || independent_lift) && target[1] > 0.);
+        let lift_initial = if let Some(cap) = rising_cap {
+            end_vy = cap;
+            lift_start = Some((0., self.position, v[1], cap));
+            v[1]
+        } else { 0. };
         if (reversing || interrupted) && dt > 0. {
             let (fraction, position, impact_speed) = if let Some(surface) = floor.take() {
                 let contact = surface.touchdown(self.position, dims, v, end_vy, dt);
@@ -1143,11 +1150,11 @@ impl Motion {
                 // Losing downward speed at contact can let the lift hit
                 // its target early. Sweep acceleration and coast separately.
                 let remaining = dt * (1. - at);
-                let ramp = (speed / -gravity).min(remaining);
+                let ramp = ((speed - lift_initial) / -gravity).min(remaining);
                 let share = if remaining > 0. { ramp / remaining } else { 1. };
-                let bend = 0.5 * speed * ramp;
+                let ramp_rise = 0.5 * (lift_initial + speed) * ramp;
                 let split = at + (1. - at) * share;
-                p[1] = low[1] + bend + speed * (remaining - ramp);
+                p[1] = low[1] + ramp_rise + speed * (remaining - ramp);
                 // A wall on the way down can keep the entire rise under
                 // a different roof. Follow each slide up to the next wall.
                 let mut path = incoming.map(|s| s.clamp(-speed_limit, speed_limit));
@@ -1160,7 +1167,7 @@ impl Motion {
                 let mut roof = None;
                 for (until, height, accel, rising) in [
                     (at, low[1], -gravity, false),
-                    (split, low[1] + bend, -gravity, true),
+                    (split, low[1] + ramp_rise, -gravity, true),
                     (1., p[1], 0., true),
                 ] {
                     if until <= time { continue; }
@@ -1257,7 +1264,7 @@ impl Motion {
             let descent = if let Some((fraction, hit)) = impact {
                 let mut velocity = roof_velocity;
                 if let Some((at, _, _, speed)) = lift_start {
-                    velocity[1] = (-gravity * dt * (fraction - at)).min(speed);
+                    velocity[1] = (lift_initial - gravity * dt * (fraction - at)).min(speed);
                     lift_ceiling = Some((fraction, hit.position[1] - offset));
                 } else if let Some(initial) = airborne_vy {
                     velocity[1] = initial + (v[1] - initial) * fraction;
@@ -1397,9 +1404,9 @@ impl Motion {
                         (height, 0.)
                     } else {
                         let elapsed = dt * (fraction - at);
-                        let ramp = elapsed.min(cap / -gravity);
-                        let speed = -gravity * ramp;
-                        (low[1] + speed * (elapsed - 0.5 * ramp), speed)
+                        let ramp = elapsed.min((cap - lift_initial) / -gravity);
+                        let speed = lift_initial - gravity * ramp;
+                        (low[1] + speed * elapsed - 0.5 * (speed - lift_initial) * ramp, speed)
                     };
                     (height - c.position[1], speed)
                 } else {
@@ -1448,8 +1455,9 @@ impl Motion {
                 // bounding chord error just as for a rotating platform.
                 let mut blocked = false;
                 let roof = lift_ceiling.map_or(1., |(t, _)| t);
-                let ramp = (at + cap / (-gravity * dt)).min(roof);
-                let ramp_height = low[1] - 0.5 * gravity * (dt * (ramp - at)).powi(2);
+                let ramp = (at + (cap - lift_initial) / (-gravity * dt)).min(roof);
+                let seconds = dt * (ramp - at);
+                let ramp_height = low[1] + seconds * (lift_initial - 0.5 * gravity * seconds);
                 for (until, height, accel) in [
                     (at, low[1], -gravity), (ramp, ramp_height, -gravity),
                     (roof, p[1], 0.), (1., p[1], 0.),
@@ -3433,6 +3441,32 @@ mod tests {
             assert!((hit.fraction - fraction).abs() < 1e-6);
             assert!((hit.position[1] - 13.75).abs() < 1e-6);
             assert!((hit.velocity[1] - (200. - 400. * fraction)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn rising_lift_reports_ceiling_time_during_acceleration_and_coast() {
+        for initial in [0., 4.] {
+            for time in [0.001, 0.004] {
+                let ramp = f64::min(time, (10. - initial) / 4000.);
+                let speed = initial + 4000. * ramp;
+                let rise = (initial + speed) * 0.5 * ramp + speed * (time - ramp);
+                let roof = block([0., 5.1 + rise, 0.], [4., 0.2, 4.]);
+                let mut m = Motion::new([0., 3., 0.], [0., initial, 0.], initial == 0.);
+                let mut cmd = input([0.; 3]);
+                cmd.mover_velocity = Some([0., 10., 0.]);
+                cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 4000.));
+                let mut first = None;
+                m.step_with_contacts(&floor_world(vec![roof]), &r15(), &params(), &cmd, DT,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |id, hit| {
+                        if id == 1 && first.is_none() { first = hit; }
+                    });
+                let hit = first.expect("lift reached roof");
+                assert!((hit.fraction * DT - time).abs() < 1e-8, "{initial}: {}", hit.fraction * DT);
+                assert!((hit.velocity[1] - speed).abs() < 1e-6);
+                assert!((m.position[1] - 3. - rise).abs() < 2e-6);
+            }
         }
     }
 
