@@ -50,6 +50,47 @@ pub(super) fn setup() -> (Lua, WorldRef, Rc<RefCell<Scheduler>>) {
 }
 
 #[test]
+fn deep_model_modifiers_follow_reparenting_and_nearest_override() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=v(60,1,20)
+        floor.Position=v(0,-.5,0)
+        local doors=Instance.new("Model",workspace)
+        local pass=Instance.new("PathfindingModifier",doors)
+        pass.PassThrough=true
+        local group=Instance.new("Model",doors)
+        local parent=group
+        for i=1,48 do parent=Instance.new("Folder",parent) end
+        local walls={}
+        for _,x in {-4,4} do
+            local wall=Instance.new("Part",parent)
+            wall.Anchored=true
+            wall.Size=v(1,15,60)
+            wall.Position=v(x,7,0)
+            table.insert(walls,wall)
+        end
+        local path=game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+        path:ComputeAsync(v(-20,2,0),v(20,2,0))
+        assert(path.Status==Enum.PathStatus.Success,"deep pass-through")
+        assert(path:CheckOcclusionAsync(1)==-1)
+        local override=Instance.new("PathfindingModifier",group)
+        assert(path:CheckOcclusionAsync(1)>0,"nearer solid group")
+        override:Destroy()
+        local solid=Instance.new("PathfindingModifier",walls[2])
+        assert(path:CheckOcclusionAsync(1)>0,"part override")
+        solid:Destroy()
+        assert(path:CheckOcclusionAsync(1)==-1,"restored group")
+        group.Parent=workspace
+        assert(path:CheckOcclusionAsync(1)>0,"moved outside")
+        group.Parent=doors
+        assert(path:CheckOcclusionAsync(1)==-1,"moved inside")
+    "#).exec()
+}
+
+#[test]
 fn enclosed_mesh_volume_blocks_routes_and_modifier_costs() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"

@@ -2553,6 +2553,10 @@ impl NavWorld {
         // So an agent's own character never blocks its path.
         let character_roots = character_roots(&world, &workspace_id);
         let mut character_memo: HashMap<String, bool> = HashMap::new();
+        // Share nearest-ancestor lookups across sibling obstacles, including
+        // misses. Keep this cache local so reparenting takes effect next scan.
+        let mut inherited = HashMap::new();
+        let mut ancestors = Vec::new();
 
         let rows = super::geometry::RayCache::navigation_rows(&world);
         let mut mesh_work = 0;
@@ -2595,23 +2599,26 @@ impl NavWorld {
                 continue;
             }
 
-            let modifier = part_modifiers.get(id).cloned().or_else(|| {
+            let modifier = part_modifiers.get(id).or_else(|| {
                 if model_modifiers.is_empty() {
                     return None;
                 }
-                let mut cur = world.nodes.live_parent(id);
-                let mut depth = 0;
-                while let Some(pid) = cur {
-                    if let Some(m) = model_modifiers.get(&pid) {
-                        return Some(m.clone());
+                // in_workspace_root already validated this chain.
+                let mut cur = world.nodes.live_parent_str(id);
+                let found = loop {
+                    let Some(pid) = cur else { break None };
+                    if pid == workspace_id { break None; }
+                    if let Some(m) = model_modifiers.get(pid.as_ref()) {
+                        break Some(m);
                     }
-                    depth += 1;
-                    if depth > 32 || pid == workspace_id {
-                        break;
+                    if let Some(&cached) = inherited.get(pid.as_ref()) {
+                        break cached;
                     }
-                    cur = world.nodes.live_parent(&pid);
-                }
-                None
+                    cur = world.nodes.live_parent_str(&pid);
+                    ancestors.push(pid);
+                };
+                inherited.extend(ancestors.drain(..).map(|parent| (parent, found)));
+                found
             });
 
             let can_collide = read_prop_non_materializing(&world, id, cls, "CanCollide")
