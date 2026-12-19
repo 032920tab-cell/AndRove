@@ -6627,7 +6627,7 @@ pub(crate) mod terrain_voxels {
 
     #[derive(Default)]
     pub(crate) struct TerrainGrid {
-        edited: Option<[[i32; 3]; 2]>,
+        edited: EditPatches,
         cells: HashMap<[i32; 3], Voxel>,
         cuts: Option<snapshot::Cuts>,
         water: water::Counts,
@@ -6668,22 +6668,19 @@ pub(crate) mod terrain_voxels {
             if old == Some(voxel) || (old.is_none() && self.cuts.is_none() && empty) {
                 return Ok(());
             }
-            let [lo, hi] = self.edited.get_or_insert([cell; 2]);
-            for i in 0..3 {
-                lo[i] = lo[i].min(cell[i]);
-                hi[i] = hi[i].max(cell[i]);
+            if !empty && old.is_none() && self.cells.len() >= MAX_TERRAIN_CELLS {
+                return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
             }
+            self.edited.add(cell);
             if let Some(cuts) = &mut self.cuts {
-                if self.cells.len() < MAX_TERRAIN_CELLS || old.is_some() || empty {
-                    cuts.record(cell);
-                    if let Some(undo) = &mut cuts.undo {
-                        if old.is_some() || !empty {
-                            undo.push((cell, old));
-                        }
+                cuts.record(cell);
+                if let Some(undo) = &mut cuts.undo {
+                    if old.is_some() || !empty {
+                        undo.push((cell, old));
                     }
                 }
             }
-            if voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
+            if empty {
                 if let Some(old) = self.cells.remove(&cell) {
                     self.water.change(cell, Some(old), None);
                     if self.cells.is_empty() {
@@ -6703,9 +6700,6 @@ pub(crate) mod terrain_voxels {
                 self.water.change(cell, Some(*existing), Some(voxel));
                 *existing = voxel;
                 return Ok(());
-            }
-            if self.cells.len() >= MAX_TERRAIN_CELLS {
-                return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
             }
             self.water.change(cell, None, Some(voxel));
             self.cells.insert(cell, voxel);
@@ -6885,7 +6879,8 @@ pub(crate) mod terrain_voxels {
             grid.cuts = cuts;
             let initially_empty = grid.is_empty();
             let res = f(grid);
-            let mut edited = grid.edited.take();
+            let patches = std::mem::take(&mut grid.edited);
+            let mut edited = patches.boxes[..patches.len].first().copied();
             let had_cell_edits = edited.is_some();
             let mut rollback_error = None;
             if let Some(mut cuts) = grid.cuts.take() {
@@ -6896,7 +6891,7 @@ pub(crate) mod terrain_voxels {
                     for (cell, old) in undo.unwrap_or_default().into_iter().rev() {
                         grid.set_cell(cell, old.unwrap_or_else(|| Voxel::new(MATERIAL_AIR, 0)))?;
                     }
-                    grid.edited = None;
+                    grid.edited.len = 0;
                     rollback_error = Some(error);
                 }
             }
@@ -6927,6 +6922,7 @@ pub(crate) mod terrain_voxels {
             } else if cleared && !had_cell_edits {
                 ctx.borrow_mut().nodes.note_terrain_edit(terrain_id);
             }
+            patches.publish(ctx, terrain_id);
             res.map(Some)
         })
     }
@@ -8367,7 +8363,7 @@ pub(crate) mod terrain_voxels {
         Ok(MultiValue::new())
     }
 
-    // Track a few disconnected material patches without allocating per cell.
+    // Track disconnected voxel edits without allocating per cell.
     // At capacity widen an existing box: extra wakes are safe, lost edits aren't.
     #[derive(Default)]
     struct EditPatches {
@@ -8443,13 +8439,12 @@ pub(crate) mod terrain_voxels {
             cuts.replace(ctx, id, c_min, c_max_excl, matches, target)?;
         }
         let volume = (0..3).map(|i| (c_max_excl[i] - c_min[i]) as usize).product::<usize>();
-        let mut patches = EditPatches::default();
         mutate_grid(ctx, id, false, |grid| {
             let before = grid.len();
             let mut replace = |cell: [i32; 3], voxel: &mut Voxel, water: &mut water::Counts| {
                 let Some(next) = transform(*voxel) else { return true };
                 if next == *voxel { return true; }
-                patches.add(cell);
+                grid.edited.add(cell);
                 water.change(cell, Some(*voxel), (next.occupancy != 0).then_some(next));
                 if next.occupancy == 0 {
                     return false;
@@ -8478,10 +8473,8 @@ pub(crate) mod terrain_voxels {
                 });
                 grid.bounds_dirty |= grid.len() != before;
             }
-            if patches.len > 0 { grid.edited = Some(patches.boxes[0]); }
             Ok(())
         })?;
-        patches.publish(ctx, id);
         Ok(MultiValue::new())
     }
 

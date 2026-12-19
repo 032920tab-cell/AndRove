@@ -20129,6 +20129,15 @@ mod tests {
 
     #[test]
     fn disconnected_material_edits_leave_middle_support_asleep() {
+        check_disconnected_edits(false);
+    }
+
+    #[test]
+    fn disconnected_voxel_writes_leave_middle_support_asleep() {
+        check_disconnected_edits(true);
+    }
+
+    fn check_disconnected_edits(bulk: bool) {
         for snapshot in [false,true] {
             let nodes = if snapshot {
                 let mut mats=vec![896;21];
@@ -20143,6 +20152,7 @@ mod tests {
             } else { Vec::new() };
             let (lua,ctx,sched) = setup_world(nodes);
             lua.globals().set("snapshot",snapshot).unwrap();
+            lua.globals().set("bulk",bulk).unwrap();
             lua.load(r#"
                 t=workspace.Terrain
                 function box(x,m)
@@ -20159,8 +20169,17 @@ mod tests {
             let state=ensure_state(&lua);
             assert_eq!(state.borrow().sleeping.len(),3);
             lua.load(r#"
-                t:ReplaceMaterial(Region3.new(Vector3.new(0,20,0),Vector3.new(84,24,4)),
-                    4,Enum.Material.Rock,Enum.Material.Air)
+                local r=Region3.new(Vector3.new(0,20,0),Vector3.new(84,24,4))
+                if bulk then
+                    local m,o=t:ReadVoxels(r,4)
+                    for _,i in ipairs({1,21}) do
+                        m[i][1][1]=Enum.Material.Air
+                        o[i][1][1]=0
+                    end
+                    t:WriteVoxels(r,4,m,o)
+                else
+                    t:ReplaceMaterial(r,4,Enum.Material.Rock,Enum.Material.Air)
+                end
                 workspace:StepPhysics(1/60,{})
             "#).exec().unwrap();
             assert_eq!(state.borrow().sleeping.len(),1,"snapshot={snapshot}");
