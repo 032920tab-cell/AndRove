@@ -368,6 +368,75 @@ impl PoolMesh {
         }).flatten()
     }
 
+    pub(crate) fn overlaps(&self, lo:Vector, hi:Vector) -> bool {
+        (0..3).all(|i|lo[i]<self.high[i] && hi[i]>self.low[i])
+    }
+
+    pub(crate) fn owned(&self, grid:&crate::save_game::terrain::Liquid, shape:u8,
+        center:Vector, rotation:&[f64;9], size:Vector, mesh:Option<&FixedGeometry>,
+        omega:Option<Vector>) -> Option<Immersion> {
+        let half=crate::rust_host::geometry::collision_half(scale3(size,0.5),shape.into());
+        let axes=axes_rot(rotation);
+        let ext=match shape {
+            0=>half,
+            2=>std::array::from_fn(|i| half[0]*axes[0][i].abs()
+                +half[1]*axes[0][(i+1)%3].hypot(axes[0][(i+2)%3])),
+            _=>std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum()),
+        };
+        let (lo,hi)=(sub3(center,ext),add3(center,ext));
+        if !self.overlaps(lo,hi) { return None; }
+        let mut cuts=Columns::default();
+        let mut streamed=false;
+        if grid.may_overlap(lo,hi) {
+            let (first,last)=aabb_cell_bounds(lo,hi)?;
+            if !grid.visit(first,last,512,|a,b,h| {
+                let (lower,upper)=slab(a,b,h);
+                let start=std::array::from_fn(|i|lo[i].max(lower[i]));
+                let end=std::array::from_fn(|i|hi[i].min(upper[i]));
+                if (0..3).any(|i|start[i]>=end[i]) {return;}
+                streamed=true;
+                // Add only the dry portion of each disjoint streamed slab.
+                let shared=self.columns::<true>(start,end);
+                let span=sub3(end,start);
+                let volume=span.into_iter().product::<f64>();
+                let extra=volume-shared.volume;
+                cuts.volume+=extra;
+                cuts.moment=add3(cuts.moment,add3(scale3(sub3(start,lo),extra),
+                    sub3(scale3(span,volume*0.5),shared.moment)));
+                if end[1]<hi[1] && start[1]==lo[1] { cuts.area+=span[0]*span[2]; }
+                if start[1]==lo[1] { cuts.area-=shared.area; }
+            }) {return None;}
+        }
+        if !streamed {
+            if let Some((normal,height))=self.single_plane(center,lo,hi) {
+                if let Some(faces)=mesh.and_then(|m|m.water_faces()).filter(|f|f.len()<=16384) {
+                    let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+                    return box_cut::mesh_plane(center,faces.iter().map(|t|t.map(rotate)),normal,height,hi[1],omega);
+                }
+                return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
+                    shape,rotation,half,center,normal,height,omega));
+            }
+        }
+        // Multiple intersecting boundaries use the same box integral as
+        // local shell sampling. Fully immersed primitives retain their
+        // own center of mass and inertia, including tilted wedges.
+        let base=self.columns::<true>(lo,hi);
+        if base.volume<=0. {return None;}
+        let total=8.*ext.into_iter().product::<f64>();
+        let volume=base.volume+cuts.volume;
+        let fraction=(volume/total).min(1.);
+        if fraction>=1.-1e-12 {
+            return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
+                shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega));
+        }
+        Some(Immersion {
+            fraction,
+            center:add3(lo,scale3(add3(base.moment,cuts.moment),volume.recip())),
+            gradient:(base.area+cuts.area).max(0.)/total,
+            ..Default::default()
+        })
+    }
+
     // Only visit streamed layers inside both the swimmer and this shell.
     // Return physical volume so the caller can normalize all pools once.
     pub(crate) fn streamed_overlap(&self, grid: &crate::save_game::terrain::Liquid,

@@ -16,6 +16,7 @@ pub(crate) struct Belt {
 pub(crate) struct Loads {
     pub rockets: Vec<crate::rust_host::frame_phases::local_physics::OwnedRocket>,
     pub water: Option<std::sync::Arc<crate::save_game::terrain::Liquid>>,
+    pub pool: Option<std::sync::Arc<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>>,
     pub mesh_volume: Option<f64>,
     pub air: Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)>,
     /// Upward support patches (area, friction, surface velocity) for stacks.
@@ -83,8 +84,10 @@ impl Loads {
         use crate::rust_host::geometry::{part_mass_properties,terrain_voxels::water};
         let shape=self.primitive.unwrap_or(1);
         let omega=(p.angular!=[0.;3]).then_some(p.angular);
-        let wet=self.moving_mesh.as_ref()
-            .and_then(|mesh|water::received_mesh(grid,mesh,p.position,&p.rotation,size,omega))
+        let wet=self.pool.as_ref().and_then(|pool|pool.owned(grid,shape as u8,p.position,
+            &p.rotation,size,self.moving_mesh.as_deref(),omega))
+            .or_else(||self.moving_mesh.as_ref()
+            .and_then(|mesh|water::received_mesh(grid,mesh,p.position,&p.rotation,size,omega)))
             .unwrap_or_else(||water::received_with_budget(grid,shape as u8,p.position,&p.rotation,size,16384,omega));
         if wet.fraction<=0. || self.mass<=0. {return false;}
         let volume=self.mesh_volume.unwrap_or_else(||part_mass_properties::primitive_volume(size,shape));

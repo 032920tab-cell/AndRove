@@ -1270,6 +1270,7 @@ struct SolidMoments {
 #[derive(Default)]
 pub(crate) struct Scene {
     pub water: Option<Arc<crate::save_game::terrain::Liquid>>,
+    pub(crate) pool: Option<(Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>)>,
     pub disjoint_flight: bool,
     // Only populated for the current physical step. Unresolved local
     // bodies still block nearby sweeps at their last authoritative pose.
@@ -1303,6 +1304,7 @@ impl TouchFilter {
 
 impl Scene {
     pub fn discard_colliders(&mut self) {
+        self.pool = None;
         self.colliders=Vec::new();
         self.mesh_pieces=HashMap::new();
         self.moving_meshes=HashMap::new();
@@ -1359,12 +1361,40 @@ impl Scene {
         }
     }
 
+    pub fn pool_overlaps(&self, lo:[f64;3], hi:[f64;3]) -> bool {
+        self.pool.as_ref().is_some_and(|(_,pool)| pool.overlaps(lo,hi))
+    }
+
+    fn water_shell(view:&WorldView, n:&ReadOnlyNode)
+        -> Option<(Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>)> {
+        use crate::rust_host::geometry::{received_water_shell,terrain_voxels::water::PoolMesh};
+        if n.property_bool("CanCollide")==Some(false) { return None; }
+        let data=n.property("CollisionGeometry")?;
+        let material=&data["material"];
+        if data["kind"]!="triangle_mesh"
+            || material.as_u64().or_else(||material["$enum"]["value"].as_u64())!=Some(2048) {
+            return None;
+        }
+        let root=node_workspace(view,n)?;
+        let pose=if data["local_scaled"]==true {
+            let (pos,rot)=crate::character_contacts::received_frame(view,n.id())?;
+            Some((pos,rot,size_node(view,n)?))
+        } else {None};
+        let shell=received_water_shell(&data,pose)?;
+        Some((root, Arc::new(PoolMesh::from_shell(&shell)?)))
+    }
+
     pub fn build(view: &WorldView, parents: &HashMap<String, String>) -> Self {
         let mut out = Self::default();
         let mut listeners = HashSet::new();
         let mut roots = Vec::new();
+        let mut pool_id = None;
         view.for_each_node(|n| {
             match n.class_name() {
+                "Terrain" if out.pool.is_none() => {
+                    out.pool = Self::water_shell(view,&n);
+                    if out.pool.is_some() { pool_id = Some(n.shared_id()); }
+                }
                 "MaterialService" if out.material_service.is_none() => out.material_service = Some(n.shared_id()),
                 "MaterialVariant" if out.variants.len() <= 4096 => out.variants.push(n.shared_id()),
                 _ => {}
@@ -1441,6 +1471,8 @@ impl Scene {
             return out;
         }
         view.for_each_node(|n| {
+            // Water is a force field, never a solid terrain extent.
+            if pool_id.as_deref()==Some(n.id()) {return;}
             if !isa(n.class_name(), "BasePart", parents) {
                 return;
             }
@@ -1762,7 +1794,13 @@ impl Scene {
         let primitive = (shape!=1).then_some(shape);
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
-        let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned();
+        let pool=self.pool.as_ref().filter(|(root,_)| !self.disjoint_flight
+            && workspace(view,id).as_ref()==Some(root)).map(|(_,pool)|pool.clone());
+        let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned()
+            .or_else(||pool.as_ref().map(|_| {
+                static EMPTY: OnceLock<Arc<crate::save_game::terrain::Liquid>> = OnceLock::new();
+                EMPTY.get_or_init(Default::default).clone()
+            }));
         let offset=self.moving_offset(view,id,size);
         let mesh_tensor = view.class_name(id).filter(|class| mesh_class(class)).and_then(|_| {
             crate::rust_host::geometry::part_mass_properties::received_mesh_covariance(
@@ -2061,7 +2099,7 @@ impl Scene {
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), hulls:Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             moving_mesh,mesh_tensor:mesh_tensor.map(Box::new),mesh_volume:water.as_ref().and_then(|_|self.displacement_volume(view,id,size)),
-            water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions, rockets })
+            water, pool, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions, rockets })
     }
 
     fn read_rocket(view: &WorldView, force: &str, body: &str, coupled: &[Reaction])

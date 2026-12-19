@@ -39,7 +39,8 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     if loads.water.is_some() && geometry.is_empty() && loads.peers.is_empty()
         && loads.air.is_none() && !scene.forces.contains_key(id) {
         let radius=sweep_radius(size,loads.primitive.unwrap_or(1));
-        if loads.water.as_ref().is_some_and(|w|!w.may_overlap(low.map(|v|v-radius),high.map(|v|v+radius))) {
+        let (lo,hi)=(low.map(|v|v-radius),high.map(|v|v+radius));
+        if loads.water.as_ref().is_some_and(|w|!w.may_overlap(lo,hi)) && !scene.pool_overlaps(lo,hi) {
             loads.water=None;
         }
     }
@@ -303,6 +304,7 @@ impl Simulation {
         if let Some(grid)=Arc::get_mut(water) { grid.receive(packet); }
     }
     fn refresh_scene(&mut self, view: &WorldView, parents: &HashMap<String, String>) {
+        if self.pose_changes.iter().any(|id|view.class_name(id)==Some("Terrain")) { self.dirty=true; }
         if self.dirty {
             let water=self.scene.water.take();
             self.scene = Scene::build(view, parents);
@@ -361,7 +363,7 @@ impl Simulation {
                             }
                         }
                         "Parent" | "Attachment0" | "Attachment1" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
-                        | "Shape" | "shape" | "CollisionFidelity" | "PhysicalConfigData"
+                        | "Shape" | "shape" | "CollisionFidelity" | "PhysicalConfigData" | "CollisionGeometry"
                         | "CollisionGroup" | "CollisionGroupId"
                         | "CollisionGroupReplicate" | "CollisionGroupData" | "CollisionGroups" => self.dirty = true,
                         "Enabled" | "Part0" | "Part1"
@@ -1310,6 +1312,44 @@ mod scene_cache_tests {
                 for (p,y) in out.parts.iter().zip([3.,5.]) {
                     assert!((p.position[1]-y).abs()<1e-7 && p.linear[1].abs()<1e-7,"{wind} {joint} {p:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_water_combines_sloping_snapshot_and_streamed_tiles() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        for (streamed,fraction) in [(false,0.5),(true,0.875)] {
+            // The shell fills y <= x+4; the tile adds the dry portion of x < 0.
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"1:2","class_name":"Terrain","parent":"ws","properties":{
+                    "CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+                        "vertices":[[-4,0,0],[4,0,0],[4,8,0],[-4,0,8],[4,0,8],[4,8,8]],
+                        "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8.*fraction,"NetworkOwnerV3":9}}
+            ]));
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            if streamed { owner.receive_water(&water_packet(&[1,255,0,0,0,129,7,0])); }
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,4,4],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let out=owner.advance(&view,&parents,9,true,1./240.);
+            let p=&out.parts[0];
+            assert!(p.linear[1].abs()<1e-6,"streamed={streamed} {p:?}");
+            assert!(if streamed {p.angular[2]<0.} else {p.angular[2]>0.},"{p:?}");
+            let (_,pool)=owner.simulation.scene.pool.as_ref().unwrap();
+            for shape in [3,4] {
+                let pos=[2.,2.,4.];
+                let wet=pool.owned(&Default::default(),shape,pos,&[1.,0.,0.,0.,1.,0.,0.,0.,1.],
+                    [2.;3],None,Some([1.;3])).unwrap();
+                assert_eq!(wet.fraction,1.);
+                assert!(wet.spin_load.is_some());
+                let offset=crate::rust_host::frame_phases::local_physics::primitive_center([2.;3],shape.into());
+                for i in 0..3 {assert!((wet.center[i]-pos[i]-offset[i]).abs()<1e-10);}
             }
         }
     }

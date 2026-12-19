@@ -448,41 +448,48 @@ impl MeshProbe {
     // then has zero tetrahedral volume, and its area is the negative
     // projected area of the remaining oriented surface.
     pub(super) fn plane(&self, normal: V, height: f64, top: f64, omega: Option<V>) -> Option<Immersion> {
-        let origin = scale3(normal, height);
-        let mut cut = Cut::with_spin(omega);
-        let mut total = 0.;
-        let mut nearest = f64::INFINITY;
-        let mut farthest = f64::NEG_INFINITY;
-        let mut rim = f64::NEG_INFINITY;
-        for &tri in &self.triangles {
-            for p in tri {
-                let d = dot3(p, normal);
-                nearest = nearest.min(d);
-                farthest = farthest.max(d);
-                rim = rim.max(p[0]*normal[0] + p[2]*normal[2]);
-            }
-            let [a,b,c] = tri.map(|p| sub3(p, origin));
-            total += dot3(a, cross(b, c)) / 6.;
-            let mut poly = [[0.;3];10];
-            poly[..3].copy_from_slice(&[a,b,c]);
-            let n = Cut::clip(&mut poly, 3, &[(normal,0.)]);
-            if n < 3 { continue; }
-            for pair in poly[1..n].windows(2) {
-                let [a,b,c] = [poly[0],pair[0],pair[1]];
-                let area = cross(sub3(b,a), sub3(c,a));
-                cut.slope -= 0.5 * dot3(area,normal) * normal[1];
-                cut.tetra(a,b,c,dot3(a,area)/6.);
-            }
-        }
-        let mut wet = mesh_result(cut, add3(self.center,origin), total)?;
-        wet.shape_clipped = true;
-        wet.touches = nearest <= height + 1e-7;
-        wet.submerged = farthest <= height && rim + (top-self.center[1])*normal[1]
-            + CELL_SIZE*normal[1].max(0.) <= height;
-        if farthest <= height { wet.gradient = 0.; }
-        Some(wet)
+        mesh_plane(self.center, self.triangles.iter().copied(), normal, height, top, omega)
     }
+}
 
+pub(super) fn mesh_plane(center: V, triangles: impl Iterator<Item=[V;3]>, normal: V,
+    height: f64, top: f64, omega: Option<V>) -> Option<Immersion> {
+    let origin = scale3(normal, height);
+    let mut cut = Cut::with_spin(omega);
+    let mut total = 0.;
+    let mut nearest = f64::INFINITY;
+    let mut farthest = f64::NEG_INFINITY;
+    let mut rim = f64::NEG_INFINITY;
+    for tri in triangles {
+        for p in tri {
+            let d = dot3(p, normal);
+            nearest = nearest.min(d);
+            farthest = farthest.max(d);
+            rim = rim.max(p[0]*normal[0] + p[2]*normal[2]);
+        }
+        let [a,b,c] = tri.map(|p| sub3(p, origin));
+        total += dot3(a, cross(b, c)) / 6.;
+        let mut poly = [[0.;3];10];
+        poly[..3].copy_from_slice(&[a,b,c]);
+        let n = Cut::clip(&mut poly, 3, &[(normal,0.)]);
+        if n < 3 { continue; }
+        for pair in poly[1..n].windows(2) {
+            let [a,b,c] = [poly[0],pair[0],pair[1]];
+            let area = cross(sub3(b,a), sub3(c,a));
+            cut.slope -= 0.5 * dot3(area,normal) * normal[1];
+            cut.tetra(a,b,c,dot3(a,area)/6.);
+        }
+    }
+    let mut wet = mesh_result(cut, add3(center,origin), total)?;
+    wet.shape_clipped = true;
+    wet.touches = nearest <= height + 1e-7;
+    wet.submerged = farthest <= height && rim + (top-center[1])*normal[1]
+        + CELL_SIZE*normal[1].max(0.) <= height;
+    if farthest <= height { wet.gradient = 0.; }
+    Some(wet)
+}
+
+impl MeshProbe {
     pub(super) fn overhead(&self, top: f64, visit: impl FnOnce(&mut dyn FnMut(V, V, f64))) -> bool {
         // Coverage must hold for every projected face. Overlapping layers
         // count equally on both sides of the comparison, so no polygon
