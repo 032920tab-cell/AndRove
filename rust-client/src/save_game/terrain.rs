@@ -785,19 +785,29 @@ impl Liquid {
                             add([start[0],y,start[2]],[end[0],y,end[2]],*pair);
                         }
                         Layer::Cells(cells)=>{
-                            // Merge equal adjacent slabs across a row. A
-                            // small edit must not force 511 separate cuts.
-                            for z in start[2]..=end[2] {
+                            // Extrude identical X runs across adjacent rows.
+                            // Ignore edits outside the queried part of a tile.
+                            let width=(end[0]-start[0]+1) as usize;
+                            let mut z=start[2];
+                            while z<=end[2] {
+                                let base=Self::key([start[0],y,z]).1;
+                                let row=&cells[base..base+width];
+                                let first_z=z;
+                                z+=1;
+                                while z<=end[2] {
+                                    let next=base+8*(z-first_z) as usize;
+                                    if &cells[next..next+width]!=row {break;}
+                                    z+=1;
+                                }
                                 let mut x=start[0];
                                 while x<=end[0] {
-                                    let p=[x,y,z];
-                                    let i=Self::key(p).1;
-                                    let pair=cells[i];
-                                    while x<end[0] && cells[i+(x-p[0]) as usize+1]==pair {x+=1;}
+                                    let first_x=x;
+                                    let pair=row[(x-start[0]) as usize];
+                                    while x<end[0] && row[(x-start[0]+1) as usize]==pair {x+=1;}
                                     if pair[1]>pair[0] {
                                         if budget==0 {return false;}
                                         budget-=1;
-                                        add(p,[x,y,z],pair);
+                                        add([first_x,y,first_z],[x,y,z-1],pair);
                                     }
                                     x+=1;
                                 }
@@ -970,6 +980,28 @@ mod tests {
         out.extend((raw.len() as u32).to_le_bytes());
         out.extend(frame);
         out
+    }
+
+    #[test]
+    fn repeated_water_rows_merge_only_inside_the_query() {
+        let mut lake = Liquid::default();
+        let mut tile = [[0,0];512];
+        for z in 0..8 {
+            let row = &mut tile[z*8..z*8+8];
+            row[0] = [0,z as u8];
+            row[1..4].fill([12,142]);
+            row[5..7].fill(if z < 4 { [0,255] } else { [0,128] });
+        }
+        lake.write_layer([-1,0,-1], &tile);
+        let mut cuts = Vec::new();
+        assert!(lake.visit([-7,0,-7],[-2,0,-2],4,|a,b,v| cuts.push((a,b,v))));
+        assert_eq!(cuts, vec![
+            ([-7,0,-7],[-5,0,-5],[12,142]),
+            ([-3,0,-7],[-2,0,-5],[0,255]),
+            ([-7,0,-4],[-5,0,-2],[12,142]),
+            ([-3,0,-4],[-2,0,-2],[0,128]),
+        ]);
+        assert!(!lake.visit([-7,0,-7],[-2,0,-2],3,|_,_,_|{}));
     }
 
     #[test]
@@ -1370,7 +1402,11 @@ mod tests {
         let mut tile=[[0,0];512];
         for row in tile.chunks_exact_mut(8) {row[0]=[0,255];}
         for x in -8..8 {lake.write_layer([x,0,0],&tile);}
-        assert!(!lake.visit([-64,0,0],[63,7,7],512,|_,_,_|{}));
+        // One channel per tile and Y layer, previously 1024 separate cuts.
+        let mut cuts=0;
+        assert!(lake.visit([-64,0,0],[63,7,7],128,|_,_,_|cuts+=1));
+        assert_eq!(cuts,128);
+        assert!(!lake.visit([-64,0,0],[63,7,7],127,|_,_,_|{}));
         for (rot,size) in [
             (rove_client_core::physics::IDENTITY_ROTATION,[512.,32.,32.]),
             ([0.,0.,1.,0.,1.,0.,-1.,0.,0.],[32.,32.,512.]),
