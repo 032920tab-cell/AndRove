@@ -551,6 +551,53 @@ fn sequential_actor_writes_survive_independent_revision_counters() {
 }
 
 #[test]
+fn rejected_pivot_cannot_authorize_a_later_property_write() {
+    let (lua, root, worker, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    worker.load(r#"
+        workspace.Mover:PivotTo(CFrame.new(10,0,0))
+        workspace.Mover.A.Transparency=.5
+    "#).exec().unwrap();
+    lua.load("workspace.Mover:PivotTo(CFrame.new(30,0,0))").exec().unwrap();
+    let journal = actor_journal(&actor);
+    let id = journal[1]["id"].as_str().unwrap();
+    assert_eq!(root.borrow().nodes.local_revision(id), journal[1]["_base_local_revision"].as_u64());
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert_eq!(report.applied, 0);
+    assert_eq!(report.conflicts.len(), 2);
+    for vm in [&lua, &worker] {
+        vm.load(r#"
+            local m=workspace.Mover
+            assert(m:GetPivot().X==30 and m.A.Position.X==28 and m.A.Transparency==0)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn matching_revision_numbers_do_not_resurrect_rejected_worker_edits() {
+    let (lua, root, worker, actor) = setup_worlds();
+    worker.load(r#"
+        local p=workspace.Part
+        p:SetAttribute("Value",1)
+        p:SetAttribute("Value",2)
+        p.Anchored=true
+        workspace.Name="Independent"
+    "#).exec().unwrap();
+    lua.load("workspace.Part:SetAttribute('Value',99)").exec().unwrap();
+    let journal = actor_journal(&actor);
+    assert_eq!(journal[1]["_base_local_revision"].as_u64(), root.borrow().nodes.local_revision("part"));
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert_eq!(report.applied, 1, "{report:?}");
+    assert_eq!(report.conflicts.len(), 3);
+    for vm in [&lua, &worker] {
+        vm.load(r#"
+            assert(workspace.Part:GetAttribute("Value")==99)
+            assert(not workspace.Part.Anchored and workspace.Name=="Independent")
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn revision_translation_does_not_accept_a_stale_actor_write_chain() {
     let (root_lua,root,actor_lua,actor)=setup_worlds();
     root.borrow_mut().effects.clear(); actor.borrow_mut().effects.clear();

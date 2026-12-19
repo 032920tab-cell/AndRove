@@ -5,7 +5,7 @@
 use super::world::{self, WorldRef};
 use mlua::{Lua, ObjectLike, Result, Value};
 use serde_json::{json, Value as Json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const MAX_ROWS: usize = 4096;
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
@@ -102,6 +102,39 @@ fn translate_revision_fences(row: &mut Json, revisions: &HashMap<(String, u64), 
     }
     if let Some(writes) = row.get_mut("writes").and_then(Json::as_array_mut) {
         for write in writes { translate_revision_fences(write, revisions); }
+    }
+}
+
+// A rejected result is not a valid base even if the root independently
+// assigned the same number. Test worker IDs before translating any fences.
+fn depends_on_rejected(row: &Json, rejected: &HashMap<String, HashSet<u64>>) -> bool {
+    let stale = |id: &str, revision: &Json| {
+        revision.as_u64().is_some_and(|n| rejected.get(id).is_some_and(|set| set.contains(&n)))
+    };
+    row["id"].as_str().is_some_and(|id| stale(id, &row["_base_local_revision"]))
+        || row["writes"].as_array().is_some_and(|writes| writes.iter().any(|w| {
+            w["id"].as_str().is_some_and(|id| stale(id, &w["_base_local_revision"]))
+        }))
+        || row["_base_local_revisions"].as_object().is_some_and(|bases| {
+            bases.iter().any(|(id, n)| stale(id, n))
+        })
+        || (row["kind"] == "model_scale" && row["reads"].as_array().is_some_and(|reads| {
+            reads.iter().any(|r| r["id"].as_str().is_some_and(|id| stale(id, &r["revision"])))
+        }))
+}
+
+fn remember_rejected(row: &Json, rejected: &mut HashMap<String, HashSet<u64>>) {
+    for write in std::iter::once(row).chain(row["writes"].as_array().into_iter().flatten()) {
+        if let (Some(id), Some(n)) = (write["id"].as_str(), write["_result_local_revision"].as_u64()) {
+            rejected.entry(id.to_owned()).or_default().insert(n);
+        }
+    }
+    if let Some(results) = row["_joint_results"].as_object() {
+        for (id, n) in results {
+            if let Some(n) = n.as_u64() {
+                rejected.entry(id.clone()).or_default().insert(n);
+            }
+        }
     }
 }
 
@@ -301,8 +334,15 @@ pub(crate) fn merge_actor_journal_traced(
     // produced by writes this journal has already committed successfully; an
     // unrelated root write still fails the ordinary optimistic fence.
     let mut revisions = HashMap::<(String, u64), u64>::new();
+    let mut rejected = HashMap::new();
     for (index, row) in journal.iter().enumerate() {
         if trace {report.mutation_cursors.push(mutation_rows(root_world));}
+        if !rejected.is_empty() && depends_on_rejected(row, &rejected) {
+            remember_rejected(row, &mut rejected);
+            report.first_conflict.get_or_insert(index);
+            report.conflicts.push(format!("{}:rejected_dependency", row["kind"].as_str().unwrap_or("mutation")));
+            continue;
+        }
         let retiring = |id: &str| retirements.get(id).is_some_and(|last| *last > index);
         let mut translated;
         let row = if revisions.is_empty() {
@@ -343,6 +383,7 @@ pub(crate) fn merge_actor_journal_traced(
                     clear_stale_override(actor_world, id, property);
                     report.first_conflict.get_or_insert(index);
                     report.conflicts.push(format!("set:{id}.{property}"));
+                    remember_rejected(row, &mut rejected);
                     continue;
                 }
                 set_property(lua, root_world, actor_id, row)?;
@@ -395,6 +436,7 @@ pub(crate) fn merge_actor_journal_traced(
                     }
                     report.first_conflict.get_or_insert(index);
                     report.conflicts.push("pose_batch:stale_target".into());
+                    remember_rejected(row, &mut rejected);
                     continue;
                 }
                 let cursor = mutation_rows(root_world);
@@ -499,6 +541,7 @@ pub(crate) fn merge_actor_journal_traced(
                 {
                     report.first_conflict.get_or_insert(index);
                     report.conflicts.push(format!("attribute:{id}"));
+                    remember_rejected(row, &mut rejected);
                     continue;
                 }
                 set_attribute(lua, root_world, actor_id, row)?;
@@ -515,6 +558,7 @@ pub(crate) fn merge_actor_journal_traced(
                 {
                     report.first_conflict.get_or_insert(index);
                     report.conflicts.push(format!("tags:{id}"));
+                    remember_rejected(row, &mut rejected);
                     continue;
                 }
                 set_tags(lua, root_world, actor_id, row)?;
@@ -536,7 +580,9 @@ pub(crate) fn merge_actor_journal_traced(
                 )))
             }
         }
-        if report.applied > applied_before {
+        if report.applied == applied_before {
+            remember_rejected(row, &mut rejected);
+        } else {
             if let (Some(id), Some(result)) = (
                 row.get("id").and_then(Json::as_str),
                 row.get("_result_local_revision").and_then(Json::as_u64),
@@ -557,7 +603,13 @@ pub(crate) fn merge_actor_journal_traced(
     // Actor-local property overlay rejected by a revision fence.
     {
         let root = root_world.borrow();
-        actor_world.borrow_mut().sync_actor_fork(&root);
+        let mut worker = actor_world.borrow_mut();
+        for id in rejected.keys() {
+            if let Some(node) = root.nodes.get(id) {
+                worker.nodes.insert(id.clone(), node.clone());
+            }
+        }
+        worker.sync_actor_fork(&root);
     }
     Ok(report)
 }
