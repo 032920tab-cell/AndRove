@@ -210,11 +210,11 @@ impl Fold {
             if *work > 65536 {
                 return Err(err("animation composite exceeds channel limit"));
             }
-            for channel in &poses.channels {
+            for (channel_index,channel) in poses.channels.iter().enumerate() {
                 let Some(name) = channel.path.last() else {
                     continue;
                 };
-                let (extra, weight) = channel.sample(time)?;
+                let (extra, weight) = clip.sample_joint(channel_index,channel,time)?;
                 let amount = gain * weight * graph.overlay_mask(*window, name);
                 if amount == 0. {
                     continue;
@@ -243,9 +243,9 @@ impl Fold {
             if velocity.is_some() {
                 continue;
             }
-            for channel in &poses.numbers {
+            for (channel_index,channel) in poses.numbers.iter().enumerate() {
                 let name = &channel.path[channel.path.len() - 3];
-                let (extra, weight) = channel.sample(time)?;
+                let (extra, weight) = clip.sample_number(channel_index,channel,time)?;
                 let amount = gain * weight * graph.overlay_mask(*window, name);
                 if amount == 0. {
                     continue;

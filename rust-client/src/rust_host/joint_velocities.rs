@@ -228,7 +228,7 @@ fn sample(
                 times
             };
             let times = times.map(|time| window.time(time, full));
-            for channel in &clip.poses().channels {
+            for (channel_index,channel) in clip.poses().channels.iter().enumerate() {
                 work += 1;
                 if work > 65536 {
                     return Err(err("ApplyJointVelocities exceeds channel limit"));
@@ -276,7 +276,7 @@ fn sample(
                     }
                     for (k, time) in times.into_iter().enumerate() {
                         if poses[k].is_none() {
-                            let (mut pose, weight) = channel.sample(time)?;
+                            let (mut pose, weight) = clip.sample_joint(channel_index,channel,time)?;
                             if base.is_some() {
                                 let extra = std::mem::replace(&mut pose,identity());
                                 Overlay::delta(&mut pose,&extra,influence)?;

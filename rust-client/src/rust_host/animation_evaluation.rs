@@ -20,11 +20,11 @@ impl UserData for Evaluator {
                 let channels = this.0.poses();
                 let out = lua.create_table()?;
                 let weights = lua.create_table()?;
-                for channel in &channels.channels {
+                for (channel_index,channel) in channels.channels.iter().enumerate() {
                     let Some(key) = channel.path.last() else {
                         continue;
                     };
-                    let (pose, w) = channel.sample(t)?;
+                    let (pose, w) = this.0.sample_joint(channel_index,channel,t)?;
                     let value = cframe::new_userdata(lua, pose.to_f32())?;
                     if channel.path.len() > 1 {
                         out.raw_set(channel.path.join("/"), value.clone())?;
@@ -32,11 +32,11 @@ impl UserData for Evaluator {
                     out.raw_set(key.as_str(), value)?;
                     weights.raw_set(key.as_str(), w)?;
                 }
-                for channel in &channels.numbers {
+                for (channel_index,channel) in channels.numbers.iter().enumerate() {
                     let Some(key) = channel.path.last() else {
                         continue;
                     };
-                    let (v, w) = channel.sample(t)?;
+                    let (v, w) = this.0.sample_number(channel_index,channel,t)?;
                     out.raw_set(key.as_ref(), v)?;
                     weights.raw_set(key.as_ref(), w)?;
                 }

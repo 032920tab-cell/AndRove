@@ -428,7 +428,7 @@ impl<'a> Overlay<'a> {
         let Ok(i) = poses.channels.binary_search_by(|c| c.path.as_slice().cmp(path)) else {
             return Ok(self.base_weight(name,weight));
         };
-        let (extra,top_weight) = poses.channels[i].sample(self.time(position))?;
+        let (extra,top_weight) = self.clip.sample_joint(i,&poses.channels[i],self.time(position))?;
         let amount = self.influence * top_weight * self.graph.overlay_mask(self.window,name);
         let base = self.base_weight(name,weight);
         if self.base.is_some() {
@@ -452,7 +452,7 @@ impl<'a> Overlay<'a> {
         let Ok(i) = poses.numbers.binary_search_by(|c| c.path.as_ref().cmp(path)) else {
             return Ok(base);
         };
-        let (extra,top_weight) = poses.numbers[i].sample(self.time(position))?;
+        let (extra,top_weight) = self.clip.sample_number(i,&poses.numbers[i],self.time(position))?;
         let amount = self.influence * top_weight * self.graph.overlay_mask(self.window,name);
         if self.base.is_some() {
             let coverage = base.max(amount.abs().min(1.));
@@ -825,7 +825,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             let Some((Some(rig), scale)) = rigs.get(animator) else {
                 continue;
             };
-            for channel in &poses.channels {
+            for (channel_index,channel) in poses.channels.iter().enumerate() {
                 work += 1;
                 if work > 65_536 {
                     return Err(err("animation frame exceeds 65536 channel evaluations"));
@@ -853,7 +853,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 let (mut frame, weight) = if let Some(f) = &mut folded {
                     let Some(frame) = f.joints.remove(path) else { continue };
                     frame
-                } else { channel.sample(time)? };
+                } else { clip.sample_joint(channel_index,channel,time)? };
                 let influence = if let Some(base) = base {
                     if base.poses().channels.binary_search_by(|c| c.path.cmp(path)).is_ok() { continue; }
                     let extra = std::mem::replace(&mut frame,identity());
@@ -892,7 +892,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
             } else {
                 None
             };
-            for channel in &poses.numbers {
+            for (channel_index,channel) in poses.numbers.iter().enumerate() {
                 work += 1;
                 if work > 65_536 {
                     return Err(err("animation frame exceeds 65536 channel evaluations"));
@@ -907,7 +907,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 let (mut value, weight) = if let Some(f) = &mut folded {
                     let Some(value) = f.numbers.remove(&channel.path) else { continue };
                     value
-                } else { channel.sample(time)? };
+                } else { clip.sample_number(channel_index,channel,time)? };
                 let influence = if let Some(base) = base {
                     if base.poses().numbers.binary_search_by(|c| c.path.cmp(&channel.path)).is_ok() { continue; }
                     value *= influence;

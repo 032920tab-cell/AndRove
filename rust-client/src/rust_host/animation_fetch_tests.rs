@@ -341,6 +341,41 @@ fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
 }
 
 #[test]
+fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local head=Instance.new("Folder",clip)
+        head.Name="Head"
+        local pos=Instance.new("Vector3Curve",head)
+        pos.Name="Position"
+        local function stepped(axis)
+            axis:SetKeys({FloatCurveKey.new(0,0,Enum.KeyInterpolationMode.Constant),
+                FloatCurveKey.new(1,1)})
+        end
+        stepped(pos:X())
+        pos:Y():SetKeys({FloatCurveKey.new(0,0),FloatCurveKey.new(1,10)})
+        local face=Instance.new("Folder",head)
+        face.Name="FaceControls"
+        local jaw=Instance.new("FloatCurve",face)
+        jaw.Name="JawDrop"
+        stepped(jaw)
+        local id=provider:RegisterAnimationClip(clip)
+        local expected=pos:Y():GetValueAtTime(1/60)
+        clip:Destroy()
+        local ev=provider:GetClipEvaluatorAsync(id)
+        local before=ev:Sample(.999)
+        assert(before.Head.X==0 and before.JawDrop==0, tostring(before.Head.X))
+        assert(ev:Sample(1).Head.X==1 and ev:Sample(1).JawDrop==1)
+        assert(math.abs(ev:Sample(1/60).Head.Y-expected)<1e-6)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn local_curve_registration_snapshots_motion_and_markers() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

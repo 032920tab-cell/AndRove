@@ -14,11 +14,15 @@ struct PreviewNode {
 pub(in crate::rust_host) struct CurvePreview {
     nodes: Vec<PreviewNode>,
     #[serde(skip)]
+    joints: Vec<Joint>,
+    #[serde(skip)]
+    numbers: Vec<Arc<Data>>,
+    #[serde(skip)]
     pub(in crate::rust_host) bytes: usize,
 }
 
 impl CurvePreview {
-    pub(in crate::rust_host) fn capture(ctx: &WorldRef, root: &str) -> mlua::Result<Self> {
+    fn capture(ctx: &WorldRef, root: &str) -> mlua::Result<Self> {
         let mut nodes = Vec::new();
         let mut pending = vec![(root.to_owned(), None)];
         let mut bytes = 0;
@@ -70,7 +74,23 @@ impl CurvePreview {
                     .map(|id| (id, Some(index))),
             );
         }
-        Ok(Self { nodes, bytes })
+        Ok(Self {
+            nodes,
+            bytes,
+            joints: vec![],
+            numbers: vec![],
+        })
+    }
+
+    pub(in crate::rust_host) fn joint(&self, index: usize, time: f64) -> mlua::Result<CFrameValue> {
+        self.joints[index].sample(time)
+    }
+
+    pub(in crate::rust_host) fn number(&self, index: usize, time: f64) -> f64 {
+        let Data::Float(keys) = self.numbers[index].as_ref() else {
+            unreachable!()
+        };
+        sample_float(keys, time).unwrap_or_default()
     }
 
     pub(in crate::rust_host) fn advance(
@@ -137,7 +157,23 @@ fn values(axes: &[Option<Arc<Data>>; 3], t: f64) -> [f64; 3] {
     })
 }
 
-pub(in crate::rust_host) fn animation_frames(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<Json>> {
+impl Joint {
+    fn sample(&self, time: f64) -> mlua::Result<CFrameValue> {
+        let position = values(&self.position, time);
+        let rotation = if let Some(Data::Rotation(keys)) = self.rotation.as_deref() {
+            sample_rotation(keys, time)?
+        } else {
+            let [x, y, z] = values(&self.angles, time);
+            cframe::ordered_euler(x, y, z, self.order)?.rotation
+        };
+        Ok(CFrameValue::new(position, rotation))
+    }
+}
+
+pub(in crate::rust_host) fn animation_frames(
+    ctx: &WorldRef,
+    id: &str,
+) -> mlua::Result<(Vec<Json>, CurvePreview)> {
     let mut pending = vec![(id.to_owned(), Vec::<String>::new())];
     let mut joints = Vec::new();
     let mut numbers = Vec::new();
@@ -276,14 +312,8 @@ pub(in crate::rust_host) fn animation_frames(ctx: &WorldRef, id: &str) -> mlua::
     for time in times {
         let mut poses = Vec::with_capacity(joints.len());
         for (path, joint) in &joints {
-            let position = values(&joint.position, time);
-            let rotation = if let Some(Data::Rotation(keys)) = joint.rotation.as_deref() {
-                sample_rotation(keys, time)?
-            } else {
-                let [x, y, z] = values(&joint.angles, time);
-                cframe::ordered_euler(x, y, z, joint.order)?.rotation
-            };
-            poses.push(json!({"path":path,"position":position,"rotation":rotation}));
+            let pose = joint.sample(time)?;
+            poses.push(json!({"path":path,"position":pose.position,"rotation":pose.rotation}));
         }
         let mut faces = Vec::with_capacity(numbers.len());
         for (path, data) in &numbers {
@@ -302,5 +332,20 @@ pub(in crate::rust_host) fn animation_frames(ctx: &WorldRef, id: &str) -> mlua::
             .ok_or_else(|| err("curve animation exceeds preview size limit"))?;
         frames.push(frame);
     }
-    Ok(frames)
+    // Match the compiled channel order, including last-key-wins for
+    // duplicate paths. Keep shared authored keys outside cold storage.
+    let mut preview = CurvePreview::capture(ctx, id)?;
+    preview.joints = joints
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_values()
+        .collect();
+    preview.numbers = numbers
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_values()
+        .collect();
+    preview.bytes += preview.joints.len() * std::mem::size_of::<Joint>()
+        + preview.numbers.len() * std::mem::size_of::<Arc<Data>>();
+    Ok((frames, preview))
 }

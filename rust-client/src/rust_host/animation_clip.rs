@@ -11,6 +11,7 @@ mod cold;
 mod storage;
 
 pub(super) struct Clip {
+    pub curves: Option<Rc<crate::rust_host::curves::CurvePreview>>,
     /// Clip fields other than `keyframes` and an array `rig_data`.
     timeline: Json,
     /// `rig_data`, when it is an array. Clips for one rig carry the same
@@ -808,6 +809,7 @@ impl Clip {
                 .collect(),
         };
         Ok(Self {
+            curves: None,
             timeline,
             rig_data,
             keyframes,
@@ -822,6 +824,18 @@ impl Clip {
 }
 
 impl Clip {
+    pub fn sample_joint(&self, index:usize, channel:&Channel, time:f64) -> mlua::Result<(CFrameValue,f64)> {
+        match &self.curves {
+            Some(curves) => Ok((curves.joint(index,time)?,1.)),
+            None => channel.sample(time),
+        }
+    }
+    pub fn sample_number(&self, index:usize, channel:&NumberChannel, time:f64) -> mlua::Result<(f64,f64)> {
+        match &self.curves {
+            Some(curves) => Ok((curves.number(index,time),1.)),
+            None => channel.sample(time),
+        }
+    }
     pub fn keyframes(&self) -> &[KeyframeMeta] {
         &self.keyframes
     }

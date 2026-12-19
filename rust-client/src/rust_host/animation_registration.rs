@@ -325,10 +325,10 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
         .ok_or_else(|| err("invalid animation for this provider or world"))?;
     let mut clip = sequence(lua, ctx, &id)?;
     let preview = if world::is_a(ctx, &id, "CurveAnimation") {
-        let frames = crate::rust_host::curves::animation_frames(ctx, &id)?;
+        let (frames, preview) = crate::rust_host::curves::animation_frames(ctx, &id)?;
         clip["length"] = frames.last().map(|frame| frame["time"].clone()).unwrap_or(json!(0.));
         clip["keyframes"] = Json::Array(frames);
-        Some(Rc::new(crate::rust_host::curves::CurvePreview::capture(ctx,&id)?))
+        Some(Rc::new(preview))
     } else { None };
     let mut digest = Sha256::new();
     serde_json::to_writer(&mut digest, &clip).map_err(mlua::Error::external)?;
