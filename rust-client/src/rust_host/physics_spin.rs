@@ -1195,6 +1195,18 @@ pub(crate) fn owned_box_impact(
     true
 }
 
+#[test]
+fn spherical_support_excludes_empty_bounds_corners() {
+    let part = Solid {
+        position: [10.,20.,30.], size: [4.,6.,8.], shape: 0,
+        rotation: [0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+    };
+    assert!(!supports_foot(&part,[11.5,21.5,30.],1e-6));
+    assert!(supports_foot(&part,[11.2,21.6,30.],1e-6));
+    assert!(supports_foot(&part,part.position,0.));
+    assert!(!supports_foot(&part,[10.,20.,32.001],1e-6));
+}
+
 fn supports_foot(fixed: &Solid, foot: [f64;3], tolerance: f64) -> bool {
     let offset = sub3(foot,fixed.position);
     let half = scale3(fixed.size,0.5);

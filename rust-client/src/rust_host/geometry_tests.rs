@@ -287,6 +287,36 @@ fn swept_oriented_box_reports_first_contact_and_surface_normal() {
 }
 
 #[test]
+fn embedded_balls_have_no_separating_plane_until_clear() {
+    for (shape, point, normal) in [
+        (1, [1.,0.,0.], [1.,0.,0.]),
+        (2, [1.,1.,0.], [0.6,0.8,0.]),
+        (3, [0.,0.,0.], super::scale3([0.,1.,-1.],0.5_f64.sqrt())),
+        (4, [0.,0.,0.], super::scale3([-1.,2.,1.],1./6_f64.sqrt())),
+    ] {
+        let fixed = super::PosedPrimitive {
+            position: [0.;3], size: [2.;3], shape, rotation: identity().rotation,
+        };
+        for gap in [-0.25,0.,0.00001,0.5] {
+            let ball = super::PosedPrimitive {
+                position: add3(point,super::scale3(normal,0.5+gap)),
+                size:[1.,2.,3.], shape:0, ..fixed
+            };
+            for (a,b,sign) in [(ball,fixed,1.),(fixed,ball,-1.)] {
+                assert_eq!(super::primitives_overlap(&a,&b),Some(gap<=0.));
+                let (d,n) = a.separating_plane(&b).unwrap();
+                assert!((d-gap.max(0.)).abs()<1e-9,"{shape} {gap}: {d}");
+                if gap>0. {
+                    assert!(sign*super::dot3(n,normal)>1.-1e-10);
+                } else {
+                    assert_eq!(n,[0.;3]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ball_pair_sweeps_resolve_grazing_contact_and_segment_limits() {
     let fixed = super::PosedPrimitive {
         position: [0.;3], size: [4.,6.,8.], shape: 0, rotation: identity().rotation,

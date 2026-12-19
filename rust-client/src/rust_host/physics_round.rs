@@ -94,6 +94,13 @@ pub(super) fn member_contact(
 }
 
 pub(super) fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], shape: u8) -> ([f64; 3], f64) {
+    if shape == 0 {
+        // Ball collision geometry uses the inscribed sphere regardless
+        // of orientation. At the center all radial directions tie.
+        let length = len3(delta);
+        let normal = if length > 0. { scale3(delta, length.recip()) } else { [1.,0.,0.] };
+        return (normal, length - h[0].min(h[1]).min(h[2]));
+    }
     if shape == 2 {
         return drum::distance(delta, rot, h);
     }
@@ -129,6 +136,27 @@ pub(super) fn cast_simple(
     limit: f64,
 ) -> Option<(f64, [f64; 3], f64)> {
     cast_sphere(body.pos, radius(body), other, dir, limit)
+}
+
+#[test]
+fn embedded_ball_sweeps_only_resist_inward_motion() {
+    for (shape, point, outward) in [
+        (2,[1.,1.,0.],[3.,4.,0.]),
+        (3,[0.,0.,0.],[0.,1.,-1.]),
+        (4,[0.,0.,0.],[-1.,2.,1.]),
+    ] {
+        let part = geometry::PosedPrimitive {
+            position: [0.;3], size: [2.;3], shape, rotation: IDENTITY_ROT,
+        };
+        let n = normalize3(outward);
+        let start = add3(point,scale3(n,0.25));
+        let cast = |dir| cast_sphere(start,0.75,&part,dir,1.);
+        assert!(cast(n).is_none());
+        assert!(cast(normalize3(cross3(n,[0.,0.,1.]))).is_none());
+        let (travel,normal,depth) = cast(scale3(n,-1.)).unwrap();
+        assert_eq!(travel,0.);
+        assert!((depth-0.5).abs()<1e-9 && dot3(normal,n)>0.999999);
+    }
 }
 
 #[test]
