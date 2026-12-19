@@ -1077,7 +1077,9 @@ impl Nearby<'_> {
             }
             let [px, py, pz] = m.position;
             let mut rotating = None;
-            let mut drift = params.launch_drift;
+            // Support can end during this step. Capture the previous base
+            // before the floor callback can replace it with another surface.
+            let mut drift = [walk.base[0], walk.base[2]];
             let landing = m.step_with_contacts(
                 &self.world,
                 &dims,
@@ -1118,7 +1120,7 @@ impl Nearby<'_> {
                     touch(index, hit, remaining);
                 },
             );
-            if airborne && !m.grounded {
+            if !loose && !m.grounded {
                 walk.base[0] = drift[0];
                 walk.base[2] = drift[1];
             }

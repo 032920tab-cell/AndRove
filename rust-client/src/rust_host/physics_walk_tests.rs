@@ -4884,6 +4884,28 @@ fn jump_transfers_to_a_replacement_deck_only_with_contact() {
 }
 
 #[test]
+fn wall_on_first_unsupported_step_stops_conveyor_momentum() {
+    run(r#"
+        local belt=block(-4.95,1,0,10,2,80)
+        belt.AssemblyLinearVelocity=v(12,0,7)
+        -- The rear foot is clear of the belt at X=1. The capsule meets
+        -- the wall at X=1.1 on the first step without floor support.
+        local wall=block(2.1,8,0,.5,16,40)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        steps(5)
+        assert(math.abs(root.Position.X-1)<.001,tostring(root.Position))
+        steps(1)
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        assert(math.abs(root.AssemblyLinearVelocity.X)<.001,tostring(root.AssemblyLinearVelocity))
+        wall:Destroy()
+        steps(1)
+        local speed=root.AssemblyLinearVelocity
+        assert(math.abs(speed.X)<.001 and math.abs(speed.Z-7)<.001,tostring(speed))
+    "#);
+}
+
+#[test]
 fn airborne_wall_hit_keeps_only_tangential_conveyor_momentum() {
     run(r#"
         local belt=block(0,1,0,80,2,80)
