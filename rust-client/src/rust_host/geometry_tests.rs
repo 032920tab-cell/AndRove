@@ -1869,6 +1869,39 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn dense_terrain_refines_only_the_axes_crossed_by_edit_boundaries() -> mlua::Result<()> {
+    for replace in [false, true] {
+        let (lua, world) = spatial_test_world(vec![json!({
+            "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+            "properties":{"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[0,0,0],"cell_size":[800,800,4],
+                "dimensions":[1,1,26],"occupancy":vec![true;26],"material":896
+            }}
+        })]);
+        lua.globals().set("replace", replace)?;
+        lua.load(r#"
+            local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+            local function hit(x,y)
+                local h=workspace:Raycast(v(x,y,-4),v(0,0,7))
+                return h and h.Material
+            end
+            if replace then
+                t:ReplaceMaterial(Region3.new(v(0,4,0),v(800,8,4)),4,m.Rock,m.Sand)
+                assert(hit(402,6)==m.Sand,"band unchanged")
+            else
+                t:FillBlock(CFrame.new(400,6,2),v(800,4,4),m.Air)
+                assert(not hit(402,6),"band still solid")
+            end
+            assert(hit(2,2)==m.Rock and hit(798,10)==m.Rock)
+        "#).exec()?;
+        let w = world.borrow();
+        let data = super::terrain_geometry(&w, "terrain")?;
+        assert_eq!(data["dimensions"], json!([1,200,26]));
+    }
+    Ok(())
+}
+
+#[test]
 fn terrain_cut_refines_occupied_bounds_in_a_wide_padded_snapshot() -> mlua::Result<()> {
     // Refining the empty border too would require 1,020,100 cells.
     let mut occupied = vec![false; 101 * 101];

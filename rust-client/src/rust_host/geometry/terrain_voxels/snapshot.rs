@@ -23,6 +23,7 @@ pub(super) struct Cuts {
     shape: [usize; 3],
     split: [usize; 3],
     indices: Vec<u32>,
+    pending: Option<Vec<[i32; 3]>>,
 }
 
 impl Cuts {
@@ -48,6 +49,7 @@ impl Cuts {
         let mut start = [0; 3];
         let mut shape = g.shape;
         let mut origin = g.origin;
+        let mut pending = None;
         let factor = split.iter().product::<usize>();
         if g.occupancy.len() > 1_000_000 / factor {
             let [_, ny, nz] = g.shape;
@@ -71,11 +73,9 @@ impl Cuts {
                 shape = extent;
                 origin = shifted;
             } else {
-                let mut count = g.occupancy.len();
-                for n in &mut split {
-                    if count > 1_000_000 / *n { *n = 1; }
-                    count *= *n;
-                }
+                // A large rectangular edit may align with whole source
+                // cells on one or more axes. Wait for its actual bounds.
+                pending = Some(Vec::new());
             }
         }
         Some(Self {
@@ -86,16 +86,50 @@ impl Cuts {
             shape: std::array::from_fn(|i| shape[i] * split[i]),
             split,
             indices: Vec::new(),
+            pending,
         })
     }
 
     pub(super) fn record(&mut self, pos: [i32; 3]) {
-        let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
-            let low = f64::from(pos[i]) * CELL_SIZE - self.origin[i];
-            let first = aligned_index(low / self.pitch[i]).ceil() as usize;
-            let end = aligned_index((low + CELL_SIZE) / self.pitch[i]).floor() as usize;
-            first..end.min(self.shape[i])
-        });
+        if let Some(cells) = &mut self.pending {
+            cells.push(pos);
+            return;
+        }
+        self.record_box(pos, pos.map(|x| x.saturating_add(1)));
+    }
+
+    fn fit_budget(&mut self, bounds: Option<[[i32; 3]; 2]>) {
+        let mut count = self.source_shape.iter().product::<usize>();
+        for axis in 0..3 {
+            let pitch = self.pitch[axis] * self.split[axis] as f64;
+            let mut split = self.split[axis];
+            if let Some(edges) = bounds {
+                split = (1..=split).find(|&n| {
+                    let unit = pitch / n as f64;
+                    edges.iter().all(|p| {
+                        let index = (f64::from(p[axis]) * CELL_SIZE - self.origin[axis]) / unit;
+                        index <= 0. || index >= (self.source_shape[axis] * n) as f64
+                            || aligned_index(index).fract() == 0.
+                    })
+                }).unwrap_or(split);
+            }
+            if count > 1_000_000 / split { split = 1; }
+            self.pitch[axis] = pitch / split as f64;
+            self.shape[axis] = self.source_shape[axis] * split;
+            self.split[axis] = split;
+            count *= split;
+        }
+    }
+
+    fn ranges(&self, min: [i32; 3], max: [i32; 3]) -> [std::ops::Range<usize>; 3] {
+        std::array::from_fn(|i| {
+            let index = |v: i32| aligned_index((f64::from(v) * CELL_SIZE - self.origin[i]) / self.pitch[i]);
+            (index(min[i]).ceil() as usize)..(index(max[i]).floor() as usize).min(self.shape[i])
+        })
+    }
+
+    fn record_box(&mut self, min: [i32; 3], max: [i32; 3]) {
+        let [xs, ys, zs] = self.ranges(min, max);
         if xs.is_empty() || ys.is_empty() || zs.is_empty() {
             return;
         }
@@ -109,7 +143,32 @@ impl Cuts {
         }
     }
 
-    pub(super) fn apply(self, ctx: &WorldRef, id: &str) {
+    pub(super) fn apply(mut self, ctx: &WorldRef, id: &str) {
+        if let Some(mut cells) = self.pending.take() {
+            if cells.is_empty() { return; }
+            cells.sort_unstable();
+            cells.dedup();
+            let mut min = cells[0];
+            let mut max = cells[0];
+            for cell in &cells {
+                for i in 0..3 {
+                    min[i] = min[i].min(cell[i]);
+                    max[i] = max[i].max(cell[i]);
+                }
+            }
+            // Never fill gaps between disjoint cuts or erase the corners
+            // of a curved brush just because they share a bounding box.
+            let volume = (0..3).fold(1u64, |v,i| v.saturating_mul(
+                (i64::from(max[i]) - i64::from(min[i]) + 1) as u64));
+            if volume == cells.len() as u64 {
+                let end = max.map(|x| x.saturating_add(1));
+                self.fit_budget(Some([min, end]));
+                self.record_box(min, end);
+            } else {
+                self.fit_budget(None);
+                for cell in cells { self.record(cell); }
+            }
+        }
         self.update(ctx, id, MATERIAL_AIR);
     }
 
@@ -137,10 +196,8 @@ impl Cuts {
             let Some(source) = Snapshot::read(&w, id) else {
                 return;
             };
-            let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
-                let index = |v: i32| aligned_index((f64::from(v) * CELL_SIZE - self.origin[i]) / self.pitch[i]);
-                (index(min[i]).ceil() as usize)..(index(max[i]).floor() as usize).min(self.shape[i])
-            });
+            if self.pending.take().is_some() { self.fit_budget(Some([min, max])); }
+            let [xs, ys, zs] = self.ranges(min, max);
             if xs.is_empty() || ys.is_empty() || zs.is_empty() {
                 return;
             }
