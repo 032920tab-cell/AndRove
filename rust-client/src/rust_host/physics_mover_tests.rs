@@ -12734,6 +12734,49 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn falling_load_hits_a_rotating_stop_before_the_anchor_returns() {
+    run(r#"
+        workspace.Gravity=120
+        local g=v(0,-120,0)
+        local dt=1/60
+        for _,kind in {"RopeConstraint","SpringConstraint"} do
+            for _,reverse in {false,true} do
+                local base,pin=body(0)
+                local tip,b=body(4)
+                base.Anchored=true
+                local sign=if kind=="RopeConstraint" then 1 else -1
+                pin.Position=v(0,2*sign,0)
+                local drift,w=v(2,-4,1),v(0,0,60*math.pi)
+                local initial=v(6,3,-5)
+                base.AssemblyLinearVelocity,base.AssemblyAngularVelocity=drift,w
+                tip.AssemblyLinearVelocity=initial
+                local c=Instance.new(kind,workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else pin,if reverse then pin else b
+                -- Choose the stop from a known point on the ballistic path.
+                local t=dt*.38
+                local arm=CFrame.Angles(0,0,w.Z*t)*pin.Position
+                local delta=v(4,0,0)+(initial-drift)*t+g*(.5*t*t)-arm
+                if sign==1 then
+                    c.Length,c.Restitution=delta.Magnitude,.5
+                else
+                    c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+                    c.MaxLength,c.MinLength=12,delta.Magnitude
+                end
+                local incoming=initial+g*t-drift-w:Cross(arm)
+                local kick=delta.Unit*(-incoming:Dot(delta.Unit)*(if sign==1 then 1.5 else 1))
+                local expected=tip.Position+initial*dt+g*(.5*dt*dt)+kick*(dt-t)
+                workspace:StepPhysics(dt,{tip})
+                near(tip.AssemblyLinearVelocity,initial+g*dt+kick,kind.." speed")
+                near(tip.Position,expected,kind.." travel")
+                c:Destroy()
+                base:Destroy()
+                tip:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn orbiting_spring_compresses_and_releases_between_samples() {
     for automatic in [false,true] {
         let (lua,ctx,sched)=tests::setup_world(Vec::new());

@@ -28,6 +28,56 @@ pub(super) fn orbital_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3],
     (first < dt).then_some(first)
 }
 
+// Relative ballistic flight against a revolving pin. A chord differs
+// from the curve by at most max_acceleration * duration² / 8. Discard
+// intervals wholly inside the allowed shell and search the rest in
+// time order, including excursions that return before the frame ends.
+pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3],
+    drift: [f64;3], gravity: f64, limits: (f64,f64), dt: f64) -> Option<f64> {
+    let (lo,hi) = limits;
+    if gravity == 0. && drift == [0.;3] {
+        return orbital_catch(delta,tangent,angular,lo,hi,dt);
+    }
+    let omega = len3(angular);
+    if omega <= 1e-8 || len3(delta) <= lo || len3(delta) >= hi { return None; }
+    let axis = scale3(angular,1./omega);
+    let arm = scale3(cross3(tangent,axis),1./omega);
+    let acceleration = gravity.abs() + omega*len3(tangent);
+    let position = |t: f64| {
+        let (sin,cos) = (omega*t).sin_cos();
+        let mut p = add3(delta,scale3(drift,t));
+        p[1] -= 0.5*gravity*t*t;
+        sub3(add3(p,scale3(arm,1.-cos)),scale3(tangent,sin/omega))
+    };
+    // Bound work for nearly grazing or very fast orbits.
+    let mut stack = [(0.,[0.;3]); 52];
+    let mut depth = 1;
+    stack[0] = (dt,position(dt));
+    let (mut start,mut a) = (0.,delta);
+    for _ in 0..256 {
+        let (end,b) = stack[depth-1];
+        let h = end-start;
+        let error = acceleration*h*h/8.;
+        let outside = dot3(b,b) > hi*hi || dot3(b,b) < lo*lo;
+        let clear = !outside && len3(a).max(len3(b))+error < hi && (lo == 0. || {
+            let chord = sub3(b,a);
+            let t = (-dot3(a,chord)/dot3(chord,chord).max(f64::MIN_POSITIVE)).clamp(0.,1.);
+            len3(add3(a,scale3(chord,t))) > lo+error
+        });
+        if clear || depth == stack.len() || h <= dt*1e-14 {
+            if outside { return Some(end); }
+            depth -= 1;
+            if depth == 0 { return None; }
+            (start,a) = (end,b);
+        } else {
+            let mid = start+h*0.5;
+            stack[depth] = (mid,position(mid));
+            depth += 1;
+        }
+    }
+    None
+}
+
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>

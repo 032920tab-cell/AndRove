@@ -3291,8 +3291,9 @@ fn moving_support_load(
                 read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default()
             } else { velocity };
             if matches!(class, "RopeConstraint" | "SpringConstraint") && hi.is_finite()
-                && !driven && linear == [0.;3]
-                && rod::orbital_catch(delta, velocity, angular, lo, hi, dt).is_some() {
+                && !driven && angular != [0.;3]
+                && rod::ballistic_catch(delta, sub3(velocity,linear), angular,
+                    scale3(linear,-1.), 0., (lo,hi), dt).is_some() {
                 return true;
             }
             let mut offset = delta;
@@ -5720,7 +5721,8 @@ fn run_simulation(
     // A rotating pin can exhaust the slack and return within one
     // sample. Split at contact so the ordinary impulse and collision
     // solvers get the remaining flight, including the rebound.
-    if gravity == 0. && !end_pins.is_empty() {
+    let mut orbital_gravity = false;
+    if !end_pins.is_empty() {
         let count = assemblies.len().max(1);
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
         let cap = (budget / count / count).min(regular_steps * 16);
@@ -5738,10 +5740,15 @@ fn run_simulation(
             let ConstraintEndpoint::Static { world_pos, angular, velocity, .. } = pin else { continue };
             if *angular == [0.;3] || !rod::passive_load(mc,&assemblies) { continue; }
             let (position,_,speed,..) = eval_endpoint(load,&assemblies);
-            if speed != linear { continue; }
-            if let Some(time) = rod::orbital_catch(sub3(position,*world_pos),
-                sub3(*velocity,linear), *angular, lo, hi, dt) {
+            if let Some(time) = rod::ballistic_catch(sub3(position,*world_pos),
+                sub3(*velocity,linear), *angular, sub3(speed,linear), gravity, (lo,hi), dt) {
                 boundaries.push(time);
+                if gravity != 0. {
+                    if let Some(i) = load.body() {
+                        assemblies[i].split_gravity = true;
+                        orbital_gravity = true;
+                    }
+                }
             }
         }
     }
@@ -6073,7 +6080,7 @@ fn run_simulation(
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| hit.resolve(mc, b));
         }
-        if !plane_steps.is_empty() || !pendulums.is_empty() || pivots.has_planes() {
+        if orbital_gravity || !plane_steps.is_empty() || !pendulums.is_empty() || pivots.has_planes() {
             for asm in &mut assemblies {
                 if asm.split_gravity && !asm.grounded {
                     asm.lin_vel[1] -= 0.5 * gravity * h;
