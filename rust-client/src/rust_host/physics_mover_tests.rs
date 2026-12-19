@@ -8382,7 +8382,8 @@ fn offset_socket_follows_rotating_support_without_advancing_its_body() {
 #[test]
 fn mechanical_pins_resample_support_motion_between_substeps() {
     run(r#"
-        for _,class in {"RodConstraint","BallSocketConstraint","HingeConstraint"} do
+        for _,class in {"RodConstraint","BallSocketConstraint","HingeConstraint","UniversalConstraint"} do
+          for _,dt in {1/60,1/15} do
             for _,reverse in {false,true} do
                 local base,pin=body(0)
                 base.Anchored=reverse
@@ -8392,17 +8393,15 @@ fn mechanical_pins_resample_support_motion_between_substeps() {
                 joint.Attachment0,joint.Attachment1=if reverse then tip else pin,if reverse then pin else tip
                 if offset>0 then joint.Length=offset end
                 base.AssemblyLinearVelocity=v(6,0,0)
-                workspace:StepPhysics(1/15,{bob})
-                -- Rods follow the pin through the last substep. Hinges and
-                -- sockets still project against its pose at substep start.
-                local elapsed=if class=="RodConstraint" then 1/15 else 3/60
-                near(bob.Position,v(offset+6*elapsed,50,0),class)
+                workspace:StepPhysics(dt,{bob})
+                near(bob.Position,v(offset+6*dt,50,0),class)
                 near(bob.AssemblyLinearVelocity,v(6,0,0),class)
                 near(base.Position,v(0,50,0),"excluded base")
                 joint:Destroy()
                 base:Destroy()
                 bob:Destroy()
             end
+          end
         end
     "#);
 }

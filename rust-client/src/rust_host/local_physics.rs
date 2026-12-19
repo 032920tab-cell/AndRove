@@ -3893,6 +3893,10 @@ fn spring_tolerance(length: f64) -> f64 {
 }
 
 impl MechanicalConstraintSpec {
+    fn has_pivot_pin(&self) -> bool {
+        matches!(self.kind, ConstraintKind::Hinge(_)) || pivots::pivot(self)
+    }
+
     // A fixed socket can react to gravity at the pin and to its moment at
     // a locked axis. Applying only the pin correction after the drift would
     // reintroduce spin after the angular stop was already solved.
@@ -5469,7 +5473,7 @@ fn run_simulation(
                             .motor(ctx, &spec.id, parts[0], parts[1], Some((&member_lookup, &assemblies)));
                     }
                 }
-                if may_substep || cylinder::AngularImpact::enabled(&spec.kind) {
+                if may_substep || spec.has_pivot_pin() || cylinder::AngularImpact::enabled(&spec.kind) {
                     for (side, ep) in [&spec.ep0, &spec.ep1].into_iter().enumerate() {
                         let ConstraintEndpoint::Static { velocity, angular, .. } = ep else { continue };
                         if *angular == [0.; 3] && *velocity == [0.; 3] { continue; }
@@ -5647,7 +5651,11 @@ fn run_simulation(
                 return false;
             }
         }
-        if pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok()
+        // Pivot projection enforces coincident attachment positions at
+        // the end of flight, even when the frame has only one substep.
+        let translating_pivot = mc.has_pivot_pin()
+            && matches!(pin, ConstraintEndpoint::Static { angular, .. } if *angular == [0.; 3]);
+        if translating_pivot || pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok()
             || bouncing_rails.binary_search(&index).is_ok() {
             translating_pins.push((index, side));
             false
