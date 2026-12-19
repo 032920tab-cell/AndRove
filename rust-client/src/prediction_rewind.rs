@@ -344,7 +344,7 @@ pub(super) struct Rewind {
     supports: VecDeque<(u32, Option<super::SupportSample>)>,
     transfers: VecDeque<(u32, super::SupportSample)>,
     // Sparse impulses survive scene replacement without retaining colliders.
-    takeoffs: VecDeque<(u32, [f64;3])>,
+    takeoffs: VecDeque<(u32, super::SurfaceMotion)>,
     support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
@@ -653,8 +653,8 @@ impl Rewind {
         };
         if jumped {
             self.consumed_jump = entry.map(|e| e.tick);
-            if let Some(speed) = simulator.sampled_takeoff {
-                self.takeoffs.push_back((step,speed));
+            if let Some(motion) = simulator.sampled_takeoff {
+                self.takeoffs.push_back((step,motion));
             }
         }
         self.apply_block(simulator, &input);
@@ -1222,16 +1222,16 @@ impl Rewind {
                 support = changes.pop_front().unwrap().1;
             }
             simulator.replay_support = support;
-            let deck_velocity = deck_jump.filter(|row| row.0 == step).map(|row| row.1)
+            let deck_motion = deck_jump.filter(|row| row.0 == step).map(|row| row.1)
                 .or_else(|| deck.get(step.wrapping_sub(step_at).wrapping_sub(1) as usize)
-                    .map(|&[x,z]| [f64::from(x),0.,f64::from(z)]));
-            if let Some(linear) = deck_velocity {
+                    .map(|&[x,z]| super::SurfaceMotion {
+                        linear: [f64::from(x),0.,f64::from(z)], spin:[0.;3], center:[0.;3],
+                    }));
+            if let Some(motion) = deck_motion {
                 self.floor = Some((pose.center[1]-simulator.state.half_size[1], [pose.center[0],pose.center[2]]));
                 simulator.replay_support = Some(super::SupportSample {
                     collider: u32::MAX,
-                    motion: Some(super::SurfaceMotion {
-                        linear, spin:[0.;3], center:[0.;3],
-                    }),
+                    motion: Some(motion),
                 });
             }
             if transfers.front().is_some_and(|row| row.0 == step) {
@@ -1252,7 +1252,7 @@ impl Rewind {
                     .and_then(|row| row.1.clone()));
             }
             let result = self.simulate(simulator, step, transition);
-            if deck_velocity.is_some() { self.floor = None; }
+            if deck_motion.is_some() { self.floor = None; }
             simulator.replay_pool = None;
             simulator.replay_water = None;
             simulator.replay_support = None;
