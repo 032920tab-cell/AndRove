@@ -28,6 +28,56 @@ fn edge_divisions(index: f64, limit: usize) -> Option<usize> {
     }
 }
 
+// Snapshot grids are limited to one million cells. A 20-bit start
+// leaves room for a run of 1..=4096 cells in the same word as one
+// scattered index. Preserve scan order; no sorting or extra bitmap.
+#[derive(Default)]
+struct CutRuns(Vec<u32>);
+
+impl CutRuns {
+    const SHIFT: u32 = 20;
+    const MASK: u32 = (1 << Self::SHIFT) - 1;
+    const MAX_LEN: usize = 1 << (32 - Self::SHIFT);
+
+    fn append(&mut self, mut start: usize, mut len: usize) {
+        debug_assert!(start + len <= 1_000_000);
+        if let Some(last) = self.0.last_mut() {
+            let used = (*last >> Self::SHIFT) as usize + 1;
+            if (*last & Self::MASK) as usize + used == start {
+                let extra = len.min(Self::MAX_LEN - used);
+                *last += (extra as u32) << Self::SHIFT;
+                start += extra;
+                len -= extra;
+            }
+        }
+        while len != 0 {
+            let take = len.min(Self::MAX_LEN);
+            self.0.push(start as u32 | ((take as u32 - 1) << Self::SHIFT));
+            start += take;
+            len -= take;
+        }
+    }
+
+    fn ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.0.iter().map(|&word| {
+            let start = (word & Self::MASK) as usize;
+            start..start + (word >> Self::SHIFT) as usize + 1
+        })
+    }
+}
+
+#[test]
+fn terrain_cut_runs_round_trip_full_grid_and_scattered_indices() {
+    let mut runs = CutRuns::default();
+    for row in 0..1000 { runs.append(row * 1000, 1000); }
+    assert_eq!(runs.0.len(), 245);
+    assert!(runs.ranges().flatten().eq(0..1_000_000));
+    let mut sparse = CutRuns::default();
+    for i in [999999, 2, 4, 5, 6, 3, 0] { sparse.append(i, 1); }
+    assert_eq!(sparse.0.len(), 5);
+    assert!(sparse.ranges().flatten().eq([999999, 2, 4, 5, 6, 3, 0]));
+}
+
 // A sparse edit supersedes the decoded geometry inside its four-stud
 // footprint. Keep the received property immutable and copy it only on
 // the first actual cut. All spatial consumers read the same override.
@@ -38,7 +88,7 @@ pub(super) struct Cuts {
     pitch: [f64; 3],
     shape: [usize; 3],
     split: [usize; 3],
-    indices: Vec<u32>,
+    indices: CutRuns,
     pending: Option<Vec<[i32; 3]>>,
 }
 
@@ -99,7 +149,7 @@ impl Cuts {
             pitch: std::array::from_fn(|i| g.cell_size[i] / split[i] as f64),
             shape: std::array::from_fn(|i| shape[i] * split[i]),
             split,
-            indices: Vec::new(),
+            indices: CutRuns::default(),
             pending,
         })
     }
@@ -158,10 +208,8 @@ impl Cuts {
         }
         for x in xs {
             for y in ys.clone() {
-                for z in zs.clone() {
-                    self.indices
-                        .push(((x * self.shape[1] + y) * self.shape[2] + z) as u32);
-                }
+                let start = (x * self.shape[1] + y) * self.shape[2] + zs.start;
+                self.indices.append(start, zs.len());
             }
         }
     }
@@ -260,7 +308,7 @@ impl Cuts {
                     for z in zs.clone() {
                         let i = (x * self.shape[1] + y) * self.shape[2] + z;
                         if matches(source.material(self.source_index(i))) {
-                            self.indices.push(i as u32);
+                            self.indices.append(i, 1);
                         }
                     }
                 }
@@ -270,7 +318,7 @@ impl Cuts {
     }
 
     fn update(self, ctx: &WorldRef, id: &str, target: i32) {
-        if self.indices.is_empty() {
+        if self.indices.0.is_empty() {
             return;
         }
         // An edit in an existing hole needs no geometry copy or refinement.
@@ -281,8 +329,8 @@ impl Cuts {
             };
             if !self
                 .indices
-                .iter()
-                .any(|&index| source.material(self.source_index(index as usize)) != MATERIAL_AIR)
+                .ranges().flatten()
+                .any(|index| source.material(self.source_index(index)) != MATERIAL_AIR)
             {
                 return;
             }
@@ -332,8 +380,8 @@ impl Cuts {
             let Some(occupied) = data["occupancy"].as_array_mut() else {
                 return;
             };
-            for i in self.indices {
-                occupied[i as usize] = Json::Bool(false);
+            for range in self.indices.ranges() {
+                occupied[range].fill(Json::Bool(false));
             }
         } else {
             if !data["materials"].is_array() {
@@ -347,8 +395,8 @@ impl Cuts {
             let Some(materials) = data["materials"].as_array_mut() else {
                 return;
             };
-            for i in self.indices {
-                materials[i as usize] = Json::from(target);
+            for range in self.indices.ranges() {
+                materials[range].fill(Json::from(target));
             }
         }
         let revision = node
