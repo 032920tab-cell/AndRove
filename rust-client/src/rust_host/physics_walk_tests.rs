@@ -4884,6 +4884,30 @@ fn jump_transfers_to_a_replacement_deck_only_with_contact() {
 }
 
 #[test]
+fn local_jump_switches_conveyors_at_the_ballistic_contact_time() {
+    run(r#"
+        workspace.Gravity=200
+        local belt=block(0,1,0,80,2,80)
+        belt.AssemblyLinearVelocity=v(12,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        h.UseJumpPower=true
+        h.JumpPower=10.5
+        h.Jump=true
+        steps(1)
+        belt.AssemblyLinearVelocity=v(-4,0,0)
+        steps(5)
+        assert(math.abs(root.Position.X-1.2)<.0001,tostring(root.Position))
+        steps(1)
+        local flight=2*10.5/200
+        local expected=12*flight-4*(7/60-flight)
+        assert(math.abs(root.Position.X-expected)<.0001,tostring(root.Position).." expected "..expected)
+        assert(math.abs(root.AssemblyLinearVelocity.X+4)<.001,tostring(root.AssemblyLinearVelocity))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.001)
+    "#);
+}
+
+#[test]
 fn immediate_jump_inherits_the_actual_support() {
     run(r#"
         local belt=block(0,1,0,120,2,12)
