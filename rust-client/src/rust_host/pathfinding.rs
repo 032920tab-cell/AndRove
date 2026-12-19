@@ -1534,7 +1534,7 @@ fn poly_planes(half: [f64;3], shape: i64, mut accept: impl FnMut([f64;3], f64) -
 }
 
 impl ShapeGeometry {
-    fn poly_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64,
+    fn poly_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64, min_up: f64,
         mut visit: impl FnMut(f64,f64) -> bool) -> bool {
         let Self::Polyhedron { frame, half, shape, .. } = self else { return false };
         // At parameter t, the vertical displacement y from the
@@ -1544,17 +1544,19 @@ impl ShapeGeometry {
         let local = mul_rot_t(&frame.rotation, [0,1,2].map(|k| mid[k]-frame.position[k]));
         let step = mul_rot_t(&frame.rotation, delta);
         let vertical = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
-        let mut faces = [(0.,0.,0.); 8];
+        let mut faces = [(0.,0.,0.,true); 8];
         let mut count = 0;
         poly_planes(*half, *shape, |n,e| {
             let dot = |v:[f64;3]| n[0]*v[0]+n[1]*v[1]+n[2]*v[2];
-            faces[count] = (dot(vertical), e-dot(local), -dot(step));
+            let up = dot(vertical);
+            faces[count] = (up, e-dot(local), -dot(step),
+                min_up == 0. || up >= (min_up-1e-7)*dot(n).sqrt());
             count += 1;
             true
         });
         let faces = &faces[..count];
-        for &(up,gap,rate) in faces {
-            if up <= 1e-12 { continue; }
+        for &(up,gap,rate,walkable) in faces {
+            if up <= 1e-12 || !walkable { continue; }
             let (a,b) = (gap/up, rate/up);
             let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
             let mut clip = |x:f64,d:f64| {
@@ -1564,7 +1566,7 @@ impl ShapeGeometry {
                 lo <= hi
             };
             if clip(band+a,b) && clip(band-a,-b)
-                && faces.iter().all(|&(u,g,r)| clip(g-u*a+1e-10,r-u*b)) {
+                && faces.iter().all(|&(u,g,r,_)| clip(g-u*a+1e-10,r-u*b)) {
                 if visit(lo,hi) { return true; }
             }
         }
@@ -1574,12 +1576,14 @@ impl ShapeGeometry {
     // Split at the projected outline and both edges of the foot-height
     // band. Between consecutive roots the upper surface is either always
     // inside the band or always outside it, even on an inclined cylinder.
-    fn curved_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64,
+    fn curved_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64, min_up: f64,
         mut visit: impl FnMut(f64,f64) -> bool) -> bool {
         let Self::Curved { frame, half, shape } = self else { return false };
         let rel = [0,1,2].map(|k| mid[k]-frame.position[k]);
-        // Two endpoints, eight band roots, two side tangencies and four rim roots.
-        let mut cuts = [-0.5; 16];
+        // Two endpoints, eight band roots, two side tangencies, four rim
+        // roots and two crossings of the configured slope threshold.
+        let mut cuts = [-0.5; 18];
+        let threshold = (min_up-1e-7).max(0.);
         cuts[1] = 0.5;
         let mut count = 2;
         let mut add = |t: f64| {
@@ -1602,6 +1606,9 @@ impl ShapeGeometry {
         if *shape == 0 {
             let r = half[0];
             circle([rel[0],rel[2]], [delta[0],delta[2]], r, &mut add);
+            if threshold > 0. {
+                circle([rel[0],rel[2]], [delta[0],delta[2]], r*(1.-threshold*threshold).sqrt(), &mut add);
+            }
             let speed = delta.iter().map(|x| x*x).sum::<f64>();
             if speed > 0. {
                 for edge in [-band,band] {
@@ -1630,6 +1637,12 @@ impl ShapeGeometry {
             if cross(v) != 0. {
                 let limit = r*u[1].hypot(u[2]);
                 for side in [-limit,limit] { add((side-cross(p))/cross(v)); }
+                // On the curved wall, up² = |vertical_yz|² - (cross/r)².
+                let slope_sq = u[1]*u[1]+u[2]*u[2]-threshold*threshold;
+                if threshold > 0. && slope_sq > 0. {
+                    let edge = r*slope_sq.sqrt();
+                    for side in [-edge,edge] { add((side-cross(p))/cross(v)); }
+                }
             }
             // Eliminate vertical displacement at each cap without dividing
             // by a nearly horizontal axis. Horizontal caps were cut above.
@@ -1643,8 +1656,8 @@ impl ShapeGeometry {
         cuts[..count].sort_unstable_by(f64::total_cmp);
         cuts[..count].windows(2).any(|pair| {
             let t = (pair[0]+pair[1])*0.5;
-            pair[0] < pair[1] && self.vertical_span_at(mid[0]+t*delta[0],mid[2]+t*delta[2])
-                .is_some_and(|(_,top)| (top-mid[1]-t*delta[1]).abs() <= band)
+            pair[0] < pair[1] && self.column::<true>(mid[0]+t*delta[0],mid[2]+t*delta[2])
+                .is_some_and(|(_,top,up)| up >= threshold && (top-mid[1]-t*delta[1]).abs() <= band)
                 && visit(pair[0],pair[1])
         })
     }
@@ -2179,6 +2192,45 @@ fn shortcut_checks_use_the_combined_rate_on_a_thin_strip() {
 }
 
 #[test]
+fn walk_and_smoothing_check_slope_between_supported_samples() {
+    for kind in ["block","mesh","hull","cylinder","ball"] {
+        let (lua, ctx, _) = super::pathfinding_tests::setup();
+        lua.globals().set("kind",kind).unwrap();
+        lua.load(r#"
+            local v=Vector3.new
+            for _,x in {-15.8,16.8} do
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.Size,p.Position=true,v(32,1,10),v(x,-.5,0)
+            end
+            local bridge=Instance.new("Part")
+            bridge.Size=v(.8,.1,6)
+            if kind=="mesh" or kind=="hull" then
+                local g=game:GetService("GeometryService")
+                bridge=if kind=="mesh" then g:BakeToMeshAsync(bridge)
+                    else g:BakeToMeshAsync(bridge,{CollisionFidelity=Enum.CollisionFidelity.Hull})
+            end
+            bridge.Anchored,bridge.Parent=true,workspace
+            if kind=="cylinder" or kind=="ball" then
+                bridge.Shape=if kind=="ball" then Enum.PartType.Ball else Enum.PartType.Cylinder
+                bridge.Size=if kind=="ball" then v(1,1,1) else v(.8,1,1)
+                bridge.Position=v(.5,-.4,.3)
+            else
+                bridge.CFrame=CFrame.new(.5,-.12,0)*CFrame.Angles(math.pi/4,0,0)
+            end
+        "#).exec().unwrap();
+        let mut params=AgentParameters::navigation_default();
+        let nav=NavWorld::build(&ctx,&params,Bounds { low:[-8.;3],high:[8.;3] }).unwrap();
+        for (angle,allowed) in [(60_f64,true),(20.,false)] {
+            params.min_surface_up=angle.to_radians().cos();
+            for (a,b) in [([0.;3],[2.,0.,0.]),([2.,0.,0.],[0.;3])] {
+                assert_eq!(check_walk_step(&nav,&params,a,b),allowed,"walk {kind} {angle}");
+                assert_eq!(walk_los_clear(&nav,&params,a,b,1.,""),allowed,"smooth {kind} {angle}");
+            }
+        }
+    }
+}
+
+#[test]
 fn floor_boundaries_charge_distance_in_either_direction() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -2651,7 +2703,7 @@ fn triangle_walk([a,b,c]: &[[f64;3];3], mid: [f64;3], delta: [f64;3], tolerance:
     Some((a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1]))
 }
 
-fn triangle_support(pts: &[[f64;3];3], mid: [f64;3], delta: [f64;3], band: f64) -> Option<(f64,f64)> {
+fn triangle_support(pts: &[[f64;3];3], mid: [f64;3], delta: [f64;3], band: f64, min_up: f64) -> Option<(f64,f64)> {
     let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
     let mut inside = |a:f64,d:f64| {
         if d > 0. { lo = lo.max(-a/d); }
@@ -2660,6 +2712,15 @@ fn triangle_support(pts: &[[f64;3];3], mid: [f64;3], delta: [f64;3], band: f64) 
         lo <= hi
     };
     let (height,slope) = triangle_walk(pts,mid,delta,1e-6,&mut inside)?;
+    if min_up > 0. {
+        let [a,b,c] = pts;
+        let u = [0,1,2].map(|k| b[k]-a[k]);
+        let v = [0,1,2].map(|k| c[k]-a[k]);
+        let nx = u[1]*v[2]-u[2]*v[1];
+        let ny = u[2]*v[0]-u[0]*v[2];
+        let nz = u[0]*v[1]-u[1]*v[0];
+        if ny.abs() < (min_up-1e-7)*(nx*nx+ny*ny+nz*nz).sqrt() { return None; }
+    }
     let gap = mid[1]-height;
     let rate = delta[1]-slope;
     (inside(band+gap,rate) && inside(band-gap,-rate)).then_some((lo,hi))
@@ -2669,7 +2730,7 @@ impl NavWorld {
     // A point sample on either bank does not prove the space between
     // them is supported. Reject uncovered intervals, leaving actual
     // standing height and slope checks to the ordinary layer probes.
-    fn spans_gap(&self, from: [f64;3], to: [f64;3], samples: usize, band: f64) -> bool {
+    fn spans_gap(&self, from: [f64;3], to: [f64;3], samples: usize, band: f64, min_up: f64) -> bool {
         if self.solids.len() == 1 && matches!(self.solids[0].geom, ShapeGeometry::AxisAlignedYBox { .. }) {
             return false;
         }
@@ -2704,7 +2765,7 @@ impl NavWorld {
                     lo <= hi
                 };
                 if let ShapeGeometry::Triangle { pts } = &solid.geom {
-                    let Some(span) = triangle_support(pts,mid,delta,band) else { continue };
+                    let Some(span) = triangle_support(pts,mid,delta,band,min_up) else { continue };
                     (lo,hi) = span;
                 } else if matches!(solid.geom, ShapeGeometry::Interior(_)) {
                     // The shell tests containment, not support. Only the
@@ -2720,17 +2781,17 @@ impl NavWorld {
                     if ![0,2].into_iter().all(|k| clip(mid[k]-(b.low[k]+b.high[k])*0.5,
                         delta[k],(b.high[k]-b.low[k])*0.5)) { continue; }
                     if matches!(solid.geom, ShapeGeometry::Curved { .. }) {
-                        if solid.geom.curved_crossings(mid,delta,band,cover) { break; }
+                        if solid.geom.curved_crossings(mid,delta,band,min_up,cover) { break; }
                         continue;
                     }
                     if matches!(solid.geom, ShapeGeometry::Polyhedron { .. }) {
-                        if solid.geom.poly_crossings(mid,delta,band,cover) { break; }
+                        if solid.geom.poly_crossings(mid,delta,band,min_up,cover) { break; }
                         continue;
                     }
                     if let ShapeGeometry::Hull { mesh, index, floors } = &solid.geom {
                         let faces = floors.get_or_init(|| mesh.navigation_hull_faces(*index));
                         if !faces.is_empty() {
-                            if faces.iter().filter_map(|pts| triangle_support(pts,mid,delta,band))
+                            if faces.iter().filter_map(|pts| triangle_support(pts,mid,delta,band,min_up))
                                 .any(|(a,b)| cover(a,b)) { break; }
                             continue;
                         }
@@ -3579,14 +3640,14 @@ impl NavWorld {
                 if !relevant(obs.cost_mult) { continue; }
                 if matches!(obs.geom, ShapeGeometry::Curved { .. }) {
                     let t = |v| (i as f64 + 0.5 + v) / samples as f64;
-                    if obs.geom.curved_crossings(mid, delta, 0.12, |a,b| visit(obs.cost_mult,t(a),t(b))) {
+                    if obs.geom.curved_crossings(mid, delta, 0.12, 0., |a,b| visit(obs.cost_mult,t(a),t(b))) {
                         return true;
                     }
                     continue;
                 }
                 if matches!(obs.geom, ShapeGeometry::Polyhedron { .. }) {
                     let t = |v| (i as f64 + 0.5 + v) / samples as f64;
-                    if obs.geom.poly_crossings(mid, delta, 0.12, |a,b| visit(obs.cost_mult,t(a),t(b))) {
+                    if obs.geom.poly_crossings(mid, delta, 0.12, 0., |a,b| visit(obs.cost_mult,t(a),t(b))) {
                         return true;
                     }
                     continue;
@@ -4228,7 +4289,7 @@ fn check_walk_step(
     let step_band = params.step_band();
 
     if dy >= -STEP_CLIMB - 1e-4 {
-        if nav.spans_gap(p1,p2,samples,rise+0.35) { return false; }
+        if nav.spans_gap(p1,p2,samples,rise+0.35,params.min_surface_up) { return false; }
         if nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
         // Walk on flat ground, ramps, or steps within the configured rise.
         let mut support = p1[1];
@@ -5328,7 +5389,7 @@ fn walk_los_clear(
     }
     let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
-    if nav.spans_gap(p1,p2,n,0.25) || nav.crosses_forbidden_floor(p1,p2,n) { return false; }
+    if nav.spans_gap(p1,p2,n,0.25,params.min_surface_up) || nav.crosses_forbidden_floor(p1,p2,n) { return false; }
     let costly = |a,b,price:f64,fraction:f64| {
         let samples = (fraction * n as f64).ceil().max(1.) as usize;
         nav.floor_crossings(a, b, samples,
