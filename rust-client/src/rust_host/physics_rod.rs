@@ -456,6 +456,22 @@ pub(super) fn force_travel(bodies: &[SimulatedAssembly], dt: f64) -> Vec<Aabb3> 
     let zero = Aabb3 { min: [0.;3], max: [0.;3] };
     for (i,body) in bodies.iter().enumerate() {
         for mover in &body.movers {
+            if let MoverSpec::LinearVelocity(drive) = mover {
+                if travel.is_empty() { travel.resize(bodies.len(),zero); }
+                drive.sweep_travel(i,bodies,dt,&mut travel);
+                continue;
+            }
+            if let MoverSpec::BodyVelocity { velocity, max_force, p } = mover {
+                if travel.is_empty() { travel.resize(bodies.len(),zero); }
+                let scale = dt/body.mass;
+                let gain = (p*scale).min(1.);
+                let delta = std::array::from_fn(|k| {
+                    let cap = max_force[k].max(0.)*scale;
+                    ((velocity[k]-body.lin_vel[k])*gain).clamp(-cap,cap)*dt
+                });
+                travel[i] = travel[i].swept(delta);
+                continue;
+            }
             let MoverSpec::Force { force,frame,.. } = mover else { continue };
             if travel.is_empty() { travel.resize(bodies.len(),zero); }
             let delta = scale3(*force,dt*dt/body.mass);

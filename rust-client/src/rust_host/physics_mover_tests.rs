@@ -3212,6 +3212,66 @@ fn rail_turnaround_hits_a_body_falling_into_the_sweep() {
 }
 
 #[test]
+fn rail_reversal_sweeps_velocity_driven_crossings() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        for _,mode in {"legacy","vector","line","plane","reference"} do
+            local target,att=body(0)
+            target.Size,target.CanCollide=Vector3.one*.25,true
+            target.Position=v(1,51.2,0)
+            local drive=Instance.new(if mode=="legacy" then "BodyVelocity" else "LinearVelocity",target)
+            if mode=="legacy" then
+                drive.MaxForce=v(0,1e6,0)
+                drive.P=1e6
+                drive.Velocity=v(0,-120,0)
+            else
+                drive.Attachment0=att
+                drive.RelativeTo=Enum.ActuatorRelativeTo.World
+                drive.ForceLimitsEnabled=false
+                if mode=="line" then
+                    drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                    drive.LineDirection=Vector3.yAxis
+                    drive.LineVelocity=-120
+                elseif mode=="plane" then
+                    drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Plane
+                    drive.PrimaryTangentAxis=Vector3.xAxis
+                    drive.SecondaryTangentAxis=Vector3.yAxis
+                    drive.PlaneVelocity=Vector2.new(0,-120)
+                else
+                    drive.VectorVelocity=v(0,-120,0)
+                    if mode=="reference" then
+                        drive.Attachment1=a
+                        drive.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                    end
+                end
+            end
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            step()
+            assert(target.Position.Y>49.21,mode.." missed crossing "..target.Position.Y)
+            -- A later crossing at x=1.5 is beyond the stop. An
+            -- unconstrained outward sweep would hit it at 1/80 s.
+            target.CFrame=p.CFrame+v(1.5,1.5,0)
+            target.AssemblyLinearVelocity=Vector3.zero
+            target.AssemblyAngularVelocity=Vector3.zero
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            q.AssemblyAngularVelocity=Vector3.zero
+            step()
+            near(target.Position,p.Position+v(1.5,-.5,0),mode.." unreachable target")
+            near(q.Position,p.Position,mode.." rebound travel")
+            target:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn rail_turnaround_hits_a_body_accelerating_into_the_sweep() {
     run(r#"
         p.Anchored=true
