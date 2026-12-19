@@ -657,6 +657,13 @@ impl NodeMap {
         }
     }
 
+    /// Snapshot overrides change collision data only, never hierarchy or tags.
+    pub(crate) fn terrain_region_mut(&mut self, id: &str, bounds: [[i32; 3]; 2]) -> Option<&mut super::NodeData> {
+        self.note_terrain_region(id, bounds);
+        let entry = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)?;
+        Some(Rc::make_mut(entry).data_mut())
+    }
+
     pub(crate) fn terrain_epoch(&self) -> u64 {
         self.terrain_epoch
     }
@@ -2651,6 +2658,22 @@ mod tests {
         assert_ne!(restored, changed);
         map.remove("p");
         assert_ne!(map.roster_epoch, restored);
+    }
+
+    #[test]
+    fn snapshot_regions_keep_adjacent_property_writes_global() {
+        let mut map = NodeMap::default();
+        let mut terrain = node("lake", "ws");
+        terrain.class_name = "Terrain".into();
+        map.insert("lake".into(), terrain);
+        let cursor = map.sync_cursor();
+        let bounds = [[2; 3], [5; 3]];
+        map.data_mut("lake").unwrap();
+        map.terrain_region_mut("lake", bounds).unwrap();
+        map.data_mut("lake").unwrap();
+        let mut changes = Vec::new();
+        assert!(map.physics_changes_since(cursor, |_, region| changes.push(region)));
+        assert_eq!(changes, [None, Some(bounds), None]);
     }
 
     #[test]

@@ -344,7 +344,7 @@ impl Cuts {
         Ok(exact)
     }
 
-    pub(super) fn apply(mut self, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    pub(super) fn apply(mut self, ctx: &WorldRef, id: &str, edited: &mut Option<[[i32; 3]; 2]>) -> mlua::Result<()> {
         if let Some(pending) = self.pending.take() {
             let mut cells = match pending {
                 PendingCuts::Empty => return Ok(()),
@@ -358,7 +358,7 @@ impl Cuts {
                         return Ok(());
                     }
                     self.record_box(min, end);
-                    self.update(ctx, id, MATERIAL_AIR);
+                    self.update(ctx, id, MATERIAL_AIR, edited);
                     return Ok(());
                 }
                 PendingCuts::Ordered { min, max, last } => PendingCuts::prefix(min, max, last),
@@ -412,7 +412,7 @@ impl Cuts {
                 }
             }
         }
-        self.update(ctx, id, MATERIAL_AIR);
+        self.update(ctx, id, MATERIAL_AIR, edited);
         Ok(())
     }
 
@@ -462,11 +462,12 @@ impl Cuts {
                 }
             }
         }
-        self.update(ctx, id, to);
+        let mut edited = Some([min, max.map(|x| x.saturating_sub(1))]);
+        self.update(ctx, id, to, &mut edited);
         Ok(())
     }
 
-    fn update(self, ctx: &WorldRef, id: &str, target: i32) {
+    fn update(self, ctx: &WorldRef, id: &str, target: i32, edited: &mut Option<[[i32; 3]; 2]>) {
         if self.indices.0.is_empty() {
             return;
         }
@@ -485,9 +486,13 @@ impl Cuts {
             }
         }
         let mut w = ctx.borrow_mut();
-        let Some(node) = w.nodes.data_mut(id) else {
-            return;
+        // Consume the shared notification only on a real snapshot write.
+        // Otherwise the sparse overlay still needs to publish its own edit.
+        let node = match edited.take() {
+            Some(bounds) => w.nodes.terrain_region_mut(id, bounds),
+            None => w.nodes.data_mut(id),
         };
+        let Some(node) = node else { return; };
         let key = "CollisionGeometry";
         if self.split != [1; 3] || self.shape != self.source_shape {
             // Build the new grid straight from the current receipt or

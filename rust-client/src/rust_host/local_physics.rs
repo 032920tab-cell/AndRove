@@ -20078,6 +20078,42 @@ mod tests {
     }
 
     #[test]
+    fn distant_snapshot_edits_leave_terrain_sleepers_idle() {
+        let (lua,ctx,sched) = setup_world(vec![json!({
+            "id":"land","name":"Terrain","class_name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CanTouch":true,"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[0,20,0],"cell_size":[4,4,4],
+                "dimensions":[21,1,1],"occupancy":vec![true;21],"material":896
+            }}
+        })]);
+        lua.load(r#"
+            t=workspace.Terrain
+            p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.Position=Vector3.new(2,28,2)
+            p.AssemblyLinearVelocity=-Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),1);
+        let before=state.borrow().runs;
+        let epoch=ctx.borrow().nodes.terrain_epoch();
+        lua.load(r#"
+            t:ReplaceMaterial(Region3.new(Vector3.new(80,20,0),Vector3.new(84,24,4)),
+                4,Enum.Material.Rock,Enum.Material.Sand)
+        "#).exec().unwrap();
+        assert_ne!(ctx.borrow().nodes.terrain_epoch(),epoch);
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(state.borrow().runs,before,"distant material replacement");
+        lua.load("t:FillBlock(CFrame.new(82,22,2),Vector3.one*4,Enum.Material.Air)").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(state.borrow().runs,before,"distant cut");
+        lua.load("t:FillBlock(CFrame.new(2,22,2),Vector3.one*4,Enum.Material.Air)").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(p.Position.Y<25)").exec().unwrap();
+    }
+
+    #[test]
     fn distant_voxel_writes_leave_terrain_sleepers_idle() {
         let (lua,ctx,sched) = setup_world(Vec::new());
         lua.load(r#"

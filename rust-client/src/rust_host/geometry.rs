@@ -6885,11 +6885,12 @@ pub(crate) mod terrain_voxels {
             grid.cuts = cuts;
             let initially_empty = grid.is_empty();
             let res = f(grid);
-            let edited = grid.edited.take();
+            let mut edited = grid.edited.take();
+            let had_cell_edits = edited.is_some();
             let mut rollback_error = None;
             if let Some(mut cuts) = grid.cuts.take() {
                 let undo = cuts.undo.as_mut().map(std::mem::take);
-                if let Err(error) = cuts.apply(ctx, terrain_id) {
+                if let Err(error) = cuts.apply(ctx, terrain_id, &mut edited) {
                     // The snapshot has not been changed. Undo the sparse
                     // side in reverse order, including water and bounds.
                     for (cell, old) in undo.unwrap_or_default().into_iter().rev() {
@@ -6923,7 +6924,7 @@ pub(crate) mod terrain_voxels {
             // write may already have changed the cells under a body.
             if let Some(bounds) = edited {
                 ctx.borrow_mut().nodes.note_terrain_region(terrain_id, bounds);
-            } else if cleared {
+            } else if cleared && !had_cell_edits {
                 ctx.borrow_mut().nodes.note_terrain_edit(terrain_id);
             }
             res.map(Some)
