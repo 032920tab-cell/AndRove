@@ -17819,6 +17819,37 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_ball_contacts_ramp_faces_edges_and_corners() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            local model = Instance.new("Model", workspace)
+            local p = Instance.new("Part", model)
+            p.Anchored, p.Size, p.Shape = true, v(10,10,10), Enum.PartType.Ball
+            model.PrimaryPart = p
+            for _,class in {"WedgePart","CornerWedgePart"} do
+                local ramp = Instance.new(class,workspace)
+                ramp.Anchored, ramp.Size = true, v(16,16,16)
+                local sign = if class == "WedgePart" then 1 else -1
+                local function check(x,z,lift)
+                    model:MoveTo(v(x,20,z*sign))
+                    assert(math.abs(p.Position.Y-20-lift)<.0001, class.." "..tostring(p.Position).." expected lift "..lift)
+                end
+                ramp.CFrame = CFrame.new(0,20,0)
+                check(6,0,5*math.sqrt(2))
+                check(11,0,4*math.sqrt(2))
+                check(11,12,0)
+                check(11,11,8+math.sqrt(7))
+                check(13,5,0)
+                ramp.CFrame = CFrame.fromMatrix(v(0,20,0),v(0,1,0),v(-1,0,0))
+                check(-3,-4.1,0)
+                check(-3,-4,8+math.sqrt(.5))
+                ramp:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn model_move_to_distinguishes_sloped_wedge_contact_from_penetration() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"

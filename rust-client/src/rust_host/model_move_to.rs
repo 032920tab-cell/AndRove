@@ -237,6 +237,84 @@ fn sphere_box_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     (high > y).then_some((low - y, high - y))
 }
 
+// Sweep the ball center against the ramp expanded by its radius. The
+// boundary consists of translated faces, round edges and vertex spheres.
+// The expanded ramp is convex, so the extreme hits bound one interval.
+fn sphere_ramp_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    let (ball, ramp, sign) = if a.shape == 0 { (a,b,1.) } else { (b,a,-1.) };
+    let radius = ball.half.into_iter().fold(f64::INFINITY, f64::min);
+    let [x,y,z] = ball.frame.relative_to(ramp.frame.p).p;
+    let r = ramp.frame.r;
+    let [w,h,d] = ramp.half;
+    let corner = ramp.shape == 4;
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut hit = |t: f64| {
+        let lift = sign * (t-y);
+        low = low.min(lift);
+        high = high.max(lift);
+    };
+    // Intersect each offset plane, then check that its contact point
+    // lies on the finite face. All half-space normals point outwards.
+    let planes = [
+        ([1.,0.,0.],w), ([-1.,0.,0.],w), ([0.,-1.,0.],h),
+        ([0.,0.,if corner { -1. } else { 1. }],d),
+        ([0.,d,if corner { h } else { -h }],0.), ([-h,w,0.],0.),
+    ];
+    let planes = &planes[..if corner { 6 } else { 5 }];
+    let dot = |u: [f64;3], v: [f64;3]| u[0]*v[0]+u[1]*v[1]+u[2]*v[2];
+    let base = [0,1,2].map(|i| x*r[i]+z*r[i+6]);
+    let up = [r[3],r[4],r[5]];
+    for &(n,offset) in planes {
+        let len = dot(n,n).sqrt();
+        let speed = dot(n,up);
+        let gap = offset + radius*len - dot(n,base);
+        if speed.abs() <= 1e-12*len {
+            if gap <= 1e-10*len { return None; }
+            continue;
+        }
+        let t = gap/speed;
+        let point = std::array::from_fn(|i| base[i]+up[i]*t-n[i]*radius/len);
+        if planes.iter().all(|&(m,k)| dot(m,point) <= k+1e-9) { hit(t); }
+    }
+    let vertices = [
+        [-w,-h,-d],[w,-h,-d],[w,-h,d],[-w,-h,d],
+        if corner { [w,h,-d] } else { [-w,h,d] },[w,h,d],
+    ].map(|p| [0,1,2].map(|i| dot(p,[r[3*i],r[3*i+1],r[3*i+2]])));
+    for &[vx,vy,vz] in &vertices[..if corner { 5 } else { 6 }] {
+        let slack = radius*radius - (x-vx).powi(2) - (z-vz).powi(2);
+        if slack > 0. {
+            hit(vy-slack.sqrt());
+            hit(vy+slack.sqrt());
+        }
+    }
+    let edges: &[(usize,usize)] = if corner {
+        &[(0,1),(1,2),(2,3),(3,0),(0,4),(1,4),(2,4),(3,4)]
+    } else {
+        &[(0,1),(1,2),(2,3),(3,0),(0,4),(1,5),(2,5),(3,4),(4,5)]
+    };
+    for &(i,j) in edges {
+        let [ax,ay,az] = vertices[i];
+        let [bx,by,bz] = vertices[j];
+        let (dx,dy,dz) = (bx-ax,by-ay,bz-az);
+        let length = dx.hypot(dz);
+        if length < 1e-12 { continue; } // vertical: endpoints suffice
+        let along = ((x-ax)*dx+(z-az)*dz)/length;
+        let across = ((x-ax)*dz-(z-az)*dx)/length;
+        let slack = radius*radius-across*across;
+        if slack <= 0. { continue; }
+        let span = slack.sqrt()*length.hypot(dy)/length;
+        let mid = along*dy/length;
+        for t in [mid-span,mid+span] {
+            let projection = along*length+t*dy;
+            if projection >= 0. && projection <= length*length+dy*dy {
+                hit(ay+t);
+            }
+        }
+    }
+    (high > 0. && high > low+1e-8).then_some((low,high))
+}
+
 // The sphere center must stay one radius from the finite cylinder. For
 // vertical and horizontal axes, either the radial or axial gap is constant
 // throughout the lift, including at the circular rim.
@@ -500,6 +578,9 @@ fn ramp_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
 // upward translations that would intersect two oriented part bounds. Touching
 // faces are allowed, so a model on a floor does not move on every call.
 fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
+    if matches!((a.shape,b.shape), (0,3 | 4) | (3 | 4,0)) {
+        return sphere_ramp_heights(a,b);
+    }
     if matches!((a.shape,b.shape), (3 | 4, 1 | 3 | 4) | (1, 3 | 4)) {
         return ramp_heights(a,b);
     }
@@ -919,6 +1000,39 @@ fn model_move_to_crossed_drums_match_common_support_planes() {
                 let (low, high) = blocked_heights(first, second).unwrap();
                 assert!((high - p[1] - q[1]).abs() < 1e-8, "{i} {j}: {high}");
                 assert_eq!(low, -high);
+            }
+        }
+    }
+}
+
+#[test]
+fn model_move_to_ball_ramp_intervals_match_signed_distance_in_both_orders() {
+    for shape in [3,4] {
+        for i in 0..16 {
+            let (s,c) = (i as f64*0.37).sin_cos();
+            let (u,v) = (i as f64*0.23).sin_cos();
+            let r = [c,-s*v,s*u, s,c*v,-c*u, 0.,u,v];
+            let ramp = BoxPose {
+                frame: Frame { p: [0.;3], r }, shape, half: [1.,2.,3.], mesh: None,
+            };
+            for x in -4..=4 {
+                let mut ball = BoxPose {
+                    frame: Frame { p: [x as f64,-6.,1.2], ..Frame::identity() },
+                    shape: 0, half: [1.25;3], mesh: None,
+                };
+                let forward = blocked_heights(&ball,&ramp);
+                ball.frame.p[1] = 6.;
+                let reverse = blocked_heights(&ramp,&ball);
+                for step in 0..=48 {
+                    let y = step as f64*0.25-6.;
+                    let point = [0,1,2].map(|k| x as f64*r[k]+y*r[k+3]+1.2*r[k+6]);
+                    let (_,gap) = geometry::wedge_distance(point,ramp.half,shape.into());
+                    if (gap-1.25).abs() < 1e-7 { continue; }
+                    for (interval,t) in [(forward,6.+y),(reverse,6.-y)] {
+                        assert_eq!(interval.is_some_and(|(lo,hi)| lo<t && t<hi),gap<1.25,
+                            "shape={shape} rotation={i} x={x} y={y} gap={gap} interval={interval:?}");
+                    }
+                }
             }
         }
     }
