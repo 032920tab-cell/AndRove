@@ -3968,6 +3968,38 @@ fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: 
     Collider::from_half(ShapeKind::of("Part", Some(shape)), center, rotation, half, false).contains(origin)
 }
 
+// Intersect each triangle with the vertical plane of the scan. In that
+// plane the coordinates are ray distance and starting height, even when
+// the sensor looks uphill. Only keep the segment within the ray's reach.
+fn ladder_face_cuts(face: [[f64;3];3], origin: [f64;3], dir: [f64;3], reach: f64,
+    cut: &mut impl FnMut(f64) -> bool) -> bool {
+    let horizontal = dir[0]*dir[0] + dir[2]*dir[2];
+    if horizontal < 1e-16 { return true; }
+    let points = face.map(|p| {
+        let x = p[0]-origin[0];
+        let z = p[2]-origin[2];
+        let t = (x*dir[0]+z*dir[2])/horizontal;
+        [x*dir[2]-z*dir[0], t, p[1]-t*dir[1]]
+    });
+    let mut first = None;
+    for i in 0..3 {
+        let a = points[i];
+        let b = points[(i+1)%3];
+        if (a[0] < 0.) == (b[0] < 0.) { continue; }
+        let u = a[0]/(a[0]-b[0]);
+        let t = a[1]+u*(b[1]-a[1]);
+        let y = a[2]+u*(b[2]-a[2]);
+        if let Some((t0,y0)) = first {
+            if (t < 0. && t0 < 0.) || (t > reach && t0 > reach) { return true; }
+            if t == t0 { return cut(y0) && cut(y); }
+            let height = |d: f64| y0+(y-y0)*((d.clamp(0.,reach)-t0)/(t-t0));
+            return cut(height(t0)) && cut(height(t));
+        }
+        first = Some((t,y));
+    }
+    true
+}
+
 /// Split ladder scans at nearby part boundaries. The caller's
 /// regular grid still samples curved surfaces and gaps inside mesh bounds.
 /// Also report whether a truss could intersect this scan. If the boundary
@@ -3989,7 +4021,7 @@ pub(crate) fn ladder_cuts(
     let window = RayCache::select_window(&world, bounds, false);
     let cache = world.ray_cache.borrow();
     let mut nearby = false;
-    let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3]| -> mlua::Result<bool> {
+    let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3], displaced: bool| -> mlua::Result<bool> {
         if row.flags & PREP_POSE != 0 && (!bounds.overlaps_center_extents(pos, ext)
             || !crate::humanoid_motion::ladder_strip_overlaps(origin, dir, pos, ext))
         {
@@ -4001,6 +4033,34 @@ pub(crate) fn ladder_cuts(
             return Ok(true);
         }
         nearby |= class == "TrussPart";
+        if row.part_class() == PartClass::TriangleMesh && moving_mesh(&world, &row.id) {
+            let (pos,rot) = if displaced || row.flags & PREP_POSE != 0 {
+                (pos,rot)
+            } else {
+                let frame = read_frame(&world::get_property_from_world(&world, &row.id, "CFrame")?)?;
+                let half = scale3(point(&world::get_property_from_world(&world,&row.id,"Size")?)?,0.5);
+                if !bounds.overlaps_center_extents(frame.position, obb_world_extents(&frame.rotation,half,false)) {
+                    return Ok(true);
+                }
+                (frame.position,frame.rotation)
+            };
+            if let Some(mesh) = FixedGeometry::local(ctx, &row.id) {
+                let mut room = true;
+                let transform = |v: [f64;3]| std::array::from_fn(|i|
+                    pos[i]+rot[i*3]*v[0]+rot[i*3+1]*v[1]+rot[i*3+2]*v[2]);
+                let center = scale3(add3(bounds.low,bounds.high),0.5);
+                let half = scale3(sub3(bounds.high,bounds.low),0.5);
+                let local = mul_t(rot,sub3(center,pos));
+                let extent = std::array::from_fn(|i|
+                    rot[i].abs()*half[0]+rot[3+i].abs()*half[1]+rot[6+i].abs()*half[2]);
+                if mesh.walk_faces(sub3(local,extent),add3(local,extent),1e-7, |face| {
+                    if room {
+                        room = ladder_face_cuts(face.map(transform),origin,dir,reach,
+                            &mut |y| crate::humanoid_motion::insert_ladder_cut(cuts,&mut n,y));
+                    }
+                }) { return Ok(room); }
+            }
+        }
         if row.flags & PREP_POSE == 0 {
             return Ok(true);
         }
@@ -4017,7 +4077,7 @@ pub(crate) fn ladder_cuts(
             if pose.owner == owner { continue; }
             let Some(i) = cache.find(pose.id) else { continue };
             let row = &cache.parts[i];
-            if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false))? {
+            if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false), true)? {
                 return Ok((n, any_truss));
             }
         }
@@ -4026,7 +4086,7 @@ pub(crate) fn ladder_cuts(
         if moving.is_some_and(|(s,_)| s.displaced.contains(row.id.as_ref())) {
             continue;
         }
-        if !add(row, row.pos, row.rotation(), row.ext)? { return Ok((n, any_truss)); }
+        if !add(row, row.pos, row.rotation(), row.ext, false)? { return Ok((n, any_truss)); }
     }
     Ok((n, nearby))
 }

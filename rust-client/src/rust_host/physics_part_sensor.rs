@@ -717,6 +717,36 @@ mod checks {
     }
 
     #[test]
+    fn ladder_sensor_resolves_thin_rungs_inside_a_single_mesh() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v=Vector3.new
+            local model=Instance.new("Model")
+            for _,y in {-0.5,0.5} do
+                local p=Instance.new("Part",model)
+                p.Anchored,p.Size,p.Position=true,v(4,.0625,.5),v(0,y,0)
+            end
+            local ladder=game:GetService("GeometryService"):BakeToMeshAsync(model)
+            ladder.Anchored,ladder.Parent=true,workspace
+            local root=Instance.new("Part",workspace)
+            root.Anchored=true
+            local s=Instance.new("ControllerPartSensor",root)
+            s.LadderSearchHeight,s.LadderSearchOffset,s.SearchDistance=64,0,4
+            for _,angle in {0,.65} do
+                root.CFrame=CFrame.new(0,20,0)*CFrame.Angles(0,angle,0)
+                ladder.CFrame=root.CFrame*CFrame.new(0,1.5,-2)
+                for _,mode in {Enum.SensorMode.Ladder,Enum.SensorMode.ClassicLadder} do
+                    s.SensorMode=mode
+                    assert(s.SensedPart==ladder,"missed mesh rungs")
+                    assert(math.abs(s.HitFrame.Position.Y-21)<.032)
+                end
+                ladder.CFrame=root.CFrame*CFrame.new(0,1.5,-6)
+                assert(s.SensedPart==nil)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn diagonal_ladder_scan_skips_side_clutter() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"
