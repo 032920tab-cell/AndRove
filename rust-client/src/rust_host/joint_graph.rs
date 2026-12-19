@@ -1832,19 +1832,11 @@ pub(super) fn break_attached_joints(
 /// The Workspace or WorldModel `id` is in, if any: joints only act there.
 pub(super) fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
     let w = ctx.borrow();
-    let mut current = w.nodes.parent(id).flatten();
-    let mut remaining = w.nodes.len();
-    while let Some(node) = current {
-        if w.nodes.class_name(&node).is_some_and(|class| world::class_is_a_pub(class, "WorldRoot")) {
-            return Some(node);
-        }
-        if remaining == 0 {
-            return None;
-        }
-        remaining -= 1;
-        current = w.nodes.parent(&node).flatten();
-    }
-    None
+    // Start above the object: a nested WorldModel belongs to its enclosing
+    // world, but its children belong to the model. Retained destroyed nodes
+    // must not bridge a disconnected subtree back into a simulation.
+    let parent = w.nodes.live_parent_str(id)?;
+    walk_container(&w, &parent, false, true).ok().flatten()
 }
 
 // Both public queries use the solver's registration rule: two distinct

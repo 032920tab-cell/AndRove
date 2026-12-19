@@ -1014,6 +1014,37 @@ mod checks {
         lua.load(format!("{SETUP}\n{body}")).exec().unwrap();
     }
     #[test]
+    fn controller_and_collision_queries_require_live_ancestry() {
+        let (lua, ctx, _) = tests::setup_world(vec![
+            json!({"id":"rig","class_name":"Model","name":"Rig","parent":"ws"}),
+            json!({"id":"drivers","class_name":"Folder","name":"Drivers","parent":"ws"}),
+        ]);
+        lua.load(format!(r#"{SETUP}
+            p.Parent = workspace.Rig
+            m.Parent = workspace.Drivers
+            m.ActiveController = a
+            local floor = workspace.Baseplate
+            function checkRoots(active, collidable)
+                assert(a.Active == active, "controller activity")
+                local ok, result = pcall(function() return p:CanCollideWith(floor) end)
+                assert(ok == collidable and (not ok or result), "collision membership")
+            end
+            checkRoots(true, true)
+        "#)).exec().unwrap();
+        for (id, expected) in [
+            ("drivers", "checkRoots(false, true)"),
+            ("rig", "checkRoots(false, false)"),
+        ] {
+            ctx.borrow_mut().nodes.get_mut(id).unwrap().destroyed = true;
+            lua.load(expected).exec().unwrap();
+            ctx.borrow_mut().nodes.get_mut(id).unwrap().destroyed = false;
+            lua.load("checkRoots(true, true)").exec().unwrap();
+        }
+        ctx.borrow_mut().nodes.get_mut("rig").unwrap().parent = Some("rig".into());
+        lua.load("checkRoots(false, false)").exec().unwrap();
+    }
+
+    #[test]
     fn manager_climb_catches_truss_during_fall_only_with_automatic_sensor() {
         for mode in ["Manual", "OnRead"] {
             run(&format!(
