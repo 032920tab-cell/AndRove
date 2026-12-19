@@ -844,6 +844,10 @@ fn serialized_material_variant_drives_density_and_mass_updates() {
                     assert(part.MaterialVariant == name, part.Name..":"..part.MaterialVariant)
                     assert(math.abs(part.CurrentPhysicalProperties.Density-density)<.001)
                     assert(math.abs(part:GetMass()-8*density)<.001)
+                    local copy = part:Clone()
+                    assert(copy.MaterialVariant == name, "clone variant "..tostring(copy.MaterialVariant))
+                    assert(math.abs(copy:GetMass()-8*density)<.001)
+                    copy:Destroy()
                 end
                 return true
             end

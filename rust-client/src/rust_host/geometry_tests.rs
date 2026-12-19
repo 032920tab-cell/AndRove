@@ -154,6 +154,10 @@ fn streamed_collision_groups_filter_queries_in_receipt_order() -> mlua::Result<(
                     local p = workspace.Late
                     assert(p.CollisionGroup == (ghost and "Ghost" or "Default"), tostring(p.CollisionGroup))
                     assert(p.CollisionGroupId == (ghost and 1 or 0))
+                    local copy = p:Clone()
+                    assert(copy.CollisionGroup == p.CollisionGroup, "clone group "..copy.CollisionGroup)
+                    assert(copy.CollisionGroupId == p.CollisionGroupId, "clone group id")
+                    copy:Destroy()
                     local hit = workspace:Raycast(Vector3.new(0,5,0),Vector3.new(0,-10,0))
                     assert((hit ~= nil) == not ghost)
                     assert((#workspace:GetPartBoundsInBox(CFrame.identity,Vector3.one) == 0) == ghost)

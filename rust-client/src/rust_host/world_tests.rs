@@ -5863,6 +5863,40 @@ fn created_mass_reports_supersede_queued_geometry_until_next_shape_edit() -> mlu
 }
 
 #[test]
+fn projected_clone_remaps_queued_references_and_preserves_local_edits() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+    let ctx = fixture();
+    ctx.borrow_mut().tolerate_unknown_sets = true;
+    let lua = Lua::new();
+    super::install_bindings(&lua,&ctx)?;
+    let parent = json!({"id":"folder","name":"Container","class_name":"Folder","parent":"ws"});
+    let link = json!({"id":"link","name":"Link","class_name":"ObjectValue","parent":"folder"});
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":6,"nodes":[parent,link]})).unwrap();
+    let view = SharedWorldView::projected(store.view(),projection);
+    ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
+        {"sequence":4,"kind":"set","id":"link","fields":{"Value":{"$ref":"folder"}}},
+        {"sequence":5,"kind":"create","node":parent},
+        {"sequence":6,"kind":"create","node":link}
+    ]}),Some(&view)).unwrap();
+    lua.load(r#"
+        local src = workspace.Container
+        assert(src.Link.Value == src)
+        local first = src:Clone()
+        assert(first.Link.Value == first, "queued reference not remapped")
+        src.Link.Value = workspace.Part
+        local second = src:Clone()
+        assert(second.Link.Value == workspace.Part, "local override lost")
+        assert(first.Link.Value == first, "earlier clone changed")
+        src.Link.Value = nil
+        assert(src:Clone().Link.Value == nil, "cleared reference restored")
+    "#).exec()
+}
+
+#[test]
 fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlua::Result<()> {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
@@ -5925,6 +5959,14 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
                 local blockers = camera:GetPartsObscuringTarget({corner+down})
                 assert((table.find(blockers,p) ~= nil) == block, "camera shape at "..expected)
                 camera:Destroy()
+                local copy = p:Clone()
+                local nested = copy:Clone()
+                for _,part in {copy,nested} do
+                    assert(part.Size == p.Size, "clone size "..tostring(part.Size))
+                    assert(part.CFrame == p.CFrame, "clone frame "..tostring(part.CFrame))
+                    assert(part.Shape == p.Shape, "clone shape "..tostring(part.Shape))
+                    part:Destroy()
+                end
                 if expected==12 then
                     assert(not workspace:Raycast(Vector3.new(4,10,3),Vector3.new(0,-20,0)))
                 end

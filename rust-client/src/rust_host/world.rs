@@ -9422,6 +9422,29 @@ pub fn clone_instance_tree(
             Some(projected) => super::record_base::base_for(source_id, projected, &properties, defaults),
             None => original.properties.shared().cloned(),
         };
+        // Pre-create receipts live outside the projected record. Copy them
+        // above the shared layer, before local overrides and reference remaps.
+        // A projected value (even nil or a derived field) still wins.
+        if let Some(projected) = &original.projected {
+            for (key, _) in original.revisions.iter() {
+                let Some(value) = original.properties.local(key) else { continue; };
+                if properties.contains_key(key) || projected.has_property(key)
+                    || projected.property(key).map_err(mlua::Error::RuntimeError)?.is_some()
+                {
+                    continue;
+                }
+                properties.insert(key.clone(), value.clone());
+                // Constructor defaults on the clone can otherwise hide a
+                // queued wire-only value such as shape or MaterialVariant.
+                if let Some(public) = super::world_aliases::canonical_key(&original.class_name, key) {
+                    if !properties.contains_key(public) {
+                        if let Ok(value) = get_property(ctx, source_id, public) {
+                            properties.insert(public.into(), value);
+                        }
+                    }
+                }
+            }
+        }
         properties.extend(original.local_overrides.snapshots());
         let keys: &[&str] = match original.class_name.as_ref() {
             "WeldConstraint" => {
