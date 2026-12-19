@@ -1275,6 +1275,53 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn actor_snapshot_tags_follow_tree_membership_and_tag_edits() -> mlua::Result<()> {
+    let root = fixture();
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,
+        "services":{"CollectionService":"cs"},"actions":[
+            {"kind":"create","sequence":4,"node":{"id":"cs","class_name":"CollectionService","parent":"game"}},
+            {"kind":"create","sequence":5,"node":{"id":"folder","class_name":"Folder","parent":"ws"}},
+            {"kind":"create","sequence":6,"node":{"id":"item","class_name":"Folder","name":"Item","parent":"folder"}}
+        ]}),None).unwrap();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&actor)?;
+    lua.load(r#"
+        cs = game:GetService("CollectionService")
+        events = ""
+        cs:GetInstanceAddedSignal("watch"):Connect(function(item)
+            assert(cs:GetTagged("watch")[1] == item)
+            events ..= "+"
+        end)
+        cs:GetInstanceRemovedSignal("watch"):Connect(function(item)
+            assert(#cs:GetTagged("watch")==0 and item.Name=="Item")
+            events ..= "-"
+        end)
+    "#).exec()?;
+    for (row, expected) in [
+        (json!({"kind":"set_tags","sequence":7,"id":"item","tags":["watch"]}), "+"),
+        (json!({"kind":"set","sequence":8,"id":"folder","fields":{"Parent":null}}), "+-"),
+        (json!({"kind":"set","sequence":9,"id":"folder","fields":{"Parent":{"$ref":"ws"}}}), "+-+"),
+        (json!({"kind":"set_tags","sequence":10,"id":"item","tags":["other","watch"]}), "+-+"),
+        (json!({"kind":"set_tags","sequence":11,"id":"item","tags":[]}), "+-+-"),
+        (json!({"kind":"set_tags","sequence":12,"id":"item","tags":["watch"]}), "+-+-+"),
+        (json!({"kind":"destroy","sequence":13,"id":"folder"}), "+-+-+-"),
+    ] {
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":row["sequence"],
+            "actions":[row]}),None).unwrap();
+        let journal = if row["sequence"] == 12 { std::slice::from_ref(&row) } else { &[] };
+        super::world::sync_actor_fork_with_lua(&lua,&actor,&root,journal)?;
+        super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&[])?;
+        let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        assert_eq!(lua.globals().get::<String>("events")?,expected,"{row}");
+    }
+    Ok(())
+}
+
+#[test]
 fn actor_snapshot_attributes_notify_changed_keys_once_after_merge() -> mlua::Result<()> {
     let root = fixture();
     let update = |seq, values: Json| {

@@ -226,6 +226,72 @@ impl Index {
     }
 }
 
+/// A journal-free Actor merge exposes only final membership. Parent overrides
+/// can make that differ from root, so compare the fork before and after sync.
+pub(super) struct Snapshot {
+    candidates: Option<HashSet<String>>,
+    before: HashSet<(String, String)>,
+}
+
+fn visible_tags(w: &world::World, candidates: Option<&HashSet<String>>) -> HashSet<(String, String)> {
+    let mut result = HashSet::new();
+    let Some(game) = world::preferred_game(w) else { return result };
+    let mut visit = |id: &str, tags: &[String]| {
+        if tags.is_empty() || id == game { return; }
+        let mut current = id;
+        for _ in 0..w.nodes.len() {
+            let Some((_, true, Some(parent))) = w.nodes.ancestry_ref(current) else { break };
+            if parent == game {
+                result.extend(tags.iter().map(|tag| (id.to_owned(), tag.clone())));
+                break;
+            }
+            current = parent;
+        }
+    };
+    if let Some(ids) = candidates {
+        for id in ids {
+            if let Some(tags) = w.nodes.tags_of(id) { visit(id, &tags); }
+        }
+    } else {
+        w.nodes.visit_live_tags(visit);
+    }
+    result
+}
+
+impl Snapshot {
+    pub(super) fn capture(
+        actor: &world::World, root: &world::World,
+        cursors: Option<(world::SyncCursor, world::SyncCursor)>,
+    ) -> Option<Self> {
+        // With stable ancestry, only general writes can change a tag. Skip
+        // pose and visual churn, falling back to the tag index on log expiry.
+        let candidates = cursors.and_then(|(own, source)| {
+            let mut ids = HashSet::new();
+            let mut note = |id: &str| {
+                if !ids.contains(id) && (actor.nodes.may_have_attributes_or_tags(id)
+                    || root.nodes.may_have_attributes_or_tags(id)) {
+                    ids.insert(id.to_owned());
+                }
+            };
+            (actor.nodes.general_changes_since(own, &mut note)
+                && root.nodes.general_changes_since(source, &mut note)).then_some(ids)
+        });
+        if candidates.as_ref().is_some_and(HashSet::is_empty) { return None; }
+        let before = visible_tags(actor, candidates.as_ref());
+        Some(Self { candidates, before })
+    }
+
+    pub(super) fn finish(self, actor: &world::World) -> Receipt {
+        let after = visible_tags(actor, self.candidates.as_ref());
+        let mut changes: Vec<_> = self.before.symmetric_difference(&after)
+            .map(|pair| (pair.0.clone(), pair.1.clone(), after.contains(pair))).collect();
+        changes.sort_unstable();
+        let mut receipt = Receipt::default();
+        if !changes.is_empty() { receipt.0.insert(0, changes); }
+        receipt
+    }
+}
+
 /// Plan ordered notifications against the old world; publish only after the
 /// actual transaction validates. Stale receipts and property-only movement do
 /// not enumerate tags, and rejected transactions leave no retained state.

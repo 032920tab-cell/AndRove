@@ -3283,6 +3283,7 @@ thread_local! {
 struct ActorSyncState {
     root_uid: u64,
     root_header_epoch: u64,
+    own_header_epoch: u64,
     root_header_mark: Option<world_nodes::HeaderMark>,
     root_cursor: world_nodes::SyncCursor,
     own_cursor: world_nodes::SyncCursor,
@@ -3320,6 +3321,7 @@ impl ActorSyncState {
     fn positioned(mut self, root: &World, fork: &World) -> Self {
         self.root_uid = root.uid;
         self.root_header_epoch = root.nodes.header_epoch();
+        self.own_header_epoch = fork.nodes.header_epoch();
         self.root_header_mark = Some(root.nodes.header_mark());
         self.root_cursor = root.nodes.sync_cursor();
         self.own_cursor = fork.nodes.sync_cursor();
@@ -3753,7 +3755,9 @@ pub fn sync_actor_fork_with_lua(
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
         &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
-    let mut collection_events = if collection_service.is_some_and(|id| listened.contains(id.as_str())) {
+    let watches_tags = collection_service.is_some_and(|id| listened.contains(id.as_str()));
+    let mut tag_snapshot = None;
+    let mut collection_events = if watches_tags {
         super::collection_events::prepare(actor_world, journal, None)
     } else {
         Default::default()
@@ -3770,6 +3774,13 @@ pub fn sync_actor_fork_with_lua(
             attribute_events = super::attribute_events::prepare_snapshot(
                 lua, actor_world, &actor, &root, &listened,
             );
+            if watches_tags {
+                let cursors = previous.filter(|state|
+                    state.root_header_epoch == root.nodes.header_epoch()
+                        && state.own_header_epoch == actor.nodes.header_epoch())
+                    .map(|state| (state.own_cursor, state.root_cursor));
+                tag_snapshot = super::collection_events::Snapshot::capture(&actor, &root, cursors);
+            }
         }
         if previous.is_none_or(|state| state.root_header_epoch != root.nodes.header_epoch()) {
             hierarchy_events = super::hierarchy_events::prepare_snapshot(
@@ -3858,6 +3869,9 @@ pub fn sync_actor_fork_with_lua(
             }
         }
         actor.sync_actor_fork(&root);
+        if let Some(snapshot) = tag_snapshot {
+            collection_events = snapshot.finish(&actor);
+        }
     }
     for id in lifecycle.replaced {
         super::signals::detach_replaced(lua, actor_world, &id)?;
@@ -3934,6 +3948,7 @@ pub fn sync_actor_fork_with_lua(
         }
     }
     if journal.is_empty() {
+        collection_events.publish(lua, actor_world, 0)?;
         attribute_events.publish(lua, actor_world, 0)?;
         for id in hierarchy_events.publish(lua, actor_world, 0)? {
             cleanup_received_destruction(lua, actor_world, &id);
