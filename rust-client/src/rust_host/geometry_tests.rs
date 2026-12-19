@@ -118,6 +118,53 @@ fn projected_collision_group_queries_handle_default_and_named_records() {
 }
 
 #[test]
+fn streamed_collision_groups_filter_queries_in_receipt_order() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for shared in [false,true] {
+        for (early,late,reset) in [
+            (json!({"CollisionGroup":"Default"}),json!({"CollisionGroupId":1}),json!({"CollisionGroupReplicate":"\0"})),
+            (json!({"CollisionGroupId":0}),json!({"CollisionGroupReplicate":"\u{1}Ghost"}),json!({"CollisionGroup":"Default"})),
+            (json!({"CollisionGroupReplicate":"\0"}),json!({"CollisionGroup":"Ghost"}),json!({"CollisionGroupId":0})),
+        ] {
+            let (lua,ctx) = spatial_test_world(vec![]);
+            ctx.borrow_mut().tolerate_unknown_sets = true;
+            let mut props = json!({"Shape":1,"Anchored":true,"CanQuery":true,"CanCollide":true,
+                "Material":256,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}});
+            for seq in [3,4] {
+                if seq == 4 { props.as_object_mut().unwrap().extend(reset.as_object().unwrap().clone()); }
+                let node = json!({"id":"late","class_name":"Part","name":"Late","parent":"ws","properties":props});
+                let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":seq,"nodes":[node]})).unwrap();
+                let view = SharedWorldView::projected(store.view(),projection.clone());
+                let actions = if seq == 3 {
+                    json!([{"sequence":1,"kind":"set","id":"late","fields":early},
+                        {"sequence":2,"kind":"set","id":"late","fields":late},
+                        {"sequence":3,"kind":"create","node":node}])
+                } else {
+                    json!([{"sequence":4,"kind":"set","id":"late","fields":reset}])
+                };
+                ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions}),
+                    shared.then_some(&view)).unwrap();
+                lua.globals().set("ghost",seq == 3)?;
+                lua.load(r#"
+                    local p = workspace.Late
+                    assert(p.CollisionGroup == (ghost and "Ghost" or "Default"), tostring(p.CollisionGroup))
+                    assert(p.CollisionGroupId == (ghost and 1 or 0))
+                    local hit = workspace:Raycast(Vector3.new(0,5,0),Vector3.new(0,-10,0))
+                    assert((hit ~= nil) == not ghost)
+                    assert((#workspace:GetPartBoundsInBox(CFrame.identity,Vector3.one) == 0) == ghost)
+                "#).exec()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn collision_group_queries_follow_latest_received_spelling() {
     let mut w=World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
         {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{}},

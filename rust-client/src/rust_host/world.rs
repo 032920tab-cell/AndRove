@@ -2163,20 +2163,22 @@ impl World {
                         .or_else(|| early_parent.map(|(_, value)| value))
                         .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
-                    // Shape and its wire spelling describe one field. Resolve
-                    // queued revisions before the create loses their ordering.
-                    if (early.contains_key("Shape") || early.contains_key("shape"))
-                        && class_is_a(class_str, "Part")
-                    {
-                        let supplied = |key: &str| record.get("properties").and_then(|p| p.get(key)).is_some()
-                            || projected.as_ref().is_some_and(|p| p.has_property(key));
-                        if supplied("Shape") || supplied("shape") {
-                            early.remove("Shape");
-                            early.remove("shape");
-                        } else if let (Some((public, _)), Some((wire, _))) =
-                            (early.get("Shape"), early.get("shape"))
-                        {
-                            early.remove(if wire > public { "Shape" } else { "shape" });
+                    // Resolve alternate spellings before losing queue order.
+                    // A create providing any spelling supersedes the whole set.
+                    if !early.is_empty() {
+                        for &(class, keys) in PART_FIELD_ALIASES {
+                            let Some((_,winner)) = keys.iter().rev().copied()
+                                .filter_map(|key| early.get(key).map(|(seq,_)| (*seq,key)))
+                                .max_by_key(|(seq,_)| *seq) else { continue; };
+                            if !class_is_a(class_str, class) { continue; }
+                            let supplied = keys.iter().any(|&key|
+                                record.get("properties").and_then(|p| p.get(key)).is_some()
+                                || projected.as_ref().is_some_and(|p| p.has_property(key)));
+                            for &key in keys {
+                                if supplied || winner != key {
+                                    early.remove(key);
+                                }
+                            }
                         }
                     }
                     // A projected create can omit fields sent before its record
@@ -2537,10 +2539,14 @@ impl World {
                         }
                         if projected.is_some() {
                             if node.data.is_some() {
-                                if matches!(key.as_str(), "Shape" | "shape") && class_is_a(&node.class_name, "Part") {
-                                    let other = if key == "Shape" { "shape" } else { "Shape" };
-                                    if node.revisions.remove(other).is_some() {
-                                        node.properties.remove(other);
+                                for &(class, keys) in PART_FIELD_ALIASES {
+                                    if node.revisions.is_empty() { break; }
+                                    if keys.contains(&key.as_str()) && class_is_a(&node.class_name, class) {
+                                        for &other in keys {
+                                            if other != key && node.revisions.remove(other).is_some() {
+                                                node.properties.remove(other);
+                                            }
+                                        }
                                     }
                                 }
                                 if node.revisions.contains_key(key) {
@@ -5633,6 +5639,12 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
     Some(value.clone())
 }
 
+// First spelling wins equal revisions, as in ReadOnlyNode::latest_key.
+const PART_FIELD_ALIASES: &[(&str, &[&str])] = &[
+    ("Part", &["Shape", "shape"]),
+    ("BasePart", &["CollisionGroup", "CollisionGroupReplicate", "CollisionGroupId"]),
+];
+
 // A numeric membership can precede its group table. Resolve it at read
 // time, and prefer named rows on snapshots where revisions are tied.
 pub(super) fn received_group_id(world: &World, id: &str) -> Option<u8> {
@@ -5644,10 +5656,17 @@ pub(super) fn received_group_id(world: &World, id: &str) -> Option<u8> {
     let key = "CollisionGroupId";
     let value = if let Some(projected) = entry.projected() {
         let raw = projected.raw();
-        if !raw.has_property(key) { return None; }
-        let name = raw.latest_key("CollisionGroup", "CollisionGroupReplicate");
-        if raw.latest_key(name, key) != key { return None; }
-        raw.property(key)?.as_u64()?
+        if raw.has_property(key) {
+            let name = raw.latest_key("CollisionGroup", "CollisionGroupReplicate");
+            if raw.latest_key(name, key) != key { return None; }
+            raw.property(key)?.as_u64()?
+        } else {
+            let queued = data?.properties.local(key)?;
+            if raw.has_property("CollisionGroup") || raw.has_property("CollisionGroupReplicate") {
+                return None;
+            }
+            queued.as_u64()?
+        }
     } else {
         let d = data?;
         let number = d.properties.get(key)?.as_u64()?;
