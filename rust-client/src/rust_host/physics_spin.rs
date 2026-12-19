@@ -1219,13 +1219,36 @@ fn supports_foot(fixed: &Solid, foot: [f64;3], tolerance: f64) -> bool {
 
 // A gap below the center is stable if the clipped support polygon
 // surrounds its projection. Work in the plane of the contact, not XZ.
-fn spans_center(part: &Solid, center:[f64;3], n: [f64;3], tiles: impl Iterator<Item=Solid>) -> bool {
+fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
+    source: Option<&geometry::FixedGeometry>,
+    tiles: impl Iterator<Item=(Solid,Option<&'a geometry::FixedGeometry>,[f64;3])>) -> bool {
     let seed = if n[0].abs()<0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
     let z = normalize3(cross3(seed,n));
     let x = cross3(n,z);
     let mut points = Vec::new();
-    for tile in tiles {
-        poly::face_points(center,n,part,&tile,|r| points.push([dot3(r,x),0.,dot3(r,z)]));
+    let mut posed = None;
+    for (tile,target,point) in tiles {
+        let mut emit = |r| points.push([dot3(r,x),0.,dot3(r,z)]);
+        match (source,target) {
+            (None,None) => { poly::face_points(center,n,part,&tile,emit); }
+            (Some(mesh),None) => {
+                let local = precise::relative_to(part,&tile);
+                let inv = transpose_mat(&part.rotation);
+                let origin = mul_mat_vec(&inv,sub3(point,part.position));
+                let axis = mul_mat_vec(&inv,scale3(n,-1.));
+                box_contact::mesh_patch(&local,mesh,origin,axis,|p| {
+                    emit(add3(sub3(part.position,center),mul_mat_vec(&part.rotation,p)));
+                });
+            }
+            (None,Some(mesh)) => {
+                box_contact::mesh_patch(part,mesh,point,n,|p| emit(sub3(p,center)));
+            }
+            (Some(mesh),Some(fixed)) => {
+                let moving = posed.get_or_insert_with(|| mesh.at_pose(part));
+                let offset = sub3(point,center);
+                box_contact::mesh_pair_patch(moving,fixed,point,n,[0.;3],|p| emit(add3(offset,p)));
+            }
+        }
     }
     let hull = round::convex_boundary(points);
     hull.len() >= 4 && hull.windows(2).all(|p| cross3(p[0],p[1])[1] <= 1e-10)
@@ -1392,7 +1415,8 @@ pub(crate) fn owned_box_flight(
             let Some(axis) = local.iter().position(|v| v.abs() >= 1. - 1e-10) else { continue };
             (sub3(part.position,scale3(n,size[axis]*0.5)),moments[axis])
         };
-        let centered = supports(index,foot,1e-6);
+        let centered = supports(index,foot,1e-6) && source.is_none_or(|mesh|
+            mesh.supports_point(mul_mat_vec(&transpose_mat(&part.rotation),sub3(foot,part.position)),1e-6));
         patches.push((index,face,foot,inertia,centered));
     }
     for &(index,face) in &round_contacts {
@@ -1461,9 +1485,10 @@ pub(crate) fn owned_box_flight(
         let same_plane = || patches.iter().filter(|(_,f,_,_,_)|
             dot3(f.normal,n) > 1.-1e-8 && dot3(sub3(f.point,face.point),n).abs()<1e-6);
         if !centered {
-            if same_plane().any(|p| p.4) || same_plane().count()<2 { continue; }
-            if same_plane().any(|p|hull(p.0).is_some()) ||
-                !spans_center(&part,center,n,same_plane().map(|p| obstacle(p.0))) { continue; }
+            if same_plane().any(|p| p.4) { continue; }
+            if source.is_none() && hull(index).is_none() && same_plane().count()<2 { continue; }
+            if !spans_center(&part,center,n,source,same_plane().map(|p|
+                (obstacle(p.0),hull(p.0),p.1.point))) { continue; }
         }
         let area: f64 = same_plane().map(|(_,f,_,_,_)| f.area).sum();
         let shared = area>face.area && shared_footprint(loads,foot,n,same_plane().map(|p|p.0),false);
@@ -1774,11 +1799,14 @@ pub(crate) fn owned_box_flight(
                     } else { continue };
                     if dot3(patch.normal,n)<1.-1e-8 || patch.area<=0.
                         || dot3(sub3(patch.point,foot),n).abs()>2e-6 { continue; }
-                    centered |= supports(i,foot,2e-6);
+                    centered |= supports(i,foot,2e-6) && source.is_none_or(|mesh|
+                        mesh.supports_point(mul_mat_vec(&transpose_mat(&pose.rotation),sub3(foot,pose.position)),2e-6));
                     area += patch.area;
                     hits.push((i,patch));
                 }
-                if !hits.is_empty() && (centered || (hits.len()>1 && hits.iter().all(|p|hull(p.0).is_none()) && spans_center(&pose,pivot,n,hits.iter().map(|p| obstacle(p.0))))) {
+                if !hits.is_empty() && (centered || ((source.is_some() || hull(index).is_some() || hits.len()>1)
+                    && spans_center(&pose,pivot,n,source,hits.iter().map(|p|
+                        (obstacle(p.0),hull(p.0),p.1.point))))) {
                     let mut dv = [0.;3];
                     let mut yaw = 0.;
                     let mut twist = OwnedTwist::default();

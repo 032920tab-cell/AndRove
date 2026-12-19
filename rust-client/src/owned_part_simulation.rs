@@ -5559,6 +5559,36 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_compound_mesh_tips_when_only_one_foot_reaches_the_deck() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),
+            ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
+        for (sign,height) in [(-1.,2.),(1.,2.),(-1.,1.),(1.,1.)] {
+            // The deck covers the center of mass but ends inside the gap.
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"deck","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[16,2,12]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                        "CFrame":{"position":[sign*6.,-1,0],"rotation_id":2}}},
+                {"id":"1:1","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[24,2,8]},
+                        "PhysicalConfigData":{"$bytes_hex":platform_hex(5)},"NetworkOwnerV3":9,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+            ]));
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,height,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let step=owner.advance(&view,&parents,9,true,0.2);
+            assert_eq!(step.parts.len(),1,"{:?}",owner.simulation.skipped);
+            let p=&step.parts[0];
+            assert!(sign*p.angular[2]>0.1 && p.position[1]<0.99,"{sign} {height} {p:?}");
+        }
+    }
+
+    #[test]
     fn owned_compound_mesh_falls_around_post_and_lands_on_deck() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),
             ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
