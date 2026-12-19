@@ -948,6 +948,7 @@ fn component(lua: &Lua, ctx: &WorldRef, id: &str, axis: &str) -> mlua::Result<Va
         axis,
         Some(id),
         serde_json::Map::new(),
+        None,
     )
 }
 fn component_value(ctx: &WorldRef, id: &str, axis: &str, time: f64) -> mlua::Result<Option<f64>> {

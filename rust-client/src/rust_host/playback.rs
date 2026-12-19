@@ -4053,7 +4053,7 @@ pub fn complete_animation_requests(lua: &Lua, responses: &Json) -> mlua::Result<
     let entries = responses
         .as_array()
         .ok_or_else(|| err("animation response batch must be an array"))?;
-    complete_animation_entries(lua, entries, false)
+    complete_animation_entries(lua, entries, false, false)
 }
 
 /// Route loader results independently. One unsupported asset must not abort a frame.
@@ -4085,10 +4085,10 @@ fn complete_loaded_one(lua: &Lua, response: &Json) -> mlua::Result<()> {
         store.tracks.first().map(|t| t.borrow().world.clone())
             .or_else(|| lua.app_data_ref::<std::rc::Weak<RefCell<world::World>>>().and_then(|w| w.upgrade()))
     };
-    let failure = match complete_animation_entries(lua, std::slice::from_ref(response), true) {
+    let failure = match complete_animation_entries(lua, std::slice::from_ref(response), true, false) {
         Ok(()) => response.get("error").and_then(Json::as_str),
         Err(_) => {
-            complete_animation_entries(lua, &[json!({"reference":reference,"error":"animation_clip_rejected"})], true)?;
+            complete_animation_entries(lua, &[json!({"reference":reference,"error":"animation_clip_rejected"})], true, false)?;
             Some("animation_clip_rejected")
         }
     };
@@ -4142,7 +4142,7 @@ const ANIMATION_CLIP_BUDGET: usize = 128 * 1024 * 1024;
 
 /// `loaded`: the entries come from this runtime's loader, whose clips keep
 /// their pose rows packed.
-fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua::Result<()> {
+fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool, registered: bool) -> mlua::Result<()> {
     if entries.len() > 32 {
         return Err(err("animation response batch exceeds 32 entries"));
     }
@@ -4247,6 +4247,7 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool) -> mlua
                 return Err(err("animation timeline cache limit exceeded"));
             }
             let mut compiled = animation_clip::Clip::compile_loaded(clip, loaded)?;
+            compiled.local_attributes = registered;
             compiled.curves = store.local_curves.get(&reference).cloned();
             if loaded && clip.get(animation_codec::CURVE_TREE).is_some_and(Json::is_array) {
                 let imported = {

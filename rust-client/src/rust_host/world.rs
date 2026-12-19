@@ -8007,6 +8007,7 @@ pub(crate) fn create_animation_node(
     name: &str,
     parent: Option<&str>,
     properties: JsonMap<String, Json>,
+    attributes: Option<&JsonMap<String, Json>>,
 ) -> mlua::Result<Value> {
     if !matches!(
         class,
@@ -8019,16 +8020,15 @@ pub(crate) fn create_animation_node(
             | "Folder"
             | "FloatCurve"
     ) || name.len() > 1024
-        || serde_json::to_vec(&properties)
+        || crate::json_bounds::serialized_len(&(&properties, attributes))
             .map_err(mlua::Error::external)?
-            .len()
             > 64 * 1024
     {
         return Err(mlua::Error::RuntimeError(
             "animation node exceeds supported limits".into(),
         ));
     }
-    create_initialized_instance(lua, ctx, class, parent, Some((name, properties)), None)
+    create_initialized_instance(lua, ctx, class, parent, Some((name, properties)), attributes)
 }
 
 /// Materialize one bounded local animation graph snapshot. As with a

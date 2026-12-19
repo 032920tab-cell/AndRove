@@ -17,6 +17,10 @@ pub(super) struct Builder {
     face_folders: HashMap<Vec<String>, String>,
 }
 
+pub(super) fn attribute_key(class: &str, path: &[String]) -> String {
+    serde_json::to_string(&(class, path)).expect("string path")
+}
+
 fn object(value: Json) -> serde_json::Map<String, Json> {
     value.as_object().unwrap().clone()
 }
@@ -109,12 +113,14 @@ impl Builder {
         name: &str,
         parent: Option<&str>,
         properties: Json,
+        attributes: Option<&Json>,
     ) -> mlua::Result<String> {
         if self.created.len() >= 65_536 {
             return Err(err("animation result node limit exceeded"));
         }
         let value =
-            world::create_animation_node(lua, ctx, class, name, parent, object(properties))?;
+            world::create_animation_node(lua, ctx, class, name, parent, object(properties),
+                attributes.filter(|_| self.clip.local_attributes).and_then(Json::as_object))?;
         let id = world::instance_id(&value).ok_or_else(|| err("animation node creation failed"))?;
         self.created.push(id.clone());
         Ok(id)
@@ -132,7 +138,7 @@ impl Builder {
             } else {
                 let parent = parent.to_owned();
                 let id = self.create(lua, ctx, "Pose", &path[depth - 1], Some(&parent),
-                    json!({"Weight":0.}))?;
+                    json!({"Weight":0.}), None)?;
                 self.paths.insert(path[..depth].to_vec(), id);
                 return Ok(None);
             }
@@ -153,7 +159,8 @@ impl Builder {
             self.root = Some(self.create(lua, ctx, "KeyframeSequence",
                 clip["name"].as_str().unwrap_or("KeyframeSequence"), None,
                 json!({"Loop":clip["looped"],"Priority":enum_value("AnimationPriority",clip["priority"].as_i64().unwrap_or(1000)),
-                "AuthoredHipHeight":finite(&clip["authored_hip_height"],1.35)?}))?);
+                "AuthoredHipHeight":finite(&clip["authored_hip_height"],1.35)?}),
+                clip.get("preview_attributes").and_then(|a|a.get("root")))?);
             return Ok(false);
         };
         if !ctx.borrow().nodes.get(&root).is_some_and(|n| !n.destroyed) {
@@ -168,6 +175,7 @@ impl Builder {
                 rig["name"].as_str().unwrap_or("AnimationRigData"),
                 Some(&root),
                 Json::Object(rig_properties(rig)?),
+                rig.get("preview_attributes").and_then(|a|a.get("rig")),
             )?;
             if let Some(rows) = rig.get("authored_joints") {
                 crate::rust_host::engine_methods::restore_rig(lua, &id, rows)?;
@@ -180,6 +188,7 @@ impl Builder {
             let Some(frame) = clip.keyframes().get(self.frame_index) else {
                 return Ok(true);
             };
+            let attrs = frame.field("preview_attributes");
             let Some(frame_id) = self.frame.clone() else {
                 self.frame = Some(self.create(
                     lua,
@@ -188,6 +197,7 @@ impl Builder {
                     frame.name.as_deref().ok_or_else(|| err("invalid keyframe name"))?,
                     Some(&root),
                     json!({"Time":frame.time}),
+                    attrs.and_then(|a|a.get("frame")),
                 )?);
                 return Ok(false);
             };
@@ -212,7 +222,8 @@ impl Builder {
                 let id = self.create(lua, ctx, "Pose", channel.path.last().unwrap(), Some(&parent),
                     json!({"CFrame":{"$cframe":{"position":key.frame.position,"rotation":key.frame.rotation}},
                     "Weight":key.weight,"MaskWeight":key.mask_weight,"EasingStyle":enum_value("PoseEasingStyle", key.style as i64),
-                    "EasingDirection":enum_value("PoseEasingDirection", key.direction as i64)}))?;
+                    "EasingDirection":enum_value("PoseEasingDirection", key.direction as i64)}),
+                    attrs.and_then(|a|a.get(attribute_key("Pose",&channel.path))))?;
                 self.paths.insert(channel.path.clone(), id);
                 self.channel += 1;
                 return Ok(false);
@@ -227,14 +238,16 @@ impl Builder {
                         return Ok(false);
                     };
                     let id =
-                        self.create(lua, ctx, "Folder", "FaceControls", Some(&parent), json!({}))?;
+                        self.create(lua, ctx, "Folder", "FaceControls", Some(&parent), json!({}),
+                            attrs.and_then(|a|a.get(attribute_key("Folder",folder_path))))?;
                     self.face_folders.insert(folder_path.to_vec(), id);
                     return Ok(false);
                 };
                 self.create(lua, ctx, "NumberPose", path.last().unwrap(), Some(&folder),
                     json!({"Value":finite(&number["value"],0.)?,"Weight":finite(&number["weight"],1.)?,
                     "EasingStyle":enum_value("PoseEasingStyle",easing(&number["easing_style"],5)?),
-                    "EasingDirection":enum_value("PoseEasingDirection",easing(&number["easing_direction"],2)?)}))?;
+                    "EasingDirection":enum_value("PoseEasingDirection",easing(&number["easing_direction"],2)?)}),
+                    attrs.and_then(|a|a.get(attribute_key("NumberPose",&path))))?;
                 self.number += 1;
                 return Ok(false);
             }
@@ -246,6 +259,7 @@ impl Builder {
                     marker["name"].as_str().unwrap(),
                     Some(&frame_id),
                     json!({"Value":marker["value"]}),
+                    attrs.and_then(|a|a.get(format!("marker:{}", self.marker))),
                 )?;
                 self.marker += 1;
                 return Ok(false);

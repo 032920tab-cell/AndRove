@@ -437,6 +437,53 @@ fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
 }
 
 #[test]
+fn sequence_attributes_follow_frames_paths_and_marker_indices() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        seq:SetAttribute("Take",3)
+        for i,time in {2,0,0} do
+            local frame=Instance.new("Keyframe",seq)
+            frame.Name="Frame"..i
+            frame.Time=time
+            frame:SetAttribute("Index",i)
+            local head=Instance.new("Pose",frame)
+            head.Name="Head"
+            head:SetAttribute("Weight",i)
+            local folder=Instance.new("Folder",head)
+            folder.Name="FaceControls"
+            folder:SetAttribute("Locked",false)
+            local jaw=Instance.new("NumberPose",folder)
+            jaw.Name="JawDrop"
+            jaw:SetAttribute("Scale",Vector3.new(i,0,0))
+            for j=1,2 do
+                local marker=Instance.new("KeyframeMarker",frame)
+                marker.Name="Step"
+                marker:SetAttribute("Foot",i*10+j)
+            end
+        end
+        local hash=provider:RegisterAnimationClip(seq)
+        seq.Frame2.Head:SetAttribute("Weight",99)
+        assert(hash~=provider:RegisterAnimationClip(seq),"pose metadata missing")
+        seq:Destroy()
+        local copy=provider:GetAnimationClipAsync(hash)
+        assert(copy:GetAttribute("Take")==3)
+        for i=1,3 do
+            local f=copy["Frame"..i]
+            assert(f:GetAttribute("Index")==i and f.Head:GetAttribute("Weight")==i)
+            assert(f.Head.FaceControls:GetAttribute("Locked")==false)
+            assert(f.Head.FaceControls.JawDrop:GetAttribute("Scale").X==i)
+            for j,m in f:GetMarkers() do assert(m:GetAttribute("Foot")==i*10+j) end
+        end
+        assert(provider:RegisterAnimationClip(copy)==hash)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn curve_preview_attributes_are_snapshotted_and_isolated() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

@@ -27,6 +27,20 @@ fn enum_number(ctx: &WorldRef, id: &str, key: &str, default: i64) -> mlua::Resul
     }
 }
 fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
+    let mut remaining = 8 * 1024 * 1024usize;
+    let mut save = |node: &str, target: &mut Json, key: &dyn Fn() -> String| -> mlua::Result<()> {
+        let w = ctx.borrow();
+        let attrs = &w.nodes.get(node).ok_or_else(|| err("missing animation node"))?.attributes;
+        if attrs.is_empty() { return Ok(()); }
+        let values = Json::Object(attrs.to_map());
+        let bytes = crate::json_bounds::encoded_len(&values);
+        if bytes > 60 * 1024 { return Err(err("animation attributes exceed node limit")); }
+        let key = key();
+        remaining = remaining.checked_sub(bytes + key.len())
+            .ok_or_else(|| err("animation attribute budget exceeded"))?;
+        target["preview_attributes"][key] = values;
+        Ok(())
+    };
     // Use the shared child index so unrelated projected instances stay lazy.
     let mut frames = Vec::new();
     let mut rigs = Vec::new();
@@ -50,6 +64,7 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 }
             }
             let mut rig = json!({"name":name(ctx,key)?,"fields":fields,"interpreted":false});
+            save(key, &mut rig, &|| "rig".into())?;
             if let Some(rows) = crate::rust_host::engine_methods::snapshot_rig(lua, key)? {
                 count += rows.as_array().map_or(0, Vec::len);
                 if count > 65_536 { return Err(err("local animation preview size limit exceeded")); }
@@ -71,6 +86,8 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
         let mut poses = Vec::new();
         let mut numbers = Vec::new();
         let mut markers = Vec::new();
+        let mut metadata = json!({});
+        save(key, &mut metadata, &|| "frame".into())?;
         let mut pending = world::children(ctx, key)
             .into_iter()
             .rev()
@@ -89,15 +106,29 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
             }
             let node_name = name(ctx, &node)?;
             if world::is_a(ctx, &node, "KeyframeMarker") && path.is_empty() {
+                save(&node, &mut metadata, &|| format!("marker:{}", markers.len()))?;
                 markers.push(
                     json!({"name":node_name,"value":world::get_property(ctx,&node,"Value")?}),
                 );
                 continue;
             }
             path.push(node_name.clone());
+            let class = if world::is_a(ctx, &node, "Pose") { "Pose" }
+                else if world::is_a(ctx, &node, "NumberPose") { "NumberPose" }
+                else { "Folder" };
+            save(&node, &mut metadata, &|| animation_tree::attribute_key(class, &path))?;
             if world::is_a(ctx, &node, "Pose") {
                 let frame = world::get_property(ctx, &node, "CFrame")?;
                 let mut sample = json!({"path":path,"position":frame.get("$cframe").and_then(|v| v.get("position")),"rotation":frame.get("$cframe").and_then(|v| v.get("rotation"))});
+                // Constructor defaults use integers; rebuilt poses use floats.
+                // Serialize both the same way for stable registration IDs.
+                for field in ["position","rotation"] {
+                    if let Some(values) = sample[field].as_array_mut() {
+                        for value in values {
+                            if let Some(n) = value.as_f64() { *value = json!(n); }
+                        }
+                    }
+                }
                 for (property, field, default) in [
                     ("Weight", "weight", json!(1.)),
                     ("MaskWeight", "mask_weight", json!(0.)),
@@ -121,7 +152,8 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 if world::children(ctx, &node).iter().any(|id| world::is_a(ctx, id, "PoseBase")) {
                     return Err(err("number pose children are unsupported"));
                 }
-                numbers.push(json!({"path":path,"value":world::get_property(ctx,&node,"Value")?,"weight":world::get_property(ctx,&node,"Weight")?,
+                numbers.push(json!({"path":path,"value":world::get_property(ctx,&node,"Value")?.as_f64().ok_or_else(||err("invalid number pose value"))?,
+                    "weight":world::get_property(ctx,&node,"Weight")?.as_f64().ok_or_else(||err("invalid number pose weight"))?,
                     "easing_style":enum_number(ctx,&node,"EasingStyle",0)?,"easing_direction":enum_number(ctx,&node,"EasingDirection",0)?}));
                 continue;
             } else if !(world::is_a(ctx, &node, "Folder")
@@ -143,7 +175,11 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 return Err(err("local animation preview size limit exceeded"));
             }
         }
-        frames.push(json!({"time":time,"name":name(ctx,key)?,"poses":poses,"number_poses":numbers,"markers":markers}));
+        let mut frame = json!({"time":time,"name":name(ctx,key)?,"poses":poses,"number_poses":numbers,"markers":markers});
+        if let Some(attrs) = metadata.get_mut("preview_attributes") {
+            frame["preview_attributes"] = attrs.take();
+        }
+        frames.push(frame);
     }
     frames.sort_by(|a, b| {
         a["time"]
@@ -154,12 +190,13 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     if count > 65_536 {
         return Err(err("local animation preview size limit exceeded"));
     }
-    Ok(
+    let mut result =
         json!({"version":1,"kind":"KeyframeSequence","name":name(ctx,id)?,
         "authored_hip_height":world::get_property(ctx,id,"AuthoredHipHeight").unwrap_or(json!(1.35)),
         "length":frames.last().map(|f|f["time"].clone()).unwrap_or(json!(0.)),
-        "looped":world::get_property(ctx,id,"Loop")?,"priority":enum_number(ctx,id,"Priority",1000)?,"keyframes":frames,"rig_data":rigs}),
-    )
+        "looped":world::get_property(ctx,id,"Loop")?,"priority":enum_number(ctx,id,"Priority",1000)?,"keyframes":frames,"rig_data":rigs});
+    save(id, &mut result, &|| "root".into())?;
+    Ok(result)
 }
 
 // Snapshot authored definitions independently of timeline evaluation.
@@ -360,7 +397,7 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
         (store.animation_requested.insert(reference.clone()), store.animation_errors.remove(&reference))
     };
     if let Err(error) =
-        complete_animation_requests(lua, &json!([{"reference":reference,"clip":clip}]))
+        complete_animation_entries(lua, &[json!({"reference":reference,"clip":clip})], false, true)
     {
         let mut store = ensure_store(lua);
         // A failed validation must not cancel another fetch. A signal error

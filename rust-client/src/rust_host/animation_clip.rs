@@ -11,6 +11,7 @@ mod cold;
 mod storage;
 
 pub(super) struct Clip {
+    pub local_attributes: bool,
     pub curves: Option<Rc<crate::rust_host::curves::CurvePreview>>,
     /// Clip fields other than `keyframes` and an array `rig_data`.
     timeline: Json,
@@ -88,7 +89,7 @@ impl KeyframeMeta {
         meta.rest = (!rest.is_empty()).then(|| Box::new(rest));
         meta
     }
-    fn field(&self, key: &str) -> Option<&Json> {
+    pub(super) fn field(&self, key: &str) -> Option<&Json> {
         self.rest.as_ref().and_then(|rest| rest.get(key))
     }
     /// The keyframe's markers (empty when it has none).
@@ -810,6 +811,7 @@ impl Clip {
         };
         Ok(Self {
             curves: None,
+            local_attributes: false,
             timeline,
             rig_data,
             keyframes,
