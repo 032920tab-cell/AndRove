@@ -104,6 +104,26 @@ fn floor_offsets(ctx: &world::WorldRef, part: &str, rot: [f64; 9], size: Point)
     (bottom, offsets)
 }
 
+// Only after the center and corner probes miss. These points lie inside
+// the existing search envelope, even for a quarter-turned block.
+fn edge_midpoints(shape: u8, rot: [f64;9], size: Point) -> impl Iterator<Item=Point> {
+    let mut axes = [[0.;3];2];
+    if shape == 1 {
+        if let Some(vertical) = (0..3).find(|&i| rot[i].abs()<1e-7 && rot[6+i].abs()<1e-7) {
+            for (j,axis) in axes.iter_mut().enumerate() {
+                let i = (vertical+j+1)%3;
+                *axis = scale3([rot[i],0.,rot[6+i]],size[i]*0.45);
+            }
+        }
+    } else if shape == 2 && rot[3].abs()<1e-7 {
+        // Use the axle and its horizontal perpendicular, not the local
+        // Y/Z directions, so the rays do not move with barrel spin.
+        axes[0] = scale3([rot[0],0.,rot[6]],size[0]*0.45);
+        axes[1] = scale3([-rot[6],0.,rot[0]],size[1].min(size[2])*0.45);
+    }
+    axes.into_iter().filter(|v| *v != [0.;3]).flat_map(|v| [v,scale3(v,-1.)])
+}
+
 struct MeshFootprint {
     center: bool,
     bottom: f64,
@@ -316,21 +336,27 @@ pub(super) fn probe_at(
         return Ok(None);
     };
     let mut best: Option<Hit> = None;
-    let mut check = |bottom: f64, offset: Point| -> mlua::Result<()> {
+    let mut check = |bottom: f64, offset: Point, best: &mut Option<Hit>| -> mlua::Result<()> {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
             if hit.0.distance + 1e-7 * bottom.max(1.) >= bottom
                 && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
             {
-                best = Some(hit);
+                *best = Some(hit);
             }
         }
         Ok(())
     };
     if let Some(mesh) = mesh {
-        for &offset in &mesh.points[..mesh.count] { check(mesh.bottom, offset)?; }
+        for &offset in &mesh.points[..mesh.count] { check(mesh.bottom, offset, &mut best)?; }
     } else {
         let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
-        for offset in offsets { check(bottom, offset)?; }
+        for offset in offsets { check(bottom, offset, &mut best)?; }
+        if best.is_none() {
+            let shape = geometry::simulation_shape(&ctx.borrow(), part);
+            for offset in edge_midpoints(shape,rot,size) {
+                check(bottom, offset, &mut best)?;
+            }
+        }
     }
     Ok(best)
 }
@@ -1028,6 +1054,45 @@ mod checks {
             root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(.6,0,0)
             edge.Position = v(1.8,17.5,1.8)
             assert(s.SensedPart == edge, "horizontal cylinder lost cap edge")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn narrow_support_under_edge_midpoints_tracks_rotated_feet_and_weld_filters() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v=Vector3.new
+            local foot=Instance.new("Part",workspace)
+            local support=Instance.new("Part",workspace)
+            foot.Anchored,support.Anchored=true,false
+            support.Size=v(.2,1,.2)
+            local sensor=Instance.new("ControllerPartSensor",foot)
+            sensor.SearchDistance=4
+            local weld=Instance.new("WeldConstraint",foot)
+            weld.Enabled=false
+            weld.Part0,weld.Part1=foot,support
+            for _,mode in {Enum.SensorMode.Floor,Enum.SensorMode.ClassicFloor} do
+                sensor.SensorMode=mode
+                for _,shape in {Enum.PartType.Block,Enum.PartType.Cylinder} do
+                    foot.Shape=shape
+                    foot.Size=v(6,2,2)
+                    for _,yaw in {0,.7} do
+                        local pose=CFrame.new(0,20,0)*CFrame.Angles(0,yaw,0)
+                        foot.CFrame=pose
+                        for _,offset in {v(2.7,0,0),v(-2.7,0,0),v(0,0,.9),v(0,0,-.9)} do
+                            support.Position=pose*offset-v(0,1.5,0)
+                            assert(sensor.SensedPart==support,tostring(shape).." "..tostring(offset))
+                            assert((sensor.HitFrame.Position-(pose*offset-v(0,1,0))).Magnitude<.001)
+                            weld.Enabled=true
+                            assert(support.AssemblyRootPart==foot,"weld not active")
+                            assert(sensor.SensedPart==nil,"own assembly")
+                            weld.Enabled=false
+                            support.Position=pose*offset-v(0,1,0)
+                            assert(sensor.SensedPart==nil,"side wall")
+                        end
+                    end
+                end
+            end
         "#).exec().unwrap();
     }
 
