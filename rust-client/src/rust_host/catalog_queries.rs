@@ -39,6 +39,25 @@ fn field_name(key: &str) -> String {
 
 // Translate the catalog's lowerCamelCase dictionaries. Do not interpret
 // arbitrary response fields as engine values or object references.
+fn item_view(lua: &Lua, row: &Json, kind: &str, id: i64) -> Result<Value> {
+    let value = convert(lua, row, 0)?;
+    if let Value::Table(item) = &value {
+        item.raw_set("Id", id)?;
+        item.raw_set("Name", product_info::product_name(row).and_then(Json::as_str))?;
+        let (ty, lower, key, alias) = if kind == "Asset" {
+            ("AssetType", "assetType", "AssetTypeId", "assetTypeId")
+        } else {
+            ("BundleType", "bundleType", "BundleTypeId", "bundleTypeId")
+        };
+        if product_info::page_field(row, ty, lower).is_none() {
+            if let Some(n) = product_info::page_field(row, key, alias).and_then(Json::as_i64) {
+                item.raw_set(ty, enums::catalog_name(ty, n))?;
+            }
+        }
+    }
+    Ok(value)
+}
+
 fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
     convert_into(lua, v, depth, None)
 }
@@ -327,7 +346,7 @@ fn append_rows(
         let nested_id = nested.and_then(|v| v.get("AssetId").or_else(|| v.get("assetId")));
         let asset_rec = fixed == Some("Asset");
         let id = source.as_i64().or_else(|| identity(source)).or_else(|| {
-            if search { asset_id.or(bundle_id)?.as_i64() } else { None }
+            asset_id.or(bundle_id)?.as_i64()
         });
         let id = if asset_rec {
             let asset = source.get("AssetId").or_else(|| source.get("assetId"));
@@ -343,10 +362,6 @@ fn append_rows(
             id
         };
         let Some(id) = id else {
-            // Recommendations may already have the nested Item/Creator/Product shape.
-            if fixed.is_some() && source.is_object() {
-                out.raw_push(convert(lua, source, 1)?)?;
-            }
             continue;
         };
         if !(1..=9_007_199_254_740_991).contains(&id)
@@ -360,7 +375,8 @@ fn append_rows(
         let reference = source.is_number() || (search && inline_name.is_none())
             || (!search && source.as_object().is_some_and(|m| {
                 m.keys()
-                    .all(|k| matches!(k.as_str(), "id" | "Id" | "ItemType" | "itemType"))
+                    .all(|k| matches!(k.as_str(), "id" | "Id" | "ItemType" | "itemType"
+                        | "AssetId" | "assetId" | "BundleId" | "bundleId"))
             }));
         let host;
         let mut row = source;
@@ -384,7 +400,7 @@ fn append_rows(
                 } else if reference {
                     continue;
                 }
-            } else if reference && (source.is_number() || search) {
+            } else if reference && (source.is_number() || search || asset_id.is_some() || bundle_id.is_some()) {
                 continue;
             }
         }
@@ -422,6 +438,8 @@ fn append_rows(
                 convert_into(lua, source, 1, Some(item.clone()))?;
             }
             item.raw_set("Name", name)?;
+        } else if let Some(name) = product_info::product_name(row) {
+            item.raw_set("Name", name.as_str())?;
         }
         item.raw_set("Id", id)?;
         item.raw_set("ItemType", kind)?;
@@ -635,7 +653,7 @@ fn read_item(lua: &Lua, ctx: &WorldRef, args: MultiValue, batch: bool) -> Result
             };
             if records.is_some() || row.is_some() {
                 let value = match row.filter(|v| product_info::matches_catalog_item(v, kind, n)) {
-                    Some(v) => convert(lua, v, 0)?,
+                    Some(v) => item_view(lua, v, kind, n)?,
                     None if batch => Value::Boolean(false),
                     None => return Err(err("Item not available in this session")),
                 };
@@ -693,7 +711,7 @@ pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
             if let Some(row) = records.get(n.to_string())
                 .filter(|v| product_info::matches_catalog_item(v, kind, n))
             {
-                out.raw_push(convert(lua, row, 0)?)?;
+                out.raw_push(item_view(lua, row, kind, n)?)?;
             }
         }
         return Ok(Start::Ready(values(vec![Value::Boolean(true), Value::Table(out)])));
@@ -873,7 +891,7 @@ fn fill_recommendation(lua: &Lua, result: &mlua::Table, row: &Json, id: i64) -> 
     };
     let item = lua.create_table_with_capacity(0, 4)?;
     item.raw_set("AssetId", id)?;
-    item.raw_set("Name", field("name", "Name").as_str())?;
+    item.raw_set("Name", product_info::product_name(row).and_then(Json::as_str))?;
     item.raw_set("Price", field("price", "Price").as_i64())?;
     item.raw_set("PremiumPrice", field("premiumPrice", "PremiumPrice").as_i64())?;
     let creator = lua.create_table_with_capacity(0, 3)?;

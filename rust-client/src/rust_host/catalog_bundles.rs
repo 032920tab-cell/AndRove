@@ -11,8 +11,9 @@ fn number(v: &Json) -> Option<i64> {
         .filter(|n| (1..=9_007_199_254_740_991).contains(n))
 }
 
-fn record_id(row: &Json) -> Option<i64> {
-    number(row).or_else(|| number(field(row, "Id", "id")))
+fn record_id(row: &Json, kind: &str) -> Option<i64> {
+    number(row).or_else(|| product_info::catalog_id(row, kind)
+        .filter(|n| (1..=9_007_199_254_740_991).contains(n)))
 }
 
 fn type_name<'a>(kind: &str, v: &'a Json) -> Option<&'a str> {
@@ -30,12 +31,15 @@ fn record(lua: &Lua, ctx: &WorldRef, key: &str, id: i64) -> Option<Json> {
 }
 
 fn member(lua: &Lua, ctx: Option<&WorldRef>, source: &Json) -> Result<Table> {
-    let id = record_id(source).ok_or_else(|| err("Invalid bundle member"))?;
     let kind = field(source, "Type", "type")
         .as_str()
         .or_else(|| field(source, "ItemType", "itemType").as_str())
         .unwrap_or("Asset");
-    let detail = if kind == "Asset" && field(source, "Name", "name").is_null() {
+    let id = record_id(source, kind).ok_or_else(|| err("Invalid bundle member"))?;
+    if kind == "Asset" && !product_info::catalog_fields_match(source, kind, id) {
+        return Err(err("Invalid bundle member"));
+    }
+    let detail = if kind == "Asset" && product_info::product_name(source).is_none() {
         ctx.and_then(|ctx| record(lua, ctx, "items", id))
             .filter(|row| product_info::matches_catalog_item(row, "Asset", id))
     } else {
@@ -53,9 +57,11 @@ fn member(lua: &Lua, ctx: Option<&WorldRef>, source: &Json) -> Result<Table> {
     let out = lua.create_table()?;
     out.raw_set("Id", id)?;
     out.raw_set("Type", kind)?;
-    out.raw_set("Name", value("Name", "name").as_str())?;
+    out.raw_set("Name", product_info::product_name(source)
+        .or_else(|| detail.as_ref().and_then(product_info::product_name)).and_then(Json::as_str))?;
     if kind == "Asset" {
-        let ty = type_name("AssetType", value("AssetType", "assetType"));
+        let ty = type_name("AssetType", value("AssetType", "assetType"))
+            .or_else(|| type_name("AssetType", value("AssetTypeId", "assetTypeId")));
         out.raw_set("AssetType", ty)?;
         if ty == Some("DynamicHead") {
             out.raw_set(
@@ -81,14 +87,15 @@ pub(super) fn view(
     }
     let out = lua.create_table()?;
     out.raw_set("Id", id)?;
-    out.raw_set("Name", field(row, "Name", "name").as_str())?;
+    out.raw_set("Name", product_info::product_name(row).and_then(Json::as_str))?;
     out.raw_set(
         "Description",
         field(row, "Description", "description").as_str(),
     )?;
     out.raw_set(
         "BundleType",
-        type_name("BundleType", field(row, "BundleType", "bundleType")),
+        type_name("BundleType", field(row, "BundleType", "bundleType"))
+            .or_else(|| type_name("BundleType", field(row, "BundleTypeId", "bundleTypeId"))),
     )?;
     let items = field(row, "Items", "items");
     let items = if items.is_null() {
@@ -157,12 +164,16 @@ pub(super) fn page(lua: &Lua, ctx: &WorldRef, input: &Json, asset: i64) -> Resul
     let mut seen = std::collections::HashSet::new();
     visit_scoped_catalog(lua, ctx, input, "bundlesByAssetPages", Some(&asset.to_string()), |rows| {
         for row in rows {
-            let Some(id) = record_id(row) else { continue };
+            let Some(id) = record_id(row, "Bundle") else { continue };
             if seen.contains(&id) {
                 continue;
             }
             let detail;
-            let row = if row.is_number() {
+            let reference = product_info::page_field(row, "BundleId", "bundleId").is_some()
+                && row.as_object().is_some_and(|m| m.keys().all(|k|
+                matches!(k.as_str(), "BundleId" | "bundleId" | "Id" | "id")))
+                && product_info::matches_catalog_item(row, "Bundle", id);
+            let row = if row.is_number() || reference {
                 detail = record(lua, ctx, "bundles", id);
                 let Some(v) = detail.as_ref().filter(|v| !v.is_null()) else { continue };
                 v

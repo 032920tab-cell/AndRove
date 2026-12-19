@@ -243,16 +243,26 @@ pub(super) fn creator_property(
     }))
 }
 
+pub(in crate::rust_host) fn catalog_id(row: &Json, kind: &str) -> Option<i64> {
+    page_field(row, "Id", "id").or_else(|| match kind {
+        "Asset" => page_field(row, "AssetId", "assetId"),
+        "Bundle" => page_field(row, "BundleId", "bundleId"),
+        _ => None,
+    })?.as_i64()
+}
+
 pub(in crate::rust_host) fn matches_catalog_item(row: &Json, kind: &str, id: i64) -> bool {
-    row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(id)
+    catalog_id(row, kind) == Some(id)
         && catalog_fields_match(row, kind, id)
 }
 
 // Inline list entries may carry only an AssetId or a nested Item.
 pub(in crate::rust_host) fn catalog_fields_match(row: &Json, kind: &str, id: i64) -> bool {
     let (target, alias) = if kind == "Asset" {
+        if page_field(row, "BundleId", "bundleId").is_some() { return false; }
         ("AssetId", "assetId")
     } else {
+        if page_field(row, "AssetId", "assetId").is_some() { return false; }
         ("BundleId", "bundleId")
     };
     let item_type = if kind == "Asset" { 1 } else { 2 };

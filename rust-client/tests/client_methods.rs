@@ -1662,6 +1662,46 @@ fn marketplace_catalog_fallback_respects_explicit_masks_and_nested_aliases() {
 }
 
 #[test]
+fn typed_catalog_ids_resolve_across_asset_bundle_and_marketplace_views() {
+    let data = json!({
+        "items":{"7":{"assetId":7,"displayName":"Hat","assetTypeId":8,"owned":true},
+            "8":{"Id":8,"BundleId":8,"Name":"Wrong"},
+            "9":{"AssetId":9,"assetId":10,"Name":"Mixed"}},
+        "bundles":{"7":{"BundleId":7,"DisplayName":"Set","Items":[{"assetId":7}]},
+            "8":{"Id":8,"assetId":8,"Name":"Wrong"}},
+        "avatarCatalog":[7,{"BundleId":7},8,9],
+        "recommendedBundles":{"0":[{"bundleId":7},{"bundleId":8,"assetId":8}]},
+        "recommendedAssets":{"Hat":{"0":[{"assetId":7}]}},
+        "bundlesByAsset":{"7":[{"bundleId":7}]}
+    });
+    for provider in [false,true] {
+        let mut world = snapshot();
+        world["client_api"] = json!({});
+        let mut vm = Runtime::new(world,32).unwrap();
+        if provider {
+            vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
+        } else { vm.patch_client_data(data.clone()).unwrap(); }
+        run_to_completion(&mut vm,r#"
+            local a=game:GetService("AvatarEditorService")
+            local t=Enum.AvatarItemType
+            local hat=a:GetItemDetailsAsync(7,t.Asset)
+            assert(hat.Id==7 and hat.Name=="Hat" and hat.AssetType=="Hat" and not hat.Owned)
+            local sets=a:GetBatchItemDetailsAsync({7,8,7},t.Bundle)
+            assert(#sets==2 and sets[1].Id==7 and sets[1].Name=="Set" and sets[1]~=sets[2])
+            assert(#a:GetBatchItemDetailsAsync({8,9},t.Asset)==0)
+            assert(#a:SearchCatalog():GetCurrentPage()==2)
+            assert(a:GetRecommendedAssets(Enum.AvatarAssetType.Hat)[1].Item.Name=="Hat")
+            local rec=a:GetRecommendedBundlesAsync(0)
+            assert(#rec==1 and rec[1].Id==7 and rec[1].Name=="Set")
+            local set=game:GetService("AssetService"):GetBundleDetailsAsync(7)
+            assert(set.Name=="Set" and set.Items[1].Id==7 and set.Items[1].Name=="Hat")
+            assert(a:GetBundlesByAssetIdAsync(7):GetCurrentPage()[1].Name=="Set")
+            assert(game:GetService("MarketplaceService"):GetProductInfo(7).Name=="Hat")
+        "#);
+    }
+}
+
+#[test]
 fn catalog_details_validate_snapshot_and_provider_records_consistently() {
     let data = json!({
         "items":{
