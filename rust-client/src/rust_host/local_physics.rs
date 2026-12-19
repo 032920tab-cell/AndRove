@@ -3463,8 +3463,9 @@ fn mechanical_constraint_wants_wake(
             // Keep the real free length in the force solver for external
             // loads, but only request a wake for reachable travel.
             let reachable = if limits { free_len.clamp(min_len, max_len) } else { free_len };
-            (stiffness > 0.0 && max_force > 0.0 && (dist - reachable).abs() > SPRING_REST_DISTANCE)
-                || (limits && (dist < min_len - SPRING_REST_DISTANCE || dist > max_len + SPRING_REST_DISTANCE))
+            (stiffness > 0.0 && max_force > 0.0 && (dist - reachable).abs() > spring_tolerance(reachable))
+                || (limits && (dist < min_len - spring_tolerance(min_len)
+                    || dist > max_len + spring_tolerance(max_len)))
         }
         "RopeConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
@@ -3807,7 +3808,11 @@ struct MechanicalConstraintSpec {
     kind: ConstraintKind,
 }
 
-const SPRING_REST_DISTANCE: f64 = 1e-9;
+// Keep the absolute rest threshold for coincident attachments, but never
+// let it swallow a positive spring target or a short hard stop.
+fn spring_tolerance(length: f64) -> f64 {
+    if length == 0. { 1e-9 } else { distance_stop_tolerance(length) }
+}
 
 impl MechanicalConstraintSpec {
     // Only a stationary, centered load has no remaining swing or torque.
@@ -3843,14 +3848,23 @@ impl MechanicalConstraintSpec {
                 // rejects drive commands and unsatisfied joint limits.
                 return (len3(body.lin_vel) <= 1e-12 && len3(body.ang_vel) <= 1e-12).then_some(i);
             };
-            if damping <= 0. || stiffness <= 0. || max_force <= 0. || len3(arm) > 1e-9 {
+            // A passive spring can still enforce hard stops. Once the
+            // projection finishes, no damping is needed to hold a body
+            // already at rest. Never discard even a slow free drift.
+            if stiffness <= 0. || max_force <= 0. {
+                let distance = len3(delta);
+                let within = !limits_enabled || (distance >= min_length - spring_tolerance(min_length)
+                    && distance <= max_length + spring_tolerance(max_length));
+                return (within && body.lin_vel == [0.;3] && body.ang_vel == [0.;3]).then_some(i);
+            }
+            if damping <= 0. || len3(arm) > 1e-9 {
                 return None;
             }
             let target = if limits_enabled { free_length.clamp(min_length, max_length) } else { free_length };
             // A spring damps only the radial component. Do not erase a
             // slow orbit just because its distance is at equilibrium.
             let distance = len3(delta);
-            return ((distance - target).abs() <= SPRING_REST_DISTANCE
+            return ((distance - target).abs() <= spring_tolerance(target)
                 && len3(cross3(delta, body.lin_vel)) <= distance * 1e-12
                 && len3(body.ang_vel) <= 1e-12).then_some(i);
         }

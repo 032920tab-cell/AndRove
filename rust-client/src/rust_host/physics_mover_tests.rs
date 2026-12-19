@@ -13101,6 +13101,48 @@ fn automatic_distance_stops_follow_small_length_edits_without_pushing_slack_rope
 }
 
 #[test]
+fn sleeping_short_springs_follow_both_distance_stops() {
+    for lower in [false, true] {
+        let simulate = |automatic: bool| {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("lower", lower).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                local base = Instance.new("Part", workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,0)
+                tip = Instance.new("Part", workspace)
+                tip.CanCollide = false
+                tip.Position = Vector3.new(if lower then 2^-36 else 2^-33,50,0)
+                joint = Instance.new("SpringConstraint", workspace)
+                joint.Attachment0 = Instance.new("Attachment", base)
+                joint.Attachment1 = Instance.new("Attachment", tip)
+                joint.Stiffness,joint.Damping = 0,0
+                joint.LimitsEnabled,joint.MinLength,joint.MaxLength = true,0,1
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("if lower then joint.MinLength=2^-35 else joint.MaxLength=2^-35 end").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+                let position = lua.load("return tip.Position.X").eval::<f64>().unwrap();
+                tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+                let state = ensure_state(&lua);
+                let before = state.borrow().runs;
+                tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+                assert_eq!(state.borrow().runs, before, "settled stop kept stepping");
+                return position;
+            } else {
+                lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+            }
+            lua.load("return tip.Position.X").eval::<f64>().unwrap()
+        };
+        let explicit = simulate(false);
+        assert!((explicit - 2f64.powi(-35)).abs() < 1e-16, "{lower}: {explicit}");
+        assert_eq!(simulate(true), explicit, "lower stop: {lower}");
+    }
+}
+
+#[test]
 fn sleeping_winch_follows_small_target_edits_in_zero_gravity() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"
