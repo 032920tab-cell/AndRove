@@ -704,21 +704,37 @@ fn activity(lua: &Lua, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
         return false;
     };
     let scan = workspace_scan(ctx, &state.0, root);
-    // A conveyor can have nonzero assembly velocity even though its
-    // unanchored children are held fixed by a remote weld. Only walk
-    // rigid links for moving candidates that actually overlap the sensor.
+    // Start with moving candidates so idle scenes need no graph walk.
+    // Only the root may have received the latest local velocity; any
+    // member of that body can be inside the probe.
     let mut pins = WakePins::default();
     if let Some(scene) = state.0.borrow().scene.as_ref().filter(|scene|
         scene.topology.get() == joint_graph::Graph::topology_mark(ctx))
     {
         pins.cached = Some((scan.clone(), scene.clone()));
     }
+    let moving = |part: &str| ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
+        .iter().any(|key| read_vec3_prop(ctx, part, key).is_some_and(non_zero_vec3));
+    let graph = std::cell::OnceCell::new();
+    let mut seen = HashSet::default();
+    let mut members = Vec::new();
     scan.parts.iter().any(|p| {
-        read_bool(ctx, p, "Anchored") == Some(false)
-            && ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
-                .iter()
-                .any(|key| read_vec3_prop(ctx, p, key).is_some_and(non_zero_vec3))
-            && activity_overlap(ctx, p, &bounds, &region, &mut pins)
+        let id = p.as_ref();
+        if seen.contains(id) || read_bool(ctx,id,"Anchored") != Some(false) || !moving(id) {
+            return false;
+        }
+        if ctx.borrow().nodes.server_owned(id) == Some(false) {
+            let graph = graph.get_or_init(|| joint_graph::Graph::build(ctx,joint_graph::Scope::Rigid).ok());
+            if let Some(g) = graph.as_ref().filter(|g| g.incident.contains_key(id)) {
+                if g.connected_into(id, &mut seen, &mut members).is_ok() && !members.is_empty() {
+                    let source = choose_assembly_root(ctx,id,&members);
+                    if !moving(&source) || !pins.free(ctx,&source) { return false; }
+                    return std::iter::once(id).chain(members.iter().copied())
+                        .any(|part| activity_overlap(ctx,part,&bounds,&region,&mut pins));
+                }
+            }
+        }
+        activity_overlap(ctx,id,&bounds,&region,&mut pins)
     })
 }
 
@@ -1070,6 +1086,39 @@ mod checks {
             s.Position=v(6,30,0)
             assert(s.Active,"solid rim")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn activity_resolves_remote_root_velocity_without_stale_member_motion() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            hub=Instance.new("Part",workspace)
+            hub.Name="Hub"
+            hub.RootPriority=30
+            hub.Position=Vector3.new(0,20,0)
+            tip=Instance.new("Part",workspace)
+            tip.Name="Tip"
+            tip.Position=Vector3.new(30,20,0)
+            weld=Instance.new("WeldConstraint",hub)
+            weld.Part0,weld.Part1=hub,tip
+            probe=Instance.new("PhysicsActivitySensor",workspace)
+            probe.Position=tip.Position
+            probe.Size=Vector3.one*2
+            assert(not probe.Active)
+        "#).exec().unwrap();
+        let write = |name:&str, key:&str, velocity:V| {
+            let id = ctx.borrow().nodes.class_ids("Part").into_iter()
+                .find(|id| world::get_property(&ctx,id,"Name").unwrap()==name).unwrap();
+            world::set_engine_property(&ctx,&id,key,vec_json(velocity),None).unwrap();
+        };
+        for key in ["AssemblyLinearVelocity","AssemblyAngularVelocity"] {
+            write("Hub",key,[0.,3.,0.]);
+            lua.load("assert(probe.Active, 'moving root outside probe')").exec().unwrap();
+            write("Hub",key,ZERO);
+            write("Tip",key,[1.,0.,0.]);
+            lua.load("assert(not probe.Active, 'stale tip velocity')").exec().unwrap();
+            write("Tip",key,ZERO);
+        }
     }
 
     #[test]
