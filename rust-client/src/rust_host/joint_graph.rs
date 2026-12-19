@@ -126,6 +126,21 @@ fn container_in(
     start: &str,
     allow_service: bool,
 ) -> mlua::Result<Option<String>> {
+    walk_container(ctx, start, allow_service, false)
+}
+
+/// A streamed sensor has no environment until its world root resolves.
+/// Still reject cycles and overlong chains, just as for joint operations.
+pub(super) fn sensor_root(ctx: &WorldRef, start: &str) -> mlua::Result<Option<String>> {
+    walk_container(&ctx.borrow(), start, false, true)
+}
+
+fn walk_container(
+    ctx: &world::World,
+    start: &str,
+    allow_service: bool,
+    allow_missing: bool,
+) -> mlua::Result<Option<String>> {
     // Most pose writes only cross a few parents. Borrow their IDs and
     // read each header once. Start tracking visited IDs on longer paths;
     // a cycle wholly in the short prefix still repeats after that point.
@@ -138,6 +153,9 @@ fn container_in(
             return Err(err("joint ancestry contains a cycle or exceeds its limit"));
         }
         let Some((class, live, parent)) = ctx.nodes.ancestry_header(&id) else {
+            if allow_missing {
+                return Ok(None);
+            }
             return Err(err("joint ancestry is unresolved"));
         };
         if !live {

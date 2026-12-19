@@ -806,7 +806,7 @@ fn air_point_velocity(ctx: &world::WorldRef, part: &str, pos: V) -> V {
 }
 
 fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
-    let root = joint_graph::container(ctx, id, false)?;
+    let root = joint_graph::sensor_root(ctx, id)?;
     let at = time(lua, ctx, root.as_deref());
     // A workspaceSettings patch can change the air field without a node
     // write or a clock tick, including between two reads of one sensor.
@@ -971,6 +971,45 @@ thread_local! {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn sensors_clear_and_recover_across_unresolved_world_ancestry() {
+        let (lua, ctx, _) = tests::setup_world(vec![
+            json!({"id":"carrier","class_name":"Folder","name":"Carrier","parent":"ws"})
+        ]);
+        lua.load(r#"
+            workspace.GlobalWind = Vector3.xAxis * 7
+            workspace.Gravity = 100
+            workspace.Terrain:FillBlock(CFrame.new(2,22,2), Vector3.one*16, Enum.Material.Water)
+            local p = Instance.new("Part", workspace.Carrier)
+            p.Position = Vector3.new(2,22,2)
+            p.Size = Vector3.one*2
+            local force = Instance.new("FluidForceSensor", p)
+            local wet = Instance.new("BuoyancySensor", p)
+            local air = Instance.new("AtmosphereSensor", p)
+            local activity = Instance.new("PhysicsActivitySensor", workspace.Carrier)
+            function checkWorld(connected)
+                force:Sense()
+                air:Sense()
+                activity:Sense()
+                assert(wet.FullySubmerged == connected)
+                assert(math.abs(force.BuoyancyForce.Y - (connected and 800 or 0)) < .01)
+                assert(air.RelativeWindVelocity.X == (connected and 7 or 0))
+                if not connected then assert(not activity.Active) end
+            end
+            checkWorld(true)
+        "#).exec().unwrap();
+        let parent = |id: &str| {
+            ctx.borrow_mut().nodes.get_mut("carrier").unwrap().parent = Some(id.into());
+        };
+        parent("streaming");
+        assert!(joint_graph::container(&ctx, "carrier", false).is_err());
+        lua.load("checkWorld(false)").exec().unwrap();
+        parent("ws");
+        lua.load("checkWorld(true)").exec().unwrap();
+        parent("carrier");
+        assert!(lua.load("checkWorld(false)").exec().unwrap_err().to_string().contains("cycle"));
+    }
+
     #[test]
     fn sensor_banks_reuse_unchanged_readings_and_refresh_after_edits() {
         let (lua, ctx, _) = tests::setup_world(Vec::new());
