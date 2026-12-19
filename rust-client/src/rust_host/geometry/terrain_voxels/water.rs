@@ -152,6 +152,94 @@ use super::snapshot::Snapshot;
 type Tank = ([f64; 3], [f64; 3]);
 
 #[derive(Debug)]
+pub(crate) enum OwnedPool {
+    Shell(PoolMesh),
+    Grid { low:Vector, high:Vector, axis:usize, span:f64, runs:Box<[Tank]> },
+}
+
+impl OwnedPool {
+    pub(crate) fn grid(mut runs:Vec<Tank>) -> Option<Self> {
+        let (mut low,mut high)=*runs.first()?;
+        let mut longest=[0_f64;3];
+        for &(a,b) in &runs {
+            for i in 0..3 {
+                low[i]=low[i].min(a[i]);
+                high[i]=high[i].max(b[i]);
+                longest[i]=longest[i].max(b[i]-a[i]);
+            }
+        }
+        // Pick the dimension where the largest merged run covers the
+        // smallest fraction of the map. No second per-run index.
+        let selectivity=|i:usize|(high[i]-low[i])/longest[i];
+        let axis=(0..3).max_by(|&a,&b| selectivity(a).total_cmp(&selectivity(b)))?;
+        runs.sort_unstable_by(|a,b|a.0[axis].total_cmp(&b.0[axis]));
+        Some(Self::Grid {low,high,axis,span:longest[axis],runs:runs.into_boxed_slice()})
+    }
+
+    pub(crate) fn overlaps(&self, lo:Vector, hi:Vector) -> bool {
+        match self {
+            Self::Shell(shell)=>shell.overlaps(lo,hi),
+            Self::Grid {low,high,..}=>(0..3).all(|i|lo[i]<high[i] && hi[i]>low[i]),
+        }
+    }
+
+    pub(crate) fn owned(&self,grid:&crate::save_game::terrain::Liquid,shape:u8,
+        center:Vector,rotation:&[f64;9],size:Vector,mesh:Option<&FixedGeometry>,
+        omega:Option<Vector>) -> Option<Immersion> {
+        let (runs,k,span)=match self {
+            Self::Shell(shell)=>return shell.owned(grid,shape,center,rotation,size,mesh,omega),
+            Self::Grid {runs,axis,span,..}=>(runs,*axis,*span),
+        };
+        let half=crate::rust_host::geometry::collision_half(scale3(size,0.5),shape.into());
+        let axes=axes_rot(rotation);
+        let ext=std::array::from_fn(|i|(0..3).map(|j|axes[j][i].abs()*half[j]).sum());
+        let (lo,hi)=(sub3(center,ext),add3(center,ext));
+        if !self.overlaps(lo,hi) {return None;}
+        let intersects=|(a,b):&Tank|(0..3).all(|i|lo[i]<b[i] && hi[i]>a[i]);
+        let start=runs.partition_point(|(a,_)|a[k]+span<lo[k]);
+        let end=runs.partition_point(|(a,_)|a[k]<hi[k]);
+        let mut nearby=runs[start..end].iter().filter(|run|intersects(run));
+        let &first=nearby.next()?;
+        let mut slabs=Vec::new();
+        let mut snapshot=Some(first);
+        if grid.may_overlap(lo,hi) {
+            let (start,end)=aabb_cell_bounds(lo,hi)?;
+            let mut streamed=Vec::new();
+            if !grid.visit(start,end,512,|a,b,h| {
+                let tank=slab(a,b,h);
+                if intersects(&tank) {streamed.push((tank.0,tank.1,1.));}
+            }) {return None;}
+            if !streamed.is_empty() {
+                // Union, not replacement: streamed liquid adds to map
+                // water. Subtract its footprint before adding it once.
+                let old=std::iter::once(&first).chain(nearby.by_ref()).map(|&(a,b)|(a,b,1.)).collect();
+                slabs=box_cut::replace_slabs(old,streamed.clone(),streamed)?;
+                snapshot=None;
+            }
+        }
+        let visit=|add:&mut dyn FnMut(Vector,Vector,f64)| {
+            if let Some((a,b))=snapshot {
+                add(a,b,1.);
+                for &(a,b) in nearby { add(a,b,1.); }
+            } else {
+                for (a,b,sign) in slabs { add(a,b,sign); }
+            }
+        };
+        if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
+            let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+            return box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),omega,visit);
+        }
+        if shape==0 {
+            let mut ball=sphere::Cut::default();
+            ball.omega=omega;
+            visit(&mut |a,b,sign|ball.add(center,half[0],a,b,sign));
+            return Some(ball.finish(center,half[0]));
+        }
+        Some(clip_oriented(box_cut::Bounds {shape,axes,half,center},omega,visit))
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct PoolMesh {
     low: [f64;3],
     high: [f64;3],
@@ -270,6 +358,12 @@ impl PoolBranch {
     }
 }
 
+enum Boundary {
+    Uniform(bool),
+    Plane(Vector,f64),
+    Multiple,
+}
+
 impl PoolMesh {
     pub(crate) fn from_shell(shell: &FixedGeometry) -> Option<Self> {
         if !shell.closed_shell() || shell.navigation_pieces().len() > 16_384 { return None; }
@@ -316,7 +410,8 @@ impl PoolMesh {
 
     // Only use the cap formula when all boundaries in the padded query
     // box agree. At seams, opposite walls or a bend, keep the mesh solver.
-    fn single_plane(&self, center: Vector, lo: Vector, hi: Vector) -> Option<(Vector,f64)> {
+    fn boundary(&self, center: Vector, lo: Vector, hi: Vector) -> Boundary {
+        if !self.overlaps(lo,hi) { return Boundary::Uniform(false); }
         let mut plane: Option<(Vector,f64)> = None;
         for &[p,q,r] in self.candidates(lo,hi) {
             if (0..3).any(|i| p[i].min(q[i]).min(r[i]) > hi[i]
@@ -334,12 +429,18 @@ impl PoolMesh {
             let normal = scale3(n,self.winding/length);
             let height = dot3(normal,sub3(p,center));
             if let Some((prev,d)) = plane {
-                if dot3(prev,normal) < 1.-1e-12 || (d-height).abs() > 1e-9 { return None; }
+                if dot3(prev,normal) < 1.-1e-12 || (d-height).abs() > 1e-9 { return Boundary::Multiple; }
             } else {
                 plane = Some((normal,height));
             }
         }
-        plane
+        match plane {
+            Some((normal,height)) => Boundary::Plane(normal,height),
+            // Without any boundary in this box, a closed shell either
+            // fills all of it or none. The vertical integral also handles
+            // disconnected pools and enclosed dry cavities.
+            None => Boundary::Uniform(self.fraction(lo,hi)>0.5),
+        }
     }
 
     fn candidates(&self, lo: [f64;3], hi: [f64;3]) -> impl Iterator<Item=&[[f64;3];3]> {
@@ -366,6 +467,97 @@ impl PoolMesh {
             }
             None
         }).flatten()
+    }
+
+    pub(crate) fn overlaps(&self, lo:Vector, hi:Vector) -> bool {
+        (0..3).all(|i|lo[i]<self.high[i] && hi[i]>self.low[i])
+    }
+
+    pub(crate) fn owned(&self, grid:&crate::save_game::terrain::Liquid, shape:u8,
+        center:Vector, rotation:&[f64;9], size:Vector, mesh:Option<&FixedGeometry>,
+        omega:Option<Vector>) -> Option<Immersion> {
+        let half=crate::rust_host::geometry::collision_half(scale3(size,0.5),shape.into());
+        let axes=axes_rot(rotation);
+        let ext=match shape {
+            0=>half,
+            2=>std::array::from_fn(|i| half[0]*axes[0][i].abs()
+                +half[1]*axes[0][(i+1)%3].hypot(axes[0][(i+2)%3])),
+            _=>std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum()),
+        };
+        let (lo,hi)=(sub3(center,ext),add3(center,ext));
+        if !self.overlaps(lo,hi) { return None; }
+        let mut cuts=Columns::default();
+        let mut streamed=false;
+        if grid.may_overlap(lo,hi) {
+            let (first,last)=aabb_cell_bounds(lo,hi)?;
+            if !grid.visit(first,last,512,|a,b,h| {
+                let (lower,upper)=slab(a,b,h);
+                let start=std::array::from_fn(|i|lo[i].max(lower[i]));
+                let end=std::array::from_fn(|i|hi[i].min(upper[i]));
+                if (0..3).any(|i|start[i]>=end[i]) {return;}
+                streamed=true;
+                // Add only the dry portion of each disjoint streamed slab.
+                let shared=self.columns::<true>(start,end);
+                let span=sub3(end,start);
+                let volume=span.into_iter().product::<f64>();
+                let extra=volume-shared.volume;
+                cuts.volume+=extra;
+                cuts.moment=add3(cuts.moment,add3(scale3(sub3(start,lo),extra),
+                    sub3(scale3(span,volume*0.5),shared.moment)));
+                if end[1]<hi[1] && start[1]==lo[1] { cuts.area+=span[0]*span[2]; }
+                if start[1]==lo[1] { cuts.area-=shared.area; }
+            }) {return None;}
+        }
+        if !streamed {
+            let boundary=self.boundary(center,lo,hi);
+            if let Boundary::Uniform(full)=boundary {
+                return Some(if full {
+                    crate::rust_host::frame_phases::local_physics::owned_shore_cut(
+                        shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega)
+                } else { Immersion::default() });
+            }
+            if let Boundary::Plane(normal,height)=boundary {
+                if let Some(faces)=mesh.and_then(|m|m.water_faces()).filter(|f|f.len()<=16384) {
+                    let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+                    return box_cut::mesh_plane(center,faces.iter().map(|t|t.map(rotate)),normal,height,hi[1],omega);
+                }
+                return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
+                    shape,rotation,half,center,normal,height,omega));
+            }
+            if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
+                let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+                if let Some(wet)=box_cut::mesh_shell(center,faces.iter().map(|t|t.map(rotate)),self,omega) {
+                    return Some(wet);
+                }
+            } else if mesh.is_none() {
+                if shape==0 {
+                    if let Some(wet)=sphere::shell(self,center,half[0],omega) { return Some(wet); }
+                }
+                if shape==2 {
+                    if let Some(wet)=tilted::shell(self,center,axes[0],half[0],half[1],omega) { return Some(wet); }
+                }
+                let body=box_cut::Bounds {shape,center,axes,half};
+                if let Some(wet)=body.in_shell(self,omega) { return Some(wet); }
+            }
+        }
+        // Multiple intersecting boundaries use the same box integral as
+        // local shell sampling. Fully immersed primitives retain their
+        // own center of mass and inertia, including tilted wedges.
+        let base=self.columns::<true>(lo,hi);
+        if base.volume<=0. {return None;}
+        let total=8.*ext.into_iter().product::<f64>();
+        let volume=base.volume+cuts.volume;
+        let fraction=(volume/total).min(1.);
+        if fraction>=1.-1e-12 {
+            return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
+                shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega));
+        }
+        Some(Immersion {
+            fraction,
+            center:add3(lo,scale3(add3(base.moment,cuts.moment),volume.recip())),
+            gradient:(base.area+cuts.area).max(0.)/total,
+            ..Default::default()
+        })
     }
 
     // Only visit streamed layers inside both the swimmer and this shell.
@@ -1058,6 +1250,29 @@ fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::R
 }
 
 #[test]
+#[ignore = "manual CPU benchmark"]
+fn measure_uniform_shoreline_queries() {
+    let points=vec![[-4.,0.,0.],[4.,0.,0.],[4.,8.,0.],[-4.,0.,8.],[4.,0.,8.],[4.,8.,8.]];
+    let shell=FixedGeometry::from_received_points(points,&json!({
+        "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]
+    })).unwrap();
+    let pool=PoolMesh::from_shell(&shell).unwrap();
+    let grid=Default::default();
+    for (center,expected) in [([2.,2.,4.],1.),([-2.,6.,4.],0.)] {
+        for _ in 0..3 {
+            let start=std::time::Instant::now();
+            for _ in 0..200 {
+                let wet=pool.owned(&grid,2,std::hint::black_box(center),&IDENTITY_ROT,[2.;3],
+                    None,Some([1.;3])).unwrap_or_default();
+                assert!((wet.fraction-expected).abs()<1e-6,"{wet:?}");
+                std::hint::black_box(wet);
+            }
+            eprintln!("uniform {expected}: {:?}/query",start.elapsed()/200);
+        }
+    }
+}
+
+#[test]
 fn curved_water_index_matches_full_scan() {
     let n = 256;
     let step = std::f64::consts::TAU / n as f64;
@@ -1531,7 +1746,7 @@ pub(crate) fn sample_bounds(
         if let Some(Pool::Shell(shell)) = &pool {
             if shell.drains(lo,hi).next().is_some() {
                 cost += 1;
-            } else if cost > 0 && (primitive_cut.is_some() || sphere.is_some()) {
+            } else if cost > 0 && (primitive_cut.is_some() || sphere.is_some() || mesh.is_some()) {
                 // The grid estimate counts empty space between sparse edits.
                 // Only a real override in the probe (including sensor headroom)
                 // should disable the exact plane cut.
@@ -1546,18 +1761,31 @@ pub(crate) fn sample_bounds(
             }
         }
         if let Some(Pool::Shell(shell)) = &pool {
-            let plane_cut = |upper: Vector| {
+            let plane_cut = |upper: Vector, headroom:bool| {
                 let margin = pad.max(1e-9);
                 let lower = min.map(|v| v-margin);
                 let upper = upper.map(|v| v+margin);
+                let center = scale3(add3(min,max),0.5);
+                let (normal,height) = match shell.boundary(center,lower,upper) {
+                    Boundary::Multiple => return None,
+                    Boundary::Plane(n,h) => (n,h),
+                    Boundary::Uniform(false) => return Some(Immersion::default()),
+                    Boundary::Uniform(true) => {
+                        // Leave shape_clipped false so the part solver
+                        // applies the full-volume wedge or mesh centroid.
+                        return Some(Immersion {fraction:1.,center,touches:true,
+                            submerged:sensor && headroom,..Default::default()});
+                    }
+                };
                 if let Some(cut) = primitive_cut {
-                    let center = scale3(add3(min,max),0.5);
-                    let (normal,height) = shell.single_plane(center,lower,upper)?;
                     return Some(cut(normal,height));
+                }
+                if let Some((part,center,rotation,half)) = mesh {
+                    return box_cut::MeshProbe::new(&w,part,center,rotation,half,1)?
+                        .plane(normal,height,max[1],omega);
                 }
                 let (center,r) = sphere?;
                 if r <= 0. { return None; }
-                let (normal,height) = shell.single_plane(center,lower,upper)?;
                 let f = (0.5+0.5*height/r).clamp(0.,1.);
                 let mut cap = Immersion {
                     fraction: f*f*(3.-2.*f),
@@ -1577,12 +1805,37 @@ pub(crate) fn sample_bounds(
                 Some(cap)
             };
             if cost == 0 {
-                if let Some(cut) = plane_cut(high) { return cut; }
+                if let Some(cut) = plane_cut(high,true) { return cut; }
+                if !sensor {
+                    if let Some((center,r))=sphere {
+                        if let Some(wet)=sphere::shell(shell,center,r,omega) { return wet; }
+                    }
+                    if let Some(axis)=cylinder_axis {
+                        let dir=std::array::from_fn(|i|if i==axis {1.} else {0.});
+                        let center=scale3(add3(min,max),0.5);
+                        if let Some(wet)=tilted::shell(shell,center,dir,size[axis]*0.5,size[(axis+1)%3]*0.5,omega) {
+                            return wet;
+                        }
+                    }
+                    if let Some((part,center,rotation,half))=mesh {
+                        if let Some(wet)=box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
+                            .and_then(|probe|probe.in_shell(shell,omega)) { return wet; }
+                    }
+                    if let Some((center,rotation,half,shape))=oriented {
+                        let body=box_cut::Bounds {center,axes:axes_rot(&rotation),half,shape};
+                        if shape==2 {
+                            if let Some(wet)=tilted::shell(shell,center,body.axes[0],half[0],half[1],omega) {
+                                return wet;
+                            }
+                        }
+                        if let Some(wet)=body.in_shell(shell,omega) { return wet; }
+                    }
+                }
             }
             // A second boundary or edit above the body can invalidate the
             // overhead test without changing contact. A partial cut already
             // rules out full submersion; a full cut still needs headroom.
-            if sensor && (primitive_cut.is_some() || sphere.is_some()) {
+            if sensor && (primitive_cut.is_some() || sphere.is_some() || mesh.is_some()) {
                 let top = max.map(|v| v+pad);
                 let mut clear = true;
                 if cost > 0 {
@@ -1596,7 +1849,7 @@ pub(crate) fn sample_bounds(
                     }
                 }
                 if clear {
-                    if let Some(cut) = plane_cut(top) {
+                    if let Some(cut) = plane_cut(top,false) {
                         if cut.fraction < 1. { return cut; }
                     }
                 }
@@ -1782,6 +2035,7 @@ pub(crate) fn sample_bounds(
         let mut volume = 0.;
         let mut above = 0.;
         let mut contact = [0.; 2];
+        let mut shell_touch = None;
         // Accumulate moments relative to the body, not the world origin.
         // Otherwise summing many cells can turn a symmetric raft off-center.
         let p: [f64; 3] = std::array::from_fn(|i| min[i] + size[i] * 0.5);
@@ -1823,6 +2077,31 @@ pub(crate) fn sample_bounds(
                     accumulate(a,a.map(|v| v+CELL_SIZE),-1.);
                     true
                 });
+            }
+            // A partially wet bounding box can enclose a dry part.
+            // Keep the exact surface test separate from the volume
+            // integral: a tangent point or edge has no displaced volume.
+            if sensor && cost==0 && shell.faces.len()<=512 && contact[0]>0. && volume<total {
+                shell_touch = if let Some((part,center,rotation,half))=mesh {
+                    box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
+                        .and_then(|probe|probe.touches_shell(shell))
+                } else {
+                    let part = if let Some(box_cut::Bounds {center,axes,half,shape})=oriented {
+                        let rotation = std::array::from_fn(|i| axes[i%3][i/3]);
+                        Some(PosedPrimitive {position:center,rotation,size:scale3(half,2.),shape:shape.into()})
+                    } else if sphere.is_some() {
+                        Some(PosedPrimitive {position:p,rotation:IDENTITY_ROT,size,shape:0})
+                    } else {
+                        cylinder_axis.map(|axis| {
+                            let mut rotation=IDENTITY_ROT;
+                            for row in [0,3,6] { rotation.swap(row,row+axis); }
+                            let mut local=size;
+                            local.swap(0,axis);
+                            PosedPrimitive {position:p,rotation,size:local,shape:2}
+                        })
+                    };
+                    part.and_then(|part|part_queries::shell_contact(&shell.faces,part_queries::ShellProbe::Part(&part)))
+                };
             }
             intersects |= volume > 0.;
         }
@@ -1904,7 +2183,7 @@ pub(crate) fn sample_bounds(
             return Immersion::default();
         }
         wet.touches = if sensor {
-            contact[0] > contact[1] * (1. + 1e-12)
+            shell_touch.unwrap_or_else(||contact[0] > contact[1] * (1. + 1e-12))
         } else {
             volume > 0.
         };

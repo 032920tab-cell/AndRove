@@ -4,12 +4,38 @@ use super::*;
 type V = [f64; 3];
 const WORLD: [V; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Bounds {
     pub shape: u8,
     pub axes: [V; 3],
     pub half: V,
     pub center: V,
+}
+
+// A signed tetrahedron with one vertex at the common integration origin.
+// Only the outer face contributes volume; the three radial faces cancel.
+struct Cone {
+    triangle: [V;3],
+    planes: [(V,f64);4],
+    triple: f64,
+}
+
+impl Cone {
+    fn new([a,b,c]:[V;3]) -> Option<Self> {
+        let triple = dot3(a,cross(b,c));
+        if triple.abs() <= 8.*f64::EPSILON*length3(a)*length3(b)*length3(c) { return None; }
+        let unit = |v:V| scale3(v,triple.signum()/length3(v));
+        let normal = unit(cross(sub3(b,a),sub3(c,a)));
+        let planes = [(normal,dot3(normal,a)),(unit(cross(c,b)),0.),
+                      (unit(cross(a,c)),0.),(unit(cross(b,a)),0.)];
+        Some(Self { triangle:[a,b,c], planes, triple })
+    }
+
+    fn add_water(&self, cut:&mut Cut, limits:&[(V,f64)], sign:f64) {
+        let mut poly = [[0.;3];10];
+        poly[..3].copy_from_slice(&self.triangle);
+        cut.face(poly,3,self.planes[0].0,limits,sign,true);
+    }
 }
 
 impl Bounds {
@@ -73,6 +99,44 @@ impl Bounds {
             *slot = (normal, dot3(normal, points[i]));
         }
         planes
+    }
+
+    // Decompose a closed shoreline into signed tetrahedra with the
+    // body origin as apex. Internal faces cancel, including across
+    // concave corners. Only the outer triangle has nonzero height.
+    pub(super) fn in_shell(mut self, shell: &PoolMesh, omega: Option<V>) -> Option<Immersion> {
+        if shell.faces.len() > 512 || !matches!(self.shape, 1 | 3 | 4) { return None; }
+        let center = self.center;
+        self.center = [0.; 3];
+        let points = self.corners();
+        let planes = self.planes(&points);
+        let limits = &planes[..self.faces().len()];
+        let mut cut = Cut::with_spin(omega);
+        let mut flux = 0.;
+        for &tri in &shell.faces {
+            let Some(cone) = Cone::new(tri.map(|p| sub3(p,center))) else { continue };
+            let sign = cone.triple.signum()*shell.winding;
+            cone.add_water(&mut cut,limits,sign);
+            for (face,&(n,_)) in self.faces().iter().zip(limits) {
+                let mut poly = [[0.;3];10];
+                poly[..4].copy_from_slice(&face.map(|i| points[i]));
+                // Measure the waterline via the opposite flux through
+                // the body. This includes shore planes through the apex,
+                // which contribute no tetrahedral volume themselves.
+                let count = if face[2]==face[3] {3} else {4};
+                let count = Cut::clip(&mut poly,count,&cone.planes);
+                if count>=3 { flux += cut.integrate_face(&poly[..count],n,sign); }
+            }
+        }
+        cut.slope = -flux;
+        self.center = center;
+        let mut wet = cut.finish(self);
+        if wet.fraction >= 1.-1e-12 {
+            wet.fraction = 1.;
+            wet.gradient = 0.;
+        }
+        wet.shape_clipped = true;
+        Some(wet)
     }
 
     fn cell(a: V, b: V) -> Self {
@@ -339,25 +403,32 @@ impl Cut {
         if n < 3 {
             return;
         }
-        let h = dot3(normal, center);
-        for pair in poly[1..n].windows(2) {
+        let flux = self.integrate_face(&poly[..n],normal,sign);
+        if water { self.slope += flux; }
+    }
+
+    fn integrate_face(&mut self, poly:&[V], normal:V, sign:f64) -> f64 {
+        let h = dot3(normal, poly[0]);
+        let mut flux = 0.;
+        for pair in poly[1..].windows(2) {
             let a = sub3(pair[0], poly[0]);
             let b = sub3(pair[1], poly[0]);
             let area = sign * dot3(cross(a, b), normal).abs() * 0.5;
             let dv = area * h / 3.;
-            self.volume += dv;
-            let sum = add3(poly[0], add3(pair[0], pair[1]));
-            self.moment = add3(self.moment, scale3(sum, dv * 0.25));
-            if let Some(w) = self.omega {
-                // Signed tetrahedron with fourth vertex at the part origin.
-                let angular = |r| cross(r, cross(w, r));
-                let load = add3(add3(angular(poly[0]), angular(sum)),
-                                add3(angular(pair[0]), angular(pair[1])));
-                self.load = add3(self.load, scale3(load, dv / 20.));
-            }
-            if water {
-                self.slope += area * normal[1];
-            }
+            self.tetra(poly[0], pair[0], pair[1], dv);
+            flux += area * normal[1];
+        }
+        flux
+    }
+
+    fn tetra(&mut self, a: V, b: V, c: V, dv: f64) {
+        self.volume += dv;
+        let sum = add3(a, add3(b, c));
+        self.moment = add3(self.moment, scale3(sum, dv * 0.25));
+        if let Some(w) = self.omega {
+            let angular = |r| cross(r, cross(w, r));
+            let load = add3(add3(angular(a), angular(sum)), add3(angular(b), angular(c)));
+            self.load = add3(self.load, scale3(load, dv / 20.));
         }
     }
 
@@ -421,6 +492,10 @@ pub(super) struct MeshProbe {
 }
 
 impl MeshProbe {
+    pub(super) fn touches_shell(&self,shell:&PoolMesh) -> Option<bool> {
+        part_queries::shell_contact(&shell.faces,part_queries::ShellProbe::Mesh(self.center,&self.triangles))
+    }
+
     pub(super) fn new(
         w: &crate::rust_host::world::World,
         id: &str,
@@ -442,6 +517,91 @@ impl MeshProbe {
         Some(Self { center, triangles })
     }
 
+    pub(super) fn in_shell(&self, shell:&PoolMesh, omega:Option<V>) -> Option<Immersion> {
+        mesh_shell(self.center,self.triangles.iter().copied(),shell,omega)
+    }
+
+    pub(super) fn plane(&self, normal: V, height: f64, top: f64, omega: Option<V>) -> Option<Immersion> {
+        mesh_plane(self.center, self.triangles.iter().copied(), normal, height, top, omega)
+    }
+}
+
+pub(super) fn mesh_shell(center:V, triangles:impl ExactSizeIterator<Item=[V;3]>,
+    shell:&PoolMesh, omega:Option<V>) -> Option<Immersion> {
+    if triangles.len().checked_mul(shell.faces.len())? > 16384 { return None; }
+    let mut cut = Cut::with_spin(omega);
+    let mut total = 0.;
+    let mut flux = 0.;
+    for triangle in triangles {
+        let body = Cone::new(triangle);
+        if let Some(body) = &body { total += body.triple/6.; }
+        for &face in &shell.faces {
+            let Some(water) = Cone::new(face.map(|p|sub3(p,center))) else { continue };
+            let sign = shell.winding*water.triple.signum();
+            if let Some(body) = &body {
+                water.add_water(&mut cut,&body.planes,sign*body.triple.signum());
+            }
+            // A face through the apex contributes no volume but still
+            // changes the vertical flux. Preserve its original winding.
+            let mut poly = [[0.;3];10];
+            poly[..3].copy_from_slice(&triangle);
+            let n = Cut::clip(&mut poly,3,&water.planes);
+            if n<3 { continue; }
+            for pair in poly[1..n].windows(2) {
+                let area = cross(sub3(pair[0],poly[0]),sub3(pair[1],poly[0]));
+                flux += sign*area[1]*0.5;
+                cut.tetra(poly[0],pair[0],pair[1],sign*dot3(poly[0],area)/6.);
+            }
+        }
+    }
+    cut.slope = -flux;
+    let mut wet = mesh_result(cut,center,total)?;
+    wet.shape_clipped = true;
+    if wet.fraction>=1.-1e-12 { wet.fraction=1.; wet.gradient=0.; }
+    Some(wet)
+}
+
+// Place the integration origin on the shore plane. The closing cap
+// then has zero tetrahedral volume, and its area is the negative
+// projected area of the remaining oriented surface.
+pub(super) fn mesh_plane(center: V, triangles: impl Iterator<Item=[V;3]>, normal: V,
+    height: f64, top: f64, omega: Option<V>) -> Option<Immersion> {
+    let origin = scale3(normal, height);
+    let mut cut = Cut::with_spin(omega);
+    let mut total = 0.;
+    let mut nearest = f64::INFINITY;
+    let mut farthest = f64::NEG_INFINITY;
+    let mut rim = f64::NEG_INFINITY;
+    for tri in triangles {
+        for p in tri {
+            let d = dot3(p, normal);
+            nearest = nearest.min(d);
+            farthest = farthest.max(d);
+            rim = rim.max(p[0]*normal[0] + p[2]*normal[2]);
+        }
+        let [a,b,c] = tri.map(|p| sub3(p, origin));
+        total += dot3(a, cross(b, c)) / 6.;
+        let mut poly = [[0.;3];10];
+        poly[..3].copy_from_slice(&[a,b,c]);
+        let n = Cut::clip(&mut poly, 3, &[(normal,0.)]);
+        if n < 3 { continue; }
+        for pair in poly[1..n].windows(2) {
+            let [a,b,c] = [poly[0],pair[0],pair[1]];
+            let area = cross(sub3(b,a), sub3(c,a));
+            cut.slope -= 0.5 * dot3(area,normal) * normal[1];
+            cut.tetra(a,b,c,dot3(a,area)/6.);
+        }
+    }
+    let mut wet = mesh_result(cut, add3(center,origin), total)?;
+    wet.shape_clipped = true;
+    wet.touches = nearest <= height + 1e-7;
+    wet.submerged = farthest <= height && rim + (top-center[1])*normal[1]
+        + CELL_SIZE*normal[1].max(0.) <= height;
+    if farthest <= height { wet.gradient = 0.; }
+    Some(wet)
+}
+
+impl MeshProbe {
     pub(super) fn overhead(&self, top: f64, visit: impl FnOnce(&mut dyn FnMut(V, V, f64))) -> bool {
         // Coverage must hold for every projected face. Overlapping layers
         // count equally on both sides of the comparison, so no polygon
@@ -706,6 +866,10 @@ pub(super) fn integrate_complete(
             }
         }
     }
+    mesh_result(cut, center, total)
+}
+
+fn mesh_result(mut cut: Cut, center: V, total: f64) -> Option<Immersion> {
     if total == 0. || !total.is_finite() || !cut.volume.is_finite()
         || !cut.moment.iter().all(|v| v.is_finite()) || !cut.slope.is_finite() {
         return None;
@@ -715,6 +879,128 @@ pub(super) fn integrate_complete(
     cut.moment = scale3(cut.moment, total.signum());
     cut.slope *= total.signum();
     Some(cut.result(center, total.abs()))
+}
+
+#[test]
+fn uniform_water_bounds_respect_cavities_and_crossing_faces() {
+    let mut pool = PoolMesh {
+        low:[-10.;3], high:[10.;3], winding:1., drained:vec![], index:vec![], faces:vec![],
+    };
+    for radius in [10.,2.] {
+        let points = Bounds::cell([-radius;3],[radius;3]).corners();
+        for face in Bounds::BOX_FACES {
+            let [a,b,c,d] = face.map(|i|points[i]);
+            if radius==10. { pool.faces.extend([[a,b,c],[a,c,d]]); }
+            else { pool.faces.extend([[a,c,b],[a,d,c]]); }
+        }
+    }
+    let region = |p:V|pool.boundary(p,sub3(p,[0.5;3]),add3(p,[0.5;3]));
+    assert!(matches!(region([0.;3]),Boundary::Uniform(false)));
+    assert!(matches!(region([0.,-5.,0.]),Boundary::Uniform(true)));
+    assert!(matches!(region([0.,2.,0.]),Boundary::Plane(_, _)));
+    assert!(matches!(region([2.,2.,0.]),Boundary::Multiple));
+}
+
+#[test]
+fn shoreline_corners_match_box_intersections_in_both_windings() {
+    let lo = [-2.,-3.,-4.];
+    let hi = [2.,3.,4.];
+    let corners = Bounds::cell(lo,hi).corners();
+    let mut shell = PoolMesh {
+        low:lo, high:hi, winding:1., drained:vec![], index:vec![],
+        faces:Bounds::BOX_FACES.into_iter().flat_map(|face| {
+            let [a,b,c,d] = face.map(|i| corners[i]);
+            [[a,b,c],[a,c,d]]
+        }).collect(),
+    };
+    let omega = Some([1.,-2.,3.]);
+    for _ in 0..2 {
+        for offset in [[0.;3],[-0.4,0.2,-0.1],[0.5,-0.2,0.4],[-0.8,-0.7,0.1],[0.9,0.9,0.]] {
+            let radius = 1.5;
+            let center = add3(hi,scale3(offset,radius));
+            let mut reference = sphere::Cut::default();
+            reference.omega = omega;
+            reference.add(center,radius,lo,hi,1.);
+            let expected = reference.finish(center,radius);
+            let wet = sphere::shell(&shell,center,radius,omega).unwrap();
+            assert!((wet.fraction-expected.fraction).abs()<2e-5,"{offset:?} {wet:?} {expected:?}");
+            assert!((wet.gradient-expected.gradient).abs()<1e-10,"{offset:?} {wet:?} {expected:?}");
+            if expected.fraction==0. { continue; }
+            assert!(length3(sub3(wet.center,expected.center))<0.0001,"{offset:?} {wet:?} {expected:?}");
+            assert!(length3(sub3(wet.spin_load.unwrap(),expected.spin_load.unwrap()))<0.0005,
+                "{offset:?} {wet:?} {expected:?}");
+        }
+        for i in 0..20 {
+            let (s,c) = (i as f64 * 0.31).sin_cos();
+            let body = Bounds {
+                center:[2.+s,3.-c,3.7], half:[1.,0.9,0.9], shape:2,
+                axes:[[c,s,0.],[-s,c,0.],[0.,0.,1.]],
+            };
+            let mut reference = CylinderCut {omega,..Default::default()};
+            tilted::add(&mut reference,body,lo,hi,1.);
+            let expected=reference.finish(body.center);
+            let wet=tilted::shell(&shell,body.center,body.axes[0],1.,0.9,omega).unwrap();
+            assert!((wet.fraction-expected.fraction).abs()<1e-6,"{i} {wet:?} {expected:?}");
+            if expected.fraction<1e-5 {continue;}
+            assert!((wet.gradient-expected.gradient).abs()<1e-5,"{i} {wet:?} {expected:?}");
+            assert!(length3(sub3(wet.center,expected.center))<1e-5,"{i} {wet:?} {expected:?}");
+            assert!(length3(sub3(wet.spin_load.unwrap(),expected.spin_load.unwrap()))<1e-4,"{i} {wet:?} {expected:?}");
+        }
+        for shape in [1,3,4] {
+            for i in 0..20 {
+                let (s,c) = (i as f64 * 0.31).sin_cos();
+                let body = Bounds {
+                    center:[2.+s,3.-c,3.7], half:[1.,1.3,0.9], shape,
+                    axes:[[c,s,0.],[-s,c,0.],[0.,0.,1.]],
+                };
+                let mut reference = Cut::with_spin(omega);
+                reference.add(body,lo,hi,1.);
+                let expected = reference.finish(body);
+                let wet = body.in_shell(&shell,omega).unwrap();
+                let points = Bounds {center:[0.;3],..body}.corners();
+                let mut triangles = Vec::new();
+                for face in body.faces() {
+                    let [a,b,c,d] = face.map(|j| points[j]);
+                    triangles.push([a,b,c]);
+                    if c!=d { triangles.push([a,c,d]); }
+                }
+                let mesh = mesh_shell(body.center,triangles.into_iter(),&shell,omega).unwrap();
+                for wet in [wet,mesh] {
+                    assert!((wet.fraction-expected.fraction).abs()<1e-10,"{body:?} {wet:?} {expected:?}");
+                    if expected.fraction<1e-7 { continue; }
+                    assert!((wet.gradient-expected.gradient).abs()<1e-9,"{body:?} {wet:?} {expected:?}");
+                    assert!(length3(sub3(wet.center,expected.center))<1e-8);
+                    assert!(length3(sub3(wet.spin_load.unwrap(),expected.spin_load.unwrap()))<1e-8);
+                }
+            }
+        }
+        for tri in &mut shell.faces { tri.swap(1,2); }
+        shell.winding *= -1.;
+    }
+}
+
+#[test]
+fn mesh_water_plane_preserves_spin_gradient_and_reversed_winding() {
+    let mesh = crate::rust_host::geometry::FixedGeometry::from_hulls(vec![
+        (0..8).map(|i| std::array::from_fn(|j| if i & (1<<j) == 0 { -1. } else { 1. })).collect()
+    ]);
+    let mut probe = MeshProbe {
+        center: [1e6, 3., -1e6],
+        triangles: mesh.water_faces().unwrap().to_vec(),
+    };
+    for _ in 0..2 {
+        let wet = probe.plane(WORLD[1], 0., 4., Some([1.,2.,3.])).unwrap();
+        assert!((wet.fraction-0.5).abs() < 1e-12);
+        assert!((wet.gradient-0.5).abs() < 1e-12);
+        assert_eq!(wet.center, [1e6,2.5,-1e6]);
+        // The submerged box is 2 x 1 x 2, centered at y = 2.5.
+        assert!(length3(sub3(wet.spin_load.unwrap(), [5./12.,4./3.,1.25])) < 1e-12);
+        let wall = probe.plane(WORLD[0], -1., 4., None).unwrap();
+        assert!(wall.touches && wall.fraction == 0. && wall.gradient == 0.);
+        assert!(!probe.plane(WORLD[1], 4.99, 4., None).unwrap().submerged);
+        assert!(probe.plane(WORLD[1], 5., 4., None).unwrap().submerged);
+        for tri in &mut probe.triangles { tri.swap(1,2); }
+    }
 }
 
 #[test]

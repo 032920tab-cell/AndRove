@@ -33,13 +33,15 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     low=low.map(|v|v-margin);
     high=high.map(|v|v+margin);
     let mut piece_shapes=Vec::new();
-    let mut geometry = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls)?;
+    let mut materials=Vec::new();
+    let mut geometry = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls,&mut materials)?;
     // Isolated ballistic paths have no collision or drive that can
     // redirect them into water outside the predicted envelope.
     if loads.water.is_some() && geometry.is_empty() && loads.peers.is_empty()
         && loads.air.is_none() && !scene.forces.contains_key(id) {
         let radius=sweep_radius(size,loads.primitive.unwrap_or(1));
-        if loads.water.as_ref().is_some_and(|w|!w.may_overlap(low.map(|v|v-radius),high.map(|v|v+radius))) {
+        let (lo,hi)=(low.map(|v|v-radius),high.map(|v|v+radius));
+        if loads.water.as_ref().is_some_and(|w|!w.may_overlap(lo,hi)) && !scene.pool_overlaps(lo,hi) {
             loads.water=None;
         }
     }
@@ -47,7 +49,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     let padding = size.into_iter().fold(f64::INFINITY,f64::min).max(1.);
     for _ in 0..8 {
         path.truncate(start_len);
-        scene.contacts(view,id,&geometry,loads);
+        scene.surface_contacts(view,id,&geometry,loads,&materials);
         for &(index,shape) in &piece_shapes {
             if loads.shapes.len()<=index {loads.shapes.resize(index+1,1);}
             loads.shapes[index]=shape;
@@ -112,7 +114,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
             low[i] = min[i].min(result.position[i]);
             high[i] = max[i].max(result.position[i]);
         }
-        let expanded = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls)?;
+        let expanded = scene.sweep_geometry(view,id,root,size,(low,high),&loads.peers,&mut piece_shapes,&mut loads.hulls,&mut materials)?;
         if expanded.len()==geometry.len() { return Ok(result); }
         geometry = expanded;
     }
@@ -303,6 +305,7 @@ impl Simulation {
         if let Some(grid)=Arc::get_mut(water) { grid.receive(packet); }
     }
     fn refresh_scene(&mut self, view: &WorldView, parents: &HashMap<String, String>) {
+        if self.pose_changes.iter().any(|id|view.class_name(id)==Some("Terrain")) { self.dirty=true; }
         if self.dirty {
             let water=self.scene.water.take();
             self.scene = Scene::build(view, parents);
@@ -361,7 +364,7 @@ impl Simulation {
                             }
                         }
                         "Parent" | "Attachment0" | "Attachment1" | "Anchored" | "CanCollide" | "CanTouch" | "Size" | "size"
-                        | "Shape" | "shape" | "CollisionFidelity" | "PhysicalConfigData"
+                        | "Shape" | "shape" | "CollisionFidelity" | "PhysicalConfigData" | "CollisionGeometry"
                         | "CollisionGroup" | "CollisionGroupId"
                         | "CollisionGroupReplicate" | "CollisionGroupData" | "CollisionGroups" => self.dirty = true,
                         "Enabled" | "Part0" | "Part1"
@@ -1310,6 +1313,115 @@ mod scene_cache_tests {
                 for (p,y) in out.parts.iter().zip([3.,5.]) {
                     assert!((p.position[1]-y).abs()<1e-7 && p.linear[1].abs()<1e-7,"{wind} {joint} {p:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_dry_voxels_preserve_holes_and_surface_friction() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":100.}},
+            {"id":"land","class_name":"Terrain","parent":"ws","properties":{"CanCollide":true,
+                "CollisionGroupId":0,"CollisionGeometry":{"kind":"voxel_grid",
+                    "origin":[-16,-4,-12],"cell_size":[64,4,8],"dimensions":[1,1,3],
+                    "occupancy":[true,true,false],"materials":[1536,896,896]}}},
+            {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8}}
+        ]));
+        let view=store.view();
+        let scene=Scene::build(&view,&parents);
+        assert!(scene.pool.is_none());
+        let slide=|z| {
+            let mut loads=scene.loads(&view,"box",[2.;3]).unwrap();
+            assert!(loads.water.is_none());
+            let frame=PartFrame {id:1,position:[0.,1.,z],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[24.,0.,0.],angular:[0.;3]};
+            step_in_scene(&scene,&view,"box","ws",&frame,[2.;3],0.25,100.,&mut loads,&mut Vec::new(),false,0.).unwrap()
+        };
+        let (ice,rock,hole)=(slide(-8.),slide(0.),slide(8.));
+        assert!((ice.position[1]-1.).abs()<0.01 && (rock.position[1]-1.).abs()<0.01);
+        assert!(hole.position[1]<0.);
+        assert!(ice.linear[0]>rock.linear[0]+1.,"{ice:?} {rock:?}");
+    }
+
+    #[test]
+    fn owned_voxel_lake_keeps_solid_banks_and_counts_streamed_overlap_once() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"1:2","class_name":"Terrain","parent":"ws","properties":{"CanCollide":true,
+                "CollisionGroupId":0,"CollisionGeometry":{"kind":"voxel_grid",
+                    "origin":[-5,0,0],"cell_size":[6,8,8],"dimensions":[3,1,1],
+                    "occupancy":[true,true,true],"materials":[2048,896,2048]}}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8,"NetworkOwnerV3":9}}
+        ]));
+        let view=store.view();
+        let mut scene=Scene::build(&view,&parents);
+        for streamed in [false,true] {
+            if streamed {
+                let mut grid=crate::save_game::terrain::Liquid::default();
+                grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+                scene.water=Some(Arc::new(grid));
+            }
+            let loads=scene.loads(&view,"1:1",[2.;3]).unwrap();
+            let pool=loads.pool.as_ref().expect("missing snapshot lake");
+            let sample=|x,shape|pool.owned(loads.water.as_ref().unwrap(),shape,[x,4.,4.],
+                &[1.,0.,0.,0.,1.,0.,0.,0.,1.],[2.;3],None,None).unwrap_or_default().fraction;
+            for shape in 0..=4 {
+                assert!((sample(-2.,shape)-1.).abs()<1e-7);
+                assert_eq!(sample(4.,shape),0.);
+                assert!((sample(10.,shape)-1.).abs()<1e-7);
+            }
+            assert!((sample(-5.,0)-if streamed {1.} else {0.5}).abs()<1e-7);
+            assert!((sample(1.,0)-0.5).abs()<1e-7);
+            let mut frame=PartFrame {id:1,position:[-2.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            assert!(loads.water_step(loads.water.as_ref().unwrap(),&mut frame,[2.;3],120.,1./240.,false));
+            assert!((frame.linear[1]-0.5).abs()<1e-9,"{frame:?}");
+            assert!(frame.angular.iter().all(|v|v.abs()<1e-9));
+            let surfaces=scene.geometry_in(&view,"1:1","ws",[2.;3],([-6.;3],[14.;3]),&[]).unwrap();
+            assert_eq!(surfaces.len(),1);
+            assert_eq!(surfaces[0].bounds.center,[4.;3]);
+            assert_eq!(surfaces[0].bounds.half_size,[3.,4.,4.]);
+        }
+    }
+
+    #[test]
+    fn owned_water_combines_sloping_snapshot_and_streamed_tiles() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        for (streamed,fraction) in [(false,0.5),(true,0.875)] {
+            // The shell fills y <= x+4; the tile adds the dry portion of x < 0.
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"1:2","class_name":"Terrain","parent":"ws","properties":{
+                    "CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+                        "vertices":[[-4,0,0],[4,0,0],[4,8,0],[-4,0,8],[4,0,8],[4,8,8]],
+                        "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8.*fraction,"NetworkOwnerV3":9}}
+            ]));
+            let view=store.view();
+            let mut owner=OwnedPartPoses::default();
+            if streamed { owner.receive_water(&water_packet(&[1,255,0,0,0,129,7,0])); }
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,4,4],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let out=owner.advance(&view,&parents,9,true,1./240.);
+            let p=&out.parts[0];
+            assert!(p.linear[1].abs()<1e-6,"streamed={streamed} {p:?}");
+            assert!(if streamed {p.angular[2]<0.} else {p.angular[2]>0.},"{p:?}");
+            let (_,pool)=owner.simulation.scene.pool.as_ref().unwrap();
+            for shape in [3,4] {
+                let pos=[2.,2.,4.];
+                let wet=pool.owned(&Default::default(),shape,pos,&[1.,0.,0.,0.,1.,0.,0.,0.,1.],
+                    [2.;3],None,Some([1.;3])).unwrap();
+                assert_eq!(wet.fraction,1.);
+                assert!(wet.spin_load.is_some());
+                let offset=crate::rust_host::frame_phases::local_physics::primitive_center([2.;3],shape.into());
+                for i in 0..3 {assert!((wet.center[i]-pos[i]-offset[i]).abs()<1e-10);}
             }
         }
     }

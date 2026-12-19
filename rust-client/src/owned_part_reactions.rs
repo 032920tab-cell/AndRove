@@ -50,7 +50,7 @@ fn disjoint_flight(
             low[k] = low[k].min(lo[k]);
             high[k] = high[k].max(hi[k]);
         }
-        if scene.water.as_ref().is_some_and(|w|w.may_overlap(lo,hi)) {return false;}
+        if scene.pool_overlaps(lo,hi) || scene.water.as_ref().is_some_and(|w|w.may_overlap(lo,hi)) {return false;}
         envelopes.push((lo,hi));
     }
     if envelopes.len()!=bodies.len() { return false; }

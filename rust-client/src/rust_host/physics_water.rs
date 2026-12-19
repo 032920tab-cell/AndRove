@@ -132,6 +132,27 @@ fn support(shape: u8, rot: &[f64;9], half: [f64;3], dir: [f64;3]) -> f64 {
     }
 }
 
+pub(crate) fn owned_shore_cut(shape:u8, rot:&[f64;9], half:[f64;3], pos:[f64;3],
+    normal:[f64;3], height:f64, omega:Option<[f64;3]>) -> water::Immersion {
+    let mut wet = if shape == 0 {
+        let r=half[0];
+        let f=(0.5+0.5*height/r).clamp(0.,1.);
+        water::Immersion {
+            fraction:f*f*(3.-2.*f),
+            center:sub3(pos,scale3(normal,3.*r*(1.-f).powi(2)/(3.-2.*f))),
+            gradient:3.*f*(1.-f)*normal[1].max(0.)/r,
+            ..Default::default()
+        }
+    } else {
+        shore_cut(shape,rot,half,pos,0.,false,normal,height)
+    };
+    if let Some(w)=omega.filter(|_|wet.fraction>0.) {
+        let local=mul_mat_vec(&transpose_mat(rot),w);
+        wet.spin_load=Some(mul_mat_vec(rot,wet_spin(shape,half,rot,pos,&wet,local)));
+    }
+    wet
+}
+
 fn shore_cut(shape: u8, rot: &[f64;9], half: [f64;3], pos: [f64;3], top: f64,
     sensor: bool, normal: [f64;3], height: f64) -> water::Immersion {
     let helper = if normal[2].abs() < 0.9 { [0.,0.,1.] } else { [1.,0.,0.] };

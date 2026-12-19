@@ -133,6 +133,125 @@ fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64, omega: Option<V>) -> Opt
     Some((centroid, area, slope, load))
 }
 
+// Slice a closed pool along the axle. Each oriented triangle contributes
+// one edge to the section polygon. Signed disk fans around the axle
+// cancel outside the pool, even for disconnected or concave sections.
+pub(super) fn shell(pool:&PoolMesh, center:V, axis:V, h:f64, r:f64, omega:Option<V>) -> Option<Immersion> {
+    if pool.faces.len()>512 || h<=0. || r<=0. {return None;}
+    let axis = scale3(axis,length3(axis).recip());
+    let norm = 1./(2.*h*std::f64::consts::PI*r*r);
+    let mut cut = CylinderCut {omega,..Default::default()};
+    for &face in &pool.faces {
+        let points = face.map(|p|sub3(p,center));
+        let [a,b,c] = points;
+        let normal = box_cut::cross(sub3(b,a),sub3(c,a));
+        let normal = scale3(normal,pool.winding/length3(normal));
+        let along = dot3(axis,normal);
+        let tangent = box_cut::cross(axis,normal);
+        let radial = length3(tangent);
+        let height = dot3(a,normal);
+        let times = points.map(|p|dot3(axis,p));
+        if radial<1e-12 {
+            // A face parallel to an end cap contributes only to the
+            // waterline derivative, never an interval of cross sections.
+            if times[0].abs()<h {
+                if let Some((_,area))=disc_patch(scale3(axis,times[0]),r,axis,&points) {
+                    cut.slope += norm*normal[1]*area;
+                }
+            }
+            continue;
+        }
+        let start = (-h).max(times.into_iter().fold(f64::INFINITY,f64::min));
+        let end = h.min(times.into_iter().fold(f64::NEG_INFINITY,f64::max));
+        if start>=end {continue;}
+        // Split at vertices, face tangencies and edge/rim crossings.
+        let mut knots = [0.;13];
+        knots[0]=start;
+        knots[1]=end;
+        let mut count=2;
+        let mut split=|t:f64| {
+            if t>start && t<end {knots[count]=t; count+=1;}
+        };
+        if along.abs()>1e-12 {
+            split((height-r*radial)/along);
+            split((height+r*radial)/along);
+        }
+        for i in 0..3 {
+            let j=(i+1)%3;
+            split(times[i]);
+            let p=sub3(points[i],scale3(axis,times[i]));
+            let d=sub3(sub3(points[j],scale3(axis,times[j])),p);
+            let dd=dot3(d,d);
+            if dd==0. {continue;}
+            let mid=-dot3(d,p)/dd;
+            let near=add3(p,scale3(d,mid));
+            let span=((r*r-dot3(near,near)).max(0.)/dd).sqrt();
+            for f in [mid-span,mid+span] {
+                if f>0. && f<1. {split(times[i]+f*(times[j]-times[i]));}
+            }
+        }
+        knots[..count].sort_unstable_by(f64::total_cmp);
+        for pair in knots[..count].windows(2) {
+            if pair[1]-pair[0]<=1e-14*h {continue;}
+            let mid=(pair[0]+pair[1])*0.5;
+            let half=(pair[1]-pair[0])*0.5;
+            let mut edges=[(0,0);2];
+            let mut n=0;
+            for i in 0..3 {
+                let j=(i+1)%3;
+                if (times[i]>mid)!=(times[j]>mid) {edges[n]=(i,j);n+=1;}
+            }
+            if n!=2 {continue;}
+            for (u,w) in GAUSS {
+                let node = u*(1.5-0.5*u*u);
+                let weight = w*half*norm*1.5*(1.-u*u);
+                for t in [mid-half*node,mid+half*node] {
+                    let origin=scale3(axis,t);
+                    let [p,q]=edges.map(|(i,j)|add3(points[i],scale3(sub3(points[j],points[i]),
+                        (t-times[i])/(times[j]-times[i]))));
+                    let (p,q)=if dot3(sub3(q,p),tangent)>=0. {(p,q)} else {(q,p)};
+                    let direction=scale3(tangent,radial.recip());
+                    let dist=(height-t*along)/radial;
+                    let reach=(r*r-dist*dist).max(0.).sqrt();
+                    let width=dot3(q,direction).min(reach)-dot3(p,direction).max(-reach);
+                    cut.slope+=weight*normal[1]*width.max(0.)/radial;
+                    if let Some((centroid,area,load))=disc_integral(origin,r,axis,&[origin,p,q],omega) {
+                        let signed=weight*dist.signum();
+                        cut.fraction+=signed*area;
+                        cut.moment=add3(cut.moment,scale3(centroid,signed*area));
+                        cut.load=add3(cut.load,scale3(load,signed));
+                    }
+                }
+            }
+        }
+    }
+    let mut wet=cut.finish(center);
+    wet.shape_clipped=true;
+    // Independent quadrature of opposite fans can leave a tiny residual
+    // outside the rim. Verify contact before applying a force there;
+    // don't round away a genuinely shallow submerged slice.
+    if wet.fraction>0. && wet.fraction<1e-6 {
+        let helper=if axis[0].abs()<0.9 {[1.,0.,0.]} else {[0.,1.,0.]};
+        let u=box_cut::cross(axis,helper);
+        let u=scale3(u,length3(u).recip());
+        let axes=[axis,u,box_cut::cross(axis,u)];
+        let part=PosedPrimitive {position:center,size:[2.*h,2.*r,2.*r],shape:2,
+            rotation:std::array::from_fn(|i|axes[i%3][i/3])};
+        if part_queries::shell_contact(&pool.faces,part_queries::ShellProbe::Part(&part))==Some(false) {
+            return Some(Immersion {shape_clipped:true,..Default::default()});
+        }
+    }
+    Some(wet)
+}
+
+const GAUSS: [(f64,f64);5] = [
+    (0.1488743389816312, 0.2955242247147529),
+    (0.4333953941292472, 0.2692667193099963),
+    (0.6794095682990244, 0.2190863625159820),
+    (0.8650633666889845, 0.1494513491505806),
+    (0.9739065285171717, 0.0666713443086881),
+];
+
 pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign: f64) {
     let axis = body.axes[0];
     let [h, r, _] = body.half;
@@ -209,13 +328,7 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
         // Chords grow like sqrt(distance) at tangencies. A cubic map
         // with zero derivative at both endpoints removes that singularity
         // before Gauss integration, even across wide, thin water layers.
-        for (u, w) in [
-            (0.1488743389816312, 0.2955242247147529),
-            (0.4333953941292472, 0.2692667193099963),
-            (0.6794095682990244, 0.2190863625159820),
-            (0.8650633666889845, 0.1494513491505806),
-            (0.9739065285171717, 0.0666713443086881),
-        ] {
+        for (u, w) in GAUSS {
             let node = u * (1.5 - 0.5*u*u);
             let weight = w * half * scale * 1.5 * (1. - u*u);
             for t in [mid - half * node, mid + half * node] {

@@ -787,6 +787,45 @@ fn sphere_core(piece: Piece<'_>) -> Option<(V3, f64)> {
     }
 }
 
+pub(super) enum ShellProbe<'a> {
+    Part(&'a PosedPrimitive),
+    Mesh(V3, &'a [[V3;3]]),
+}
+
+// Closed water shells use the same convex distance as part queries,
+// including the analytic sphere radius for exact edge tangencies.
+pub(super) fn shell_contact(shell:&[[V3;3]], probe:ShellProbe<'_>) -> Option<bool> {
+    let mut work = 0;
+    let mut touches = |a:Piece<'_>,b:Piece<'_>| -> Option<bool> {
+        if !a.bounds().overlaps(b.bounds(),1e-7) { return Some(false); }
+        Some(piece_distance(a,b,&mut work).ok()? <= 1e-7)
+    };
+    if let ShellProbe::Mesh(center,tris) = probe {
+        if tris.len().checked_mul(shell.len())? > 16384 { return None; }
+        for &tri in tris {
+            let face = Piece::Triangle(tri.map(|p|add3(p,center)));
+            for &bank in shell {
+                if touches(face,Piece::Triangle(bank))? {return Some(true);}
+            }
+        }
+        // Neither surface crossed the other. Test a vertex from every
+        // triangle in both directions, including disconnected islands.
+        for tri in tris {
+            if mesh_contains(shell,add3(tri[0],center),&mut work).ok()? {return Some(true);}
+        }
+        for bank in shell {
+            if mesh_contains(tris,sub3(bank[0],center),&mut work).ok()? {return Some(true);}
+        }
+    } else if let ShellProbe::Part(part) = probe {
+        let body = FixedGeometry::source(part);
+        for &bank in shell {
+            if touches(body.piece(0),Piece::Triangle(bank))? {return Some(true);}
+        }
+        return mesh_contains(shell,part.position,&mut work).ok();
+    }
+    Some(false)
+}
+
 fn piece_distance(ap: Piece<'_>, bp: Piece<'_>, work: &mut usize) -> mlua::Result<f64> {
     let sa = sphere_core(ap);
     let sb = sphere_core(bp);

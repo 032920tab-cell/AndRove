@@ -1,7 +1,97 @@
-use super::{Immersion, add3, scale3};
+use super::{Immersion, PoolMesh, add3, scale3, sub3, dot3, length3, box_cut::cross};
 use std::f64::consts::PI;
 
 type V = [f64; 3];
+
+// Integrate a unit ball against a closed oriented surface. Split each
+// triangle into a signed fan from the projection of the ball center.
+// Inside the disk, integrate planar triangles. Outside, replace each
+// sector by the spherical patch subtended by the rest of the fan.
+pub(super) fn shell(pool:&PoolMesh, center:V, radius:f64, omega:Option<V>) -> Option<Immersion> {
+    if pool.faces.len()>512 || radius<=0. { return None; }
+    let mut cut = Cut {omega,..Default::default()};
+    let mut trace = 0.;
+    let mut product = [0.;3];
+    for &face in &pool.faces {
+        let [a,b,c] = face.map(|p|scale3(sub3(p,center),radius.recip()));
+        let n = cross(sub3(b,a),sub3(c,a));
+        let normal = scale3(n,pool.winding/length3(n));
+        let h = dot3(normal,a);
+        if h.abs()>=1. {
+            let [x,y,z] = [a,b,c].map(length3);
+            cut.volume += pool.winding*2.*dot3(a,cross(b,c)).atan2(
+                x*y*z+dot3(a,b)*z+dot3(b,c)*x+dot3(c,a)*y)/3.;
+            continue;
+        }
+        let base = scale3(normal,h);
+        let rr = 1.-h*h;
+        let mut area = 0.;
+        let mut weight = 0.;
+        let mut first = [0.;3];
+        let points = [a,b,c].map(|p|sub3(p,base));
+        for i in 0..3 {
+            let p = points[i];
+            let d = sub3(points[(i+1)%3],p);
+            let dd = dot3(d,d);
+            if dd==0. {continue;}
+            let mid = -dot3(p,d)/dd;
+            let near = add3(p,scale3(d,mid));
+            let span = ((rr-dot3(near,near)).max(0.)/dd).sqrt();
+            let t = [0.,(mid-span).clamp(0.,1.),(mid+span).clamp(0.,1.),1.];
+            for pair in t.windows(2) {
+                if pair[0]==pair[1] {continue;}
+                let u = add3(p,scale3(d,pair[0]));
+                let v = add3(p,scale3(d,pair[1]));
+            let det = pool.winding*dot3(normal,cross(u,v));
+                if det==0. {continue;}
+                let (uu,vv,uv) = (dot3(u,u),dot3(v,v),dot3(u,v));
+                let m = scale3(add3(u,v),0.5);
+                if dot3(m,m)<=rr {
+                    area += det/2.;
+                    weight += det*(rr/2.-(uu+vv+uv)/12.);
+                    if omega.is_some() {
+                        let k = det/60.;
+                        first = add3(first,add3(scale3(u,k*(10.*rr-3.*uu-vv-2.*uv)),
+                                                scale3(v,k*(10.*rr-3.*vv-uu-2.*uv))));
+                    }
+                } else {
+                    let angle = det.atan2(uv);
+                    area += rr*angle/2.;
+                    weight += rr*rr*angle/4.;
+                    if omega.is_some() {
+                        let chord = sub3(scale3(v,vv.sqrt().recip()),scale3(u,uu.sqrt().recip()));
+                        first = add3(first,scale3(cross(chord,normal),pool.winding*2.*rr*rr*rr.sqrt()/15.));
+                    }
+                    // Solid angle of fan minus that of the circular sector.
+                    // At h=0 both are identical, including on a bank edge.
+                    if h!=0. {
+                        let z = h.abs();
+                        let denom = ((uu+h*h).sqrt()+z)*((vv+h*h).sqrt()+z)+uv;
+                        cut.volume += h.signum()*(2.*det.atan2(denom)-(1.-z)*angle)/3.;
+                    }
+                }
+            }
+        }
+        cut.volume += h*area/3.;
+        cut.slope += normal[1]*area;
+        // The weight (1-|x|²) vanishes on the sphere, so only the
+        // flat faces contribute to the first and second moments.
+        cut.moment = add3(cut.moment,scale3(normal,-0.5*weight));
+        if let Some(w)=omega {
+            let q = add3(first,scale3(base,weight));
+            trace += h*weight;
+            product = add3(product,scale3(normal,dot3(w,q)));
+        }
+    }
+    if let Some(w)=omega {
+        // Integrate d_i[x_j(1-|x|²)] and eliminate the trace.
+        cut.load = add3(scale3(w,0.4*cut.volume-0.3*trace),scale3(product,0.5));
+    }
+    let mut wet = cut.finish(center,radius);
+    wet.shape_clipped = true;
+    if wet.fraction>=1.-1e-12 { wet.fraction=1.; wet.gradient=0.; }
+    Some(wet)
+}
 
 // A half-space has the most extreme centroid possible for its volume.
 pub(super) fn plane(wet: &mut Immersion, pos: V, radius: f64) -> bool {

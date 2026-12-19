@@ -1270,6 +1270,7 @@ struct SolidMoments {
 #[derive(Default)]
 pub(crate) struct Scene {
     pub water: Option<Arc<crate::save_game::terrain::Liquid>>,
+    pub(crate) pool: Option<(Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::OwnedPool>)>,
     pub disjoint_flight: bool,
     // Only populated for the current physical step. Unresolved local
     // bodies still block nearby sweeps at their last authoritative pose.
@@ -1277,6 +1278,8 @@ pub(crate) struct Scene {
     material_service: Option<Arc<str>>,
     variants: Vec<Arc<str>>,
     pub colliders: Vec<Item>,
+    // Material codes parallel to contiguous terrain collider ranges.
+    terrain_runs: Vec<(usize, Box<[i32]>)>,
     mesh_pieces: HashMap<Arc<str>,OnceLock<Option<Vec<MeshPiece>>>>,
     moving_meshes: HashMap<Arc<str>,MovingMesh>,
     pub listeners: Vec<Item>,
@@ -1303,6 +1306,8 @@ impl TouchFilter {
 
 impl Scene {
     pub fn discard_colliders(&mut self) {
+        self.terrain_runs = Vec::new();
+        self.pool = None;
         self.colliders=Vec::new();
         self.mesh_pieces=HashMap::new();
         self.moving_meshes=HashMap::new();
@@ -1357,6 +1362,61 @@ impl Scene {
                 item.bounds = bounds(view, &item.id);
             }
         }
+    }
+
+    pub fn pool_overlaps(&self, lo:[f64;3], hi:[f64;3]) -> bool {
+        self.pool.as_ref().is_some_and(|(_,pool)| pool.overlaps(lo,hi))
+    }
+
+    fn add_terrain(&mut self,view:&WorldView, n:&ReadOnlyNode) -> Option<()> {
+        use crate::rust_host::geometry::{received_water_shell,terrain_voxels::water::{PoolMesh,OwnedPool}};
+        if n.property_bool("CanCollide")==Some(false) { return None; }
+        let data=n.property("CollisionGeometry")?;
+        let root=node_workspace(view,n)?;
+        if data["kind"]=="voxel_grid" {
+            let mut water=Vec::new();
+            let mut solids=Vec::new();
+            let budget=65536-self.colliders.len();
+            if !crate::rust_host::geometry::terrain_physics_grid(&data,budget,|lo,hi,mat| {
+                if mat==crate::rust_host::geometry::terrain_voxels::MATERIAL_WATER {
+                    water.push((lo,hi));
+                } else {solids.push((lo,hi,mat));}
+            }) {
+                // A checkerboard of materials must not erase a lake or
+                // its banks when the material-specific runs exceed budget.
+                solids.clear();
+                water.clear();
+                if !crate::rust_host::geometry::terrain_walk_grid(&data,budget,None,|lo,hi,wet| {
+                    if wet {water.push((lo,hi));} else {solids.push((lo,hi,256));}
+                }) {return None;}
+            }
+            let group=self.groups.get(&root).and_then(|table|table.id(n));
+            let first=self.colliders.len();
+            let mut materials=Vec::with_capacity(solids.len());
+            for (lo,hi,mat) in solids {
+                materials.push(mat);
+                let center=std::array::from_fn(|i|(lo[i]+hi[i])*0.5);
+                let half=std::array::from_fn(|i|(hi[i]-lo[i])*0.5);
+                let bounds=OrientedBox::new(center,half,rove_client_core::physics::IDENTITY_ROTATION).ok();
+                self.colliders.push(Item {group,id:n.id().into(),workspace:root.clone(),
+                    bounds,supported:true,anchored:true,shape:None,hulls:None});
+            }
+            if !materials.is_empty() { self.terrain_runs.push((first,materials.into_boxed_slice())); }
+            if let Some(pool)=OwnedPool::grid(water) { self.pool=Some((root,Arc::new(pool))); }
+            return Some(());
+        }
+        let material=&data["material"];
+        if data["kind"]!="triangle_mesh"
+            || material.as_u64().or_else(||material["$enum"]["value"].as_u64())!=Some(2048) {
+            return None;
+        }
+        let pose=if data["local_scaled"]==true {
+            let (pos,rot)=crate::character_contacts::received_frame(view,n.id())?;
+            Some((pos,rot,size_node(view,n)?))
+        } else {None};
+        let shell=received_water_shell(&data,pose)?;
+        self.pool=Some((root, Arc::new(OwnedPool::Shell(PoolMesh::from_shell(&shell)?))));
+        Some(())
     }
 
     pub fn build(view: &WorldView, parents: &HashMap<String, String>) -> Self {
@@ -1441,6 +1501,8 @@ impl Scene {
             return out;
         }
         view.for_each_node(|n| {
+            // Water is a force field, never a solid terrain extent.
+            if n.class_name()=="Terrain" && out.pool.is_none() && out.add_terrain(view,&n).is_some() {return;}
             if !isa(n.class_name(), "BasePart", parents) {
                 return;
             }
@@ -1525,12 +1587,14 @@ impl Scene {
     #[cfg(test)]
     pub fn geometry_in(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
         bounds:([f64;3],[f64;3]), peers:&[Arc<str>]) -> Result<Vec<OrientedSurface>, &'static str> {
-        self.sweep_geometry(view,id,root,size,bounds,peers,&mut Vec::new(),&mut Vec::new())
+        self.sweep_geometry(view,id,root,size,bounds,peers,&mut Vec::new(),&mut Vec::new(),&mut Vec::new())
     }
 
     pub fn sweep_geometry(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
         (low,high): ([f64;3],[f64;3]), peers: &[Arc<str>], piece_shapes:&mut Vec<(usize,u8)>,
-        hulls:&mut Vec<(usize,crate::rust_host::geometry::FixedGeometry)>) -> Result<Vec<OrientedSurface>, &'static str> {
+        hulls:&mut Vec<(usize,crate::rust_host::geometry::FixedGeometry)>,
+        materials:&mut Vec<(usize,i32)>) -> Result<Vec<OrientedSurface>, &'static str> {
+        materials.clear();
         piece_shapes.clear();
         hulls.clear();
         if self.overflow {
@@ -1549,7 +1613,7 @@ impl Scene {
         let radius = size[0].hypot(size[1]).hypot(size[2]) * 0.5
             + size.into_iter().fold(f64::INFINITY, f64::min).max(1.);
         let mut output = Vec::new();
-        for item in &self.colliders {
+        for (index,item) in self.colliders.iter().enumerate() {
             if item.id == id || item.workspace.as_ref() != root {
                 continue;
             }
@@ -1595,6 +1659,11 @@ impl Scene {
                 continue;
             }
             if output.len()>=65536 {return Err("scene_geometry_budget");}
+            if let Some((start,codes))=self.terrain_runs[..self.terrain_runs.partition_point(|(start,_)|*start<=index)].last() {
+                if let Some(&mat)=codes.get(index-*start) {
+                    materials.push((output.len(),mat));
+                }
+            }
             output.push(OrientedSurface {
                 node_id: item.id.clone(),
                 bounds: b,
@@ -1762,7 +1831,13 @@ impl Scene {
         let primitive = (shape!=1).then_some(shape);
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
-        let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned();
+        let pool=self.pool.as_ref().filter(|(root,_)| !self.disjoint_flight
+            && workspace(view,id).as_ref()==Some(root)).map(|(_,pool)|pool.clone());
+        let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned()
+            .or_else(||pool.as_ref().map(|_| {
+                static EMPTY: OnceLock<Arc<crate::save_game::terrain::Liquid>> = OnceLock::new();
+                EMPTY.get_or_init(Default::default).clone()
+            }));
         let offset=self.moving_offset(view,id,size);
         let mesh_tensor = view.class_name(id).filter(|class| mesh_class(class)).and_then(|_| {
             crate::rust_host::geometry::part_mass_properties::received_mesh_covariance(
@@ -2061,7 +2136,7 @@ impl Scene {
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), hulls:Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
             moving_mesh,mesh_tensor:mesh_tensor.map(Box::new),mesh_volume:water.as_ref().and_then(|_|self.displacement_volume(view,id,size)),
-            water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions, rockets })
+            water, pool, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions, rockets })
     }
 
     fn read_rocket(view: &WorldView, force: &str, body: &str, coupled: &[Reaction])
@@ -2307,7 +2382,13 @@ impl Scene {
         }
     }
 
+    #[cfg(test)]
     pub fn contacts(&self, view: &WorldView, id: &str, surfaces: &[OrientedSurface], loads: &mut Loads) {
+        self.surface_contacts(view,id,surfaces,loads,&[]);
+    }
+
+    pub fn surface_contacts(&self, view:&WorldView, id:&str, surfaces:&[OrientedSurface],
+        loads:&mut Loads, materials:&[(usize,i32)]) {
         loads.contacts.clear();
         loads.shapes.clear();
         loads.belts.clear();
@@ -2317,7 +2398,17 @@ impl Scene {
             _ => None,
         };
         let body = read(id);
+        let mut terrain=materials.iter().copied().peekable();
         for (index,surface) in surfaces.iter().enumerate() {
+            if let Some((_,mat))=terrain.next_if(|&(i,_)|i==index) {
+                let code=i64::from(mat);
+                let other=self.material_service.as_deref()
+                    .and_then(|service|self.material_properties(view,service,code,"").ok())
+                    .or_else(||crate::engine_physical_properties::PhysicalPropertiesValue::from_material(code)
+                        .map(|p|p.components().map(f64::from)));
+                loads.contacts.push(crate::rust_host::frame_phases::local_physics::owned_contact(body,other));
+                continue;
+            }
             if let Some(shape) = touch_shape(view,&surface.node_id).filter(|s| *s!=1) {
                 loads.shapes.resize(index+1,1);
                 loads.shapes[index] = shape as u8;

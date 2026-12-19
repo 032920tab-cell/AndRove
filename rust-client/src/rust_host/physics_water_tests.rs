@@ -1109,12 +1109,31 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         &ctx,"pond",p.map(|v| v-1.),p.map(|v| v+1.),sensor,Some((p,1.)),None,None,None,None,None);
     let h = 0.5_f64.sqrt();
     let cap = ball([0.,12.+h,0.],false);
+    let underwater = ball([2.,10.,0.],true);
+    assert!(underwater.touches && !underwater.submerged,"{underwater:?}");
+    let deep = geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",[3.,9.,-0.25],[3.5,9.5,0.25],true,
+        Some(([3.25,9.25,0.],0.25)),None,None,None,None,None);
+    assert!(deep.touches && deep.submerged,"{deep:?}");
     assert!((cap.fraction-0.15625).abs()<1e-10,"{cap:?}");
     assert!((cap.gradient-0.5625*h).abs()<1e-10,"{cap:?}");
     assert!((cap.center[0]-0.675*h).abs()<1e-10,"{cap:?}");
     let dry = ball([0.,13.5,0.],true);
     assert!(!dry.touches && dry.fraction==0.,"{dry:?}");
     assert!(ball([0.,12.+2.*h,0.],true).touches);
+    assert!(!ball([0.,13.,4.8],true).touches,"sphere misses the shore edge");
+    assert!(ball([0.,13.,4.+h],true).touches,"sphere tangent to shore edge");
+    assert!(ball([0.,13.,4.65],true).touches);
+    assert_eq!(ball([0.,13.,4.8],false).fraction,0.);
+    assert_eq!(ball([0.,13.,4.+h],false).fraction,0.);
+    let quarter = ball([0.,12.,4.],false);
+    assert!((quarter.fraction-0.25).abs()<1e-8,"{quarter:?}");
+    assert!((quarter.gradient-0.375*h).abs()<1e-8,"{quarter:?}");
+    assert!((quarter.center[0]-0.375*h).abs()<1e-8,"{quarter:?}");
+    assert!((quarter.center[2]-3.625).abs()<1e-8,"{quarter:?}");
+    let slice = ball([0.,12.+h,4.],false);
+    assert!((slice.fraction-0.15625/2.).abs()<1e-8,"{slice:?}");
+    assert!((slice.gradient-0.5625*h/2.).abs()<1e-8,"{slice:?}");
     let wall = ball([4.5,11.,0.],false);
     assert!((wall.fraction-0.15625).abs()<1e-10,"{wall:?}");
     assert_eq!(wall.gradient,0.);
@@ -1132,10 +1151,72 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         assert!(part(shape,12.,true).touches,"{shape}");
     }
     let block = part(1,12.,false);
+    // The shoreline ends at z=4, cutting the wet half in two. A rotated
+    // cube has a different lift arm here than its enclosing world box.
+    let corner = physics_water::immersion(&ctx,"pond","probe",1,[0.,12.,4.],&rot,[1.;3],false);
+    assert!((corner.fraction-0.25).abs()<1e-9,"{corner:?}");
+    assert!((corner.center[0]-0.5*h).abs()<1e-9,"{corner:?}");
+    assert!((corner.center[1]-12.+0.5*h).abs()<1e-9,"{corner:?}");
+    assert!((corner.center[2]-3.5).abs()<1e-9,"{corner:?}");
+    assert!((corner.gradient-0.25*h).abs()<1e-9,"{corner:?}");
+    // In unit coordinates integrate y <= min(x,z) over z <= 1/2.
+    let identity = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
+    let wedge = physics_water::immersion(&ctx,"pond","probe",3,[0.,12.,4.],&identity,[1.;3],false);
+    // Horizontal barrel: the X cap reaches x=1 and the lower rim
+    // must reach y=13 at z=4, not merely touch the pool bounds.
+    let barrel_sensor = |y| physics_water::immersion(&ctx,"pond","probe",2,
+        [0.,y,4.8],&identity,[1.;3],true).touches;
+    assert!(!barrel_sensor(13.7));
+    assert!(barrel_sensor(13.5));
+    let drum = |p,frame:&[f64;9]| physics_water::immersion(&ctx,"pond","probe",2,p,frame,[1.;3],false);
+    assert_eq!(drum([0.,13.7,4.8],&identity).fraction,0.);
+    assert!(drum([0.,13.5,4.8],&identity).fraction>0.);
+    // Two perpendicular planes through the axle leave a quarter disk.
+    let q = drum([0.,12.,4.],&rot);
+    let arm = 4./(3.*std::f64::consts::PI);
+    assert!((q.fraction-0.25).abs()<1e-8,"{q:?}");
+    assert!((q.center[0]-arm*h).abs()<1e-8,"{q:?}");
+    assert!((q.center[2]-4.+arm).abs()<1e-8,"{q:?}");
+    assert!((q.gradient-h/std::f64::consts::PI).abs()<1e-8,"{q:?}");
+    assert!((wedge.fraction-5./24.).abs()<1e-9,"{wedge:?}");
     assert!((block.center[0]-0.5*h).abs()<1e-9);
     assert!((block.center[1]-12.+0.5*h).abs()<1e-9);
     let barrel = physics_water::immersion(&ctx,"pond","probe",2,[4.,11.,0.],&rot,[1.;3],false);
     assert!((barrel.fraction-0.5).abs()<1e-9 && barrel.gradient==0.,"{barrel:?}");
+    lua.load(format!("{SETUP}\n{}",r#"
+        local assets=game:GetService("AssetService")
+        local m=assets:CreateEditableMesh()
+        local a,b,c,d=m:AddVertex(Vector3.zero),m:AddVertex(v(2,0,0)),m:AddVertex(v(0,2,0)),m:AddVertex(v(0,0,2))
+        m:AddTriangle(a,c,b);m:AddTriangle(a,b,d);m:AddTriangle(a,d,c);m:AddTriangle(b,c,d)
+        local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
+        mesh.Parent=workspace
+        mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+        local s=Instance.new("FluidForceSensor",mesh)
+        local weight=mesh.Mass*workspace.Gravity
+        -- Local Y follows the shore normal. Removing the upper half
+        -- of the height removes just 1/8 of this tetrahedron.
+        mesh.CFrame=cf(0,12,0)*CFrame.Angles(0,0,math.pi/4)
+        near(s.BuoyancyForce.Y/weight,7/8,.0001)
+        -- The slope and the end wall each cut away a distinct 1/8 tip.
+        mesh.CFrame=cf(0,12,4)*CFrame.Angles(0,0,math.pi/4)
+        near(s.BuoyancyForce.Y/weight,3/4,.0001)
+        mesh.CFrame=cf(0,12,-4)*CFrame.Angles(0,0,math.pi/4)
+        near(s.BuoyancyForce.Y/weight,1/8,.0001)
+        mesh.CFrame=cf(0,12,0)*CFrame.Angles(0,0,-3*math.pi/4)
+        near(s.BuoyancyForce.Y/weight,1/8,.0001)
+        local probe=Instance.new("BuoyancySensor",mesh)
+        mesh.CFrame=cf(0,13.25,0)*CFrame.Angles(0,0,-math.pi/2)
+        assert(not probe.TouchingSurface,"dry mesh corner")
+        -- At the negative end, only the tip with local Z >= 0
+        -- lies inside the pool. It first touches at y=11.
+        mesh.CFrame=cf(0,11.25,-4)*CFrame.Angles(0,0,-math.pi/2)
+        assert(not probe.TouchingSurface,"empty mesh space crossed the bank")
+        mesh.CFrame=cf(0,11,-4)*CFrame.Angles(0,0,-math.pi/2)
+        assert(probe.TouchingSurface,"missing tangent mesh contact")
+        mesh.CFrame=cf(0,10.75,-4)*CFrame.Angles(0,0,-math.pi/2)
+        assert(probe.TouchingSurface and not probe.FullySubmerged)
+        mesh:Destroy()
+    "#)).exec().unwrap();
     lua.load(format!("{SETUP}\n{}",r#"
         local p,s=part(0,12,.25)
         local _,dry=part(-2,14,1)

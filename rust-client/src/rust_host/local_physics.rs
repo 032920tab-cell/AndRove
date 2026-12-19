@@ -173,7 +173,7 @@ mod part_sensor;
 mod controller;
 #[path = "physics_water.rs"]
 mod physics_water;
-pub(crate) use physics_water::{damp_wet_spin, wet_point_drag, deep_enough, SWIM_SPEED};
+pub(crate) use physics_water::{damp_wet_spin, wet_point_drag, deep_enough, owned_shore_cut, SWIM_SPEED};
 #[path = "physics_air.rs"]
 mod air;
 pub(crate) use air::Air as OwnedAir;
@@ -9113,6 +9113,12 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
     Some(sub3(read_vec3_prop(ctx, &root, "AssemblyLinearVelocity")?, base))
 }
 
+struct PrimitiveCount {
+    root: Box<str>,
+    stamp: (u64, u64),
+    count: i64,
+}
+
 pub(crate) fn primitive_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
     let w = ctx.borrow();
     if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
@@ -9122,8 +9128,25 @@ pub(crate) fn primitive_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str)
             }
         }
     }
-    w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart"))
-        .filter(|id| in_world_root(&w, id, workspace)).count() as i64
+    // Before the first step (or after a scene edit), membership depends
+    // only on class and ancestry. Motion writes needn't repeat this walk.
+    let stamp = (w.uid, w.nodes.header_epoch());
+    let mut cached = lua.app_data_mut::<PrimitiveCount>();
+    if let Some(previous) = cached.as_ref() {
+        if previous.stamp == stamp && previous.root.as_ref() == workspace {
+            return previous.count;
+        }
+    }
+    let count = w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart"))
+        .filter(|id| in_world_root(&w, id, workspace)).count() as i64;
+    if let Some(previous) = cached.as_mut() {
+        if previous.root.as_ref() != workspace { previous.root = workspace.into(); }
+        previous.stamp = stamp;
+        previous.count = count;
+    } else {
+        let _ = lua.try_set_app_data(PrimitiveCount { root: workspace.into(), stamp, count });
+    }
+    count
 }
 
 /// Count parts, not roots. A weld to an anchor immobilizes the entire
@@ -9341,9 +9364,17 @@ pub(crate) fn contact_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -
     let w = ctx.borrow();
     if st.world_uid != w.uid { return 0; }
     let Some(sample) = st.active_touches.get(workspace) else { return 0 };
-    sample.pairs.iter().filter(|(a, b)|
+    // A sample is replaced on each step. Between steps its pairs can
+    // only be removed (e.g. CanTouch changes without a hierarchy edit).
+    let epoch = w.nodes.header_epoch();
+    if let Some((prior, len, count)) = sample.live_count.get() {
+        if prior == epoch && len == sample.pairs.len() { return count; }
+    }
+    let count = sample.pairs.iter().filter(|(a, b)|
         in_world_root(&w, a, workspace) && in_world_root(&w, b, workspace)
-    ).count() as i64
+    ).count() as i64;
+    sample.live_count.set(Some((epoch, sample.pairs.len(), count)));
+    count
 }
 
 /// Snapshot of the most recent solver contacts for a live part. Validate
@@ -9466,6 +9497,7 @@ impl TerrainVisits {
 }
 
 struct ContactSample {
+    live_count: std::cell::Cell<Option<(u64, usize, i64)>>,
     topology: (u64, usize),
     pairs: BTreeSet<TouchPair>,
     controller_contacts: Vec<physics_walk::ControllerContact>,
@@ -9672,10 +9704,13 @@ fn process_touch_events(
     };
     if new_overlaps.is_empty() {
         st.active_touches.remove(world_root_id);
-    } else if let Some(slot) = st.active_touches.get_mut(world_root_id) {
-        *slot = ContactSample { topology, pairs: new_overlaps, controller_contacts };
     } else {
-        st.active_touches.insert(world_root_id.to_owned(), ContactSample { topology, pairs: new_overlaps, controller_contacts });
+        let sample = ContactSample { topology, pairs: new_overlaps, controller_contacts, live_count: Default::default() };
+        if let Some(slot) = st.active_touches.get_mut(world_root_id) {
+            *slot = sample;
+        } else {
+            st.active_touches.insert(world_root_id.to_owned(), sample);
+        }
     }
     drop(st);
 
@@ -11949,6 +11984,14 @@ mod tests {
                 if i % 10 == 0 then p.AssemblyLinearVelocity = Vector3.xAxis end
             end
         "#).exec().unwrap();
+        assert_eq!(primitive_count(&lua, &ctx, "ws"), 1001);
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                assert_eq!(primitive_count(&lua, &ctx, "ws"), 1001);
+            }
+            eprintln!("primitive count, 1000 local parts: {:?}/query", start.elapsed() / 100);
+        }
         assert_eq!(moving_part_count(&lua, &ctx, "ws"), 100);
         for _ in 0..3 {
             let start = std::time::Instant::now();
@@ -11968,6 +12011,34 @@ mod tests {
                 eprintln!("{mode} uncached, 1000 local parts: {:?}/sample", start.elapsed() / 30);
             }
         }
+    }
+
+    #[test]
+    fn primitive_stats_follow_folder_moves_before_first_step() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            stats = game:GetService("Stats")
+            preview = Instance.new("WorldModel", workspace)
+            folder = Instance.new("Folder", workspace)
+            p = Instance.new("Part", folder)
+            assert(stats.PrimitivesCount == 2)
+        "#).exec().unwrap();
+        let stamp = lua.app_data_ref::<PrimitiveCount>().unwrap().stamp;
+        lua.load("p.AssemblyLinearVelocity = Vector3.xAxis; assert(stats.PrimitivesCount == 2)").exec().unwrap();
+        assert_eq!(lua.app_data_ref::<PrimitiveCount>().unwrap().stamp, stamp);
+        let preview = ctx.borrow().nodes.class_ids("WorldModel").into_iter().next().unwrap();
+        assert_eq!(primitive_count(&lua, &ctx, &preview), 0);
+        lua.load(r#"
+            assert(stats.PrimitivesCount == 2)
+            folder.Parent = preview
+            assert(stats.PrimitivesCount == 1)
+            folder.Parent = workspace
+            assert(stats.PrimitivesCount == 2)
+            Instance.new("Part", folder)
+            assert(stats.PrimitivesCount == 3)
+            folder:Destroy()
+            assert(stats.PrimitivesCount == 1)
+        "#).exec().unwrap();
     }
 
     #[test]
@@ -12073,6 +12144,9 @@ mod tests {
             sensor.Touched:Connect(function() end)
             workspace:StepPhysics(.01,{sensor})
             assert(#sensor:GetTouchingParts()==2 and stats.ContactsCount==2, "two contacts")
+            assert(stats.ContactsCount==2)
+            a.CanTouch = false
+            assert(stats.ContactsCount==1, "disabled touch retained")
             assert(stats.PrimitivesCount==4, "workspace primitives")
             sensor.Parent = preview
             assert(stats.ContactsCount==0, "stale contacts")
