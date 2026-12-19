@@ -1785,12 +1785,13 @@ impl WorldStore {
                                 let mut changed = record.as_ref().clone();
                                 for chunk in &entries.chunks {
                                     for entry in chunk.iter() {
+                                        let fields = creation_gaps(&record, &entry.fields);
                                         apply_set_to_record(
                                             &mut changed,
                                             &next,
                                             &mut self.pool,
                                             entry.sequence,
-                                            &entry.fields,
+                                            &fields,
                                             shared,
                                             &mut |key| {
                                                 find_shared_field(&entry.shared_fields, key)
@@ -2258,6 +2259,39 @@ const VELOCITY_PAIRS: [[&str; 2]; 2] = [
     ["AssemblyLinearVelocity", "Velocity"],
     ["AssemblyAngularVelocity", "RotVelocity"],
 ];
+
+// Compare with the original create, not the accumulating record: two
+// queued writes to a missing field must still replay in receipt order.
+fn creation_gaps<'a>(
+    created: &NodeRecord, fields: &'a Map<String, Value>,
+) -> std::borrow::Cow<'a, Map<String, Value>> {
+    let supplied = |key: &str| match key {
+        "Name" => created.flags() & NAME_PRESENT != 0,
+        "Parent" => created.flags() & PARENT_PRESENT != 0,
+        _ => created.properties.contains_key(key),
+    };
+    if !fields.keys().any(|key| supplied(key)) {
+        return std::borrow::Cow::Borrowed(fields);
+    }
+    let mut gaps: Map<String, Value> = fields.iter().filter(|(key, _)| !supplied(key))
+        .map(|(key, value)| (key.clone(), value.clone())).collect();
+    // A newer pose can omit either velocity. Keep only the missing
+    // components of an otherwise superseded packet at their old revision.
+    if let Some(early) = fields.get("ReplicationPV").filter(|_| supplied("ReplicationPV")) {
+        if let Some(current) = created.property("ReplicationPV") {
+            for (index, pair) in VELOCITY_PAIRS.iter().enumerate() {
+                if !crate::runtime_snapshot::velocity_missing(&current, index) { continue; }
+                let Ok(Some(sample)) = crate::runtime_snapshot::received_velocity(early, pair[0]) else { continue };
+                for &key in pair {
+                    if !supplied(key) && !fields.contains_key(key) {
+                        gaps.insert(key.into(), sample.clone());
+                    }
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Owned(gaps)
+}
 
 // A PV is a pose plus optional independent velocity samples. Before replacing
 // the packed record, preserve only samples that would otherwise disappear.
@@ -5018,6 +5052,43 @@ mod tests {
         assert_eq!(cleared_shard_cap, 0, "cleared world must release all shard HashTable capacity");
         assert_eq!(store.data.order.storage_bytes(), 0, "cleared world must release ReceiptOrder chunks");
         assert!(store.retained_bytes() * 8 < peak_retained);
+    }
+
+    #[test]
+    fn pending_motion_fills_gaps_without_overwriting_creation_fields() {
+        use serde_json::json;
+        use crate::runtime_snapshot::{project_node_property, project_node_revision};
+        let pv = |x| json!({"position":[x,0,0],"rotation":1});
+        let mut moving = pv(1);
+        moving["decoded_velocities"] = json!([[7,0,0],[0,9,0]]);
+        for split in 0..=2 {
+            let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+            let actions = [
+                json!({"kind":"set","sequence":1,"id":"p","fields":{"ReplicationPV":moving,"Name":"Old",
+                    "Anchored":false,"Size":{"$vector3":[1,1,1]},"Parent":"old","Transparency":0.25}}),
+                json!({"kind":"set","sequence":2,"id":"p","fields":{"AssemblyLinearVelocity":{"$vector3":[3,0,0]},
+                    "Transparency":0.5}}),
+                json!({"kind":"create","sequence":3,"node":{"id":"p","name":"New","parent":null,
+                    "class_name":"Part","properties":{"ReplicationPV":pv(12),"Anchored":true,
+                    "Size":{"$vector3":[2,2,2]},"AssemblyLinearVelocity":{"$vector3":[11,0,0]}}}})
+            ];
+            for rows in [&actions[..split], &actions[split..]] {
+                if let Some(last) = rows.last() {
+                    store.apply_delta(&json!({"version":1,"delta":true,"sequence":last["sequence"],"actions":rows})).unwrap();
+                }
+            }
+            let node = store.view().read_only_node("p").unwrap();
+            let read = |key| project_node_property(&node,None,key).unwrap().unwrap();
+            assert_eq!(read("Position")["$vector3"][0],12);
+            assert_eq!(read("AssemblyLinearVelocity")["$vector3"][0],11);
+            assert_eq!(read("AssemblyAngularVelocity")["$vector3"][1],9);
+            assert_eq!(project_node_revision(&node,None,"AssemblyAngularVelocity").unwrap(),Some(json!(1)));
+            assert_eq!(read("Anchored"),true);
+            assert_eq!(read("Size")["$vector3"][0],2);
+            assert_eq!(read("Transparency"),0.5);
+            assert!(matches!(node.name(), ReadOnlyField::Value("New")));
+            assert!(matches!(node.parent(), ReadOnlyField::Null));
+        }
     }
 
     #[test]
