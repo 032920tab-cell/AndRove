@@ -774,6 +774,40 @@ fn stacked_trusses_require_continuous_support_and_clear_headroom() -> mlua::Resu
 }
 
 #[test]
+fn baked_stairs_keep_walkable_treads_in_both_directions() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local stairs=Instance.new("Model",workspace)
+        for i=0,5 do
+            local tread=Instance.new("Part",stairs)
+            local h=1+i*.8
+            tread.Anchored=true
+            tread.Size=v(6,h,12)
+            tread.Position=v(i*6,h/2-1,0)
+        end
+        local function check(label)
+            for _,dir in {-1,1} do
+                local path=game:GetService("PathfindingService"):CreatePath({
+                    AgentCanJump=false,AgentRadius=1.5,WaypointSpacing=3
+                })
+                path:ComputeAsync(v(15-dir*15,4-dir*2,0),v(15+dir*15,4+dir*2,0))
+                assert(path.Status==Enum.PathStatus.Success,label.." direction "..dir)
+                assert(path:CheckOcclusionAsync(1)==-1,label.." self occlusion "..dir)
+                for _,wp in path:GetWaypoints() do
+                    assert(wp.Action==Enum.PathWaypointAction.Walk)
+                end
+            end
+        end
+        check("parts")
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(stairs)
+        stairs:Destroy()
+        mesh.Anchored,mesh.Parent=true,workspace
+        check("mesh")
+    "#).exec()
+}
+
+#[test]
 fn climbs_stairs_and_wedges_and_drops_down_safe_ledges() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(

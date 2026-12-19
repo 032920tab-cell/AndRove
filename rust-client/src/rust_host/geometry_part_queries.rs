@@ -223,6 +223,7 @@ struct Mesh {
     // Posing a mesh changes vertices, never triangle connectivity.
     faces: std::sync::Arc<Vec<[usize; 3]>>,
     closed: bool,
+    welded_shell: bool,
 }
 enum Geometry {
     Primitive(Primitive),
@@ -475,6 +476,7 @@ impl Body {
             // collapsed convex pieces without pretending they enclose volume.
             if actual_size.contains(&0.) {
                 mesh.closed = false;
+                mesh.welded_shell = false;
             }
             body.bounds = vertex_bounds(&mesh.vertices);
             if fidelity == Some(1) {
@@ -552,19 +554,30 @@ impl Body {
         let mut edges: HashMap<([u64; 3], [u64; 3]), usize> = HashMap::new();
         let mut faces = Vec::with_capacity(raw.len());
         let mut used = vec![false; vertices.len()];
+        let mut welded = false;
         for face in raw {
             let indices = checked_triangle(&vertices, face, [1.; 3])?;
             for i in 0..3 {
                 used[indices[i]] = true;
                 let a = key(vertices[indices[i]]);
                 let b = key(vertices[indices[(i + 1) % 3]]);
-                *edges
+                let count = edges
                     .entry(if a < b { (a, b) } else { (b, a) })
-                    .or_default() += 1;
+                    .or_default();
+                *count += 1;
+                welded |= *count > 2;
             }
             faces.push(indices);
         }
         let closed = closed_edges(&edges);
+        // Reuse the decode-time edge counts. Only navigation opts into
+        // treating touching solids as a shell; normal queries stay strict.
+        let welded_shell = welded && {
+            for count in edges.values_mut() {
+                *count = if *count % 2 == 0 { 2 } else { 1 };
+            }
+            closed_edges(&edges)
+        };
         // Unreferenced vertices do not occupy space or establish containment.
         let mut remap = vec![0; vertices.len()];
         let mut next_index = 0;
@@ -591,6 +604,7 @@ impl Body {
                 vertices,
                 faces: std::sync::Arc::new(faces),
                 closed,
+                welded_shell,
             }),
         })
     }
@@ -2087,6 +2101,13 @@ impl FixedGeometry {
         matches!(&self.0.geometry, Geometry::Mesh(m) if m.closed)
     }
 
+    // Baked parts can touch along a welded edge. For navigation, pairs
+    // of coincident edge uses cancel; still reject any unpaired boundary.
+    pub(in crate::rust_host) fn prepare_navigation_shell(&mut self) {
+        let Geometry::Mesh(mesh) = &mut self.0.geometry else { return };
+        mesh.closed |= mesh.welded_shell;
+    }
+
     pub(in crate::rust_host) fn interior(&self, point: V3) -> bool {
         self.0.contains(point, &mut 0).unwrap_or(true)
     }
@@ -2175,7 +2196,7 @@ impl FixedGeometry {
             .collect::<mlua::Result<Vec<_>>>()?;
         // Double-sided surface rays don't require a closed-shell edge map.
         let bounds = vertex_bounds(&vertices);
-        let mesh = Mesh { vertices, faces: std::sync::Arc::new(faces), closed: false };
+        let mesh = Mesh { vertices, faces: std::sync::Arc::new(faces), closed: false, welded_shell: false };
         let body = Body { center: [0.;3], bounds, geometry: Geometry::Mesh(mesh) };
         let index = PieceIndex::for_queries(count, &body, work)?;
         let Geometry::Mesh(mesh) = body.geometry else { unreachable!() };
@@ -2393,7 +2414,8 @@ impl FixedGeometry {
             Geometry::Mesh(m) => {
                 let vertices: Vec<_> = m.vertices.iter().copied().map(transform).collect();
                 let bounds = vertex_bounds(&vertices);
-                (Geometry::Mesh(Mesh { vertices, faces: m.faces.clone(), closed: m.closed }), bounds)
+                (Geometry::Mesh(Mesh { vertices, faces: m.faces.clone(), closed: m.closed,
+                    welded_shell: m.welded_shell }), bounds)
             }
             Geometry::Hulls(pieces) => {
                 let mut bounds = Bounds { low: [f64::INFINITY;3], high: [f64::NEG_INFINITY;3] };

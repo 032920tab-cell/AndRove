@@ -3241,8 +3241,9 @@ impl NavWorld {
         // Descending slots allow removing an empty mesh without changing
         // the indices of any pending reservations.
         'expand: for (slot, id) in pending_meshes.into_iter().rev() {
-            let Ok(Some(mesh)) = super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
+            let Ok(Some(mut mesh)) = super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
                 else { continue };
+            mesh.prepare_navigation_shell();
             let mesh = std::rc::Rc::new(mesh);
             let expanded_bounds = expanded_bounds.with_clearance(params.radius, solids[slot].clearance_scale);
             let base = solids.len();
