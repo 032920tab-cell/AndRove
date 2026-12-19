@@ -266,10 +266,9 @@ pub(super) fn probe_at(
         for (i, y) in cuts[..=count].iter_mut().enumerate() {
             *y = base + height * i as f64 / count as f64;
         }
-        let (extra, has_truss) = geometry::ladder_cuts(ctx, [p[0],base,p[2]], dir, reach, height,
-            moving, &mut cuts[count+1..]);
-        let cuts = &mut cuts[..=count+extra];
-        if extra > 0 { cuts.sort_unstable_by(f64::total_cmp); }
+        let (n, has_truss) = geometry::ladder_cuts(ctx, root, filter, [p[0],base,p[2]], dir, reach,
+            moving, &mut cuts, count+1)?;
+        let cuts = &cuts[..n];
         let mut scan = LadderScan::new(has_truss);
         for pair in cuts.windows(2) {
             let spacing = pair[1] - pair[0];
@@ -713,6 +712,33 @@ mod checks {
                         assert(not s.SensedPart, "accepted oversized gap")
                     end
                 end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn ladder_scan_ignores_decorations_and_repeated_edges_before_thin_rungs() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v=Vector3.new
+            local function part(x,y,z)
+                local p=Instance.new("Part",workspace)
+                p.Anchored,p.Size,p.Position=true,v(3,.0625,.5),v(x,y,z)
+                return p
+            end
+            for i,kind in {"ghost","stack"} do
+                local x=i*20
+                local root=part(x,20,0)
+                for j=1,100 do
+                    local p=part(x,if kind=="ghost" then 26+j*.25 else 35,-2)
+                    p.CanCollide=kind=="stack"
+                end
+                local lower=part(x,21,-2)
+                part(x,22,-2)
+                local s=Instance.new("ControllerPartSensor",root)
+                s.SensorMode=Enum.SensorMode.Ladder
+                s.LadderSearchHeight,s.LadderSearchOffset,s.SearchDistance=64,0,4
+                assert(s.SensedPart==lower,"missed thin rung: "..kind)
             end
         "#).exec().unwrap();
     }

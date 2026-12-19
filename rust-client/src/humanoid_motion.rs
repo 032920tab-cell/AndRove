@@ -2061,6 +2061,18 @@ pub(crate) fn rung_faces(
     })
 }
 
+/// Reserve the fixed scan budget for distinct boundaries, including the
+/// regular grid. Coincident faces should never crowd out a later thin rung.
+pub(crate) fn insert_ladder_cut(cuts: &mut [f64], n: &mut usize, y: f64) -> bool {
+    if !(y > cuts[0] && y < cuts[*n - 1]) { return true; }
+    let Err(i) = cuts[..*n].binary_search_by(|v| v.total_cmp(&y)) else { return true };
+    if *n == cuts.len() { return false; }
+    cuts.copy_within(i..*n, i + 1);
+    cuts[i] = y;
+    *n += 1;
+    true
+}
+
 /// Shared bottom-up scan for humanoid normals and controller hit records.
 /// Keep the first valid rung pair while checking for a visible truss.
 pub(crate) struct LadderScan<T> {
@@ -2118,12 +2130,7 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
     for &id in scratch.iter() {
         let c = world.collider(id);
         let tilted = c.rotation[3].abs().max(c.rotation[5].abs()) > 1e-7;
-        let mut add = |y| {
-            if y > foot && y < top && n < cuts.len() {
-                cuts[n] = y;
-                n += 1;
-            }
-        };
+        let mut add = |y| { insert_ladder_cut(&mut cuts, &mut n, y); };
         if tilted && c.kind == crate::collision_world::ShapeKind::Block {
             for y in rung_faces(p, dir, reach, c.center, c.rotation, c.half).flatten() {
                 add(y);
@@ -2135,7 +2142,6 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
         if n == cuts.len() { break; }
     }
     let cuts = &mut cuts[..n];
-    if n > count + 1 { cuts.sort_unstable_by(f64::total_cmp); }
     let mut scan = LadderScan::new(scratch.iter().any(|&id| world.collider(id).climbable));
     for pair in cuts.windows(2) {
         if pair[1] - pair[0] <= 1e-9 { continue; }

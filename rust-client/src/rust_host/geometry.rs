@@ -3973,46 +3973,48 @@ fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: 
 /// Also report whether a truss could intersect this scan. If the boundary
 /// budget runs out, unseen candidates can still include a truss.
 pub(crate) fn ladder_cuts(
-    ctx: &WorldRef, origin: [f64; 3], dir: [f64; 3], reach: f64, height: f64,
-    moving: Option<(&SensorScene<'_>, usize)>, cuts: &mut [f64],
-) -> (usize, bool) {
+    ctx: &WorldRef, root: &str, query: &SensorFilter, origin: [f64; 3], dir: [f64; 3], reach: f64,
+    moving: Option<(&SensorScene<'_>, usize)>, cuts: &mut [f64], mut n: usize,
+) -> mlua::Result<(usize, bool)> {
     let world = ctx.borrow();
+    let mut cf = CompiledFilter::new(&query.filter, Some(&query.groups))?;
+    cf.exact_exclude = true;
+    let mut membership = std::collections::HashMap::new();
+    let mut first_parent = None;
+    let mut root_work = 0;
     let any_truss = world.nodes.class_count(&["TrussPart"]) != 0;
     RayCache::refresh(&world);
     let mut bounds = WorldAabb::from_ray(origin, dir, reach);
-    bounds.high[1] += height;
+    bounds.high[1] += cuts[n-1] - origin[1];
     let window = RayCache::select_window(&world, bounds, false);
     let cache = world.ray_cache.borrow();
-    let mut n = 0;
     let mut nearby = false;
-    let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3]| {
-        if row.flags & PREP_POSE == 0 {
-            nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
-            return true;
+    let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3]| -> mlua::Result<bool> {
+        if row.flags & PREP_POSE != 0 && !bounds.overlaps_center_extents(pos, ext) { return Ok(true); }
+        let class = world.nodes.class_name(&row.id).unwrap_or_default();
+        if !in_ray_root(&world, &row.id, root, &mut first_parent, &mut membership, &mut root_work)?
+            || !filtered_in_world(&world, &row.id, class, &cf)? {
+            return Ok(true);
         }
-        if !bounds.overlaps_center_extents(pos, ext) { return true; }
-        nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
-        let mut cut = |y: f64| {
-            if y <= origin[1] || y >= origin[1]+height { return true; }
-            if n == cuts.len() { return false; }
-            cuts[n] = y;
-            n += 1;
-            true
-        };
-        if dir[1] != 0. || rot[3].abs().max(rot[5].abs()) > 1e-7 {
+        nearby |= class == "TrussPart";
+        if row.flags & PREP_POSE == 0 {
+            return Ok(true);
+        }
+        let mut cut = |y| crate::humanoid_motion::insert_ladder_cut(cuts, &mut n, y);
+        Ok(if dir[1] != 0. || rot[3].abs().max(rot[5].abs()) > 1e-7 {
             crate::humanoid_motion::rung_faces(origin, dir, reach, pos, rot, scale3(row.size, 0.5))
                 .flatten().all(cut)
         } else {
             cut(pos[1]-ext[1]) && cut(pos[1]+ext[1])
-        }
+        })
     };
     if let Some((scene, owner)) = moving {
         for pose in &scene.poses {
             if pose.owner == owner { continue; }
             let Some(i) = cache.find(pose.id) else { continue };
             let row = &cache.parts[i];
-            if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false)) {
-                return (n, any_truss);
+            if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false))? {
+                return Ok((n, any_truss));
             }
         }
     }
@@ -4020,9 +4022,9 @@ pub(crate) fn ladder_cuts(
         if moving.is_some_and(|(s,_)| s.displaced.contains(row.id.as_ref())) {
             continue;
         }
-        if !add(row, row.pos, row.rotation(), row.ext) { return (n, any_truss); }
+        if !add(row, row.pos, row.rotation(), row.ext)? { return Ok((n, any_truss)); }
     }
-    (n, nearby)
+    Ok((n, nearby))
 }
 
 /// Share the compiled filter and geometry budget across a sensor's full
