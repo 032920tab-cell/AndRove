@@ -3617,6 +3617,43 @@ fn rotating_plane_wakes_at_the_projected_point() {
 }
 
 #[test]
+fn moving_anchor_wakes_short_spring_after_crossing_the_tip() {
+    let simulate = |automatic: bool, reverse: bool| {
+        let (lua, ctx, sched) = tests::setup_world(Vec::new());
+        lua.globals().set("reverse", reverse).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            base = Instance.new("Part", workspace)
+            base.Anchored, base.CanCollide = true, false
+            base.Position = Vector3.new(0,50,0)
+            tip = Instance.new("Part", workspace)
+            tip.CanCollide = false
+            tip.Position = Vector3.new(2^-22,50,0)
+            local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            local joint = Instance.new("SpringConstraint",workspace)
+            joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+            joint.Stiffness,joint.Damping = 0,0
+            joint.LimitsEnabled,joint.MinLength,joint.MaxLength = true,2^-23,1
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        // At sample two the pin has passed the tip and is receding,
+        // but the gap is still only half the minimum length.
+        lua.load("base.AssemblyLinearVelocity = Vector3.new(60*5*2^-24,0,0)").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./30.);
+        } else {
+            lua.load("workspace:StepPhysics(1/30)").exec().unwrap();
+        }
+        lua.load("return tip.Position.X").eval::<f64>().unwrap()
+    };
+    for reverse in [false,true] {
+        let explicit = simulate(false,reverse);
+        assert!((explicit - 3.*2f64.powi(-24)).abs() < 1e-12, "{explicit}");
+        assert_eq!(simulate(true,reverse), explicit);
+    }
+}
+
+#[test]
 fn slack_stops_engage_when_a_later_substep_reaches_the_limit() {
     let simulate = |automatic: bool| {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());

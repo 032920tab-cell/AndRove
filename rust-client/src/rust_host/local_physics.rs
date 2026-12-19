@@ -3207,6 +3207,13 @@ fn moving_support_load(
             *idle_support_dt = Some(dt.max(MAX_SUBSTEP_DT));
             let steps = substep_count(dt);
             let h = dt / steps as f64;
+            // A moving pin can already be receding when sampled inside a
+            // stop. Match the stationary wake thresholds for that pose.
+            let (lower, upper) = if class == "SpringConstraint" {
+                (lo - spring_tolerance(lo), hi + spring_tolerance(hi))
+            } else {
+                (lo - distance_stop_tolerance(lo), hi + distance_stop_tolerance(hi))
+            };
             let linear = if steps > 1 && angular != [0.; 3] {
                 read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default()
             } else { velocity };
@@ -3227,7 +3234,7 @@ fn moving_support_load(
                         (col0(&basis), add3(speed, cross3(angular, offset)))
                     };
                     if dot3(relative, normal).abs() > 1e-6
-                        || (step > 0 && dot3(offset, normal).abs() > 1e-4)
+                        || (step > 0 && dot3(offset, normal).abs() > PLANE_REST_DISTANCE)
                     {
                         return true;
                     }
@@ -3238,7 +3245,7 @@ fn moving_support_load(
                     -dot3(speed, offset) / dist
                 } else { len3(speed) };
                 if (hi == 0. && non_zero_vec3(speed))
-                    || (step > 0 && (dist < lo - 1e-6 || dist > hi + 1e-6))
+                    || (step > 0 && (dist < lower || dist > upper))
                     || (dist <= lo && lo > 0. && rate < -1e-6)
                     || (dist >= hi && rate > 1e-6)
                     || (driven && rate.abs() > 1e-6)
