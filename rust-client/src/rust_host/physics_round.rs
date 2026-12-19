@@ -140,22 +140,19 @@ pub(super) fn cast_sphere(
 ) -> Option<(f64, [f64; 3], f64)> {
     let start = sub3(pos, other.position);
     let half = scale3(other.size, 0.5);
+    if other.shape == 0 {
+        let combined = r + half[0].min(half[1]).min(half[2]);
+        // Tangency counts for sensors, but only closing contacts need
+        // a physical response. Preserve the initial penetration depth.
+        return geometry::ball_pair_hit(start, combined, dir, limit + 1e-7)
+            .filter(|(_,normal,_)| dot3(dir,*normal) < -1e-8);
+    }
     let mut travel = 0.;
     // Advance to the separating plane at the closest point. One step for
     // a face, more for a rounded edge or corner; never jump past contact.
     for _ in 0..32 {
         let delta = add3(start, scale3(dir, travel));
-        let (normal, distance) = if other.shape == 0 {
-            let d = len3(delta);
-            let n = if d > 1e-10 {
-                scale3(delta, 1. / d)
-            } else {
-                scale3(dir, -1.)
-            };
-            (n, d - half[0].min(half[1]).min(half[2]))
-        } else {
-            surface_distance(delta, &other.rotation, half, other.shape as u8)
-        };
+        let (normal, distance) = surface_distance(delta, &other.rotation, half, other.shape as u8);
         let closing = -dot3(dir, normal);
         if closing <= 1e-8 {
             return None;

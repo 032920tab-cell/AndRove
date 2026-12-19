@@ -4858,10 +4858,45 @@ pub(super) fn sphere_box_interval(
     (low <= high).then_some((low,high))
 }
 
+// Intersect the line of relative motion with the combined-radius ball.
+// Use the perpendicular offset rather than subtracting squared travel
+// distances: a long sweep may only graze the surface.
+pub(super) fn ball_pair_hit(
+    start: [f64;3], radius: f64, direction: [f64;3], limit: f64,
+) -> Option<(f64,[f64;3],f64)> {
+    let separation = length3(start);
+    if separation <= radius {
+        let normal = if separation > 1e-10 {
+            scale3(start, separation.recip())
+        } else {
+            scale3(direction,-1.)
+        };
+        return Some((0.,normal,radius-separation));
+    }
+    let along = -dot3(start,direction);
+    if along <= 0. || along > limit + radius { return None; }
+    let offset = add3(start,scale3(direction,along));
+    let side = length3(offset);
+    if side > radius { return None; }
+    let chord = ((radius-side)*(radius+side)).sqrt();
+    let distance = (along-chord).max(0.);
+    if distance > limit + 1e-10 { return None; }
+    let normal = scale3(sub3(offset,scale3(direction,chord)),radius.recip());
+    Some((distance.min(limit),normal,0.))
+}
+
 impl PosedPrimitive {
     fn translation_hit(&self, other: &Self, direction: [f64;3], limit: f64)
         -> mlua::Result<Option<ConvexHit>>
     {
+        if self.shape == 0 && other.shape == 0 {
+            let radius = other.support_half()[0];
+            let start = sub3(self.position,other.position);
+            return Ok(ball_pair_hit(start,self.support_half()[0]+radius,direction,limit)
+                .map(|(distance,normal,_)| ConvexHit {
+                    distance,normal,point:add3(other.position,scale3(normal,radius)),
+                }));
+        }
         if matches!((self.shape,other.shape), (0,1) | (1,0)) {
             let (ball,block,sign) = if self.shape == 0 { (self,other,1.) } else { (other,self,-1.) };
             let radius = ball.support_half()[0];
@@ -4898,6 +4933,14 @@ impl PosedPrimitive {
     pub(super) fn separating_plane(&self, other: &Self) -> Option<(f64,[f64;3])> {
         let a = self.support_half();
         let b = other.support_half();
+        if self.shape == 0 && other.shape == 0 {
+            let delta = sub3(self.position, other.position);
+            let distance = length3(delta);
+            let gap = distance - (a[0] + b[0]);
+            return Some(if gap <= 1e-8 { (0.,[0.;3]) } else {
+                (gap,scale3(delta,distance.recip()))
+            });
+        }
         let support = |axis| {
             let target = other.world_support(b, scale3(axis, -1.));
             CastVertex { delta: sub3(self.world_support(a, axis), target), target }
@@ -5000,6 +5043,9 @@ pub(crate) fn primitives_overlap(a: &PosedPrimitive, b: &PosedPrimitive) -> Opti
     let (ha, hb) = (a.support_half(), b.support_half());
     // Bounding spheres first: most listener pairs are far apart.
     let reach = length3(ha) + length3(hb);
+    if a.shape == 0 && b.shape == 0 {
+        return Some(length3(sub3(a.position,b.position)) <= ha[0]+hb[0]+1e-7*reach.max(1.));
+    }
     if length3(sub3(a.position, b.position)) > reach {
         return Some(false);
     }

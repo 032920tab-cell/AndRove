@@ -287,6 +287,27 @@ fn swept_oriented_box_reports_first_contact_and_surface_normal() {
 }
 
 #[test]
+fn ball_pair_sweeps_resolve_grazing_contact_and_segment_limits() {
+    let fixed = super::PosedPrimitive {
+        position: [0.;3], size: [4.,6.,8.], shape: 0, rotation: identity().rotation,
+    };
+    let mut ball = super::PosedPrimitive { size:[8.,6.,10.], ..fixed };
+    for offset in [0_f64, 3., 4.99999, 5.] {
+        ball.position = [offset,1000.,0.];
+        let height = ((5.-offset)*(5.+offset)).sqrt();
+        let distance = 1000.-height;
+        assert_eq!(ball.crosses(&fixed,[0.,-distance,0.]),Some(true));
+        assert_eq!(ball.crosses(&fixed,[0.,-distance+0.00001,0.]),Some(false));
+        let (t,point,n) = ball.sweep_direction(&fixed,[0.,-1.,0.],distance).unwrap().unwrap();
+        assert!((t-distance).abs()<1e-8,"{offset}: {t} vs {distance}");
+        assert!((n[1]-height/5.).abs()<1e-8);
+        assert!((point[0]-offset*0.4).abs()<1e-8);
+    }
+    ball.position = [5.00001,1000.,0.];
+    assert_eq!(ball.crosses(&fixed,[0.,-2000.,0.]),Some(false));
+}
+
+#[test]
 fn sphere_hits_block_edge_at_cast_limit() {
     let target = super::PosedPrimitive {
         position: [0.;3], size: [2.;3], shape: 1, rotation: identity().rotation,
