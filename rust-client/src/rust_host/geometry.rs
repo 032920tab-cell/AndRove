@@ -4678,6 +4678,16 @@ where
             return Ok(None);
         }
         let gap = dot3(support(scale3(normal, -1.)).delta, normal);
+        // Near a curved edge the simplex witness can retain a tiny
+        // residual after the support plane stops separating the bodies.
+        // As in part sweeps, require both bounds before accepting contact.
+        if gap <= 0. && closest.distance <= part_queries::STALL_CONTACT_EPS {
+            return Ok(Some(ConvexHit {
+                distance: travel,
+                point: closest.target,
+                normal: if travel > 0. { previous } else { normal },
+            }));
+        }
         if travel == limit {
             return Ok(None);
         }

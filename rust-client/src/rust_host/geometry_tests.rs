@@ -287,6 +287,29 @@ fn swept_oriented_box_reports_first_contact_and_surface_normal() {
 }
 
 #[test]
+fn gjk_curved_sweeps_stop_at_oblique_contacts() {
+    let mut moving = identity();
+    let mut target = identity();
+    let direction = [0.,-1.,0.];
+    for (shape,position,half,obstacle,size,expected) in [
+        (0,[11.,13.,0.],[5.;3],3,[8.;3],13.-4.*2_f64.sqrt()),
+        (2,[0.,10.8309518948453,6.6],[3.,5.,5.],2,[2.,34_f64.sqrt(),34_f64.sqrt()],1.8309518948453),
+    ] {
+        moving.position = position;
+        if obstacle == 2 {
+            target.rotation = [0.8,0.,-0.6, 0.,1.,0., 0.6,0.,0.8];
+        }
+        let cast = |limit| cast_convex(direction,limit,
+            |axis| primitive_world_support(&moving,half,shape,axis),
+            |axis| primitive_world_support(&target,size,obstacle,axis),&mut 0);
+        let hit = cast(30.).unwrap().unwrap();
+        assert!((hit.distance-expected).abs()<1e-6,"shape {shape}: {}",hit.distance);
+        assert!(hit.normal[1]>0.5);
+        assert!(cast(expected-0.0001).unwrap().is_none());
+    }
+}
+
+#[test]
 fn gjk_block_sweep_hits_sphere_target_at_exact_axis_contact() {
     let moving = identity();
     let mut target = identity();

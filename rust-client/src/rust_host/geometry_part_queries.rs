@@ -7,7 +7,7 @@ type V3 = [f64; 3];
 const CONTACT_EPS: f64 = 1e-8;
 /// How far apart two shapes may still read when the sweep can no longer
 /// advance and their support gap says they touch.
-const STALL_CONTACT_EPS: f64 = 1e-6;
+pub(super) const STALL_CONTACT_EPS: f64 = 1e-6;
 /// Roblox (measured on a server): a block-shaped cast (Blockcast, or Shapecast
 /// with a block part) treats a part it starts within ~0.000347 studs of as
 /// initially touching and ignores it; 0.000345 is ignored, 0.00035 is hit,
