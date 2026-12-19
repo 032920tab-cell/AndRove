@@ -649,7 +649,7 @@ impl Body {
                 }
                 Ok(false)
             }
-            Geometry::Mesh(m) if m.closed => {
+            Geometry::Mesh(m) if m.closed || m.welded_shell => {
                 // Odd/even containment preserves cavities and disconnected
                 // shells. Three directions avoid an edge-aligned parity ray.
                 let mut inside = 0;
@@ -963,6 +963,13 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
 
 fn overlap_indexed(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
     cached: Option<&PieceIndex>) -> mlua::Result<bool> {
+    overlap_volumes::<false>(a,b,tolerance,work,cached)
+}
+
+// Sensors share the collision cache with the motion solver. Include
+// welded interiors without cloning the mesh or changing its cached flags.
+fn overlap_volumes<const WELDED: bool>(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
+    cached: Option<&PieceIndex>) -> mlua::Result<bool> {
     if !a.bounds.overlaps(b.bounds, tolerance + CONTACT_EPS) {
         return Ok(false);
     }
@@ -991,7 +998,7 @@ fn overlap_indexed(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
     // Intersecting surfaces miss the case where a closed mesh completely contains
     // the other body inside its shell without any triangle intersection.
     for (source, target, reverse) in [(a, b, false), (b, a, true)] {
-        if !matches!(&target.geometry, Geometry::Mesh(m) if m.closed) {
+        if !matches!(&target.geometry, Geometry::Mesh(m) if m.closed || (WELDED && m.welded_shell)) {
             continue;
         }
         let reversed;
@@ -2592,6 +2599,14 @@ impl FixedGeometry {
 
     pub(in crate::rust_host) fn intersects_mesh(&self, other: &Self) -> Option<bool> {
         overlap(&self.0,&other.0,0.,&mut 0).ok()
+    }
+
+    pub(in crate::rust_host) fn touches_mesh(&self, other: &Self) -> Option<bool> {
+        overlap_volumes::<true>(&self.0,&other.0,0.,&mut 0,other.2.as_deref()).ok()
+    }
+
+    pub(in crate::rust_host) fn touches_part(&self, part: &PosedPrimitive) -> Option<bool> {
+        overlap_volumes::<true>(&Self::source(part),&self.0,0.,&mut 0,self.2.as_deref()).ok()
     }
 
     // Whole-body bounds don't prune interleaved compounds. Mark both

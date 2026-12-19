@@ -19319,6 +19319,46 @@ mod tests {
     }
 
     #[test]
+    fn sensor_stays_active_while_resting_inside_baked_volume() {
+        for fixed in [true,false] {
+            for mesh_probe in [false,true] {
+                let (lua,_ctx,sched)=setup_world(Vec::new());
+                lua.globals().set("fixed",fixed).unwrap();
+                lua.globals().set("meshProbe",mesh_probe).unwrap();
+                lua.load(r#"
+                    workspace.Gravity=0
+                    local g=game:GetService("GeometryService")
+                    local model=Instance.new("Model")
+                    for _,x in {-1,1} do
+                        local block=Instance.new("Part",model)
+                        block.Size=Vector3.one*2
+                        block.Position=Vector3.new(x,40,0)
+                    end
+                    local gate=g:BakeToMeshAsync(model)
+                    gate.Anchored,gate.CanCollide,gate.CanTouch=fixed,false,true
+                    gate.Parent=workspace
+                    local p=Instance.new("Part")
+                    p.Size=Vector3.one*.2
+                    if meshProbe then p=g:BakeToMeshAsync(p) end
+                    p.Anchored,p.Position,p.Parent=false,Vector3.new(-3,40,0),workspace
+                    seen=""
+                    p.Touched:Connect(function(o) if o==gate then seen..="+" end end)
+                    p.TouchEnded:Connect(function(o) if o==gate then seen..="-" end end)
+                    for i,speed in {500,0,0,500,0,0,500} do
+                        p.AssemblyLinearVelocity=Vector3.xAxis*speed
+                        workspace:StepPhysics(.004,{p})
+                        assert((table.find(p:GetTouchingParts(),gate)~=nil)==(i<7),
+                            "step "..i.." fixed "..tostring(fixed).." mesh "..tostring(meshProbe))
+                    end
+                "#).exec().unwrap();
+                let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+                assert!(result.errors.is_empty());
+                assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+-","fixed={fixed} mesh={mesh_probe}");
+            }
+        }
+    }
+
+    #[test]
     fn sensor_crossing_a_baked_seam_is_one_visit() {
         for (fixed,spacing) in [(true,1.),(false,1.),(true,1.5),(false,1.5)] {
             let (lua,_ctx,sched)=setup_world(Vec::new());
