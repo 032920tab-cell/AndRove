@@ -851,7 +851,11 @@ impl LivePhysicsSimulator {
         {
             let c = self.surfaces.collider(old.collider);
             let point = old.support_point(self.motion.position, dims.root_half);
-            if [0,2].into_iter().any(|i| point[i] < c.minimum[i] || point[i] > c.maximum[i]) {
+            // Rotated decks and curved tops leave empty corners inside
+            // their world bounds. Only an unrotated block fills the box.
+            let left_bounds = [0,2].into_iter().any(|i| point[i] < c.minimum[i] || point[i] > c.maximum[i]);
+            let simple = c.kind == ShapeKind::Block && c.rotation == rove_client_core::physics::IDENTITY_ROTATION;
+            if left_bounds || (!simple && !c.contains(point)) {
                 if let Some(next) = humanoid_motion::probe_floor(&self.surfaces, self.motion.position,
                     dims, &params, dims.leg + 1e-5, &mut self.scratch)
                     .filter(|next| (next.height-old.height).abs() <= 1e-5)
@@ -8633,6 +8637,34 @@ mod tests {
             prediction.simulator = Some(sim.clone());
             assert_eq!(prediction.feedback().unwrap()["running_speed"],0.);
         }
+    }
+
+    #[test]
+    fn replay_crosses_diagonal_conveyor_seam_inside_both_bounds() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [-0.75,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let h = 0.5_f64.sqrt();
+        let rot = [h,0.,-h, 0.,1.,0., h,0.,h];
+        let belts = [-5.,5.].map(|d| Collider::new(ShapeKind::Block,
+            [d*h,-0.5,d*h],rot,[10.,1.,20.],false).unwrap());
+        sim.set_surfaces(Arc::new(CollisionWorld::new(belts.to_vec())));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([
+            (0, SurfaceMotion { linear:[360.,0.,0.], spin:[0.;3], center:[0.;3] }),
+            (1, SurfaceMotion { linear:[0.,0.,8.], spin:[0.;3], center:[0.;3] }),
+        ]));
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motion.floor.unwrap().collider, 1);
+        assert_eq!(sim.running_base, [0.,8.]);
+        sim.floor_motion = Arc::default();
+        rewind.advance(&mut sim,101,Some(server_pose(100,[-1.75,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center, [-0.25,0.5,1.]);
+        assert_eq!(sim.motion.floor.unwrap().collider, 1);
+        assert_eq!(sim.running_base, [0.,8.]);
     }
 
     #[test]
