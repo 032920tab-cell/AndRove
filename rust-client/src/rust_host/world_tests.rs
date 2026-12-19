@@ -1318,6 +1318,47 @@ fn actor_snapshot_solver_motion_stays_silent_but_script_motion_notifies() -> mlu
 }
 
 #[test]
+fn actor_snapshot_enum_notifications_match_journal_updates() -> mlua::Result<()> {
+    for journal in [false, true] {
+        let root = fixture();
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"sequence":4,"kind":"set","id":"p","fields":{"Material":256,"Shape":1}}
+        ]}), None).unwrap();
+        let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua,&queue)?;
+        super::install_bindings(&lua,&actor)?;
+        lua.load(r#"
+            events = {}
+            for _, key in {"Material","Shape"} do
+                workspace.Part:GetPropertyChangedSignal(key):Connect(function()
+                    table.insert(events, key)
+                end)
+            end
+        "#).exec()?;
+        for (sequence, material, shape, expected) in [
+            (5,json!({"$enum":{"type":"Material","value":256}}),json!({"$enum":{"type":"PartType","value":1}}),""),
+            (6,json!(512),json!(0),"Material,Shape"),
+            (7,json!({"$enum":{"type":"Material","value":512}}),json!({"$enum":{"type":"PartType","value":0}}),""),
+        ] {
+            let rows = [json!({"sequence":sequence,"kind":"set","id":"p","fields":{"Material":material,"Shape":shape}})];
+            root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":rows}),None).unwrap();
+            super::world::sync_actor_fork_with_lua(&lua,&actor,&root,if journal { &rows } else { &[] })?;
+            let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            assert!(step.errors.is_empty(),"{:?}",step.errors);
+            let actual: String = lua.load("table.sort(events) local s=table.concat(events,',') events={} return s").eval()?;
+            assert_eq!(actual,expected,"journal={journal} sequence={sequence}");
+        }
+        lua.load("workspace.Part.Material = Enum.Material.Wood; workspace.Part.Shape = Enum.PartType.Ball").exec()?;
+        let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        lua.load("assert(#events == 0, table.concat(events,','))").exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn actor_snapshot_properties_publish_final_values_and_skip_unchanged_keys() -> mlua::Result<()> {
     let root = fixture();
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[

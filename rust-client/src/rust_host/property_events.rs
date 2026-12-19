@@ -389,6 +389,21 @@ pub(super) fn property_equal(key: &str, left: &Json, right: &Json) -> bool {
     world::attribute_value_eq(left, right)
 }
 
+// Receipts, snapshot merges and local assignments can each supply a
+// different encoding of the same enum. Only coerce declared enum fields.
+pub(super) fn member_equal(class: &str, key: &str, left: &Json, right: &Json) -> bool {
+    if property_equal(key, left, right) { return true; }
+    if left.get("$enum").is_none() && right.get("$enum").is_none() { return false; }
+    let Some(kind) = world::class_chain(class).iter()
+        .find_map(|base| super::enums::property_enum_ref(base, key))
+    else { return false; };
+    let code = |v: &Json| {
+        if v.as_i64().is_none() && v.get("$enum").is_none() { return None; }
+        super::client_data::enum_code(kind, v)
+    };
+    code(left).is_some_and(|n| code(right) == Some(n))
+}
+
 fn physics_silent(action: &Json, key: &str) -> bool {
     let mask_key = match key {
         "Position" | "Orientation" | "Rotation" => "CFrame",
@@ -491,7 +506,8 @@ impl Snapshot {
         let mut changes = Vec::new();
         for (id,key,old) in self.0 {
             let Ok(new) = world::get_property_from_world(actor, &id, &key) else { continue };
-            if old.as_ref().is_some_and(|v| property_equal(&key, v, &new)) { continue; }
+            let Some(class) = actor.nodes.live_class_name(&id) else { continue };
+            if old.as_ref().is_some_and(|v| member_equal(class, &key, v, &new)) { continue; }
             changes.push(Change { id: id.to_string(), key, value: Some(Cow::Owned(new)) });
         }
         let mut receipt = Receipt::default();
@@ -788,21 +804,7 @@ fn prepare_where<'a>(
                     initial(ctx, id, key, created.get(id).map(Cow::as_ref)).map(Cow::Owned)
                 }
             });
-            if !old.as_ref().is_some_and(|old| {
-                if property_equal(key, old, value) { return true; }
-                // A raw enum ID and a tagged item can represent the same
-                // property. Only compare as enums for a declared enum field.
-                if old.get("$enum").is_none() && value.get("$enum").is_none() { return false; }
-                let Some(kind) = world::class_chain(&class).iter()
-                    .find_map(|base| super::enums::property_enum_ref(base, key))
-                else { return false; };
-                let code = |v: &Json| {
-                    if v.as_i64().is_none() && v.get("$enum").is_none() { return None; }
-                    super::client_data::enum_code(kind, v)
-                };
-                code(old).is_some_and(|n| code(value) == Some(n))
-            })
-            {
+            if !old.as_ref().is_some_and(|old| member_equal(&class, key, old, value)) {
                 if matches!((class.as_str(), key), ("Player", "UserId")
                     | ("DataModel", "PlaceId" | "GameId")) {
                     receipt.1.push(id);
