@@ -232,6 +232,40 @@ fn bounds_preserve_extents_after_large_world_translations() {
 }
 
 #[test]
+fn pivot_translation_keeps_small_target_when_leaving_distant_origin() {
+    run(r#"
+    local far=CFrame.new(2^60,-2^60,2^60)
+    local a=part(nil,far)
+    m.PrimaryPart=a
+    local target=CFrame.new(3,-7,11)
+    m:PivotTo(target)
+    same(a.CFrame,target)
+    same(m:GetPivot(),target)
+    m:PivotTo(far)
+    same(a.CFrame,far)
+"#);
+}
+
+#[test]
+fn pivot_translation_keeps_local_spacing_far_from_rotated_pivot() {
+    run(r#"
+    local a=part(nil,CFrame.new(3,4,5))
+    local b=part(nil,CFrame.new(9,4,5))
+    for _,rotation in {CFrame.new(),CFrame.Angles(.3,.4,.7)} do
+        local pivot=CFrame.new(2^60,0,0)*rotation
+        m.WorldPivot=pivot
+        local shift=Vector3.new(0,7,-11)
+        m:PivotTo(pivot+shift)
+        same(a.CFrame,CFrame.new(3,11,-6))
+        same(b.CFrame,CFrame.new(9,11,-6))
+        m:PivotTo(pivot)
+        same(a.CFrame,CFrame.new(3,4,5))
+        same(b.CFrame,CFrame.new(9,4,5))
+    end
+"#);
+}
+
+#[test]
 fn distant_world_pivot_does_not_erase_local_bounds() {
     run(r#"
     local p=part(nil,CFrame.new(3,4,5),Vector3.new(2,6,8))

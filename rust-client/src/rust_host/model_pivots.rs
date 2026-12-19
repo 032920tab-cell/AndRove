@@ -671,18 +671,23 @@ fn records(ctx: &WorldRef, ids: &[String], legacy: bool) -> mlua::Result<Vec<Rec
     }
     Ok(out)
 }
+struct PivotBaseline {
+    pivot: Frame,
+    frames: Vec<Frame>,
+}
 struct Cache {
     world: Weak<RefCell<world::World>>,
     id: String,
     pivot: Frame,
     expected: Vec<Record>,
-    offsets: Rc<Vec<Frame>>,
+    baseline: Rc<PivotBaseline>,
 }
 impl Cache {
     fn bytes(&self) -> usize {
         self.id.capacity()
             + self.expected.capacity() * std::mem::size_of::<Record>()
-            + self.offsets.capacity() * std::mem::size_of::<Frame>()
+            + std::mem::size_of::<PivotBaseline>()
+            + self.baseline.frames.capacity() * std::mem::size_of::<Frame>()
             + self
                 .expected
                 .iter()
@@ -692,13 +697,13 @@ impl Cache {
 }
 #[derive(Default)]
 struct Caches(VecDeque<Cache>);
-fn cached_offsets(
+fn cached_baseline(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
     source: Frame,
     current: &[Record],
-) -> Option<Rc<Vec<Frame>>> {
+) -> Option<Rc<PivotBaseline>> {
     let caches = lua.app_data_ref::<RefCell<Caches>>()?;
     let mut caches = caches.borrow_mut();
     caches.0.retain(|c| {
@@ -711,7 +716,7 @@ fn cached_offsets(
         .iter()
         .position(|c| c.id == id && c.world.upgrade().is_some_and(|w| Rc::ptr_eq(&w, ctx)))?;
     let c = caches.0.remove(index)?;
-    let result = (c.pivot == source && c.expected == current).then(|| c.offsets.clone());
+    let result = (c.pivot == source && c.expected == current).then(|| c.baseline.clone());
     caches.0.push_back(c);
     result
 }
@@ -895,20 +900,33 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     }
     let source = pivot(ctx, id, Some(&ids))?;
     let current = records(ctx, &ids, false)?;
-    let offsets = if let Some(cached) = cached_offsets(lua, ctx, id, source, &current) {
-        cached
-    } else {
-        // Subtract in world space before rotating. Rotating two large
-        // positions independently can lose the entire local displacement.
-        let inverse_rotation = Frame { p: [0.; 3], ..source }.inv();
-        Rc::new(current
-            .iter()
-            .map(|r| inverse_rotation.mul(r.frame.relative_to(source.p)))
-            .collect::<mlua::Result<Vec<_>>>()?)
-    };
+    // Cache original world poses. Even f64 offsets can lose small part
+    // coordinates when the pivot is arbitrarily far from the geometry.
+    let baseline = cached_baseline(lua, ctx, id, source, &current).unwrap_or_else(|| {
+        Rc::new(PivotBaseline {
+            pivot: source,
+            frames: current.iter().map(|r| r.frame).collect(),
+        })
+    });
     let mut next = current;
-    for (record, offset) in next.iter_mut().zip(offsets.iter()) {
-        record.frame = target.mul(*offset)?;
+    if target.r == baseline.pivot.r {
+        let shift = target.relative_to(baseline.pivot.p).p;
+        // TwoDiff: retain the low bits of target - source. A small target
+        // otherwise vanishes when the part and source are both far away.
+        let residual: [f64; 3] = std::array::from_fn(|i| {
+            let source = target.p[i] - shift[i];
+            (target.p[i] - (shift[i] + source)) + (source - baseline.pivot.p[i])
+        });
+        for (record, original) in next.iter_mut().zip(&baseline.frames) {
+            let mut moved = *original;
+            moved.p = std::array::from_fn(|i| (original.p[i] + shift[i]) + residual[i]);
+            record.frame = Frame::from_cf(&moved.value())?;
+        }
+    } else {
+        let relocate = target.move_from(baseline.pivot)?;
+        for (record, original) in next.iter_mut().zip(&baseline.frames) {
+            record.frame = relocate(*original)?;
+        }
     }
     // Preserve the requested pivot exactly for an unprimaried model.
     if model(ctx, id) && primary.is_none() {
@@ -929,7 +947,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
             id: id.into(),
             pivot: pivot(ctx, id, None)?,
             expected: next,
-            offsets,
+            baseline,
         });
     }
     world::pose_events(lua, ctx, changes)?;
