@@ -2068,6 +2068,26 @@ fn ledge_drop_cannot_cross_a_low_exclusion_at_takeoff() {
 }
 
 #[test]
+fn jump_exclusions_apply_at_both_feet_but_allow_clear_flight() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide=true,false
+        zone.Size=Vector3.new(.2,1,8)
+        local modifier=Instance.new("NavigationModifier",zone)
+        modifier.Mode=Enum.NavigationModifierMode.Excluded
+    "#).exec().unwrap();
+    let params = AgentParameters::navigation_default();
+    for (x, y, allowed) in [(0., 0.5, true), (-4., 0.5, false), (4., 0.5, false),
+                             (-4., -1., true), (4., -1., true)] {
+        lua.load(format!("zone.Position=Vector3.new({x},{y},0)")).exec().unwrap();
+        let nav = NavWorld::build(&ctx, &params, Bounds { low: [-12.;3], high: [12.;3] }).unwrap();
+        assert_eq!(check_jump_arc(&nav, &params, [-4.,0.,0.], [4.,0.,0.]), allowed,
+            "zone at {x}, {y}");
+    }
+}
+
+#[test]
 fn narrow_excluded_zones_block_walks_and_flights_until_ignored() {
     let (lua, ctx, _sched) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -3562,13 +3582,15 @@ fn check_jump_arc(
     let samples = ((dist_xz / step).ceil() as usize).max(3);
     for step_idx in 0..=6 {
         let y_clear = min_foot_y + (max_foot_y - min_foot_y) * (step_idx as f64 / 6.0);
-        // 1. Ascent at takeoff `(p1.x, p1.z)`.
-        if !nav.cylinder_air_clear(
+        // Step faces may touch the legs, but neither endpoint may
+        // enter an exclusion even when the flight clears it.
+        if !nav.cylinder_clear(
             p1[0],
             p1[2],
             params.radius,
             p1[1] + step_band + 0.02,
             y_clear + params.height - 0.02,
+            p1[1] - 0.05,
         ) {
             // Higher `y_clear` will only require MORE vertical headroom at takeoff, so stop early if ceiling hit!
             let hits_overhead = !nav.cylinder_air_clear(
@@ -3584,12 +3606,13 @@ fn check_jump_arc(
             continue;
         }
         // 2. Descent at landing `(p2.x, p2.z)`.
-        if !nav.cylinder_air_clear(
+        if !nav.cylinder_clear(
             p2[0],
             p2[2],
             params.radius,
             p2[1] + step_band + 0.02,
             y_clear + params.height - 0.02,
+            p2[1] - 0.05,
         ) {
             continue;
         }
