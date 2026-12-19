@@ -5718,6 +5718,7 @@ fn run_simulation(
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let mut regular_steps = substep_count(dt);
     let mut boundaries = Vec::new();
+    const TIME_EPS: f64 = 1e-9;
     // A rotating pin can exhaust the slack and return within one
     // sample. Split at contact so the ordinary impulse and collision
     // solvers get the remaining flight, including the rebound.
@@ -5726,9 +5727,8 @@ fn run_simulation(
     if !end_pins.is_empty() {
         let count = assemblies.len().max(1);
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
-        let cap = (budget / count / count).min(regular_steps * 16);
+        let cap = (budget / count / count).min(regular_steps * 16).saturating_sub(regular_steps);
         for &(index,side,linear) in &end_pins {
-            if regular_steps + boundaries.len() >= cap { break; }
             let mc = &mech_constraints[index];
             let (lo, hi, restitution) = match mc.kind {
                 ConstraintKind::Rope { length, winch: None, restitution } => (0., length, restitution),
@@ -5753,13 +5753,17 @@ fn run_simulation(
             let impact = if initial {
                 initial_orbital_stops.push((index,distance,restitution,radial > 0.));
                 Some(0.)
+            } else if boundaries.len() >= cap {
+                // No space for new flight boundaries, but subsequent
+                // contacts at t=0 don't require any extra steps.
+                continue;
             } else {
                 rod::ballistic_catch(delta,tangent,*angular,drift,gravity,(lo,hi),dt)
             };
             if let Some(time) = impact {
-                if !initial { boundaries.push(time); }
+                if !initial { rod::insert_boundary(&mut boundaries,time,TIME_EPS); }
                 rod::rebound_boundaries(delta,tangent,*angular,drift,gravity,(lo,hi),restitution,
-                    dt,time,&mut boundaries,cap-regular_steps);
+                    dt,time,&mut boundaries,cap);
                 if gravity != 0. {
                     if let Some(i) = load.body() {
                         assemblies[i].split_gravity = true;
@@ -5792,7 +5796,6 @@ fn run_simulation(
     // Split only steps containing an actual deadline. Scaling walk input
     // alone would still count a belt or moving target's post-timeout travel.
     // Keep the common no-deadline path allocation-free and at constant dt.
-    const TIME_EPS: f64 = 1e-9;
     // Split a drive at the end of its ramp so both the character and
     // moving obstacles use the same clock for impacts during the coast.
     if drive_count != 0 {

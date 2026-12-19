@@ -12734,6 +12734,49 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn simultaneous_rope_catches_share_the_step_budget_without_skipping_initial_hits() {
+    run(r#"
+      for _,saturated in {false,true} do
+        local cases={}
+        local dt=1/60
+        local w=Vector3.zAxis*6
+        local incoming=v(30,-12,0)
+        for i=1,60 do
+            local base,a=body(0)
+            base.Position=v(0,50,i*20)
+            base.Anchored=true
+            base.AssemblyAngularVelocity=w
+            a.Position=-Vector3.xAxis*2
+            local t=({.004,.012,0})[1+(i-1)%3]
+            if saturated and t~=0 then t=i*.00025 end
+            local arm=CFrame.Angles(0,0,w.Z*t)*a.Position
+            local hit=base.Position+arm+Vector3.xAxis*5
+            local q,b=body(0)
+            q.Position=hit-incoming*t
+            q.AssemblyLinearVelocity=incoming
+            local c=Instance.new("RopeConstraint",workspace)
+            c.Attachment0,c.Attachment1=a,b
+            c.Length,c.Restitution=5,.5
+            local outgoing=incoming-Vector3.xAxis*(1.5*(incoming-w:Cross(arm)).X)
+            table.insert(cases,{q,hit+outgoing*(dt-t),outgoing,t,base,c})
+        end
+        workspace:StepPhysics(dt)
+        for _,case in cases do
+            -- The saturated scene cannot split at every distinct time,
+            -- but all immediate impacts must still get full travel.
+            if not saturated or case[4]==0 then
+                near(case[1].Position,case[2],"shared impact at "..case[4])
+                near(case[1].AssemblyLinearVelocity,case[3],"shared speed at "..case[4])
+            end
+            case[6]:Destroy()
+            case[5]:Destroy()
+            case[1]:Destroy()
+        end
+      end
+    "#)
+}
+
+#[test]
 fn rotating_stops_apply_incoming_speed_before_the_first_flight() {
     run(r#"
         local dt=1/60

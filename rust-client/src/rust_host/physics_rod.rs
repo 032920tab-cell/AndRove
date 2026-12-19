@@ -95,6 +95,15 @@ pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3]
     None
 }
 
+// The orbital pass runs first, with sorted times. Share a substep
+// across simultaneous impacts before charging it to the pair budget.
+pub(super) fn insert_boundary(times: &mut Vec<f64>, time: f64, epsilon: f64) {
+    let i = times.partition_point(|&other| other < time-epsilon);
+    if times.get(i).is_none_or(|&other| other > time+epsilon) {
+        times.insert(i,time);
+    }
+}
+
 // A rope can rebound repeatedly and a passive spring can hit its
 // opposite stop. Predict from the post-impulse velocity at each hit.
 // These times only subdivide the step; the solver rechecks the actual
@@ -108,7 +117,9 @@ pub(super) fn rebound_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angul
     let axis = scale3(angular,1./omega);
     let mut elapsed = 0.;
     let mut h = first;
-    while boundaries.len() < cap {
+    // Shared times must not remove the bound on prediction work.
+    for _ in 0..cap {
+        if boundaries.len() >= cap { break; }
         elapsed += h;
         if dt-elapsed <= 1e-9 { break; }
         let next = mul_mat_vec(&axis_angle_matrix(axis,omega*h),tangent);
@@ -139,7 +150,7 @@ pub(super) fn rebound_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angul
         let Some(time) = ballistic_catch(delta,tangent,angular,drift,gravity,next_limits,dt-elapsed)
             else { break };
         if time <= 1e-9 { break; }
-        boundaries.push(elapsed+time);
+        insert_boundary(boundaries,elapsed+time,1e-9);
         h = time;
     }
 }
