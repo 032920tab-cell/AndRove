@@ -39,35 +39,32 @@ fn member(lua: &Lua, ctx: Option<&WorldRef>, source: &Json) -> Result<Table> {
     if kind == "Asset" && !product_info::catalog_fields_match(source, kind, id) {
         return Err(err("Invalid bundle member"));
     }
-    let detail = if kind == "Asset" && product_info::product_name(source).is_none() {
+    let name = product_info::product_name(source);
+    let asset_type = |row| product_info::page_field(row, "AssetType", "assetType")
+        .or_else(|| product_info::page_field(row, "AssetTypeId", "assetTypeId"));
+    let inline_type = asset_type(source);
+    let shapes = product_info::page_field(source, "SupportsHeadShapes", "supportsHeadShapes");
+    let needs_detail = name.is_none() || inline_type.is_none()
+        || (shapes.is_none() && inline_type.and_then(|v| type_name("AssetType", v)) == Some("DynamicHead"));
+    let detail = if kind == "Asset" && needs_detail {
         ctx.and_then(|ctx| record(lua, ctx, "items", id))
             .filter(|row| product_info::matches_catalog_item(row, "Asset", id))
     } else {
         None
     };
-    let value = |key: &str, alias: &str| {
-        let v = field(source, key, alias);
-        if v.is_null() {
-            if let Some(row) = &detail {
-                return field(row, key, alias);
-            }
-        }
-        v
-    };
     let out = lua.create_table()?;
     out.raw_set("Id", id)?;
     out.raw_set("Type", kind)?;
-    out.raw_set("Name", product_info::product_name(source)
-        .or_else(|| detail.as_ref().and_then(product_info::product_name)).and_then(Json::as_str))?;
+    out.raw_set("Name", name.or_else(|| detail.as_ref().and_then(product_info::product_name))
+        .and_then(Json::as_str))?;
     if kind == "Asset" {
-        let ty = type_name("AssetType", value("AssetType", "assetType"))
-            .or_else(|| type_name("AssetType", value("AssetTypeId", "assetTypeId")));
+        let ty = inline_type.or_else(|| detail.as_ref().and_then(asset_type))
+            .and_then(|v| type_name("AssetType", v));
         out.raw_set("AssetType", ty)?;
         if ty == Some("DynamicHead") {
-            out.raw_set(
-                "SupportsHeadShapes",
-                value("SupportsHeadShapes", "supportsHeadShapes").as_bool(),
-            )?;
+            let flag = shapes.or_else(|| detail.as_ref().and_then(|row|
+                product_info::page_field(row, "SupportsHeadShapes", "supportsHeadShapes")));
+            out.raw_set("SupportsHeadShapes", flag.and_then(Json::as_bool))?;
         }
     }
     Ok(out)
@@ -116,41 +113,18 @@ pub(super) fn view(
     }
     if summary {
         out.raw_set("ItemType", "Bundle")?;
-        let creator = field(row, "Creator", "creator");
-        let product = field(row, "Product", "product");
-        for (key, alias, nested) in [
-            ("CreatorName", "creatorName", field(creator, "Name", "name")),
-            (
-                "CreatorTargetId",
-                "creatorTargetId",
-                field(creator, "Id", "id"),
-            ),
-            ("CreatorType", "creatorType", field(creator, "Type", "type")),
-            (
-                "CreatorHasVerifiedBadge",
-                "creatorHasVerifiedBadge",
-                field(creator, "HasVerifiedBadge", "hasVerifiedBadge"),
-            ),
-            ("ProductId", "productId", field(product, "Id", "id")),
-            (
-                "Price",
-                "price",
-                field(product, "PriceInRobux", "priceInRobux"),
-            ),
-            (
-                "PriceStatus",
-                "priceStatus",
-                field(product, "NoPriceText", "noPriceText"),
-            ),
-            (
-                "CollectibleItemId",
-                "collectibleItemId",
-                &row["collectibleItemDetail"]["collectibleItemId"],
-            ),
-            ("IsRecolorable", "isRecolorable", &Json::Null),
+        for (key, alias) in [
+            ("CreatorName", "creatorName"),
+            ("CreatorTargetId", "creatorTargetId"),
+            ("CreatorType", "creatorType"),
+            ("CreatorHasVerifiedBadge", "creatorHasVerifiedBadge"),
+            ("ProductId", "productId"),
+            ("Price", "price"),
+            ("PriceStatus", "priceStatus"),
+            ("CollectibleItemId", "collectibleItemId"),
+            ("IsRecolorable", "isRecolorable"),
         ] {
-            let v = field(row, key, alias);
-            let value = if v.is_null() { nested } else { v };
+            let value = product_info::catalog_field(row, key, alias);
             if value.is_string() || value.is_number() || value.is_boolean() {
                 out.raw_set(key, lua.to_value(value)?)?;
             }

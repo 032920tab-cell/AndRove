@@ -886,9 +886,7 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
 // Both flat host details and public rows expose the same nested result.
 // Leave absent sale flags unset: missing pricing is not evidence of a free item.
 fn fill_recommendation(lua: &Lua, result: &mlua::Table, row: &Json, id: i64) -> Result<()> {
-    let field = |camel: &str, pascal: &str| {
-        row.get(pascal).or_else(|| row.get(camel)).unwrap_or(&Json::Null)
-    };
+    let field = |camel: &str, pascal: &str| product_info::catalog_field(row, pascal, camel);
     let item = lua.create_table_with_capacity(0, 4)?;
     item.raw_set("AssetId", id)?;
     item.raw_set("Name", product_info::product_name(row).and_then(Json::as_str))?;

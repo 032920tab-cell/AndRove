@@ -277,6 +277,32 @@ pub(in crate::rust_host) fn catalog_fields_match(row: &Json, kind: &str, id: i64
             .all(|key| row.get(*key).is_none_or(|v| v == kind))
 }
 
+// Shared projection for marketplace, bundle summaries and recommendations.
+// Keep explicit nulls distinct from absent keys until all aliases are resolved.
+pub(in crate::rust_host) fn catalog_field<'a>(row: &'a Json, key: &str, alias: &str) -> &'a Json {
+    if let Some(value) = page_field(row, key, alias) {
+        return value;
+    }
+    let product = field(row, "Product", "product");
+    let creator = field(row, "Creator", "creator");
+    match key {
+        "Price" => page_field(row, "PriceInRobux", "priceInRobux")
+            .unwrap_or_else(|| field(product, "PriceInRobux", "priceInRobux")),
+        "ProductId" => page_field(product, key, alias).unwrap_or_else(|| field(product, "Id", "id")),
+        "CreatorTargetId" => page_field(row, "CreatorId", "creatorId")
+            .or_else(|| page_field(creator, key, alias))
+            .or_else(|| page_field(creator, "CreatorId", "creatorId"))
+            .unwrap_or_else(|| field(creator, "Id", "id")),
+        "CreatorType" => page_field(creator, key, alias).unwrap_or_else(|| field(creator, "Type", "type")),
+        "CreatorName" => field(creator, "Name", "name"),
+        "CreatorHasVerifiedBadge" => field(creator, "HasVerifiedBadge", "hasVerifiedBadge"),
+        "PriceStatus" => field(product, "NoPriceText", "noPriceText"),
+        "CollectibleItemId" => field(field(row, "CollectibleItemDetail", "collectibleItemDetail"), key, alias),
+        "IsForSale" | "OffSaleDeadline" | "PremiumPrice" => field(product, key, alias),
+        _ => &Json::Null,
+    }
+}
+
 // Project catalog detail rows into the existing public product schema.
 // Do not forward host dictionaries, ownership flags, or bundled contents.
 fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
@@ -284,7 +310,6 @@ fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Tabl
         return Err(invalid());
     }
     let product = field(row, "Product", "product");
-    let creator = field(row, "Creator", "creator");
     let mut info = serde_json::json!({});
     let name = product_name(row).and_then(Json::as_str).ok_or_else(invalid)?;
     info["Name"] = name.into();
@@ -303,7 +328,7 @@ fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Tabl
         ("CollectibleItemId", "collectibleItemId"),
         ("CollectibleProductId", "collectibleProductId"),
     ] {
-        let value = field(row, key, alias);
+        let value = catalog_field(row, key, alias);
         if value.is_string() || value.is_boolean() || value.is_number() {
             info[key] = value.clone();
         }
@@ -324,26 +349,19 @@ fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Tabl
     let price = page_field(row, "PriceInRobux", "priceInRobux")
         .or_else(|| page_field(row, "Price", "price"))
         .or_else(|| page_field(product, "PriceInRobux", "priceInRobux"));
-    let product_id = page_field(row, "ProductId", "productId")
-        .or_else(|| page_field(product, "ProductId", "productId"))
-        .or_else(|| page_field(product, "Id", "id"));
-    for (key, value) in [("PriceInRobux", price), ("ProductId", product_id)] {
+    let product_id = catalog_field(row, "ProductId", "productId");
+    for (key, value) in [("PriceInRobux", price), ("ProductId", Some(product_id))] {
         if let Some(n) = value.and_then(Json::as_i64) {
             info[key] = n.into();
         }
     }
-    for (key, flat, alias, nested) in [
-        ("CreatorTargetId", "CreatorTargetId", "creatorTargetId",
-            page_field(creator, "CreatorTargetId", "creatorTargetId")
-                .unwrap_or_else(|| field(creator, "Id", "id"))),
-        ("CreatorType", "CreatorType", "creatorType",
-            page_field(creator, "CreatorType", "creatorType")
-                .unwrap_or_else(|| field(creator, "Type", "type"))),
-        ("Name", "CreatorName", "creatorName", field(creator, "Name", "name")),
-        ("HasVerifiedBadge", "CreatorHasVerifiedBadge", "creatorHasVerifiedBadge",
-            field(creator, "HasVerifiedBadge", "hasVerifiedBadge")),
+    for (key, flat, alias) in [
+        ("CreatorTargetId", "CreatorTargetId", "creatorTargetId"),
+        ("CreatorType", "CreatorType", "creatorType"),
+        ("Name", "CreatorName", "creatorName"),
+        ("HasVerifiedBadge", "CreatorHasVerifiedBadge", "creatorHasVerifiedBadge"),
     ] {
-        let v = page_field(row, flat, alias).unwrap_or(nested);
+        let v = catalog_field(row, flat, alias);
         if v.is_string() || v.is_boolean() || v.is_number() {
             info["Creator"][key] = v.clone();
         }

@@ -3048,6 +3048,52 @@ fn bundle_membership_pages_and_search_check_all_identity_fields() {
 }
 
 #[test]
+fn partial_bundle_members_and_recommendations_respect_inline_masks() {
+    let data = json!({
+        "items":{
+            "1":{"Id":1,"Name":"Original","AssetType":"DynamicHead","SupportsHeadShapes":true},
+            "2":{"Id":2,"Name":"Hat","Creator":{"creatorTargetId":31,"creatorType":"Group","name":"Team"},
+                 "Product":{"productId":42,"priceInRobux":0,"isForSale":false}},
+            "3":{"Id":3,"Name":"Masked","price":null,"creatorName":null,
+                 "product":{"priceInRobux":4},"creator":{"name":"Hidden"}}
+        },
+        "bundles":{"9":{"Id":9,"Items":[
+            {"Id":1,"Name":"Custom"},{"Id":1,"assetTypeId":8},
+            {"Id":1,"name":null,"supportsHeadShapes":false},
+            {"Id":1,"assetType":null},{"Id":1,"Type":"UserOutfit"}
+        ],"Price":null,"product":{"priceInRobux":10,"productId":43},
+        "creator":{"creatorType":"User","creatorTargetId":7}}},
+        "bundlesByAsset":{"1":[9]},
+        "recommendedAssets":{"Hat":{"0":[2,3]}}
+    });
+    for provider in [false, true] {
+        let mut initial = snapshot();
+        initial["client_api"] = if provider { json!({}) } else { data.clone() };
+        let mut vm = Runtime::new(initial, 32).unwrap();
+        if provider {
+            vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
+        }
+        run(&mut vm, r#"
+            local a=game:GetService("AvatarEditorService")
+            local b=a:GetBundlesByAssetIdAsync(1):GetCurrentPage()[1]
+            local m=b.BundledItems
+            assert(m[1].Name=="Custom" and m[1].AssetType=="DynamicHead" and m[1].SupportsHeadShapes)
+            assert(m[2].Name=="Original" and m[2].AssetType=="Hat" and m[2].SupportsHeadShapes==nil)
+            assert(m[3].Name==nil and m[3].AssetType=="DynamicHead" and m[3].SupportsHeadShapes==false)
+            assert(m[4].Name=="Original" and m[4].AssetType==nil)
+            assert(m[5].Name==nil and m[5].AssetType==nil)
+            assert(b.Price==nil and b.ProductId==43 and b.CreatorType=="User" and b.CreatorTargetId==7)
+            local r=a:GetRecommendedAssets(Enum.AvatarAssetType.Hat)
+            assert(r[1].Creator.CreatorId==31 and r[1].Creator.CreatorType=="Group" and r[1].Creator.Name=="Team")
+            assert(r[1].Item.Price==0 and r[1].Product.IsFree and r[1].Product.Id==42 and r[1].Product.IsForSale==false)
+            assert(r[2].Item.Price==nil and r[2].Product.IsFree==nil and r[2].Creator.Name==nil)
+            local p=game:GetService("MarketplaceService"):GetProductInfo(2)
+            assert(p.Creator.CreatorTargetId==31 and p.ProductId==42 and p.PriceInRobux==0 and p.IsForSale==false)
+        "#);
+    }
+}
+
+#[test]
 fn bundle_details_and_pages_resolve_public_host_members_by_kind() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     vm.patch_client_data(json!({"items":null})).unwrap();
