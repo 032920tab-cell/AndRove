@@ -571,6 +571,7 @@ fn auxiliary_facial_and_binary_rig_data_survive_retrieval_and_registration() {
         .push(json!({"path":["Head"],"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}));
     clip["keyframes"][0]["number_poses"] = json!([{"path":["Head","FaceControls","Smile"],"value":0.75,"weight":0.5,"easing_style":2,"easing_direction":1}]);
     clip["rig_data"] = json!([{"name":"RigBytes","fields":{"name":{"bytes_hex":"00ff7f"},"transform":{"bytes_hex":"010002"}},"interpreted":false}]);
+    clip["rig_data"][0]["fields"]["Generic"] = json!({"bytes_hex":"8000fd"});
     start(
         &lua,
         &scheduler,
@@ -587,6 +588,7 @@ fn auxiliary_facial_and_binary_rig_data_survive_retrieval_and_registration() {
         assert(n:IsA("NumberPose") and n.Value==0.75 and n.Weight==0.5)
         n.Value=0.25
         local copy=p:GetAnimationClipAsync(p:RegisterActiveAnimationClip(s))
+        assert(gethiddenproperty(copy.RigBytes,"Generic")==string.char(128,0,253))
         assert(gethiddenproperty(copy.RigBytes,"name")==gethiddenproperty(b,"name"))
         assert(copy:GetKeyframes()[1].Head.FaceControls.Smile.Value==0.25)
         completed=true

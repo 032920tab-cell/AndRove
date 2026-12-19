@@ -270,10 +270,7 @@ fn rig_properties(rig: &Json) -> mlua::Result<serde_json::Map<String, Json>> {
         .ok_or_else(|| err("invalid animation rig data"))?;
     let mut result = serde_json::Map::new();
     for (key, value) in fields {
-        if !matches!(
-            key.as_str(),
-            "label" | "name" | "parent" | "preTransform" | "postTransform" | "transform"
-        ) {
+        if !animation_codec::RIG_FIELDS.contains(&key.as_str()) {
             return Err(err("unsupported animation rig field"));
         }
         let hex = value["bytes_hex"]

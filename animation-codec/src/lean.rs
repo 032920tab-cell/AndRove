@@ -15,7 +15,7 @@ use rbx_dom_weak::types::{CFrame, Matrix3, Variant, VariantType, Vector3};
 use std::collections::HashMap;
 
 /// Canonical property names the codec reads. Others are checked and skipped.
-const NEEDED: [&str; 18] = [
+const NEEDED: [&str; 19] = [
     "CFrame",
     "Weight",
     "MaskWeight",
@@ -26,6 +26,7 @@ const NEEDED: [&str; 18] = [
     "Priority",
     "AuthoredHipHeight",
     "Value",
+    "Generic",
     "label",
     "name",
     "parent",

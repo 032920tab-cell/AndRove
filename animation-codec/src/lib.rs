@@ -75,19 +75,17 @@ fn enumeration<Id>(node: &Node<Id>, key: &str) -> Result<Value, &'static str> {
     }
 }
 
+/// Opaque binary fields shared by the asset decoder and editable previews.
+pub const RIG_FIELDS: [&str; 7] = [
+    "Generic", "label", "name", "parent", "preTransform", "postTransform", "transform",
+];
+
 fn rig_data<Id>(node: &Node<Id>) -> Result<Value, &'static str> {
     if !node.children.is_empty() {
         return Err("unsupported_rig_data_children");
     }
     let mut fields = serde_json::Map::new();
-    for key in [
-        "label",
-        "name",
-        "parent",
-        "preTransform",
-        "postTransform",
-        "transform",
-    ] {
+    for key in RIG_FIELDS {
         let value = node.props.get(key);
         if !matches!(value, PropRef::Missing) {
             let bytes: &[u8] = match value {
@@ -960,6 +958,7 @@ mod tests {
             .with_child(InstanceBuilder::new("Keyframe").with_property("Time", 0.0f32))
             .with_child(
                 InstanceBuilder::new("AnimationRigData")
+                    .with_property("Generic", BinaryString::from(vec![128, 0, 253]))
                     .with_property("label", BinaryString::from(vec![0, 255, 1])),
             );
         let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(clip));
@@ -980,6 +979,7 @@ mod tests {
         );
         assert_eq!(out["keyframes"][1]["markers"][0]["value"], "left");
         assert_eq!(out["rig_data"][0]["fields"]["label"]["bytes_hex"], "00ff01");
+        assert_eq!(out["rig_data"][0]["fields"]["Generic"]["bytes_hex"], "8000fd");
         assert_eq!(out["rig_data"][0]["interpreted"], false);
     }
 

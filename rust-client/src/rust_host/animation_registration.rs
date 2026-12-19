@@ -34,14 +34,7 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     for key in &world::children(ctx, id) {
         if world::is_a(ctx, key, "AnimationRigData") {
             let mut fields = serde_json::Map::new();
-            for field in [
-                "label",
-                "name",
-                "parent",
-                "preTransform",
-                "postTransform",
-                "transform",
-            ] {
+            for field in animation_codec::RIG_FIELDS {
                 if let Ok(value) = world::get_property(ctx, key, field) {
                     if value.is_null() {
                         continue;
