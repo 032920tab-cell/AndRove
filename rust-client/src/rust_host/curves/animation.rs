@@ -7,6 +7,8 @@ struct PreviewNode {
     class: String,
     name: String,
     properties: serde_json::Map<String, Json>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attributes: Option<Box<serde_json::Map<String, Json>>>,
     keys: Option<Arc<Data>>,
 }
 
@@ -33,6 +35,7 @@ impl CurvePreview {
             parent: None,
             class: "CurveAnimation".into(),
             name: clip["name"].as_str()?.to_owned(),
+            attributes: None,
             properties: serde_json::Map::from_iter([
                 ("Loop".into(), clip["looped"].clone()),
                 (
@@ -143,6 +146,7 @@ impl CurvePreview {
                 class: class.into(),
                 name: name.into(),
                 properties,
+                attributes: None,
                 keys,
             });
         }
@@ -174,7 +178,21 @@ impl CurvePreview {
             {
                 continue;
             }
-            let name = ctx.borrow().nodes.get(&id).unwrap().name.clone();
+            let (name, attributes) = {
+                let w = ctx.borrow();
+                let node = w.nodes.get(&id).ok_or_else(|| err("missing curve node"))?;
+                let attrs =
+                    (!node.attributes.is_empty()).then(|| Box::new(node.attributes.to_map()));
+                (node.name.clone(), attrs)
+            };
+            if let Some(attrs) = &attributes {
+                let size =
+                    crate::json_bounds::serialized_len(attrs).map_err(mlua::Error::external)?;
+                if size > 64 * 1024 {
+                    return Err(err("curve attributes exceed node limit"));
+                }
+                bytes += size + attrs.len() * std::mem::size_of::<(String, Json)>();
+            }
             let mut properties = serde_json::Map::new();
             let fields: &[&str] = match kind.as_str() {
                 "CurveAnimation" => &["Priority", "Loop"],
@@ -202,6 +220,7 @@ impl CurvePreview {
                 class: kind,
                 name,
                 properties,
+                attributes,
                 keys,
             });
             pending.extend(
@@ -247,7 +266,7 @@ impl CurvePreview {
             &node.class,
             parent,
             Some((&node.name, node.properties.clone())),
-            None,
+            node.attributes.as_deref(),
         )?;
         let id = world::instance_id(&value).ok_or_else(|| err("invalid curve preview node"))?;
         ids.push(id.clone());
@@ -263,15 +282,17 @@ impl CurvePreview {
             )?;
             if actor {
                 let state = w.curve_state.record(&id);
-                if crate::json_bounds::encoded_len(&state) > 64 * 1024 {
-                    return Err(err("curve exceeds actor preview limit"));
-                }
                 let row = w
                     .effects
                     .get_mut("mutations")
                     .and_then(Json::as_array_mut)
                     .and_then(|rows| rows.iter_mut().rev().find(|r| r["node"]["id"] == id))
                     .ok_or_else(|| err("missing curve preview creation"))?;
+                if crate::json_bounds::encoded_len(&state) + crate::json_bounds::encoded_len(row)
+                    > 70 * 1024
+                {
+                    return Err(err("curve exceeds actor preview limit"));
+                }
                 row["node"]["curve_state"] = state;
             }
         }

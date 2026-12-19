@@ -437,6 +437,41 @@ fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
 }
 
 #[test]
+fn curve_preview_attributes_are_snapshotted_and_isolated() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local folder=Instance.new("Folder",clip)
+        folder.Name="Arm"
+        local pos=Instance.new("Vector3Curve",folder)
+        pos.Name="Position"
+        local x=pos:X()
+        x:InsertKey(FloatCurveKey.new(1,2))
+        local bare=provider:RegisterAnimationClip(clip)
+        clip:SetAttribute("Take",3)
+        folder:SetAttribute("Offset",Vector3.new(1,2,3))
+        pos:SetAttribute("Locked",false)
+        x:SetAttribute("Unit","stud")
+        local id=provider:RegisterAnimationClip(clip)
+        assert(id~=bare,"metadata missing from clip identity")
+        clip:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        assert(copy:GetAttribute("Take")==3)
+        assert(copy.Arm:GetAttribute("Offset")==Vector3.new(1,2,3))
+        assert(copy.Arm.Position:GetAttribute("Locked")==false)
+        assert(copy.Arm.Position:X():GetAttribute("Unit")=="stud")
+        assert(provider:RegisterAnimationClip(copy)==id)
+        copy.Arm.Position:X():SetAttribute("Unit","changed")
+        assert(provider:GetAnimationClipAsync(id).Arm.Position:X():GetAttribute("Unit")=="stud")
+        assert(provider:GetAnimationClipAsync(bare):GetAttribute("Take")==nil)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn local_curve_registration_snapshots_motion_and_markers() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"
