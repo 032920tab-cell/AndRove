@@ -517,7 +517,8 @@ impl Rewind {
         Predicted {
             consumed_jump: self.consumed_jump,
             motion_state: simulator.motion.state,
-            real_support: simulator.motion.floor.is_some_and(|f| f.collider != u32::MAX),
+            real_support: simulator.motion.floor.is_some_and(|f| f.collider != u32::MAX
+                || simulator.replay_support.is_some_and(|s| s.collider == u32::MAX && s.motion.is_some())),
             grip: simulator.motion.grip,
             sliding: simulator.motion.sliding,
             step, body: simulator.state, rotation: simulator.rotation,
@@ -994,22 +995,32 @@ impl Rewind {
         self.observe_block(server_step, &pose, grounded, simulator.walk_speed);
         self.last_server = Some((server_step, pose.center, pose.velocity[1]));
         let mut pose = pose;
+        // A removed deck may have supported several steps after the
+        // correction. Limit its substitute to the recorded level run.
+        let mut deck_end = None;
+        if grounded && !confirmed_teleport && error <= SMOOTH_LIMIT
+            && self.history[index].real_support
+            && (pose.center[1] - self.history[index].body.center[1]).abs() < FLOOR_SNAP
+        {
+            let height = self.history[index].body.center[1];
+            let end = self.history.iter().enumerate().skip(index + 1).find(|(_,p)|
+                !p.real_support || !p.body.grounded || (p.body.center[1]-height).abs() > 1e-5);
+            if let Some((i, next)) = end {
+                if !next.body.grounded && next.motion_state == crate::humanoid_motion::FREEFALL
+                    && !Self::has_support(simulator, pose.center, pose.center[1]-simulator.state.half_size[1])
+                {
+                    deck_end = Some(i);
+                }
+            }
+        }
         match self.floor {
-            // Settling on the floor: put it on the floor's top.
-            Some((top, _)) if settled => pose.center[1] = top + simulator.state.half_size[1],
-            // A delayed ground pose can describe the last supported step
-            // before a platform disappeared. It confirms that step, not a
-            // substitute floor for the subsequent fall. Leave fresh poses,
-            // unmapped floors, jumps and teleports on the normal path.
-            _ if grounded && !confirmed_teleport && error <= SMOOTH_LIMIT
-                && self.history[index].real_support
-                && self.history.get(index + 1).is_some_and(|next|
-                    !next.body.grounded && next.motion_state == crate::humanoid_motion::FREEFALL)
-                && (pose.center[1] - self.history[index].body.center[1]).abs() < FLOOR_SNAP => {
+            _ if deck_end.is_some() => {
                 self.floor = None;
                 self.mapped_floor = false;
                 self.fallback_scene = Default::default();
             }
+            // Settling on the floor: put it on the floor's top.
+            Some((top, _)) if settled => pose.center[1] = top + simulator.state.half_size[1],
             _ if grounded => {
                 self.remember_floor(simulator, &pose);
             }
@@ -1075,6 +1086,8 @@ impl Rewind {
         // would feed the label error back into every later comparison.
         let step_at = server_step;
         let at_step = at_step.clone();
+        let deck = deck_end.map(|end| self.history.range(index+1..end)
+            .map(|p| p.exit_base).collect::<Vec<_>>()).unwrap_or_default();
         self.adopt(simulator, &pose, grounded, at_step.rotation);
         let live_rate = simulator.motor_rate;
         let live_elapsed = simulator.motor_elapsed;
@@ -1193,6 +1206,16 @@ impl Rewind {
                 support = changes.pop_front().unwrap().1;
             }
             simulator.replay_support = support;
+            let deck_velocity = deck.get(step.wrapping_sub(step_at).wrapping_sub(1) as usize);
+            if let Some(&[x,z]) = deck_velocity {
+                self.floor = Some((pose.center[1]-simulator.state.half_size[1], [pose.center[0],pose.center[2]]));
+                simulator.replay_support = Some(super::SupportSample {
+                    collider: u32::MAX,
+                    motion: Some(super::SurfaceMotion {
+                        linear: [f64::from(x),0.,f64::from(z)], spin:[0.;3], center:[0.;3],
+                    }),
+                });
+            }
             if transfers.front().is_some_and(|row| row.0 == step) {
                 simulator.replay_transfer = transfers.pop_front().map(|row| row.1);
             }
@@ -1211,6 +1234,7 @@ impl Rewind {
                     .and_then(|row| row.1.clone()));
             }
             let result = self.simulate(simulator, step, transition);
+            if deck_velocity.is_some() { self.floor = None; }
             simulator.replay_pool = None;
             simulator.replay_water = None;
             simulator.replay_support = None;

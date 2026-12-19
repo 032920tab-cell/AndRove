@@ -8658,6 +8658,37 @@ mod tests {
     }
 
     #[test]
+    fn earlier_ground_correction_replays_belt_until_removal_not_beyond() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let belt = |speed| Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[speed,0.,0.], spin:[0.;3], center:[0.;3],
+        })]));
+        sim.floor_motion = belt(12.);
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+        let mut pose = server_pose(102,sim.state.center,0.);
+        pose.center[2] += 1.;
+        pose.velocity = sim.state.velocity;
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        sim.floor_motion = belt(6.);
+        rewind.advance(&mut sim,106,None,0.,|_,_|{}).unwrap();
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,110,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        assert!(!expected.grounded);
+        rewind.advance(&mut sim,110,Some(pose),0.,|_,_|{}).unwrap();
+        assert!(!sim.state.grounded, "{:?}",sim.state);
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert_eq!(sim.state.center[..2],expected.center[..2]);
+        assert_eq!(sim.state.center[2],1.);
+    }
+
+    #[test]
     fn delayed_ground_correction_does_not_recreate_removed_belt() {
         use prediction_rewind::Rewind;
         let mut body = snapshot();
