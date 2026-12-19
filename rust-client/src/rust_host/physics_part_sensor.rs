@@ -104,7 +104,7 @@ fn floor_offsets(ctx: &world::WorldRef, part: &str, rot: [f64; 9], size: Point)
     (bottom, offsets)
 }
 
-// Only after the center and corner probes miss. These points lie inside
+// Only when a closer support is still possible. These points lie inside
 // the existing search envelope, even for a quarter-turned block.
 fn edge_midpoints(shape: u8, rot: [f64;9], size: Point) -> impl Iterator<Item=Point> {
     let mut axes = [[0.;3];2];
@@ -327,19 +327,22 @@ pub(super) fn probe_at(
         single = load_mesh(ctx, part).and_then(|m| project_mesh(&m, rot));
         single.as_ref()
     } else { None };
-    if mesh.is_none_or(|m| m.center) {
-        if let Some(hit) = cast(p, down, false)? {
-            return Ok(Some(hit));
-        }
-    }
+    let mut best = if mesh.is_none_or(|m| m.center) { cast(p, down, false)? } else { None };
     let Some(size) = read_part_size(ctx, &part) else {
-        return Ok(None);
+        return Ok(best);
     };
-    let mut best: Option<Hit> = None;
+    // A longer search must not hide a nearer ledge. Stop as soon as
+    // the foot touches a floor: any higher corner hit is a side wall.
+    let touching = |bottom: f64, best: &Option<Hit>| best.as_ref()
+        .is_some_and(|b| b.0.distance <= bottom + 1e-7 * bottom.max(1.));
     let mut check = |bottom: f64, offset: Point, best: &mut Option<Hit>| -> mlua::Result<()> {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
-            if hit.0.distance + 1e-7 * bottom.max(1.) >= bottom
-                && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
+            let eps = 1e-7 * bottom.max(1.);
+            if hit.0.distance + eps >= bottom
+                && best.as_ref().is_none_or(|b| hit.0.distance + eps < b.0.distance
+                    // Keep the center contact on a continuous incline.
+                    && !(hit.0.id == b.0.id && dot3(hit.0.normal,b.0.normal) > 1.-1e-7
+                        && dot3(sub3(hit.1,b.1),b.0.normal).abs() <= eps))
             {
                 *best = Some(hit);
             }
@@ -347,14 +350,21 @@ pub(super) fn probe_at(
         Ok(())
     };
     if let Some(mesh) = mesh {
-        for &offset in &mesh.points[..mesh.count] { check(mesh.bottom, offset, &mut best)?; }
+        for &offset in &mesh.points[..mesh.count] {
+            if touching(mesh.bottom,&best) { break; }
+            check(mesh.bottom, offset, &mut best)?;
+        }
     } else {
         let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
-        for offset in offsets { check(bottom, offset, &mut best)?; }
-        if best.is_none() {
+        for offset in offsets {
+            if touching(bottom,&best) { return Ok(best); }
+            check(bottom, offset, &mut best)?;
+        }
+        if !touching(bottom,&best) {
             let shape = geometry::simulation_shape(&ctx.borrow(), part);
             for offset in edge_midpoints(shape,rot,size) {
                 check(bottom, offset, &mut best)?;
+                if touching(bottom,&best) { break; }
             }
         }
     }
@@ -1054,6 +1064,39 @@ mod checks {
             root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(.6,0,0)
             edge.Position = v(1.8,17.5,1.8)
             assert(s.SensedPart == edge, "horizontal cylinder lost cap edge")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn closer_foot_support_wins_over_lower_center_floor() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v=Vector3.new
+            local foot=Instance.new("Part",workspace)
+            foot.Anchored=true
+            foot.Size=v(4,2,4)
+            foot.Position=v(0,5,0)
+            local sensor=Instance.new("ControllerPartSensor",foot)
+            sensor.SearchDistance=6
+            local function tile(x,y,z)
+                local p=Instance.new("Part",workspace)
+                p.Anchored=true
+                p.Size=v(.25,1,.25)
+                p.Position=v(x,y-.5,z)
+                p.Material=Enum.Material.Slate
+                return p
+            end
+            local corner=tile(1.8,2,1.8)
+            assert(sensor.SensedPart==corner,"corner above center")
+            local edge=tile(1.8,4,0)
+            assert(sensor.SensedPart==edge,"edge above corner")
+            assert(sensor.HitFrame.Position.Y==4 and sensor.SensedMaterial==Enum.Material.Slate)
+            edge.CanCollide=false
+            assert(sensor.SensedPart==corner)
+            corner.Position=v(1.8,-.5,1.8)
+            assert(sensor.SensedPart==workspace.Baseplate and sensor.HitFrame.Position==Vector3.zero)
+            corner.Position=v(1.8,4,1.8)
+            assert(sensor.SensedPart==workspace.Baseplate,"side wall")
         "#).exec().unwrap();
     }
 
