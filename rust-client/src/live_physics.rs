@@ -1044,10 +1044,14 @@ impl LivePhysicsSimulator {
                 } else if self.state.grounded || contact == JumpContact::Launch {
                     // Uphill motion can give positive vertical speed on the ground.
                     let foot = self.state.center[1] - self.state.half_size[1];
+                    let params = self.motion_params();
                     let support = self.motion.takeoff_support(&self.surfaces, &self.dimensions(),
-                        &self.motion_params(), &mut self.scratch);
+                        &params, &mut self.scratch);
+                    let jump_floor = floor.filter(|(top, _)| {
+                        params.gravity > 0. || foot - top <= humanoid_motion::LAND_TOLERANCE
+                    });
                     if contact == JumpContact::Launch || support.is_some()
-                        || prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
+                        || prediction_rewind::Rewind::matches_floor(jump_floor, self.state.center, foot)
                     {
                         let [x, y, z] = self.takeoff_velocity(support);
                         self.launch_drift = [x, z];
@@ -7791,6 +7795,34 @@ mod tests {
         let mut falling = LivePhysicsSimulator::from_received(snapshot()).unwrap();
         falling.step_once([0.; 3], None, None).unwrap();
         assert_eq!(falling.apply_jump(50.), Ok(false));
+    }
+
+    #[test]
+    fn weightless_jump_requires_contact_after_support_moves() {
+        for balanced in [false, true] {
+            let mut body = snapshot();
+            body.body.center[1] = 0.5;
+            body.body.grounded = true;
+            if !balanced { body.gravity = 0.; }
+            let mut sim = LivePhysicsSimulator::from_received(body.clone()).unwrap();
+            if balanced { sim.vertical_accel = sim.gravity; }
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert!(sim.motion.floor.is_some());
+            assert!(sim.clone().apply_jump(50.).unwrap());
+            for hint in [false, true] {
+                let mut moved = sim.clone();
+                body.surfaces.clear();
+                if !hint {
+                    body.surfaces.push(Aabb::new([-10., -1., -10.], [10., -0.1, 10.]).unwrap());
+                }
+                moved.set_surfaces(LivePhysicsSimulator::from_received(body.clone()).unwrap().surfaces);
+                let floor = hint.then_some((-0.1, [0.; 2]));
+                assert!(!moved.clone().apply_jump(50.).unwrap());
+                assert!(!moved.step_once([0.; 3], Some(50.), floor).unwrap());
+                assert!(!moved.state.grounded);
+                assert_eq!(moved.state.velocity[1], 0.);
+            }
+        }
     }
 
     #[test]

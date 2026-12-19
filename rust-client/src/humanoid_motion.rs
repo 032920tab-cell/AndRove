@@ -485,7 +485,10 @@ impl Motion {
     }
 
     pub(crate) fn takeoff_support(&self, world: &CollisionWorld, dims: &Dimensions, params: &Params, scratch: &mut Vec<u32>) -> Option<Floor> {
-        let gap = if self.grounded { GROUND_SNAP }
+        // Neither downhill following nor spawn settling can close a gap
+        // without downward acceleration.
+        let gap = if params.gravity <= 0. { LAND_TOLERANCE }
+            else if self.grounded { GROUND_SNAP }
             else if self.settling { 2.5 } else { LAND_TOLERANCE };
         if !self.grounded && self.velocity[1] > 0.0 { return None; }
         probe_floor(world, self.position, dims, params, dims.leg + gap, scratch)
