@@ -8851,18 +8851,18 @@ fn avatar_editor_service_method(
     }
 }
 
-fn load_workspace_collision_groups(ctx: &WorldRef) -> Option<Rc<super::geometry::GroupTable>> {
+fn load_workspace_collision_groups(ctx: &WorldRef) -> mlua::Result<Option<Rc<super::geometry::GroupTable>>> {
     let world = ctx.borrow();
-    let ws_id = world.services.get("Workspace").cloned()
-        .or_else(|| world.nodes.first_live_id_of_class("Workspace"))?;
-    super::geometry::query_groups(&world, &ws_id).ok()
+    let Some(ws_id) = world.services.get("Workspace").cloned()
+        .or_else(|| world.nodes.first_live_id_of_class("Workspace")) else { return Ok(None) };
+    super::geometry::query_groups(&world, &ws_id).map(Some)
 }
 
 /// Workspace's collision groups in the binary form a place file stores
 /// (`CollisionGroupData`): version 1, a count, then per group its id, mask width 4, the
 /// mask (little-endian) and its length-prefixed name. Only Default when none are known.
-pub(super) fn collision_group_data(ctx: &WorldRef) -> Vec<u8> {
-    match load_workspace_collision_groups(ctx) {
+pub(super) fn collision_group_data(ctx: &WorldRef) -> mlua::Result<Vec<u8>> {
+    match load_workspace_collision_groups(ctx)? {
         Some(table) => encode_group_rows(&table.rows),
         None => encode_group_rows(&PhysicsServiceState::default().rows),
     }
@@ -8870,26 +8870,29 @@ pub(super) fn collision_group_data(ctx: &WorldRef) -> Vec<u8> {
 
 pub(super) fn model_collision_group_data(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<u8>> {
     let table = super::geometry::stored_model_groups(&ctx.borrow(), id)?;
-    if table.rows.iter().any(|row| row.name.len() > u8::MAX as usize)
-        || 2 + table.rows.iter().map(|row| 7 + row.name.len()).sum::<usize>() > 4096
-    {
-        return Err(mlua::Error::RuntimeError("model collision groups exceed binary format limits".into()));
-    }
-    Ok(encode_group_rows(&table.rows))
+    encode_group_rows(&table.rows)
 }
 
-fn encode_group_rows(rows: &[PhysicsCollisionGroupRow]) -> Vec<u8> {
-    let mut out = vec![1, rows.len() as u8];
+fn encode_group_rows(rows: &[PhysicsCollisionGroupRow]) -> mlua::Result<Vec<u8>> {
+    let mut size = 2;
+    for row in rows {
+        if row.name.len() > u8::MAX as usize || size + 7 + row.name.len() > 4096 {
+            return Err(mlua::Error::RuntimeError("collision groups exceed binary format limits".into()));
+        }
+        size += 7 + row.name.len();
+    }
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&[1, rows.len() as u8]);
     for row in rows {
         out.extend_from_slice(&[row.id, 4]);
         out.extend_from_slice(&row.mask.to_le_bytes());
         out.push(row.name.len() as u8);
         out.extend_from_slice(row.name.as_bytes());
     }
-    out
+    Ok(out)
 }
 
-fn sync_workspace_collision_groups(ctx: &WorldRef, rows: &[PhysicsCollisionGroupRow]) {
+fn sync_workspace_collision_groups(ctx: &WorldRef, rows: &[PhysicsCollisionGroupRow]) -> mlua::Result<()> {
     let ws_info = {
         let world = ctx.borrow();
         let ws_id = world
@@ -8903,23 +8906,22 @@ fn sync_workspace_collision_groups(ctx: &WorldRef, rows: &[PhysicsCollisionGroup
             (wid, has_binary)
         })
     };
-    let Some((ws_id, binary)) = ws_info else { return };
+    let Some((ws_id, binary)) = ws_info else { return Ok(()) };
     if binary {
         use std::fmt::Write;
-        let bytes = encode_group_rows(rows);
+        let bytes = encode_group_rows(rows)?;
         let mut hex = String::with_capacity(bytes.len() * 2);
         for byte in bytes {
             write!(hex, "{byte:02x}").unwrap();
         }
-        let _ = world::set_engine_property(ctx, &ws_id, "CollisionGroupData", json!({"$bytes_hex":hex}), None);
-        return;
+        return world::set_engine_property(ctx, &ws_id, "CollisionGroupData", json!({"$bytes_hex":hex}), None);
     }
     let serialized = rows
         .iter()
         .map(|row| format!("{}^{}^{}", row.name, row.id, row.mask as i32))
         .collect::<Vec<_>>()
         .join("\\");
-    let _ = world::set_engine_property(ctx, &ws_id, "CollisionGroups", json!(serialized), None);
+    world::set_engine_property(ctx, &ws_id, "CollisionGroups", json!(serialized), None)
 }
 
 fn validate_collision_group_name(value: Option<&Value>, method: &str) -> mlua::Result<String> {
@@ -8963,7 +8965,7 @@ fn physics_service_method(
             MAX_COLLISION_GROUPS as i64,
         )]));
     }
-    if let Some(table) = load_workspace_collision_groups(ctx) {
+    if let Some(table) = load_workspace_collision_groups(ctx)? {
         with_physics_service_state(lua, ctx, |state| {
             if state.rows != table.rows {
                 state.rows.clone_from(&table.rows);
@@ -9011,7 +9013,7 @@ fn physics_service_method(
                     state.rows.sort_by_key(|r| r.id);
                     Ok(state.rows.clone())
                 })?;
-            sync_workspace_collision_groups(ctx, &snapshot_rows);
+            sync_workspace_collision_groups(ctx, &snapshot_rows)?;
         }
         "UnregisterCollisionGroup" => {
             if values.len() != 1 {
@@ -9038,7 +9040,7 @@ fn physics_service_method(
                     }
                     Ok(state.rows.clone())
                 })?;
-            sync_workspace_collision_groups(ctx, &snapshot_rows);
+            sync_workspace_collision_groups(ctx, &snapshot_rows)?;
         }
         "RenameCollisionGroup" => {
             if values.len() != 2 {
@@ -9067,7 +9069,7 @@ fn physics_service_method(
                     Ok(Some(state.rows.clone()))
                 })?;
             if let Some(rows) = snapshot_rows {
-                sync_workspace_collision_groups(ctx, &rows);
+                sync_workspace_collision_groups(ctx, &rows)?;
             }
         }
         "IsCollisionGroupRegistered" => {
@@ -9151,7 +9153,7 @@ fn physics_service_method(
                     }
                     Ok(state.rows.clone())
                 })?;
-            sync_workspace_collision_groups(ctx, &snapshot_rows);
+            sync_workspace_collision_groups(ctx, &snapshot_rows)?;
         }
         "CollisionGroupsAreCollidable" => {
             if values.len() != 2 {

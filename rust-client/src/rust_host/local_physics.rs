@@ -15231,7 +15231,7 @@ mod tests {
         let (lua, ctx, _) = setup_world(Vec::new());
         let data = json!({"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"});
         world::set_engine_property(&ctx, "ws", "CollisionGroupData", data, None).unwrap();
-        let before = crate::rust_host::services::collision_group_data(&ctx);
+        let before = crate::rust_host::services::collision_group_data(&ctx).unwrap();
         lua.load(r#"
             local phys = game:GetService("PhysicsService")
             local floor = workspace.Baseplate
@@ -15248,7 +15248,7 @@ mod tests {
         assert_eq!(expected.len(), 28);
         expected[4] = 3;
         expected[18] = 3;
-        assert_eq!(crate::rust_host::services::collision_group_data(&ctx), expected);
+        assert_eq!(crate::rust_host::services::collision_group_data(&ctx).unwrap(), expected);
     }
 
     #[test]

@@ -223,7 +223,7 @@ pub(super) fn read(
             let bytes = if class_is(ctx, id, "WorldModel") {
                 super::services::model_collision_group_data(ctx, id)?
             } else {
-                super::services::collision_group_data(ctx)
+                super::services::collision_group_data(ctx)?
             };
             Ok(Some(Value::String(lua.create_string(bytes)?)))
         }
@@ -409,6 +409,39 @@ fn set_accessories(lua: &Lua, ctx: &WorldRef, id: &str, args: mlua::MultiValue) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn workspace_group_save_checks_byte_lengths_and_preserves_boundary_rows() -> mlua::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+        let snapshot = |props: Json| json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},
+            "nodes":[{"id":"ws","class_name":"Workspace","name":"Workspace","properties":props}]});
+        let lua = Lua::new();
+        let save = |text: &str| -> mlua::Result<Vec<u8>> {
+            let input = snapshot(json!({"CollisionGroups":text}));
+            let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&input, None).unwrap()));
+            let Some(Value::String(blob)) = read(&lua, &ctx, &Value::Nil, "ws", "CollisionGroupData")?
+                else { panic!("missing saved groups") };
+            Ok(blob.as_bytes().to_vec())
+        };
+        assert!(save("Default^0^-1\\Broken").is_err());
+        assert!(save(&format!("Default^0^-1\\{}^1^-1", "é".repeat(128))).is_err());
+        // Header + Default = 16 bytes. Fifteen 262-byte rows leave 150 bytes.
+        let mut text = String::from("Default^0^-1");
+        for i in 1..=15 {
+            text.push_str(&format!("\\{i:02}{}^{i}^-1", "a".repeat(253)));
+        }
+        text.push_str(&format!("\\{}^16^-2", "z".repeat(143)));
+        let bytes = save(&text)?;
+        assert_eq!(bytes.len(), 4096);
+        let hex: String = bytes.iter().map(|v| format!("{v:02x}")).collect();
+        let saved = snapshot(json!({"CollisionGroupData":{"$bytes_hex":hex}}));
+        let loaded = world::World::from_snapshot(&saved, None).unwrap();
+        let table = super::super::geometry::query_groups(&loaded, "ws")?;
+        assert_eq!(table.rows[1].name.len(), 255);
+        assert_eq!(table.rows[16].mask, u32::MAX - 1);
+        assert!(save(&text.replace("^16^-2", "z^16^-2")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn saved_groups_round_trip_newer_text_over_old_binary() -> mlua::Result<()> {
