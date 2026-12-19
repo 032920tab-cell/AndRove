@@ -160,6 +160,7 @@ fn commit_pose(
         Vec::with_capacity(writes.iter().map(|w| w.fields.len()).sum::<usize>().min(max_rows))
     };
     let mut actor_writes = Vec::new();
+    let mut actor_revision = world.local_revision;
     let mut has_attachments = false;
     let multiple = writes.len() > 1;
     if multiple {
@@ -307,7 +308,16 @@ fn commit_pose(
                 }
             }
             if actor && command.is_none() {
-                actor_writes.push(json!({"id":write.id,"fields":write.fields,"_base_local_revision":entry.local_revision()}));
+                // Match the per-field revision allocation in the commit loop.
+                // Later worker writes may depend on any member of this batch.
+                for _ in &write.fields {
+                    actor_revision = actor_revision.wrapping_add(1).max(1);
+                }
+                actor_writes.push(json!({
+                    "id":write.id, "fields":write.fields,
+                    "_base_local_revision":entry.local_revision(),
+                    "_result_local_revision":actor_revision,
+                }));
             }
         }
     }

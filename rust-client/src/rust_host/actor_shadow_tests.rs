@@ -79,6 +79,29 @@ fn prepare_pivot_model(root_lua: &Lua, root: &WorldRef, actor: &WorldRef) {
 }
 
 #[test]
+fn actor_pose_sequence_survives_unrelated_root_revision_advances() {
+    let (lua, root, worker, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    worker.load(r#"
+        local m=workspace.Mover
+        m:PivotTo(CFrame.new(10,0,0))
+        m:PivotTo(CFrame.new(20,0,0))
+        m.A.Transparency=.5
+    "#).exec().unwrap();
+    lua.load("workspace.Part.Anchored=true").exec().unwrap();
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(report.applied, 3);
+    for vm in [&lua, &worker] {
+        vm.load(r#"
+            local m=workspace.Mover
+            assert(m:GetPivot().X==20 and m.A.Position.X==18 and m.B.Position.X==22)
+            assert(m.A.Transparency==.5 and workspace.Part.Anchored)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn actor_model_pivots_merge_as_atomic_batches_with_matching_revision_fences() {
     let (root_lua, root, actor_lua, actor) = setup_worlds();
     prepare_pivot_model(&root_lua, &root, &actor);
@@ -270,15 +293,12 @@ fn stale_actor_pivot_rejects_the_entire_batch_without_moving_other_parts() {
     let report = merge_actor_journal(&root_lua, &root, &actor, "worker", &journal).unwrap();
     assert_eq!(report.applied, 0);
     assert_eq!(report.conflicts.len(), 1);
-    root_lua
-        .load(
-            r#"
-        local m=workspace.Mover
-        assert(m.A.Position.X==99 and m.B.Position.X==2 and m:GetPivot().X==0)
-    "#,
-        )
-        .exec()
-        .unwrap();
+    for vm in [&root_lua, &actor_lua] {
+        vm.load(r#"
+            local m=workspace.Mover
+            assert(m.A.Position.X==99 and m.B.Position.X==2 and m:GetPivot().X==0)
+        "#).exec().unwrap();
+    }
 }
 
 #[test]

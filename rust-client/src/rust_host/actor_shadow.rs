@@ -388,6 +388,20 @@ pub(crate) fn merge_actor_journal_traced(
                 }
                 let cursor = mutation_rows(root_world);
                 let changes = world::apply_pose_batch(root_world, writes, cframe_only)?;
+                // Map only revisions actually committed, before callbacks can
+                // modify a target again. Never translate a rejected batch.
+                for record in list {
+                    let Some(result) = record["_result_local_revision"].as_u64() else { continue };
+                    let id = record["id"].as_str().unwrap();
+                    if let Some(actual) = root_world.borrow().nodes.local_revision(id) {
+                        if result != actual {
+                            revisions.insert((id.to_owned(), result), actual);
+                            if let Some(node) = actor_world.borrow_mut().nodes.get_mut(id) {
+                                if node.local_revision == result { node.local_revision = actual; }
+                            }
+                        }
+                    }
+                }
                 tag_new_root_mutations(root_world, cursor, actor_id)?;
                 world::pose_events(lua, root_world, changes)?;
                 report.applied += 1;
