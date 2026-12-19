@@ -165,7 +165,7 @@ local function runOne(e)
     local start=os.clock()
     e.running=r
     local control=result("TestExecutionContext",ctx)
-    local complete,ok,err,timed=false
+    local complete,ok,err,timed,cancelled=false
     local function invoke()
         ok,err=pcall(e.fn,t,control)
         complete=true
@@ -175,19 +175,22 @@ local function runOne(e)
     end
     if task and coroutine.isyieldable() and t.TimeoutSec>0 then
         local thread=task.spawn(invoke)
-        while not complete and not expired() do task.wait() end
-        if not complete then timed=true; pcall(task.cancel,thread) end
+        while not complete and coroutine.status(thread)~="dead" and not expired() do task.wait() end
+        if not complete then
+            cancelled=coroutine.status(thread)=="dead"
+            if not cancelled then timed=true; pcall(task.cancel,thread) end
+        end
     elseif task and runSync and t.TimeoutSec>0 then
-        timed=runSync(invoke,t.TimeoutSec)
+        timed,cancelled=runSync(invoke,t.TimeoutSec)
     else
         invoke()
     end
     timed=timed or expired()
     e.running=nil
     local status=Enum.TestCaseStatus
-    local uncaught=if not ok and err~=STOP and not timed then bounded(err) else ""
+    local uncaught=if not ok and err~=STOP and not timed and not cancelled then bounded(err) else ""
     local failed=(not ok and err~=STOP) or r.failed>0
-    local outcome=if timed then status.TimedOut elseif failed then status.Fail elseif r.skip then status.Skipped else status.Pass
+    local outcome=if cancelled then status.Cancelled elseif timed then status.TimedOut elseif failed then status.Fail elseif r.skip then status.Skipped else status.Pass
     local res={TestName=t.TestName,TestId=t.TestId,SuiteName=t.SuiteName,Duration=os.clock()-start,
         FailedChecks=r.failed,PassedChecks=r.passed,UncaughtError=uncaught,Status=outcome,SkipReason=r.skip or ""}
     -- Tags and failures are finalized here. Keep only these arrays, not
@@ -205,7 +208,7 @@ function M.RunTestsAsync(o,filter)
     local results={}
     local start=os.clock()
     s.running=true
-    local r={Total=0,Passed=0,Failed=0,Skipped=0,TimedOut=0}
+    local r={Total=0,Passed=0,Failed=0,Skipped=0,TimedOut=0,Cancelled=0,Unsupported=0}
     local ok,why=pcall(function()
         for _,e in entries do
             if pick(e) then
@@ -215,6 +218,8 @@ function M.RunTestsAsync(o,filter)
                 if res.Status==Enum.TestCaseStatus.Pass then r.Passed+=1
                 elseif res.Status==Enum.TestCaseStatus.Skipped then r.Skipped+=1
                 elseif res.Status==Enum.TestCaseStatus.TimedOut then r.TimedOut+=1
+                elseif res.Status==Enum.TestCaseStatus.Cancelled then r.Cancelled+=1
+                elseif res.Status==Enum.TestCaseStatus.Unsupported then r.Unsupported+=1
                 else r.Failed+=1 end
             end
         end
@@ -225,9 +230,11 @@ function M.RunTestsAsync(o,filter)
         error(why,0)
     end
     local status=Enum.TestRunStatus
-    r.Status=if r.Total==0 then status.NoTests elseif r.Failed+r.TimedOut>0 then status.Fail elseif r.Skipped==r.Total then status.Skipped else status.Pass
+    r.Status=if r.Total==0 then status.NoTests elseif r.Failed+r.TimedOut+r.Cancelled>0 then status.Fail elseif r.Skipped+r.Unsupported==r.Total then status.Skipped else status.Pass
     r.Duration=os.clock()-start
     r.Summary=string.format("%d tests: %d passed, %d failed, %d timed out, %d skipped",r.Total,r.Passed,r.Failed,r.TimedOut,r.Skipped)
+    if r.Cancelled>0 then r.Summary..=string.format(", %d cancelled",r.Cancelled) end
+    if r.Unsupported>0 then r.Summary..=string.format(", %d unsupported",r.Unsupported) end
     function r:GetTests() return table.clone(results) end
     o:Message(r.Summary)
     return result("TestRunResult",r)

@@ -1499,6 +1499,38 @@ fn test_runner_results_release_callbacks_after_registry_reset() -> Result<()> {
 }
 
 #[test]
+fn test_runner_distinguishes_cancelled_cases_and_keeps_running() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local ts = game:GetService("TestService")
+        ts:RegisterTest("cancel", function()
+            local worker = coroutine.running()
+            task.defer(function() task.cancel(worker) end)
+            task.wait(50)
+            resumed = true
+        end,{TimeoutSec=10})
+        ts:RegisterTest("after", function(t) t:Check(1,1) end)
+        task.spawn(function() run = ts:RunTestsAsync() end)
+    "#).exec()?;
+    for _ in 0..12 {
+        let report = scheduler::step(&lua, &s, Instant::now()+Duration::from_millis(25), Duration::from_millis(60));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    lua.load(r#"
+        assert(run, "cancelled worker stalled the suite")
+        assert(run.Total == 2 and run.Cancelled == 1 and run.Passed == 1)
+        assert(run.Failed == 0 and run.TimedOut == 0 and run.Unsupported == 0)
+        assert(run.Status == Enum.TestRunStatus.Fail and not resumed)
+        assert(run:GetTests()[1].Status == Enum.TestCaseStatus.Cancelled)
+        assert(run:GetTests()[1].UncaughtError == "")
+        local empty = game:GetService("TestService")
+        local none = empty:RunTestsAsync({TestName="absent"})
+        assert(none.Cancelled == 0 and none.Unsupported == 0 and none.Total == 0)
+    "#).exec()
+}
+
+#[test]
 fn test_runner_allows_yielding_and_stops_waiters() -> Result<()> {
     let (lua, _world) = setup()?;
     let s = scheduler_for(&lua)?;
