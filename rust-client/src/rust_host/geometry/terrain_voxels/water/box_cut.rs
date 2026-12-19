@@ -148,6 +148,48 @@ impl Bounds {
         }
     }
 
+    // Extrude projected triangles into closed prisms. Layers may overlap:
+    // each must be covered, and all prisms have the same winding.
+    pub(super) fn shell_overhead(self, mesh:Option<&FixedGeometry>, top:f64, shore:&PoolMesh,
+        slabs:&[Slab], ext:V)->Option<bool> {
+        let center=[self.center[0],top+CELL_SIZE*0.5,self.center[2]];
+        let ext=[ext[0],CELL_SIZE*0.5,ext[2]];
+        let mut tiles:Vec<_>=slabs.iter().copied().filter(|&(a,b,_)|
+            a[1]<top+CELL_SIZE && b[1]>top).collect();
+        merge_slabs(&mut tiles,1);
+        let combined=if tiles.is_empty() {None} else {Some(shore.corner_tiles(center,ext,&tiles)?)};
+        let pool=combined.as_ref().unwrap_or(shore);
+        let mut faces=Vec::new();
+        let mut prism=|tri:[V;3]|->Option<()> {
+            let mut lower=tri.map(|[x,_,z]|[x,-CELL_SIZE*0.5,z]);
+            let y=cross(sub3(lower[1],lower[0]),sub3(lower[2],lower[0]))[1];
+            if y==0. {return Some(());}
+            if y>0. {lower.swap(1,2);}
+            if (faces.len()+8)*pool.faces.len()>16384 {return None;}
+            let upper=lower.map(|[x,_,z]|[x,CELL_SIZE*0.5,z]);
+            faces.extend([lower,[upper[0],upper[2],upper[1]]]);
+            for i in 0..3 {
+                let j=(i+1)%3;
+                faces.extend([[lower[i],upper[i],upper[j]],[lower[i],upper[j],lower[j]]]);
+            }
+            Some(())
+        };
+        if let Some(mesh)=mesh {
+            for tri in mesh.water_faces()? {
+                prism(tri.map(|v|std::array::from_fn(|i|(0..3).map(|k|self.axes[k][i]*v[k]).sum())))?;
+            }
+        } else {
+            let points=Self {center:[0.;3],..self}.corners();
+            for (face,(normal,_)) in self.faces().iter().zip(self.planes(&points)) {
+                if normal[1]<=0. {continue;}
+                let [a,b,c,d]=face.map(|i|points[i]);
+                prism([a,b,c])?;
+                if c!=d {prism([a,c,d])?;}
+            }
+        }
+        Some(mesh_shell(center,faces.into_iter(),pool,None)?.fraction>=1.-1e-9)
+    }
+
     // The upward faces of a convex solid tile its horizontal silhouette.
     // Flatten them about the part origin to measure projected area.
     pub(super) fn overhead(self, top: f64, visit: impl FnOnce(&mut dyn FnMut(V, V, f64))) -> bool {
@@ -976,6 +1018,26 @@ fn shoreline_corners_match_box_intersections_in_both_windings() {
         }
         for tri in &mut shell.faces { tri.swap(1,2); }
         shell.winding *= -1.;
+    }
+}
+
+#[test]
+fn mixed_pool_projected_mesh_gap_needs_no_water() {
+    let body=Bounds::cell([-3.,-1.,-1.],[3.,1.,1.]);
+    let mesh=FixedGeometry::from_hulls([-2.,2.].map(|x|
+        Bounds::cell([x-1.,-1.,-1.],[x+1.,1.,1.]).corners().to_vec()).to_vec());
+    let low=[-4.,-2.,-2.];
+    let high=[-0.5,6.,2.];
+    let points=Bounds::cell(low,high).corners();
+    let mut shore=PoolMesh {low,high,winding:1.,faces:vec![],index:vec![],drained:vec![]};
+    for face in Bounds::BOX_FACES {
+        let [a,b,c,d]=face.map(|i|points[i]);
+        shore.faces.extend([[a,b,c],[a,c,d]]);
+    }
+    for x in [0.5,1.1] {
+        let slabs=[([x,-2.,-2.],[4.,6.,2.],1.)];
+        assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(x<1.));
+        assert_eq!(body.shell_overhead(None,1.,&shore,&slabs,body.half),Some(false));
     }
 }
 
