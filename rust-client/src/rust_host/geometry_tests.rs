@@ -1869,6 +1869,36 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn terrain_subdivision_budget_ignores_empty_and_unmatched_snapshot_cells() -> mlua::Result<()> {
+    let (lua, world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4096,4096,4],
+            "dimensions":[1,1,3],"occupancy":[true,false,true],"material":896
+        }}
+    })]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        local region=Region3.new(v(0,0,0),v(4,4,12))
+        t:ReplaceMaterial(region,4,m.Grass,m.Sand)
+        t:FillBlock(CFrame.new(2,2,6),v(4,4,4),m.Grass)
+        t:ReplaceMaterial(region,4,m.Grass,m.Sand)
+        local function check(mid)
+            local mats=t:ReadVoxels(region,4)
+            assert(mats[1][1][1]==m.Rock and mats[1][1][3]==m.Rock)
+            assert(mats[1][1][2]==mid)
+            local hit=workspace:Raycast(v(2,8,6),v(0,-12,0))
+            assert((hit and hit.Material or m.Air)==mid)
+        end
+        check(m.Sand)
+        t:FillBlock(CFrame.new(2,2,6),v(4,4,4),m.Air)
+        check(m.Air)
+    "#).exec()?;
+    assert!(world.borrow().nodes.get("terrain").unwrap().local_overrides.get("CollisionGeometry").is_none());
+    Ok(())
+}
+
+#[test]
 fn terrain_over_budget_edits_leave_sparse_and_received_geometry_in_sync() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",

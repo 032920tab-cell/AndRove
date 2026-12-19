@@ -350,7 +350,13 @@ impl Cuts {
                 PendingCuts::Empty => return Ok(()),
                 PendingCuts::Ordered { min, max, last } if last == max => {
                     let end = max.map(|x| x.saturating_add(1));
-                    self.check_fit(std::array::from_fn(|i| [min[i], end[i]]))?;
+                    if let Err(error) = self.check_fit(std::array::from_fn(|i| [min[i], end[i]])) {
+                        let w = ctx.borrow();
+                        if Snapshot::read(&w, id).is_some_and(|s| s.any_material(min, end, |_| true)) {
+                            return Err(error);
+                        }
+                        return Ok(());
+                    }
                     self.record_box(min, end);
                     self.update(ctx, id, MATERIAL_AIR);
                     return Ok(());
@@ -360,6 +366,14 @@ impl Cuts {
             };
             cells.sort_unstable();
             cells.dedup();
+            // A local override inside an empty snapshot cell needs no
+            // cut. Do not let its edges force unrelated subdivisions.
+            if self.undo.is_some() {
+                let w = ctx.borrow();
+                let Some(source) = Snapshot::read(&w, id) else { return Ok(()); };
+                cells.retain(|&p| source.any_material(p, p.map(|v| v.saturating_add(1)), |_| true));
+                if cells.is_empty() { return Ok(()); }
+            }
             let mut min = cells[0];
             let mut max = cells[0];
             for cell in &cells {
@@ -428,7 +442,10 @@ impl Cuts {
                 return Ok(());
             };
             if self.pending.take().is_some() {
-                self.check_fit(std::array::from_fn(|i| [min[i], max[i]]))?;
+                if let Err(error) = self.check_fit(std::array::from_fn(|i| [min[i], max[i]])) {
+                    if source.any_material(min, max, &matches) { return Err(error); }
+                    return Ok(());
+                }
             }
             let [xs, ys, zs] = self.ranges(min, max);
             if xs.is_empty() || ys.is_empty() || zs.is_empty() {
@@ -579,6 +596,27 @@ impl<'a> Snapshot<'a> {
             .and_then(|m| material_value(&m[i]).ok())
             .unwrap_or(self.common);
         i32::try_from(code).unwrap_or(256)
+    }
+
+    // Check native layers directly: resampling a four-stud cell could
+    // hide a thin layer, and solid-only probes would overlook water.
+    fn any_material(&self, min: [i32; 3], end: [i32; 3], matches: impl Fn(i32) -> bool) -> bool {
+        let g = &self.grid;
+        let [xs, ys, zs]: [_; 3] = std::array::from_fn(|i| {
+            let index = |v: i32| aligned_index((f64::from(v) * CELL_SIZE - g.origin[i]) / g.cell_size[i]);
+            index(min[i]).floor() as usize..(index(end[i]).ceil() as usize).min(g.shape[i])
+        });
+        if xs.is_empty() || ys.is_empty() || zs.is_empty() { return false; }
+        for x in xs {
+            for y in ys.clone() {
+                let row = (x * g.shape[1] + y) * g.shape[2];
+                for z in zs.clone() {
+                    let material = self.material(row + z);
+                    if material != MATERIAL_AIR && matches(material) { return true; }
+                }
+            }
+        }
+        false
     }
 
     pub(super) fn outside_class(
