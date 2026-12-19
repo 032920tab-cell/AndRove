@@ -1275,6 +1275,44 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn actor_snapshot_destruction_releases_listeners_and_allows_recreation() -> mlua::Result<()> {
+    let root = fixture();
+    let apply = |seq, action: Json| {
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,
+            "actions":[action]}), None).unwrap();
+    };
+    let create = |seq| json!({"sequence":seq,"kind":"create","node":{
+        "id":"item","name":"Item","class_name":"Folder","parent":"ws"}});
+    apply(4, create(4));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &actor)?;
+    let sync = || super::world::sync_actor_fork_with_lua(&lua, &actor, &root, &[]);
+    let connect = || super::signals::connect_native(&lua,&actor,"item","Changed","test");
+    sync()?;
+    connect()?;
+    lua.load(r#"
+        local own = Instance.new("Folder")
+        ownListener = own.Changed:Connect(function() end)
+        destroyed = 0
+        old = workspace.Item.Destroying:Connect(function() destroyed += 1 end)
+    "#).exec()?;
+    apply(5, json!({"sequence":5,"kind":"destroy","id":"item"}));
+    sync()?;
+    sync()?;
+    let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load("assert(not old.Connected and destroyed == 1 and ownListener.Connected)").exec()?;
+    assert!(connect().is_err());
+    apply(6, create(6));
+    sync()?;
+    connect()?;
+    lua.load("assert(not old.Connected and ownListener.Connected)").exec()
+}
+
+#[test]
 fn actor_audio_replacement_replays_wiring_once_with_or_without_journal() -> mlua::Result<()> {
     for replay in [true, false] {
         let root = fixture();

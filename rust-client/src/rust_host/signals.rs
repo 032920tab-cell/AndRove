@@ -716,6 +716,39 @@ pub(super) fn reopen_created<'a>(
     }
 }
 
+/// Compare only subscribed or closed keys when an Actor receives new headers.
+/// Snapshot sync may have no journal, including for native-only subscriptions.
+#[derive(Default)]
+pub(super) struct ActorLifecycle {
+    pub replaced: Vec<Arc<str>>,
+    pub removed: Vec<Arc<str>>,
+    pub reopened: Vec<Arc<str>>,
+}
+
+pub(super) fn actor_lifecycle(
+    lua: &Lua, ctx: &WorldRef, actor: &World, root: &World,
+) -> ActorLifecycle {
+    let mut changes = ActorLifecycle::default();
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return changes };
+    let state = hub.borrow();
+    let uid = world_key(ctx);
+    for (owner, id) in state.keyed_instances.keys() {
+        if *owner != uid { continue; }
+        let Some(old) = actor.nodes.live_class_name(id) else { continue };
+        match root.nodes.live_class_name(id) {
+            Some(new) if old != new => changes.replaced.push(id.clone()),
+            None => changes.removed.push(id.clone()),
+            _ => {}
+        }
+    }
+    for ((owner, id), entry) in &state.closed_instances {
+        if *owner == uid && entry.was_in_world && root.nodes.is_live(id) {
+            changes.reopened.push(id.clone());
+        }
+    }
+    changes
+}
+
 pub(super) fn is_instance_closed(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
     lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
         hub.borrow()

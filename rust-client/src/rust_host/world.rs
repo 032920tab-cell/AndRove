@@ -3282,6 +3282,7 @@ thread_local! {
 #[derive(Default)]
 struct ActorSyncState {
     root_uid: u64,
+    root_header_epoch: u64,
     root_cursor: world_nodes::SyncCursor,
     own_cursor: world_nodes::SyncCursor,
     root_order_epoch: u64,
@@ -3317,6 +3318,7 @@ impl ActorSyncState {
     /// Record where both sides stand once `fork` matches `root`.
     fn positioned(mut self, root: &World, fork: &World) -> Self {
         self.root_uid = root.uid;
+        self.root_header_epoch = root.nodes.header_epoch();
         self.root_cursor = root.nodes.sync_cursor();
         self.own_cursor = fork.nodes.sync_cursor();
         self.root_order_epoch = root.order_epoch;
@@ -3744,7 +3746,7 @@ pub fn sync_actor_fork_with_lua(
     // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
     let wiring = super::audio_wiring::before_actor_sync(lua, actor_world);
-    let mut replaced = Vec::new();
+    let lifecycle;
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
         &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
@@ -3776,17 +3778,13 @@ pub fn sync_actor_fork_with_lua(
         let mut actor = actor_world.borrow_mut();
         workspace_changed = actor.services.get("Workspace") != root.services.get("Workspace");
         sequence_changed = actor.sequence != root.sequence;
-        if sequence_changed {
-            for id in &listened {
-                if let (Some(old), Some(new)) =
-                    (actor.nodes.live_class_name(id), root.nodes.live_class_name(id))
-                {
-                    if old != new {
-                        replaced.push(id.clone());
-                    }
-                }
-            }
-        }
+        lifecycle = if actor.actor_sync.as_ref().is_some_and(|state|
+            state.root_uid == root.uid && state.root_header_epoch == root.nodes.header_epoch())
+        {
+            Default::default()
+        } else {
+            super::signals::actor_lifecycle(lua, actor_world, &actor, &root)
+        };
         if sequence_changed && actor.nodes.is_live(SNAPSHOT_ROOT)
             && (root.nodes.class_count(&["DataModel"]) > 1 || actor.nodes.class_count(&["DataModel"]) > 1)
             && world_globals::preferred_game(&actor) != world_globals::preferred_game(&root)
@@ -3841,12 +3839,10 @@ pub fn sync_actor_fork_with_lua(
         }
         actor.sync_actor_fork(&root);
     }
-    for id in replaced {
+    for id in lifecycle.replaced {
         super::signals::detach_replaced(lua, actor_world, &id)?;
     }
-    super::signals::reopen_created(lua, actor_world, journal.iter()
-        .filter(|a| a["kind"] == "create")
-        .filter_map(|a| a["node"]["id"].as_str().or_else(|| a["id"].as_str())));
+    super::signals::reopen_created(lua, actor_world, lifecycle.reopened.iter().map(AsRef::as_ref));
     let game = if loaded || workspace_changed || (sequence_changed && world_globals::root_changed(lua, actor_world)) {
         world_globals::refresh(lua, actor_world, None, true)?
     } else {
@@ -3915,6 +3911,16 @@ pub fn sync_actor_fork_with_lua(
         state_events.publish(lua, actor_world, row_index)?;
         if row["kind"] == "curve_keys" {
             super::curves::replay_events(lua, actor_world, row)?;
+        }
+    }
+    // Explicit removals already cleaned their listeners. Check the merged
+    // fork, not just root: Actor-local instances are absent from root.
+    for id in lifecycle.removed {
+        if !actor_world.borrow().nodes.is_live(&id)
+            && super::signals::has_instance_signals(lua, actor_world, &id)
+        {
+            super::signals::fire(lua, actor_world, &id, "Destroying", MultiValue::new())?;
+            cleanup_received_destruction(lua, actor_world, &id);
         }
     }
     service_moves.sort_unstable();
