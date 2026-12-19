@@ -384,6 +384,11 @@ static int cb_alert(SSL *ssl, unsigned char alert_code, void *arg) {
 }
 
 /* custom ClientHello extensions 0xff00 / 0xff02 (match 0.751 exactly) */
+/* The 8-byte device id. This is NOT cosmetic: the server validates it as a
+ * trust signal (a real registered device id spawns ~100%; unregistered random
+ * ids get their world packets rejected ~half the time — measured 19 Dec). So it
+ * cannot be randomized per-install without registering each id through Roblox's
+ * device-attestation flow. Kept as the captured real-client value. */
 static const unsigned char ext_ff00[8]  = {0x9e,0x18,0xb3,0x50,0xc7,0xdb,0x2d,0x10};
 /* Bytes [26..28] are a per-connection value that differs on every real
  * handshake (observed bf f3 18 / 3d bf 3c / 39 6b 0e across captures); it is
