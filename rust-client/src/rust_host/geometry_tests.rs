@@ -3414,6 +3414,54 @@ fn raycast_sweeps_and_part_bounds_queries_hit_sparse_terrain_and_respect_ignore_
 }
 
 #[test]
+fn region_ignore_rejects_matching_ids_from_another_world() -> mlua::Result<()> {
+    let (lua, _local) = spatial_test_world(vec![]);
+    let (_other_lua, other) = spatial_test_world(vec![]);
+    lua.globals().set("foreign", super::world::instance(&lua, &other, "ws")?)?;
+    lua.load(r#"
+        local region = Region3.new(-Vector3.one, Vector3.one)
+        for _, name in ipairs({"FindPartsInRegion3", "IsRegion3Empty"}) do
+            local ok, message = pcall(workspace[name], workspace, region, foreign)
+            assert(not ok and string.find(tostring(message), "another world"), name)
+            workspace[name](workspace, region, workspace)
+        end
+    "#).exec()
+}
+
+#[test]
+fn capped_overlap_queries_keep_the_sorted_prefix() -> mlua::Result<()> {
+    let (lua, _ctx) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local size = Vector3.one * 8
+        local region = Region3.new(-size, size)
+        local source = Instance.new("Part", workspace)
+        source.Size = size
+        for i=1,100 do
+            local p = Instance.new("Part", workspace)
+            p.CFrame = CFrame.new()
+        end
+        local params = OverlapParams.new()
+        for _, query in ipairs({
+            function() return workspace:GetPartsInPart(source, params) end,
+            function() return workspace:GetPartBoundsInBox(CFrame.new(), size, params) end,
+            function() return workspace:GetPartBoundsInRadius(Vector3.zero, 8, params) end,
+            function() return workspace:FindPartsInRegion3(region, nil,
+                params.MaxParts == 0 and math.huge or params.MaxParts) end,
+        }) do
+            params.MaxParts = 0
+            local all = query()
+            assert(#all >= 100)
+            for _, limit in ipairs({1, 3, 20, 99, 110}) do
+                params.MaxParts = limit
+                local capped = query()
+                assert(#capped == math.min(limit, #all))
+                for i, part in ipairs(capped) do assert(part == all[i]) end
+            end
+        end
+    "#).exec()
+}
+
+#[test]
 fn cached_bounds_queries_follow_moves_limits_and_deletion() -> mlua::Result<()> {
     let (lua, ctx) = spatial_test_world(vec![]);
     lua.load(r#"

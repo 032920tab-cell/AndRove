@@ -5576,6 +5576,43 @@ fn sphere_box_rot(
     dist <= radius_sq
 }
 
+// Cache order changes after swap-removals. Keep the smallest IDs, not
+// the first rows visited, and still validate every candidate.
+struct OverlapHits<'a> {
+    ids: Vec<&'a str>,
+    limit: usize,
+}
+
+impl<'a> OverlapHits<'a> {
+    fn new(limit: usize) -> Self {
+        Self { ids: Vec::new(), limit }
+    }
+
+    fn push(&mut self, id: &'a str) {
+        if self.limit == 1 && !self.ids.is_empty() {
+            self.ids[0] = self.ids[0].min(id);
+            return;
+        }
+        self.ids.push(id);
+        if self.limit > 0 && self.ids.len() / 2 >= self.limit {
+            self.trim();
+        }
+    }
+
+    fn trim(&mut self) {
+        if self.limit > 0 && self.ids.len() > self.limit {
+            self.ids.select_nth_unstable(self.limit);
+            self.ids.truncate(self.limit);
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.trim();
+        self.ids.sort_unstable();
+        self.ids.into_iter().map(str::to_owned).collect()
+    }
+}
+
 fn overlap_query(
     lua: &Lua,
     ctx: &WorldRef,
@@ -5659,7 +5696,7 @@ fn overlap_query(
             let force_fallback_for_group = cf_filter.blocks_fast_cull();
             let mut membership = std::collections::HashMap::new();
             let mut root_work = 0usize;
-            let mut matched: Vec<&str> = Vec::new();
+            let mut matched = OverlapHits::new(max_parts);
 
             RayCache::refresh(&world);
             let cache;
@@ -5834,13 +5871,7 @@ fn overlap_query(
                 }
             }
 
-            if matched.len() > 1 {
-                matched.sort_unstable();
-            }
-            if max_parts > 0 && matched.len() > max_parts {
-                matched.truncate(max_parts);
-            }
-            matched.into_iter().map(str::to_owned).collect()
+            matched.finish()
         }
     };
 
@@ -5914,8 +5945,13 @@ fn region_query(
             f.exclude = ids.into()
         }
     } else if let Some(v) = args.get(1).filter(|v| !matches!(v, Value::Nil)) {
-        let id = world::instance_id(v)
-            .ok_or_else(|| err("ignoreDescendantsInstance requires an Instance or nil"))?;
+        let id = world::instance_id_in(v, ctx).ok_or_else(|| {
+            if world::instance_id(v).is_some() {
+                err("ignored Instance belongs to another world")
+            } else {
+                err("ignoreDescendantsInstance requires an Instance or nil")
+            }
+        })?;
         if !ctx.borrow().nodes.contains_key(&id) {
             return Err(err("ignored Instance belongs to another world"));
         }
@@ -5963,7 +5999,7 @@ fn region_query(
             let force_fallback_for_group = cf_filter.blocks_fast_cull();
             let mut membership = std::collections::HashMap::new();
             let mut root_work = 0usize;
-            let mut matched: Vec<&str> = Vec::new();
+            let mut matched = OverlapHits::new(limit);
 
             RayCache::refresh(&world);
             let windowed = !force_fallback_for_group
@@ -6024,13 +6060,7 @@ fn region_query(
                     }
                 }
             }
-            if !empty && matched.len() > 1 {
-                matched.sort_unstable();
-            }
-            if !empty && limit > 0 && matched.len() > limit {
-                matched.truncate(limit);
-            }
-            matched.into_iter().map(str::to_owned).collect()
+            matched.finish()
         }
     };
 

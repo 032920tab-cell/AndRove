@@ -3504,7 +3504,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
             let force_fallback_for_group = cf.blocks_fast_cull();
             let mut membership = HashMap::new();
             let mut root_work = 0usize;
-            let mut matched: Vec<&str> = Vec::new();
+            let mut matched = OverlapHits::new(max_parts);
             RayCache::refresh(&world);
             let windowed = !force_fallback_for_group && RayCache::select_window(&world, query_aabb, true);
             let cache = world.ray_cache.borrow();
@@ -3550,13 +3550,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                     }
                 }
             }
-            if matched.len() > 1 {
-                matched.sort_unstable();
-            }
-            if max_parts > 0 && matched.len() > max_parts {
-                matched.truncate(max_parts);
-            }
-            matched.into_iter().map(str::to_owned).collect()
+            matched.finish()
         }
     };
 
