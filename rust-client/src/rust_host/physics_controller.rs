@@ -756,13 +756,11 @@ impl Drive {
                 // the chord through collision detection and keep the exit
                 // tangent for the next step, including an immediate jump.
                 let angle = rate * grounded;
-                if rotating && gap <= tolerance && traction.coefficient > 0.
-                    && len3(sub3(lateral, desired)) < 1e-8
-                {
+                if rotating && gap <= tolerance && traction.coefficient > 0. {
                     let v = plane(sub3(b.lin_vel, transport), up);
-                    // Picking up belt speed and following its curvature both
-                    // consume traction. The integrated turn costs speed times
-                    // swept angle, even if the final tangent wraps around.
+                    // A timed drive can still have grip left before it reaches
+                    // the requested speed. Only slip that exhausts the budget
+                    // prevents the support from bending the current trajectory.
                     self.follow_arc(b, up, angle, v, grip - len3(change));
                 }
                 if landing {
@@ -1602,6 +1600,41 @@ mod checks {
             assert((p.Position-belt.Position-radius).Magnitude<.004,tostring(p.Position))
             local velocity=v(12,0,0)+v(0,3,0):Cross(radius)
             assert((p.AssemblyLinearVelocity-velocity).Magnitude<.004,tostring(p.AssemblyLinearVelocity))
+        "#)
+    }
+
+    #[test]
+    fn timed_turntable_reversal_preserves_support_motion_during_steering() {
+        run(r#"
+            workspace.Gravity=0
+            local belt=workspace.Baseplate
+            belt.CustomPhysicalProperties=PhysicalProperties.new(1,1,0,1,1)
+            m.ActiveController=g
+            m.MovingDirection=Vector3.xAxis
+            g.AccelerationTime=1
+            g.DecelerationTime=.25
+            g.Friction=1
+            local h=1/240
+            for _, spin in {-6,6} do
+                belt.AssemblyAngularVelocity=v(0,spin,0)
+                for _, cap in {.12, 4} do
+                    g.StandForce=p.AssemblyMass*cap/h
+                    for _, initial in {0,-.05,9} do
+                        p.Position=v(6,3,0)
+                        p.AssemblyLinearVelocity=v(initial,0,-6*spin)
+                        workspace:StepPhysics(h)
+                        local after=initial==0 and 6*h or initial==9 and 9-24*h or 6*(h-.05/24)
+                        local tangent=v(after,0,-6*spin)
+                        local remaining=cap-math.abs(after-initial)
+                        local angle=math.sign(spin)*math.min(math.abs(spin)*h,remaining/tangent.Magnitude)
+                        local exit=CFrame.Angles(0,angle,0)*tangent
+                        local chord=(tangent*math.sin(angle)+Vector3.yAxis:Cross(tangent)*(1-math.cos(angle)))/angle
+                        assert((p.AssemblyLinearVelocity-exit).Magnitude<.0001,
+                            tostring(p.AssemblyLinearVelocity).." expected "..tostring(exit))
+                        assert((p.Position-v(6,3,0)-chord*h).Magnitude<.00001,tostring(p.Position))
+                    end
+                end
+            end
         "#)
     }
 
