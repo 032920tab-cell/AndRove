@@ -86,15 +86,40 @@ pub(in crate::rust_host) fn validate_target(row: &Json, kind: &str, id: i64) -> 
     Ok(target)
 }
 
+// A present null or conflicting spelling suppresses fallback for this field.
+pub(super) fn page_field<'a>(row: &'a Json, key: &str, alias: &str) -> Option<&'a Json> {
+    match (row.get(key), row.get(alias)) {
+        (Some(a), Some(b)) if a != b => Some(&Json::Null),
+        (a, b) => a.or(b),
+    }
+}
+
 fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
     let target = validate_target(row, kind, id)?;
+    let alias = match kind {
+        "Asset" => "assetId",
+        "Product" => "productId",
+        "GamePass" => "gamePassId",
+        "Bundle" => "bundleId",
+        "Subscription" => "subscriptionId",
+        _ => return Err(invalid()),
+    };
+    if row.get("infoType").is_some_and(|v| v != kind)
+        || [alias, "targetId"].iter().any(|key| {
+            row.get(*key).is_some_and(|v| v.as_i64() != Some(id))
+        })
+    {
+        return Err(invalid());
+    }
     let out = lua.create_table()?;
-    let name = row.get("Name").unwrap_or(&row["DisplayName"]);
+    let name = page_field(row, "Name", "name").unwrap_or(&row["DisplayName"]);
     out.raw_set("Name", name.as_str().ok_or_else(invalid)?)?;
     out.raw_set(target, id)?;
     out.raw_set("TargetId", id)?;
+    if let Some(description) = page_field(row, "Description", "description").and_then(Json::as_str) {
+        out.raw_set("Description", description)?;
+    }
     for key in [
-        "Description",
         "ProductType",
         "Created",
         "Updated",
@@ -123,8 +148,15 @@ fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table
         "PriceDiscountPercentage",
         "UniverseId",
     ] {
-        if let Some(value) = row[key]
-            .as_i64()
+        let field = match key {
+            "AssetTypeId" => page_field(row, key, "assetTypeId"),
+            "UniverseId" => page_field(row, key, "universeId"),
+            "DeveloperProductId" => page_field(row, key, "developerProductId"),
+            "IconImageAssetId" => page_field(row, key, "iconImageAssetId"),
+            "PriceInRobux" => page_field(row, key, "priceInRobux"),
+            _ => row.get(key),
+        };
+        if let Some(value) = field.and_then(Json::as_i64)
             .filter(|v| (0..=9_007_199_254_740_991).contains(v))
         {
             out.raw_set(key, value)?;
@@ -370,12 +402,14 @@ pub(super) fn lookup(
         let mut found = None;
         let mut matched = false;
         client_data::visit_list(lua, ctx, game, "gamePlaces", |row| {
-            if row["PlaceId"].as_i64() != Some(id) && row.as_i64() != Some(id) {
+            if row["PlaceId"].as_i64() != Some(id) && row["placeId"].as_i64() != Some(id)
+                && row.as_i64() != Some(id)
+            {
                 return Ok(true);
             }
             matched = true;
             if !valid_experience_row(row, kind, id, game)
-                || !row["Name"].as_str().is_some_and(|s| !s.is_empty())
+                || !page_field(row, "Name", "name").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
             {
                 return Ok(true);
             }
@@ -393,9 +427,9 @@ pub(super) fn lookup(
         let game = scoped_user::experience(ctx);
         let mut found = None;
         if client_data::visit_list(lua, ctx, game, "developerProducts", |row| {
-            if positive(row, "ProductId") == Some(id)
+            if page_field(row, "ProductId", "productId").and_then(Json::as_i64) == Some(id)
                 && valid_experience_row(row, kind, id, game)
-                && row["Name"].as_str().is_some_and(|name| !name.is_empty())
+                && page_field(row, "Name", "name").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
             {
                 found = Some(public_info(lua, row, kind, id)?);
             }

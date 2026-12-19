@@ -1,5 +1,6 @@
 //! Snapshot-backed pages. Only public scalar fields enter Luau.
 use super::*;
+use super::product_info::page_field;
 const PAGE: usize = 50;
 pub(super) struct LocalPages {
     class_name: &'static str,
@@ -214,14 +215,6 @@ impl FriendList {
             pages.rows.push(json!({"Id":uid,"Username":name,"DisplayName":display.unwrap_or(name)}));
         }
         Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(pages)?)]))
-    }
-}
-
-// A present null or conflicting spelling suppresses fallback for this field.
-fn page_field<'a>(row: &'a Json, key: &str, alias: &str) -> Option<&'a Json> {
-    match (row.get(key), row.get(alias)) {
-        (Some(a), Some(b)) if a != b => Some(&Json::Null),
-        (a, b) => a.or(b),
     }
 }
 

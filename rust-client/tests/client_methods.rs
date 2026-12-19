@@ -1404,6 +1404,39 @@ fn experience_chunks_share_universe_checks_with_product_lookup() {
 }
 
 #[test]
+fn marketplace_direct_lookup_reads_wire_experience_rows() {
+    let mut source = snapshot();
+    source["client_api"] = json!({
+        "developerProducts":{"12":[
+            {"productId":31,"name":"Coins","description":"Pack","priceInRobux":0,
+             "iconImageAssetId":7,"developerProductId":93,"secret":true},
+            {"productId":32,"Name":"Coins","name":"Different"},
+            {"productId":33,"name":"Foreign","universeId":13},
+            {"productId":34,"name":"Gift","priceInRobux":7,"PriceInRobux":9}
+        ]},
+        "gamePlaces":{"12":[
+            {"placeId":51,"name":"Lobby","description":"Welcome"},
+            {"placeId":52,"PlaceId":53,"name":"Conflict"},
+            {"placeId":54,"assetTypeId":8,"name":"Not a place"}
+        ]}
+    });
+    let mut vm = Runtime::new(source, 32).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        local kind=Enum.InfoType.Product
+        local p=m:GetProductInfo(31,kind)
+        assert(p.Name=="Coins" and p.Description=="Pack" and p.PriceInRobux==0)
+        assert(p.ProductId==31 and p.DeveloperProductId==93 and p.IconImageAssetId==7 and p.secret==nil)
+        assert(not pcall(m.GetProductInfo,m,32,kind) and not pcall(m.GetProductInfo,m,33,kind))
+        assert(m:GetProductInfoAsync(34,kind).PriceInRobux==nil)
+        local place=m:GetProductInfoAsync(51)
+        assert(place.Name=="Lobby" and place.Description=="Welcome" and place.AssetId==51)
+        assert(place.AssetTypeId==9 and place.UniverseId==12)
+        for id=52,54 do assert(not pcall(m.GetProductInfo,m,id)) end
+    "#);
+}
+
+#[test]
 fn experience_pages_fill_only_absent_fields_from_matching_metadata() {
     let mut source = snapshot();
     source["client_api"] = json!({
@@ -1435,6 +1468,10 @@ fn experience_pages_fill_only_absent_fields_from_matching_metadata() {
         assert(#rows==4 and rows[4].Name=="Visible" and rows[4].PriceInRobux==nil)
         local places=game:GetService("AssetService"):GetGamePlacesAsync():GetCurrentPage()
         assert(#places==2 and places[1].Name=="Lobby" and places[2].Name=="Park")
+        local m=game:GetService("MarketplaceService")
+        local park=m:GetProductInfoAsync(52)
+        assert(park.Name=="Park" and park.AssetTypeId==9 and park.UniverseId==12)
+        assert(not pcall(m.GetProductInfo,m,35,Enum.InfoType.Product))
     "#);
 }
 
