@@ -1533,6 +1533,84 @@ fn poly_planes(half: [f64;3], shape: i64, mut accept: impl FnMut([f64;3], f64) -
 }
 
 impl ShapeGeometry {
+    // Split at the projected outline and both edges of the foot-height
+    // band. Between consecutive roots the upper surface is either always
+    // inside the band or always outside it, even on an inclined cylinder.
+    fn curved_crossings(&self, mid: [f64;3], delta: [f64;3],
+        mut visit: impl FnMut(f64,f64) -> bool) -> bool {
+        let Self::Curved { frame, half, shape } = self else { return false };
+        let rel = [0,1,2].map(|k| mid[k]-frame.position[k]);
+        // Two endpoints, eight band roots, two side tangencies and four rim roots.
+        let mut cuts = [-0.5; 16];
+        cuts[1] = 0.5;
+        let mut count = 2;
+        let mut add = |t: f64| {
+            if t > -0.5 && t < 0.5 {
+                cuts[count] = t;
+                count += 1;
+            }
+        };
+        let circle = |p:[f64;2], v:[f64;2], r:f64, emit:&mut dyn FnMut(f64)| {
+            let speed = v[0]*v[0]+v[1]*v[1];
+            if speed == 0. { return; }
+            let cross = p[0]*v[1]-p[1]*v[0];
+            let disc = r*r*speed-cross*cross;
+            if disc < 0. { return; }
+            let center = -(p[0]*v[0]+p[1]*v[1])/speed;
+            let span = disc.sqrt()/speed;
+            emit(center-span);
+            emit(center+span);
+        };
+        if *shape == 0 {
+            let r = half[0];
+            circle([rel[0],rel[2]], [delta[0],delta[2]], r, &mut add);
+            let speed = delta.iter().map(|x| x*x).sum::<f64>();
+            if speed > 0. {
+                for edge in [-0.12,0.12] {
+                    let p = [rel[0],rel[1]+edge,rel[2]];
+                    let t = -(0..3).map(|k| p[k]*delta[k]).sum::<f64>()/speed;
+                    let d2 = (0..3).map(|k| (p[k]+t*delta[k]).powi(2)).sum::<f64>();
+                    if d2 <= r*r {
+                        let span = ((r*r-d2)/speed).sqrt();
+                        add(t-span);
+                        add(t+span);
+                    }
+                }
+            }
+        } else {
+            let p = mul_rot_t(&frame.rotation, rel);
+            let v = mul_rot_t(&frame.rotation, delta);
+            let u = [frame.rotation[3],frame.rotation[4],frame.rotation[5]];
+            let r = half[1];
+            for edge in [-0.12,0.12] {
+                circle([p[1]+edge*u[1],p[2]+edge*u[2]], [v[1],v[2]], r, &mut add);
+                if v[0] != 0. {
+                    for cap in [-half[0],half[0]] { add((cap-p[0]-edge*u[0])/v[0]); }
+                }
+            }
+            let cross = |a:[f64;3]| a[1]*u[2]-a[2]*u[1];
+            if cross(v) != 0. {
+                let limit = r*u[1].hypot(u[2]);
+                for side in [-limit,limit] { add((side-cross(p))/cross(v)); }
+            }
+            // Eliminate vertical displacement at each cap without dividing
+            // by a nearly horizontal axis. Horizontal caps were cut above.
+            if u[0] != 0. {
+                for cap in [-half[0],half[0]] {
+                    circle([1,2].map(|k| p[k]*u[0]+(cap-p[0])*u[k]),
+                        [1,2].map(|k| v[k]*u[0]-v[0]*u[k]), r*u[0].abs(), &mut add);
+                }
+            }
+        }
+        cuts[..count].sort_unstable_by(f64::total_cmp);
+        cuts[..count].windows(2).any(|pair| {
+            let t = (pair[0]+pair[1])*0.5;
+            pair[0] < pair[1] && self.vertical_span_at(mid[0]+t*delta[0],mid[2]+t*delta[2])
+                .is_some_and(|(_,top)| (top-mid[1]-t*delta[1]).abs() <= 0.12)
+                && visit(pair[0],pair[1])
+        })
+    }
+
     /// Exact vertical interval `[y_bottom, y_top]` where `(x, *, z)` lies inside this shape.
     fn vertical_span_at(&self, x: f64, z: f64) -> Option<(f64, f64)> {
         self.column::<false>(x,z).map(|(lo,hi,_)| (lo,hi))
@@ -3217,6 +3295,13 @@ impl NavWorld {
             for &idx in &self.solid_buckets[bucket] {
                 let obs = &self.solids[idx as usize];
                 if !relevant(obs.cost_mult) { continue; }
+                if matches!(obs.geom, ShapeGeometry::Curved { .. }) {
+                    let t = |v| (i as f64 + 0.5 + v) / samples as f64;
+                    if obs.geom.curved_crossings(mid, delta, |a,b| visit(obs.cost_mult,t(a),t(b))) {
+                        return true;
+                    }
+                    continue;
+                }
                 if let ShapeGeometry::Polyhedron { frame, half, shape, .. } = &obs.geom {
                     // At parameter t, the vertical displacement y from the
                     // walk to a face satisfies up*y = gap + rate*t.

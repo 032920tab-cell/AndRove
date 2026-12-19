@@ -2019,6 +2019,42 @@ fn thin_expensive_floor_affects_search_and_smoothing_without_blocking() -> mlua:
 }
 
 #[test]
+fn curved_material_crossings_track_caps_sides_and_elevation() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(60,1,20),v(0,-.5,0)
+        local function route()
+            local path=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=math.huge}
+            })
+            path:ComputeAsync(v(-20,1,0),v(20,1,0))
+            return path
+        end
+        local path=route()
+        assert(#path:GetWaypoints()==2)
+        local strip=Instance.new("Part",workspace)
+        strip.Anchored,strip.Material=true,Enum.Material.Ice
+        for _,mode in {"ball","side","cap","tilted"} do
+            strip.Shape=if mode=="ball" then Enum.PartType.Ball else Enum.PartType.Cylinder
+            strip.Size=if mode=="side" then v(40,.08,.08) else v(.08,.08,.08)
+            local rot=if mode=="side" then CFrame.Angles(0,math.pi/2,0)
+                else CFrame.Angles(0,0,if mode=="tilted" then .6 else math.pi/2)
+            local function check(x,y,z,expected)
+                strip.CFrame=CFrame.new(x,y,z)*rot
+                assert(path:CheckOcclusionAsync(1)==expected,mode.." at "..tostring(strip.Position))
+            end
+            check(.37,-1,0,-1)
+            check(.37,0,0,2)
+            if mode=="side" then assert(route().Status==Enum.PathStatus.NoPath,"crossed cylinder") end
+            check(-.37,0,0,2)
+            check(-.37,0,22,-1)
+        end
+    "#).exec()
+}
+
+#[test]
 fn thin_sloped_materials_block_walks_between_samples() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"
