@@ -502,7 +502,7 @@ fn slim_eligibility_problems(
     _: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let model = args.front().and_then(world::instance_id).ok_or_else(|| {
+    let model = args.front().and_then(|v| world::instance_id_in(v, ctx)).ok_or_else(|| {
         mlua::Error::RuntimeError("GetSlimEligibilityProblems expects a Model".into())
     })?;
     expect_class(ctx, &model, "Model", "GetSlimEligibilityProblems")?;
@@ -1552,24 +1552,19 @@ fn discovery_is_open(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::R
 
 fn discovery_report_error(
     lua: &Lua,
-    _: &WorldRef,
+    ctx: &WorldRef,
     _: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let source = args
         .front()
-        .and_then(world::instance_id)
-        .unwrap_or_default();
+        .and_then(|v| world::instance_id_in(v, ctx))
+        .ok_or_else(|| mlua::Error::RuntimeError("ReportError expects a local Instance".into()))?;
     let message = args
         .get(1)
         .and_then(|value| value.as_string())
-        .map(|value| {
-            value
-                .to_str()
-                .map(|text| text.to_owned())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+        .ok_or_else(|| mlua::Error::RuntimeError("ReportError expects a message string".into()))?
+        .to_str()?.to_owned();
     let id = format!("{source}:{message}");
     state(lua).borrow_mut().tests.insert(
         id.clone(),
@@ -3880,6 +3875,30 @@ mod tests {
             game:GetService("TestRunRequest"):ReportStarted(id)
             game:GetService("TestRunRequest"):ReportResult(id, { name = id, status = "Passed" })
             assert(#game:GetService("TestRunRequest"):GetTests() >= 1)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn model_checks_and_discovery_reject_other_world_handles() {
+        let (lua, _ctx) = setup();
+        let (_other_lua, other) = setup();
+        lua.globals().set("foreign", world::instance(&lua, &other, "model").unwrap()).unwrap();
+        lua.load(r#"
+            local info = game:GetService("ModelInfoService")
+            local discovery = game:GetService("TestDiscovery")
+            local request = game:GetService("TestRunRequest")
+            assert(#info:GetSlimEligibilityProblems(workspace.Model) > 0)
+            local modelOK = pcall(function() info:GetSlimEligibilityProblems(foreign) end)
+            local reportOK = pcall(function() discovery:ReportError(foreign,"wrong world") end)
+            assert(not modelOK and not reportOK, tostring(modelOK).."/"..tostring(reportOK))
+            assert(not pcall(function() discovery:ReportError(nil,"missing source") end))
+            assert(not pcall(function() discovery:ReportError(workspace.Model,nil) end))
+            assert(#request:GetTests() == 0)
+            local id = discovery:ReportError(workspace.Model,"local")
+            assert(type(id) == "string" and #request:GetTests() == 1)
+            discovery:ReportError(workspace.Model,{})
+            local reports = request:GetTests()
+            assert(#reports == 2 and (reports[1].error == "{}" or reports[2].error == "{}"))
         "#).exec().unwrap();
     }
 
