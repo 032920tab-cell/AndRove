@@ -434,6 +434,39 @@ fn live_touch_excludes_indirect_welds_and_rechecks_stationary_pairs() {
 }
 
 #[test]
+fn character_loss_does_not_end_unrelated_movers_or_emit_stale_limb_events() {
+    for moving in [false, true] {
+        let mut body = part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);
+        body["server_owned"] = json!(true);
+        let wall = part("wall","Wall","ws",true,[3.,1.,2.],[0.,5.,0.]);
+        let (lua,ctx,sched) = setup_with(true,vec![body,wall]);
+        if moving { note_owned_mover(&lua,&ctx,"body"); }
+        lua.load(r#"
+            limbs, movers = "", ""
+            local head, body = workspace.Tester.Head, workspace.Body
+            workspace.Wall.Touched:Connect(function(p) if p==head then limbs..="+" end end)
+            workspace.Wall.TouchEnded:Connect(function(p) if p==head then limbs..="-" end end)
+            workspace.Sensor.Touched:Connect(function(p) if p==body then movers..="+" end end)
+            workspace.Sensor.TouchEnded:Connect(function(p) if p==body then movers..="-" end end)
+        "#).exec().unwrap();
+        let check = |limbs: &str, movers: &str| {
+            step(&lua,&ctx).unwrap();
+            let result = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+            assert!(result.errors.is_empty());
+            assert_eq!(eval::<(String,String)>(&lua,"return limbs,movers"),
+                (limbs.to_owned(),if moving { movers.to_owned() } else { String::new() }));
+        };
+        check("+","+");
+        world::set_engine_property(&ctx, "lp", "Character", Json::Null, None).unwrap();
+        check("+","+");
+        lua.load("workspace.Sensor.Position=Vector3.new(100,200,0)").exec().unwrap();
+        check("+","+-");
+        world::set_engine_property(&ctx, "lp", "Character", json!({"$ref":"char"}), None).unwrap();
+        check("++","+-");
+    }
+}
+
+#[test]
 fn owned_movers_are_unique_and_scoped_to_their_world() {
     let body = part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);
     let (lua,first,_) = setup_with(false,vec![body.clone()]);

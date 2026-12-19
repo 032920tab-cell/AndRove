@@ -39,6 +39,8 @@ type ContactPairs = BTreeSet<(Arc<str>, Arc<str>)>;
 #[derive(Default)]
 struct ActiveContacts {
     world: u64,
+    character: Option<String>,
+    limbs: BTreeSet<Arc<str>>,
     pairs: ContactPairs,
     departed: Vec<(Arc<str>, Arc<str>)>,
 }
@@ -369,7 +371,7 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         return Ok(());
     }
     let world_key = ctx.borrow().uid;
-    let ActiveContacts { pairs: previous, departed, .. } = lua
+    let ActiveContacts { pairs: mut previous, mut departed, character, limbs, .. } = lua
         .remove_app_data::<ActiveContacts>()
         .filter(|active| active.world == world_key)
         .unwrap_or_default();
@@ -381,10 +383,20 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         return Ok(());
     }
     let listeners = observed.values().flatten().map(String::as_str).collect();
-    let Some(current) = sample(lua, ctx, &listeners) else { return Ok(()) };
-    let began: Vec<_> = current.difference(&previous).cloned().collect();
-    let ended: Vec<_> = previous.difference(&current).cloned().collect();
-    lua.set_app_data(ActiveContacts { world: world_key, pairs: current, departed: Vec::new() });
+    let mut current = ActiveContacts { world: world_key, ..Default::default() };
+    if sample_into(lua, ctx, &listeners, Contacts::Events(&mut current)).is_none() {
+        return Ok(());
+    }
+    // Respawn retires the old character silently, even when unrelated
+    // movers keep the sampler alive. Their own history must survive.
+    if character != current.character && !limbs.is_empty() {
+        let keep = |(a,b): &(Arc<str>, Arc<str>)| !limbs.contains(a) && !limbs.contains(b);
+        previous.retain(keep);
+        departed.retain(keep);
+    }
+    let began: Vec<_> = current.pairs.difference(&previous).cloned().collect();
+    let ended: Vec<_> = previous.difference(&current.pairs).cloned().collect();
+    lua.set_app_data(current);
     for (listener, part) in departed {
         fire_pair(lua, ctx, &listener, &part, "TouchEnded")?;
     }
@@ -400,16 +412,18 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
 // A single-endpoint query needs only the other IDs, not a second copy
 // of every pair or a slot in the frame-to-frame event history.
 enum Contacts<'a> {
-    Events(&'a mut ContactPairs),
+    Events(&'a mut ActiveContacts),
     Poll(&'a str, &'a mut Vec<String>),
 }
 
 impl Contacts<'_> {
-    fn record(&mut self, ctx: &world::WorldRef, a: &str, b: &Arc<str>) {
+    fn record(&mut self, ctx: &world::WorldRef, a: &str, b: &Arc<str>, limb_a: bool, limb_b: bool) {
         match self {
-            Self::Events(pairs) => {
+            Self::Events(active) => {
                 let Some(other) = ctx.borrow().nodes.shared_id(a) else { return };
-                pairs.insert(if a < b.as_ref() { (other,b.clone()) } else { (b.clone(),other) });
+                if limb_a { active.limbs.insert(other.clone()); }
+                if limb_b { active.limbs.insert(b.clone()); }
+                active.pairs.insert(if a < b.as_ref() { (other,b.clone()) } else { (b.clone(),other) });
             }
             Self::Poll(id,ids) => {
                 if a == *id { ids.push(b.to_string()); }
@@ -419,11 +433,12 @@ impl Contacts<'_> {
     }
 }
 
+#[cfg(test)]
 fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>)
     -> Option<ContactPairs> {
-    let mut pairs = BTreeSet::new();
-    sample_into(lua,ctx,listeners,Contacts::Events(&mut pairs))?;
-    Some(pairs)
+    let mut active = ActiveContacts::default();
+    sample_into(lua,ctx,listeners,Contacts::Events(&mut active))?;
+    Some(active.pairs)
 }
 
 fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
@@ -559,10 +574,10 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
                 if !in_workspace(ctx,listener,&workspace)
                     || local_physics::read_bool(ctx,listener,"CanTouch") == Some(false) { continue; }
                 let mesh = terrain_surface(lua,ctx,listener);
-                for (id, bounds, cached) in &mut parts {
+                for (index, (id, bounds, cached)) in parts.iter_mut().enumerate() {
                     if passive && !listeners.contains(id.as_ref()) { continue; }
                     if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached,mesh.as_deref()) {
-                        current.record(ctx,listener,id);
+                        current.record(ctx,listener,id,false,index < character_count);
                     }
                 }
                 continue;
@@ -610,11 +625,12 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
                     if !target.touches(&shape, source, part_shape) { continue; }
                     // Either order names the same contact (two listening
                     // movers find it twice); fire_pair fires both sides.
-                    current.record(ctx,listener,part);
+                    current.record(ctx,listener,part,own_limb,index < character_count);
                 }
             }
         }
     }
+    if let Contacts::Events(active) = current { active.character = character; }
     Some(())
 }
 
