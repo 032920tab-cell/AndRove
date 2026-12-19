@@ -71,6 +71,25 @@ fn integer_level(value: Value) -> mlua::Result<i32> {
     Ok(number as i32)
 }
 
+/// Resolve a `debug.getupvalues`/`setupvalue` first argument that is either a
+/// function or a numeric stack level (as real Roblox executors accept), to the
+/// target function. Mirrors the singular `debug.getupvalue`.
+fn resolve_function_or_level(lua: &Lua, target: Value) -> mlua::Result<Function> {
+    match target {
+        Value::Function(function) => Ok(function),
+        value @ (Value::Integer(_) | Value::Number(_)) => {
+            let level = integer_level(value)?;
+            if level < 0 {
+                return Err(err("stack level must be nonnegative"));
+            }
+            raw_vm_debug::stack_function(lua, level)?
+                .map(|(function, _)| function)
+                .ok_or_else(|| err("stack level out of range"))
+        }
+        _ => Err(err("expected a function or stack level")),
+    }
+}
+
 fn read_upvalue(lua: &Lua, function: Function, index: i32) -> mlua::Result<Value> {
     if index <= 0 {
         return Err(err("upvalue indices start at 1"));
@@ -242,7 +261,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?;
     mark_executor_closure(lua, &debug_get_upvalue)?;
     debug.set("getupvalue", debug_get_upvalue)?;
-    let get_upvalues = lua.create_function(|lua, function: Function| {
+    let get_upvalues = lua.create_function(|lua, target: Value| {
+        let function = resolve_function_or_level(lua, target)?;
         if function.info().what == "C" {
             return Err(err("interpreted Luau function required"));
         }
@@ -256,7 +276,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     globals.set("getupvals", get_upvalues)?;
     globals.set("getupval", get_upvalue)?;
     let setup_value =
-        lua.create_function(|lua, (function, index, value): (Function, i32, Value)| {
+        lua.create_function(|lua, (target, index, value): (Value, i32, Value)| {
+            let function = resolve_function_or_level(lua, target)?;
             if index <= 0 {
                 return Err(err("upvalue indices start at 1"));
             }
