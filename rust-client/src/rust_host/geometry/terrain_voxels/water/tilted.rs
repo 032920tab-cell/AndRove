@@ -3,6 +3,44 @@ use super::*;
 use crate::rust_host::frame_phases::local_physics::{disc_integral, disc_patch};
 type V = [f64; 3];
 
+// For full coverage, overlap is harmless: the strip and both complete
+// end ellipses must all be wet. Stretch the water along the horizontal
+// axle to turn each ellipse into a disk without tessellating its rim.
+pub(super) fn shell_overhead(body:box_cut::Bounds,center:V,pool:&PoolMesh)->Option<bool> {
+    let [x,y,z]=body.axes[0];
+    let horizontal=x.hypot(z);
+    if horizontal==0. || pool.faces.len()>512 {return None;}
+    let u=[x/horizontal,0.,z/horizontal];
+    let v=[-u[2],0.,u[0]];
+    let up=[0.,1.,0.];
+    let h=body.half[0]*horizontal;
+    let r=body.half[1];
+    let strip=box_cut::Bounds {shape:1,center,axes:[u,up,v],half:[h,CELL_SIZE*0.5,r]};
+    let middle=strip.in_shell(pool,None)?.fraction;
+    if middle<1.-1e-9 {return Some(false);}
+    let k=y.abs();
+    if k==0. {return Some(true);}
+    let mut stretched=PoolMesh {low:[f64::INFINITY;3],high:[f64::NEG_INFINITY;3],
+        faces:Vec::with_capacity(pool.faces.len()),winding:pool.winding,index:vec![],drained:vec![]};
+    for face in &pool.faces {
+        let points=face.map(|p|{
+            let d=sub3(p,center);
+            let q=[dot3(d,u)/k,d[1],dot3(d,v)];
+            for i in 0..3 {
+                stretched.low[i]=stretched.low[i].min(q[i]);
+                stretched.high[i]=stretched.high[i].max(q[i]);
+            }
+            q
+        });
+        stretched.faces.push(points);
+    }
+    for x in [-h/k,h/k] {
+        let end=integrate_shell(&stretched,[x,0.,0.],up,CELL_SIZE*0.5,r,None,4)?;
+        if end.fraction<1.-1e-9 {return Some(false);}
+    }
+    Some(true)
+}
+
 // In plan view the cylinder is an ellipse swept along the projected axis.
 // Clip the middle strip and two half-ellipses independently. The latter
 // become half-disks after undoing the axial foreshortening.
@@ -137,6 +175,10 @@ fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64, omega: Option<V>) -> Opt
 // one edge to the section polygon. Signed disk fans around the axle
 // cancel outside the pool, even for disconnected or concave sections.
 pub(super) fn shell(pool:&PoolMesh, center:V, axis:V, h:f64, r:f64, omega:Option<V>) -> Option<Immersion> {
+    integrate_shell(pool,center,axis,h,r,omega,1)
+}
+
+fn integrate_shell(pool:&PoolMesh, center:V, axis:V, h:f64, r:f64, omega:Option<V>, subdivisions:usize) -> Option<Immersion> {
     if pool.faces.len()>512 || h<=0. || r<=0. {return None;}
     let axis = scale3(axis,length3(axis).recip());
     let norm = 1./(2.*h*std::f64::consts::PI*r*r);
@@ -191,7 +233,12 @@ pub(super) fn shell(pool:&PoolMesh, center:V, axis:V, h:f64, r:f64, omega:Option
             }
         }
         knots[..count].sort_unstable_by(f64::total_cmp);
-        for pair in knots[..count].windows(2) {
+        // Stretched sensor caps need finer quadrature to distinguish full
+        // coverage at the 1e-9 threshold. Keep force integration unchanged.
+        for pair in knots[..count].windows(2).flat_map(|bounds| {
+            let at=move |i:usize| bounds[0]+(bounds[1]-bounds[0])*(i as f64/subdivisions as f64);
+            (0..subdivisions).map(move |i|[at(i),if i+1==subdivisions {bounds[1]} else {at(i+1)}])
+        }) {
             if pair[1]-pair[0]<=1e-14*h {continue;}
             let mid=(pair[0]+pair[1])*0.5;
             let half=(pair[1]-pair[0])*0.5;

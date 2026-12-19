@@ -159,6 +159,9 @@ impl Bounds {
         merge_slabs(&mut tiles,1);
         let combined=if tiles.is_empty() {None} else {Some(shore.corner_tiles(center,ext,&tiles)?)};
         let pool=combined.as_ref().unwrap_or(shore);
+        if self.shape==2 {
+            return tilted::shell_overhead(self,center,pool);
+        }
         let mut faces=Vec::new();
         let mut prism=|tri:[V;3]|->Option<()> {
             let mut lower=tri.map(|[x,_,z]|[x,-CELL_SIZE*0.5,z]);

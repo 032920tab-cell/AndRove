@@ -1445,11 +1445,13 @@ fn mixed_pool_projected_headroom_excludes_dry_corners() {
         let upright=[0.,-1.,0.,1.,0.,0.,0.,0.,1.];
         let c=std::f64::consts::FRAC_1_SQRT_2;
         let yaw=[c,0.,c,0.,1.,0.,-c,0.,c];
-        for (shape,rot) in [(0,upright),(2,upright),(1,yaw),(3,yaw),(4,yaw)] {
+        let tilt=[0.8*c,-0.6*c,-c,0.6,0.8,0.,0.8*c,-0.6*c,c];
+        for (shape,rot,half) in [(0,upright,[2.;3]),(2,upright,[2.;3]),(1,yaw,[2.;3]),
+            (3,yaw,[2.;3]),(4,yaw,[2.;3]),(2,yaw,[2.;3]),(2,tilt,[2.,1.,1.])] {
             let wet=geometry::terrain_voxels::water::combined_sample(&ctx,
-                &["bank","tank"].map(Arc::from),None,shape,[0.,12.,0.],&rot,[2.;3],None,true).unwrap();
+                &["bank","tank"].map(Arc::from),None,shape,[0.,12.,0.],&rot,half,None,true).unwrap();
             assert!(wet.fraction>=1.-1e-9,"{shape}: {}",wet.fraction);
-            assert_eq!(wet.submerged,height==10.,"{shape}: {height}");
+            assert_eq!(wet.submerged,height==10.,"{shape}: {height} {rot:?}");
         }
     }
 }

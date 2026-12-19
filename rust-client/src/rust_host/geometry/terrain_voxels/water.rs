@@ -1915,7 +1915,7 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
                 wet.submerged=shore.owned_with_slabs(&Default::default(),2,p,&upright,
                     [CELL_SIZE,diameter,diameter],None,None,&slabs)
                     .is_some_and(|column|column.fraction>=1.-1e-9);
-            } else if !wet.submerged && matches!(shape,1|3|4) {
+            } else if !wet.submerged && matches!(shape,1..=4) {
                 wet.submerged=body.shell_overhead(local.as_ref(),base[1],&shore,&slabs,ext)
                     .unwrap_or(false);
             }
