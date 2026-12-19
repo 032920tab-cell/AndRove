@@ -460,7 +460,27 @@ pub(crate) fn merge_actor_journal_traced(
             "joint_offset" | "joint_target" | "joint_flush" | "joint_rebase"
             | "joint_animation" => {
                 let cursor = mutation_rows(root_world);
+                let before = root_world.borrow().local_revision_stamp();
                 if super::movement::replay_joint_pose(lua, root_world, actor_world, row)? {
+                    // A motor may drive several limbs. Only translate revisions
+                    // for objects actually written by both solvers: a checkpoint
+                    // can produce a different set after root motion.
+                    if let Some(results) = row.get("_joint_results").and_then(Json::as_object) {
+                        let root = root_world.borrow();
+                        let mut worker = actor_world.borrow_mut();
+                        for (id, result) in results {
+                            let Some(result) = result.as_u64() else { continue };
+                            let Some(actual) = root.nodes.local_revision(id) else { continue };
+                            if actual > before && actual != result {
+                                revisions.insert((id.clone(), result), actual);
+                                if worker.nodes.local_revision(id) == Some(result) {
+                                    if let Some(node) = worker.nodes.get_mut(id) {
+                                        node.local_revision = actual;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     tag_new_root_mutations(root_world, cursor, actor_id)?;
                     report.applied += 1;
                 } else {

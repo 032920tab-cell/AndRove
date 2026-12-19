@@ -19,6 +19,35 @@ fn merge(lua: &Lua, root: &WorldRef, actor: &WorldRef) -> MergeReport {
 }
 
 #[test]
+fn actor_joint_writes_preserve_follow_up_edits_on_each_moved_limb() {
+    for edit in [
+        "workspace.A.AB.C0=CFrame.new(6,0,0)",
+        "workspace.B.Position=Vector3.new(6,0,0)",
+        "workspace.A.AB.Transform=CFrame.new(2,0,0)",
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        rig(&lua, &root, &actor);
+        worker.load(edit).exec().unwrap();
+        movement::flush_joint_poses(&worker, &actor).unwrap();
+        worker.load(r#"
+            workspace.B.Transparency=.25
+            workspace.C.Transparency=.5
+            workspace.A.AB.Name="Moved"
+        "#).exec().unwrap();
+        lua.load("workspace.Part.Anchored=true").exec().unwrap();
+        let report = merge(&lua, &root, &actor);
+        assert!(report.conflicts.is_empty(), "{edit}: {report:?}");
+        for vm in [&lua, &worker] {
+            vm.load(r#"
+                assert(workspace.B.Position.X==6)
+                assert(workspace.B.Transparency==.25 and workspace.C.Transparency==.5)
+                assert(workspace.A.Moved:IsA("Motor6D"))
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn actor_joint_offsets_and_rebases_replay_in_order() {
     let (lua, root, alua, actor) = setup_worlds();
     rig(&lua, &root, &actor);

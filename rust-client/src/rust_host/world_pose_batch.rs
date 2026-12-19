@@ -161,6 +161,9 @@ fn commit_pose(
     };
     let mut actor_writes = Vec::new();
     let mut actor_revision = world.local_revision;
+    let joint = actor && command.as_ref().and_then(|c| c["kind"].as_str())
+        .is_some_and(|kind| kind.starts_with("joint_"));
+    let mut joint_results = JsonMap::new();
     let mut has_attachments = false;
     let multiple = writes.len() > 1;
     if multiple {
@@ -307,11 +310,15 @@ fn commit_pose(
                     rows.push(Json::Object(row));
                 }
             }
-            if actor && command.is_none() {
+            if actor && (command.is_none() || joint) {
                 // Match the per-field revision allocation in the commit loop.
                 // Later worker writes may depend on any member of this batch.
                 for _ in &write.fields {
                     actor_revision = actor_revision.wrapping_add(1).max(1);
+                }
+                if joint {
+                    joint_results.insert(write.id.clone(), json!(actor_revision));
+                    continue;
                 }
                 actor_writes.push(json!({
                     "id":write.id, "fields":write.fields,
@@ -322,6 +329,10 @@ fn commit_pose(
         }
     }
     if actor && (!writes.is_empty() || command.is_some()) {
+        let mut command = command;
+        if let Some(row) = command.as_mut().filter(|_| joint) {
+            row["_joint_results"] = Json::Object(joint_results);
+        }
         rows.push(command.unwrap_or_else(|| {
             let mut row = json!({"kind":"pose_batch","writes":actor_writes,"cframe_only":cframe_only});
             if let Some((root, digest, operation)) = model_move {
