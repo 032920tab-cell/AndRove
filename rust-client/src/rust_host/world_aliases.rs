@@ -71,15 +71,18 @@ property_aliases! {
     numeric_public, numeric_wire,
     ("IntConstrainedValue", "value", "Value"),
     ("DoubleConstrainedValue", "value", "Value"),
-    ("Fire", "heat_xml", "Heat"),
-    ("Fire", "size_xml", "Size"),
-    ("Smoke", "opacity_xml", "Opacity"),
-    ("Smoke", "riseVelocity_xml", "RiseVelocity"),
-    ("Smoke", "size_xml", "Size"),
-    ("Sound", "xmlRead_MinDistance_3", "RollOffMinDistance"),
-    ("Sound", "xmlRead_MaxDistance_3", "RollOffMaxDistance"),
     ("Humanoid", "Health_XML", "Health"),
     ("BallSocketConstraint", "MaxFrictionTorqueXml", "MaxFrictionTorque"),
+}
+
+fn effect_public(class: &str, key: &str) -> Option<&'static str> {
+    rove_client_core::world::effect_aliases(class).iter()
+        .find_map(|(_, pair)| (pair[1] == key).then_some(pair[0]))
+}
+
+pub(super) fn effect_wire(class: &str, key: &str) -> Option<&'static str> {
+    rove_client_core::world::effect_aliases(class).iter()
+        .find_map(|(_, pair)| (pair[0] == key).then_some(pair[1]))
 }
 
 pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<Value>, String> {
@@ -96,7 +99,7 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
         ("IntConstrainedValue", "value") => value.as_i64()
             .map(|n| Some(json!(n)))
             .ok_or_else(|| "received IntConstrainedValue.value must be an int64".into()),
-        _ if numeric_public(class, key).is_some() => {
+        _ if numeric_public(class, key).is_some() || effect_public(class, key).is_some() => {
             if value.is_number() || matches!(value["$number"].as_str(), Some("inf" | "-inf")) {
                 Ok(Some(value.clone()))
             } else {
@@ -283,7 +286,8 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
         "Color3uint8" => "Color",
         "CollisionGroupReplicate" => "CollisionGroup",
         "MaterialVariantSerialized" => "MaterialVariant",
-        _ => return numeric_public(class, wire_key).or_else(|| mover_public(class, wire_key)),
+        _ => return numeric_public(class, wire_key).or_else(|| mover_public(class, wire_key))
+            .or_else(|| effect_public(class, wire_key)),
     };
     is_part(class).then_some(key)
 }
@@ -336,7 +340,8 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
         "Color" => "Color3uint8",
         "CollisionGroup" => "CollisionGroupReplicate",
         "MaterialVariant" => "MaterialVariantSerialized",
-        _ => return numeric_wire(class, public_key).or_else(|| mover_wire(class, public_key)),
+        _ => return numeric_wire(class, public_key).or_else(|| mover_wire(class, public_key))
+            .or_else(|| effect_wire(class, public_key)),
     };
     is_part(class).then_some(key)
 }

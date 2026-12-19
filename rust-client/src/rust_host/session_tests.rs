@@ -420,6 +420,36 @@ fn received_effect_properties_replace_local_edits_and_deduplicate_events() {
             let result = command(&mut session, json!({"op":"execute","source":"return table.concat(counts,','),read()"}));
             assert_eq!(result["values"], json!(["1,1,0,1,1,1,1",5.0,8.0,0.75,4.0,2.0,6.0,150.0]), "shared={shared}: {result}");
         }
+        for (seq,fire,smoke,sound,expected) in [
+            (8,json!({"Heat":2,"Size":5}),json!({"Opacity":0.5,"Size":8,"RiseVelocity":6}),
+                json!({"RollOffMinDistance":8,"RollOffMaxDistance":100}),
+                json!(["2,2,1,2,2,2,2",2.,5.,0.5,8.,6.,8.,100.])),
+            (11,json!({"heat_xml":4,"size_xml":9}),json!({"opacity_xml":0.25,"size_xml":7,"riseVelocity_xml":2}),
+                json!({"xmlRead_MinDistance_3":3,"xmlRead_MaxDistance_3":150}),
+                json!(["3,3,2,3,3,3,3",4.,9.,0.25,7.,2.,3.,150.])),
+            (14,json!({"Heat":4,"Size":9}),json!({"Opacity":0.25,"Size":7,"RiseVelocity":2}),
+                json!({"RollOffMinDistance":3,"RollOffMaxDistance":150}),
+                json!(["3,3,2,3,3,3,3",4.,9.,0.25,7.,2.,3.,150.])),
+        ] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq+2,"actions":[
+                {"kind":"set","sequence":seq,"id":"f","fields":fire},
+                {"kind":"set","sequence":seq+1,"id":"s","fields":smoke},
+                {"kind":"set","sequence":seq+2,"id":"a","fields":sound}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            let next = SharedWorldView::projected(store.view(), context.clone());
+            let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}), shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"],true,"{}",update["error"]);
+            let result = command(&mut session,json!({"op":"execute","source":r#"
+                for _,p in fields do
+                    local copy = p[1]:Clone()
+                    assert(copy[p[2]] == p[1][p[2]], "clone mismatch: "..p[2])
+                    copy:Destroy()
+                end
+                return table.concat(counts,','),read()
+            "#}));
+            assert_eq!(result["values"],expected,"shared={shared} seq={seq}: {}",result["error"]);
+        }
     }
 }
 

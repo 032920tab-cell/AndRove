@@ -2181,6 +2181,24 @@ fn find_shared_field(
     Some((Arc::clone(&entry.payload), entry.force_bytes))
 }
 
+/// Public name first (wins ties), followed by the serialized spelling.
+/// Shared by the store and host so both order mixed-format receipts alike.
+pub fn effect_aliases(class: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    match class {
+        "Fire" => &[("Fire", &["Heat", "heat_xml"]), ("Fire", &["Size", "size_xml"])],
+        "Smoke" => &[
+            ("Smoke", &["Opacity", "opacity_xml"]),
+            ("Smoke", &["RiseVelocity", "riseVelocity_xml"]),
+            ("Smoke", &["Size", "size_xml"]),
+        ],
+        "Sound" => &[
+            ("Sound", &["RollOffMinDistance", "xmlRead_MinDistance_3"]),
+            ("Sound", &["RollOffMaxDistance", "xmlRead_MaxDistance_3"]),
+        ],
+        _ => &[],
+    }
+}
+
 fn is_revision_tracked_property(key: &str) -> bool {
     matches!(
         key,
@@ -2280,6 +2298,7 @@ fn apply_set_to_record<'a>(
     // Stamp only non-omitted tracked dependencies; unrelated properties need no
     // new per-field metadata.
     let mut revision_keys = Vec::new();
+    let effects = effect_aliases(&changed.class_name);
     for key in fields.keys() {
         let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
         // Only competing spellings need ordering. Avoid adding metadata
@@ -2303,7 +2322,9 @@ fn apply_set_to_record<'a>(
             | ("BodyPosition", "position")
             | ("BodyVelocity", "velocity")
         );
-        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override || weld_endpoint || mover_alias || color_alias) {
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override
+            || weld_endpoint || mover_alias || color_alias
+            || effects.iter().any(|(_, pair)| pair.contains(&key.as_str()))) {
             revision_keys.push(key);
         }
     }

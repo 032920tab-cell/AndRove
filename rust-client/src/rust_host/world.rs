@@ -5648,7 +5648,7 @@ type FieldAliases = (&'static str, &'static [&'static str]);
 
 fn received_field_aliases(class: &str) -> impl Iterator<Item = &'static FieldAliases> + use<> {
     let movers = if class.starts_with("Body") { super::world_aliases::MOVER_FIELDS } else { &[] };
-    RECEIVED_FIELD_ALIASES.iter().chain(movers)
+    RECEIVED_FIELD_ALIASES.iter().chain(movers).chain(rove_client_core::world::effect_aliases(class))
 }
 
 // First spelling wins equal revisions, as in ReadOnlyNode::latest_key.
@@ -6917,6 +6917,8 @@ pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> 
         "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
         "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
         "Shape" if class_is_a(class, "Part") => Some("shape"),
+        "Heat" | "Size" | "Opacity" | "RiseVelocity" | "RollOffMinDistance" | "RollOffMaxDistance" =>
+            super::world_aliases::effect_wire(class, key),
         _ => super::world_aliases::mover_wire(class, key),
     }
 }
@@ -9487,7 +9489,8 @@ fn clone_selected(
             "BallSocketConstraint" => &["MaxFrictionTorque"],
             _ => &["CollisionGroup", "Shape", "MaterialVariant", "Color"],
         };
-        for &key in keys {
+        let effects = rove_client_core::world::effect_aliases(&original.class_name);
+        for key in keys.iter().copied().chain(effects.iter().map(|(_,pair)| pair[0])) {
             if latest_wire_alias(key, &original.class_name)
                 .is_some_and(|wire| newer_wire(&original, key, wire))
             {
