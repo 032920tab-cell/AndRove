@@ -287,6 +287,30 @@ fn swept_oriented_box_reports_first_contact_and_surface_normal() {
 }
 
 #[test]
+fn sphere_hits_block_edge_at_cast_limit() {
+    let target = super::PosedPrimitive {
+        position: [0.;3], size: [2.;3], shape: 1, rotation: identity().rotation,
+    };
+    let mut moving = super::PosedPrimitive { size:[10.;3], shape:0, ..target };
+    for lateral in (1..100).map(|i| i as f64*0.05).chain([4.99,4.999,4.9999,4.99999]) {
+        let i = lateral;
+        let vertical = (25.-lateral*lateral).sqrt();
+        let expected = 12.-vertical;
+        moving.position = [1.+lateral,13.,0.25];
+        let cast = |limit| moving.translation_hit(&target,[0.,-1.,0.],limit);
+        let hit = cast(expected).unwrap_or_else(|e| panic!("{i}: {e}"))
+            .unwrap_or_else(|| panic!("missed at {i}"));
+        assert!((hit.normal[1]-vertical/5.).abs()<0.001,"normal {i}: {:?}",hit.normal);
+        assert!((hit.distance-expected).abs() < 1e-6, "{i}: {} vs {expected}",hit.distance);
+        assert!(cast(expected-0.00001).unwrap().is_none(), "false hit at {i}");
+        let reverse = target.translation_hit(&moving,[0.,1.,0.],expected).unwrap().unwrap();
+        assert_eq!(reverse.distance,hit.distance);
+        assert_eq!(reverse.normal,hit.normal.map(|v| -v));
+        assert!((reverse.point[1]-1.-expected).abs()<1e-8);
+    }
+}
+
+#[test]
 fn gjk_curved_sweeps_stop_at_oblique_contacts() {
     let mut moving = identity();
     let mut target = identity();

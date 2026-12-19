@@ -4801,7 +4801,98 @@ pub(crate) struct PosedPrimitive {
     pub shape: i64,
 }
 
+// In box coordinates each face crossing changes which components
+// contribute to the squared distance. Solve the quadratic on each
+// segment. Placement allows grazing; physics and sensors count it.
+pub(super) fn sphere_box_interval(
+    p: [f64;3], v: [f64;3], half: [f64;3], radius: f64,
+    min: f64, max: f64, touch: bool,
+) -> Option<(f64,f64)> {
+    let mut cuts = [min; 8];
+    cuts[1] = max;
+    let mut count = 2;
+    for i in 0..3 {
+        if v[i] == 0. { continue; }
+        for face in [-half[i], half[i]] {
+            let t = (face - p[i]) / v[i];
+            if t > min && t < max {
+                cuts[count] = t;
+                count += 1;
+            }
+        }
+    }
+    cuts[..count].sort_unstable_by(f64::total_cmp);
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for pair in cuts[..count].windows(2) {
+        let (mut start, mut end) = (pair[0], pair[1]);
+        if start >= end { continue; }
+        let mid = (start + end) * 0.5;
+        let mut speed2 = 0.;
+        let mut dot = 0.;
+        let mut gap = [0.; 3];
+        let mut slope = [0.; 3];
+        for i in 0..3 {
+            let q = p[i] + v[i] * mid;
+            if q.abs() > half[i] {
+                gap[i] = q - half[i].copysign(q);
+                slope[i] = v[i];
+                speed2 += v[i] * v[i];
+                dot += gap[i] * v[i];
+            }
+        }
+        let offset = if speed2 > 0. { -dot / speed2 } else { 0. };
+        let distance2 = (0..3).map(|i| (gap[i] + slope[i] * offset).powi(2)).sum::<f64>();
+        let slack = radius * radius - distance2;
+        if slack < 0. || (!touch && slack == 0.) { continue; }
+        if speed2 > 0. {
+            let span = (slack / speed2).sqrt();
+            start = start.max(mid + offset - span);
+            end = end.min(mid + offset + span);
+        }
+        if start < end || (touch && start == end) {
+            low = low.min(start);
+            high = high.max(end);
+        }
+    }
+    (low <= high).then_some((low,high))
+}
+
 impl PosedPrimitive {
+    fn translation_hit(&self, other: &Self, direction: [f64;3], limit: f64)
+        -> mlua::Result<Option<ConvexHit>>
+    {
+        if matches!((self.shape,other.shape), (0,1) | (1,0)) {
+            let (ball,block,sign) = if self.shape == 0 { (self,other,1.) } else { (other,self,-1.) };
+            let radius = ball.support_half()[0];
+            let half = block.support_half();
+            let r = block.rotation;
+            let p = mul_t(r,sub3(ball.position,block.position));
+            let v = mul_t(r,scale3(direction,sign));
+            // A root computed from the offset can round a few ulps
+            // past an exactly coincident endpoint. Keep the returned
+            // contact within the caller's segment.
+            let Some((distance,_)) = sphere_box_interval(p,v,half,radius,0.,limit+1e-10,true) else {
+                return Ok(None);
+            };
+            let distance = distance.min(limit);
+            let q = add3(p,scale3(v,distance));
+            let gap = [0,1,2].map(|i| q[i]-q[i].clamp(-half[i],half[i]));
+            let len = length3(gap);
+            if distance > 0. && len > 0. {
+                let normal = [0,1,2].map(|i| sign*dot3(gap,[r[3*i],r[3*i+1],r[3*i+2]])/len);
+                let center = if sign > 0. { add3(ball.position,scale3(direction,distance)) } else { ball.position };
+                let point = sub3(center,scale3(normal,sign*radius));
+                return Ok(Some(ConvexHit { distance,point,normal }));
+            }
+            // Preserve the generic witness for initially overlapping bodies.
+        }
+        let a = self.support_half();
+        let b = other.support_half();
+        cast_convex(direction,limit,
+            |v| self.world_support(a,v), |v| other.world_support(b,v), &mut 0)
+    }
+
     /// Lower bound for angular conservative advancement. The closest simplex
     /// distance is an upper bound; project the full shapes onto its normal.
     pub(super) fn separating_plane(&self, other: &Self) -> Option<(f64,[f64;3])> {
@@ -4847,10 +4938,7 @@ impl PosedPrimitive {
         if distance < 1e-9 {
             return primitives_overlap(self, other);
         }
-        let a = self.support_half();
-        let b = other.support_half();
-        cast_convex(scale3(delta, 1. / distance), distance + 1e-7,
-            |v| self.world_support(a, v), |v| other.world_support(b, v), &mut 0)
+        self.translation_hit(other,scale3(delta, 1. / distance), distance + 1e-7)
             .ok().map(|hit| hit.is_some())
     }
 
@@ -4868,10 +4956,7 @@ impl PosedPrimitive {
     pub(super) fn sweep_direction(&self, other: &Self, direction: [f64;3], distance: f64)
         -> mlua::Result<Option<(f64,[f64;3],[f64;3])>>
     {
-        let a = self.support_half();
-        let b = other.support_half();
-        let hit = cast_convex(direction, distance+1e-6,
-            |v| self.world_support(a, v), |v| other.world_support(b, v), &mut 0)?;
+        let hit = self.translation_hit(other,direction,distance+1e-6)?;
         Ok(hit.map(|hit| (hit.distance,hit.point,hit.normal)))
     }
 

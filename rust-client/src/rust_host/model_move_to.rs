@@ -187,53 +187,7 @@ fn sphere_box_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
     let p = [0, 1, 2].map(|i| x * r[i] + z * r[6 + i]);
     let v = [r[3], r[4], r[5]];
     let extent = radius + (0..3).map(|i| block.half[i] * v[i].abs()).sum::<f64>();
-    let mut cuts = [-extent; 8];
-    cuts[1] = extent;
-    let mut count = 2;
-    for i in 0..3 {
-        if v[i] == 0. { continue; }
-        for face in [-block.half[i], block.half[i]] {
-            let t = (face - p[i]) / v[i];
-            if t > -extent && t < extent {
-                cuts[count] = t;
-                count += 1;
-            }
-        }
-    }
-    cuts[..count].sort_unstable_by(f64::total_cmp);
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for pair in cuts[..count].windows(2) {
-        let (mut start, mut end) = (pair[0], pair[1]);
-        if start >= end { continue; }
-        let mid = (start + end) * 0.5;
-        let mut speed2 = 0.;
-        let mut dot = 0.;
-        let mut gap = [0.; 3];
-        let mut slope = [0.; 3];
-        for i in 0..3 {
-            let q = p[i] + v[i] * mid;
-            if q.abs() > block.half[i] {
-                gap[i] = q - block.half[i].copysign(q);
-                slope[i] = v[i];
-                speed2 += v[i] * v[i];
-                dot += gap[i] * v[i];
-            }
-        }
-        let offset = if speed2 > 0. { -dot / speed2 } else { 0. };
-        let distance2 = (0..3).map(|i| (gap[i] + slope[i] * offset).powi(2)).sum::<f64>();
-        let slack = radius * radius - distance2;
-        if slack <= 0. { continue; }
-        if speed2 > 0. {
-            let span = (slack / speed2).sqrt();
-            start = start.max(mid + offset - span);
-            end = end.min(mid + offset + span);
-        }
-        if start < end {
-            low = low.min(start);
-            high = high.max(end);
-        }
-    }
+    let (low,high) = geometry::sphere_box_interval(p,v,block.half,radius,-extent,extent,false)?;
     (high > y).then_some((low - y, high - y))
 }
 
