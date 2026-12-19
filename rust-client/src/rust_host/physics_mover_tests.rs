@@ -12734,6 +12734,41 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn orbiting_spring_reaches_both_stops_in_one_frame() {
+    run(r#"
+        for _,reverse in {false,true} do
+            local base,a=body(0)
+            local q,b=body(4)
+            base.Anchored=true
+            a.Position=Vector3.yAxis*2
+            local w=Vector3.zAxis*300
+            base.AssemblyAngularVelocity=w
+            local c=Instance.new("SpringConstraint",workspace)
+            c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+            c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+            c.MaxLength=5.8
+            local first=math.asin((c.MaxLength^2-20)/16)
+            local arm=CFrame.Angles(0,0,first).UpVector*2
+            local n=(Vector3.xAxis*4-arm).Unit
+            local speed=n*w:Cross(arm):Dot(n)
+            -- Pick a compression stop on the post-extension trajectory.
+            local second=4.5
+            local point=Vector3.xAxis*4+speed*((second-first)/w.Z)
+            arm=CFrame.Angles(0,0,second).UpVector*2
+            c.MinLength=(point-arm).Magnitude
+            n=(point-arm).Unit
+            speed+=n*(w:Cross(arm)-speed):Dot(n)
+            workspace:StepPhysics(1/60,{q})
+            near(q.AssemblyLinearVelocity,speed,"compression impulse")
+            near(q.Position,base.Position+point+speed*((5-second)/w.Z),"travel after both hits")
+            c:Destroy()
+            base:Destroy()
+            q:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn rotating_stops_release_then_recatch_a_falling_load_from_exact_contact() {
     run(r#"
         workspace.Gravity=120

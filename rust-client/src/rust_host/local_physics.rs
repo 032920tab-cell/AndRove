@@ -5740,9 +5740,15 @@ fn run_simulation(
             let ConstraintEndpoint::Static { world_pos, angular, velocity, .. } = pin else { continue };
             if *angular == [0.;3] || !rod::passive_load(mc,&assemblies) { continue; }
             let (position,_,speed,..) = eval_endpoint(load,&assemblies);
-            if let Some(time) = rod::ballistic_catch(sub3(position,*world_pos),
-                sub3(*velocity,linear), *angular, sub3(speed,linear), gravity, (lo,hi), dt) {
+            let delta = sub3(position,*world_pos);
+            let tangent = sub3(*velocity,linear);
+            let drift = sub3(speed,linear);
+            if let Some(time) = rod::ballistic_catch(delta,tangent,*angular,drift,gravity,(lo,hi),dt) {
                 boundaries.push(time);
+                if lo > 0. {
+                    rod::spring_boundaries(delta,tangent,*angular,drift,gravity,(lo,hi),dt,
+                        time,&mut boundaries,cap-regular_steps);
+                }
                 if gravity != 0. {
                     if let Some(i) = load.body() {
                         assemblies[i].split_gravity = true;

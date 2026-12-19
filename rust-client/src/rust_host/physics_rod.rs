@@ -95,6 +95,46 @@ pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3]
     None
 }
 
+// A passive spring can hit the opposite stop before the next regular
+// sample. Predict from the post-impulse velocity, not the original path.
+// These times only subdivide the step; the solver rechecks the actual
+// geometry at every boundary, including after intervening collisions.
+pub(super) fn spring_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angular: [f64;3],
+    mut drift: [f64;3], gravity: f64, limits: (f64,f64), dt: f64,
+    first: f64, boundaries: &mut Vec<f64>, cap: usize) {
+    let (lo,hi) = limits;
+    if lo <= 0. || lo >= hi { return; }
+    let omega = len3(angular);
+    let axis = scale3(angular,1./omega);
+    let mut elapsed = 0.;
+    let mut h = first;
+    while boundaries.len() < cap {
+        elapsed += h;
+        if dt-elapsed <= 1e-9 { break; }
+        let next = mul_mat_vec(&axis_angle_matrix(axis,omega*h),tangent);
+        let travel = scale3(cross3(axis,sub3(tangent,next)),1./omega);
+        delta = add3(delta,sub3(scale3(drift,h),travel));
+        delta[1] -= 0.5*gravity*h*h;
+        drift[1] -= gravity*h;
+        tangent = next;
+        let n = normalize3(delta);
+        let rate = dot3(sub3(drift,tangent),n);
+        drift = sub3(drift,scale3(n,rate));
+        // An inelastic impact has zero radial speed. Only continue a
+        // free flight when radial acceleration separates the contact.
+        let relative = sub3(drift,tangent);
+        let accel = dot3(relative,relative)/len3(delta)
+            - gravity*n[1] - dot3(n,cross3(angular,tangent));
+        if rate*accel >= 0. { break; }
+        let opposite = if rate > 0. { (lo,f64::INFINITY) } else { (0.,hi) };
+        let Some(time) = ballistic_catch(delta,tangent,angular,drift,gravity,opposite,dt-elapsed)
+            else { break };
+        if time <= 1e-9 { break; }
+        boundaries.push(elapsed+time);
+        h = time;
+    }
+}
+
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
