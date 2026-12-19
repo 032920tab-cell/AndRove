@@ -301,6 +301,14 @@ pub(super) fn finite_cframe_arg(lua: &Lua, value: &Value) -> mlua::Result<CFrame
 }
 
 impl Body {
+    // Touching solids can share an edge without leaving an open boundary.
+    // Enable their interiors only on local bodies used for volume tests.
+    fn use_welded_volume(&mut self) {
+        if let Geometry::Mesh(mesh) = &mut self.geometry {
+            mesh.closed |= mesh.welded_shell;
+        }
+    }
+
     fn primitive(frame: CFrameValue, half: V3, kind: i64) -> Self {
         let half = collision_half(half, kind);
         let center = frame.position;
@@ -570,8 +578,8 @@ impl Body {
             faces.push(indices);
         }
         let closed = closed_edges(&edges);
-        // Reuse the decode-time edge counts. Volume sensors and navigation
-        // opt into welded interiors; other queries keep the strict shell.
+        // Reuse decode-time counts for volume tests without changing
+        // the strict shell used by surface and motion queries.
         let welded_shell = welded && {
             for count in edges.values_mut() {
                 *count = if *count % 2 == 0 { 2 } else { 1 };
@@ -2135,9 +2143,7 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn volume_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
         let Some(mut geometry) = Self::query_mesh(ctx,id,work)? else { return Ok(None) };
-        if let Geometry::Mesh(mesh) = &mut geometry.0.geometry {
-            mesh.closed |= mesh.welded_shell;
-        }
+        geometry.0.use_welded_volume();
         Ok(Some(geometry))
     }
 
@@ -3209,7 +3215,8 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
     // still returns the overlapping parts in this WorldRoot.
     let (filter, max_parts, tolerance) = params(ctx, arg1.as_ref(), true)?;
     let mut work = 0;
-    let source = Body::load(ctx, &id, None, None, &mut work)?;
+    let mut source = Body::load(ctx, &id, None, None, &mut work)?;
+    source.use_welded_volume();
     let query_aabb = source.bounds.to_aabb(tolerance + CONTACT_EPS);
 
     let out: Vec<String> = {
@@ -3267,7 +3274,8 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                         {
                             continue;
                         }
-                        let target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                        let mut target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                        target.use_welded_volume();
                         if overlap(&source, &target, tolerance, &mut work)? {
                             matched.push(candidate);
                         }

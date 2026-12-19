@@ -129,7 +129,10 @@ fn welded_sensor_detects_enclosed_limbs_but_not_empty_corners() {
         zone.Touched:Connect(function(p) if p==head then hits+=1 end end)
         zone.TouchEnded:Connect(function(p) if p==head then ends+=1 end end)
         function touching()
-            return table.find(zone:GetTouchingParts(),head)~=nil
+            local contact=table.find(zone:GetTouchingParts(),head)~=nil
+            assert((table.find(workspace:GetPartsInPart(head),zone)~=nil)==contact,"mesh target")
+            assert((table.find(workspace:GetPartsInPart(zone),head)~=nil)==contact,"mesh source")
+            return contact
         end
     "#).exec().unwrap();
     pump(&lua,&ctx,&sched,2);
