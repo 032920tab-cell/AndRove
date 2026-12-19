@@ -1083,7 +1083,9 @@ fn err(msg: impl Into<String>) -> mlua::Error {
 struct SensorHistory<T> {
     stamp: (u64, u64),
     entries: [Option<(Arc<str>, T)>; 4],
-    next: usize,
+    // Allocate only on the fifth distinct sensor. Keep the first bank
+    // resident so even an oversized sequential scan can't evict every hit.
+    overflow: HashMap<Arc<str>, T>,
 }
 
 impl<T: Copy + 'static> SensorHistory<T> {
@@ -1092,6 +1094,7 @@ impl<T: Copy + 'static> SensorHistory<T> {
         let w = ctx.borrow();
         if cache.stamp != (w.uid, w.nodes.epoch()) { return None; }
         cache.entries.iter().flatten().find(|(key, _)| key.as_ref() == id).map(|(_, v)| *v)
+            .or_else(|| cache.overflow.get(id).copied())
     }
 
     fn record(lua: &Lua, ctx: &world::WorldRef, id: &str, value: T) {
@@ -1103,18 +1106,20 @@ impl<T: Copy + 'static> SensorHistory<T> {
             if cache.stamp != stamp {
                 cache.entries.fill(None);
                 cache.stamp = stamp;
-                cache.next = 0;
+                cache.overflow.clear();
             }
-            let slot = cache.entries.iter().position(|entry| entry.as_ref()
-                .is_some_and(|(k, _)| k == &key)).unwrap_or_else(|| {
-                    let next = cache.next;
-                    cache.next = (next + 1) % cache.entries.len();
-                    next
-                });
-            cache.entries[slot] = Some((key, value));
+            if let Some(slot) = cache.entries.iter_mut().find(|entry|
+                entry.as_ref().is_none_or(|(k, _)| k == &key))
+            {
+                *slot = Some((key, value));
+            } else if cache.overflow.len() < 60 {
+                cache.overflow.insert(key, value);
+            } else if let Some(slot) = cache.overflow.get_mut(id) {
+                *slot = value;
+            }
         } else {
             drop(cache);
-            lua.set_app_data(Self { stamp, entries: [Some((key, value)), None, None, None], next: 1 });
+            lua.set_app_data(Self { stamp, entries: [Some((key, value)), None, None, None], overflow: HashMap::new() });
         }
     }
 }

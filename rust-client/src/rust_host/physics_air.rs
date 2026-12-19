@@ -912,6 +912,40 @@ thread_local! {
 mod checks {
     use super::*;
     #[test]
+    fn sensor_banks_reuse_unchanged_readings_and_refresh_after_edits() {
+        let (lua, ctx, _) = tests::setup_world(Vec::new());
+        ensure_state(&lua).borrow_mut().ensure_world(&ctx);
+        lua.load(r#"
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            p.Position=Vector3.new(2,22,2)
+            local bank={}
+            for i=1,24 do
+                bank[i]={Instance.new("AtmosphereSensor",p),Instance.new("BuoyancySensor",p)}
+            end
+            function readBank(wind,wet)
+                for _,pair in bank do
+                    assert(pair[1].RelativeWindVelocity.X==wind)
+                    assert(pair[2].FullySubmerged==wet)
+                end
+            end
+            readBank(0,false)
+            readBank(0,false)
+        "#).exec().unwrap();
+        SAMPLES.with(|n| n.set(0));
+        buoyancy_sensor::PROBES.with(|n| n.set(0));
+        lua.load("for i=1,32 do readBank(0,false) end").exec().unwrap();
+        assert_eq!((SAMPLES.with(|n| n.get()), buoyancy_sensor::PROBES.with(|n| n.get())), (0,0));
+        lua.load(r#"
+            workspace.GlobalWind=Vector3.xAxis*7
+            workspace.Terrain:FillBlock(CFrame.new(2,22,2),Vector3.one*16,Enum.Material.Water)
+            readBank(7,true)
+            workspace.Terrain:Clear()
+            readBank(7,false)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn alternating_environment_sensors_keep_time_and_terrain_current() {
         let (lua, ctx, _) = tests::setup_world(Vec::new());
         ensure_state(&lua).borrow_mut().ensure_world(&ctx);
