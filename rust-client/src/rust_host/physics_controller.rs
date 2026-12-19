@@ -929,9 +929,12 @@ impl Drive {
         let up = self.up;
         let current_up = [rot[1], rot[4], rot[7]];
         let mut axis = cross3(current_up, up);
-        let angle = len3(axis).atan2(dot3(current_up, up));
-        if angle > 3. && len3(axis) < 1e-9 {
-            axis = [rot[0], rot[3], rot[6]];
+        let sine = len3(axis);
+        let angle = sine.atan2(dot3(current_up, up));
+        if angle > 3. && sine <= f32::EPSILON as f64 {
+            // At inversion any horizontal axis can restore balance. Roll
+            // about the heading so balance alone cannot reverse the look.
+            axis = plane([-rot[2], -rot[5], -rot[8]], up);
         }
         let tilt = scale3(normalize3(axis), (angle / h).min(self.balance));
         let mut impulse = bounded(
@@ -2544,6 +2547,29 @@ mod checks {
             m.MovingDirection=v(.0001,0,0)
             workspace:StepPhysics(.1)
             assert(math.abs(p.AssemblyLinearVelocity.X-.0012)<.0001)
+        "#)
+    }
+
+    #[test]
+    fn inverted_air_balance_preserves_heading_with_turning_disabled() {
+        run(r#"
+            workspace.Gravity=0
+            m.ActiveController=a
+            m.MovingDirection=Vector3.zero
+            a.TurnMaxTorque=0
+            a.BalanceSpeed=16
+            for _, rigid in {true,false} do
+                a.BalanceRigidityEnabled=rigid
+                for _, sign in {-1,1} do
+                    p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(0,.6,0)*CFrame.Angles(sign*math.pi,0,0)
+                    p.AssemblyAngularVelocity=Vector3.zero
+                    local heading=p.CFrame.LookVector
+                    m.FacingDirection=heading
+                    workspace:StepPhysics(if rigid then 1/240 else .25)
+                    assert(p.CFrame.UpVector.Y>.999)
+                    assert(p.CFrame.LookVector:Dot(heading)>.999,tostring(p.CFrame.LookVector))
+                end
+            end
         "#)
     }
 
