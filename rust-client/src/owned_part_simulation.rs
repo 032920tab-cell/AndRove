@@ -491,7 +491,9 @@ impl Simulation {
         // CanTouch remains independent of the collision matrix by default.
         let group_filtered =
             scene::field(view, root_workspace, "TouchesUseCollisionGroups") == Some(json!(true));
-        let listeners = self.listeners.listeners(view, parents, now);
+        self.listeners.listeners(view, parents, now);
+        let groups = group_filtered.then(|| self.listeners.touch_groups(view, root_workspace)).flatten();
+        let listeners = self.listeners.items();
         let c = &mut self.character;
         c.listeners = listeners.len();
         let generation = |id: &str| view.read_only_node(id).and_then(|n| n.created_sequence());
@@ -534,7 +536,6 @@ impl Simulation {
                 d.sqrt() + p.pose.size.iter().map(|v| (v*0.5+COLLIDE_CONTACT_MARGIN).powi(2)).sum::<f64>().sqrt()
             })
             .fold(0., f64::max);
-        let groups = group_filtered.then(|| scene::ReceivedGroups::read(view, root_workspace)).flatten();
         let membership = |id: &str| {
             let node = view.read_only_node(id)?;
             groups.as_ref()?.id(&node)
@@ -6325,8 +6326,7 @@ mod scene_cache_tests {
     fn character_touch_groups_filter_each_limb_and_end_on_mask_edits() {
         let mut store = created(json!([
             {"id":"1:1","class_name":"Workspace","received_creation_complete":true,
-             "properties":{"TouchesUseCollisionGroups":true,
-                "CollisionGroups":"Default^0^-1\\Players^1^-1\\Sensor^2^-2"}},
+             "properties":{"TouchesUseCollisionGroups":true}},
             {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
              "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Shape":1,
                 "CollisionGroupId":2,"Size":{"$vector3":[2,2,2]},
@@ -6341,6 +6341,17 @@ mod scene_cache_tests {
             pose: PosedPrimitive {position:[0.;3],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[1.;3],shape:1},
         });
         let mut sim = Simulation::default();
+        sim.character_contacts(&store.view(), &parents, "1:1", &limbs, 0.);
+        assert!(sim.character.active.is_empty());
+        let rows = vec![json!({"kind":"create","sequence":6,"node":{
+            "id":"1:10","class_name":"PhysicsService",
+            "properties":{"CollisionGroups":"Default^0^-1\\Players^1^-1\\Sensor^2^-2"}
+        }})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":rows})).unwrap();
+        sim.observe_scene_actions(&rows);
+        sim.character_contacts(&store.view(), &parents, "1:1", &limbs, 0.01);
+        assert_eq!(sim.character.active.len(), 1);
+        assert_eq!(sim.listeners.scans, 1);
         let mut check = |seq: u64, fields: Value, active: usize, begins: u64, ends: u64| {
             let rows = vec![json!({"kind":"set","sequence":seq,"id":"1:1","fields":fields})];
             store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
@@ -6349,7 +6360,7 @@ mod scene_cache_tests {
             assert_eq!((sim.character.active.len(), sim.character.begins, sim.character.ends),
                 (active, begins, ends), "sequence {seq}");
         };
-        check(6, json!({"TouchesUseCollisionGroups":true}), 1, 1, 0);
+        // A workspace mask now overrides the service fallback.
         check(7, json!({"CollisionGroups":"Default^0^-1\\Players^1^-5\\Sensor^2^-2"}), 0, 1, 1);
         check(8, json!({"TouchesUseCollisionGroups":false}), 2, 3, 1);
         check(9, json!({"TouchesUseCollisionGroups":true}), 0, 3, 3);

@@ -791,6 +791,7 @@ const INDEX_REFRESH_SECONDS: f64 = 1.0;
 #[derive(Default)]
 pub(crate) struct ListenerIndex {
     scanned: bool,
+    physics_service: Option<Arc<str>>,
     /// Keep detached transmitters so a later Parent edit reactivates them.
     transmitters: HashSet<Arc<str>>,
     /// Seats and VehicleSeats (touch-interested without a script).
@@ -811,6 +812,12 @@ pub(crate) struct ListenerIndex {
 }
 
 impl ListenerIndex {
+    pub fn touch_groups(&self, view: &WorldView, workspace: &str) -> Option<ReceivedGroups> {
+        let service = self.physics_service.as_deref()
+            .filter(|id| view.class_name(id) == Some("PhysicsService"));
+        ReceivedGroups::with_service(view, workspace, service)
+    }
+
     /// The current listeners (as last built), for the report.
     pub fn items(&self) -> &[Item] {
         &self.items
@@ -873,8 +880,11 @@ impl ListenerIndex {
         if !self.scanned {
             self.transmitters.clear();
             self.seats.clear();
+            self.physics_service = None;
             view.for_each_node(|n| {
-                if n.class_name() == "TouchTransmitter" {
+                if n.class_name() == "PhysicsService" {
+                    self.physics_service = Some(n.shared_id());
+                } else if n.class_name() == "TouchTransmitter" {
                     self.transmitters.insert(n.shared_id());
                 } else if is_seat(n.class_name()) {
                     self.seats.insert(n.shared_id());
@@ -888,7 +898,9 @@ impl ListenerIndex {
         for id in std::mem::take(&mut self.created) {
             dirty |= self.ancestors.contains(id.as_str()) || self.listener_ids.contains(id.as_str());
             if let Some(n) = view.read_only_node(&id) {
-                if n.class_name() == "TouchTransmitter" {
+                if n.class_name() == "PhysicsService" {
+                    self.physics_service = Some(n.shared_id());
+                } else if n.class_name() == "TouchTransmitter" {
                     self.transmitters.insert(n.shared_id());
                     dirty = true;
                 } else if is_seat(n.class_name()) {
