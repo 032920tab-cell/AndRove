@@ -17735,6 +17735,35 @@ mod tests {
     }
 
     #[test]
+    fn model_move_to_flat_terrain_distinguishes_edge_contact_from_penetration() {
+        let mut land=terrain_platforms(1280);
+        let vertices=land["properties"]["CollisionGeometry"]["vertices"].as_array_mut().unwrap();
+        for vertex in vertices { vertex[1]=json!(20); }
+        let (lua,_,_)=setup_world(vec![land]);
+        lua.load(r#"
+            local v=Vector3.new
+            local model=Instance.new("Model",workspace)
+            local p=Instance.new("Part",model)
+            p.Anchored,p.Size=true,v(2,2,2)
+            model.PrimaryPart=p
+            local function place(x,height)
+                model:MoveTo(v(x,20,0))
+                assert(math.abs(p.Position.Y-height)<.001,tostring(p.Position).." expected "..height)
+            end
+            for _,dir in {-1,1} do
+                place(dir*8,21)
+                place(dir*3,20)
+                place(dir*3.01,21)
+                place(dir*2.99,20)
+            end
+            p.Shape=Enum.PartType.Ball
+            place(8,21)
+            place(3,20)
+            place(3.2,20.6)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn model_move_to_respects_received_terrain_faces_and_openings() {
         let (lua,_,_)=setup_world(vec![terrain_platforms(1280)]);
         lua.load(r#"

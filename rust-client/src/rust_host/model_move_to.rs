@@ -161,7 +161,7 @@ fn mesh_heights(
     let start = a.primitive([x, y + low, z]);
     let end = [x, y + high, z];
     scratch.clear();
-    if FixedGeometry::translation_intervals(
+    if FixedGeometry::placement_intervals(
         &start, source, end, &b.primitive([0.; 3]), target, scratch,
     ).is_none() {
         return false;

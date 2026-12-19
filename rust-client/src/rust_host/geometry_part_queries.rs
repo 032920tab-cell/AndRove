@@ -2004,6 +2004,20 @@ impl FixedGeometry {
         part: &PosedPrimitive, source: Option<&Self>, end: V3,
         post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
     ) -> Option<f64> {
+        Self::sweep_intervals::<false>(part,source,end,post,target,intervals)
+    }
+
+    pub(in crate::rust_host) fn placement_intervals(
+        part: &PosedPrimitive, source: Option<&Self>, end: V3,
+        post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
+    ) -> Option<f64> {
+        Self::sweep_intervals::<true>(part,source,end,post,target,intervals)
+    }
+
+    fn sweep_intervals<const PLACEMENT: bool>(
+        part: &PosedPrimitive, source: Option<&Self>, end: V3,
+        post: &PosedPrimitive, target: Option<&Self>, intervals: &mut Vec<(f64,f64)>,
+    ) -> Option<f64> {
         // A visit spans the interior of welded shells as well as ordinary solids.
         let closed = [source, target].into_iter().flatten().any(|m|
             matches!(&m.0.geometry, Geometry::Mesh(mesh) if mesh.closed || mesh.welded_shell));
@@ -2012,6 +2026,13 @@ impl FixedGeometry {
         let length = length3(delta);
         if length < 1e-9 { return None; }
         let direction = scale3(delta,length.recip());
+        // Sensors count sliding contact, but placement allows flush faces.
+        // Check a slightly inset primitive at the midpoint of each convex
+        // interval, retaining the original entry and exit for the lift.
+        let inset = |p:&PosedPrimitive| PosedPrimitive {
+            size:p.size.map(|s| (s-8.*CONTACT_EPS).max(0.)), ..*p
+        };
+        let inner_post = (PLACEMENT && target.is_none()).then(|| Self::source(&inset(post)));
         let body = |pose: &PosedPrimitive, mesh: Option<&Self>| {
             mesh.map_or_else(|| Self::source(pose), |m| m.at_pose(pose).0)
         };
@@ -2058,6 +2079,23 @@ impl FixedGeometry {
                 let Some(entry) = sweep_pair(moving,piece,forward,length,&mut work).ok()? else { continue };
                 let exit = length - sweep_pair(b.piece(i),piece,reverse,length,&mut work).ok()??.distance;
                 if exit + CONTACT_EPS < entry.distance { return None; }
+                if PLACEMENT && (source.is_none() || target.is_none()) {
+                    let shift = scale3(direction,(entry.distance+exit)*0.5);
+                    let distance = if source.is_none() {
+                        let probe = Self::source(&PosedPrimitive {
+                            position:add3(part.position,shift), ..inset(part)
+                        });
+                        piece_distance(probe.piece(0),piece,&mut work)
+                    } else {
+                        // Move the primitive backwards rather than copying
+                        // all moving mesh vertices for each candidate face.
+                        let probe = Self::source(&PosedPrimitive {
+                            position:sub3(post.position,shift), ..inset(post)
+                        });
+                        piece_distance(moving,probe.piece(0),&mut work)
+                    };
+                    if distance.ok()? > CONTACT_EPS { continue; }
+                }
                 if intervals.len() >= 16384 { return None; }
                 intervals.push((entry.distance,exit));
             }
@@ -2076,8 +2114,10 @@ impl FixedGeometry {
                 let (start, stop) = if slot == last { (length, length) } else { intervals[slot] };
                 if start > cursor + CONTACT_EPS {
                     let position = add3(part.position, scale3(direction, (cursor + start) * 0.5));
-                    let probe = body(&PosedPrimitive { position, ..*part }, source);
-                    if !overlap_volumes::<true>(&probe,fixed,0.,&mut work,Some(index)).ok()? {
+                    let inner = if PLACEMENT && source.is_none() { inset(part) } else { *part };
+                    let probe = body(&PosedPrimitive { position, ..inner }, source);
+                    let against = inner_post.as_ref().unwrap_or(fixed);
+                    if !overlap_volumes::<true>(&probe,against,0.,&mut work,Some(index)).ok()? {
                         if cursor > run_start {
                             intervals[write] = (run_start, cursor);
                             write += 1;
