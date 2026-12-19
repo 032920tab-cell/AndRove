@@ -6,7 +6,7 @@ use crate::rust_host::seats;
 
 pub(super) fn contacts(
     ctx: &world::WorldRef,
-    pairs: &BTreeSet<TouchPair>,
+    pairs: &BTreeSet<PersistentPair>,
 ) -> Vec<(String, String)> {
     let w = ctx.borrow();
     let mut result = Vec::new();
@@ -34,7 +34,7 @@ pub(super) fn contacts(
             continue;
         };
         if seats::is_local_humanoid(ctx, &h) {
-            result.push((board.clone(), h));
+            result.push((board.to_string(), h));
         }
     }
     result
