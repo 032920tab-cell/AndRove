@@ -1332,6 +1332,7 @@ fn retain_contacts(
         false
     });
     sample.controller_contacts.retain(|c| member(&c.root) && member(&c.surface));
+    sample.boundary_hits.retain(|pair|sample.pairs.contains(pair));
     !sample.pairs.is_empty()
 }
 
@@ -9387,7 +9388,7 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
             ExcludedPeers::Many(set) => size_of::<HashSet<Arc<str>>>() + set.capacity() * size_of::<Arc<str>>(),
         }).sum::<usize>()
         + st.surfaces.index.capacity() * size_of::<([u64; 6], u32)>()
-        + st.active_touches.values().map(|s| s.pairs.len() * size_of::<PersistentPair>()
+        + st.active_touches.values().map(|s| (s.pairs.len()+s.boundary_hits.len()) * size_of::<PersistentPair>()
             + s.controller_contacts.capacity() * size_of::<physics_walk::ControllerContact>()).sum::<usize>();
     if let Some(scene) = &st.scene {
         parts += scene.dynamic.capacity() * size_of::<DynamicPart>()
@@ -9923,6 +9924,19 @@ fn process_touch_events(
         st.active_touches.remove(world_root_id);
     } else {
         let mut boundary_hits=BTreeSet::new();
+        // No listener at launch means no timed impact log. A newly acquired
+        // solid contact still present at the endpoint can be observed on the
+        // next step. Keep just those pairs, not a history of resting supports.
+        if visits.impacts.is_empty() && existing.is_none_or(|old|old!=&new_overlaps) {
+            let w=ctx.borrow();
+            for (a,b) in substep_contacts {
+                if let Some(pair)=persistent_pair(&w,a,b) {
+                    if new_overlaps.contains(&pair) && !existing.is_some_and(|old|old.contains(&pair)) {
+                        boundary_hits.insert(pair);
+                    }
+                }
+            }
+        }
         for (pair,&(_,end,approached)) in &visits.impacts {
             if approached && end>=visits.frame_end-1e-8 && new_overlaps.contains(pair) {
                 boundary_hits.insert(pair.clone());
@@ -14664,13 +14678,15 @@ mod tests {
 
     #[test]
     fn wall_bounce_on_frame_boundary_keeps_return_visit() {
-        for (split,distance,expected) in [
-            (false,3.,"+R-R+L-L+R-R"),(true,3.,"+R-R+L-L+R-R"),
-            (false,2.,"+R-R+L-L"),(true,2.,"+R-R+L-L"),
-            (false,1.5,"+R-R+L"),(true,1.5,"+R-R+L"),
+        for (split,late,distance,expected) in [
+            (false,false,3.,"+R-R+L-L+R-R"),(true,false,3.,"+R-R+L-L+R-R"),
+            (false,false,2.,"+R-R+L-L"),(true,false,2.,"+R-R+L-L"),
+            (false,false,1.5,"+R-R+L"),(true,false,1.5,"+R-R+L"),
+            (true,true,2.,"-R+L-L"),(true,true,1.5,"-R+L"),
         ] {
             let (lua,_ctx,sched)=setup_world(vec![]);
             lua.globals().set("split",split).unwrap();
+            lua.globals().set("late",late).unwrap();
             lua.globals().set("distance",distance).unwrap();
             lua.load(r#"
                 workspace.Gravity=0
@@ -14689,8 +14705,11 @@ mod tests {
                 ball.Shape=Enum.PartType.Ball
                 ball.AssemblyLinearVelocity=Vector3.xAxis*1024
                 seen=""
-                ball.Touched:Connect(function(o) seen..="+"..o.Name end)
-                ball.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                local function listen()
+                    ball.Touched:Connect(function(o) seen..="+"..o.Name end)
+                    ball.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                end
+                if not late then listen() end
                 if split then
                     workspace:StepPhysics(0.5/1024,{ball})
                     assert(ball:GetTouchingParts()[1]==right)
@@ -14699,6 +14718,7 @@ mod tests {
                     other.AssemblyLinearVelocity=Vector3.xAxis
                     workspace:StepPhysics(.004,{other})
                     assert(ball:GetTouchingParts()[1]==right)
+                    if late then listen() end
                     workspace:StepPhysics((distance-.5)/1024,{ball})
                 else
                     workspace:StepPhysics(distance/1024,{ball})
@@ -14707,7 +14727,7 @@ mod tests {
             "#).exec().unwrap();
             let poll=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
             assert!(poll.errors.is_empty());
-            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"split={split} distance={distance}");
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"split={split} late={late} distance={distance}");
         }
     }
 
