@@ -258,10 +258,32 @@ impl WaterWindow {
     }
 }
 
+type PoolIndex = std::sync::Arc<crate::collision_world::CollisionWorld>;
+
+#[derive(Debug)]
+enum PoolFrame {
+    Dry,
+    Index(PoolIndex),
+    Tanks(Box<[rove_client_core::physics::Aabb]>),
+    Expired,
+}
+
+impl PoolFrame {
+    fn restore(&self) -> Option<Option<PoolIndex>> {
+        match self {
+            Self::Dry => Some(None),
+            Self::Index(pool) => Some(Some(pool.clone())),
+            Self::Tanks(bounds) => Some(Some(std::sync::Arc::new(
+                crate::collision_world::CollisionWorld::from_aabbs(bounds)))),
+            Self::Expired => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rewind {
     // Only the immutable water index, never the entire solid scene.
-    pools: VecDeque<(u32, Option<std::sync::Arc<crate::collision_world::CollisionWorld>>)>,
+    pools: VecDeque<(u32, PoolFrame)>,
     water: VecDeque<(u32, Option<std::sync::Arc<WaterWindow>>)>,
     step: Option<u32>,
     inputs: VecDeque<RecordedInput>,
@@ -1054,11 +1076,13 @@ impl Rewind {
         }
         let mut water_change = self.water.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
         let mut pool_change = self.pools.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
+        let mut restored_pool = None;
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
             if self.pools.get(pool_change).is_some_and(|row| row.0 == step) {
                 pool_change += 1;
+                restored_pool = None;
             }
             if self.water.get(water_change).is_some_and(|row| row.0 == step) {
                 water_change += 1;
@@ -1095,7 +1119,9 @@ impl Rewind {
                 simulator.replay_pool = if self.pools.is_empty() {
                     Some(None)
                 } else {
-                    self.pools.get(pool_change.wrapping_sub(1)).map(|row| row.1.clone())
+                    restored_pool.get_or_insert_with(|| {
+                        self.pools.get(pool_change.wrapping_sub(1)).and_then(|row| row.1.restore())
+                    }).clone()
                 };
                 simulator.replay_water = Some(self.water.get(water_change.wrapping_sub(1))
                     .and_then(|row| row.1.clone()));
@@ -1241,15 +1267,30 @@ impl Rewind {
         if ahead(target, current) > 0 {
             self.record_mover(current.wrapping_add(1), simulator);
             let pool = &simulator.surfaces.water;
-            let prior = self.pools.back().and_then(|(_, old)| old.as_ref());
+            let prior = self.pools.back().and_then(|(_, old)| match old {
+                PoolFrame::Index(index) => Some(index),
+                _ => None,
+            });
             if prior.map(std::sync::Arc::as_ptr) != pool.as_ref().map(std::sync::Arc::as_ptr) {
                 // Allocate no water history for permanently dry scenes.
                 if self.pools.is_empty() {
-                    self.pools.push_back((self.history.front().map_or(current, |p| p.step), None));
+                    self.pools.push_back((self.history.front().map_or(current, |p| p.step), PoolFrame::Dry));
                 }
-                self.pools.push_back((current.wrapping_add(1), pool.clone()));
-                // Bound retention even during continuous terrain edits.
-                if self.pools.len() > 8 { self.pools.pop_front(); }
+                self.pools.push_back((current.wrapping_add(1),
+                    pool.clone().map_or(PoolFrame::Dry, PoolFrame::Index)));
+                // Retain at most eight complete scene indices. Older small
+                // rectangular pools need only their bounds until history
+                // expires. Rebuild once per replay interval, not per step.
+                if let Some(i) = self.pools.len().checked_sub(9) {
+                    let frame = &mut self.pools[i].1;
+                    if let PoolFrame::Index(index) = frame {
+                        *frame = if index.pools.is_empty() && index.len() <= 8 {
+                            PoolFrame::Tanks(index.aabbs().into_boxed_slice())
+                        } else {
+                            PoolFrame::Expired
+                        };
+                    }
+                }
             }
         }
         while ahead(target, current) > 0 {
@@ -1557,6 +1598,35 @@ mod tests {
         assert_eq!(rewind.replayed_steps,16);
         assert_eq!(sim.state.center[1],expected);
         assert_eq!(sim.motion.state,crate::humanoid_motion::SWIMMING);
+    }
+
+    #[test]
+    fn replay_keeps_early_swimming_steps_across_repeated_pool_rebuilds() {
+        use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
+        use std::sync::Arc;
+        let mut sim = test_simulator([0.,10.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        for tick in 101..=112 {
+            let pool = Collider::new(ShapeKind::Block, [0.,10.,0.], sim.rotation,
+                [tick as f64,16.,16.], false).unwrap();
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Arc::new(CollisionWorld::new(vec![pool])));
+            sim.set_surfaces(Arc::new(scene));
+            rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
+        }
+        assert_eq!(sim.motion.state, crate::humanoid_motion::SWIMMING);
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,116,None,0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.pools.iter().filter(|(_, f)| matches!(f, PoolFrame::Tanks(_))).count(), 5);
+        assert!(rewind.pools.iter().filter(|(_, f)| matches!(f, PoolFrame::Index(_))).count() <= 8);
+        let expected = sim.state;
+        let pose = ServerPose { step:Some(100), center:[2.,10.,0.], velocity:[0.;3], rotation:None };
+        rewind.advance(&mut sim,116,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,16);
+        assert_eq!(sim.state.center[1],expected.center[1]);
+        assert_eq!(sim.state.velocity,expected.velocity);
     }
 
     #[test]
