@@ -9931,6 +9931,39 @@ fn legacy_rotate_wakes_under_gravity_with_either_fixed_endpoint() {
 }
 
 #[test]
+fn axial_hinge_load_sleeps_until_moved_across_the_axis() {
+    for reverse in [false,true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.globals().set("reverse",reverse).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 60
+            local base = Instance.new("Part", workspace)
+            base.Anchored,base.CanCollide = true,false
+            base.Position = Vector3.new(0,50,0)
+            tip = Instance.new("Part", workspace)
+            tip.CanCollide = false
+            tip.Position = Vector3.new(2,50,0)
+            a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+            b.Position = Vector3.new(-2,0,0)
+            joint = Instance.new("HingeConstraint",workspace)
+            joint.Attachment0,joint.Attachment1 = if reverse then b else a, if reverse then a else b
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,10,1./60.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().runs;
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("assert((tip.Position-Vector3.new(2,50,0)).Magnitude < 1e-5)").exec().unwrap();
+        assert_eq!(before,state.borrow().runs,"axial load kept stepping, reverse={reverse}");
+        lua.load(r#"
+            a.Position = Vector3.new(0,0,-1)
+            b.Position = Vector3.new(-2,0,-1)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(tip.AssemblyAngularVelocity.X > .01 and tip.Position.Y < 50)").exec().unwrap();
+    }
+}
+
+#[test]
 fn hinge_offset_wakes_from_gravity_in_the_normal_frame_loop() {
     let (lua, ctx, sched) = tests::setup_world(Vec::new());
     lua.load(r#"

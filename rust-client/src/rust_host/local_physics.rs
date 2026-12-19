@@ -3877,7 +3877,20 @@ impl MechanicalConstraintSpec {
         }
         // A pivot can oppose gravity at coincidence. A guide instead
         // reacts through attachment 1, even when the rail is the moving end.
-        if matches!(self.kind, ConstraintKind::Hinge(_) | ConstraintKind::Socket(_)) {
+        if let ConstraintKind::Hinge(spin) = &self.kind {
+            if len3(delta) > PIN_REST_DISTANCE { return None; }
+            // Only the torque along the hinge axis can turn a pinned body.
+            // Stops use attachment 1's rotation relative to attachment 0.
+            let reversed = self.ep0.body().is_some();
+            let Static { world_rot: fixed, .. } = (if reversed { &self.ep1 } else { &self.ep0 })
+                else { return None };
+            let (a,b) = if reversed { (&frame, fixed) } else { (fixed, &frame) };
+            let lever = if reversed { arm } else { scale3(arm, -1.) };
+            let drive = dot3(col0(b), [lever[2], 0., -lever[0]]);
+            return (drive.abs() <= GRAVITY_ARM_EPS
+                || spin.angular_stop(a,b).is_some_and(|stop| stop.blocks(drive))).then_some(i);
+        }
+        if matches!(self.kind, ConstraintKind::Socket(_)) {
             return (len3(delta) <= 1e-6 && arm[0] == 0. && arm[2] == 0.).then_some(i);
         }
         if pivots::pivot(self) {
