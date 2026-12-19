@@ -27,10 +27,11 @@ pub(super) struct Link {
     both: bool,
 }
 
-pub(super) fn anchors(
+pub(super) fn anchors<'w>(
     ctx: &WorldRef,
+    world: &'w World,
     workspace: &str,
-    membership: &mut HashMap<String, bool>,
+    membership: &mut HashMap<&'w str, bool>,
     mut ids: Vec<&str>,
     params: &AgentParameters,
     bounds: Bounds,
@@ -41,13 +42,12 @@ pub(super) fn anchors(
     // The backing node table has no stable iteration order. Break ties
     // between equivalent links consistently across runs.
     ids.sort_unstable();
-    let world = ctx.borrow();
     let mut result = Vec::new();
     for id in ids {
-        let prop = |key| world::get_property_from_world(&world, id, key).ok();
+        let prop = |key| world::get_property_from_world(world, id, key).ok();
         let mut anchor = |key| {
             let att = world::ref_id(&prop(key)?)?;
-            if !in_workspace_root(&world, &att, workspace, membership)
+            if !in_workspace_root(world, &att, workspace, membership)
                 || !world::is_a(ctx, &att, "Attachment")
             {
                 return None;

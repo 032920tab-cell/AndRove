@@ -2016,45 +2016,80 @@ fn polygon_disk_intersects(pts: &mut [[f64; 2]], center: [f64; 2], radius: f64) 
     inside
 }
 
-fn in_workspace_root(
-    world: &World,
-    id: &str,
-    workspace_id: &str,
-    memo: &mut HashMap<String, bool>,
-) -> bool {
-    if id == workspace_id {
-        return false;
+#[test]
+fn navigation_membership_survives_deep_paths_and_skips_leaf_storage() {
+    let mut nodes = vec![
+        json!({"id":"ws","class_name":"Workspace"}),
+        json!({"id":"shallow","class_name":"Part","parent":"n2"}),
+        json!({"id":"cycle","class_name":"Folder","parent":"cycle"}),
+        json!({"id":"lost","class_name":"Part","parent":"cycle"}),
+    ];
+    for i in 0..4100 {
+        let parent = if i == 0 { "ws".to_owned() } else { format!("n{}", i - 1) };
+        nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","parent":parent}));
     }
-    let mut cursor = id.to_owned();
-    let mut chain = Vec::new();
-    let mut steps = 0usize;
+    let world = World::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes}), None).unwrap();
+    let mut memo = HashMap::new();
+    assert!(in_workspace_root(&world, "n4099", "ws", &mut memo));
+    assert!(in_workspace_root(&world, "shallow", "ws", &mut memo));
+    assert!(!memo.contains_key("shallow"));
+    assert!(!in_workspace_root(&world, "lost", "ws", &mut memo));
+    let roots = HashSet::from(["n0".to_owned()]);
+    let mut characters = HashMap::<&str, bool>::new();
+    assert!(under_any(&world, "n4099", &roots, &mut characters));
+    assert!(under_any(&world, "shallow", &roots, &mut characters));
+    assert!(!under_any(&world, "lost", &roots, &mut characters));
+}
+
+// Memoize borrowed parents only. A provisional false breaks cycles; once
+// the walk ends, propagate its result back through just the new entries.
+fn ancestor_match<'w, K>(
+    world: &'w World,
+    mut cursor: Option<&'w str>,
+    memo: &mut HashMap<K, bool>,
+    classify: impl Fn(&str, &str) -> Option<bool>,
+) -> bool
+where
+    K: From<&'w str> + std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
+    let start = cursor;
+    let mut added = 0;
     let answer = loop {
-        if let Some(&known) = memo.get(&cursor) {
-            break known;
+        let Some(id) = cursor else { break false };
+        if let Some(&known) = memo.get(id) { break known; }
+        let Some((class, true, parent)) = world.nodes.ancestry_ref(id) else { break false };
+        if let Some(result) = classify(id, class) {
+            memo.insert(id.into(), result);
+            break result;
         }
-        steps += 1;
-        if steps > 4096 || !world.nodes.is_live(&cursor) {
-            break false;
-        }
-        let Some(cls) = world.nodes.class_name(&cursor) else {
-            break false;
-        };
-        if cls == "Workspace" {
-            break cursor == workspace_id;
-        }
-        if cls == "WorldModel" {
-            break false;
-        }
-        chain.push(cursor.clone());
-        let Some(parent) = world.nodes.live_parent(&cursor) else {
-            break false;
-        };
+        memo.insert(id.into(), false);
+        added += 1;
         cursor = parent;
     };
-    for item in chain {
-        memo.insert(item, answer);
+    if answer {
+        cursor = start;
+        for _ in 0..added {
+            let Some(id) = cursor else { break };
+            *memo.get_mut(id).unwrap() = true;
+            cursor = world.nodes.ancestry_ref(id).and_then(|(_, _, parent)| parent);
+        }
     }
     answer
+}
+
+fn in_workspace_root<'w>(
+    world: &'w World,
+    id: &str,
+    workspace_id: &str,
+    memo: &mut HashMap<&'w str, bool>,
+) -> bool {
+    let Some((class, true, parent)) = world.nodes.ancestry_ref(id) else { return false };
+    if matches!(class, "Workspace" | "WorldModel") { return false; }
+    ancestor_match(world, parent, memo, |node, class| match class {
+        "Workspace" => Some(node == workspace_id),
+        "WorldModel" => Some(false),
+        _ => None,
+    })
 }
 
 fn character_roots(world: &World, workspace_id: &str) -> HashSet<String> {
@@ -2065,34 +2100,18 @@ fn character_roots(world: &World, workspace_id: &str) -> HashSet<String> {
 }
 
 /// Whether `id` is a descendant of any of `roots` (memoized per ancestor).
-fn under_any(
-    world: &World,
+fn under_any<'w, K>(
+    world: &'w World,
     id: &str,
     roots: &HashSet<String>,
-    memo: &mut HashMap<String, bool>,
-) -> bool {
-    let mut chain = Vec::new();
-    let mut cursor = world.nodes.live_parent(id);
-    let answer = loop {
-        let Some(current) = cursor else {
-            break false;
-        };
-        if let Some(&known) = memo.get(&current) {
-            break known;
-        }
-        if roots.contains(&current) {
-            break true;
-        }
-        if chain.len() > 4096 {
-            break false;
-        }
-        cursor = world.nodes.live_parent(&current);
-        chain.push(current);
-    };
-    for item in chain {
-        memo.insert(item, answer);
-    }
-    answer
+    memo: &mut HashMap<K, bool>,
+) -> bool
+where
+    // The monitor retains owned keys between frames; a single build borrows.
+    K: From<&'w str> + std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
+    let Some((_, true, parent)) = world.nodes.ancestry_ref(id) else { return false };
+    ancestor_match(world, parent, memo, |node, _| roots.contains(node).then_some(true))
 }
 
 #[derive(Debug, PartialEq)]
@@ -2994,7 +3013,7 @@ impl NavWorld {
             .cloned()
             .or_else(|| world.nodes.first_live_id_of_class("Workspace"))?;
 
-        let mut ws_memo: HashMap<String, bool> = HashMap::new();
+        let mut ws_memo = HashMap::new();
         let mut is_basepart_cache: HashMap<String, bool> = HashMap::new();
 
         // Cached class lists keep these passes independent of the size of
@@ -3072,7 +3091,7 @@ impl NavWorld {
         // floor under it, and a wall inside a Humanoid model doesn't block).
         // So an agent's own character never blocks its path.
         let character_roots = character_roots(&world, &workspace_id);
-        let mut character_memo: HashMap<String, bool> = HashMap::new();
+        let mut character_memo = HashMap::<&str, bool>::new();
         // Share nearest-ancestor lookups across sibling obstacles, including
         // misses. Keep this cache local so reparenting takes effect next scan.
         let mut inherited = HashMap::new();
@@ -3279,7 +3298,7 @@ impl NavWorld {
                 solids.swap_remove(slot);
             }
         }
-        let anchors = links::anchors(ctx, &workspace_id, &mut ws_memo, link_ids, params, query_bounds);
+        let anchors = links::anchors(ctx, &world, &workspace_id, &mut ws_memo, link_ids, params, query_bounds);
         drop(rows);
         drop(world);
 

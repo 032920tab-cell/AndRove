@@ -490,8 +490,8 @@ impl RigFilter {
             for key in keys {
                 let Some(mut id) = read_prop_non_materializing(world,&link,class,key)
                     .and_then(|v| world::ref_id(&v)) else { continue };
-                for _ in 0..4096 {
-                    if id == workspace || filter.endpoints.contains(&id) { break; }
+                // Already tracked ancestors terminate both shared paths and cycles.
+                while id != workspace && !filter.endpoints.contains(&id) {
                     let parent = world.nodes.live_parent(&id);
                     filter.endpoints.insert(id);
                     let Some(next) = parent else { break };
