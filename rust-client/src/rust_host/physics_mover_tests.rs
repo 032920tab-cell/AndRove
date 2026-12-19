@@ -3212,6 +3212,35 @@ fn rail_turnaround_hits_a_body_falling_into_the_sweep() {
 }
 
 #[test]
+fn nearby_rail_turnarounds_preserve_unrelated_freefall_clock() {
+    run(r#"
+        workspace.Gravity=144
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        local post=body(1.4)
+        post.Size,post.CanCollide=v(.25,4,.25),true
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        for _,hz in {60,15} do
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            local free=body(100)
+            free.CanCollide=true
+            free.AssemblyLinearVelocity=v(6,3,0)
+            workspace:StepPhysics(1/hz)
+            local steps=60/hz
+            local drop=144*steps*(steps+1)/(2*60*60)
+            near(free.Position,v(100+6/hz,50+3/hz-drop,0),"unrelated fall "..hz)
+            near(free.AssemblyLinearVelocity,v(6,3-144/hz,0),"gravity speed")
+            free:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn isolated_rail_rebounds_do_not_substep_distant_bodies() {
     run(r#"
         workspace.Gravity=72

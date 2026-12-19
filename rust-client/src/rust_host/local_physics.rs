@@ -4451,6 +4451,7 @@ struct SimulatedAssembly {
     walk: Option<Box<physics_walk::Walk>>,
     horizontal_drive: bool,
     split_gravity: bool,
+    regular_fall: bool,
     joint_count: u8,
     // Valid only for this solver pass; edits are visible on the next step.
     air_disabled: bool,
@@ -5385,6 +5386,7 @@ fn run_simulation(
             walk,
             horizontal_drive: false,
             split_gravity: false,
+            regular_fall: false,
             joint_count: 0,
             air_disabled: false,
             movers: combined_movers,
@@ -5852,6 +5854,27 @@ fn run_simulation(
         }
     }
     let substeps = regular_steps.max(boundaries.len());
+    // Preserve the ordinary semi-implicit gravity clock for isolated
+    // free bodies. Extra impact times subdivide their drift, not the
+    // gravity kick. Bodies near a contact still need every force sample.
+    let extra_steps = substeps > regular_steps && gravity != 0. && water.is_none() && atmosphere.is_none();
+    if extra_steps {
+        let sensors = signals::may_observe_touches(lua).then_some(&passive);
+        for i in 0..assemblies.len() {
+            let body = &assemblies[i];
+            if body.joint_count != 0 || !body.movers.is_empty() || body.controller_driven
+                || body.humanoid_id.is_some() || body.walk.is_some() || body.grounded
+                || body.humanoid_flying || body.split_gravity { continue; }
+            if body.can_collide || (body.can_touch && sensors.is_some()) {
+                let extent = len3(body.collision_half()) + len3(sub3(body.center(),body.pos));
+                let area = Aabb3::from_center_extents(body.center(),[extent;3])
+                    .swept(scale3(body.lin_vel,dt)).swept([0.,-gravity*dt*dt,0.]);
+                if rod::sweep_candidate(body,&assemblies,[Some(i),None],colliders,sensors,dt,gravity,
+                    area, |bounds| area.overlaps(bounds,TOUCH_MARGIN)) { continue; }
+            }
+            assemblies[i].regular_fall = true;
+        }
+    }
     let mut sensor_scene = (substeps > 1 && bound_controllers.iter().any(|(_, _, d)| d.needs_probe()))
         .then(|| controller::sensor_scene(&assemblies, controller_lookup.as_ref().unwrap()));
     let mut elapsed = 0.;
@@ -5885,6 +5908,9 @@ fn run_simulation(
         // The part frames used for air loads still describe the start of
         // this substep. Sample gusts at that same instant, as sensors do.
         let air_time = start_time + elapsed;
+        let gravity_span = if !extra_steps { h }
+            else if (elapsed - (elapsed/regular_h).round()*regular_h).abs() <= TIME_EPS { regular_h }
+            else { 0. };
         elapsed = end;
         // Velocity and position drives sample the end of each solver step.
         // Keep the authored base angle, not the previous sampled target.
@@ -5920,7 +5946,8 @@ fn run_simulation(
         }
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
-            asm.freefall_y = asm.lin_vel[1] - gravity * h;
+            let force_span = if asm.regular_fall { gravity_span } else { h };
+            asm.freefall_y = asm.lin_vel[1] - gravity * force_span;
             if !asm.movers.is_empty() {
                 if let Some(walk) = &mut asm.walk {
                     walk.motion.velocity = asm.lin_vel;
@@ -5930,7 +5957,7 @@ fn run_simulation(
             }
             if let Some(path) = &mut asm.arcs { path.clear(); }
             let acceleration = if asm.split_gravity { 0.5 * gravity } else { gravity };
-            accumulate_forces(ctx, asm, acceleration, h, mover_loads);
+            accumulate_forces(ctx, asm, acceleration, force_span, mover_loads);
             if let Some(air) = &atmosphere {
                 air.apply(ctx, asm, h, air_time);
             }
