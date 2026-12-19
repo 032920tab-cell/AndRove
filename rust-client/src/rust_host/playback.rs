@@ -235,6 +235,7 @@ struct Store {
     preload_order: std::collections::VecDeque<Rc<str>>,
     animation_errors: HashMap<String, String>,
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
+    local_curves: HashMap<String, Rc<crate::rust_host::curves::CurvePreview>>,
     local_graphs: HashMap<String, Rc<animation_parameters::LocalGraph>>,
     player_parameters: HashMap<String, mlua::Table>,
     players: HashMap<String, animation_player::Player>,
@@ -267,6 +268,9 @@ pub(super) fn animation_bytes(lua: &Lua) -> usize {
     let mut rigs = std::collections::HashSet::new();
     let mut bytes = store.animation_clips.capacity() * size_of::<(String, Rc<animation_clip::Clip>)>()
         + store.tracks.capacity() * size_of::<Rc<RefCell<TrackState>>>();
+    for (name, preview) in &store.local_curves {
+        bytes += name.capacity() + preview.bytes;
+    }
     for (name, clip) in &store.animation_clips {
         bytes += name.capacity();
         if clips.insert(Rc::as_ptr(clip)) {

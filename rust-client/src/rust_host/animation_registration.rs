@@ -324,16 +324,21 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
         })
         .ok_or_else(|| err("invalid animation for this provider or world"))?;
     let mut clip = sequence(lua, ctx, &id)?;
-    if world::is_a(ctx, &id, "CurveAnimation") {
+    let preview = if world::is_a(ctx, &id, "CurveAnimation") {
         let frames = crate::rust_host::curves::animation_frames(ctx, &id)?;
         clip["length"] = frames.last().map(|frame| frame["time"].clone()).unwrap_or(json!(0.));
         clip["keyframes"] = Json::Array(frames);
+        Some(Rc::new(crate::rust_host::curves::CurvePreview::capture(ctx,&id)?))
+    } else { None };
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &clip).map_err(mlua::Error::external)?;
+    if let Some(tree) = &preview {
+        serde_json::to_writer(&mut digest, tree).map_err(mlua::Error::external)?;
     }
-    let bytes = serde_json::to_vec(&clip).map_err(mlua::Error::external)?;
     let reference = format!(
         "{}://rove-{:x}",
         if active { "active" } else { "hash" },
-        Sha256::digest(&bytes)
+        digest.finalize()
     );
     let (inserted, previous_error) = {
         let mut store = ensure_store(lua);
@@ -345,6 +350,13 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
         if !store.knows_animation(&reference) && store.animation_count() >= MAX_ANIMATION_REFERENCES {
             return Err(err("animation asset request limit exceeded"));
         }
+        if let Some(tree) = preview {
+            if tree.bytes > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes) {
+                return Err(err("curve preview cache limit exceeded"));
+            }
+            store.animation_clip_bytes += tree.bytes;
+            store.local_curves.insert(reference.clone(),tree);
+        }
         (store.animation_requested.insert(reference.clone()), store.animation_errors.remove(&reference))
     };
     if let Err(error) =
@@ -354,6 +366,9 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
         // A failed validation must not cancel another fetch. A signal error
         // after commit, on the other hand, must not undo a valid clip.
         if !store.animation_clips.contains_key(&reference) {
+            if let Some(tree) = store.local_curves.remove(&reference) {
+                store.animation_clip_bytes -= tree.bytes;
+            }
             if inserted {
                 store.animation_requested.remove(&reference);
             }

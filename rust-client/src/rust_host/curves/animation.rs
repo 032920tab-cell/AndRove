@@ -1,6 +1,127 @@
 //! Snapshot authored channels into the same timeline used by curve assets.
 use super::*;
 
+#[derive(Serialize)]
+struct PreviewNode {
+    parent: Option<usize>,
+    class: String,
+    name: String,
+    properties: serde_json::Map<String, Json>,
+    keys: Option<Arc<Data>>,
+}
+
+#[derive(Serialize)]
+pub(in crate::rust_host) struct CurvePreview {
+    nodes: Vec<PreviewNode>,
+    #[serde(skip)]
+    pub(in crate::rust_host) bytes: usize,
+}
+
+impl CurvePreview {
+    pub(in crate::rust_host) fn capture(ctx: &WorldRef, root: &str) -> mlua::Result<Self> {
+        let mut nodes = Vec::new();
+        let mut pending = vec![(root.to_owned(), None)];
+        let mut bytes = 0;
+        while let Some((id, parent)) = pending.pop() {
+            let kind = class(ctx, &id)?;
+            if parent.is_some()
+                && !stores_keys(&kind)
+                && !matches!(
+                    kind.as_str(),
+                    "Folder" | "Vector3Curve" | "EulerRotationCurve"
+                )
+            {
+                continue;
+            }
+            let name = ctx.borrow().nodes.get(&id).unwrap().name.clone();
+            let mut properties = serde_json::Map::new();
+            let fields: &[&str] = match kind.as_str() {
+                "CurveAnimation" => &["Priority", "Loop"],
+                "EulerRotationCurve" => &["RotationOrder"],
+                _ => &[],
+            };
+            for &key in fields {
+                properties.insert(key.into(), world::get_property(ctx, &id, key)?);
+            }
+            let keys = if stores_keys(&kind) {
+                let keys = data(ctx, &id)?;
+                keys.len()?;
+                bytes += keys.bytes();
+                Some(keys)
+            } else {
+                None
+            };
+            bytes += name.len() + kind.len() + 256;
+            if bytes > MAX_BYTES || nodes.len() >= 65536 || name.len() > 1024 {
+                return Err(err("curve preview exceeds storage limit"));
+            }
+            let index = nodes.len();
+            nodes.push(PreviewNode {
+                parent,
+                class: kind,
+                name,
+                properties,
+                keys,
+            });
+            pending.extend(
+                world::children(ctx, &id)
+                    .into_iter()
+                    .rev()
+                    .map(|id| (id, Some(index))),
+            );
+        }
+        Ok(Self { nodes, bytes })
+    }
+
+    pub(in crate::rust_host) fn advance(
+        &self,
+        lua: &Lua,
+        ctx: &WorldRef,
+        ids: &mut Vec<String>,
+    ) -> mlua::Result<bool> {
+        let node = &self.nodes[ids.len()];
+        let parent = node.parent.map(|i| ids[i].as_str());
+        if parent.is_some_and(|id| !ctx.borrow().nodes.is_live(id)) {
+            return Err(err("curve preview was destroyed during loading"));
+        }
+        let value = world::create_initialized_instance(
+            lua,
+            ctx,
+            &node.class,
+            parent,
+            Some((&node.name, node.properties.clone())),
+            None,
+        )?;
+        let id = world::instance_id(&value).ok_or_else(|| err("invalid curve preview node"))?;
+        ids.push(id.clone());
+        if let Some(keys) = &node.keys {
+            let actor = world::uses_actor_namespace(ctx);
+            let mut w = ctx.borrow_mut();
+            w.curve_state.put(
+                &id,
+                Entry {
+                    data: keys.clone(),
+                    received_revision: None,
+                },
+            )?;
+            if actor {
+                let state = w.curve_state.record(&id);
+                if crate::json_bounds::encoded_len(&state) > 64 * 1024 {
+                    return Err(err("curve exceeds actor preview limit"));
+                }
+                let row = w
+                    .effects
+                    .get_mut("mutations")
+                    .and_then(Json::as_array_mut)
+                    .and_then(|rows| rows.iter_mut().rev().find(|r| r["node"]["id"] == id))
+                    .ok_or_else(|| err("missing curve preview creation"))?;
+                row["node"]["curve_state"] = state;
+            }
+        }
+        Ok(ids.len() == self.nodes.len())
+    }
+}
+
 #[derive(Default)]
 struct Joint {
     position: [Option<Arc<Data>>; 3],
@@ -124,7 +245,11 @@ pub(in crate::rust_host) fn animation_frames(ctx: &WorldRef, id: &str) -> mlua::
     // The editable tree also needs one Keyframe and all intermediate
     // folders/poses per sample. Count shared ancestors only once.
     let mut paths = std::collections::HashSet::new();
-    for path in joints.iter().map(|j| &j.0).chain(numbers.iter().map(|n| &n.0)) {
+    for path in joints
+        .iter()
+        .map(|j| &j.0)
+        .chain(numbers.iter().map(|n| &n.0))
+    {
         for depth in 1..=path.len() {
             paths.insert(&path[..depth]);
         }

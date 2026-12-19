@@ -375,12 +375,28 @@ fn local_curve_registration_snapshots_motion_and_markers() {
         jaw.Name="JawDrop"
         jaw:InsertKey(FloatCurveKey.new(.5,.75))
         assert(not pcall(function() game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(clip) end))
+        local linear=provider:RegisterAnimationClip(clip)
+        local a,b=FloatCurveKey.new(0,1),FloatCurveKey.new(1,5)
+        a.RightTangent=4
+        b.LeftTangent=4
+        x:SetKeys({a,b})
         local hash=provider:RegisterAnimationClip(clip)
+        assert(hash~=linear and hash==provider:RegisterAnimationClip(clip))
         x:InsertKey(FloatCurveKey.new(.5,9))
         local active=provider:RegisterActiveAnimationClip(clip)
         clip:Destroy()
         for _,id in {hash,active} do
-            local copy=provider:GetAnimationClipAsync(id)
+            local editable=provider:GetAnimationClipAsync(id)
+            assert(editable:IsA("CurveAnimation") and editable.Length==1 and not editable.Loop)
+            local axis=editable.Root.Position:X()
+            assert(axis:GetKeyAtIndex(1).RightTangent==4)
+            assert(axis:GetValueAtTime(.5)==(if id==hash then 3 else 9))
+            assert(editable.Root.Head.Rotation.RotationOrder==Enum.RotationOrder.YXZ)
+            assert(editable.Step:GetMarkerAtIndex(1).Value=="left")
+            axis:SetKeys({})
+            local again=provider:GetAnimationClipAsync(id)
+            assert(again.Root.Position:X().Length==(if id==hash then 2 else 3))
+            local copy=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
             assert(copy.Name=="Reach" and not copy.Loop and copy.Length==1)
             local mid=copy:GetKeyframes()[16]
             assert(mid.Time==.5 and mid.Root.CFrame.X==(if id==hash then 3 else 9))
@@ -700,7 +716,7 @@ fn cancelled_graph_fetch_cleans_up_nodes_across_frame_boundaries() {
     ctx.borrow_mut().effects.clear();
     step(&lua).unwrap();
     let created = match state(&lua).borrow().pending[0].builder.as_ref().unwrap() {
-        Builder::Graph(_, ids) => ids.clone(),
+        Builder::Graph(_, ids) | Builder::Curves(_, ids) => ids.clone(),
         Builder::Timeline(_) => panic!("expected graph"),
     };
     assert!((2..=NODES_PER_FRAME).contains(&created.len()));
@@ -724,7 +740,7 @@ fn cancelled_request_destroys_partial_tree_without_resuming_the_script() {
     step(&lua).unwrap();
     let created = match state(&lua).borrow().pending[0].builder.as_ref().unwrap() {
         Builder::Timeline(tree) => tree.created.clone(),
-        Builder::Graph(_, _) => panic!("expected timeline"),
+        Builder::Graph(_, _) | Builder::Curves(_, _) => panic!("expected timeline"),
     };
     assert!(!created.is_empty());
     lua.globals().set("pending", thread).unwrap();

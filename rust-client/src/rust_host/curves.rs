@@ -906,7 +906,7 @@ fn sample_rotation(keys: &[RotationKey], time: f64) -> mlua::Result<[f64; 9]> {
 }
 
 mod animation;
-pub(super) use animation::animation_frames;
+pub(super) use animation::{animation_frames, CurvePreview};
 fn axis_child(ctx: &WorldRef, id: &str, axis: &str) -> Option<String> {
     world::children(ctx, id).into_iter().find(|child| {
         ctx.borrow()
