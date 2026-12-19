@@ -3355,6 +3355,53 @@ fn rail_turnaround_hits_a_body_accelerating_into_the_sweep() {
 }
 
 #[test]
+fn rail_turnaround_hits_a_body_pulled_by_a_constraint() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local falling,att=body(1)
+        local anchor,ref=body(1)
+        anchor.Anchored=true
+        anchor.Position=v(1,10,0)
+        q.Size,falling.Size=Vector3.one*.25,Vector3.one*.25
+        q.CanCollide,falling.CanCollide=true,true
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        for _,mode in {"line","reaction","inverse","spring"} do
+            local pull=Instance.new(if mode=="spring" then "SpringConstraint" else "LineForce",workspace)
+            pull.Attachment0,pull.Attachment1=att,ref
+            local force=14400*falling.AssemblyMass
+            if mode=="spring" then
+                pull.Stiffness,pull.Damping,pull.FreeLength=1e4,0,0
+                pull.MaxForce=force
+            elseif mode=="inverse" then
+                pull.InverseSquareLaw,pull.MaxForce=true,force
+                pull.Magnitude=force*2500
+            else
+                pull.Magnitude=force
+                if mode=="reaction" then
+                    pull.Attachment0,pull.Attachment1=ref,att
+                    pull.ReactionForceEnabled=true
+                    pull.ApplyAtCenterOfMass=true
+                end
+            end
+            q.CFrame=p.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            q.AssemblyAngularVelocity=Vector3.zero
+            falling.CFrame=p.CFrame+v(1,1.2,0)
+            falling.AssemblyLinearVelocity=Vector3.zero
+            falling.AssemblyAngularVelocity=Vector3.zero
+            step()
+            local vy=falling.AssemblyLinearVelocity.Y
+            assert(vy>-239 and vy<0,mode.." crossing speed "..vy)
+            pull:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn extra_rail_impacts_preserve_isolated_world_force_travel() {
     run(r#"
         p.Anchored=true

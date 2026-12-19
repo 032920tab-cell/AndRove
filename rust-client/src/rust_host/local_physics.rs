@@ -5798,7 +5798,7 @@ fn run_simulation(
             if regular_steps + boundaries.len() >= cap { break; }
             let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders,
                 sensors, dt, gravity, &mut boundaries,
-                force_travel.get_or_init(|| rod::force_travel(&assemblies,dt)));
+                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt)));
             regular_steps = regular_steps.max(required.min(cap - boundaries.len()));
         }
         // Staggered turnarounds need separate sweeps: a chord alone can
@@ -5813,7 +5813,7 @@ fn run_simulation(
             if used >= rail_cap { break; }
             slider::crossings(&mech_constraints[index], &assemblies, dt, gravity, &mut boundaries,
                 rail_cap.min(cap.max(used+1)) - regular_steps, colliders, sensors,
-                force_travel.get_or_init(|| rod::force_travel(&assemblies,dt)));
+                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt)));
         }
         rail_budget_full = regular_steps + boundaries.len() >= cap;
     }
@@ -5897,7 +5897,7 @@ fn run_simulation(
                 let area = Aabb3::from_center_extents(body.center(),[extent;3])
                     .swept(scale3(body.lin_vel,dt)).swept(scale3(acceleration,dt*dt));
                 if check_contacts && rod::sweep_candidate(body,&assemblies,[Some(i),None],colliders,sensors,dt,gravity,
-                    force_travel.get_or_init(|| rod::force_travel(&assemblies,dt)),
+                    force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt)),
                     area, |bounds| area.overlaps(bounds,TOUCH_MARGIN)) { continue; }
                 // Buoyancy needs every gravity kick, including for a
                 // noncolliding body entering the water mid-frame.
@@ -8039,6 +8039,28 @@ fn separation_axis(delta: [f64; 3], distance: f64, relative: [f64; 3]) -> [f64; 
     }
 }
 
+// Signed impulse on endpoint 1; endpoint 0 receives the opposite.
+fn spring_impulse(mc: &MechanicalConstraintSpec, assemblies: &[SimulatedAssembly], h: f64,
+    p0: [f64;3], p1: [f64;3], v0: [f64;3], v1: [f64;3]) -> Option<[f64;3]> {
+    let ConstraintKind::Spring { stiffness, damping, free_length, max_force, .. } = mc.kind
+        else { return None };
+    if (stiffness <= 0.0 && damping <= 0.0) || max_force <= 0.0 {
+        return None;
+    }
+    let delta = sub3(p1, p0);
+    let dist = len3(delta);
+    let relative = sub3(v1, v0);
+    let dir = separation_axis(delta, dist, relative);
+    let rel_v = dot3(relative, dir);
+    // Solve force against the next extension and point velocity.
+    // Both lever arms affect effective mass, even on a light spring.
+    let inverse = mc.ep0.response(assemblies, p0, dir) + mc.ep1.response(assemblies, p1, dir);
+    let drag = damping + stiffness * h;
+    let force = -(stiffness * (dist - free_length) + drag * rel_v)
+        / (1. + h * drag * inverse);
+    force.is_finite().then(|| scale3(dir, force.clamp(-max_force, max_force) * h))
+}
+
 fn apply_constraint_actuators(
     mc: &MechanicalConstraintSpec,
     assemblies: &mut [SimulatedAssembly],
@@ -8060,36 +8082,20 @@ fn apply_constraint_actuators(
         return;
     }
     if let ConstraintKind::Line(line) = mc.kind {
-        line.apply(mc, assemblies, h);
+        if let Some((start, end, impulse)) = line.sample(mc, assemblies, h) {
+            mc.ep0.push(assemblies, start, impulse);
+            if line.reaction {
+                mc.ep1.push(assemblies, end, scale3(impulse, -1.));
+            }
+        }
         return;
     }
     let (p0, r0, v0, _, inv_m0, _) = eval_endpoint(&mc.ep0, assemblies);
     let (p1, r1, v1, _, inv_m1, _) = eval_endpoint(&mc.ep1, assemblies);
 
     match mc.kind {
-        ConstraintKind::Spring {
-            stiffness,
-            damping,
-            free_length,
-            max_force,
-            ..
-        } => {
-            if (stiffness <= 0.0 && damping <= 0.0) || max_force <= 0.0 {
-                return;
-            }
-            let delta = sub3(p1, p0);
-            let dist = len3(delta);
-            let relative = sub3(v1, v0);
-            let dir = separation_axis(delta, dist, relative);
-            let rel_v = dot3(relative, dir);
-            // Solve force against the next extension and point velocity.
-            // Both lever arms affect effective mass, even on a light spring.
-            let inverse = mc.ep0.response(assemblies, p0, dir) + mc.ep1.response(assemblies, p1, dir);
-            let drag = damping + stiffness * h;
-            let force = -(stiffness * (dist - free_length) + drag * rel_v)
-                / (1. + h * drag * inverse);
-            if force.is_finite() {
-                let impulse = scale3(dir, force.clamp(-max_force, max_force) * h);
+        ConstraintKind::Spring { .. } => {
+            if let Some(impulse) = spring_impulse(mc, assemblies, h, p0, p1, v0, v1) {
                 mc.ep0.push(assemblies, p0, scale3(impulse, -1.));
                 mc.ep1.push(assemblies, p1, impulse);
             }

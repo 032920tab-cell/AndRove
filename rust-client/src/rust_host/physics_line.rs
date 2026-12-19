@@ -95,20 +95,16 @@ impl Line {
         })
     }
 
-    pub(super) fn apply(
+    pub(super) fn sample(
         self,
         mc: &MechanicalConstraintSpec,
-        bodies: &mut [SimulatedAssembly],
+        bodies: &[SimulatedAssembly],
         h: f64,
-    ) {
+    ) -> Option<([f64;3], [f64;3], [f64;3])> {
         let start = mc.ep0.force_point(bodies, self.centered);
         let end = mc.ep1.force_point(bodies, self.centered);
         let delta = sub3(end, start);
-        let Some(impulse) = Self::impulse(delta,self.magnitude,self.inverse_cap,h) else { return };
-        mc.ep0.push(bodies, start, impulse);
-        if self.reaction {
-            mc.ep1.push(bodies, end, scale3(impulse, -1.));
-        }
+        Some((start, end, Self::impulse(delta,self.magnitude,self.inverse_cap,h)?))
     }
 }
 

@@ -451,9 +451,30 @@ pub(super) fn sweep_steps(
 
 // Build once per frame, not once per candidate pair. A world force has
 // a known direction; a thrust in a turning frame can point anywhere.
-pub(super) fn force_travel(bodies: &[SimulatedAssembly], dt: f64) -> Vec<Aabb3> {
+pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[MechanicalConstraintSpec],
+                           dt: f64) -> Vec<Aabb3> {
     let mut travel = Vec::new();
     let zero = Aabb3 { min: [0.;3], max: [0.;3] };
+    for mc in constraints {
+        let (first, reaction) = match mc.kind {
+            ConstraintKind::Line(line) => {
+                let Some((_, _, impulse)) = line.sample(mc, bodies, dt) else { continue };
+                (impulse, line.reaction)
+            }
+            ConstraintKind::Spring { .. } => {
+                let (p0, _, v0, ..) = eval_endpoint(&mc.ep0, bodies);
+                let (p1, _, v1, ..) = eval_endpoint(&mc.ep1, bodies);
+                let Some(impulse) = spring_impulse(mc, bodies, dt, p0, p1, v0, v1) else { continue };
+                (scale3(impulse, -1.), true)
+            }
+            _ => continue,
+        };
+        for (endpoint, sign) in [(mc.ep0.body(), 1.), (mc.ep1.body().filter(|_| reaction), -1.)] {
+            let Some(i) = endpoint else { continue };
+            if travel.is_empty() { travel.resize(bodies.len(), zero); }
+            travel[i] = travel[i].swept(scale3(first, sign * dt / bodies[i].mass));
+        }
+    }
     for (i,body) in bodies.iter().enumerate() {
         for mover in &body.movers {
             // Sample the solver without applying impulses or updating servo telemetry.
