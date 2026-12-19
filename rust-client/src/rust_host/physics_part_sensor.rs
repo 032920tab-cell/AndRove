@@ -230,7 +230,7 @@ fn probe(ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Hit>> {
     if !world::is_a(ctx, &part, "BasePart") {
         return Ok(None);
     }
-    let Some(root) = joint_graph::world_root(ctx, &part) else {
+    let Some(root) = joint_graph::sensor_root(ctx, &part)? else {
         return Ok(None);
     };
     let Some((p, rot)) = read_part_frame(ctx, &part) else {

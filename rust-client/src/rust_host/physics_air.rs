@@ -616,7 +616,9 @@ fn evaluate(
         .get("Workspace")
         .cloned()
         .ok_or_else(|| err("No Workspace"))?;
-    let root = joint_graph::container(ctx, &part, false)?;
+    // Explicit poses still have a valid air field when the parent chain
+    // is streaming. Use workspace time as for an unparented part.
+    let root = joint_graph::sensor_root(ctx, &part)?;
     // The requested velocity, pressure arm and torque refer to the pose
     // origin. Live assembly samples instead use their mass center.
     let mut load = Load::default();
@@ -987,6 +989,23 @@ mod checks {
             local wet = Instance.new("BuoyancySensor", p)
             local air = Instance.new("AtmosphereSensor", p)
             local activity = Instance.new("PhysicsActivitySensor", workspace.Carrier)
+            local foot = Instance.new("Part", workspace.Carrier)
+            foot.Position = Vector3.new(40, 3, 0)
+            local ground = Instance.new("ControllerPartSensor", foot)
+            ground.SearchDistance = 6
+            function checkGround(connected)
+                ground:Sense()
+                assert(ground.SensedPart == (connected and workspace.Baseplate or nil))
+            end
+            function evaluateLoad()
+                return force:EvaluateAsync(Vector3.xAxis*20, Vector3.zero, CFrame.identity)
+            end
+            local baseline = table.pack(evaluateLoad())
+            function checkLoad()
+                local load = table.pack(evaluateLoad())
+                assert(load.n == 3 and load[1].Magnitude > 0)
+                for i = 1, 3 do assert(load[i] == baseline[i]) end
+            end
             function checkWorld(connected)
                 force:Sense()
                 air:Sense()
@@ -995,6 +1014,8 @@ mod checks {
                 assert(math.abs(force.BuoyancyForce.Y - (connected and 800 or 0)) < .01)
                 assert(air.RelativeWindVelocity.X == (connected and 7 or 0))
                 if not connected then assert(not activity.Active) end
+                checkGround(connected)
+                checkLoad()
             end
             checkWorld(true)
         "#).exec().unwrap();
@@ -1006,8 +1027,14 @@ mod checks {
         lua.load("checkWorld(false)").exec().unwrap();
         parent("ws");
         lua.load("checkWorld(true)").exec().unwrap();
+        ctx.borrow_mut().nodes.get_mut("carrier").unwrap().destroyed = true;
+        lua.load("checkWorld(false)").exec().unwrap();
+        ctx.borrow_mut().nodes.get_mut("carrier").unwrap().destroyed = false;
+        lua.load("checkWorld(true)").exec().unwrap();
         parent("carrier");
-        assert!(lua.load("checkWorld(false)").exec().unwrap_err().to_string().contains("cycle"));
+        for call in ["checkWorld(false)", "checkGround(false)", "checkLoad()"] {
+            assert!(lua.load(call).exec().unwrap_err().to_string().contains("cycle"));
+        }
     }
 
     #[test]
