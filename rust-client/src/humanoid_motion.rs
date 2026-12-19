@@ -1103,7 +1103,7 @@ impl Motion {
         let mut lift_ceiling = None;
         if !grounded && (lift_start.is_some() || rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
-            let impact = if let Some((at, low, _, speed)) = lift_start {
+            let mut impact = if let Some((at, low, _, speed)) = lift_start {
                 // Losing downward speed at contact can let the lift hit
                 // its target early. Sweep acceleration and coast separately.
                 let remaining = dt * (1. - at);
@@ -1130,8 +1130,51 @@ impl Motion {
                     (((hit.position[1] - start[1]) / rise).clamp(0., 1.), hit)
                 })
             };
+            let mut roof_velocity = v;
+            if let Some(initial) = airborne_vy.filter(|&vy| multiple_surfaces && lift_start.is_none()
+                && vy >= 0. && dt > 0. && (vy > 0. || v[1] > 0.))
+            {
+                // A wall can hide a roof or keep us under one. Trace only
+                // as far as the first overhead contact, then recast the
+                // remaining rise along the wall if it intervenes first.
+                let apex = if v[1] < 0. { initial / (initial - v[1]) } else { 1. };
+                let delta = v[1] - initial;
+                let mut from = self.position;
+                let mut at = 0.;
+                let mut path = incoming.map(|s| s.clamp(-speed_limit, speed_limit));
+                for _ in 0..MAX_SIDE_HITS {
+                    let until = impact.as_ref().map_or(apex, |(t, _)| *t);
+                    let span = until - at;
+                    if span <= 0. { break; }
+                    let mut to = from;
+                    for axis in [0, 2] { to[axis] += path[axis] * dt * span; }
+                    to[1] = self.position[1] + (initial + 0.5 * delta * until) * dt * until;
+                    let lateral = (to[0] - from[0]).powi(2) + (to[2] - from[2]).powi(2);
+                    if !needs_side_sweep(lateral, to[1] - from[1], radius) { break; }
+                    let bend = 0.5 * delta * dt * span * span;
+                    let Some((_, wall)) = first_side_hit(world, from, to, path, dims, scratch, bend) else {
+                        if at == 0. {
+                            ascent_probe = Some(FlightProbe { start: from, end: to, bend, hit: None });
+                        }
+                        break;
+                    };
+                    at += wall.fraction * span;
+                    let n = wall.normal;
+                    let into = (path[0] * n[0] + path[2] * n[2]) / (n[0] * n[0] + n[2] * n[2]);
+                    for axis in [0, 2] {
+                        from[axis] = wall.position[axis] + n[axis] * 1e-6;
+                        path[axis] -= into * n[axis];
+                        roof_velocity[axis] = path[axis];
+                    }
+                    from[1] = self.position[1] + (initial + 0.5 * delta * at) * dt * at;
+                    let rest = apex - at;
+                    let linear = [path[0], initial + delta * at, path[2]].map(|s| s * dt * rest);
+                    impact = world.jump_head(center(from), linear, 0.5 * delta * dt * rest * rest, radius, scratch)
+                        .map(|(t, hit)| (at + rest * t, hit));
+                }
+            }
             let descent = if let Some((fraction, hit)) = impact {
-                let mut velocity = v;
+                let mut velocity = roof_velocity;
                 if let Some((at, _, _, speed)) = lift_start {
                     velocity[1] = (-gravity * dt * (fraction - at)).min(speed);
                     lift_ceiling = Some((fraction, hit.position[1] - offset));
@@ -1146,7 +1189,15 @@ impl Motion {
                 }));
                 p[1] = position[1].max(lift_start.map_or(self.position[1], |(_, low, _, _)| low[1]));
                 v[1] = 0.;
-                Some((fraction, position, (-gravity * dt * (1. - fraction)).clamp(-TERMINAL_SPEED, 0.)))
+                // The response pass clips the original trajectory once.
+                // Only the reported contact uses the redirected X/Z.
+                let mut peak = position;
+                if lift_start.is_none() {
+                    for axis in [0, 2] {
+                        peak[axis] = self.position[axis] + (p[axis] - self.position[axis]) * fraction;
+                    }
+                }
+                Some((fraction, peak, (-gravity * dt * (1. - fraction)).clamp(-TERMINAL_SPEED, 0.)))
             } else if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && v[1] < 0.) {
                 // A short jump can cross its own takeoff height again in
                 // this step. Split the speed-limited arc at zero velocity
@@ -1179,7 +1230,7 @@ impl Motion {
                     let mut path = v;
                     let lateral = (peak[0] - self.position[0]).powi(2)
                         + (peak[2] - self.position[2]).powi(2);
-                    if multiple_surfaces && needs_side_sweep(lateral, peak[1] - self.position[1], radius) {
+                    if multiple_surfaces && ascent_probe.is_none() && needs_side_sweep(lateral, peak[1] - self.position[1], radius) {
                         let bend = 0.5 * (turnaround.unwrap().2 - incoming_y) * dt * fraction;
                         let hit = first_side_hit(world, self.position, peak, path, dims, scratch, bend);
                         if hit.is_none() {
@@ -1486,6 +1537,7 @@ impl Motion {
             } else if lift_start.is_none() {
                 let probe = flight_probe.as_mut().filter(|_| carry_start.is_none());
                 let bend = remaining_arc.map_or(0., |(a, b)| 0.5 * (b - a) * dt * (1. - offset));
+                let probe = probe.or(ascent_probe.as_mut());
                 sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, bend, &mut |id, hit| {
                     let mut hit = correct_side(id, hit, remaining_arc, offset, 1. - offset);
                     if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
@@ -2460,6 +2512,35 @@ mod tests {
             m.step(&world, &r15(), &fast, &input([1., 0., 0.]), 1./60., &mut vec![]);
             assert_eq!(m.position, [4., (height - 4.).max(3.), 0.]);
             assert_eq!(SIDE_QUERIES.with(|n| n.get()), expected);
+        }
+    }
+
+    #[test]
+    fn wall_redirects_jump_head_away_from_unreachable_roofs() {
+        let mut cfg = params();
+        cfg.gravity = 4000.;
+        for overhead in [true, false] {
+            let roof_x = if overhead { 1. } else { 4. };
+            let world = CollisionWorld::new(vec![
+                block([1.8, 12., 0.], [0.1, 16., 4.]),
+                block([roof_x, 17.3, 0.], [1., 1., 4.]),
+            ]);
+            let mut m = Motion::new([0., 10., 0.], [100., 200., 0.], false);
+            let mut cmd = input([0.; 3]);
+            cmd.keep_velocity = true;
+            let mut roof = None;
+            m.step_with_contacts(&world, &r15(), &cfg, &cmd, 0.1,
+                &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |id, hit| {
+                    if id == 1 { roof = hit; }
+                });
+            assert_eq!(roof.is_some(), overhead, "{m:?}");
+            if let Some(hit) = roof {
+                assert!((hit.fraction - 0.4).abs() < 1e-6);
+                assert!((hit.position[0] - 1.).abs() < 1e-4);
+                assert!(hit.velocity[0].abs() < 1e-6);
+            }
+            assert!((m.position[0] - 1.).abs() < 1e-4);
+            assert!((m.position[1] - if overhead { 7.6 } else { 10. }).abs() < 1e-5);
         }
     }
 
