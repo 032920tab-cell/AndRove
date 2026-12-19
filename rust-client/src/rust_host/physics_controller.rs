@@ -371,7 +371,11 @@ impl Drive {
             };
             let sensed = read_ref(ctx, &sensor, "SensedPart");
             let contact = sensed.as_deref().and_then(|floor| {
-                if floor == root || joint_graph::world_root(ctx, floor).as_ref() != Some(&scene) {
+                // A manual sample can outlive a weld edit. Reject support
+                // anywhere in the driven assembly without clearing the sample.
+                if floor == root || connected.iter().any(|part| part == floor)
+                    || joint_graph::world_root(ctx, floor).as_ref() != Some(&scene)
+                {
                     return None;
                 }
                 let (point, _) =
@@ -1860,6 +1864,50 @@ mod checks {
                 assert(math.abs(body.AssemblyLinearVelocity.X-5.6)<.01,tostring(body.AssemblyLinearVelocity))
             end
         "#)
+    }
+
+    #[test]
+    fn manual_support_rechecks_rigid_membership_on_weld_changes() {
+        for climb in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                local support=Instance.new("Part",workspace)
+                support.Position=v(0,3,-8)
+                support.CanCollide=false
+                local link=Instance.new("Part",workspace)
+                link.Position=v(0,3,-4)
+                link.CanCollide=false
+                local function weld(a,b)
+                    local w=Instance.new("WeldConstraint",a)
+                    w.Part0,w.Part1=a,b
+                    return w
+                end
+                weld(p,link)
+                local controller=g
+                s.UpdateType=Enum.SensorUpdateType.Manual
+                if {climb} then
+                    controller=Instance.new("ClimbController",m)
+                    m.ClimbSensor=s
+                    s.SensorMode=Enum.SensorMode.Ladder
+                end
+                s.SensedPart=support
+                s.HitFrame=CFrame.new()
+                s.HitNormal={climb} and Vector3.zAxis or Vector3.yAxis
+                m.ActiveController=controller
+                assert(controller.Active,"independent support")
+                local joint=weld(link,support)
+                assert(not controller.Active,"indirect self contact")
+                workspace:StepPhysics(.05)
+                assert(p.AssemblyLinearVelocity.Magnitude<.001,"self propulsion")
+                assert(s.SensedPart==support,"manual sample lost")
+                joint.Enabled=false
+                assert(controller.Active,"released support")
+                joint.Enabled=true
+                assert(not controller.Active,"rejoined support")
+                joint:Destroy()
+                assert(controller.Active,"destroyed weld")
+            "#))
+        }
     }
 
     #[test]
