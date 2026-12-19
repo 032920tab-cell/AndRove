@@ -434,6 +434,35 @@ fn live_touch_excludes_indirect_welds_and_rechecks_stationary_pairs() {
 }
 
 #[test]
+fn stats_include_character_contacts_and_drop_invalidated_pairs() {
+    let wall = part("wall","Wall","ws",true,[3.,1.,2.],[0.,5.,0.]);
+    let (lua,ctx,sched) = setup_with(true,vec![wall]);
+    lua.load(r#"
+        stats = game:GetService("Stats")
+        local head = workspace.Tester.Head
+        workspace.Wall.Touched:Connect(function() end)
+        head.Touched:Connect(function() end)
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    let duplicate = BTreeSet::from([(Arc::from("head"), Arc::from("wall"))]);
+    assert_eq!(additional_contacts(&lua, &ctx.borrow(), "ws", Some(&duplicate)), 0);
+    assert_eq!(additional_contacts(&lua, &ctx.borrow(), "ws", None), 1);
+    lua.load(r#"
+        assert(stats.ContactsCount == 1, tostring(stats.ContactsCount))
+        assert(stats.ContactsCount == 1)
+        workspace.Wall.CanTouch = false
+        assert(stats.ContactsCount == 0)
+        workspace.Wall.CanTouch = true
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    lua.load(r#"
+        assert(stats.ContactsCount == 1)
+        workspace.Wall.Parent = Instance.new("WorldModel", workspace)
+        assert(stats.ContactsCount == 0)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn character_loss_does_not_end_unrelated_movers_or_emit_stale_limb_events() {
     for moving in [false, true] {
         let mut body = part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);

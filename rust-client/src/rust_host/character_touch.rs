@@ -247,6 +247,22 @@ pub(super) fn has_contacts(lua: &Lua, uid: u64) -> bool {
     lua.app_data_ref::<ActiveContacts>().is_some_and(|active| active.world == uid && !active.pairs.is_empty())
 }
 
+/// Count the last sample only. Polling here would invent new contacts
+/// between physics steps and repeat the geometry scan on every stats read.
+pub(super) fn additional_contacts(
+    lua: &Lua, w: &world::World, workspace: &str, solver: Option<&ContactPairs>,
+) -> i64 {
+    let Some(active) = lua.app_data_ref::<ActiveContacts>() else { return 0 };
+    if active.world != w.uid || w.services.get("Workspace").map(String::as_str) != Some(workspace) {
+        return 0;
+    }
+    active.pairs.iter().filter(|pair| {
+        !solver.is_some_and(|pairs| pairs.contains(*pair))
+            && local_physics::in_world_root_except(w, &pair.0, workspace, None)
+            && local_physics::in_world_root_except(w, &pair.1, workspace, None)
+    }).count() as i64
+}
+
 pub(super) fn retain_contacts(lua: &Lua, uid: u64, member: impl Fn(&str) -> bool) {
     let Some(mut active) = lua.app_data_mut::<ActiveContacts>() else { return };
     if active.world != uid { return; }

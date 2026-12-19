@@ -9465,22 +9465,24 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
 /// Each persistent pair is stored once. Contact callbacks can destroy or
 /// reparent either part before the next physics step refreshes the set.
 pub(crate) fn contact_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
-    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return 0 };
-    let Ok(st) = state.0.try_borrow() else { return 0 };
     let w = ctx.borrow();
-    if st.world_uid != w.uid { return 0; }
-    let Some(sample) = st.active_touches.get(workspace) else { return 0 };
+    let state = lua.app_data_ref::<LocalPhysicsRef>();
+    let st = state.as_ref().and_then(|state| state.0.try_borrow().ok());
+    let sample = st.as_ref().filter(|s| s.world_uid == w.uid)
+        .and_then(|s| s.active_touches.get(workspace));
+    let extra = super::character_touch::additional_contacts(lua, &w, workspace, sample.map(|s| &s.pairs));
+    let Some(sample) = sample else { return extra };
     // A sample is replaced on each step. Between steps its pairs can
     // only be removed (e.g. CanTouch changes without a hierarchy edit).
     let epoch = w.nodes.header_epoch();
     if let Some((prior, len, count)) = sample.live_count.get() {
-        if prior == epoch && len == sample.pairs.len() { return count; }
+        if prior == epoch && len == sample.pairs.len() { return count + extra; }
     }
     let count = sample.pairs.iter().filter(|(a, b)|
         in_world_root(&w, a, workspace) && in_world_root(&w, b, workspace)
     ).count() as i64;
     sample.live_count.set(Some((epoch, sample.pairs.len(), count)));
-    count
+    count + extra
 }
 
 /// Snapshot of the most recent solver contacts for a live part. Validate
