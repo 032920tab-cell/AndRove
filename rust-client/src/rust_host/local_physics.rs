@@ -6792,7 +6792,7 @@ fn swept_trigger_contacts(
                     }
                     for target in targets {
                         let bounds = swept_member_bounds(other, target);
-                        let Some(window)=crossing_window(start,relative,bounds) else {continue};
+                        let Some(mut window)=crossing_window(start,relative,bounds) else {continue};
                         if filter.suppresses_touch(member.id,target.id) { continue; }
                         if track && (body.local_mesh.is_some() || other.local_mesh.is_some()) {
                             let a = body.local_geometry(ctx,member.id).map(|(_,m)|m);
@@ -6800,7 +6800,7 @@ fn swept_trigger_contacts(
                             if record_mesh_visits(ctx,contacts,member.id,target.id,
                                 precise::sensor(body,member),a,precise::sensor(other,target),b,relative) { continue; }
                         }
-                        if precise::moving_crossing(ctx,body,member,other,target,relative) {
+                        if precise::moving_crossing(ctx,body,member,other,target,relative,track.then_some(&mut window)) {
                             let info=translation_endpoints(track,start,bounds,relative,||
                                 Some((precise::sensor(body,member),precise::sensor(other,target))));
                             record_window(ctx,contacts,member.id,target.id,info,window);
@@ -6851,7 +6851,7 @@ fn swept_trigger_contacts(
                     }
                     return;
                 }
-                let Some(window)=crossing_window(start,delta,col.bounds) else {return};
+                let Some(mut window)=crossing_window(start,delta,col.bounds) else {return};
                 if track && ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
                     let part = precise::sensor(body,member);
                     let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
@@ -6869,7 +6869,8 @@ fn swept_trigger_contacts(
                     if post.is_some_and(|p| record_mesh_visits(ctx,contacts,member.id,&col.id,
                         precise::sensor(body,member),source,p,fixed.as_deref(),delta)) { return; }
                 }
-                if precise::fixed_crossing(ctx,meshes,body,member.id,precise::sensor(body,member),col,delta) {
+                if precise::fixed_crossing(ctx,meshes,body,member.id,precise::sensor(body,member),col,delta,
+                    track.then_some(&mut window)) {
                     let info=translation_endpoints(track,start,col.bounds,delta,||
                         Some((precise::sensor(body,member),precise::posed(ctx,&col.id,col.shape,col.bounds)?)));
                     record_window(ctx,contacts,member.id,&col.id,info,window);
@@ -15949,6 +15950,50 @@ mod tests {
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();
         patch(json!({"CollisionGroupData":{"$bytes_hex":"invalid"}}));
         lua.load("assert(not hit(), 'received matrix lost priority')").exec().unwrap();
+    }
+
+    #[test]
+    fn swept_sensor_events_use_shape_boundaries_inside_overlapping_bounds() {
+        for fixed in [true,false] {
+            for direction in [1,-1] {
+                let (lua,_ctx,sched)=setup_world(Vec::new());
+                lua.globals().set("dir",direction).unwrap();
+                lua.globals().set("fixed",fixed).unwrap();
+                lua.load(r#"
+                    workspace.Gravity=0
+                    local p=Instance.new("Part",workspace)
+                    p.CanCollide=false
+                    p.Position=Vector3.new(-15*dir,30,0)
+                    p.Size=Vector3.one*.2
+                    p.AssemblyLinearVelocity=Vector3.xAxis*(7500*dir)
+                    local bodies={p}
+                    local function add(name,size,x,y)
+                        local s=Instance.new("Part",workspace)
+                        s.Name=name
+                        s.Anchored=fixed
+                        s.Size=size
+                        s.Position=Vector3.new(x,30+y,0)
+                        if not fixed then
+                            s.CanCollide=false
+                            s.AssemblyLinearVelocity=Vector3.xAxis
+                            table.insert(bodies,s)
+                        end
+                        return s
+                    end
+                    add("S",Vector3.one*10,0,4.8).Shape=Enum.PartType.Ball
+                    add("L",Vector3.one,-4,0)
+                    add("R",Vector3.one,4,0)
+                    seen=""
+                    p.Touched:Connect(function(o) seen..="+"..o.Name end)
+                    p.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                    workspace:StepPhysics(.004,bodies)
+                "#).exec().unwrap();
+                let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+                assert!(result.errors.is_empty());
+                let expected=if direction==1 {"+L-L+S-S+R-R"} else {"+R-R+S-S+L-L"};
+                assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"{fixed} {direction}");
+            }
+        }
     }
 
     #[test]

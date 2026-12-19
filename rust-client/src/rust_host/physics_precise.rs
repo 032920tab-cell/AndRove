@@ -154,6 +154,31 @@ pub(super) fn mesh_crossing(
         .map_or(true, |hit| hit.is_some())
 }
 
+// For convex primitives a translation has at most one contact interval.
+// Reuse the forward hit and cast back from the final pose for the exit.
+// Keep the conservative broad-phase window if the solver cannot converge.
+fn timed_crossing(mut a:Solid,b:Solid,delta:[f64;3],window:Option<&mut (f64,f64)>)->bool {
+    let Some(window)=window else {return crossing(a,b,delta)};
+    if oriented(a.shape as u8,&a.rotation)==1 && oriented(b.shape as u8,&b.rotation)==1 {
+        return true;
+    }
+    let length=len3(delta);
+    if length<1e-9 {return crossing(a,b,delta);}
+    let direction=scale3(delta,length.recip());
+    let entry=match a.sweep_direction(&b,direction,length) {
+        Ok(Some((distance,_,_)))=>distance,
+        Ok(None)=>return false,
+        Err(_)=>return true,
+    };
+    if entry>length+1e-7 {return false;}
+    a.position=add3(a.position,delta);
+    if let Ok(Some((back,_,_)))=a.sweep_direction(&b,scale3(direction,-1.),length) {
+        let first=(entry/length).clamp(0.,1.);
+        *window=(first,(1.-back/length).clamp(first,1.));
+    }
+    true
+}
+
 pub(super) fn moving_crossing(
     ctx: &world::WorldRef,
     a: &SimulatedAssembly,
@@ -161,6 +186,7 @@ pub(super) fn moving_crossing(
     b: &SimulatedAssembly,
     right: MemberView<'_>,
     delta: [f64; 3],
+    window: Option<&mut (f64,f64)>,
 ) -> bool {
     let p = sensor(a, left);
     let q = sensor(b, right);
@@ -177,7 +203,7 @@ pub(super) fn moving_crossing(
     if let Some((_, mesh)) = b.local_geometry(ctx, right.id) {
         return mesh_crossing(mesh, q, p, delta);
     }
-    crossing(p, q, delta)
+    timed_crossing(p,q,delta,window)
 }
 
 pub(super) fn moving_touch(
@@ -212,6 +238,7 @@ pub(super) fn fixed_crossing(
     a: Solid,
     col: &StaticCollider,
     delta: [f64; 3],
+    window: Option<&mut (f64,f64)>,
 ) -> bool {
     if col.shape & MESH == 0 {
         if let Some((_, mesh)) = assembly.local_geometry(ctx, member) {
@@ -232,7 +259,7 @@ pub(super) fn fixed_crossing(
         }
         return mesh.cast(&a, delta).map_or(true, |v| v.is_some());
     }
-    posed(ctx, &col.id, col.shape, col.bounds).is_none_or(|b| crossing(a, b, delta))
+    posed(ctx, &col.id, col.shape, col.bounds).is_none_or(|b| timed_crossing(a,b,delta,window))
 }
 
 type LocalGeometry = std::cell::OnceCell<Option<geometry::FixedGeometry>>;
