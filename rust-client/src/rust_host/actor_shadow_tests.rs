@@ -253,6 +253,58 @@ fn queued_pivots_check_the_effective_source_but_not_unrelated_offsets() {
 }
 
 #[test]
+fn direct_worker_pivot_keeps_unrelated_part_motion() {
+    let (lua, root, worker, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    worker.load("workspace.Mover.WorldPivot=CFrame.new(10,0,0)").exec().unwrap();
+    lua.load("workspace.Mover.A.Position=Vector3.new(7,0,0)").exec().unwrap();
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert_eq!(report.applied, 1);
+    for vm in [&lua, &worker] {
+        vm.load("assert(workspace.Mover.WorldPivot.X==10 and workspace.Mover.A.Position.X==7)").exec().unwrap();
+    }
+}
+
+#[test]
+fn worker_world_pivot_write_respects_newer_engine_pivot() {
+    let (lua, root, worker, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    worker.load("workspace.Mover.WorldPivot=CFrame.new(10,0,0)").exec().unwrap();
+    let id = root.borrow().nodes.values().find(|n| n.name == "Mover").unwrap().id.clone();
+    world::set_engine_property(
+        &root, &id, "WorldPivot",
+        json!({"$cframe":{"position":[99,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}), None,
+    ).unwrap();
+    lua.load("assert(workspace.Mover.WorldPivot.X==99)").exec().unwrap();
+    let journal = actor_journal(&actor);
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert_eq!(report.applied, 0);
+    assert_eq!(report.conflicts.len(), 1);
+    for vm in [&lua, &worker] {
+        vm.load("assert(workspace.Mover.WorldPivot.X==99)").exec().unwrap();
+    }
+}
+
+#[test]
+fn worker_position_write_cannot_restore_an_outdated_rotation() {
+    let (lua, root, worker, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    worker.load("workspace.Mover.A.Position=Vector3.new(10,0,0)").exec().unwrap();
+    let id = root.borrow().nodes.values().find(|n| n.name == "A").unwrap().id.clone();
+    world::set_engine_property(
+        &root, &id, "CFrame",
+        json!({"$cframe":{"position":[-2,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}), None,
+    ).unwrap();
+    let journal = actor_journal(&actor);
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert_eq!(report.applied, 0, "{journal:?}");
+    assert_eq!(report.conflicts.len(), 1);
+    for vm in [&lua, &worker] {
+        vm.load("assert(workspace.Mover.A.CFrame.RightVector.Y==1)").exec().unwrap();
+    }
+}
+
+#[test]
 fn queued_model_moves_reject_newer_engine_poses_without_revision_changes() {
     for command in [
         "workspace.Mover:PivotTo(CFrame.new(10,0,0))",

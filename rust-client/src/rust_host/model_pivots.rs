@@ -763,6 +763,13 @@ pub(crate) fn move_members_match(
     ctx: &WorldRef, root: &str, operation: world::ModelMove, writes: &[world::PoseWrite], digest: &str,
 ) -> bool {
     use world::ModelMove;
+    // A direct WorldPivot assignment changes only the pivot. Its source
+    // can be automatic, so compare the effective frame, not the raw field.
+    if matches!(operation, ModelMove::SetWorldPivot) {
+        return writes.len() == 1 && writes[0].id == root
+            && writes[0].fields.contains_key("WorldPivot")
+            && pose_digest(&[], world_pivot(ctx, root, None).ok()) == digest;
+    }
     let Ok(ids) = descendants(ctx, root) else { return false };
     if let ModelMove::Primary(ref anchor) = operation {
         if !ids.contains(anchor) || !matches!(primary(ctx, root), Ok(Some(id)) if &id == anchor) {
@@ -1200,7 +1207,10 @@ fn set_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::R
         kind: Kind::Model,
         frame: value,
     };
-    let mut changes = world::apply_pose_batch(ctx, writes(&[record]), false)?;
+    let digest = actor_pose_digest(ctx, &[], before);
+    let mut changes = world::apply_model_pose(
+        ctx, writes(&[record]), id, digest, world::ModelMove::SetWorldPivot,
+    )?;
     if before.is_some_and(|v| v != value) && !changes.iter().any(|(_, key)| key == "WorldPivot") {
         changes.push((id.into(), "WorldPivot".into()));
     }

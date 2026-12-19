@@ -93,6 +93,7 @@ pub(crate) fn apply_pose_command(
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum ModelMove {
     Pivot,
+    SetWorldPivot,
     Translate,
     Primary(String),
     MoveTo([f64; 3]),
