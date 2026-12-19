@@ -578,14 +578,8 @@ impl Body {
             faces.push(indices);
         }
         let closed = closed_edges(&edges);
-        // Reuse decode-time counts for volume tests without changing
-        // the strict shell used by surface and motion queries.
-        let welded_shell = welded && {
-            for count in edges.values_mut() {
-                *count = if *count % 2 == 0 { 2 } else { 1 };
-            }
-            closed_edges(&edges)
-        };
+        // Classify volume queries separately from strict manifold checks.
+        let welded_shell = welded && paired_edges(&edges, true);
         // Unreferenced vertices do not occupy space or establish containment.
         let mut remap = vec![0; vertices.len()];
         let mut next_index = 0;
@@ -3941,7 +3935,8 @@ fn sweep_world(
                                 }
                             }
                         } else {
-                            let target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                            let mut target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                            target.use_welded_volume();
                             if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)?
                             {
                                 if better(hit.distance, candidate, &best) {
@@ -4041,7 +4036,8 @@ fn shapecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
         ));
     }
     let mut work = 0;
-    let source = Body::load(ctx, &id, pose, size, &mut work)?;
+    let mut source = Body::load(ctx, &id, pose, size, &mut work)?;
+    source.use_welded_volume();
     sweep_world(
         lua,
         ctx,

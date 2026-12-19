@@ -4472,6 +4472,43 @@ fn corner_rays_stop_inside_mesh_solids_but_not_cavities() -> mlua::Result<()> {
 }
 
 #[test]
+fn casts_skip_welded_mesh_exits_but_hit_entries() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v=Vector3.new
+        local model=Instance.new("Model")
+        for _,x in {0,8} do
+            local p=Instance.new("Part",model)
+            p.Size,p.Position=Vector3.one*8,v(x,0,x)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored,mesh.Parent=true,workspace
+        local wall=Instance.new("Part",workspace)
+        wall.Anchored,wall.Size,wall.Position=true,v(32,1,32),v(0,-12,0)
+        local probe=Instance.new("Part")
+        probe.Size=Vector3.one
+        local down=v(0,-24,0)
+        local function check(origin,expected)
+            probe.Position=origin
+            local function hit(kind,r)
+                assert(r and r.Instance==expected,kind.." from "..tostring(origin))
+            end
+            hit("block",workspace:Blockcast(probe.CFrame,probe.Size,down))
+            hit("sphere",workspace:Spherecast(origin,.5,down))
+            hit("shape",workspace:Shapecast(probe,down))
+            hit("ray",workspace:Raycast(origin,down))
+        end
+        for _,x in {0,8} do
+            check(v(x,0,x),wall)
+            check(v(x,8,x),mesh)
+            check(v(x,0,8-x),wall)
+        end
+        probe.Anchored,probe.Position,probe.Parent=true,Vector3.zero,workspace
+        assert(workspace:Shapecast(mesh,down).Instance==wall,"enclosing cast source")
+    "#).exec()
+}
+
+#[test]
 fn raycast_skips_the_mesh_it_starts_inside() -> mlua::Result<()> {
     // A closed box mesh around the origin (half size 2).
     let (solid_v, solid_f) = mesh_box([0., 0., 0.], 2., 0, false);

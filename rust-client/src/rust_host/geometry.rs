@@ -622,11 +622,17 @@ type MeshEdges = std::collections::HashMap<(MeshPointKey, MeshPointKey), usize>;
 // along their shared line. Unlike signed mass integration, ray and
 // overlap queries must also accept inconsistent triangle winding.
 fn closed_edges(edges: &MeshEdges) -> bool {
+    paired_edges(edges, false)
+}
+
+fn paired_edges(edges: &MeshEdges, allow_welds: bool) -> bool {
     let mut odd = std::collections::HashSet::new();
     for (&(a, b), &count) in edges {
         match count {
             2 => continue,
             1 => {}
+            _ if allow_welds && count % 2 == 0 => continue,
+            _ if allow_welds => {}
             _ => return false,
         }
         let delta = sub3(b.map(f64::from_bits), a.map(f64::from_bits));
@@ -655,7 +661,7 @@ fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
             *edges.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
         }
     }
-    closed_edges(&edges)
+    paired_edges(&edges, true)
 }
 /// Odd/even containment along three skewed axes, majority vote (as in
 /// geometry_part_queries), so an axis that grazes an edge is outvoted.
