@@ -146,20 +146,51 @@ fn stored(ctx: &WorldRef, id: &str, key: &str, created: Option<&Json>) -> Option
         node.properties.get(key).cloned()
     }
 }
+#[derive(Default)]
+struct GroupEdit<'a> {
+    matrix: Option<(&'a Json, bool)>,
+    inherit: Option<bool>,
+}
+
+fn matrix_field(key: &str) -> bool {
+    matches!(key, "CollisionGroupData" | "CollisionGroups" | "UseWorkspaceCollisionGroups")
+}
+
 // Resolve ancestry at this action, before the batch commits. A moved folder
 // can switch the table for existing parts several levels below it.
 fn creation_groups(
     world: &world::World, id: &str, nodes: &HashMap<&str, &Json>,
     parents: &HashMap<&str, Option<String>>,
+    edits: &HashMap<&str, GroupEdit<'_>>,
 ) -> mlua::Result<geometry::GroupTable> {
+    if parents.is_empty() && nodes.is_empty() && edits.is_empty() {
+        return geometry::group_table_in_world(world, id);
+    }
+    let mut workspace = world.services.get("Workspace").map_or("", String::as_str);
     let mut at = Cow::Borrowed(id);
     for _ in 0..=nodes.len() + world.nodes.len() {
-        let Some(node) = nodes.get(at.as_ref()) else {
-            if parents.is_empty() && nodes.is_empty()
-                || matches!(world.nodes.class_name(&at), Some("Workspace" | "WorldModel"))
-            {
-                return geometry::group_table_in_world(world, &at);
+        let node = nodes.get(at.as_ref());
+        let class = node.and_then(|n| n["class_name"].as_str())
+            .or_else(|| world.nodes.class_name(&at));
+        if class == Some("Workspace") {
+            return workspace_groups(world, &at, nodes, edits);
+        }
+        if class == Some("WorldModel") {
+            let edit = edits.get(at.as_ref());
+            let inherit = edit.and_then(|e| e.inherit).unwrap_or_else(|| match node {
+                Some(n) => n["properties"]["UseWorkspaceCollisionGroups"] == true,
+                None => matches!(world::get_property_from_world(world, &at, "UseWorkspaceCollisionGroups"), Ok(Json::Bool(true))),
+            });
+            if inherit { break; }
+            if let Some((data, text)) = edit.and_then(|e| e.matrix) {
+                return geometry::decode_group_table(data, text);
             }
+            return match node {
+                Some(n) => created_matrix(n).unwrap_or_else(|| geometry::decode_group_table(&Json::String(String::new()), true)),
+                None => geometry::stored_model_groups(world, &at),
+            };
+        }
+        let Some(node) = node else {
             let parent = match parents.get(at.as_ref()) {
                 Some(value) => value.as_deref().map(Cow::Borrowed),
                 None => world.nodes.live_parent_str(&at),
@@ -168,19 +199,6 @@ fn creation_groups(
             at = parent;
             continue;
         };
-        let props = &node["properties"];
-        let model = node["class_name"] == "WorldModel";
-        if model && props["UseWorkspaceCollisionGroups"] == true { break; }
-        if model || node["class_name"] == "Workspace" {
-            if let Some(data) = props.get("CollisionGroupData") {
-                return geometry::decode_group_table(data, false);
-            }
-            if let Some(text) = props.get("CollisionGroups") {
-                return geometry::decode_group_table(text, true);
-            }
-            if model { return geometry::decode_group_table(&Json::String(String::new()), true); }
-            break;
-        }
         let parent = match parents.get(at.as_ref()) {
             Some(value) => value.as_deref(),
             None => node["parent"].as_str().or_else(|| node["parent"]["$ref"].as_str()),
@@ -188,7 +206,28 @@ fn creation_groups(
         let Some(parent) = parent else { break };
         at = Cow::Borrowed(parent);
     }
-    geometry::group_table_in_world(world, world.services.get("Workspace").map_or("", String::as_str))
+    if workspace.is_empty() {
+        workspace = nodes.iter().find_map(|(&id, n)| (n["class_name"] == "Workspace").then_some(id)).unwrap_or("");
+    }
+    workspace_groups(world, workspace, nodes, edits)
+}
+
+fn created_matrix(node: &Json) -> Option<mlua::Result<geometry::GroupTable>> {
+    let props = &node["properties"];
+    props.get("CollisionGroupData").map(|v| geometry::decode_group_table(v, false))
+        .or_else(|| props.get("CollisionGroups").map(|v| geometry::decode_group_table(v, true)))
+}
+
+fn workspace_groups(
+    world: &world::World, id: &str, nodes: &HashMap<&str, &Json>, edits: &HashMap<&str, GroupEdit<'_>>,
+) -> mlua::Result<geometry::GroupTable> {
+    if let Some((data, text)) = edits.get(id).and_then(|e| e.matrix) {
+        return geometry::decode_group_table(data, text);
+    }
+    if let Some(table) = nodes.get(id).and_then(|node| created_matrix(node)) {
+        return table;
+    }
+    geometry::group_table_in_world(world, id)
 }
 
 struct Alias<'a> {
@@ -488,7 +527,7 @@ pub(super) fn prepare_for_actor<'a>(
     prepare_where(lua, ctx, actions, None, &Default::default(), |action| {
         !relevant(action)
             || action["id"].as_str().is_some_and(|id| listened.contains(id))
-            || any_field_key(action, |key| ENGINE_OBSERVED_KEYS.contains(&key))
+            || any_field_key(action, |key| ENGINE_OBSERVED_KEYS.contains(&key) || matrix_field(key))
     })
 }
 
@@ -541,6 +580,7 @@ fn prepare_where<'a>(
     let mut created = HashMap::<&str, Cow<'_, Json>>::new();
     let mut group_nodes = HashMap::new();
     let mut group_parents = HashMap::new();
+    let mut group_edits = HashMap::<&str, GroupEdit<'_>>::new();
     let track_groups = fresh_rows().any(|a| any_field_key(a, |k|
         matches!(k, "CollisionGroupId" | "CollisionGroup" | "CollisionGroupReplicate")));
     let streaming = previous.is_some() && ctx.borrow().tolerate_unknown_sets;
@@ -567,6 +607,7 @@ fn prepare_where<'a>(
                 if track_groups {
                     group_nodes.remove(id);
                     group_parents.remove(id);
+                    group_edits.remove(id);
                 }
                 pending.remove(id);
                 retired.insert(id);
@@ -578,6 +619,7 @@ fn prepare_where<'a>(
             if let Some(id) = action["node"]["id"].as_str() {
                 if track_groups {
                     group_nodes.insert(id, &action["node"]);
+                    group_edits.remove(id);
                     if action["node"].get("parent").is_some() {
                         group_parents.remove(id);
                     }
@@ -656,6 +698,19 @@ fn prepare_where<'a>(
         let values = state.entry(id.to_owned()).or_default();
         let mut changes = Vec::new();
         let fields = fields(action);
+        if track_groups && matches!(class.as_str(), "WorldModel" | "Workspace")
+            && fields.keys().any(|key| matrix_field(key))
+        {
+            let edit = group_edits.entry(id).or_default();
+            if let Some(&data) = fields.get("CollisionGroupData") {
+                edit.matrix = Some((data, false));
+            } else if let Some(&text) = fields.get("CollisionGroups") {
+                edit.matrix = Some((text, true));
+            }
+            if let Some(inherit) = fields.get("UseWorkspaceCollisionGroups") {
+                edit.inherit = inherit.as_bool();
+            }
+        }
         let received = previous.is_some() || action["sequence"].as_u64().is_some();
         let received_frame = fields
             .get("CFrame")
@@ -766,7 +821,7 @@ fn prepare_where<'a>(
         }
         for (public, wire) in public_aliases {
             let table = std::cell::OnceCell::new();
-            let groups = || table.get_or_init(|| creation_groups(&ctx.borrow(), id, &group_nodes, &group_parents).ok()).as_ref();
+            let groups = || table.get_or_init(|| creation_groups(&ctx.borrow(), id, &group_nodes, &group_parents, &group_edits).ok()).as_ref();
             let group_name = |number| {
                 if number == 0 { return "Default".to_owned(); }
                 groups().map_or("Default", |t| geometry::numeric_group_name(t, number)).to_owned()
@@ -792,7 +847,8 @@ fn prepare_where<'a>(
                         group_name,
                     )
                 });
-            if !group_parents.is_empty() {
+            let group_context_changed = !group_parents.is_empty() || !group_edits.is_empty();
+            if group_context_changed {
                 if let Some(number) = alias.numeric_group {
                     alias.current = Some(Cow::Owned(Json::String(group_name(number))));
                 }
@@ -803,7 +859,7 @@ fn prepare_where<'a>(
             let watch_id = public == "CollisionGroup"
                 && super::signals::has_receivers(lua, ctx, id, "property:CollisionGroupId").unwrap_or(false);
             let old_id = watch_id.then(|| {
-                if !group_parents.is_empty() {
+                if group_context_changed {
                     return group_id(alias.current.as_deref().and_then(Json::as_str).unwrap_or("Default"));
                 }
                 values.get("CollisionGroupId").and_then(Option::as_deref).and_then(Json::as_i64)
@@ -1038,6 +1094,39 @@ mod tests {
                     if public == "Value" { assert_eq!(changes[0].value.as_deref(),Some(&json!(3))); }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn collision_group_events_follow_table_and_inheritance_edits() {
+        let actions = [
+            json!({"kind":"set","sequence":1,"id":"p","fields":{"CollisionGroupId":3}}),
+            json!({"kind":"set","sequence":2,"id":"model","fields":{"CollisionGroups":"Default^0^-1\\Inside^3^-1"}}),
+            json!({"kind":"set","sequence":3,"id":"p","fields":{"CollisionGroup":"Inside"}}),
+            json!({"kind":"set","sequence":4,"id":"model","fields":{"UseWorkspaceCollisionGroups":true}}),
+            json!({"kind":"set","sequence":5,"id":"p","fields":{"CollisionGroupId":3}}),
+            json!({"kind":"set","sequence":6,"id":"ws","property":"CollisionGroups","value":"Default^0^-1\\Renamed^3^-1"}),
+            json!({"kind":"set","sequence":7,"id":"p","fields":{"CollisionGroup":"Renamed"}}),
+            json!({"kind":"set","sequence":8,"id":"model","fields":{"UseWorkspaceCollisionGroups":false}}),
+            json!({"kind":"set","sequence":9,"id":"p","fields":{"CollisionGroupId":3}}),
+            json!({"kind":"set","sequence":10,"id":"model","fields":{"CollisionGroupData":""}}),
+            json!({"kind":"set","sequence":11,"id":"p","fields":{"CollisionGroup":"Default"}}),
+        ];
+        for split in (0..actions.len()).rev() {
+            let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+                {"id":"ws","class_name":"Workspace","properties":{"CollisionGroups":"Default^0^-1\\Outside^3^-1"}},
+                {"id":"model","class_name":"WorldModel","parent":"ws","properties":{"CollisionGroupData":""}},
+                {"id":"p","class_name":"Part","parent":"model","properties":{"CollisionGroupId":3}}
+            ],"services":{"Workspace":"ws"}}),None).unwrap();
+            if split > 0 {
+                w.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&actions[..split]}),None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(w));
+            let receipt = prepare(&Lua::new(), &ctx, &actions, Some(split as u64));
+            let mut events: Vec<_> = receipt.0.iter().filter(|(_, changes)| changes.iter().any(|c| c.key == "CollisionGroup"))
+                .map(|(&i,_)| i).collect();
+            events.sort_unstable();
+            assert_eq!(events, [4,8].into_iter().filter(|i| *i >= split).collect::<Vec<_>>(), "split={split}");
         }
     }
 
