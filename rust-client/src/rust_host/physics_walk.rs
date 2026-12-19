@@ -1120,6 +1120,11 @@ impl Nearby<'_> {
                 },
             );
             if !loose && !m.grounded {
+                // Save only the free component for subsequent airborne
+                // steps, even if the script removes the drive this frame.
+                if input.mover_velocity.is_some() {
+                    drift = input.mover_axes.free_launch_motion(drift);
+                }
                 walk.base[0] = drift[0];
                 walk.base[2] = drift[1];
             }

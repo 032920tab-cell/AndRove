@@ -2685,6 +2685,39 @@ fn falling_ceiling_hits_at_constant_relative_speed() {
 }
 
 #[test]
+fn local_line_release_keeps_only_free_conveyor_motion() {
+    for diagonal in [false, true] {
+        run(&format!(r#"
+            local axis=if {diagonal} then v(1,0,1).Unit else Vector3.xAxis
+            local free=v(-axis.Z,0,axis.X)
+            local belt=block(0,1,0,80,2,80)
+            belt.AssemblyLinearVelocity=axis*12+free*3
+            root.CFrame=CFrame.new(0,5,0)
+            h.AutoRotate=false
+            local d=Instance.new("LinearVelocity",root)
+            d.Attachment0=Instance.new("Attachment",root)
+            d.RelativeTo=Enum.ActuatorRelativeTo.World
+            d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            d.LineDirection=axis
+            d.LineVelocity=6
+            d.ForceLimitsEnabled=false
+            h:Move(free,false)
+            steps(1)
+            h.Jump=true
+            steps(1)
+            local horizontal=v(1,0,1)
+            local speed=root.AssemblyLinearVelocity
+            assert(speed.Y>30 and (speed*horizontal-axis*6-free*19).Magnitude<.001,tostring(speed))
+            d:Destroy()
+            h:Move(Vector3.zero,false)
+            steps(2)
+            speed=root.AssemblyLinearVelocity
+            assert((speed*horizontal-free*3).Magnitude<.001,tostring(speed))
+        "#));
+    }
+}
+
+#[test]
 fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
     for vertical in [false, true] {
         for reverse in [false, true] {

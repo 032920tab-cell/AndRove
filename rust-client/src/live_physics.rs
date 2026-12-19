@@ -1352,17 +1352,6 @@ impl LivePhysicsSimulator {
         self.set_limited_mover(velocity, axes, None)
     }
 
-    // A horizontal line controls only its own direction. Never restore
-    // that component on release, or discard the perpendicular one when
-    // a script refreshes the command in midair.
-    fn free_launch_motion(drift: [f64; 2], axes: humanoid_motion::MoverAxes) -> [f64; 2] {
-        if !axes.vertical_free() || drift == [0.; 2] {
-            return [0.; 2];
-        }
-        let [x, _, z] = axes.apply([drift[0], 0., drift[1]], [0.; 3]);
-        [x, z]
-    }
-
     fn set_limited_mover(
         &mut self,
         velocity: Option<[f64; 3]>,
@@ -1386,10 +1375,10 @@ impl LivePhysicsSimulator {
             }
         }
         if self.mover_velocity.is_some() {
-            self.launch_drift = Self::free_launch_motion(self.launch_drift, self.mover_axes);
+            self.launch_drift = self.mover_axes.free_launch_motion(self.launch_drift);
         }
         if velocity.is_some() && (self.mover_velocity.is_none() || axes != self.mover_axes) {
-            self.launch_drift = Self::free_launch_motion(self.launch_drift, axes);
+            self.launch_drift = axes.free_launch_motion(self.launch_drift);
         }
         self.mover_velocity = velocity;
         self.mover_axes = axes;

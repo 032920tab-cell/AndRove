@@ -98,6 +98,16 @@ impl MoverAxes {
         }
     }
 
+    /// Retain only launch motion perpendicular to a horizontal line drive.
+    /// Other drive modes replace the walking controller's launch drift.
+    pub(crate) fn free_launch_motion(self, drift: [f64; 2]) -> [f64; 2] {
+        if !self.vertical_free() || drift == [0.; 2] {
+            return [0.; 2];
+        }
+        let [x, _, z] = self.apply([drift[0], 0., drift[1]], [0.; 3]);
+        [x, z]
+    }
+
     pub(crate) fn vertical_free(self) -> bool {
         match self {
             Self::Full => false,
