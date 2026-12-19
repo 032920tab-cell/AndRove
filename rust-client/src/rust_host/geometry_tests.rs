@@ -1557,6 +1557,40 @@ fn shapecast_handles_empty_terrain_before_and_after_edits() -> mlua::Result<()> 
 }
 
 #[test]
+fn long_margin_rays_keep_ray_distance_limits_and_filtering() -> mlua::Result<()> {
+    let (lua, _ctx) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local function target(x)
+            local part = Instance.new("Part", workspace)
+            part.Anchored = true
+            part.Size = Vector3.new(2, 2, 2)
+            part.Position = Vector3.new(x, 1.6, 0)
+            return part
+        end
+        local near, far = target(14990), target(15010)
+        local params = RaycastParams.new()
+        params.Margin = 1
+        local function cast(length)
+            return workspace:Raycast(Vector3.zero, Vector3.new(length, 0, 0), params)
+        end
+        assert(cast(14000) == nil)
+        for _, length in {15000, 20000, 40000} do
+            local hit = cast(length)
+            assert(hit and hit.Instance == near)
+            assert(math.abs(hit.Distance - 14988.2) < 0.01, hit.Distance)
+        end
+        params.ExcludeInstances = {near}
+        assert(cast(40000) == nil)
+        far.Position = Vector3.new(3000, 4000, 0)
+        local hit = workspace:Raycast(Vector3.zero, Vector3.new(12000, 16000, 0), params)
+        assert(hit and hit.Instance == far and math.abs(hit.Distance - 4997.6) < 0.1)
+        assert(not pcall(function()
+            workspace:Spherecast(Vector3.zero, 1, Vector3.new(1025, 0, 0), params)
+        end))
+    "#).exec()
+}
+
+#[test]
 fn raycast_margin_sweeps_a_sphere_and_preserves_filtering() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![]);
     lua.load(r#"

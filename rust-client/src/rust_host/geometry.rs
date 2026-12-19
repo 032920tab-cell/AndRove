@@ -3910,18 +3910,19 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
     } else {
         Filter::default()
     };
+    let length = full_length.min(MAX_DISTANCE);
     if filter.margin != 0. {
         part_queries::validate_root(ctx, root, "Raycast")?;
         // A ray has no intrinsic size for SizeGradient to scale.
         let radius = filter.margin;
         let filter = Filter { margin: 0., size_gradient: 0., ..filter };
-        return part_queries::sweep_sphere(lua, ctx, root, origin, radius, direction, filter);
+        // Reuse the sphere geometry, but clip displacement using the ray limit.
+        let displacement = scale3(direction, length / full_length);
+        return part_queries::sweep_sphere(lua, ctx, root, origin, radius, displacement, length, filter);
     }
     for x in &mut direction {
         *x /= full_length
     }
-    let length = full_length.min(MAX_DISTANCE);
-
     let best = {
         let world = ctx.borrow();
         part_queries::validate_root_in_world(&world, root, "Raycast")?;
