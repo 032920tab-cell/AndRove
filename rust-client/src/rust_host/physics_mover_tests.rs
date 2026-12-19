@@ -13215,6 +13215,48 @@ fn sleeping_support_keeps_its_last_load_during_unrelated_automatic_steps() {
 }
 
 #[test]
+fn distance_loads_ignore_anchor_spin_until_the_pin_orbits() {
+    for class in ["RopeConstraint", "RodConstraint", "SpringConstraint"] {
+        for reverse in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind", class).unwrap();
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                base = Instance.new("Part", workspace)
+                base.Anchored, base.CanCollide = true, false
+                base.Position = Vector3.new(0,50,0)
+                body = Instance.new("Part", workspace)
+                body.CanCollide, body.Size = false, Vector3.one * 2
+                body.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+                body.Position = Vector3.new(2,46,0)
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",body)
+                a.Position = Vector3.xAxis * 2
+                joint = Instance.new(kind,workspace)
+                joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+                if kind == "SpringConstraint" then
+                    joint.Stiffness,joint.Damping,joint.FreeLength = 480,100,3
+                else
+                    joint.Length = 4
+                end
+                base.AssemblyAngularVelocity = Vector3.xAxis * 3
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,8,1./30.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,6,1./30.);
+            assert_eq!(state.borrow().runs, before, "{class} reverse={reverse} kept stepping");
+            lua.load(r#"
+                assert((body.Position - Vector3.new(2,46,0)).Magnitude < 1e-5)
+                base.AssemblyAngularVelocity = Vector3.zAxis * 3
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./30.);
+            lua.load("assert(body.AssemblyLinearVelocity.Y > 0.1, kind..' '..body.AssemblyLinearVelocity.Y)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn vertical_distance_supports_sleep_then_release_under_gravity() {
     for class in ["RopeConstraint", "RodConstraint"] {
         for (initial, release) in [

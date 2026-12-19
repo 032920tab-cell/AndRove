@@ -3051,6 +3051,13 @@ fn support_point_moves(
     substep_count(dt) > 1
 }
 
+// A translating support can cancel orbital velocity at one instant.
+// Require both the point and the assembly center to be stationary.
+fn stationary_pin(ctx: &world::WorldRef, part: &str, velocity: [f64; 3]) -> bool {
+    velocity == [0.; 3]
+        && read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default() == [0.; 3]
+}
+
 // Rotation about the normal keeps the entire plane invariant, even
 // when its attachment orbits the support's center. Do not round away
 // a tilt: its effect grows with distance from the axis of rotation.
@@ -3213,6 +3220,12 @@ fn moving_support_load(
                     (0., length, physics_winch::Winch::read(ctx, id, length).is_some(), None)
                 }
             };
+            // With no translation, zero point velocity means the pin
+            // stays on the spin axis for the entire frame. Only a cone
+            // can transmit the changing orientation to a distance link.
+            if !plane && cones.is_none() && stationary_pin(ctx, part, velocity) {
+                return false;
+            }
             // Test the same virtual pin samples as the solver without
             // advancing the anchored part or waking a still-slack joint.
             // Single-step frames all sample the same initial pose.
@@ -3920,15 +3933,13 @@ impl MechanicalConstraintSpec {
                         ConstraintKind::Hinge(spin) if self.class == "HingeConstraint"
                             && spin.free_bearing() && cross3(col0(world_rot), *angular) == [0.; 3] => {}
                         ConstraintKind::Socket(socket) if socket.free_bearing() => {}
+                        ConstraintKind::Rod { limits: None, .. }
+                        | ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. } => {}
                         _ => return None,
                     }
-                    // Translation can cancel orbital speed at one instant.
-                    // A pin stays fixed only when both contributions vanish.
                     let att = if self.ep0.body().is_none() { &self.att0_id } else { &self.att1_id };
                     let part = resolve_attachment_part(ctx, att)?;
-                    if read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default() != [0.; 3] {
-                        return None;
-                    }
+                    if !stationary_pin(ctx, &part, *velocity) { return None; }
                     (*world_pos, end)
                 }
             _ => return None,
