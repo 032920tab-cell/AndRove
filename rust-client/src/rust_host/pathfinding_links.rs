@@ -133,8 +133,16 @@ pub(super) fn coincident(a: [f64; 3], b: [f64; 3]) -> bool {
 }
 
 impl Link {
-    pub(super) fn costs_more_than(&self, walk_rate: f64) -> bool {
-        self.cost > walk_rate as f32
+    // Project each ride onto the straight walk. If every ride costs
+    // strictly more than its forward progress, transfers cannot help:
+    // projected progress sums to the start-to-goal distance.
+    pub(super) fn costs_more_than_progress(&self, direction: [f64; 2], walk_rate: f64) -> bool {
+        let [a, b] = self.stops.each_ref().map(|stop| stop.pos);
+        let along = (b[0]-a[0])*direction[0] + (b[2]-a[2])*direction[1];
+        let progress = if self.both { along.abs() } else { along };
+        let fare = f64::from(distance(a,b) * self.cost);
+        let walking = progress * walk_rate;
+        fare > walking + 1e-6 * fare.max(walking.abs()).max(1.)
     }
 
     pub fn still_connects(&self, src: &ComputedWaypoint, dst: &ComputedWaypoint) -> bool {

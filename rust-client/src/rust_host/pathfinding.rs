@@ -2251,16 +2251,17 @@ fn flat_route_compares_link_fares_to_the_actual_floor_rate() {
         end
         local link=Instance.new("PathfindingLink",workspace)
         link.Attachment0,link.Attachment1,link.Label=stop(-40),stop(40),"Shuttle"
+        link.IsBidirectional=false
     "#).exec().unwrap();
     let mut params=AgentParameters::default();
     params.costs.insert("Mud".into(),3.);
-    for (fare, direct) in [(4.,true),(2.,false)] {
+    for (fare, sign, direct) in [(4.,1.,true),(2.,1.,false),(0.1,-1.,true),(0.1,1.,false)] {
         params.costs.insert("Shuttle".into(),fare);
         ROUTE_EXPANSIONS.with(|n| n.set(0));
-        let (status, points) = navigation_compute(&ctx,&params,[-48.,0.,0.],[48.,0.,0.]);
+        let (status, points) = navigation_compute(&ctx,&params,[-48.*sign,0.,0.],[48.*sign,0.,0.]);
         assert_eq!(status,"Success");
         assert_eq!(points.iter().any(|p| p.action=="Custom" && p.label=="Shuttle"),!direct);
-        assert_eq!(ROUTE_EXPANSIONS.with(|n| n.get())==0,direct,"fare {fare}");
+        assert_eq!(ROUTE_EXPANSIONS.with(|n| n.get())==0,direct,"fare {fare}, direction {sign}");
     }
 }
 
@@ -4305,12 +4306,17 @@ fn run_compute(
         );
     }
 
-    // A link with a strictly higher rate cannot beat a straight walk
-    // when no surface or zone discounts the trip. Preserve ties on A*.
+    // Keep ties and any potentially cheaper chain of links on A*.
     if smooth && start_column.is_none() && finish_column.is_none()
-        && nav.links.iter().all(|link| link.costs_more_than(start_cost))
         && start_snapped[1] == finish_snapped[1]
         && start_cost == finish_cost && start_label == finish_label
+        && (nav.links.is_empty() || {
+            let dx = finish_snapped[0] - start_snapped[0];
+            let dz = finish_snapped[2] - start_snapped[2];
+            let length = dx.hypot(dz);
+            let direction = [dx / length, dz / length];
+            nav.links.iter().all(|link| link.costs_more_than_progress(direction, start_cost))
+        })
         && params.covered_edge(start_snapped, finish_snapped)
         && nav.flat_walk(start_snapped, finish_snapped, start_cost, &start_label, params)
     {
