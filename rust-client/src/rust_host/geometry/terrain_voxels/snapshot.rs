@@ -16,6 +16,8 @@ fn aligned_index(index: f64) -> f64 {
 // footprint. Keep the received property immutable and copy it only on
 // the first actual cut. All spatial consumers read the same override.
 pub(super) struct Cuts {
+    source_shape: [usize; 3],
+    source_start: [usize; 3],
     origin: [f64; 3],
     pitch: [f64; 3],
     shape: [usize; 3],
@@ -30,26 +32,58 @@ impl Cuts {
         // Refine only axes where a four-stud boundary splits source
         // cells. Keep the decoded grid within its original work limit.
         let mut split = [1; 3];
-        let mut count = g.occupancy.len();
         for i in 0..3 {
             let pitch = g.cell_size[i];
             let aligned = |v: f64| v.is_finite() && aligned_index(v).fract() == 0.;
             for n in 1..=256 {
-                if count * n > 1_000_000 {
-                    break;
-                }
                 let unit = pitch / n as f64;
                 if aligned(CELL_SIZE / unit) && aligned(g.origin[i] / unit) {
                     split[i] = n;
-                    count *= n;
                     break;
                 }
             }
         }
+        // Sparse receipts can be mostly empty padding. Only scan for
+        // tighter bounds if refining the entire receipt would overflow.
+        let mut start = [0; 3];
+        let mut shape = g.shape;
+        let mut origin = g.origin;
+        let factor = split.iter().product::<usize>();
+        if g.occupancy.len() > 1_000_000 / factor {
+            let [_, ny, nz] = g.shape;
+            let mut first = g.shape;
+            let mut end = [0; 3];
+            for (i, occupied) in g.occupancy.iter().enumerate() {
+                if occupied.as_bool() != Some(true) { continue; }
+                let pos = [i / nz / ny, i / nz % ny, i % nz];
+                for axis in 0..3 {
+                    first[axis] = first[axis].min(pos[axis]);
+                    end[axis] = end[axis].max(pos[axis] + 1);
+                }
+            }
+            if end[0] == 0 { return None; }
+            let extent: [usize; 3] = std::array::from_fn(|i| end[i] - first[i]);
+            let shifted = std::array::from_fn(|i| g.origin[i] + first[i] as f64 * g.cell_size[i]);
+            if extent.iter().product::<usize>() <= 1_000_000 / factor
+                && shifted.iter().all(|v| v.abs() <= f32::MAX as f64)
+            {
+                start = first;
+                shape = extent;
+                origin = shifted;
+            } else {
+                let mut count = g.occupancy.len();
+                for n in &mut split {
+                    if count > 1_000_000 / *n { *n = 1; }
+                    count *= *n;
+                }
+            }
+        }
         Some(Self {
-            origin: g.origin,
+            source_shape: g.shape,
+            source_start: start,
+            origin,
             pitch: std::array::from_fn(|i| g.cell_size[i] / split[i] as f64),
-            shape: std::array::from_fn(|i| g.shape[i] * split[i]),
+            shape: std::array::from_fn(|i| shape[i] * split[i]),
             split,
             indices: Vec::new(),
         })
@@ -82,8 +116,9 @@ impl Cuts {
     fn source_index(&self, i: usize) -> usize {
         let [_, ny, nz] = self.shape;
         let [sx, sy, sz] = self.split;
-        let row = (i / nz / ny / sx) * (ny / sy) + (i / nz % ny) / sy;
-        row * (nz / sz) + (i % nz) / sz
+        let [x,y,z] = self.source_start;
+        let row = (x + i / nz / ny / sx) * self.source_shape[1] + y + (i / nz % ny) / sy;
+        row * self.source_shape[2] + z + (i % nz) / sz
     }
 
     // Replace native layers, not their four-stud average. Freezing a
@@ -157,7 +192,7 @@ impl Cuts {
         };
         if self.split != [1; 3] {
             let [nx, ny, nz] = self.shape;
-            let [sx, sy, sz] = self.split;
+            let sz = self.split[2];
             for key in ["occupancy", "materials"] {
                 let Some(values) = data.get_mut(key).and_then(Json::as_array_mut) else {
                     continue;
@@ -165,7 +200,7 @@ impl Cuts {
                 let mut refined = Vec::with_capacity(nx * ny * nz);
                 for x in 0..nx {
                     for y in 0..ny {
-                        let row = ((x / sx) * (ny / sy) + y / sy) * (nz / sz);
+                        let row = self.source_index((x * ny + y) * nz);
                         for z in 0..nz {
                             refined.push(values[row + z / sz].clone());
                         }
@@ -174,6 +209,7 @@ impl Cuts {
                 *values = refined;
             }
             data["dimensions"] = json!(self.shape);
+            data["origin"] = json!(self.origin);
             data["cell_size"] = json!(self.pitch);
         }
         if target == MATERIAL_AIR {

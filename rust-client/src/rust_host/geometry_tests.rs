@@ -1869,6 +1869,36 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn terrain_cut_refines_occupied_bounds_in_a_wide_padded_snapshot() -> mlua::Result<()> {
+    // Refining the empty border too would require 1,020,100 cells.
+    let mut occupied = vec![false; 101 * 101];
+    occupied[50 * 101 + 50] = true;
+    occupied[51 * 101 + 50] = true;
+    let mut materials = vec![896; occupied.len()];
+    materials[51 * 101 + 50] = 1296;
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-2000,-2000,0],"cell_size":[40,40,4],
+            "dimensions":[101,101,1],"occupancy":occupied,"materials":materials
+        }}
+    })]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        local function hit(x,y)
+            return workspace:Raycast(v(x,y,8),v(0,0,-12))
+        end
+        local neighbor=hit(42,2).Material
+        assert(hit(2,2).Material==m.Rock and neighbor~=m.Rock)
+        t:FillBlock(CFrame.new(2,2,2),v(4,4,4),m.Air)
+        assert(not hit(2,2),"cut still solid")
+        assert(hit(6,2).Material==m.Rock and hit(2,6).Material==m.Rock)
+        assert(hit(42,2).Material==neighbor,"neighbor material changed")
+        assert((t:GetClosestPointOnSurface(v(3,1,2))-v(4,1,2)).Magnitude<.001)
+    "#).exec()
+}
+
+#[test]
 fn fractional_snapshot_pitch_leaves_no_strip_after_a_cut() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
