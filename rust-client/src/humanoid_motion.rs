@@ -640,11 +640,21 @@ impl Motion {
 
         // Include inherited velocity in the falling foot cast and side sweep,
         // not just the endpoint. A landing replaces it partway through dt.
-        let launch = if !was_grounded && climb.is_none() && !input.keep_velocity
-            && !self.sliding && input.mover_velocity.is_none()
-        {
-            params.launch_drift
-        } else { [0.; 2] };
+        let partial_ride = input.mover_velocity.is_some()
+            && matches!(input.mover_axes, MoverAxes::Line(_))
+            && input.mover_axes.vertical_free();
+        let mut launch = [0.; 2];
+        if !was_grounded && climb.is_none() && !input.keep_velocity && !self.sliding {
+            if input.mover_velocity.is_none() {
+                launch = params.launch_drift;
+            } else if partial_ride && (steering.is_some() || self.state == JUMPING) {
+                // Set the free component absolutely: on takeoff the old
+                // platform speed may already be present in the body.
+                let [x, z] = params.launch_drift;
+                let [sx, sz] = steering.unwrap_or_default();
+                input.mover_axes.steer(&mut v, sx + x, sz + z);
+            }
+        }
         v[0] += launch[0];
         v[2] += launch[1];
 
@@ -880,9 +890,6 @@ impl Motion {
         // before resolving walls, so a belt cannot carry a body through
         // one. Height still follows the supporting surface, not the
         // vertical velocity of the belt.
-        let partial_ride = input.mover_velocity.is_some()
-            && matches!(input.mover_axes, MoverAxes::Line(_))
-            && input.mover_axes.vertical_free();
         // A vertical drive leaves both horizontal directions free. Only
         // inherit transport on contact, not while hovering above a belt.
         let can_ride = climb.is_none() && (input.mover_velocity.is_none() || partial_ride || (vertical_line && grounded))
@@ -931,7 +938,7 @@ impl Motion {
                 let (mut base, spin, translation) = support_velocity(surface);
                 rotating_landing = None;
                 if let Some(f) = surface.filter(|_| !was_grounded && dt > 0.
-                    && (launch != [0.; 2] || spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some()))
+                    && (partial_ride || launch != [0.; 2] || spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some()))
                 {
                     let (elapsed, dx, dz) = if let Some(hit) = impact {
                         (hit.fraction * dt, hit.position[0] - start[0], hit.position[2] - start[2])
@@ -957,8 +964,8 @@ impl Motion {
                 if partial_ride {
                     // A fixed world line cannot turn with the platform. Sample
                     // its tangent at contact and take only the free component.
-                    // Airborne velocity already contains launch drift unless
-                    // this step's steering command replaced it.
+                    // In flight the callback provides the absolute base,
+                    // not a second impulse on top of the probe velocity.
                     if surface.is_some() || steering.is_some() || self.state == JUMPING {
                         let [x, z] = steering.unwrap_or_default();
                         input.mover_axes.steer(&mut v, x + base[0], z + base[2]);

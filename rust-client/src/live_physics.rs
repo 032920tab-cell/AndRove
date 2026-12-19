@@ -710,8 +710,7 @@ impl LivePhysicsSimulator {
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
         let mut params = *params;
         params.launch_drift = self.launch_drift;
-        // Line movers project the inherited motion onto their free axes
-        // in the support callback. Ordinary walking integrates it earlier.
+        // Line movers also need the absolute steering base after the cast.
         let [x, z] = if input.mover_velocity.is_some() { self.launch_drift } else { [0.; 2] };
         let position = self.motion.position;
         let moving = &self.floor_motion;
@@ -10678,6 +10677,31 @@ mod tests {
         sim.step_once([0.;3], None, None).unwrap();
         assert!((sim.state.velocity[1] + (sim.gravity-50.)*dt).abs() < 1e-8);
         assert!(mover_limit(&serde_json::json!({"mover_max_accel":-1})).is_err());
+    }
+
+    #[test]
+    fn line_drive_switches_free_axis_transport_at_touchdown() {
+        use humanoid_motion::MoverAxes;
+        for steer in [0., 1.] {
+            for belt in [0., -4.] {
+                let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+                let half = sim.stepper.step_seconds / 2.;
+                sim.state.center[1] = 0.5 + 10. * half + 0.5 * sim.gravity * half * half;
+                sim.state.velocity = [6., -10., 12.];
+                sim.set_mover_target(Some([6., 0., 0.]), MoverAxes::Line([1., 0., 0.])).unwrap();
+                sim.launch_drift = [40., 12.];
+                sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+                    linear: [-20., 0., belt], spin: [0.; 3], center: [0.; 3],
+                })]));
+                sim.step_once([0., 0., steer], None, None).unwrap();
+                let walk = steer * sim.walk_speed;
+                assert!(sim.state.grounded);
+                assert!((sim.state.center[0] - 12. * half).abs() < 1e-7);
+                assert!((sim.state.center[2] - (12. + belt + 2. * walk) * half).abs() < 1e-7,
+                    "steer={steer} belt={belt} {:?}", sim.state);
+                assert_eq!(sim.state.velocity, [6., 0., walk + belt]);
+            }
+        }
     }
 
     #[test]
