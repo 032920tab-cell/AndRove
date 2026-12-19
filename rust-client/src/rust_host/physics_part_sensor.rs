@@ -1038,6 +1038,54 @@ mod checks {
     }
 
     #[test]
+    fn moving_ladder_reuses_local_mesh_but_resamples_each_pose() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v=Vector3.new
+            local model=Instance.new("Model")
+            for _,y in {-.5,.5} do
+                local p=Instance.new("Part",model)
+                p.Size,p.Position=v(4,.0625,.5),v(0,y,0)
+            end
+            ladder=game:GetService("GeometryService"):BakeToMeshAsync(model)
+            ladder.CFrame=CFrame.new(60,30,10)*CFrame.Angles(0,1,0)
+            ladder.Parent=workspace
+            root=Instance.new("Part",workspace)
+            root.Position=v(0,20,0)
+            sensor=Instance.new("ControllerPartSensor",root)
+            sensor.SensorMode=Enum.SensorMode.Ladder
+            sensor.LadderSearchHeight,sensor.LadderSearchOffset,sensor.SearchDistance=64,0,4
+        "#).exec().unwrap();
+        let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+        let (sensor, root, ladder) = (id("sensor"), id("root"), id("ladder"));
+        geometry::LADDER_DECODES.with(|n| n.set(0));
+        for step in 1..=2 {
+            let mut scene = geometry::SensorScene::default();
+            scene.displaced.insert(&ladder);
+            scene.poses.push(geometry::SensorPose {
+                id: &ladder, owner: 1, member: 0, pos: [0.,21.5,-2.],
+                rot: IDENTITY_ROT, radius: 2.2,
+            });
+            let mut filter = None;
+            for x in [50.,0.,0.,50.,0.] {
+                scene.poses[0].pos[0] = x;
+                scene.poses[0].pos[1] += 1.;
+                let hit = probe_at(&ctx, &sensor, "ws", &root, [0.,20.,0.], IDENTITY_ROT,
+                    Some((&scene,0,&mut filter,None))).unwrap();
+                if x != 0. {
+                    assert!(hit.is_none());
+                } else {
+                    let (hit,point) = hit.expect("missed moving ladder");
+                    assert_eq!(hit.id,ladder);
+                    assert!((point[1]-scene.poses[0].pos[1]+0.5).abs()<0.032);
+                }
+                let expected = if scene.poses[0].pos[1] == 22.5 { step-1 } else { step };
+                assert_eq!(geometry::LADDER_DECODES.with(|n| n.get()),expected);
+            }
+        }
+    }
+
+    #[test]
     fn moving_mesh_floor_maps_rays_and_normals_from_the_original_frame() {
         let (lua, ctx, _) = tests::setup_world(vec![]);
         lua.load(r#"

@@ -3890,6 +3890,45 @@ pub(crate) struct SensorPose<'a> {
 pub(crate) struct SensorScene<'a> {
     pub poses: Vec<SensorPose<'a>>,
     pub displaced: std::collections::HashSet<&'a str, foldhash::fast::RandomState>,
+    ladder_meshes: RefCell<LadderMeshes>,
+}
+
+// One scene spans the controller substeps of one solve. Only local geometry
+// is stable across those probes; poses and face intersections change.
+#[derive(Default)]
+struct LadderMeshes {
+    entries: std::collections::HashMap<Box<str>, Option<Rc<FixedGeometry>>>,
+    bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LADDER_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl SensorScene<'_> {
+    fn ladder_mesh(&self, ctx: &WorldRef, id: &str) -> Option<Rc<FixedGeometry>> {
+        const LIMIT: usize = 1024 * 1024;
+        let mut cache = self.ladder_meshes.borrow_mut();
+        if let Some(entry) = cache.entries.get(id) {
+            return entry.clone();
+        }
+        #[cfg(test)]
+        LADDER_DECODES.with(|n| n.set(n.get()+1));
+        let mut mesh = FixedGeometry::local(ctx,id);
+        if cache.entries.len() >= 64 { return mesh.map(Rc::new); }
+        let remaining = LIMIT - cache.bytes;
+        if let Some(mesh) = &mut mesh {
+            if mesh.contact_piece_count() > 64 { mesh.index_triangles(remaining); }
+        }
+        let bytes = mesh.as_ref().map_or(0, FixedGeometry::cache_reservation);
+        let mesh = mesh.map(Rc::new);
+        if bytes <= remaining {
+            cache.entries.insert(id.into(), mesh.clone());
+            cache.bytes += bytes;
+        }
+        mesh
+    }
 }
 
 // Owned only for the duration of a probe or a single controller solve.
@@ -4044,7 +4083,16 @@ pub(crate) fn ladder_cuts(
                 }
                 (frame.position,frame.rotation)
             };
-            if let Some(mesh) = FixedGeometry::local(ctx, &row.id) {
+            let single;
+            let shared;
+            let mesh = if let Some((scene,_)) = moving {
+                shared = scene.ladder_mesh(ctx, &row.id);
+                shared.as_deref()
+            } else {
+                single = FixedGeometry::local(ctx, &row.id);
+                single.as_ref()
+            };
+            if let Some(mesh) = mesh {
                 let mut room = true;
                 let transform = |v: [f64;3]| std::array::from_fn(|i|
                     pos[i]+rot[i*3]*v[0]+rot[i*3+1]*v[1]+rot[i*3+2]*v[2]);
@@ -4075,6 +4123,7 @@ pub(crate) fn ladder_cuts(
     if let Some((scene, owner)) = moving {
         for pose in &scene.poses {
             if pose.owner == owner { continue; }
+            if !bounds.overlaps_center_extents(pose.pos, [pose.radius;3]) { continue; }
             let Some(i) = cache.find(pose.id) else { continue };
             let row = &cache.parts[i];
             if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false), true)? {
