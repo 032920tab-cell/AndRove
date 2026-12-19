@@ -61,6 +61,47 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
 }
 
 #[test]
+fn executor_closure_predicates_match_unc() {
+    let (lua, _ctx, _sched) = setup();
+    // The UNC/sUNC closure predicates are a primary detection surface. Expected
+    // behavior is documented: Lua closures vs C closures, and newcclosure wraps
+    // a Lua function into a C closure that still calls through.
+    let report: String = lua
+        .load(
+            r#"
+            local bad = {}
+            local function check(label, got, want)
+                if got ~= want then
+                    table.insert(bad, `{label}: got {tostring(got)}, want {tostring(want)}`)
+                end
+            end
+            local lua_fn = function() return 1 end
+            check("islclosure(lua)", islclosure(lua_fn), true)
+            check("islclosure(C)", islclosure(print), false)
+            check("iscclosure(C)", iscclosure(print), true)
+            check("iscclosure(lua)", iscclosure(lua_fn), false)
+            -- newcclosure: wraps a Lua fn as a C closure that still calls through.
+            local wrapped = newcclosure(lua_fn)
+            check("newcclosure iscclosure", iscclosure(wrapped), true)
+            check("newcclosure calls through", wrapped(), 1)
+            -- setreadonly / isreadonly round-trip on a plain table.
+            local t = {}
+            check("isreadonly default", isreadonly(t), false)
+            setreadonly(t, true)
+            check("isreadonly after set", isreadonly(t), true)
+            check("frozen rejects write", pcall(function() t.x = 1 end), false)
+            setreadonly(t, false)
+            t.x = 1
+            check("writable after unset", t.x, 1)
+            return table.concat(bad, "; ")
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(report, "", "executor closure predicate mismatches");
+}
+
+#[test]
 fn remaining_datatype_tostrings_are_structurally_roblox() {
     let (lua, _ctx, _sched) = setup();
     // Integer-valued cases pin the structure (component count, separators,
