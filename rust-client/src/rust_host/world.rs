@@ -1466,7 +1466,7 @@ impl World {
             let attributes = create_attributes(record, projected.as_ref());
             let cleared_attributes = clears_shared_attributes(record, projected.as_ref());
             let cleared_tags = clears_shared_tags(record, projected.as_ref());
-            let revisions = revisions_from_json(obj.get("property_revisions"));
+            let mut revisions = revisions_from_json(obj.get("property_revisions"));
             let mut properties = if projected.is_some() {
                 JsonMap::new()
             } else {
@@ -1476,6 +1476,7 @@ impl World {
                     .unwrap_or_default()
             };
             if projected.is_none() {
+                normalize_initial_motion(&mut properties, &mut revisions)?;
                 received_complete_create_defaults(obj, &class_name, &mut properties);
             }
             let collection_tags = create_tags(record, projected.as_ref());
@@ -2244,6 +2245,7 @@ impl World {
                         properties.insert(key.to_owned(), value.clone());
                     }
                     if projected.is_none() {
+                        normalize_initial_motion(&mut properties, &mut revisions)?;
                         received_complete_create_defaults(record, &class_name, &mut properties);
                     }
                     let collection_tags = inherited.unwrap_or_else(|| create_tags(&a["node"], projected.as_ref()));
@@ -3566,14 +3568,44 @@ fn other_group_format(key: &str) -> Option<&'static str> {
     }
 }
 
+// Use the same revision precedence as packed views. Move only the motion
+// record into the decoder; a part may carry large unrelated property maps.
+fn normalize_initial_motion(
+    properties: &mut JsonMap<String, Json>,
+    revisions: &mut super::small_map::SmallMap<u64>,
+) -> Result<(), String> {
+    let Some(pv) = properties.remove("ReplicationPV") else { return Ok(()) };
+    let sequence = revisions.get("ReplicationPV").copied().unwrap_or(0);
+    let mut row = motion_row(pv, sequence)?;
+    properties.insert("ReplicationPV".into(), row.remove("ReplicationPV").unwrap());
+    for key in MOTION_FIELDS {
+        if properties.contains_key(key) && revisions.get(key).copied().unwrap_or(0) >= sequence {
+            continue;
+        }
+        if let Some(value) = row.remove(key) {
+            properties.insert(key.into(), value);
+            revisions.insert(key.into(), sequence);
+        }
+    }
+    Ok(())
+}
+
+const MOTION_FIELDS: [&str; 5] = [
+    "CFrame", "AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity",
+];
+
+fn motion_row(pv: Json, sequence: u64) -> Result<JsonMap<String, Json>, String> {
+    let mut row = json!({"properties":{}, "property_revisions":{"ReplicationPV":sequence}});
+    row["properties"]["ReplicationPV"] = pv;
+    rove_client_core::runtime_snapshot::normalize_node_values(&mut row, None)?;
+    Ok(std::mem::take(row["properties"].as_object_mut().unwrap()))
+}
+
 // Packed views normalize ReplicationPV on read. A standalone delta has no
 // projected record, so resolve the same aliases while committing the row.
 fn apply_received_motion(node: &mut Node, pv: &Json, sequence: u64) -> Result<(), String> {
-    let mut row = json!({"properties":{"ReplicationPV":pv},
-        "property_revisions":{"ReplicationPV":sequence}});
-    rove_client_core::runtime_snapshot::normalize_node_values(&mut row, None)?;
-    let values = row["properties"].as_object_mut().unwrap();
-    for key in ["CFrame", "AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity"] {
+    let mut values = motion_row(pv.clone(), sequence)?;
+    for key in MOTION_FIELDS {
         if node.revisions.get(key).is_some_and(|rev| *rev >= sequence) { continue; }
         if let Some(value) = values.remove(key) {
             node.properties.insert(key.into(), value);

@@ -5763,6 +5763,36 @@ fn terrain_is_always_anchored_as_on_roblox() {
 }
 
 #[test]
+fn standalone_motion_on_arrival_respects_independent_revisions() {
+    let frame = |x: f64| json!({"$cframe":{"position":[x,0.,0.],
+        "rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]}});
+    let mut pv = frame(12.);
+    pv["$cframe"]["decoded_velocities"] = json!([[3.,4.,5.],[1.,2.,3.]]);
+    for (explicit, expected) in [(None,12.),(Some(1),12.),(Some(2),8.),(Some(3),8.)] {
+        let mut node = json!({"id":"body","class_name":"Part","name":"Body",
+            "properties":{"ReplicationPV":pv,"AssemblyLinearVelocity":{"$vector3":[7.,0.,0.]}},
+            "property_revisions":{"ReplicationPV":2,"AssemblyLinearVelocity":3}});
+        if let Some(rev) = explicit {
+            node["properties"]["CFrame"] = frame(8.);
+            node["property_revisions"]["CFrame"] = json!(rev);
+        }
+        let snapshot = World::from_snapshot(&json!({"version":1,"sequence":4,"nodes":[node]}),None).unwrap();
+        let created = fixture();
+        created.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"create","sequence":4,"node":node}
+        ]}),None).unwrap();
+        for w in [&snapshot, &*created.borrow()] {
+            let read = |key| super::world::get_property_from_world(w,"body",key).unwrap();
+            assert_eq!(read("CFrame")["$cframe"]["position"][0],expected);
+            assert_eq!(read("Position")["$vector3"][0],expected);
+            assert_eq!(read("AssemblyLinearVelocity")["$vector3"][0],7.);
+            assert_eq!(read("AssemblyAngularVelocity")["$vector3"][1],2.);
+            assert_eq!(w.nodes["body"].revisions.get("CFrame"), Some(&explicit.unwrap_or(0).max(2)));
+        }
+    }
+}
+
+#[test]
 fn actor_snapshot_does_not_restore_solver_fields_after_server_takeover() -> mlua::Result<()> {
     for full in [false, true] {
         for local_edit in [false, true] {
