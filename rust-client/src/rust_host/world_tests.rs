@@ -1028,6 +1028,17 @@ fn audio_reverse_chain_only_walks_paths_for_a_possible_cycle() -> mlua::Result<(
     "#).exec()?;
     assert_eq!(visits(), 256, "only the new edge needs a search");
     lua.load(r#"
+        local part = Instance.new("Part")
+        for i=1,60 do
+            part.CFrame = CFrame.new(0,i,0)
+            part.Color = Color3.new(i/60,0,0)
+            effects[1].Volume = i/60
+            assert(not loop.Connected and wires[128].Connected)
+            assert(#effects[1]:GetConnectedWires("Output")==1)
+        end
+    "#).exec()?;
+    assert_eq!(visits(), 0, "motion, visuals and effect levels do not change topology");
+    lua.load(r#"
         wires[128]:Destroy()
         assert(loop.Connected and not wires[128].Connected)
         wires[1].Name = "unrelated"

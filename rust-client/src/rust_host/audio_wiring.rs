@@ -128,7 +128,25 @@ impl Snapshot {
 struct Cache {
     owner: Weak<RefCell<World>>,
     epoch: u64,
+    marks: Option<(world::SyncCursor, world::HeaderMark)>,
     edges: Rc<Graph>,
+}
+
+impl Cache {
+    fn unchanged(&self, w: &World) -> bool {
+        let Some((cursor, headers)) = self.marks else { return false };
+        // Pins and endpoint references live on Wire. Endpoint volume,
+        // motion and other property edits cannot change the graph.
+        let mut wire_edit = false;
+        let known = w.nodes.general_changes_since(cursor, |id| {
+            wire_edit |= w.nodes.class_name(id) == Some("Wire");
+        });
+        // Include late endpoints and removals, even if the old node no
+        // longer has a class. An expired journal always forces a rebuild.
+        known && !wire_edit && w.nodes.header_changes_since(headers, |id| {
+            w.nodes.class_name(id).is_none_or(affects)
+        }) == Some(false)
+    }
 }
 
 #[cfg(test)]
@@ -231,11 +249,17 @@ fn graph(lua: &Lua, ctx: &WorldRef) -> Rc<Graph> {
     if let Some(cache) = old.as_ref().filter(|cache| cache.epoch == epoch) {
         return cache.edges.clone();
     }
-    let edges = Rc::new(build(&w, old.as_ref().map(|cache| cache.edges.as_ref())));
+    let edges = match old.as_ref() {
+        Some(cache) if cache.unchanged(&w) => cache.edges.clone(),
+        _ => Rc::new(build(&w, old.as_ref().map(|cache| cache.edges.as_ref()))),
+    };
+    // Don't start a mutation journal for worlds with no connected wires.
+    let marks = (!edges.is_empty()).then(|| (w.nodes.sync_cursor(),w.nodes.header_mark()));
     drop(old);
     lua.set_app_data(Cache {
         owner,
         epoch,
+        marks,
         edges: edges.clone(),
     });
     edges
