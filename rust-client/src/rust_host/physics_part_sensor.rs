@@ -338,12 +338,19 @@ pub(super) fn probe_at(
     let mut check = |bottom: f64, offset: Point, best: &mut Option<Hit>| -> mlua::Result<()> {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
             let eps = 1e-7 * bottom.max(1.);
-            if hit.0.distance + eps >= bottom
-                && best.as_ref().is_none_or(|b| hit.0.distance + eps < b.0.distance
-                    // Keep the center contact on a continuous incline.
-                    && !(hit.0.id == b.0.id && dot3(hit.0.normal,b.0.normal) > 1.-1e-7
-                        && dot3(sub3(hit.1,b.1),b.0.normal).abs() <= eps))
-            {
+            if hit.0.distance + eps >= bottom && best.as_ref().is_none_or(|b| {
+                let n = b.0.normal;
+                if n[1] > 1e-6 && n[1] < 1. - 1e-9 && dot3(hit.0.normal,n) > 1. - 1e-7 {
+                    // Parallel ramps can be split across parts or terrain
+                    // cells. Compare plane separation, not the rise between
+                    // ray origins. Allow float32 pose error along the normal.
+                    let scale = (0..3).map(|i| n[i].abs() * b.1[i].abs().max(hit.1[i].abs()))
+                        .sum::<f64>();
+                    dot3(sub3(hit.1,b.1),n) > eps.max(2. * f32::EPSILON as f64 * scale)
+                } else {
+                    hit.0.distance + eps < b.0.distance
+                }
+            }) {
                 *best = Some(hit);
             }
         }
@@ -1064,6 +1071,43 @@ mod checks {
             root.CFrame = CFrame.new(0,20,0)*CFrame.Angles(.6,0,0)
             edge.Position = v(1.8,17.5,1.8)
             assert(s.SensedPart == edge, "horizontal cylinder lost cap edge")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn continuous_ramp_seams_keep_the_center_material_until_a_real_step() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local v=Vector3.new
+            local function block(size,material)
+                local p=Instance.new("Part",workspace)
+                p.Anchored=true
+                p.Size=size
+                p.Material=material
+                return p
+            end
+            local foot=block(v(4,2,4),Enum.Material.Plastic)
+            local a=block(v(8,1,10),Enum.Material.Slate)
+            local b=block(a.Size,Enum.Material.Wood)
+            local s=Instance.new("ControllerPartSensor",foot)
+            s.SearchDistance=6
+            for _,x in {0,1024} do
+                for _,sign in {-1,1} do
+                    local frame=CFrame.new(x,20,0)*CFrame.Angles(0,0,sign*.25)
+                    foot.Position=v(x,24,0)
+                    a.CFrame=frame*CFrame.new(-3*sign,-.5,0)
+                    b.CFrame=frame*CFrame.new(5*sign,-.5,0)
+                    assert(s.SensedPart==a and s.SensedMaterial==Enum.Material.Slate,"coplanar seam")
+                    assert((s.HitFrame.Position-v(x,20,0)).Magnitude<.0002)
+                    b.CFrame+=v(0,.02,0)
+                    assert(s.SensedPart==b and s.SensedMaterial==Enum.Material.Wood,"raised seam")
+                    b.CFrame-=v(0,.04,0)
+                    assert(s.SensedPart==a,"downward step hidden by slope")
+                    a.CFrame=frame*CFrame.new(3*sign,-.5,0)
+                    b.CFrame=frame*CFrame.new(-5*sign,-.5,0)+v(0,.02,0)
+                    assert(s.SensedPart==b,"upward step on downhill side")
+                end
+            end
         "#).exec().unwrap();
     }
 
