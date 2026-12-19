@@ -710,10 +710,8 @@ impl LivePhysicsSimulator {
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
         // If this step finds no support, continue with the last contact's
         // velocity. A new support replaces it, and a jump samples its own.
-        let leaving = self.motion.grounded && !swimming && !input.keep_velocity
-            && self.vertical_free() && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED);
-        if leaving {
-            self.launch_drift = self.running_base;
+        if self.motion.grounded && !swimming && !input.keep_velocity {
+            self.inherit_floor_motion();
         }
         let mut params = *params;
         params.launch_drift = self.launch_drift;
@@ -1058,6 +1056,7 @@ impl LivePhysicsSimulator {
                         self.motion.jump(speed + y);
                         jumped = true;
                     } else {
+                        self.inherit_floor_motion();
                         self.motion.grounded = false;
                         self.motion.floor = None;
                     }
@@ -1146,6 +1145,16 @@ impl LivePhysicsSimulator {
         );
     }
 
+    // A failed takeoff can discover lost support before the walking step.
+    // Carry horizontal transport just as for a walk-off, without lift.
+    fn inherit_floor_motion(&mut self) {
+        if !self.free_motion && !self.velocity_pending && self.vertical_free()
+            && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED)
+        {
+            self.launch_drift = self.running_base;
+        }
+    }
+
     // Sample the actual contact, not a cached index that may refer to a
     // different collider after streaming. Hinted floors have no velocity.
     fn takeoff_velocity(&mut self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
@@ -1223,6 +1232,9 @@ impl LivePhysicsSimulator {
         }
         let [x, y, z] = self.takeoff_velocity(support);
         let jumped = self.motion.jump_from_support(support, speed + y);
+        if !jumped && self.state.grounded && !self.motion.grounded {
+            self.inherit_floor_motion();
+        }
         self.state.grounded = self.motion.grounded;
         if jumped {
             self.launch_drift = [x, z];
@@ -8358,6 +8370,33 @@ mod tests {
         sim.step_once([0.; 3], None, None).unwrap();
         assert!(!sim.state.grounded);
         assert_eq!(sim.state.velocity[0], 12.);
+    }
+
+    #[test]
+    fn rejected_jump_on_departure_matches_stepping_off_a_moving_floor() {
+        let mut body = snapshot();
+        body.body.center = [0., 0.5, 0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear: [12., 6., -3.], spin: [0.; 3], center: [0.; 3],
+        })]));
+        sim.step_once([1., 0., 0.], None, None).unwrap();
+        assert_eq!(sim.state.velocity[0], 22.);
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        let mut reference = sim.clone();
+        reference.step_once([0.; 3], None, None).unwrap();
+        assert_eq!(reference.state.velocity[0], 12.);
+        assert!(reference.state.velocity[1] < 0.);
+        for queued in [true, false] {
+            let mut rider = sim.clone();
+            if !queued { assert!(!rider.apply_jump(50.).unwrap()); }
+            assert!(!rider.step_once([0.; 3], queued.then_some(50.), None).unwrap());
+            assert_eq!(rider.state, reference.state, "queued={queued}");
+            assert!(!rider.apply_jump(50.).unwrap());
+            rider.step_once([0.; 3], None, None).unwrap();
+            assert_eq!(rider.launch_drift, [12., -3.]);
+        }
     }
 
     #[test]
