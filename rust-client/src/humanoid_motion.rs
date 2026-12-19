@@ -1266,6 +1266,10 @@ impl Motion {
         };
         let mut ride_plan = ride_arc.and_then(arc_plan);
         let fast = sweep_stride || ride_plan.is_some()
+            || lift_start.is_some_and(|(_, low, _, _)| {
+                let excursion = self.position[1].max(p[1]) - low[1];
+                needs_side_sweep(stride_sq, excursion, radius)
+            })
             || carry_start.is_some_and(|(at, _)| {
             [self.position, p].iter().any(|q| {
                 let lateral_sq = (q[0] - at[0]).powi(2) + (q[2] - at[2]).powi(2);
@@ -1279,7 +1283,52 @@ impl Motion {
             let (mut start, mut offset) = (self.position, 0.);
             let mut flight = incoming.map(|speed| speed.clamp(-speed_limit, speed_limit));
             let mut remaining_arc = ballistic;
-            if let Some((fraction, peak, up, down)) = turnaround {
+            if let Some((at, low, _, cap)) = lift_start {
+                // A braking lift can return to its original height while
+                // crossing a rail twice. Split at every velocity change,
+                // bounding chord error just as for a rotating platform.
+                let mut blocked = false;
+                let roof = lift_ceiling.map_or(1., |(t, _)| t);
+                let ramp = (at + cap / (-gravity * dt)).min(roof);
+                let ramp_height = low[1] - 0.5 * gravity * (dt * (ramp - at)).powi(2);
+                for (until, height, accel) in [
+                    (at, low[1], -gravity), (ramp, ramp_height, -gravity),
+                    (roof, p[1], 0.), (1., p[1], 0.),
+                ] {
+                    if until <= offset { continue; }
+                    let begin = offset;
+                    let y = start[1];
+                    let span = until - begin;
+                    let curvature = 0.5 * accel * (dt * span).powi(2);
+                    let steps = ((curvature / (0.04 * radius)).sqrt().ceil() as usize).clamp(1, 32);
+                    for i in 1..=steps {
+                        let u = i as f64 / steps as f64;
+                        let next = if i == steps { until } else { begin + span * u };
+                        let duration = next - offset;
+                        let mut end = start;
+                        for axis in [0, 2] {
+                            end[axis] += flight[axis] * dt * duration;
+                        }
+                        end[1] = y + (height - y) * u - curvature * u * (1. - u);
+                        sweep_body_sides(world, start, &mut end, &mut flight, dims, scratch, None, &mut |id, hit| {
+                            blocked = true;
+                            let mut hit = correct_side(id, hit, Some((incoming_y, end_vy)), offset, duration);
+                            if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
+                            touch(id, hit);
+                        });
+                        start = end;
+                        offset = next;
+                    }
+                }
+                // A clear sweep must keep the integrated final tangent,
+                // not the mean velocity used for the lateral casts.
+                if blocked {
+                    for axis in [0, 2] {
+                        p[axis] = start[axis];
+                        v[axis] = flight[axis];
+                    }
+                }
+            } else if let Some((fraction, peak, up, down)) = turnaround {
                 // A single chord across the apex cuts through low obstacles.
                 // Carry any lateral clipping on the rise into the descent.
                 let mut clipped = peak;
@@ -1413,7 +1462,7 @@ impl Motion {
                     v = tangent;
                 }
                 if segments != 0 { p = start; }
-            } else {
+            } else if lift_start.is_none() {
                 let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
                 sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, &mut |id, hit| {
                     let mut hit = correct_side(id, hit, remaining_arc, offset, 1. - offset);
@@ -3089,6 +3138,28 @@ mod tests {
             assert!((m.position[1] - 3.005).abs() < 1e-7, "{m:?}");
             assert!((m.velocity[1] - 1.).abs() < 1e-7);
             assert!(!m.grounded);
+        }
+    }
+
+    #[test]
+    fn braking_lift_hits_thin_rails_on_both_legs_of_the_arc() {
+        for fraction in [0.25, 0.75] {
+            let x = 10. * fraction;
+            let rail = block([x + 0.76, 6.1, 0.], [0.02, 0.2, 4.]);
+            let mut cmd = input([0.; 3]);
+            cmd.mover_velocity = Some([0., 1000., 0.]);
+            cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+            cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 4000.));
+            let mut m = Motion::new([0., 10., 0.], [100., -200., 0.], false);
+            let mut wall = None;
+            m.step_with_contacts(&CollisionWorld::new(vec![rail]), &r15(), &params(), &cmd, 0.1,
+                &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, hit| {
+                    if wall.is_none() { wall = hit; }
+                });
+            assert!((m.position[0] - x).abs() < 0.001, "{fraction}: {:?}", m.position);
+            let hit = wall.expect("rail contact");
+            assert!((hit.fraction - fraction).abs() < 1e-6);
+            assert!((hit.position[1] - 6.25).abs() < 1e-6);
         }
     }
 
