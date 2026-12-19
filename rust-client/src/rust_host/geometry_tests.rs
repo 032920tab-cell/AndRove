@@ -14,6 +14,33 @@ fn identity() -> CFrameValue {
 }
 
 #[test]
+fn sensor_readiness_is_lazy_and_invalidated_by_streamed_geometry() {
+    use super::{CachedPart, RayCache, sensor_geometry_available};
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<CachedPart>() <= 112);
+    let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+        {"id":"p","class_name":"Part","name":"P","properties":{}}
+    ]}), None).unwrap();
+    for seq in 0..=2 {
+        if seq != 0 {
+            let fields = if seq == 1 { json!({"Size":{"$vector3":[1,1,1]}}) }
+                else { json!({"CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}}}) };
+            w.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"p","fields":fields}
+            ]}), None).unwrap();
+        }
+        RayCache::refresh(&w);
+        let cache = w.ray_cache.borrow();
+        let row = &cache.parts[cache.find("p").unwrap()];
+        assert!(row.sensor_ready.get().is_none());
+        for _ in 0..32 {
+            assert_eq!(sensor_geometry_available(&w, row), seq == 2);
+        }
+        if seq < 2 { assert_eq!(row.sensor_ready.get(), Some(&false)); }
+    }
+}
+
+#[test]
 fn floor_grid_clips_material_storage_and_looks_inside_support_edges() {
     let mut data = json!({"kind":"voxel_grid","dimensions":[8,3,6],
         "origin":[-8,-3,-6],"cell_size":[2,1,2],

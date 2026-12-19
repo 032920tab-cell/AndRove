@@ -1905,6 +1905,8 @@ struct CachedPart {
     strict_shape: i8,
     class: u8,
     flags: u8,
+    // Fits in row padding. Only fallback sensor candidates populate it.
+    sensor_ready: std::cell::OnceCell<bool>,
 }
 
 /// The row has a pose (otherwise it always takes the exact, slow path).
@@ -1952,6 +1954,7 @@ impl CachedPart {
         let mut part = Self {
             id: id.into(), pos: [0.; 3], ext: [0.; 3], size: [0.; 3],
             rot: None, shape: 0, strict_shape: -1, class: 0, flags: 0,
+            sensor_ready: Default::default(),
         };
         part.store(class, prep);
         part
@@ -1969,6 +1972,7 @@ impl CachedPart {
 
     /// Write `prep` into this row, reusing its rotation box.
     fn store(&mut self, class: PartClass, prep: RayPrep) {
+        self.sensor_ready.take();
         self.class = encode_part_class(class);
         match prep {
             RayPrep::Fallback => {
@@ -4206,8 +4210,10 @@ pub(crate) fn ladder_cuts(
 // and present-but-malformed fields on their normal paths.
 fn sensor_geometry_available(world: &world::World, row: &CachedPart) -> bool {
     row.flags & PREP_POSE != 0 || row.part_class() == PartClass::Terrain
-        || ["Size", "CFrame"].iter().all(|key| {
-            world::get_property_from_world(world, &row.id, key).is_ok()
+        || *row.sensor_ready.get_or_init(|| {
+            ["Size", "CFrame"].iter().all(|key| {
+                world::get_property_from_world(world, &row.id, key).is_ok()
+            })
         })
 }
 

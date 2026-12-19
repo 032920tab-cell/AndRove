@@ -308,7 +308,7 @@ fn worker_ground_sensor_range_cannot_reactivate_a_lost_floor() {
     // The partial part becomes the closest support once both fields arrive.
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
         {"kind":"set","sequence":1,"id":"part","fields":{
-            "Size":{"$vector3":[10,1,10]},"CanCollide":true,"Shape":1,"Material":256}}
+            "Size":{"$vector3":[10,1,10]},"CanCollide":true,"Shape":1}}
     ]}), None).unwrap();
     lua.load("assert(not g.Active)").exec().unwrap();
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
@@ -316,6 +316,11 @@ fn worker_ground_sensor_range_cannot_reactivate_a_lost_floor() {
          "value":{"$cframe":{"position":[0,51.75,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}
     ]}), None).unwrap();
     lua.load("assert(g.Active and s.SensedPart==workspace.Part)").exec().unwrap();
+    lua.load("assert(s.SensedMaterial==Enum.Material.Plastic)").exec().unwrap();
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+        {"kind":"set","sequence":3,"id":"part","property":"Material","value":512}
+    ]}), None).unwrap();
+    lua.load("assert(g.Active and s.SensedMaterial==Enum.Material.Wood)").exec().unwrap();
 }
 
 #[test]
