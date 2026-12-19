@@ -2043,6 +2043,31 @@ fn overlapping_floor_costs_charge_only_the_highest_rate_per_interval() {
 }
 
 #[test]
+fn stacked_walk_probes_only_evaluate_the_reachable_storey() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        for i=0,30 do
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored,floor.Size,floor.Position=true,Vector3.new(40,1,20),Vector3.new(0,8*i-.5,0)
+        end
+    "#).exec().unwrap();
+    let params = AgentParameters::navigation_default();
+    let nav = NavWorld::build(&ctx,&params,Bounds { low: [-20.;3], high: [20.,250.,20.] }).unwrap();
+    assert_eq!(nav.layers_at(0.,0.,&params).len(),31);
+    let a = [-1.,120.,0.];
+    let b = [1.,120.,0.];
+    FLOOR_CHECKS.with(|count| count.set(0));
+    assert!(check_walk_step(&nav,&params,a,b));
+    assert!(walk_los_clear(&nav,&params,a,b,1.,""));
+    assert_eq!(FLOOR_CHECKS.with(|count| count.get()),3);
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLOOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
 fn ledge_drop_cannot_cross_a_low_exclusion_at_takeoff() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -2741,6 +2766,8 @@ impl NavWorld {
         z: f64,
         params: &AgentParameters,
     ) -> Option<(f64, String)> {
+        #[cfg(test)]
+        FLOOR_CHECKS.with(|count| count.set(count.get()+1));
         self.evaluate_standing_with(x, floor_y, z, params, true)
     }
 
@@ -3109,6 +3136,11 @@ impl NavWorld {
 
     /// Gather distinct walkable floors, sorted ascending by Y.
     fn layers_at(&self, x: f64, z: f64, params: &AgentParameters) -> ColumnLayers {
+        self.layers_between(x, z, params, f64::NEG_INFINITY, f64::INFINITY)
+    }
+
+    fn layers_between(&self, x: f64, z: f64, params: &AgentParameters,
+        low: f64, high: f64) -> ColumnLayers {
         let Some(bidx) = self.bucket_index(x, z) else {
             return ColumnLayers::default();
         };
@@ -3153,8 +3185,13 @@ impl NavWorld {
                 i += 1;
                 y = candidate_ys[i];
             }
-            if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
-                out.push(FloorLayer { y: y as f32, cost: cost as f32, label });
+            // Filter after merging close tops so a surface just outside
+            // the band cannot expose a buried one. Match FloorLayer precision.
+            let height = f64::from(y as f32);
+            if height >= low && height <= high {
+                if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
+                    out.push(FloorLayer { y: y as f32, cost: cost as f32, label });
+                }
             }
             i += 1;
         }
@@ -3526,7 +3563,10 @@ fn check_walk_step(
                 return false;
             }
             // Ensure continuous floor support beneath the step (no walking over open chasms!).
-            let layers = nav.layers_at(sx, sz, params);
+            let ceiling = support + rise + 0.35;
+            let low = interp_y - (rise + 0.35);
+            let high = ceiling.max(interp_y + (rise + 0.35));
+            let layers = nav.layers_between(sx, sz, params, low, high);
             let supported = (0..layers.len()).any(|li| {
                 let ly = layers[li].y as f64;
                 (ly - interp_y).abs() <= rise + 0.35
@@ -3537,11 +3577,15 @@ fn check_walk_step(
             // The surface the feet are on here: the highest within a step of
             // the last one. Rising more than the configured step is a ledge
             // to jump onto, not a step.
-            let here = (0..layers.len())
-                .map(|li| layers[li].y as f64)
-                .filter(|ly| *ly <= support + rise + 0.35)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if here.is_finite() {
+            let here = layers.iter().rev().map(|l| f64::from(l.y))
+                .find(|&y| y <= ceiling)
+                .or_else(|| {
+                    // A high layer can satisfy the interpolation check
+                    // while a lower storey remains the actual support.
+                    nav.layers_between(sx, sz, params, f64::NEG_INFINITY, ceiling)
+                        .last().map(|l| f64::from(l.y))
+                });
+            if let Some(here) = here {
                 if here - support > params.max_step {
                     return false;
                 }
@@ -4569,7 +4613,7 @@ fn walk_los_clear(
         let sx = p1[0] + t * (p2[0] - p1[0]);
         let sy = p1[1] + t * (p2[1] - p1[1]);
         let sz = p1[2] + t * (p2[2] - p1[2]);
-        let layers = nav.layers_at(sx, sz, params);
+        let layers = nav.layers_between(sx, sz, params, sy - 0.25, sy + 0.25);
         let matching = (0..layers.len()).find(|&li| {
             let l = &layers[li];
             (l.y as f64 - sy).abs() <= 0.25
