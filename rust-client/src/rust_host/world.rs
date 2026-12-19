@@ -1448,8 +1448,8 @@ impl World {
                 .or_else(|| projected.as_ref().map(ProjectedNode::class_name))
                 .ok_or("world node class_name must be a string")?
                 .to_owned();
-            let name = match obj.get("name").and_then(Json::as_str) {
-                Some(name) => name.to_owned(),
+            let name = match received_instance_name(record)? {
+                Some(name) => name.into_owned(),
                 None => projected
                     .as_ref()
                     .and_then(|p| p.name().ok())
@@ -2169,12 +2169,12 @@ impl World {
                     }
                     let early_name = early.remove("Name");
                     let early_parent = early.remove("Parent");
-                    let received_name = record.get("name").and_then(Json::as_str);
+                    let received_name = received_instance_name(&a["node"])?;
                     let queued_name = early_name.as_ref().and_then(|(_, v)| v.as_str());
                     let name_str = if a["node"]["_default_name"] == true {
-                        queued_name.or(received_name)
+                        queued_name.or(received_name.as_deref())
                     } else {
-                        received_name.or(queued_name)
+                        received_name.as_deref().or(queued_name)
                     }.unwrap_or_else(|| default_instance_name(class_str));
                     let parent_str = record.get("parent")
                         .or_else(|| early_parent.as_ref().map(|(_, value)| value.as_ref()))
@@ -3554,6 +3554,24 @@ fn joint_topology_property(key: &str) -> bool {
         "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Attachment0"
             | "Attachment1" | "Mode" | "RelativeTo" | "IsKinematic"
     )
+}
+
+// Direct snapshots and create actions may not have passed through the worker
+// normalizer. Keep their property-based names consistent with projected nodes.
+pub(super) fn received_instance_name(record: &Json) -> Result<Option<std::borrow::Cow<'_, str>>, String> {
+    use std::borrow::Cow;
+    if let Some(name) = record.get("name").and_then(Json::as_str) {
+        return Ok(Some(Cow::Borrowed(name)));
+    }
+    match record["properties"].get("Name") {
+        None => Ok(None),
+        Some(Json::String(name)) => Ok(Some(Cow::Borrowed(name))),
+        Some(Json::Object(encoded)) if encoded.len() == 1 && encoded.contains_key("$bytes_hex") => {
+            let hex = encoded["$bytes_hex"].as_str().ok_or("encoded Name bytes must be hexadecimal text")?;
+            rove_client_core::runtime_snapshot::decode_name_hex(hex).map(|name| Some(Cow::Owned(name)))
+        }
+        Some(_) => Err("world Name property must be a string when present".into()),
+    }
 }
 
 fn create_attributes_known(record: &Json, projected: Option<&ProjectedNode>) -> Option<bool> {

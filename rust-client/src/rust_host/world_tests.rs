@@ -2711,6 +2711,47 @@ fn transaction_state(world: &WorldRef) -> Json {
 }
 
 #[test]
+fn property_names_survive_startup_and_queued_renames() -> mlua::Result<()> {
+    for startup in [false, true] {
+        let rows = [
+            json!({"id":"plain","class_name":"Folder","parent":"p","properties":{"Name":"Plain"}}),
+            json!({"id":"hex","class_name":"Folder","parent":"p","properties":{"Name":{"$bytes_hex":"50696e67"}}}),
+            json!({"id":"explicit","class_name":"Folder","parent":"p","name":"Explicit","properties":{"Name":"Other"}}),
+        ];
+        let ctx = if startup {
+            let mut nodes = vec![json!({"id":"game","class_name":"DataModel","name":"game"}),
+                json!({"id":"ws","class_name":"Workspace","parent":"game"}),
+                json!({"id":"p","class_name":"Part","parent":"ws"})];
+            nodes.extend(rows);
+            Rc::new(RefCell::new(World::from_snapshot(&json!({
+                "version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":nodes
+            }), None).unwrap()))
+        } else {
+            let ctx = fixture();
+            ctx.borrow_mut().tolerate_unknown_sets = true;
+            let mut actions = vec![json!({"sequence":4,"kind":"set","id":"hex","fields":{"Name":"Old"}})];
+            actions.extend(rows.into_iter().enumerate().map(|(i, node)|
+                json!({"sequence":5+i,"kind":"create","node":node})));
+            ctx.borrow_mut().apply_delta(&json!({
+                "version":1,"delta":true,"sequence":7,"actions":actions
+            }), None).unwrap();
+            ctx
+        };
+        let lua = Lua::new();
+        super::world::install(&lua, &ctx)?;
+        lua.load(r#"
+            local p = workspace.Part
+            for _, name in {"Plain", "Ping", "Explicit"} do
+                local child = p:FindFirstChild(name)
+                assert(child and child.Name == name, name)
+            end
+            assert(not p:FindFirstChild("Old") and not p:FindFirstChild("Other"))
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn streamed_omitted_names_match_constructor_lookups() -> mlua::Result<()> {
     let ctx = fixture();
     let lua = Lua::new();

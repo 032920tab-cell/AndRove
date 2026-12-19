@@ -118,7 +118,7 @@ fn is_basepart_class(class: &str, cache: &mut HashMap<String, bool>) -> bool {
 fn initial(ctx: &WorldRef, id: &str, key: &str, created: Option<&Json>) -> Option<Json> {
     if let Some(node) = created {
         return match key {
-            "Name" => node.get("name").cloned().or_else(|| {
+            "Name" => world::received_instance_name(node).ok()?.map(|name| Json::String(name.into_owned())).or_else(|| {
                 node["class_name"].as_str().map(|class| Json::from(world::default_instance_name(class)))
             }),
             _ => node["properties"].get(key).cloned(),
@@ -762,7 +762,8 @@ fn prepare_where<'a>(
                         match key {
                             "Parent" => (),
                             "Name" => {
-                                if (node.get("name").is_none() || node["_default_name"] == true) && value.is_string() {
+                                if (node["_default_name"] == true || (node.get("name").is_none()
+                                    && node["properties"].get("Name").is_none())) && value.is_string() {
                                     node.to_mut()["name"] = value.into_owned();
                                 }
                             }
