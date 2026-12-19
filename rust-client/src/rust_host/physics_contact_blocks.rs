@@ -336,7 +336,7 @@ mod tests {
                 &mut blocks,
                 None,
             );
-            let mut crossings = SensorCrossings::new();
+            let mut crossings = SensorCrossings::default();
             swept_trigger_contacts(
                 &ctx,
                 &bodies,
@@ -350,8 +350,8 @@ mod tests {
                 false,
                 false,
             );
-            assert!(!contacts.is_empty() && !crossings.is_empty());
-            assert!(crossings.keys().any(|(a, _)| a.starts_with("extended-")));
+            assert!(!contacts.is_empty() && !crossings.pairs.is_empty());
+            assert!(crossings.pairs.keys().any(|(a, _)| a.starts_with("extended-")));
             (
                 contacts,
                 crossings,

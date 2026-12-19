@@ -2256,9 +2256,15 @@ impl FixedGeometry {
         let starts = intervals.first().is_some_and(|v|v.0 <= CONTACT_EPS);
         let mut runs = 0;
         let mut last = f64::NEG_INFINITY;
-        for &(lo,hi) in intervals.iter() {
-            if lo > last + CONTACT_EPS { runs += 1; }
+        // Compact in place so event dispatch can reuse the exact run boundaries.
+        for i in 0..intervals.len() {
+            let (lo,hi) = intervals[i];
+            if runs == 0 || lo > last + CONTACT_EPS {
+                intervals[runs] = (lo,hi);
+                runs += 1;
+            }
             last = last.max(hi);
+            intervals[runs-1].1 = last;
         }
         (runs,starts,last >= length-CONTACT_EPS)
     }

@@ -6893,7 +6893,7 @@ fn swept_trigger_contacts(
                         test(&col,&passive.meshes,contacts);
                     }
                 }
-                contacts.len() < MAX_SWEEP_PAIRS
+                contacts.pairs.len() < MAX_SWEEP_PAIRS
             });
             if track {
                 terrain.finish(ctx,body,member,contacts);
@@ -9544,8 +9544,7 @@ impl TerrainVisits {
         }
         if self.intervals.is_empty() { return; }
         if let Some(length) = self.length {
-            let info = geometry::FixedGeometry::merged_visits(&mut self.intervals,length);
-            record_visits(ctx,contacts,member,&id,info);
+            record_intervals(ctx,contacts,member,&id,&mut self.intervals,length);
         } else {
             record_crossing(ctx,contacts,member,&id);
         }
@@ -9573,16 +9572,44 @@ fn record_mesh_visits(
     post:geometry::PosedPrimitive, target:Option<&geometry::FixedGeometry>, delta:[f64;3],
 ) -> bool {
     if source.is_none() && target.is_none() { return false; }
-    let Some(info) = geometry::FixedGeometry::translation_visits(
-        &part,source,add3(part.position,delta),&post,target) else {return false};
-    record_visits(ctx,contacts,a,b,info);
+    let mut intervals = Vec::new();
+    let Some(length) = geometry::FixedGeometry::translation_intervals(
+        &part,source,add3(part.position,delta),&post,target,&mut intervals) else {return false};
+    record_intervals(ctx,contacts,a,b,&mut intervals,length);
     true
 }
 
 // Share endpoint IDs and keep one record per swept pair, including the
 // interval flags for meshes. Impacts have an independent work budget.
 const MAX_SWEEP_PAIRS: usize = 65_536;
-type SensorCrossings = std::collections::BTreeMap<PersistentPair,((usize,bool,bool),(f64,f64))>;
+#[derive(Debug,Default,PartialEq)]
+struct SensorCrossings {
+    pairs: std::collections::BTreeMap<PersistentPair,SweepWindow>,
+    // Only disjoint mesh visits need extra storage. Share a bounded buffer
+    // across all pairs rather than allocating per sensor.
+    gaps: Vec<(f64,f64)>,
+}
+
+#[derive(Debug,PartialEq)]
+struct SweepWindow {
+    info: (usize,bool,bool),
+    window: (f64,f64),
+    gaps: std::ops::Range<usize>,
+}
+
+fn record_intervals(ctx:&world::WorldRef, contacts:&mut SensorCrossings,
+    a:&str,b:&str, intervals:&mut [(f64,f64)], length:f64) {
+    let info=geometry::FixedGeometry::merged_visits(intervals,length);
+    if info.0==0 {return;}
+    let runs=&intervals[..info.0];
+    let time=|distance:f64| (distance/length).clamp(0.,1.);
+    let window=(time(runs[0].0),time(runs[info.0-1].1));
+    let Some(pair)=sweep_pair(ctx,contacts,a,b) else {return};
+    let start=contacts.gaps.len();
+    contacts.gaps.extend(runs.windows(2).take(MAX_SWEEP_PAIRS-start)
+        .map(|w|(time(w[0].1),time(w[1].0))));
+    contacts.pairs.insert(pair,SweepWindow{info,window,gaps:start..contacts.gaps.len()});
+}
 
 fn record_crossing(ctx:&world::WorldRef, contacts:&mut SensorCrossings, a:&str,b:&str) {
     record_visits(ctx,contacts,a,b,(1,true,true));
@@ -9595,11 +9622,19 @@ fn record_visits(ctx:&world::WorldRef, contacts:&mut SensorCrossings,
 
 fn record_window(ctx:&world::WorldRef, contacts:&mut SensorCrossings,
     a:&str,b:&str,info:(usize,bool,bool),window:(f64,f64)) {
-    if info.0==0 || contacts.len()>=MAX_SWEEP_PAIRS || a==b {return;}
+    if info.0==0 {return;}
+    if let Some(pair)=sweep_pair(ctx,contacts,a,b) {
+        contacts.pairs.insert(pair,SweepWindow{info,window,gaps:0..0});
+    }
+}
+
+fn sweep_pair(ctx:&world::WorldRef, contacts:&SensorCrossings,
+    a:&str,b:&str)->Option<PersistentPair> {
+    if contacts.pairs.len()>=MAX_SWEEP_PAIRS || a==b {return None;}
     let w=ctx.borrow();
     let shared=|id:&str|w.nodes.shared_id(id).unwrap_or_else(||Arc::from(id));
     let pair=if a<b {(shared(a),shared(b))} else {(shared(b),shared(a))};
-    contacts.insert(pair,(info,window));
+    Some(pair)
 }
 
 #[derive(Default)]
@@ -9614,8 +9649,8 @@ impl SensorVisits {
     fn finish(&mut self, step:usize, track:bool) {
         // Adjacent substeps continue the same visit only if contact
         // persists at both sides of the substep boundary.
-        self.check_resting=track && !self.current.is_empty();
-        for (pair,((count,starts,ends),(enter,leave))) in std::mem::take(&mut self.current) {
+        self.check_resting=track && !self.current.pairs.is_empty();
+        for (pair,SweepWindow{info:(count,starts,ends),window:(enter,leave),gaps}) in std::mem::take(&mut self.current.pairs) {
             // Substeps can differ in duration but never in order.
             let (first,end)=(step as f64+enter,step as f64+leave);
             let repeats=count-1;
@@ -9631,12 +9666,18 @@ impl SensorVisits {
                 }
                 self.last.insert(pair.clone(),(step,ends,first,end));
             } else { continue; }
-            if track && repeats>0 {
+            if track && !gaps.is_empty() {
+                let base=step as f64;
+                self.repeated.extend(self.current.gaps[gaps].iter()
+                    .take(MAX_SWEEP_PAIRS-self.repeated.len())
+                    .map(|&(exit,entry)|(pair.clone(),base+exit,base+entry)));
+            } else if track && repeats>0 {
                 // Curved traces currently provide counts, not individual times.
                 let mid=(first+end)*0.5;
                 self.repeated.extend(std::iter::repeat_n((pair,mid,mid),repeats.min(MAX_SWEEP_PAIRS-self.repeated.len())));
             }
         }
+        self.current.gaps.clear();
     }
 }
 
@@ -21779,6 +21820,35 @@ mod tests {
                 -- The gap leads to the test world's plastic baseplate.
                 assert(mat == (if floor == 0 then Enum.Material.Plastic else Enum.Material.Rock), tostring(mat))
             "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn terrain_visits_interleave_with_sensor_in_platform_gap() {
+        for dir in [-1,1] {
+            let (lua,_ctx,sched)=setup_world(vec![terrain_platforms(896)]);
+            lua.globals().set("dir",dir).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local t=workspace.Terrain
+                local s=Instance.new("Part",workspace)
+                s.Anchored=true
+                s.Size=Vector3.one
+                s.Position=Vector3.new(0,19,0)
+                local p=Instance.new("Part",workspace)
+                p.CanCollide=false
+                p.Size=Vector3.new(1,4,1)
+                p.Position=Vector3.new(-20*dir,19,0)
+                p.AssemblyLinearVelocity=Vector3.xAxis*(10000*dir)
+                seen=""
+                local names={[t]="T",[s]="S"}
+                p.Touched:Connect(function(o) seen..="+"..names[o] end)
+                p.TouchEnded:Connect(function(o) seen..="-"..names[o] end)
+                workspace:StepPhysics(.004,{p})
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty(),"{:?}",result.errors);
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+T-T+S-S+T-T");
         }
     }
 
