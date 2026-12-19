@@ -717,7 +717,35 @@ impl LivePhysicsSimulator {
         let sample = |center, size| crate::rust_host::geometry::terrain_voxels::water::received(
             grid, 1, center, &rove_client_core::physics::IDENTITY_ROTATION, size).fraction;
         let streamed = sample(position, half.map(|v| 2.*v));
-        if count == 0 { return snapshot.max(streamed); }
+        if snapshot == 0. || streamed == 0. || streamed >= 1. { return snapshot.max(streamed); }
+        if count == 0 {
+            let Some(p) = pool.filter(|p| p.pools.is_empty()) else { return snapshot.max(streamed) };
+            // Per-slab queries reuse scratch, so recover the original tank
+            // list. Integrate each disjoint tank against just its own cells
+            // with one shared budget, not one whole-grid scan per tank.
+            p.query(lo, hi, &mut self.scratch);
+            let mut remaining = 32768usize;
+            let mut overlap = 0.;
+            for &index in &self.scratch {
+                let tank = p.collider(index);
+                let start = [0,1,2].map(|i| lo[i].max(tank.minimum[i]));
+                let end = [0,1,2].map(|i| hi[i].min(tank.maximum[i]));
+                if (0..3).any(|i| start[i] >= end[i]) || !grid.may_overlap(start,end) { continue; }
+                let last = end.map(|v| ((v / 4.).ceil() as i32).saturating_sub(1));
+                if !grid.visit(cells(start), last, remaining, |a,b,h| {
+                    remaining -= 1;
+                    let (lower,upper) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
+                    overlap += (0..3).map(|i| {
+                        let length = end[i].min(upper[i]) - start[i].max(lower[i]);
+                        length.max(0.) / (2.*half[i])
+                    }).product::<f64>();
+                }) {
+                    // Never treat a partial intersection as the whole overlap.
+                    return snapshot.max(streamed);
+                }
+            }
+            return (snapshot + streamed - overlap).clamp(snapshot.max(streamed), 1.);
+        }
         let mut overlap = 0.;
         for (min,max) in &cached[..count] {
             let start = [0,1,2].map(|i| lo[i].max(min[i]));
@@ -10262,15 +10290,18 @@ mod tests {
         sim.streamed_water = Some(Arc::new(grid));
         // The right half has a partial layer in every cell. The full
         // snapshot extends from the left to various points in that layer.
-        for edge in [0., 64., 192., 256.] {
-            let tank = Collider::from_aabb(Aabb::new([-256.,0.,0.],[edge,256.,1280.]).unwrap()).unwrap();
+        for (edge, sections) in [(0.,1), (64.,1), (192.,1), (256.,1), (0.,16), (64.,16), (192.,16)] {
+            let tanks = (0..sections).map(|i| {
+                let x = |n| -256. + (256. + edge) * f64::from(n) / f64::from(sections);
+                Collider::from_aabb(Aabb::new([x(i),0.,0.],[x(i+1),256.,1280.]).unwrap()).unwrap()
+            }).collect();
             let mut scene = CollisionWorld::default();
-            scene.water = Some(Arc::new(CollisionWorld::new(vec![tank])));
+            scene.water = Some(Arc::new(CollisionWorld::new(tanks)));
             sim.set_surfaces(Arc::new(scene));
             let expected = (256. + edge + (256. - edge)*128./255.) / 512.;
             for z in [128.,640.] {
                 let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
-                assert!((depth-expected).abs() < 1e-9, "edge={edge}, z={z}: {depth} vs {expected}");
+                assert!((depth-expected).abs() < 1e-9, "edge={edge}, z={z}, sections={sections}: {depth} vs {expected}");
             }
         }
     }
