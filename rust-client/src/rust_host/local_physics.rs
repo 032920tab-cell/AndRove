@@ -5934,9 +5934,10 @@ fn run_simulation(
     let moving_sensor = moving != 0 && no_collide.needs_moving_trace(&assemblies);
     let trace = moving_sensor || (moving != 0 && (colliders.has_triggers() || !passive.is_empty()));
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
-    let track_visits = trace && signals::may_observe_touches(lua);
+    let observe_touches = signals::may_observe_touches(lua);
+    let track_visits = trace && observe_touches;
     blocks.summaries = summaries::Frame::with_impacts(lua,ctx,world_root_id,
-        track_visits && assemblies.iter().any(|a|a.can_collide && a.can_touch));
+        observe_touches && assemblies.iter().any(|a|a.can_collide && a.can_touch));
     let mut previous_h = 0.;
     let mut gravity_clock = 0.;
     for substep in 0..substeps {
@@ -6293,9 +6294,9 @@ fn run_simulation(
                 visits.check_resting, track_visits,
             );
             visits.finish(substep,track_visits);
-            if let Some(frame)=blocks.summaries.as_deref_mut() {
-                frame.finish_impacts(&mut visits,substep,start_time+elapsed,h);
-            }
+        }
+        if let Some(frame)=blocks.summaries.as_deref_mut() {
+            frame.finish_impacts(&mut visits,substep,start_time+elapsed,h);
         }
     }
 
@@ -9649,6 +9650,7 @@ fn sweep_pair(ctx:&world::WorldRef, contacts:&SensorCrossings,
 #[derive(Default)]
 struct SensorVisits {
     impacts: std::collections::BTreeMap<PersistentPair,(f64,f64)>,
+    impact_gaps: Vec<(PersistentPair,f64,f64)>,
     separated: BTreeSet<PersistentPair>,
     check_resting: bool,
     current: SensorCrossings,
@@ -9875,10 +9877,16 @@ fn process_touch_events(
                 departures.push((transient.get(pair).map_or(f64::INFINITY,|v|v.3),false,pair.clone()));
             }
         }
-        for (pair,(_,_,start,end)) in transient {
-            if !previous.contains(&pair) && !new_overlaps.contains(&pair) && !suppress(&pair.0,&pair.1) {
+        for (pair,&(_,_,start,end)) in &transient {
+            if !previous.contains(pair) && !new_overlaps.contains(pair) && !suppress(&pair.0,&pair.1) {
                 events.push((start,true,pair.clone()));
-                departures.push((end,false,pair));
+                departures.push((end,false,pair.clone()));
+            }
+        }
+        for (pair,end,start) in visits.impact_gaps.drain(..) {
+            if transient.contains_key(&pair) && !suppress(&pair.0,&pair.1) {
+                events.push((end,false,pair.clone()));
+                events.push((start,true,pair));
             }
         }
         for (pair,end,start) in visits.repeated.drain(..) {
@@ -14586,6 +14594,39 @@ mod tests {
             assert(math.abs(trail[1].Time-1/360)<1e-7,trail[1].Time)
             assert(math.abs(trail[2].Time-4/420)<1e-7,trail[2].Time)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn repeated_wall_impacts_separate_without_trigger_parts() {
+        for dt in [0.004,1./60.] {
+            let (lua,_ctx,sched)=setup_world(vec![]);
+            lua.globals().set("dt",dt).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local function part(x,name)
+                    local p=Instance.new("Part",workspace)
+                    p.Name=name
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,40,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    p.Anchored=x~=0
+                    return p
+                end
+                part(-1.5,"L")
+                part(1.5,"R")
+                local ball=part(0,"P")
+                ball.Shape=Enum.PartType.Ball
+                ball.AssemblyLinearVelocity=Vector3.xAxis*(4/dt)
+                seen=""
+                ball.Touched:Connect(function(o) seen..="+"..o.Name end)
+                ball.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                workspace:StepPhysics(dt,{ball})
+                assert(#ball:GetTouchingParts()==0)
+            "#).exec().unwrap();
+            let poll=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(poll.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+R-R+L-L+R-R+L-L","dt={dt}");
+        }
     }
 
     #[test]

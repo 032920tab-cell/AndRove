@@ -114,7 +114,7 @@ impl Patch {
 
 pub(super) struct Frame {
     track_impacts: bool,
-    impacts: Vec<(PersistentPair,f64)>,
+    impacts: Vec<(PersistentPair,f64,bool)>,
     ctx: world::WorldRef,
     watched: HashSet<String>,
     patches: Vec<Patch>,
@@ -278,14 +278,21 @@ impl Frame {
     fn impact(&mut self,a:&str,b:&str) {
         if self.track_impacts && self.impacts.len()<MAX_PATCHES {
             if let Some(pair)=persistent_pair(&self.ctx.borrow(),a,b) {
-                self.impacts.push((pair,self.time));
+                self.impacts.push((pair,self.time,false));
             }
         }
     }
     pub(super) fn finish_impacts(&mut self,visits:&mut SensorVisits,step:usize,end:f64,h:f64) {
-        for (pair,time) in self.impacts.drain(..) {
+        // Independent bodies can report contacts out of flight order.
+        self.impacts.sort_unstable_by(|a,b|a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)));
+        for (pair,time,approached) in self.impacts.drain(..) {
             let t=step as f64+(1.+(time-end)/h).clamp(0.,1.);
             if let Some((start,stop))=visits.impacts.get_mut(&pair) {
+                // Only a fresh approach through open space proves separation.
+                // Duplicate faces and resting support samples stay one visit.
+                if approached && t>*stop+1e-8 && visits.impact_gaps.len()<MAX_PATCHES {
+                    visits.impact_gaps.push((pair,*stop,t));
+                }
                 *start=start.min(t);
                 *stop=stop.max(t);
             } else if visits.impacts.len()<MAX_ACTIVE_TOUCHES {
@@ -386,6 +393,13 @@ impl Frame {
         };
         self.pair(aid, bid, ma, other, face);
         self.time = end;
+    }
+    pub(super) fn fixed_sweep(&mut self,a:&str,ma:Motion,b:&StaticCollider,face:Face,travel:f64) {
+        let before=self.impacts.len();
+        self.fixed(a,ma,b,face);
+        if let Some((_,_,approached))=self.impacts.get_mut(before) {
+            *approached=travel>TOUCH_MARGIN;
+        }
     }
     pub(super) fn fixed(&mut self, a: &str, ma: Motion, b: &StaticCollider, face: Face) {
         if !self.watched.contains(a) && !self.watched.contains(b.id.as_ref()) {

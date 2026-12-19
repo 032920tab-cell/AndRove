@@ -1501,7 +1501,8 @@ impl Shapes {
                         let fraction = (offset[AXIS] / delta).clamp(0., 1.);
                         frame.time -= (1. - fraction) * (delta / body.lin_vel[AXIS]);
                     }
-                    frame.fixed(member, summaries::Motion::of(body).translated(offset), col, face);
+                    frame.fixed_sweep(member, summaries::Motion::of(body).translated(offset), col, face,
+                        -dot3(offset,face.normal));
                     frame.time = end;
                 }
                 next = if positive {

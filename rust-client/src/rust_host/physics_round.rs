@@ -1790,7 +1790,8 @@ pub(super) fn advance(
                     let offset = add3(scale3(dir, d), scale3(face.normal, depth));
                     let elapsed = if stationary { 0. } else { (d / speed).clamp(0., remaining) };
                     frame.time = flight_end - (remaining - elapsed);
-                    frame.fixed(member, summaries::Motion::of(body).translated(offset), col, face);
+                    frame.fixed_sweep(member, summaries::Motion::of(body).translated(offset), col, face,
+                        -dot3(dir,face.normal)*d);
                 }
                 // Adjacent coplanar tiles form a single support patch. Taking
                 // just one tile's centroid tips a balanced crate at a seam.
