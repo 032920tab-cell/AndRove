@@ -256,23 +256,35 @@ impl Piece<'_> {
     // triangle edges too: a touching corner can be deep inside both AABBs.
     // Use the opposite solid's bounds for individual shell faces, since
     // a vertical face has no projected area even during real penetration.
-    fn grazes_projected_edge(self, other: Self, bounds: Bounds) -> bool {
+    fn grazes_projected_edge(self, other: Self, body: &Body, work: &mut usize) -> bool {
         let Self::Triangle(v) = self else { return false };
         for i in 0..3 {
             let edge = sub3(v[(i+1)%3],v[i]);
             if edge[0] == 0. || edge[2] == 0. { continue; }
             let axis = [edge[2],0.,-edge[0]];
-            let tolerance = CONTACT_EPS * edge[0].hypot(edge[2]);
+            // Posed Vector3 coordinates have already rounded to f32.
+            let tolerance = 4.*CONTACT_EPS * edge[0].hypot(edge[2]);
             let opposite = dot3(axis,sub3(v[(i+2)%3],v[i]));
             for sign in [-1.,1.] {
                 if sign*opposite > tolerance { continue; }
                 let toward = scale3(axis,-sign);
-                let closest = match other {
-                    Self::Triangle(_) => std::array::from_fn(|k|
-                        if toward[k] > 0. { bounds.high[k] } else { bounds.low[k] }),
-                    _ => other.support(toward),
-                };
-                if dot3(toward,sub3(closest,v[i])) <= tolerance { return true; }
+                let outside = |p| dot3(toward,sub3(p,v[i])) <= tolerance;
+                if let Self::Triangle(_) = other {
+                    let bounds = body.bounds;
+                    if outside(std::array::from_fn(|k|
+                        if toward[k] > 0. { bounds.high[k] } else { bounds.low[k] })) { return true; }
+                    // An AABB corner can protrude past a rotated side.
+                    // Only scan the full shell when the candidate face
+                    // itself cannot establish penetration.
+                    if outside(other.support(toward)) {
+                        if let Geometry::Mesh(m) = &body.geometry {
+                            if m.vertices.len() <= WORK_LIMIT.saturating_sub(*work)/2 {
+                                *work += m.vertices.len();
+                                if m.vertices.iter().copied().all(outside) { return true; }
+                            }
+                        }
+                    }
+                } else if outside(other.support(toward)) { return true; }
             }
         }
         false
@@ -338,8 +350,11 @@ impl Body {
         let bounds = self.bounds;
         let inset = |p: &mut V3| {
             for k in [0,2] {
-                let pad = (4.*CONTACT_EPS).min((bounds.high[k]-bounds.low[k])*0.5);
-                p[k] = p[k].max(bounds.low[k]+pad).min(bounds.high[k]-pad);
+                let extent = bounds.high[k]-bounds.low[k];
+                if extent > 0. {
+                    let center = bounds.low[k]+extent*0.5;
+                    p[k] += (center-p[k])*(16.*CONTACT_EPS/extent).min(1.);
+                }
             }
         };
         match &mut self.geometry {
@@ -2130,8 +2145,8 @@ impl FixedGeometry {
                 if candidates > MAX_PAIRS { return None; }
                 let Some(entry) = sweep_pair(moving,piece,forward,length,&mut work).ok()? else { continue };
                 if PLACEMENT && source.is_some() && target.is_some()
-                    && (piece.grazes_projected_edge(moving,a.bounds)
-                        || moving.grazes_projected_edge(piece,fixed.bounds)) { continue; }
+                    && (piece.grazes_projected_edge(moving,&a,&mut work)
+                        || moving.grazes_projected_edge(piece,fixed,&mut work)) { continue; }
                 let exit = length - sweep_pair(b.piece(i),piece,reverse,length,&mut work).ok()??.distance;
                 if exit + CONTACT_EPS < entry.distance { return None; }
                 if PLACEMENT && (source.is_none() || target.is_none()) {

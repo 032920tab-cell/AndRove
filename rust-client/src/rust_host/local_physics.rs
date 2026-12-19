@@ -17756,6 +17756,19 @@ mod tests {
                     local expected=if x > -1 then 21 else 20
                     assert(math.abs(p.Position.Y-expected)<.001,tostring(p.Position).." expected "..expected)
                 end
+                local pivot=Instance.new("Part",model)
+                pivot.Anchored,pivot.Size=true,v(.1,.1,.1)
+                pivot.CFrame=CFrame.new(0,10,0)
+                model.PrimaryPart=pivot
+                local turn=CFrame.Angles(0,-math.pi/4,0)
+                p.CFrame=turn
+                for _,offset in {0,-.01,.01} do
+                    local center=turn.RightVector*(offset-1)+v(0,20,0)
+                    model:MoveTo(center+v(0,10,0))
+                    local expected=if offset>0 then 21 else 20
+                    assert(math.abs(p.Position.Y-expected)<.001,"rotated "..offset.." at "..tostring(p.Position))
+                end
+                pivot:Destroy()
                 p:Destroy()
             end
         "#).exec().unwrap();
