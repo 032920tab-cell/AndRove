@@ -631,7 +631,31 @@ fn prepare_where<'a>(
                 let mut node = Cow::Borrowed(&action["node"]);
                 if streaming {
                     retired.remove(id);
-                    let mut overlay = |key: &str, value: &Json| {
+                    let world = ctx.borrow();
+                    let mut early = pending.remove(id).unwrap_or_default();
+                    if consumed.insert(id) {
+                        for (key, update) in world.queued_properties(id) {
+                            early.entry(key).or_insert(update);
+                        }
+                    }
+                    world::resolve_queued_aliases(&mut early, &action["node"], None);
+                    // As in apply_delta, queued mass reports and their inputs
+                    // keep their original dates. Only fill missing dates on
+                    // the create packet itself, never on a later projection.
+                    let date_mass = observed_mass_ids.contains(id)
+                        && early.keys().any(|key| geometry::part_mass_properties::is_input(key)
+                            && node["properties"].get(*key).is_none())
+                        && (node["property_revisions"].is_null() || node["property_revisions"].is_object());
+                    if date_mass {
+                        if let Some(props) = action["node"]["properties"].as_object() {
+                            for key in props.keys().filter(|k| geometry::part_mass_properties::is_input(k)) {
+                                if node["property_revisions"].get(key).is_none() {
+                                    node.to_mut()["property_revisions"][key] = action["sequence"].clone();
+                                }
+                            }
+                        }
+                    }
+                    for (key, (sequence, value)) in early {
                         match key {
                             "Parent" => (),
                             "Name" => {
@@ -642,21 +666,13 @@ fn prepare_where<'a>(
                             _ if node["properties"].get(key).is_none()
                                 && (node["properties"].is_null() || node["properties"].is_object()) => {
                                 node.to_mut()["properties"][key] = value.clone();
+                                if date_mass && geometry::part_mass_properties::is_input(key) {
+                                    node.to_mut()["property_revisions"][key] = Json::from(sequence);
+                                }
                             }
                             _ => (),
                         }
-                    };
-                    // Compare against the create-time state, never the final
-                    // projected view (which includes the writes being planned).
-                    let world = ctx.borrow();
-                    let mut early = pending.remove(id).unwrap_or_default();
-                    if consumed.insert(id) {
-                        for (key, update) in world.queued_properties(id) {
-                            early.entry(key).or_insert(update);
-                        }
                     }
-                    world::resolve_queued_aliases(&mut early, &action["node"], None);
-                    for (key, (_, value)) in early { overlay(key, value); }
                 }
                 created.insert(id, node);
                 state.remove(id);
@@ -1095,6 +1111,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn queued_mass_events_match_creation_revisions() -> mlua::Result<()> {
+        use crate::rust_host::signals;
+        for (report_first, stale) in [(true,false), (false,false), (false,true)] {
+            let mut early = json!({"Mass":17});
+            let mut props = json!({"Size":{"$vector3":[2,2,2]},"Shape":1,
+                "CustomPhysicalProperties":{"$physical_properties":[1,0.3,0.5,1,1]}});
+            if !report_first { std::mem::swap(&mut early, &mut props); }
+            let revisions = if stale { json!({"Mass":1}) } else { json!({}) };
+            let expected = if report_first || stale { 8 } else { 17 };
+            let actions = [
+                json!({"kind":"set","sequence":2,"id":"p","fields":early}),
+                json!({"kind":"create","sequence":3,"node":{"id":"p","class_name":"Part",
+                    "properties":props,"property_revisions":revisions}}),
+                json!({"kind":"set","sequence":4,"id":"p","fields":{"Mass":expected}}),
+                json!({"kind":"set","sequence":5,"id":"p","fields":{"Mass":12}}),
+            ];
+            for split in (0..=2).rev() {
+                let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}),None).unwrap();
+                w.tolerate_unknown_sets = true;
+                let seq = if split == 0 { 0 } else { split + 1 };
+                if split != 0 {
+                    w.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":&actions[..split]}),None).unwrap();
+                }
+                let ctx = Rc::new(RefCell::new(w));
+                let lua = Lua::new();
+                signals::install(&lua, &ctx)?;
+                signals::connect_owned(&lua,&ctx,"p","property:Mass",lua.create_function(|_, (): ()| Ok(()))?,"test",false)?;
+                let receipt = prepare(&lua,&ctx,&actions,Some(seq as u64));
+                assert_eq!(receipt.rows(),1,"split={split} first={report_first} stale={stale}: {:?}",receipt.0.keys());
+                assert_eq!(receipt.0[&3][0].key,"Mass");
+            }
+        }
+        Ok(())
     }
 
     #[test]
