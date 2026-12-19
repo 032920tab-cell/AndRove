@@ -2086,7 +2086,8 @@ fn bounded_label(value: Option<Json>) -> String {
 
 struct NavWorld {
     forbidden_floors: bool,
-    expensive_floors: bool,
+    priced_floors: bool,
+    discounted_floors: bool,
     priced_zones: bool,
     links: Vec<links::Link>,
     solids: Vec<SolidObstacle>,
@@ -2111,6 +2112,35 @@ impl ModifierZone {
         self.bounds.high[1] >= y-0.1 && self.bounds.low[1] <= y+params.height
             && self.geom.intersects_cylinder(x,z,zone_radius(params.radius,self.clearance_scale),
                 y-0.05,y+params.height)
+    }
+}
+
+#[test]
+fn floor_boundaries_charge_distance_in_either_direction() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        for _,side in {-1,1} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(4,1,8),Vector3.new(side*2,-.5,0)
+            p.Material=if side<0 then Enum.Material.Ice else Enum.Material.Mud
+        end
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    for (ice,mud) in [(1.,5.),(0.25,1.),(0.25,0.75),(0.5,3.)] {
+        params.costs.insert("Ice".into(),ice);
+        params.costs.insert("Mud".into(),mud);
+        let nav = NavWorld::build(&ctx,&params,Bounds { low: [-5.;3], high: [5.;3] }).unwrap();
+        // One quarter ice, three quarters mud. The destination alone
+        // must not determine how much the entire step costs.
+        let expected = (0.25*ice+0.75*mud) as f32;
+        for (x,y) in [(-0.5,1.5),(1.5,-0.5)] {
+            let (cost,_) = nav.evaluate_standing(y,0.,0.,&params).unwrap();
+            assert_eq!(nav.edge_price([x,0.,0.],[y,0.,0.],cost as f32,&params),expected);
+        }
+        // At the exact seam standing sees both floors. Only the surface
+        // with positive travel distance should contribute.
+        let (seam,_) = nav.evaluate_standing(0.,0.,0.,&params).unwrap();
+        assert_eq!(nav.edge_price([-1.,0.,0.],[0.;3],seam as f32,&params),ice as f32);
     }
 }
 
@@ -2985,7 +3015,8 @@ impl NavWorld {
 
         let mut nav = Self {
             forbidden_floors: solids.iter().any(|s| s.cost_mult.is_infinite()),
-            expensive_floors: solids.iter().any(|s| s.cost_mult.is_finite() && s.cost_mult > 1.),
+            priced_floors: solids.iter().any(|s| s.cost_mult.is_finite() && s.cost_mult != 1.),
+            discounted_floors: solids.iter().any(|s| s.cost_mult < 1.),
             priced_zones: zones.iter().any(|z| z.cost_mult.is_finite() && z.cost_mult != 1.),
             links: Vec::new(),
             solids,
@@ -3509,7 +3540,7 @@ impl NavWorld {
         };
         let mut samples = self.zone_samples(from, to, params);
         let count = samples.len() as f64;
-        if !self.expensive_floors {
+        if !self.priced_floors {
             return (base * samples.sum::<f64>() / count) as f32;
         }
 
@@ -3536,11 +3567,18 @@ impl NavWorld {
         let n = (to[0]-from[0]).hypot(to[2]-from[2]).ceil().max(1.) as usize;
         // Integrate the most expensive overlapping surface, not the sum of
         // coincident floors. Keep the usual single crossing allocation-free.
-        let mut first = None;
+        let mut first: Option<(f64,f64,f64)> = None;
         let mut events = Vec::new();
-        self.floor_crossings(from, to, n, |c| c.is_finite() && c > base.max(1.), |cost, a, b| {
+        // The endpoint rate is only a fallback for uncovered spans (e.g.
+        // a stair riser). Include cheaper surfaces even when the endpoint
+        // sits exactly on a more expensive neighbour. Neutral floors only
+        // matter if they replace a different rate or overlap a discount.
+        let include_neutral = self.discounted_floors || base != 1.;
+        self.floor_crossings(from, to, n, |c| c.is_finite() && (include_neutral || c != 1.), |cost, a, b| {
             if b > a {
-                if first.is_none() {
+                if let Some((_, _, end)) = first.as_mut().filter(|entry| entry.0 == cost && entry.2 == a) {
+                    *end = b;
+                } else if first.is_none() {
                     first = Some((cost, a, b));
                 } else {
                     events.push((a, cost, true));
@@ -3550,16 +3588,15 @@ impl NavWorld {
             false
         });
         let Some((cost, a, b)) = first else { return destination };
-        if events.is_empty() { return (base + (cost-base)*(b-a)) as f32; }
+        if events.is_empty() { return (base*(1.-(b-a)) + cost*(b-a)) as f32; }
         events.extend([(a, cost, true), (b, cost, false)]);
         events.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
         let mut active = std::collections::BTreeMap::<u64, usize>::new();
-        let mut result = base;
+        let mut result = 0.;
         let mut last = 0.;
         for (t, cost, enter) in events {
-            if let Some((&bits, _)) = active.last_key_value() {
-                result += (t-last) * (f64::from_bits(bits)-base);
-            }
+            let rate = active.last_key_value().map_or(base, |(&bits, _)| f64::from_bits(bits));
+            result += (t-last) * rate;
             last = t;
             let key = cost.to_bits();
             if enter {
@@ -3569,7 +3606,7 @@ impl NavWorld {
                 if *count == 0 { active.remove(&key); }
             }
         }
-        result as f32
+        (result + (1.-last)*base) as f32
     }
 
     // Match the controller's forward ladder probe. Only count rungs on
@@ -4796,7 +4833,7 @@ fn run_compute(
                                      open: &mut BinaryHeap<HeapEntry>| {
             if !params.covered_edge(p1, p2) { return; }
             let step_dist = distance(p1, p2);
-            let dest_cost = if (nav.expensive_floors || nav.priced_zones) && action == ACTION_WALK as u8
+            let dest_cost = if (nav.priced_floors || nav.priced_zones) && action == ACTION_WALK as u8
                 && p1[1] - p2[1] <= STEP_CLIMB {
                 nav.edge_price(p1, p2, dest_cost, params)
             } else { dest_cost };
@@ -5130,7 +5167,7 @@ fn walk_los_clear(
         let start = nav.zone_price(p1,params);
         if nav.zone_samples(p1,p2,params).any(|price| price > start) { return false; }
     }
-    if nav.expensive_floors && nav.floor_crossings(p1, p2, n,
+    if nav.priced_floors && nav.floor_crossings(p1, p2, n,
         |c| c > max_allowed_cost + 1e-4, |_, a, b| b > a) {
         return false;
     }
