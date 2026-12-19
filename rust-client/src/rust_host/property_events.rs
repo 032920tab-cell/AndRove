@@ -163,11 +163,21 @@ impl<'a> Alias<'a> {
         created: Option<&Json>,
         watch_brick: bool,
     ) -> Self {
-        let base = stored(ctx, id, public, created);
-        let current = if created.is_some() {
+        let mut base = stored(ctx, id, public, created);
+        let current = if let Some(node) = created {
+            let props = &node["properties"];
+            // Create fields share a revision. An explicit null endpoint
+            // disconnects the weld, so test key presence rather than value.
+            if world::wire_wins_tie(wire) && props.get(wire).is_some() {
+                base = None;
+            }
             base.clone().or_else(|| {
-                stored(ctx, id, wire, created)
-                    .and_then(|v| world_aliases::from_wire(class, wire, &v).ok().flatten())
+                if let Some(value) = props.get(wire) {
+                    return world_aliases::from_wire(class, wire, value).ok().flatten();
+                }
+                if public != "CollisionGroup" { return None; }
+                let number = props.get("CollisionGroupId")?.as_u64().filter(|n| *n < 32)?;
+                Some(Json::String(super::geometry::received_group_name(&ctx.borrow(), id, number as u8)))
             })
         } else {
             world::get_property(ctx, id, public).ok()
@@ -206,7 +216,7 @@ impl<'a> Alias<'a> {
         let explicit = fields.get(public).copied();
         let incoming = fields.get(wire).copied();
         if received {
-            if incoming.is_some() && matches!(wire, "Part0Internal" | "Part1Internal") {
+            if incoming.is_some() && world::wire_wins_tie(wire) {
                 // Weld endpoints prefer the internal value on revision ties.
                 self.base = None;
             } else if let Some(value) = explicit {
@@ -932,6 +942,32 @@ mod tests {
                     assert_eq!(changes[0].key,public);
                     if public == "Value" { assert_eq!(changes[0].value.as_deref(),Some(&json!(3))); }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn creation_alias_events_agree_with_split_world_reads() {
+        for (class, public, props, same, changed) in [
+            ("WeldConstraint", "Part0", json!({"Part0":{"$ref":"a"},"Part0Internal":{"$ref":"b"}}), json!({"$ref":"b"}), json!({"$ref":"a"})),
+            ("WeldConstraint", "Part1", json!({"Part1":{"$ref":"a"},"Part1Internal":null}), Json::Null, json!({"$ref":"a"})),
+            ("Part", "CollisionGroup", json!({"CollisionGroupId":0}), json!("Default"), json!("Players")),
+            ("Part", "CollisionGroup", json!({"CollisionGroupId":0,"CollisionGroupReplicate":"\u{3}Players"}), json!("Players"), json!("Default")),
+        ] {
+            let actions = [
+                json!({"kind":"create","sequence":1,"node":{"id":"late","class_name":class,"properties":props}}),
+                json!({"kind":"set","sequence":2,"id":"late","fields":{(public):same}}),
+                json!({"kind":"set","sequence":3,"id":"late","fields":{(public):changed}}),
+            ];
+            for split in [1, 0] {
+                let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}),None).unwrap();
+                if split == 1 {
+                    w.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":&actions[..1]}),None).unwrap();
+                }
+                let ctx = Rc::new(RefCell::new(w));
+                let receipt = prepare(&Lua::new(), &ctx, &actions, Some(split));
+                assert_eq!(receipt.rows(), 1, "{props} split={split}: {:?}", receipt.0.keys());
+                assert_eq!(receipt.0[&2][0].key, public);
             }
         }
     }

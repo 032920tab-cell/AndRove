@@ -5706,8 +5706,12 @@ pub(super) fn newer_group_wire(node: &Node) -> bool {
     newer_wire(node, "CollisionGroup", "CollisionGroupReplicate")
 }
 
+pub(super) fn wire_wins_tie(wire: &str) -> bool {
+    matches!(wire, "Part0Internal" | "Part1Internal")
+}
+
 fn projected_wire_wins(p: &ProjectedNode, public: &str, wire: &str) -> bool {
-    if matches!(wire, "Part0Internal" | "Part1Internal") {
+    if wire_wins_tie(wire) {
         p.has_property(wire) && p.raw().latest_key(wire, public) == wire
     } else {
         p.raw().latest_key(public, wire) == wire
@@ -5722,7 +5726,7 @@ pub(super) fn newer_wire(node: &Node, public: &str, wire: &str) -> bool {
     node.properties.contains_key(wire) &&
         (!node.properties.contains_key(public) ||
             node.revisions.get(wire) > node.revisions.get(public) ||
-            (matches!(wire, "Part0Internal" | "Part1Internal")
+            (wire_wins_tie(wire)
                 && node.revisions.get(wire) == node.revisions.get(public)))
 }
 
