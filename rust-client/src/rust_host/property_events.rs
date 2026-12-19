@@ -482,7 +482,7 @@ fn prepare_where<'a>(
         }
     }
     let mut retired = HashSet::new();
-    let mut pending = HashMap::<&str, BTreeMap<&str, &Json>>::new();
+    let mut pending = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
     let mut consumed = HashSet::new();
     let mut aliases = HashMap::<String, HashMap<&'static str, Alias<'_>>>::new();
     let mut basepart_classes = HashMap::<String, bool>::new();
@@ -523,14 +523,17 @@ fn prepare_where<'a>(
                             _ => (),
                         }
                     };
-                    // Fill only missing fields, newest source first. Leave the
-                    // ordinary create record borrowed when nothing was queued.
-                    if let Some(fields) = pending.remove(id) {
-                        for (key, value) in fields { overlay(key, value); }
-                    }
+                    // Compare against the create-time state, never the final
+                    // projected view (which includes the writes being planned).
+                    let world = ctx.borrow();
+                    let mut early = pending.remove(id).unwrap_or_default();
                     if consumed.insert(id) {
-                        for (key, value) in ctx.borrow().queued_properties(id) { overlay(key, value); }
+                        for (key, update) in world.queued_properties(id) {
+                            early.entry(key).or_insert(update);
+                        }
                     }
+                    world::resolve_queued_aliases(&mut early, &action["node"], None);
+                    for (key, (_, value)) in early { overlay(key, value); }
                 }
                 created.insert(id, node);
                 state.remove(id);
@@ -557,7 +560,9 @@ fn prepare_where<'a>(
             });
         let Some(class) = class else {
             if last_write.get(id).is_some_and(|&last| last > index) {
-                pending.entry(id).or_default().extend(fields(action));
+                let sequence = action["sequence"].as_u64().unwrap_or_default();
+                pending.entry(id).or_default().extend(fields(action).into_iter()
+                    .map(|(key,value)| (key, (sequence,value))));
             }
             continue;
         };
@@ -894,6 +899,41 @@ mod tests {
         assert!(aliases.0[&0][0].value.is_none());
         // Only the wire-alias planning path expands its record.
         assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
+    }
+
+    #[test]
+    fn queued_aliases_select_the_same_event_baseline_across_receipt_splits() {
+        for (public, wire, class) in [
+            ("Value","value","IntConstrainedValue"),
+            ("Heat","heat_xml","Fire"),
+            ("MaxFrictionTorque","MaxFrictionTorqueXml","BallSocketConstraint"),
+        ] {
+            for supplied in [false,true] {
+                let node_props = if supplied { json!({(wire):7}) } else { json!({}) };
+                let baseline = if supplied {7} else {5};
+                let actions = [
+                    json!({"kind":"set","sequence":1,"id":"late","fields":{(public):3}}),
+                    json!({"kind":"set","sequence":2,"id":"late","fields":{(wire):5}}),
+                    json!({"kind":"create","sequence":3,"node":{"id":"late","class_name":class,"properties":node_props}}),
+                    json!({"kind":"set","sequence":4,"id":"late","fields":{(public):baseline}}),
+                    json!({"kind":"set","sequence":5,"id":"late","fields":{(wire):3}}),
+                ];
+                for split in 0..=3 {
+                    let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}),None).unwrap();
+                    w.tolerate_unknown_sets = true;
+                    if split > 0 {
+                        w.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&actions[..split]}),None).unwrap();
+                    }
+                    let ctx = Rc::new(RefCell::new(w));
+                    let receipt = prepare(&Lua::new(),&ctx,&actions,Some(split as u64));
+                    assert_eq!(receipt.rows(),1,"{class} split={split} supplied={supplied}: {:?}",receipt.0.keys());
+                    let changes = &receipt.0[&4];
+                    assert_eq!(changes.len(),1);
+                    assert_eq!(changes[0].key,public);
+                    if public == "Value" { assert_eq!(changes[0].value.as_deref(),Some(&json!(3))); }
+                }
+            }
+        }
     }
 
     #[test]

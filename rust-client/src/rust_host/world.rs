@@ -2170,22 +2170,7 @@ impl World {
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
                     // Resolve alternate spellings before losing queue order.
                     // A create providing any spelling supersedes the whole set.
-                    if !early.is_empty() {
-                        for &(class, keys) in received_field_aliases(class_str) {
-                            let Some((_,winner)) = keys.iter().rev().copied()
-                                .filter_map(|key| early.get(key).map(|(seq,_)| (*seq,key)))
-                                .max_by_key(|(seq,_)| *seq) else { continue; };
-                            if !class_is_a(class_str, class) { continue; }
-                            let supplied = keys.iter().any(|&key|
-                                record.get("properties").and_then(|p| p.get(key)).is_some()
-                                || projected.as_ref().is_some_and(|p| p.has_property(key)));
-                            for &key in keys {
-                                if supplied || winner != key {
-                                    early.remove(key);
-                                }
-                            }
-                        }
-                    }
+                    resolve_queued_aliases(&mut early, &a["node"], projected.as_ref());
                     // A projected create can omit fields sent before its record
                     // existed. Keep only those gaps, never shadow explicit nil.
                     early.retain(|key, _| {
@@ -2950,9 +2935,9 @@ impl World {
         if self.tolerate_unknown_sets { self.nodes.is_live(id) } else { self.nodes.contains_key(id) }
     }
 
-    pub(super) fn queued_properties(&self, id: &str) -> impl Iterator<Item = (&str, &Json)> {
+    pub(super) fn queued_properties(&self, id: &str) -> impl Iterator<Item = (&str, (u64, &Json))> {
         self.pending_sets.by_id.get(id).into_iter().flatten()
-            .map(|(name, update)| (name.as_ref(), update.value.as_ref()))
+            .map(|(name, update)| (name.as_ref(), (update.sequence, update.value.as_ref())))
     }
 
     pub(super) fn queued_tags(&self, id: &str) -> Option<&Json> {
@@ -5645,6 +5630,26 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
 }
 
 type FieldAliases = (&'static str, &'static [&'static str]);
+
+pub(super) fn resolve_queued_aliases(
+    early: &mut HashMap<&str, (u64, &Json)>, node: &Json, projected: Option<&ProjectedNode>,
+) {
+    if early.is_empty() { return; }
+    let Some(class_name) = node["class_name"].as_str() else { return; };
+    for &(class, keys) in received_field_aliases(class_name) {
+        let Some((_,winner)) = keys.iter().rev().copied()
+            .filter_map(|key| early.get(key).map(|(seq,_)| (*seq,key)))
+            .max_by_key(|(seq,_)| *seq) else { continue; };
+        if !class_is_a(class_name, class) { continue; }
+        let supplied = keys.iter().any(|&key| node["properties"].get(key).is_some()
+            || projected.is_some_and(|p| p.has_property(key)));
+        for &key in keys {
+            if supplied || winner != key {
+                early.remove(key);
+            }
+        }
+    }
+}
 
 fn received_field_aliases(class: &str) -> impl Iterator<Item = &'static FieldAliases> + use<> {
     let movers = if class.starts_with("Body") { super::world_aliases::MOVER_FIELDS } else { &[] };
