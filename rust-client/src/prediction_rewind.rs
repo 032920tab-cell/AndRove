@@ -217,40 +217,61 @@ impl Controller {
 pub(super) struct WaterWindow {
     revision: u64,
     center: [f64;3],
+    requested: [f64;3],
+    low: [i32;3],
+    high: [i32;3],
     slabs: Vec<([i32;3],[i32;3],[u8;2])>,
-    cells: Option<Box<[[u8;2];343]>>,
+    cells: Option<Box<[[u8;2]]>>,
 }
 
 impl WaterWindow {
+    #[cfg(test)]
     pub(super) fn capture(grid: &crate::save_game::terrain::Liquid, center: [f64;3]) -> Self {
+        Self::around(grid,center,[0.;3])
+    }
+
+    fn around(grid: &crate::save_game::terrain::Liquid, center: [f64;3], half: [f64;3]) -> Self {
         let mut slabs = Vec::new();
-        let low = center.map(|v| ((v-12.) / 4.).floor() as i32);
-        let high = center.map(|v| ((v+12.) / 4.).floor() as i32);
+        // Keep six studs of movement room even for a scaled root. Store
+        // actual voxel bounds so corrections can use the edge cells too.
+        let radius = half.map(|v| (v+6.).max(12.));
+        let low = [0,1,2].map(|i| ((center[i]-radius[i])/4.).floor() as i32);
+        let high = [0,1,2].map(|i| ((center[i]+radius[i])/4.).floor() as i32);
         // Fragmented shores must not turn history into a second terrain cache.
         let cells = if grid.visit(low, high, 16, |a,b,h| slabs.push((a,b,h))) {
             None
         } else {
             slabs = Vec::new();
-            Some(Box::new(std::array::from_fn(|n| {
-                let p = [n/49,n/7%7,n%7];
-                grid.cell([0,1,2].map(|i| low[i].saturating_add(p[i] as i32))).unwrap_or_default()
-            })))
+            let count = (0..3).fold(1i64, |n,i|
+                n.saturating_mul(i64::from(high[i])-i64::from(low[i])+1));
+            if count > 2048 {
+                let mut local = Self::around(grid,center,[0.;3]);
+                local.requested = radius;
+                return local;
+            }
+            let mut values = Vec::with_capacity(count as usize);
+            for x in low[0]..=high[0] { for y in low[1]..=high[1] { for z in low[2]..=high[2] {
+                values.push(grid.cell([x,y,z]).unwrap_or_default());
+            }}}
+            Some(values.into_boxed_slice())
         };
-        Self { revision:grid.revision, center, slabs, cells }
+        Self { revision:grid.revision, center, requested:radius, low, high, slabs, cells }
     }
 
     pub(super) fn sample(&self, p: [f64;3], half: [f64;3],
         mut volume: impl FnMut([i32;3], [i32;3], [u8;2]) -> f64) -> Option<f64> {
-        if (0..3).any(|i| (p[i]-self.center[i]).abs()+half[i] > 12.) { return None; }
+        if (0..3).any(|i| p[i]-half[i] < f64::from(self.low[i])*4.
+            || p[i]+half[i] > (f64::from(self.high[i])+1.)*4.) { return None; }
         let mut wet = 0.;
         if let Some(cells) = &self.cells {
-            let low = self.center.map(|v| ((v-12.) / 4.).floor() as i32);
-            let index = |i:usize,v:f64| ((v/4.).floor() as i32).saturating_sub(low[i]).clamp(0,6) as usize;
+            let low = self.low;
+            let size = [0,1,2].map(|i| (self.high[i]-low[i]+1) as usize);
+            let index = |i:usize,v:f64| ((v/4.).floor() as i32).clamp(low[i],self.high[i])-low[i];
             let [xs,ys,zs] = [0,1,2].map(|i| index(i,p[i]-half[i])..=index(i,p[i]+half[i]));
             for x in xs { for y in ys.clone() { for z in zs.clone() {
-                let h = cells[x*49+y*7+z];
+                let h = cells[(x as usize*size[1]+y as usize)*size[2]+z as usize];
                 if h[1] <= h[0] { continue; }
-                let cell = [0,1,2].map(|i| low[i].saturating_add([x,y,z][i] as i32));
+                let cell = [low[0]+x,low[1]+y,low[2]+z];
                 wet += volume(cell,cell,h);
             }}}
         } else {
@@ -1477,9 +1498,10 @@ impl Rewind {
             let prior = self.water.back().and_then(|row| row.1.as_ref());
             if let Some(grid) = simulator.streamed_water.as_ref() {
                 let p = simulator.state.center;
+                let half = simulator.dimensions().root_half;
                 if prior.is_none_or(|old| old.revision != grid.revision ||
-                    (0..3).any(|i| (p[i]-old.center[i]).abs() > 6.)) {
-                    let window = WaterWindow::capture(grid,p);
+                    (0..3).any(|i| (p[i]-old.center[i]).abs() > 6. || half[i]+6. > old.requested[i])) {
+                    let window = WaterWindow::around(grid,p,half);
                     self.water.push_back((current,Some(std::sync::Arc::new(window))));
                 }
             } else if prior.is_some() {
@@ -1844,6 +1866,80 @@ mod tests {
         for (x, fraction) in [(-5.,1.), (0.,0.), (2.,0.5), (5.,1.)] {
             assert_eq!(pool.water_fraction([x,10.,0.], [1.;3], &mut Vec::new()).0, fraction);
         }
+    }
+
+    #[test]
+    fn streamed_window_refreshes_for_resize_and_preserves_fragmented_edges() {
+        use std::sync::Arc;
+        let mut raw = vec![3u8,0,0,0,0];
+        // Gaps in Y and Z prevent the four channels from merging into
+        // fewer than 17 slabs. Keep both rows around z=16 wet.
+        for y in 0..8 {
+            for z in 0..8 {
+                if y%2==0 && z!=2 {
+                    for _ in 0..4 { raw.extend([129,0,128,0]); }
+                } else {
+                    raw.extend([128,7]);
+                }
+            }
+        }
+        raw.push(0);
+        let compressed = zstd::bulk::compress(&raw,1).unwrap();
+        let mut packet = vec![141,1,1,0,0,0];
+        packet.extend((compressed.len() as u32).to_le_bytes());
+        packet.extend((raw.len() as u32).to_le_bytes());
+        packet.extend(compressed);
+        let mut grid = crate::save_game::terrain::Liquid::default();
+        grid.receive(&packet);
+        let mut sim = test_simulator([16.;3]);
+        sim.streamed_water = Some(Arc::new(grid));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        sim.state.half_size[0] = 14.;
+        rewind.advance(&mut sim,103,None,0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.water.len(),2);
+        let window = rewind.water.back().unwrap().1.as_ref().unwrap();
+        assert!(window.cells.is_some());
+        for x in 0..8 {
+            let p = [2.+4.*f64::from(x),18.,16.];
+            let depth = window.sample(p,[1.;3],|a,b,h| {
+                assert_eq!(a,b);
+                assert_eq!(a[0],x);
+                assert_eq!(h,[0,255]);
+                0.5
+            });
+            assert_eq!(depth,Some(if x%2==0 {1.} else {0.}));
+        }
+    }
+
+    #[test]
+    fn replay_keeps_wide_streamed_swimmer_wet_after_drain() {
+        use std::sync::Arc;
+        let raw = [3u8,0,0,0,0,129,255,129,255,0];
+        let compressed = zstd::bulk::compress(&raw,1).unwrap();
+        let mut packet = vec![141,1,1,0,0,0];
+        packet.extend((compressed.len() as u32).to_le_bytes());
+        packet.extend((raw.len() as u32).to_le_bytes());
+        packet.extend(compressed);
+        let mut grid = crate::save_game::terrain::Liquid::default();
+        grid.receive(&packet);
+        let mut sim = test_simulator([16.;3]);
+        sim.state.half_size = [14.,2.,1.];
+        sim.state.grounded = false;
+        sim.streamed_water = Some(Arc::new(grid));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motion.state, crate::humanoid_motion::SWIMMING);
+        sim.streamed_water = None;
+        rewind.advance(&mut sim,116,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        let pose = ServerPose { step:Some(100), center:[18.,16.,16.], velocity:[0.;3], rotation:None };
+        rewind.advance(&mut sim,116,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,16);
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert_eq!(sim.state.center[1],expected.center[1]);
     }
 
     #[test]
