@@ -23,6 +23,7 @@ struct State {
     hit_touch_mode: Option<i32>,
     plugin_settings: BTreeMap<String, Json>,
     navigation_configs: BTreeMap<String, BTreeSet<String>>,
+    navigation_coverage: Option<pathfinding::CoverageCache>,
     followers: BTreeMap<String, Follower>,
     follower_gc: Option<mlua::Table>,
     navigation_monitor: Option<Box<pathfinding::NavigationMonitor>>,
@@ -678,9 +679,10 @@ fn navigation_add(
     if !ctx.borrow().nodes.is_live(id) || !ctx.borrow().nodes.is_live(&configuration) {
         return Err(mlua::Error::RuntimeError("Cannot register destroyed navigation objects".into()));
     }
-    state(lua)
-        .borrow_mut()
-        .navigation_configs
+    let s = state(lua);
+    let mut s = s.borrow_mut();
+    s.navigation_coverage = None;
+    s.navigation_configs
         .entry(id.to_owned()).or_default()
         .insert(configuration);
     Ok(MultiValue::new())
@@ -700,6 +702,7 @@ fn navigation_remove(
     expect_class(ctx, &configuration, "NavigationMeshConfiguration", "RemoveNavigationMeshConfiguration")?;
     let s = state(lua);
     let mut s = s.borrow_mut();
+    s.navigation_coverage = None;
     if let Some(configs) = s.navigation_configs.get_mut(id) {
         configs.remove(&configuration);
         if configs.is_empty() { s.navigation_configs.remove(id); }
@@ -730,11 +733,14 @@ pub(super) fn clone_navigation_generator(
     // Remap references inside this clone, retaining external configurations.
     let copied = configs.iter().map(|id| ids.get(id).unwrap_or(id).clone()).collect();
     state.navigation_configs.insert(target.to_owned(), copied);
+    state.navigation_coverage = None;
 }
 
 pub(super) fn forget_navigation_object(lua: &Lua, id: &str) {
     let Some(s) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
-    s.borrow_mut().navigation_configs.retain(|generator, configs| {
+    let mut state = s.borrow_mut();
+    state.navigation_coverage = None;
+    state.navigation_configs.retain(|generator, configs| {
         configs.remove(id);
         generator != id && !configs.is_empty()
     });
@@ -792,7 +798,10 @@ pub(super) fn navigation_query_parameters(
 ) -> mlua::Result<AgentParameters> {
     let mut agent = pathfinding::navigation_parameters(ctx, options.cloned())?;
     if !auto_generation(options)? {
-        agent.refresh_coverage(ctx, false, &state(lua).borrow().navigation_configs);
+        let s = state(lua);
+        let mut s = s.borrow_mut();
+        let State { navigation_configs, navigation_coverage, .. } = &mut *s;
+        agent.refresh_coverage(ctx, false, navigation_configs, navigation_coverage);
     }
     Ok(agent)
 }
@@ -915,6 +924,14 @@ fn follower_status(lua: &Lua, ctx: &WorldRef, id: &str, status: i32) -> mlua::Re
         5 => ("Failed", 5),
         _ => ("Ready", 0),
     };
+    // Rewriting an unchanged status dirties the world on every Update,
+    // invalidating coverage for all other followers on the same frame.
+    if world::stored_property(ctx, id, "Status").is_some_and(|current|
+        current["$enum"]["name"].as_str() == Some(name)
+            && current["$enum"]["value"].as_i64() == Some(i64::from(value))
+    ) {
+        return Ok(());
+    }
     let encoded = values::to_json(
         lua,
         &enum_value(lua, "NavigationPathFollowerStatus", name, value)?,
@@ -960,14 +977,14 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     let state = state(lua);
     let (previous, compute, can_generate) = {
         let mut state = state.borrow_mut();
-        let State { followers, navigation_monitor, navigation_configs, .. } = &mut *state;
+        let State { followers, navigation_monitor, navigation_configs, navigation_coverage, .. } = &mut *state;
         let follower = match followers.get_mut(id) {
             Some(follower) => follower,
             None if ctx.borrow().nodes.is_live(id) => register_follower(followers, id),
             None => return Err(mlua::Error::RuntimeError("NavigationPathFollower was destroyed".into())),
         };
         let previous = follower.position.replace(position);
-        if follower.agent.refresh_coverage(ctx, auto_generate, navigation_configs) {
+        if follower.agent.refresh_coverage(ctx, auto_generate, navigation_configs, navigation_coverage) {
             follower.checked = None;
         }
         let can_generate = auto_generate || follower.destination.is_some_and(|goal| {
@@ -3485,6 +3502,49 @@ mod tests {
             check("Waiting")
             f.AutoGenerateNavigation = true
             check("TraversingPath")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_followers_share_unchanged_generator_coverage() {
+        let (lua, _ctx) = setup();
+        lua.load(r#"
+            floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,20)
+            g = Instance.new("NavigationGenerator", floor)
+            g.Radius = 25
+            cfg = Instance.new("NavigationMeshConfiguration")
+            g:AddNavigationMeshConfiguration(cfg)
+            local nav = game:GetService("NavigationService")
+            local followers = {}
+            for i=1,12 do
+                local f = nav:CreatePathFollower({NavigationMeshConfiguration=cfg,AutoGenerateNavigation=false})
+                f:SetDestination(Vector3.new(10,.5,0))
+                followers[i] = f
+            end
+            function stepAll(status)
+                for _,f in followers do
+                    f:Update(Vector3.new(-10,.5,0))
+                    assert(f.Status.Name==status,f.Status.Name)
+                end
+            end
+            stepAll("TraversingPath")
+        "#).exec().unwrap();
+        pathfinding::GENERATOR_READS.with(|n| n.set(0));
+        lua.load("for i=1,10 do stepAll('TraversingPath') end").exec().unwrap();
+        assert!(pathfinding::GENERATOR_READS.with(|n| n.get()) <= 1,
+            "{} reads", pathfinding::GENERATOR_READS.with(|n| n.get()));
+        lua.load(r#"
+            g:RemoveNavigationMeshConfiguration(cfg)
+            stepAll("Waiting")
+            g:AddNavigationMeshConfiguration(cfg)
+            stepAll("TraversingPath")
+            floor.Position = Vector3.new(32,0,0)
+            stepAll("Waiting")
+            floor.Position = Vector3.zero
+            stepAll("TraversingPath")
+            g.Enabled = false
+            stepAll("Waiting")
         "#).exec().unwrap();
     }
 

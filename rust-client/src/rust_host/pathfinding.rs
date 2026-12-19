@@ -4621,6 +4621,12 @@ fn landing_cache_clips_nearby_raised_platforms() -> mlua::Result<()> {
     Ok(())
 }
 
+pub(super) struct CoverageCache {
+    stamp: (u64, u64),
+    configuration: Option<Rc<str>>,
+    regions: Rc<Vec<GeneratorRegion>>,
+}
+
 #[derive(Debug, PartialEq)]
 struct GeneratorRegion {
     center: [f64; 3],
@@ -4633,6 +4639,8 @@ impl GeneratorRegion {
     }
 
     fn read(ctx: &WorldRef, generator: &str) -> Option<Self> {
+        #[cfg(test)]
+        GENERATOR_READS.with(|n| n.set(n.get() + 1));
         let radius = {
             let w = ctx.borrow();
             let workspace = w.services.get("Workspace")?;
@@ -4649,6 +4657,11 @@ impl GeneratorRegion {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static GENERATOR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl AgentParameters {
     pub(super) fn cloned_for_tree(&self, ids: &HashMap<String, String>) -> Self {
         let mut result = self.clone();
@@ -4662,15 +4675,34 @@ impl AgentParameters {
     pub(super) fn refresh_coverage(
         &mut self, ctx: &WorldRef, automatic: bool,
         generators: &std::collections::BTreeMap<String, BTreeSet<String>>,
+        cache: &mut Option<CoverageCache>,
     ) -> bool {
         if automatic { return self.coverage.take().is_some(); }
+        let stamp = {
+            let w = ctx.borrow();
+            (w.uid, w.nodes.epoch())
+        };
+        if let Some(hit) = cache.as_ref().filter(|hit|
+            hit.stamp == stamp && hit.configuration == self.configuration
+        ) {
+            if self.coverage.as_ref().is_some_and(|old| Rc::ptr_eq(old, &hit.regions)) {
+                return false;
+            }
+            let changed = self.coverage.as_ref() != Some(&hit.regions);
+            self.coverage = Some(hit.regions.clone());
+            return changed;
+        }
         let regions: Vec<_> = generators.iter().filter_map(|(id, configs)| {
             if !configs.contains(self.configuration.as_deref()?) { return None; }
             GeneratorRegion::read(ctx, id)
         }).collect();
-        if self.coverage.as_deref() == Some(&regions) { return false; }
-        self.coverage = Some(Rc::new(regions));
-        true
+        let changed = self.coverage.as_deref() != Some(&regions);
+        if changed { self.coverage = Some(Rc::new(regions)); }
+        *cache = Some(CoverageCache {
+            stamp, configuration: self.configuration.clone(),
+            regions: self.coverage.as_ref().unwrap().clone(),
+        });
+        changed
     }
 
     pub(super) fn covered(&self, point: [f64; 3]) -> bool {
