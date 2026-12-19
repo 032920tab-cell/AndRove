@@ -1532,6 +1532,51 @@ fn overlapping_sloped_lakes_share_displacement_and_buoyancy_center() {
 }
 
 #[test]
+fn joined_lakes_sensor_tracks_quarter_turns_edits_and_motion() {
+    let lakes=[-4,0].into_iter().enumerate().map(|(i,x)|json!({
+        "id":format!("lake{i}"),"class_name":"Terrain","name":format!("Lake{i}"),
+        "parent":"ws","server_owned":true,"properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[x,8,-4],"cell_size":[4,4,4],
+            "dimensions":[1,3,2],"occupancy":vec![true;6],"materials":vec![2048;6]
+        }}
+    })).collect();
+    let (lua,ctx,sched)=tests::setup_world(lakes);
+    lua.globals().set("dispatch",lua.create_function(move |lua,()| {
+        tests::pump_frames(lua,&ctx,&sched,1,1./60.);
+        Ok(())
+    }).unwrap()).unwrap();
+    lua.load(r#"
+        for _,shape in {Enum.PartType.Cylinder,Enum.PartType.Block} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            p.Size=Vector3.new(6,4,4)
+            p.Shape=shape
+            local s=Instance.new("BuoyancySensor",p)
+            local changes=0
+            s:GetPropertyChangedSignal("FullySubmerged"):Connect(function() changes+=1 end)
+            for _,angle in {math.pi/2,-math.pi/2} do
+                p.CFrame=CFrame.new(0,13,0)*CFrame.Angles(0,0,angle)
+                assert(s.FullySubmerged and s.TouchingSurface,tostring(shape).." at exact depth")
+                p.Position+=Vector3.yAxis*.01
+                assert(not s.FullySubmerged and s.TouchingSurface,"shallow")
+            end
+            p.Position=Vector3.new(0,13,0)
+            assert(s.FullySubmerged)
+            local function fill(material)
+                workspace.Lake1:FillBlock(CFrame.new(2,18,2),Vector3.one*4,material)
+                s:Sense()
+            end
+            fill(Enum.Material.Air)
+            assert(not s.FullySubmerged and s.TouchingSurface,"drained")
+            fill(Enum.Material.Water)
+            dispatch()
+            assert(s.FullySubmerged and changes==7,"refill "..changes)
+            p:Destroy()
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn overlapping_snapshot_lakes_displace_each_volume_once() {
     let lakes=[-6,-2,-2].into_iter().enumerate().map(|(i,x)|json!({
         "id":format!("lake{i}"),"class_name":"Terrain","name":format!("Lake{i}"),

@@ -1867,8 +1867,21 @@ fn joined_shore(ctx:&WorldRef,ids:&[std::sync::Arc<str>],shells:&[std::rc::Rc<Po
 pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Option<&str>,
     shape:u8,center:Vector,rot:&[f64;9],half:Vector,omega:Option<Vector>,sensor:bool)->Option<Immersion> {
     let half=collision_half(half,shape.into());
+    // Match single-pool sampling: a Luau quarter turn may retain a tiny
+    // cosine. Snap before both the slab query and the overhead test.
+    let mut frame=*rot;
+    if shape==2 {
+        if let Some(i)=(0..3).find(|&i|(frame[3*i].abs()-1.).abs()<1e-12
+            && (0..3).all(|j|i==j || frame[3*j].abs()<1e-7)) {
+            for j in 0..3 {frame[3*j]=if i==j {frame[3*j].signum()} else {0.};}
+        }
+    } else if matches!(shape,1|3|4) && frame.iter().all(|v|(v-v.round()).abs()<1e-7) {
+        frame=frame.map(f64::round);
+    }
+    let rot=&frame;
     let axes=axes_rot(rot);
     let ext=PoolMesh::body_extents(shape,axes,half);
+    let disk=shape==0 || (shape==2 && axes[0][1].abs()==1. && axes[0][0]==0. && axes[0][2]==0.);
     let low=sub3(center,ext);
     let mut high=add3(center,ext);
     if sensor {high[1]+=CELL_SIZE;}
@@ -1908,7 +1921,7 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
             wet.submerged=volume>=sub3(high,base).iter().product::<f64>()*(1.-1e-9);
             // A full box proves coverage, but a dry corner can miss the
             // entire disk above a sphere or an upright cylinder.
-            if !wet.submerged && (shape==0 || (shape==2 && axes[0][0].hypot(axes[0][2])<1e-7)) {
+            if !wet.submerged && disk {
                 let diameter=2.*half[1];
                 let p=[center[0],base[1]+CELL_SIZE*0.5,center[2]];
                 let upright=[0.,-1.,0.,1.,0.,0.,0.,0.,1.];
@@ -1931,10 +1944,10 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
         let top=center[1]+ext[1];
         wet.submerged=if let Some(id)=mesh {
             box_cut::MeshProbe::new(&ctx.borrow(),id,center,*rot,half,slabs.len() as u64)?.overhead(top,visit)
-        } else if shape==0 {
+        } else if disk {
             let mut column=CylinderCut::default();
-            let p=[center[0],center[1]+half[0]+CELL_SIZE*0.5,center[2]];
-            let size=[2.*half[0],CELL_SIZE,2.*half[0]];
+            let p=[center[0],top+CELL_SIZE*0.5,center[2]];
+            let size=[2.*half[1],CELL_SIZE,2.*half[1]];
             visit(&mut |a,b,s|column.add(1,p,size,a,b,s));
             column.fraction>=1.-1e-9
         } else if shape==2 { tilted::overhead(body,top,visit) }
