@@ -3124,6 +3124,32 @@ fn isolated_rail_rebounds_do_not_substep_distant_bodies() {
 }
 
 #[test]
+fn translating_stop_launches_a_stationary_slider_into_a_post() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Size,q.Shape,q.CanCollide=Vector3.one*.25,Enum.PartType.Ball,true
+        local post=body(0)
+        post.Size,post.CanCollide=Vector3.one*.25,true
+        for _,kind in {"PrismaticConstraint","CylindricalConstraint"} do
+            local joint=Instance.new(kind,workspace)
+            joint.Attachment0,joint.Attachment1=a,b
+            joint.LimitsEnabled,joint.Restitution=true,.5
+            joint.LowerLimit,joint.UpperLimit=-3,3
+            for _,sign in {-1,1} do
+                q.Position,q.AssemblyLinearVelocity=p.Position+v(2*sign,0,0),Vector3.zero
+                post.Position,post.AssemblyLinearVelocity=p.Position+v(sign,0,0),Vector3.zero
+                p.AssemblyLinearVelocity=v(-120*sign,0,0)
+                step()
+                assert(post.AssemblyLinearVelocity.X*sign < -1,kind.." missed post")
+                assert((q.Position.X-post.Position.X)*sign > .24,kind.." crossed post")
+            end
+            joint:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn slider_sweep_respects_stops_before_transferring_momentum() {
     run(r#"
         p.Anchored=true
@@ -3451,6 +3477,53 @@ fn sliding_stops_keep_remaining_travel_and_shared_momentum() {
             end
         end
     "#);
+}
+
+#[test]
+fn translating_rail_rebounds_at_the_midframe_stop() {
+    for automatic in [false,true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            cases = {}
+            for _,kind in {"PrismaticConstraint","CylindricalConstraint"} do
+                for _,reverse in {false,true} do
+                    for _,sign in {-1,1} do
+                        local rail = Instance.new("Part",workspace)
+                        rail.Anchored,rail.CanCollide = true,false
+                        rail.Position = Vector3.new(0,50,#cases*10)
+                        local tip = Instance.new("Part",workspace)
+                        tip.CanCollide = false
+                        tip.Position = rail.Position + Vector3.xAxis * (2.75*sign)
+                        local a,b = Instance.new("Attachment",rail),Instance.new("Attachment",tip)
+                        local c = Instance.new(kind,workspace)
+                        c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                        c.LimitsEnabled,c.Restitution = true,.5
+                        c.LowerLimit,c.UpperLimit = -3,3
+                        table.insert(cases,{rail,tip,sign,kind})
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyLinearVelocity = Vector3.xAxis*(-30*t[3]) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,2,1./240.);
+            lua.load("for _,t in cases do assert(t[2].AssemblyLinearVelocity==Vector3.zero) end").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for i,t in cases do
+                local rail,tip,sign,kind = unpack(t)
+                -- 0.25 studs to contact, then 1/120 s at 45 studs/s.
+                assert(math.abs(tip.AssemblyLinearVelocity.X+45*sign)<.001, kind.." velocity "..tip.AssemblyLinearVelocity.X)
+                assert(math.abs(tip.Position.X-2.375*sign)<.001, kind.." position "..tip.Position.X)
+                assert(rail.Position.X == 0)
+            end
+        "#).exec().unwrap();
+    }
 }
 
 #[test]

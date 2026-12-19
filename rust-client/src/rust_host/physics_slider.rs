@@ -171,7 +171,7 @@ pub(super) fn crossings(
     if time >= dt { return; }
     // Include both the unconstrained sweep and possible rebound travel.
     // A free pair can also collide with its other end, so only cull
-    // isolated rails with one stationary support.
+    // isolated rails with one prescribed support.
     let ends = [mc.ep0.body(), mc.ep1.body()];
     if let [Some(i), None] | [None, Some(i)] = ends {
         let body = &bodies[i];
@@ -184,9 +184,12 @@ pub(super) fn crossings(
         if !body.humanoid_flying {
             driven[1] -= gravity * horizon;
         }
+        // The rebound changes the axial speed relative to the rail.
+        // A moving stop can launch a body whose own sweep is empty.
+        let relative_rate = if ends[0].is_some() { -rate } else { rate };
         let area = Aabb3::from_center_extents(body.center(), [extent; 3])
             .swept(scale3(driven, dt))
-            .swept(scale3(axis, -dot3(driven, axis) * dt * (1. + restitution)));
+            .swept(scale3(axis, -relative_rate * dt * (1. + restitution)));
         if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, gravity, area,
             |bounds| area.overlaps(bounds, TOUCH_MARGIN)) { return; }
     }

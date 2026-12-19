@@ -12,7 +12,8 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
         ConstraintEndpoint::Static { velocity, angular, .. } =>
             (!non_zero_vec3(*velocity) && !non_zero_vec3(*angular))
                 || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { winch: None, .. }
-                    | ConstraintKind::Spring { limits_enabled: true, .. })),
+                    | ConstraintKind::Spring { limits_enabled: true, .. }
+                    | ConstraintKind::Prismatic { limits_enabled: true, .. })),
         ConstraintEndpoint::Assembly { asm_idx, local_pos, .. } => {
             let body = &bodies[*asm_idx];
             let center = body.inertia.as_ref().map_or([0.; 3], |mass| mass.center);

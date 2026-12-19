@@ -3171,12 +3171,12 @@ fn moving_support_load(
             if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
                 let a = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
                 let b = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
-                // With no transverse motion the coordinate changes at a
-                // constant rate. Check the last sampled pose, not the end
-                // of the frame, which has not been solved yet.
+                // Translating rails sweep through the end of the frame.
+                // Rotating pins still advance between solver samples.
                 *idle_support_dt = Some(dt);
                 let steps = substep_count(dt);
-                let last = dt / steps as f64 * (steps - 1) as f64;
+                let last = if angular == [0.; 3] { dt }
+                    else { dt / steps as f64 * (steps - 1) as f64 };
                 let stop = slider::Stop::at(dot3(delta, axis) + speed * last, a.min(b), a.max(b));
                 if stop.target(speed, 0.).is_some() { return true; }
             }
@@ -5579,17 +5579,18 @@ fn run_simulation(
     }
     pendulums.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     spring_stops.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
-    // Exact distance impacts use the relative velocity of both ends. Advance
-    // its virtual pin alongside the bob before checking the predicted
+    bouncing_rails.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    // Exact impacts use the relative velocity of both ends. Advance
+    // the virtual pin alongside the load before checking the predicted
     // impact, not again at the beginning of the next substep.
     let mut translating_pins = Vec::new();
     moving_pins.retain(|&(index, side, _)| {
-        if pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok() {
+        if pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok()
+            || bouncing_rails.binary_search(&index).is_ok() {
             translating_pins.push((index, side));
             false
         } else { true }
     });
-    bouncing_rails.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     for &index in &pendulums {
         let mc = &mech_constraints[index];
