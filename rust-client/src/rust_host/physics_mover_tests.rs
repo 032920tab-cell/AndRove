@@ -8914,6 +8914,53 @@ fn slider_locks_an_initial_half_turn_about_an_oblique_axis() {
 }
 
 #[test]
+fn offset_sockets_sleep_on_blocked_torque_and_wake_when_released() {
+    for kind in ["BallSocketConstraint","UniversalConstraint"] {
+        for reverse in [false,true] {
+            let (lua,ctx,sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind",kind).unwrap();
+            lua.globals().set("reverse",reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                local anchor = Instance.new("Part", workspace)
+                anchor.Anchored,anchor.CanCollide = true,false
+                anchor.Position = Vector3.new(0,50,0)
+                bob = Instance.new("Part", workspace)
+                bob.Size,bob.CanCollide = Vector3.one,false
+                bob.Position = anchor.Position + Vector3.zAxis * 2
+                a,b = Instance.new("Attachment",anchor),Instance.new("Attachment",bob)
+                b.Position = -Vector3.zAxis * 2
+                joint = Instance.new(kind,workspace)
+                if kind == "UniversalConstraint" then
+                    b.SecondaryAxis = Vector3.zAxis
+                else
+                    joint.TwistLowerAngle = if reverse then 0 else -45
+                    joint.TwistUpperAngle = if reverse then 45 else 0
+                    joint.TwistLimitsEnabled = true
+                end
+                joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,10,1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+            lua.load("assert((bob.Position-Vector3.new(0,50,2)).Magnitude < 1e-5)").exec().unwrap();
+            assert_eq!(before,state.borrow().runs,"{kind} kept stepping, reverse={reverse}");
+            lua.load(r#"
+                if kind == "UniversalConstraint" then
+                    a.Axis,a.SecondaryAxis = Vector3.yAxis,Vector3.xAxis
+                    b.Axis,b.SecondaryAxis = Vector3.yAxis,Vector3.zAxis
+                else
+                    joint.TwistLimitsEnabled = false
+                end
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+            lua.load("assert(bob.Position.Y < 50 and bob.AssemblyAngularVelocity.X > .01)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn socket_gravity_respects_locked_axes_and_one_sided_stops() {
     let a = IDENTITY_ROT;
     let x = [1., 0., 0.];

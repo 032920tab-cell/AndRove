@@ -3822,6 +3822,29 @@ fn spring_tolerance(length: f64) -> f64 {
 }
 
 impl MechanicalConstraintSpec {
+    // A fixed socket can react to gravity at the pin and to its moment at
+    // a locked axis. Applying only the pin correction after the drift would
+    // reintroduce spin after the angular stop was already solved.
+    fn supported_socket(&self, bodies: &[SimulatedAssembly], gravity_step: f64) -> Option<usize> {
+        let ConstraintKind::Socket(socket) = self.kind else { return None };
+        let (i, fixed, reversed) = match (self.ep0.body(), self.ep1.body()) {
+            (Some(i), None) => (i, &self.ep1, true),
+            (None, Some(i)) => (i, &self.ep0, false),
+            _ => return None,
+        };
+        let ConstraintEndpoint::Static { velocity, angular, .. } = fixed else { return None };
+        let body = &bodies[i];
+        if *velocity != [0.;3] || *angular != [0.;3] || body.joint_count != 1
+            || body.lin_vel != [0.,-gravity_step,0.] || body.ang_vel != [0.;3]
+            || body.humanoid_id.is_some() || body.controller_driven || !body.movers.is_empty()
+        { return None; }
+        let (p,a,..) = eval_endpoint(&self.ep0,bodies);
+        let (q,b,..) = eval_endpoint(&self.ep1,bodies);
+        if len3(sub3(p,q)) > PIN_REST_DISTANCE || socket.wants_wake(&a,&b) { return None; }
+        let arm = if reversed { sub3(p,body.center()) } else { sub3(body.center(),q) };
+        (!socket.gravity_load(&a,&b,[arm[2],0.,-arm[0]])).then_some(i)
+    }
+
     // Only a stationary, centered load has no remaining swing or torque.
     fn supported_body(
         &self, bodies: &[SimulatedAssembly], gravity: f64,
@@ -3877,10 +3900,13 @@ impl MechanicalConstraintSpec {
         }
         // A pivot can oppose gravity at coincidence. A guide instead
         // reacts through attachment 1, even when the rail is the moving end.
+        if matches!(self.kind, ConstraintKind::Socket(_)) {
+            return self.supported_socket(bodies, 0.);
+        }
         if let ConstraintKind::Hinge(spin) = &self.kind {
             if len3(delta) > PIN_REST_DISTANCE { return None; }
-            // Only the torque along the hinge axis can turn a pinned body.
-            // Stops use attachment 1's rotation relative to attachment 0.
+            // Use the same relative torque as the wake check. Reversing
+            // attachments reverses which side of a one-way stop bears weight.
             let reversed = self.ep0.body().is_some();
             let Static { world_rot: fixed, .. } = (if reversed { &self.ep1 } else { &self.ep0 })
                 else { return None };
@@ -3889,9 +3915,6 @@ impl MechanicalConstraintSpec {
             let drive = dot3(col0(b), [lever[2], 0., -lever[0]]);
             return (drive.abs() <= GRAVITY_ARM_EPS
                 || spin.angular_stop(a,b).is_some_and(|stop| stop.blocks(drive))).then_some(i);
-        }
-        if matches!(self.kind, ConstraintKind::Socket(_)) {
-            return (len3(delta) <= 1e-6 && arm[0] == 0. && arm[2] == 0.).then_some(i);
         }
         if pivots::pivot(self) {
             return (len3(delta) <= PIN_REST_DISTANCE && arm[0] == 0. && arm[2] == 0.).then_some(i);
@@ -7634,6 +7657,12 @@ fn apply_constraint_actuators(
         return;
     }
     if let ConstraintKind::Socket(socket) = mc.kind {
+        if gravity > 0. {
+            if let Some(i) = mc.supported_socket(assemblies, gravity * h) {
+                assemblies[i].lin_vel[1] = 0.;
+                return;
+            }
+        }
         socket.damp(mc, assemblies, h);
         return;
     }
