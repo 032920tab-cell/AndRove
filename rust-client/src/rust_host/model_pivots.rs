@@ -733,13 +733,31 @@ fn records(ctx: &WorldRef, ids: &[String], legacy: bool) -> mlua::Result<Vec<Rec
     }
     Ok(out)
 }
-// Revisions on the parts alone cannot detect a changed joint or a new child.
+// Physics feedback can replace frames without advancing the script revision.
+// Keep a fixed-size digest rather than duplicating every pose in the journal.
+fn pose_digest(records: &[Record]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for record in records {
+        hash.update((record.id.len() as u64).to_le_bytes());
+        hash.update(record.id.as_bytes());
+        for n in record.frame.p.into_iter().chain(record.frame.r) {
+            hash.update(n.to_le_bytes());
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn actor_pose_digest(ctx: &WorldRef, records: &[Record]) -> Option<String> {
+    world::uses_actor_namespace(ctx).then(|| pose_digest(records))
+}
+
 pub(crate) fn move_members_match(
-    ctx: &WorldRef, root: &str, legacy: bool, writes: &[world::PoseWrite],
+    ctx: &WorldRef, root: &str, legacy: bool, writes: &[world::PoseWrite], digest: &str,
 ) -> bool {
     let Ok(ids) = descendants(ctx, root) else { return false };
     let Ok(current) = records(ctx, &ids, legacy) else { return false };
-    if current.len() != writes.len() { return false; }
+    if current.len() != writes.len() || pose_digest(&current) != digest { return false; }
     let mut expected: HashSet<_> = writes.iter().map(|w| w.id.as_str()).collect();
     current.iter().all(|r| expected.remove(r.id.as_str()))
 }
@@ -973,6 +991,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     }
     let source = pivot(ctx, id, Some(&ids))?;
     let current = records(ctx, &ids, false)?;
+    let digest = actor_pose_digest(ctx, &current);
     // Cache original world poses. Even f64 offsets can lose small part
     // coordinates when the pivot is arbitrarily far from the geometry.
     let baseline = cached_baseline(lua, ctx, id, source, &current).unwrap_or_else(|| {
@@ -1008,7 +1027,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         }
     }
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_model_pose(ctx, writes(&next), true, id, false)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), true, id, false, digest)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
@@ -1061,6 +1080,7 @@ fn legacy_move(
     }
     let relocate = target.move_from(source)?;
     let mut next = records(ctx, &ids, true)?;
+    let digest = actor_pose_digest(ctx, &next);
     for r in &mut next {
         r.frame = if exact.as_ref() == Some(&r.id) {
             target
@@ -1073,7 +1093,7 @@ fn legacy_move(
     } else {
         None
     };
-    let changes = world::apply_model_pose(ctx, writes(&next), false, id, true)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), false, id, true, digest)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }

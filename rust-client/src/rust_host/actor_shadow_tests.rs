@@ -116,6 +116,31 @@ fn actor_model_pivots_merge_as_atomic_batches_with_matching_revision_fences() {
 }
 
 #[test]
+fn queued_model_moves_reject_newer_engine_poses_without_revision_changes() {
+    for command in [
+        "workspace.Mover:PivotTo(CFrame.new(10,0,0))",
+        "workspace.Mover:TranslateBy(Vector3.new(10,0,0))",
+        "workspace.Mover:MoveTo(Vector3.new(10,0,0))",
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        worker.load(command).exec().unwrap();
+        let id = root.borrow().nodes.values().find(|n| n.name == "A").unwrap().id.clone();
+        world::set_engine_property(
+            &root, &id, "CFrame",
+            json!({"$cframe":{"position":[99,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}), None,
+        ).unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, 0, "{command}");
+        assert_eq!(report.conflicts.len(), 1);
+        lua.load(r#"
+            local m=workspace.Mover
+            assert(m:GetPivot().X==0 and m.A.CFrame.X==99 and m.B.CFrame.X==2)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn actor_pivot_rechecks_connected_parts_before_moving_anything() {
     for (initial, change) in [(true, true), (false, true), (true, false)] {
         let (lua, root, worker, actor) = setup_worlds();

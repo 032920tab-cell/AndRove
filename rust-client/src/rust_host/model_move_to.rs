@@ -705,6 +705,7 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     let source = frame(ctx, &root, "CFrame")?;
     let relocate = target.move_from(source)?;
     let mut next = records(ctx, &ids, false)?;
+    let digest = actor_pose_digest(ctx, &next);
     for record in &mut next {
         record.frame = if record.id == root {
             target
@@ -719,7 +720,7 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     }
     // Prepare before committing any pose, including queue capacity validation.
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_model_pose(ctx, writes(&next), false, id, false)?;
+    let changes = world::apply_model_pose(ctx, writes(&next), false, id, false, digest)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
