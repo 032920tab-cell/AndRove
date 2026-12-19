@@ -797,12 +797,10 @@ impl Motion {
         // The foot cast assumes uninterrupted horizontal travel. Before
         // committing to a fast landing, check for walls that divert it.
         // Recast from each impact with the remaining tangent and fall time.
-        let mut flight_probe = None;
-        if !was_grounded && fall > 0. && dt > 0. && (world.len() > 1 || input.floor_hint.is_some()) {
-            let mut path = v.map(|s| s.clamp(-speed_limit, speed_limit));
-            let mut origin = self.position;
-            let mut remaining = fall_dt;
-            let end_vy = fall_end;
+        let diverted_floor = |mut origin: Vec3, velocity: Vec3, end_vy: f64, mut remaining: f64,
+                              mut floor: Option<Floor>, scratch: &mut Vec<u32>| {
+            let mut flight_probe = None;
+            let mut path = velocity.map(|s| s.clamp(-speed_limit, speed_limit));
             for _ in 0..MAX_SIDE_HITS {
                 let (until, height) = match floor {
                     Some(f) => (f.touchdown_time(origin[1], dims, path[1], end_vy, remaining),
@@ -816,8 +814,8 @@ impl Motion {
                 let target = [origin[0] + path[0] * until, height, origin[2] + path[2] * until];
                 let bend = 0.5 * (end_vy - path[1]) * until * (until / remaining);
                 let result = first_side_hit(world, origin, target, path, dims, scratch, bend);
-                let result = if origin == self.position {
-                    &flight_probe.insert(FlightProbe { end: target, hit: result }).hit
+                let result = if flight_probe.is_none() {
+                    &flight_probe.insert(FlightProbe { start: origin, end: target, bend, hit: result }).hit
                 } else {
                     &result
                 };
@@ -838,6 +836,12 @@ impl Motion {
                 floor = floor_along(origin, path, end_vy, remaining, drop,
                     dims.leg + LAND_TOLERANCE + drop, true, scratch);
             }
+            (floor, flight_probe)
+        };
+        let mut flight_probe = None;
+        let multiple_surfaces = world.len() > 1 || input.floor_hint.is_some();
+        if !was_grounded && fall > 0. && fall_dt > 0. && multiple_surfaces {
+            (floor, flight_probe) = diverted_floor(self.position, v, fall_end, fall_dt, floor, scratch);
         }
         // If the floor interrupts braking, the downward speed is lost
         // immediately. The drive still lifts for the rest of the frame.
@@ -1095,6 +1099,7 @@ impl Motion {
         // recover the time of impact or a roof grazed at the jump apex.
         let rise = p[1] - self.position[1];
         let mut turnaround = lift_start;
+        let mut ascent_probe = None;
         let mut lift_ceiling = None;
         if !grounded && (lift_start.is_some() || rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
@@ -1167,8 +1172,29 @@ impl Motion {
                     let feet = position[1] - dims.root_half[1] - dims.leg;
                     // The normal landing probe includes snap tolerance.
                     // A split arc needs a real crossing within this step.
-                    let support = floor_along(position, v, end, remaining, drop, dims.leg + drop, true, scratch)
-                        .filter(|f| f.height <= feet + 1e-7 && f.height >= feet - drop - 1e-7);
+                    // Select support on the wall-clipped path. Keep the
+                    // uncut contact for the response pass below, which
+                    // applies clipping once and reports each impact.
+                    let mut peak = position;
+                    let mut path = v;
+                    let lateral = (peak[0] - self.position[0]).powi(2)
+                        + (peak[2] - self.position[2]).powi(2);
+                    if multiple_surfaces && needs_side_sweep(lateral, peak[1] - self.position[1], radius) {
+                        let bend = 0.5 * (turnaround.unwrap().2 - incoming_y) * dt * fraction;
+                        let hit = first_side_hit(world, self.position, peak, path, dims, scratch, bend);
+                        if hit.is_none() {
+                            ascent_probe = Some(FlightProbe { start: self.position, end: peak, bend, hit });
+                        } else {
+                            let mut probe = FlightProbe { start: self.position, end: peak, bend, hit };
+                            sweep_body_sides(world, self.position, &mut peak, &mut path, dims, scratch,
+                                Some(&mut probe), bend, &mut |_, _| {});
+                        }
+                    }
+                    let mut support = floor_along(peak, path, end, remaining, drop, dims.leg + drop, true, scratch);
+                    if multiple_surfaces {
+                        (support, flight_probe) = diverted_floor(peak, path, end, remaining, support, scratch);
+                    }
+                    let support = support.filter(|f| f.height <= feet + 1e-7 && f.height >= feet - drop - 1e-7);
                     if let Some(surface) = support {
                         let mut contact = surface.touchdown(position, dims, v, end, remaining);
                         contact.fraction = fraction + (1. - fraction) * contact.fraction;
@@ -1327,7 +1353,7 @@ impl Motion {
                 let mut clipped = peak;
                 let before = flight;
                 let bend = 0.5 * (up - incoming_y) * dt * fraction;
-                sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, None, bend, &mut |id, hit| {
+                sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, ascent_probe.as_mut(), bend, &mut |id, hit| {
                     let mut hit = correct_side(id, hit, Some((incoming_y, up)), 0., fraction);
                     if let Some(c) = &mut hit { c.fraction *= fraction; }
                     touch(id, hit);
@@ -1358,7 +1384,7 @@ impl Motion {
                 } else {
                     Some((incoming_y, incoming_y + (end_vy - incoming_y) * fraction))
                 };
-                let probe = flight_probe.as_mut().filter(|q| start == self.position && q.end == at);
+                let probe = flight_probe.as_mut();
                 let bend = speeds.map_or(0., |(a, b)| 0.5 * (b - a) * dt * duration);
                 sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, probe, bend, &mut |id, hit| {
                     let mut hit = correct_side(id, hit, speeds, offset, duration);
@@ -1458,7 +1484,7 @@ impl Motion {
                 }
                 if segments != 0 { p = start; }
             } else if lift_start.is_none() {
-                let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
+                let probe = flight_probe.as_mut().filter(|_| carry_start.is_none());
                 let bend = remaining_arc.map_or(0., |(a, b)| 0.5 * (b - a) * dt * (1. - offset));
                 sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, bend, &mut |id, hit| {
                     let mut hit = correct_side(id, hit, remaining_arc, offset, 1. - offset);
@@ -1645,10 +1671,11 @@ fn body_capsule(p: Vec3, dims: &Dimensions) -> (f64, f64, f64) {
 
 const MAX_SIDE_HITS: usize = 4;
 
-// Only the first segment from the step's original position is reusable.
-// A missing hit means this exact path was already checked and clear.
+// Reuse only the same arc, including its curvature and clipped origin.
 struct FlightProbe {
+    start: Vec3,
     end: Vec3,
+    bend: f64,
     hit: Option<(u32, BodyContact)>,
 }
 
@@ -1763,7 +1790,7 @@ fn sweep_body_sides(
     let mut elapsed: f64 = 0.;
     let initial_y = start[1];
     for _ in 0..MAX_SIDE_HITS {
-        let result = match probe.take() {
+        let result = match probe.take().filter(|q| q.start == start && q.end == *end && q.bend == bend) {
             Some(q) => q.hit.take(),
             None => first_side_hit(world, start, *end, *velocity, dims, scratch, bend * (1. - elapsed).powi(2)),
         };
@@ -2433,6 +2460,50 @@ mod tests {
             m.step(&world, &r15(), &fast, &input([1., 0., 0.]), 1./60., &mut vec![]);
             assert_eq!(m.position, [4., (height - 4.).max(3.), 0.]);
             assert_eq!(SIDE_QUERIES.with(|n| n.get()), expected);
+        }
+    }
+
+    #[test]
+    fn clear_jump_reuses_both_wall_probes() {
+        let world = floor_world(vec![block([100., 10., 0.], [1., 1., 4.])]);
+        let mut cfg = params();
+        cfg.gravity = 4000.;
+        let mut m = Motion::new([0., 10., 0.], [100., 200., 0.], false);
+        let mut cmd = input([0.; 3]);
+        cmd.keep_velocity = true;
+        SIDE_QUERIES.with(|n| n.set(0));
+        m.step(&world, &r15(), &cfg, &cmd, 0.1, &mut vec![]);
+        assert_eq!(SIDE_QUERIES.with(|n| n.get()), 2);
+    }
+
+    #[test]
+    fn jump_lands_only_on_the_ledge_reachable_after_a_wall_hit() {
+        let mut cfg = params();
+        cfg.gravity = 4000.;
+        for stop in [2.5, 6.] {
+            for reachable in [true, false] {
+                let deck = if reachable { stop } else { 9. };
+                let world = CollisionWorld::new(vec![
+                    block([stop + 0.8, 12., 0.], [0.1, 16., 4.]),
+                    block([deck, 8.3, 0.], [0.6, 1., 4.]),
+                ]);
+                let mut m = Motion::new([0., 10., 0.], [100., 200., 0.], false);
+                let mut cmd = input([0.; 3]);
+                cmd.keep_velocity = true;
+                let landing = m.step_with_contacts(&world, &r15(), &cfg, &cmd, 0.1,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, _| {});
+                assert_eq!(m.grounded, reachable, "{stop}: {m:?}");
+                assert!((m.position[0] - stop).abs() < 1e-4, "{m:?}");
+                if reachable {
+                    let hit = landing.expect("ledge landing");
+                    assert_eq!(m.floor.unwrap().collider, 1);
+                    assert!((hit.fraction - 0.9).abs() < 1e-6);
+                    assert!((hit.position[0] - stop).abs() < 1e-4);
+                    assert!(hit.velocity[0].abs() < 1e-6);
+                } else {
+                    assert!(landing.is_none());
+                }
+            }
         }
     }
 
