@@ -252,6 +252,7 @@ fn commit(
     let command = if actor {
         Some(
             json!({"kind":"bulk_move","receiver":root,"cframe_only":cframe_only,
+        "revision_start":ctx.borrow().local_revision_stamp(),
         "requests":requests.iter().map(|r|json!({"id":r.id,"target":r.target.json()})).collect::<Vec<_>>(),
         "affected":prepared.writes.iter().map(|w|&w.id).collect::<Vec<_>>(),"fingerprint":prepared.fingerprint}),
         )
@@ -327,6 +328,7 @@ pub(crate) fn replay(
     ctx: &WorldRef,
     actor: &WorldRef,
     row: &Json,
+    revisions: &mut HashMap<(String, u64), u64>,
 ) -> mlua::Result<bool> {
     let root = row["receiver"]
         .as_str()
@@ -371,8 +373,10 @@ pub(crate) fn replay(
         }
         return Ok(false);
     }
-    let prepared = prepared?;
-    let changes = world::apply_pose_batch(ctx, prepared.writes, mode)?;
+    let mut prepared = prepared?;
+    let stamp = row["revision_start"].as_u64().ok_or_else(|| err("missing bulk move revision"))?;
+    let changes = world::apply_pose_batch(ctx, &mut prepared.writes, mode)?;
+    reconcile_batch(ctx, actor, &prepared.writes, stamp, revisions);
     world::pose_events(lua, ctx, changes)?;
     Ok(true)
 }

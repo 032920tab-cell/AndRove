@@ -79,6 +79,37 @@ fn prepare_pivot_model(root_lua: &Lua, root: &WorldRef, actor: &WorldRef) {
 }
 
 #[test]
+fn mixed_actor_moves_and_scales_keep_revision_dependencies() {
+    for first in [
+        "m:PivotTo(CFrame.new(10,0,0))",
+        "workspace:BulkMoveTo({m.A,m.B},{CFrame.new(8,0,0),CFrame.new(12,0,0)})",
+        "m:ScaleTo(3)",
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        worker.load(format!(r#"
+            local m=workspace.Mover
+            {first}
+            m:ScaleTo(2)
+            m:ScaleTo(1)
+            m:PivotTo(CFrame.new(20,0,0))
+            m.B.Transparency=.25
+        "#)).exec().unwrap();
+        lua.load("workspace.Part.Anchored=true").exec().unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert!(report.conflicts.is_empty(), "{first}: {:?}", report.conflicts);
+        assert_eq!(report.applied, 5);
+        for vm in [&lua, &worker] {
+            vm.load(r#"
+                local m=workspace.Mover
+                assert(m:GetScale()==1 and m:GetPivot().X==20)
+                assert(m.B.Position.X-m.A.Position.X==4 and m.B.Transparency==.25)
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn actor_pose_sequence_survives_unrelated_root_revision_advances() {
     let (lua, root, worker, actor) = setup_worlds();
     prepare_pivot_model(&lua, &root, &actor);

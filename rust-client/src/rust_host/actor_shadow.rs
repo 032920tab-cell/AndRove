@@ -74,6 +74,17 @@ fn revision_matches(root_world: &WorldRef, id: &str, base: u64) -> bool {
 }
 
 fn translate_revision_fences(row: &mut Json, revisions: &HashMap<(String, u64), u64>) {
+    if row.get("kind").and_then(Json::as_str) == Some("model_scale") {
+        if let Some(reads) = row.get_mut("reads").and_then(Json::as_array_mut) {
+            for read in reads {
+                if let (Some(id), Some(base)) = (read["id"].as_str(), read["revision"].as_u64()) {
+                    if let Some(actual) = revisions.get(&(id.to_owned(), base)) {
+                        read["revision"] = json!(actual);
+                    }
+                }
+            }
+        }
+    }
     if let (Some(id), Some(base)) = (
         row.get("id").and_then(Json::as_str),
         row.get("_base_local_revision").and_then(Json::as_u64),
@@ -418,7 +429,7 @@ pub(crate) fn merge_actor_journal_traced(
             }
             "model_scale" => {
                 let cursor = mutation_rows(root_world);
-                if super::movement::replay_scale(lua, root_world, actor_world, row)? {
+                if super::movement::replay_scale(lua, root_world, actor_world, row, &mut revisions)? {
                     tag_new_root_mutations(root_world, cursor, actor_id)?;
                     report.applied += 1;
                 } else {
@@ -428,7 +439,7 @@ pub(crate) fn merge_actor_journal_traced(
             }
             "bulk_move" => {
                 let cursor = mutation_rows(root_world);
-                if super::movement::replay_bulk_move(lua, root_world, actor_world, row)? {
+                if super::movement::replay_bulk_move(lua, root_world, actor_world, row, &mut revisions)? {
                     tag_new_root_mutations(root_world, cursor, actor_id)?;
                     report.applied += 1;
                 } else {

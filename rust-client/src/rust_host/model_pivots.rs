@@ -795,6 +795,30 @@ pub(crate) fn move_members_match(
     current.iter().all(|r| expected.remove(r.id.as_str()))
 }
 
+// Scale and bulk commands replay deterministic writes, advancing the world
+// counter once per field. Only map the nodes actually written, before events.
+fn reconcile_batch(
+    ctx: &WorldRef, actor: &WorldRef, writes: &[world::PoseWrite], mut stamp: u64,
+    revisions: &mut HashMap<(String, u64), u64>,
+) {
+    let root = ctx.borrow();
+    let mut worker = actor.borrow_mut();
+    for write in writes {
+        for _ in &write.fields {
+            stamp = stamp.wrapping_add(1).max(1);
+        }
+        let Some(actual) = root.nodes.local_revision(&write.id) else { continue };
+        if actual != stamp {
+            revisions.insert((write.id.clone(), stamp), actual);
+            if worker.nodes.local_revision(&write.id) == Some(stamp) {
+                if let Some(node) = worker.nodes.get_mut(&write.id) {
+                    node.local_revision = actual;
+                }
+            }
+        }
+    }
+}
+
 struct PivotBaseline {
     pivot: Frame,
     frames: Vec<Frame>,
