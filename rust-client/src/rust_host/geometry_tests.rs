@@ -4163,6 +4163,19 @@ fn camera_obstruction_tracks_mesh_openings_and_ignores() -> mlua::Result<()> {
             assert(#hits==1 and hits[1]==part,part.Name.." side")
             assert(#cam:GetPartsObscuringTarget({target,side},{part})==0)
             assert(cam:GetLargestCutoffDistance({part})==0)
+            local x=if i==1 then 1.5 else 0
+            local half=if i==3 then 2 else .5
+            for _,dir in {-1,1} do
+                local inside=cf*CFrame.new(x,0,0)
+                local outside=cf*CFrame.new(x,0,dir*3)
+                cam.CFrame,cam.Focus=inside,outside
+                local short=(cf*CFrame.new(x,0,dir*.25)).Position
+                assert(#cam:GetPartsObscuringTarget({short},{})==0,part.Name.." inside")
+                assert(cam:GetPartsObscuringTarget({outside.Position},{})[1]==part,part.Name.." exit")
+                cam.CFrame,cam.Focus=outside,inside
+                local exit=cam:GetLargestCutoffDistance({})
+                assert(math.abs(exit-(3-half))<.001,part.Name.." exit cutoff "..exit)
+            end
         end
     "#).exec()
 }

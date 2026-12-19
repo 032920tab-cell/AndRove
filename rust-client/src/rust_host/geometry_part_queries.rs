@@ -1654,6 +1654,21 @@ fn indexed_nearby_hulls_keep_both_sides_and_clearance_margin() {
 }
 
 #[test]
+fn camera_hull_exit_merges_overlapping_pieces_but_stops_at_gaps() {
+    let cube = |x:f64| (0..8).map(|i| [
+        x + if i&1==0 {-1.} else {1.},
+        if i&2==0 {-1.} else {1.},
+        if i&4==0 {-1.} else {1.},
+    ]).collect();
+    let mesh = FixedGeometry::from_hulls(vec![cube(8.),cube(3.),cube(0.),cube(1.5)]);
+    let cast = |limit| mesh.camera_distance([0.;3],[1.,0.,0.],limit,&mut 0).unwrap();
+    assert_eq!(cast(3.99),None);
+    for limit in [4.,10.] {
+        assert!((cast(limit).unwrap()-4.).abs()<1e-6);
+    }
+}
+
+#[test]
 fn remote_hulls_do_not_hide_a_crossed_edge_or_allow_a_blocked_exit() {
     let bar = |i: usize| {
         let (s,c) = (i as f64 * 0.07).sin_cos();
@@ -2314,7 +2329,35 @@ impl FixedGeometry {
         }
         let point = Body::primitive(CFrameValue::new(origin,IDENTITY_ROT),[0.;3],0);
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
-        Ok(sweep(&point,&self.0,motion,limit,work)?.map(|h|h.distance))
+        let Some(first) = sweep_pieces(&point,&self.0,motion,limit,true,work)? else {
+            return Ok(None);
+        };
+        if first.distance > 0. { return Ok(Some(first.distance)); }
+
+        // A camera inside a hull sees its exit. Start each reverse sweep
+        // beyond the hull, not at the target (which may still be inside).
+        // Merge connected intervals so a compound's internal faces are
+        // invisible, without crossing any gap to a separate piece.
+        let mut spans = Vec::new();
+        let mut exit = 0_f64;
+        for i in 0..self.0.piece_count() {
+            let piece = self.0.piece(i);
+            let Some(entry) = sweep_pair(point.piece(0),piece,motion,limit,work)? else { continue };
+            let far = dot3(sub3(piece.support(direction),origin),direction).max(0.) + 1.;
+            let end = add3(origin,scale3(direction,far));
+            let reverse = Motion { center:end, direction:scale3(direction,-1.), length:far, ..motion };
+            let back = Body::primitive(CFrameValue::new(end,IDENTITY_ROT),[0.;3],0);
+            let Some(hit) = sweep_pair(back.piece(0),piece,reverse,far,work)? else { continue };
+            let stop = far-hit.distance;
+            if entry.distance == 0. { exit = exit.max(stop); }
+            else { spans.push((entry.distance,stop)); }
+        }
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        for (start,stop) in spans {
+            if start > exit+CONTACT_EPS { break; }
+            exit = exit.max(stop);
+        }
+        Ok(segment_distance(exit,limit))
     }
 
     pub(super) fn ray_fidelity(ctx: &WorldRef, id: &str) -> Option<i64> {
