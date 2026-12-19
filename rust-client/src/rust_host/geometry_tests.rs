@@ -4492,7 +4492,7 @@ fn spatial_window_tracks_streamed_insertions_and_swap_removals() -> mlua::Result
     let query = || {
         let world = ctx.borrow();
         let (cache, windowed) = RayCache::spatial_rows(&world, [-5.;3], [5.;3]);
-        let ids = cache.camera_candidates(windowed, [-5.;3], [5.;3]).map(str::to_owned).collect::<Vec<_>>();
+        let ids = cache.spatial_candidates(windowed, [-5.;3], [5.;3]).map(str::to_owned).collect::<Vec<_>>();
         (windowed, ids)
     };
     query();
@@ -4524,7 +4524,7 @@ fn spatial_window_tracks_streamed_insertions_and_swap_removals() -> mlua::Result
         let (cached, hits) = change(id, x);
         let world = ctx.borrow();
         let cache = world.ray_cache.borrow();
-        let full = cache.camera_candidates(false, [-5.;3], [5.;3]).collect::<Vec<_>>();
+        let full = cache.spatial_candidates(false, [-5.;3], [5.;3]).collect::<Vec<_>>();
         assert_eq!(hits, full, "{id}");
         assert!(cached, "{id}");
     }
@@ -5743,7 +5743,7 @@ fn dense_window_narrows_around_local_queries() {
         let low = [x - 1., -5., -1.];
         let high = [x + 1., 5., 1.];
         let (cache, windowed) = super::RayCache::spatial_rows(&w, low, high);
-        let count = cache.camera_candidates(windowed, low, high).count();
+        let count = cache.spatial_candidates(windowed, low, high).count();
         (windowed, count)
     };
     query(0.);

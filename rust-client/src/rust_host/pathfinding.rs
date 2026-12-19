@@ -3063,11 +3063,15 @@ impl NavWorld {
         let mut inherited = HashMap::new();
         let mut ancestors = Vec::new();
 
-        let rows = super::geometry::RayCache::navigation_rows(&world);
+        // Select after expanding for modifier clearance. Nearby route checks
+        // can then reuse the same rows, including moved and streamed parts.
+        let (rows, windowed) = super::geometry::RayCache::spatial_rows(
+            &world, candidates.low, candidates.high,
+        );
         let mut mesh_work = 0;
         let mut mesh_index_budget = 256 * 1024;
         let mut pending_meshes = Vec::new();
-        for id in rows.navigation_candidates(candidates.low, candidates.high) {
+        for id in rows.spatial_candidates(windowed, candidates.low, candidates.high) {
             if !world.nodes.is_live(id) {
                 continue;
             }

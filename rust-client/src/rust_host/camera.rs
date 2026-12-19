@@ -2215,7 +2215,7 @@ fn get_parts_obscuring_target(
         }
 
         let (cache, windowed) = super::geometry::RayCache::spatial_rows(&w, union_aabb.low, union_aabb.high);
-        for part_id in cache.camera_candidates(windowed, union_aabb.low, union_aabb.high) {
+        for part_id in cache.spatial_candidates(windowed, union_aabb.low, union_aabb.high) {
             if part_id == root {
                 continue;
             }
@@ -2343,7 +2343,7 @@ fn get_largest_cutoff_distance(
         let mut terrain = Vec::new();
 
         let (cache, windowed) = super::geometry::RayCache::spatial_rows(&w, ray_aabb.low, ray_aabb.high);
-        for part_id in cache.camera_candidates(windowed, ray_aabb.low, ray_aabb.high) {
+        for part_id in cache.spatial_candidates(windowed, ray_aabb.low, ray_aabb.high) {
             if part_id == root {
                 continue;
             }

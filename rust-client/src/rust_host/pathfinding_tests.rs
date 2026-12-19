@@ -1566,6 +1566,40 @@ fn pathfinding_sees_terrain_edits_material_costs_and_carved_gaps() -> mlua::Resu
 }
 
 #[test]
+fn pathfinding_reuses_local_bounds_and_tracks_distant_walls_entering_the_route() -> mlua::Result<()> {
+    let (lua, world, _) = setup();
+    lua.load(r#"
+        local v = Vector3.new
+        local floor = Instance.new("Part", workspace)
+        floor.Anchored, floor.Size, floor.Position = true, v(80,2,20), v(0,-1,0)
+        for i=1,600 do
+            wall = Instance.new("Part", workspace)
+            wall.Anchored, wall.Size, wall.Position = true, v(4,24,40), v(0,12,1000+i)
+        end
+        route = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+        function compute(open)
+            route:ComputeAsync(v(-24,1,0), v(24,1,0))
+            assert(route.Status == (open and Enum.PathStatus.Success or Enum.PathStatus.NoPath))
+        end
+        compute(true)
+    "#).exec()?;
+    {
+        let w = world.borrow();
+        let (rows, windowed) = super::geometry::RayCache::spatial_rows(&w, [-24.,0.,0.], [24.,1.,0.]);
+        assert!(windowed, "route did not seed a reusable spatial window");
+        assert_eq!(rows.spatial_from(windowed,0,[-24.,0.,0.],[24.,1.,0.]).count(),1);
+    }
+    lua.load(r#"
+        wall.Position = Vector3.new(0,12,0)
+        assert(route:CheckOcclusionAsync(1) > 0)
+        compute(false)
+        wall.Position = Vector3.new(0,12,1600)
+        compute(true)
+        assert(route:CheckOcclusionAsync(1) == -1)
+    "#).exec()
+}
+
+#[test]
 fn pathfinding_signals_follow_moving_obstacles_without_polling() -> mlua::Result<()> {
     let (lua, world, sched) = setup();
     let frame = || -> mlua::Result<()> {

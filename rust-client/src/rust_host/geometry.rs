@@ -2093,7 +2093,7 @@ enum RayPrep {
 }
 
 impl RayCache {
-    // Camera and contact queries ignore ray collision groups and CanQuery. Share only
+    // Camera, path and contact queries ignore ray collision groups and CanQuery. Share only
     // the conservative bounds and keep unprepared meshes and terrain.
     pub(super) fn spatial_rows(
         world: &world::World, low: [f64; 3], high: [f64; 3],
@@ -2103,7 +2103,7 @@ impl RayCache {
         (world.ray_cache.borrow(), windowed)
     }
 
-    pub(super) fn camera_candidates(
+    pub(super) fn spatial_candidates(
         &self, windowed: bool, low: [f64; 3], high: [f64; 3],
     ) -> impl Iterator<Item = &str> {
         self.blast_candidates(windowed, WorldAabb { low, high }).map(|row| row.id.as_ref())
@@ -2131,14 +2131,6 @@ impl RayCache {
         self.candidates(windowed).filter(move |row| {
             row.flags & PREP_POSE == 0 || bounds.overlaps_center_extents(row.pos, row.ext)
         })
-    }
-
-    pub(super) fn navigation_candidates(
-        &self,
-        low: [f64; 3],
-        high: [f64; 3],
-    ) -> impl Iterator<Item = &str> {
-        self.spatial_from(false,0,low,high).map(|(_,id)| id)
     }
 
     // Keep the cursor in full-cache coordinates: a second batch can

@@ -747,7 +747,7 @@ fn passive_batches_resume_after_empty_sphere_corners() {
     let last = {
         let w = ctx.borrow();
         let rows = geometry::RayCache::navigation_rows(&w);
-        rows.navigation_candidates([-1.,4.,-1.],[1.,5.,1.])
+        rows.spatial_candidates(false, [-1.,4.,-1.],[1.,5.,1.])
             .filter(|id| id.starts_with("ball")).last().unwrap().to_owned()
     };
     lua.globals().set("target",world::instance(&lua,&ctx,&last).unwrap()).unwrap();
@@ -769,7 +769,7 @@ fn passive_scenery_cannot_hide_a_later_touch_from_a_limb() {
     let last = {
         let w = ctx.borrow();
         let rows = geometry::RayCache::navigation_rows(&w);
-        rows.navigation_candidates([-1.,4.,-1.],[1.,5.,1.])
+        rows.spatial_candidates(false, [-1.,4.,-1.],[1.,5.,1.])
             .filter(|id| id.starts_with("prop")).last().unwrap().to_owned()
     };
     world::set_engine_property(&ctx,&last,"CanTouch",json!(true),None).unwrap();
