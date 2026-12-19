@@ -9112,6 +9112,55 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_takeoff_on_spinning_rollers_and_balls() {
+        use prediction_rewind::{Rewind, StepInput};
+        for kind in [ShapeKind::Cylinder, ShapeKind::Ball] {
+            let run = |rotate: bool| {
+                let mut body = snapshot();
+                body.body.center = [0.,0.5,0.];
+                body.body.grounded = true;
+                let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+                let scene = |rot| {
+                    let floor = Collider::new(kind,[0.,-8.,0.],rot,[16.;3],false).unwrap();
+                    let mut world = CollisionWorld::new(vec![floor]);
+                    world.set_support_key(0,87);
+                    Arc::new(world)
+                };
+                sim.set_surfaces(scene([1.,0.,0.,0.,1.,0.,0.,0.,1.]));
+                sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
+                    linear:[4.,0.,0.], spin:[0.5,0.,0.], center:[0.,-8.,0.],
+                })]));
+                let mut rewind = Rewind::default();
+                let origin = sim.state.center;
+                rewind.advance(&mut sim,100,Some(server_pose(96,origin,0.)),0.,|_,_|{}).unwrap();
+                rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+                let mut pose = server_pose(104,sim.state.center,0.);
+                pose.center[0] += 0.25;
+                rewind.record_input(1,105,StepInput { direction:[0.;3], jump:Some(50.) });
+                rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+                if rotate {
+                    let (s,c) = 0.03_f64.sin_cos();
+                    sim.set_surfaces(scene(if kind == ShapeKind::Cylinder {
+                        [1.,0.,0.,0.,c,-s,0.,s,c]
+                    } else {
+                        [c,0.,s,0.,1.,0.,-s,0.,c]
+                    }));
+                }
+                sim.floor_motion = Arc::default();
+                rewind.advance(&mut sim,112,Some(pose),0.,|_,_|{}).unwrap();
+                sim.state
+            };
+            let expected = run(false);
+            assert!(expected.velocity[0] > 3. && expected.velocity[2] > 3., "{kind:?}: {expected:?}");
+            let actual = run(true);
+            for i in 0..3 {
+                assert!((actual.velocity[i]-expected.velocity[i]).abs()<1e-8, "{kind:?}: {actual:?} vs {expected:?}");
+                assert!((actual.center[i]-expected.center[i]).abs()<1e-8);
+            }
+        }
+    }
+
+    #[test]
     fn replay_tracks_rotating_block_and_cylinder_decks_across_rebuilds() {
         use prediction_rewind::Rewind;
         for kind in [ShapeKind::Block,ShapeKind::Cylinder] {

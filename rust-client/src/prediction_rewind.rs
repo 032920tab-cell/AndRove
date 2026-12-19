@@ -695,6 +695,18 @@ impl Rewind {
                 // vertical axis is local Y for a block, X for a cylinder.
                 // Check both frames so a tilted edge cannot become a deck.
                 use crate::collision_world::ShapeKind;
+                // Rotation alone cannot change a sphere, or a roller spun
+                // about its own local X axis. Compare the whole axis (up
+                // to sign), not just its height or projected bounds.
+                if candidate.center == shape.center {
+                    if shape.kind == ShapeKind::Ball { return true; }
+                    if shape.kind == ShapeKind::Cylinder && [1., -1.].into_iter().any(|sign|
+                        [0,3,6].into_iter().all(|i|
+                            (shape.rotation[i] - sign * candidate.rotation[i]).abs() < 1e-7))
+                    {
+                        return true;
+                    }
+                }
                 let upright = |r: &[f64;9],axis:usize| r[axis].abs()<1e-7 && r[6+axis].abs()<1e-7
                     && (r[3+axis].abs()-1.).abs()<1e-7;
                 let axis = usize::from(shape.kind == ShapeKind::Block);
@@ -2102,6 +2114,39 @@ mod tests {
         assert_eq!(rewind.replayed_steps,16);
         assert_eq!(sim.state.velocity,expected.velocity);
         assert_eq!(sim.state.center[1],expected.center[1]);
+    }
+
+    #[test]
+    fn support_rebind_distinguishes_axle_spin_from_tilt_or_displacement() {
+        use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
+        use std::sync::Arc;
+        let identity = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
+        let scene = |rot, center| {
+            let roller = Collider::new(ShapeKind::Cylinder,center,rot,[10.,4.,4.],false).unwrap();
+            let mut world = CollisionWorld::new(vec![roller]);
+            world.set_support_key(0,87);
+            Arc::new(world)
+        };
+        let (s,c) = 0.03_f64.sin_cos();
+        for (rotation, center, keep) in [
+            ([1.,0.,0.,0.,c,-s,0.,s,c], [0.;3], true),
+            ([-1.,0.,0.,0.,1.,0.,0.,0.,-1.], [0.;3], true),
+            ([c,-s,0.,s,c,0.,0.,0.,1.], [0.;3], false),
+            ([c,0.,s,0.,1.,0.,-s,0.,c], [0.;3], false),
+            (identity, [0.,0.,0.1], false),
+        ] {
+            let mut sim = test_simulator([0.,4.,0.]);
+            sim.set_surfaces(scene(identity,[0.;3]));
+            let mut rewind = Rewind::default();
+            let sample = super::super::SupportSample { collider:0, motion:None };
+            rewind.supports.push_back((1,Some(sample)));
+            rewind.transfers.push_back((2,sample));
+            rewind.support_shapes.push_back((0,*sim.surfaces.collider(0),87));
+            sim.set_surfaces(scene(rotation,center));
+            rewind.rebind_supports(&mut sim);
+            assert_eq!(rewind.supports[0].1.is_some(),keep);
+            assert_eq!(!rewind.transfers.is_empty(),keep);
+        }
     }
 
     #[test]
