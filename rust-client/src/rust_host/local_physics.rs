@@ -9422,7 +9422,20 @@ fn resting_terrain_contact(
                 None => pose.is_none_or(|a| precise::crossing(a, cell, [0.; 3])),
             })
     };
-    scene.nearby(bounds).any(|(_, c)| c.id.as_ref() == terrain && c.can_touch && overlaps(c.bounds))
+    scene.nearby(bounds).any(|(_, c)| {
+        if c.id.as_ref()!=terrain || !c.can_touch || !bounds.overlaps(&c.bounds, TOUCH_MARGIN) {
+            return false;
+        }
+        // A terrain mesh can span disconnected islands. Match fixed_touch
+        // even when this part wasn't included in the current step.
+        if let Some(surface)=scene.mesh(ctx,c) {
+            return match &mesh {
+                Some(body)=>body.touches_mesh(&surface),
+                None=>pose.and_then(|body|surface.touches_part(&body)),
+            }.unwrap_or(true);
+        }
+        overlaps(c.bounds)
+    })
         || geometry::terrain_voxels::any_solid_cell(
             ctx, Some(terrain), sub3(bounds.min, [TOUCH_MARGIN; 3]),
             add3(bounds.max, [TOUCH_MARGIN; 3]), |min, max, _, _| overlaps(Aabb3 { min, max }),
@@ -21511,6 +21524,36 @@ mod tests {
                 assert(mat == (if floor == 0 then Enum.Material.Plastic else Enum.Material.Rock), tostring(mat))
             "#).exec().unwrap();
         }
+    }
+
+    #[test]
+    fn resting_triangle_terrain_ends_touch_in_gap_on_filtered_step() {
+        let (lua,_,sched)=setup_world(vec![terrain_platforms(896)]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local t=workspace.Terrain
+            local p=Instance.new("Part",workspace)
+            p.CanCollide=false
+            p.Size=Vector3.one*2
+            p.Position=Vector3.new(-8,20,0)
+            seen=""
+            p.Touched:Connect(function(o) if o==t then seen..="+" end end)
+            p.TouchEnded:Connect(function(o) if o==t then seen..="-" end end)
+            workspace:StepPhysics(.01,{p})
+            assert(p:GetTouchingParts()[1]==t,"missing terrain")
+            local other=Instance.new("Part",workspace)
+            other.Position=Vector3.one*50
+            other.AssemblyLinearVelocity=Vector3.xAxis
+            workspace:StepPhysics(.01,{other})
+            assert(p:GetTouchingParts()[1]==t,"lost resting terrain")
+            p.Position=Vector3.new(0,20,0)
+            workspace:StepPhysics(.01,{other})
+            assert(#p:GetTouchingParts()==0,"stale contact in terrain opening")
+            assert(#t:GetTouchingParts()==0,"stale reverse contact")
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+-");
     }
 
     #[test]
