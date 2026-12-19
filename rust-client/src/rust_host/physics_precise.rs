@@ -563,11 +563,17 @@ pub(super) fn overlap_face(
     part: &Solid,
     mesh: &geometry::FixedGeometry,
 ) -> Option<(summaries::Face, f64)> {
+    overlap_patch(part,mesh, |_| {})
+}
+
+pub(super) fn overlap_patch(
+    part: &Solid, mesh: &geometry::FixedGeometry, emit: impl FnMut([f64;3]),
+) -> Option<(summaries::Face, f64)> {
     let (point, normal, depth) = mesh.primitive_contact(part)?;
     let mut corrected = *part;
     corrected.position = add3(part.position, scale3(normal, depth));
     Some((
-        box_contact::mesh_face(&corrected, mesh, point, normal),
+        box_contact::mesh_patch(&corrected, mesh, point, normal, None, emit),
         depth,
     ))
 }

@@ -2,12 +2,19 @@
 use super::*;
 type V = [f64; 3];
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SIDE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn mesh_side(
     part: &geometry::PosedPrimitive,
     normal: V,
     triangles: impl Iterator<Item = [V; 3]>,
     emit: impl FnMut(V),
 ) -> Option<summaries::Face> {
+    #[cfg(test)]
+    SIDE_SCANS.with(|count| count.set(count.get()+1));
     let axis = normalize3(col0(&part.rotation));
     let axial = dot3(normal, axis);
     let n = normalize3(sub3(normal, scale3(axis, axial)));

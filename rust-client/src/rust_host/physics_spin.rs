@@ -1406,7 +1406,12 @@ pub(super) fn moving_mesh_contact(p:&Solid,mesh:&geometry::FixedGeometry,other:&
 }
 
 pub(super) fn owned_mesh_contact(part:&Solid,mesh:&geometry::FixedGeometry)->Option<(summaries::Face,f64)> {
-    if let Some(hit)=precise::overlap_face(part,mesh) {return Some(hit);}
+    owned_mesh_patch(part,mesh, |_| {})
+}
+
+fn owned_mesh_patch(part:&Solid,mesh:&geometry::FixedGeometry,mut emit:impl FnMut([f64;3]))
+    ->Option<(summaries::Face,f64)> {
+    if let Some(hit)=precise::overlap_patch(part,mesh,&mut emit) {return Some(hit);}
     // A flush face has no penetration normal. Probe back from outside
     // along the nearest separating direction without moving the body.
     let (axis,_)=mesh.surface_from(part.position,&mut 0)?;
@@ -1415,7 +1420,7 @@ pub(super) fn owned_mesh_contact(part:&Solid,mesh:&geometry::FixedGeometry)->Opt
     let (travel,point,n)=mesh.cast(&probe,scale3(axis,-1.02e-4)).ok()??;
     let cosine=dot3(axis,n);
     if cosine<=1e-7 {return None;}
-    Some((box_contact::mesh_face(part,mesh,point,n),(1e-4-travel)*cosine))
+    Some((box_contact::mesh_patch(part,mesh,point,n,None,emit),(1e-4-travel)*cosine))
 }
 
 /// Advance an isolated box up to its first static contact. Unit mass is
@@ -1461,11 +1466,33 @@ pub(crate) fn owned_box_flight(
         }
         (lo,hi)
     };
-    let member=|i,p:&Solid,velocity|match (source,hull(i)) {
+    let member_with_hull=|i,p:&Solid,velocity,target|match (source,target) {
         (None,None)=>round::member_contact(p,&obstacle(i),velocity),
         (None,Some(mesh))=>owned_mesh_contact(p,mesh),
         (Some(mesh),None)=>moving_mesh_contact(p,mesh,&obstacle(i)),
         (Some(moving),Some(fixed))=>mesh_pair_contact(p,moving,fixed),
+    };
+    let member = |i,p:&Solid,velocity| member_with_hull(i,p,velocity,hull(i));
+    // Capture the outer endpoints while clipping the roller line. In
+    // particular, don't re-scan the original pose when an overlap was
+    // measured on the penetration-corrected pose.
+    let support_contact = |i,p:&Solid,velocity,axis| {
+        let mut limits = (f64::INFINITY,f64::NEG_INFINITY);
+        let target = hull(i);
+        let (face,depth) = if let Some(mesh) = target.filter(|_| source.is_none() && shape==2) {
+            owned_mesh_patch(p,mesh,|point| {
+                let offset = dot3(sub3(point,p.position),axis);
+                limits.0 = limits.0.min(offset);
+                limits.1 = limits.1.max(offset);
+            })?
+        } else {
+            member_with_hull(i,p,velocity,target)?
+        };
+        if face.length > 0. && limits.0 > limits.1 {
+            let offset = dot3(sub3(face.point,p.position),axis);
+            limits = (offset-face.length*0.5,offset+face.length*0.5);
+        }
+        Some((face,depth,limits))
     };
     // A flat patch supporting the center can balance a normal load without
     // torque. Yaw around that normal leaves the support height unchanged.
@@ -1476,12 +1503,12 @@ pub(crate) fn owned_box_flight(
     let mut traction = [0.;3];
     let axle = [part.rotation[0],part.rotation[3],part.rotation[6]];
     for index in 0..surfaces.len() {
-        let Some((face, depth)) = member(index,&part,frame.linear) else { continue };
+        let Some((face, depth, limits)) = support_contact(index,&part,frame.linear,axle) else { continue };
         let n = face.normal;
         let rolling = shape==2 && dot3(axle,n).abs()<1e-7 && face.length>1e-7
             && dot3(cross3(mid,axle),n).abs()<1e-8;
         if (shape==0 || rolling) && depth <= 0.05 && dot3(frame.linear,n).abs() <= 1e-8 {
-            round_contacts.push((index,face));
+            round_contacts.push((index,face,limits));
             continue;
         }
         if face.area <= 0. || depth > 0.05 || dot3(frame.linear, n).abs() > 1e-8
@@ -1499,16 +1526,15 @@ pub(crate) fn owned_box_flight(
             mesh.supports_point(mul_mat_vec(&transpose_mat(&part.rotation),sub3(foot,part.position)),1e-6));
         patches.push((index,face,foot,inertia,centered));
     }
-    for &(index,face) in &round_contacts {
+    for &(index,face,_) in &round_contacts {
         if resting.contains(&index) { continue; }
         let n = face.normal;
         let rolling = shape==2;
-        let plane = || round_contacts.iter().filter(|(_,p)| dot3(n,p.normal)>1.-1e-8
+        let plane = || round_contacts.iter().filter(|(_,p,_)| dot3(n,p.normal)>1.-1e-8
             && dot3(n,sub3(p.point,face.point)).abs()<1e-6);
         let mut total = 0.;
         let (mut lo,mut hi) = (f64::INFINITY,f64::NEG_INFINITY);
-        for &(i,p) in plane() {
-            let (left,right) = axle_limits(&part,axle,i,p);
+        for &(_,p,(left,right)) in plane() {
             lo = lo.min(left);
             hi = hi.max(right);
             total += if rolling { p.length } else { 1. };
@@ -1523,7 +1549,7 @@ pub(crate) fn owned_box_flight(
         let shared = rolling && (total==face.length ||
             shared_footprint(loads,foot,n,plane().map(|p|p.0),false));
         let mut twist = OwnedTwist::default();
-        for &(index,face) in plane() {
+        for &(index,face,_) in plane() {
             resting.push(index);
             if load<=0. { continue; }
             let share = if rolling { face.length/total } else { 1./total };
@@ -1714,11 +1740,10 @@ pub(crate) fn owned_box_flight(
                 let mut total = 0.;
                 let (mut lo,mut hi) = (f64::INFINITY,f64::NEG_INFINITY);
                 for i in 0..surfaces.len() {
-                    let Some((p,depth)) = member(i,&pose,frame.linear) else { continue };
+                    let Some((p,depth,(left,right))) = support_contact(i,&pose,frame.linear,axle) else { continue };
                     if depth.abs()>2e-6 || dot3(n,p.normal)<1.-1e-8 { continue; }
                     let weight = if cap { p.area } else if side { p.length } else { 1. };
                     if weight<=1e-9 { continue; }
-                    let (left,right) = axle_limits(&pose,axle,i,p);
                     lo = lo.min(left);
                     hi = hi.max(right);
                     total += weight;
@@ -2254,8 +2279,10 @@ fn roller_spans_unequal_contact_strips_in_one_mesh() {
                 id:1,position:[0.,if falling {1.01} else {1.},0.],rotation:IDENTITY_ROT,
                 linear:[0.,if falling {-5.} else {0.},0.],angular:[0.;3],
             };
+            drum::SIDE_SCANS.with(|count| count.set(0));
             owned_box_flight(&mut frame,[12.,2.,2.],[0.,-120.,0.],[0.;3],None,
                 1./240.,std::slice::from_ref(&deck),&loads).unwrap();
+            if !falling { assert_eq!(drum::SIDE_SCANS.with(|count| count.get()),1); }
             assert!(len3(frame.angular)<1e-6 && len3(frame.linear)<1e-6 &&
                 (frame.position[1]-1.).abs()<1e-6,"{sign} {falling} {frame:?}");
         }
