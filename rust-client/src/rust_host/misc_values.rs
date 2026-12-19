@@ -1683,21 +1683,48 @@ fn parse_ids(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     };
     let owner = w.upgrade().ok_or_else(|| err("world released"))?;
     let mut ids = Vec::new();
-    collect_filter_ids(&t, &owner, &mut ids, 0)?;
+    collect_filter_ids(&t, &owner, &mut ids, 0, &mut Default::default())?;
     validate_world_ids(&ids, w)?;
     Ok(ids)
 }
 /// Roblox's reading of a filter list (checked): the array items 1..#t in
 /// order, nils skipped, nested tables flattened, keyed entries ignored;
 /// anything else in the array is refused.
-fn collect_filter_ids(t: &mlua::Table, owner: &WorldRef, ids: &mut Vec<String>, depth: usize) -> Result<()> {
+fn collect_filter_ids(
+    t: &mlua::Table,
+    owner: &WorldRef,
+    ids: &mut Vec<String>,
+    depth: usize,
+    seen: &mut std::collections::HashMap<usize, Option<(std::ops::Range<usize>, usize)>>,
+) -> Result<usize> {
     if depth > 64 {
         return Err(err("spatial query filter limit exceeded"));
     }
+    // Only nested tables need memoization. None marks a table on the
+    // current path. Keep subtree height so sharing can't bypass depth limits.
+    let key = t.to_pointer() as usize;
+    let start = ids.len();
+    if depth != 0 {
+        if let Some(entry) = seen.get(&key) {
+            let Some((range, height)) = entry else {
+                return Err(err("spatial query filter limit exceeded"));
+            };
+            if depth + height > 64 || start + range.len() > 4096 {
+                return Err(err("spatial query filter limit exceeded"));
+            }
+            ids.extend_from_within(range.clone());
+            return Ok(*height);
+        }
+        seen.insert(key, None);
+    }
+    let mut height = 0;
     for index in 1..=t.raw_len() {
         match t.raw_get::<Value>(index)? {
             Value::Nil => {}
-            Value::Table(inner) => collect_filter_ids(&inner, owner, ids, depth + 1)?,
+            Value::Table(inner) => {
+                let child = collect_filter_ids(&inner, owner, ids, depth + 1, seen)?;
+                height = height.max(child + 1);
+            }
             x => {
                 let id = world::instance_id_in(&x, owner)
                     .ok_or_else(|| err("Invalid value type; table must only contain Instances and other tables"))?;
@@ -1708,7 +1735,10 @@ fn collect_filter_ids(t: &mlua::Table, owner: &WorldRef, ids: &mut Vec<String>, 
             }
         }
     }
-    Ok(())
+    if depth != 0 {
+        seen.insert(key, Some((start..ids.len(), height)));
+    }
+    Ok(height)
 }
 fn parse_ids_single_or_table(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     if let Some(id) = world::instance_id(&v) {

@@ -312,6 +312,25 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
 
         local capped = OverlapParams.new()
         local batch = table.create(4096, p1)
+        for _, params in ipairs({RaycastParams.new(), OverlapParams.new()}) do
+            local shared = {p1, {p2}}
+            params.FilterDescendantsInstances = {shared, p3, shared}
+            local list = params.FilterDescendantsInstances
+            assert(#list == 5 and list[1] == p1 and list[2] == p2 and list[3] == p3)
+            assert(list[4] == p1 and list[5] == p2)
+            local cycle = {}
+            cycle[1] = cycle
+            assert(not pcall(function() params:AddToFilter(cycle) end))
+            assert(not pcall(function() params.FilterDescendantsInstances = {batch, batch} end))
+            assert(#params.FilterDescendantsInstances == 5)
+            local empty = {}
+            for i=1,40 do empty = {empty, empty} end
+            params.IncludeInstances = {empty, p3}
+            assert(#params.IncludeInstances == 1 and params.IncludeInstances[1] == p3)
+            local deeper = empty
+            for i=1,24 do deeper = {deeper} end
+            assert(not pcall(function() params.ExcludeInstances = {empty, deeper} end))
+        end
         capped:AddToFilter(batch)
         assert(#capped.FilterDescendantsInstances == 4096)
         assert(not pcall(function() capped:AddToFilter(p2) end))
