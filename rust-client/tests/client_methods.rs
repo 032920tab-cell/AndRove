@@ -1945,6 +1945,46 @@ fn recommendation_chunks_follow_the_selected_context_and_deduplicate() {
 }
 
 #[test]
+fn catalog_search_respects_sale_and_category_details_across_host_sources() {
+    let mut data=snapshot();
+    data["client_api"]=json!({
+        "avatarCatalog":[{"Id":1,"Name":"First"},{"Id":2,"Name":"Second"},
+            {"Id":3,"Name":"Third","Category":"Recommended","SalesType":3},
+            {"Id":4,"Category":null,"SalesType":null},5,6],
+        "items":{
+            "1":{"id":1,"categoryFilter":"Featured","salesTypeFilter":4,"timedOptions":[1]},
+            "2":{"id":2,"categories":["Featured","Recommended"],"salesType":"Premium"},
+            "3":{"id":3,"categoryFilter":"Featured","salesTypeFilter":4},
+            "4":{"id":4,"name":"Fourth","categoryFilter":"Featured","salesTypeFilter":4},
+            "5":{"id":5,"name":"Hidden","priceStatus":"OffSale"},
+            "6":{"id":6,"name":"Hidden too","itemStatus":["Off Sale"]}
+        }
+    });
+    let mut vm=Runtime::new(data,32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local cat,sale=Enum.CatalogCategoryFilter,Enum.SalesTypeFilter
+        local function rows(p) return a:SearchCatalogAsync(p):GetCurrentPage() end
+        assert(#rows({})==4 and #rows({IncludeOffSale=true})==6)
+        local featured=rows({CategoryFilter=cat.Featured})
+        assert(#featured==2 and featured[1].Id==1 and featured[2].Id==2)
+        local timed=rows({SalesTypeFilter=sale.TimedOptions})
+        assert(#timed==1 and timed[1].Id==1 and timed[1].TimedOptions==nil)
+        local premium=rows({SalesTypeFilter=sale.Premium,CategoryFilter=cat.Recommended})
+        assert(#premium==2 and premium[1].Id==2 and premium[2].Id==3)
+    "#);
+    vm.patch_client_data(json!({"items":null,"avatarCatalog":[7,{"Id":8,"Name":"Visible"}],
+        "productInfo":{"Asset":{"7":{"name":"Not sold","isForSale":false},
+            "8":{"name":"Older","isForSale":true,"sales":10}}}})).unwrap();
+    run(&mut vm,r#"
+        local a=game.AvatarEditorService
+        local rows=a:SearchCatalog():GetCurrentPage()
+        assert(#rows==1 and rows[1].Id==8 and rows[1].IsForSale==true)
+        assert(#a:SearchCatalog({IncludeOffSale=true}):GetCurrentPage()==2)
+    "#);
+}
+
+#[test]
 fn catalog_detail_ranking_uses_period_and_preserves_inline_scores() {
     let mut data=snapshot();
     data["client_api"]=json!({

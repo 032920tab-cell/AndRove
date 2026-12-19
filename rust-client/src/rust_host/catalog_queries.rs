@@ -119,6 +119,7 @@ fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json
         for (key, v) in [
             ("Description", field(row, "Description", "description")),
             ("PriceStatus", field(row, "PriceStatus", "priceStatus")),
+            ("Created", field(row, "Created", "created")),
             ("CreatorName", field(creator, "Name", "name")),
             ("CreatorType", field(creator, "CreatorType", "creatorType")),
             ("CollectibleItemId", field(row, "CollectibleItemId", "collectibleItemId")),
@@ -127,6 +128,7 @@ fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json
         }
         for (key, v) in [
             ("Price", field(row, "PriceInRobux", "priceInRobux")),
+            ("Sales", field(row, "Sales", "sales")),
             ("ProductId", field(row, "ProductId", "productId")),
             ("CreatorTargetId", page_field(creator, "CreatorTargetId", "creatorTargetId")
                 .unwrap_or_else(|| field(creator, "Id", "id"))),
@@ -134,6 +136,9 @@ fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json
             if v.as_i64().is_some_and(|n| (0..=9_007_199_254_740_991).contains(&n)) {
                 out[key] = v.clone();
             }
+        }
+        if let Some(flag) = field(row, "IsForSale", "isForSale").as_bool() {
+            out["IsForSale"] = flag.into();
         }
         if let Some(flag) = field(creator, "HasVerifiedBadge", "hasVerifiedBadge").as_bool() {
             out["CreatorHasVerifiedBadge"] = flag.into();
@@ -194,6 +199,16 @@ fn fill_search_fields(
 ) -> Result<()> {
     use product_info::page_field;
     let present = |key, alias| page_field(source, key, alias).is_some();
+    for (key,alias,other,other_alias) in [
+        ("CategoryFilter","categoryFilter","Category","category"),
+        ("SalesTypeFilter","salesTypeFilter","SalesType","salesType"),
+    ] {
+        if present(key,alias) || present(other,other_alias) { continue; }
+        if let Some(v) = page_field(detail,key,alias).or_else(|| page_field(detail,other,other_alias))
+            .filter(|v| v.is_string() || v.is_i64()) {
+            item.raw_set(key,convert(lua,v,2)?)?;
+        }
+    }
     fill_ranking(item,source,detail)?;
     if !present("Created","created") && !present("CreateTime","createTime") {
         if let Some(time) = page_field(detail,"Created","created")
@@ -251,12 +266,14 @@ fn fill_search_fields(
         ("PriceStatus","priceStatus"), ("IsOffSale","isOffSale"), ("IsForSale","isForSale"),
         ("IsPremium","isPremium"), ("CollectibleItemId","collectibleItemId"),
         ("ItemRestrictions","itemRestrictions"), ("ItemStatus","itemStatus"),
+        ("Categories","categories"),
     ] {
         if present(key,alias) { continue; }
         let Some(v) = page_field(detail,key,alias) else { continue };
         let valid = match key {
             "IsPremium" | "IsOffSale" | "IsForSale" => v.is_boolean(),
-            "ItemRestrictions" | "ItemStatus" => v.as_array().is_some_and(|a| a.iter().all(Json::is_string)),
+            "ItemRestrictions" | "ItemStatus" | "Categories" =>
+                v.as_array().is_some_and(|a| a.iter().all(Json::is_string)),
             "CreatorType" => v.is_string() || v.is_i64(),
             _ => v.is_string(),
         };
@@ -393,6 +410,8 @@ fn append_rows(
                     ("CreatorTargetId","creatorTargetId","CreatorId","creatorId"),
                     ("AssetType","assetType","AssetTypeId","assetTypeId"),
                     ("BundleType","bundleType","BundleTypeId","bundleTypeId"),
+                    ("CategoryFilter","categoryFilter","Category","category"),
+                    ("SalesTypeFilter","salesTypeFilter","SalesType","salesType"),
                 ] {
                     if product_info::page_field(source,a,lower_a).is_some()
                         || product_info::page_field(source,b,lower_b).is_some() {
