@@ -837,39 +837,47 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                 if air.is_some() || !terrain.is_empty() {
                     let members = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?
                         .connected(&part, true)?;
-                    let (v, w) = if air.is_none() {
-                        (ZERO, ZERO)
-                    } else if members.is_empty() || ctx.borrow().nodes.server_owned(&part) == Some(true) {
-                        air_motion(ctx, &part)
-                    } else {
-                        let source = geometry::mass_assembly_root(ctx, &members, &part).ok();
-                        air_motion(ctx, source.as_deref().unwrap_or(&part))
-                    };
+                    // Local members share one root motion. Received members
+                    // carry their own observations, independent of which
+                    // member hosts the sensor. Resolve the root only if used.
+                    let source = std::cell::OnceCell::new();
+                    let root_part = || source.get_or_init(||
+                        geometry::mass_assembly_root(ctx, &members, &part).ok()
+                    ).as_deref().unwrap_or(&part);
+                    let local_motion = std::cell::OnceCell::new();
+                    // Missing received mass must not put the torque origin
+                    // at a different location for every sensor in the weld.
                     let center = geometry::assembly_center_for_members(ctx, &part, &members)
-                        .unwrap_or_else(|| read_part_frame(ctx, &part).unwrap_or_default().0);
+                        .or_else(|| read_part_frame(ctx, root_part()).map(|frame| frame.0))
+                        .unwrap_or_default();
                     let gravity = if !terrain.is_empty() { read_gravity(ctx, &root) } else { 0. };
-                    for p in std::iter::once(part).chain(members) {
-                        let aerodynamic = air.filter(|_| read_bool(ctx, &p, "EnableFluidForces") != Some(false));
+                    for p in std::iter::once(&part).chain(&members) {
+                        let aerodynamic = air.filter(|_| read_bool(ctx, p, "EnableFluidForces") != Some(false));
                         if aerodynamic.is_none() && terrain.is_empty() { continue; }
                         let (Some((pos, rot)), Some(size)) =
-                            (read_part_frame(ctx, &p), read_part_size(ctx, &p))
+                            (read_part_frame(ctx, p), read_part_size(ctx, p))
                         else {
                             continue;
                         };
                         let half = scale3(size, 0.5);
-                        let shape = geometry::simulation_shape(&ctx.borrow(), &p);
+                        let shape = geometry::simulation_shape(&ctx.borrow(), p);
                         if let Some(air) = aerodynamic {
                             let local = air.at(pos, at);
-                            load.sample(ctx, &p, &local, shape, half, rot, sub3(pos, center), v, w);
+                            let (v, w) = if members.is_empty() || ctx.borrow().nodes.server_owned(p) == Some(true) {
+                                air_motion(ctx, p)
+                            } else {
+                                *local_motion.get_or_init(|| air_motion(ctx, root_part()))
+                            };
+                            load.sample(ctx, p, &local, shape, half, rot, sub3(pos, center), v, w);
                         }
                         if !terrain.is_empty() {
-                            let wet=physics_water::pool_sample(ctx,&terrain,&p,shape,pos,&rot,half,None).1;
+                            let wet=physics_water::pool_sample(ctx,&terrain,p,shape,pos,&rot,half,None).1;
                             if wet.fraction > 0. {
                                 let force = [
                                     0.,
                                     gravity
                                         * wet.fraction
-                                        * geometry::part_mass_properties::volume(ctx, &p, size),
+                                        * geometry::part_mass_properties::volume(ctx, p, size),
                                     0.,
                                 ];
                                 buoyancy = add3(buoyancy, force);
@@ -1092,6 +1100,51 @@ mod checks {
             assert(not s.Active,"open channel")
             s.Position=v(6,30,0)
             assert(s.Active,"solid rim")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn mixed_weld_loads_sum_each_members_observed_motion() {
+        let (lua,ctx,_) = tests::setup_world(vec![json!({
+            "id":"hub","class_name":"Part","name":"Hub","parent":"ws",
+            "received_creation_complete":true,"properties":{
+                "Anchored":false,"Massless":false,"RootPriority":0,"Size":{"$vector3":[4,2,2]},
+                "Material":{"$enum":{"type":"Material","value":256}},
+                "Shape":{"$enum":{"type":"PartType","value":1}},
+                "CFrame":{"$cframe":{"position":[0,20,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[4,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,0]}
+            }
+        })]);
+        world::set_engine_property(&ctx,"ws","FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),None).unwrap();
+        lua.load(r#"
+            local hub=workspace.Hub
+            local tip=Instance.new("Part",workspace)
+            tip.Size=hub.Size
+            tip.Position=Vector3.new(20,20,0)
+            tip.RootPriority=40
+            tip.AssemblyLinearVelocity=Vector3.zAxis*8
+            local a=Instance.new("FluidForceSensor",hub)
+            local b=Instance.new("FluidForceSensor",tip)
+            local fa,fb=a.Force,b.Force
+            assert(fa.X<0 and fb.Z<0)
+            local link=Instance.new("WeldConstraint",tip)
+            link.Part0,link.Part1=hub,tip
+            assert(tip.AssemblyRootPart==tip)
+            assert(hub:GetVelocityAtPosition(hub.Position)==Vector3.xAxis*4)
+            assert(tip:GetVelocityAtPosition(tip.Position)==Vector3.zAxis*8)
+            assert((a.Torque-b.Torque).Magnitude<1e-5,"different torque origins without mass")
+            assert((a.Force-fa-fb).Magnitude<1e-5 and (b.Force-fa-fb).Magnitude<1e-5)
+            hub.CustomPhysicalProperties=PhysicalProperties.new(0.7,0.3,0.5)
+            tip.CustomPhysicalProperties=hub.CustomPhysicalProperties
+            assert(math.abs(tip.AssemblyCenterOfMass.X-10)<1e-4)
+            for _,sensor in {a,b} do
+                assert((sensor.Force-fa-fb).Magnitude<1e-5,tostring(sensor.Force))
+                assert(math.abs(sensor.Torque.Y+10*fb.Z)<1e-4,tostring(sensor.Torque))
+            end
+            tip.EnableFluidForces=false
+            assert((a.Force-fa).Magnitude<1e-5 and (b.Force-fa).Magnitude<1e-5)
         "#).exec().unwrap();
     }
 
