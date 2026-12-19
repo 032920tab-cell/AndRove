@@ -43,7 +43,7 @@ pub(super) fn project<'w>(
         .filter(|pair| pair[0].action == ACTION_CUSTOM).collect();
     let mut result: Vec<Link> = Vec::new();
     // Index the retained links instead of copying positions and labels.
-    // Keep result in ID order for deterministic path selection.
+    // Keep the first slot for each crossing and break equal fares by ID.
     let mut by_crossing = Vec::<u16>::new();
     for id in ids {
         let prop = |key| world::get_property_from_world(world, id, key).ok();
@@ -104,13 +104,24 @@ pub(super) fn project<'w>(
             if pending.is_empty() { break; }
             continue;
         }
-        let Err(slot) = by_crossing.binary_search_by(|&index|
+        match by_crossing.binary_search_by(|&index|
             result[index as usize].compare_crossing(&crossing)
-        ) else { continue };
-        by_crossing.insert(slot, result.len() as u16);
-        result.push(crossing);
-        if result.len() == MAX_LINKS {
-            break;
+        ) {
+            Ok(slot) => {
+                // Identical stops and directions have identical approaches
+                // and transfers. Only the agent-specific fare can improve
+                // a search. Keep checking fares even when the graph is full.
+                let chosen = &mut result[by_crossing[slot] as usize];
+                if crossing.cost < chosen.cost {
+                    chosen.cost = crossing.cost;
+                    chosen.label = crossing.label;
+                }
+            }
+            Err(slot) if result.len() < MAX_LINKS => {
+                by_crossing.insert(slot, result.len() as u16);
+                result.push(crossing);
+            }
+            Err(_) => {}
         }
     }
     result
@@ -133,14 +144,13 @@ impl Link {
     fn compare_crossing(&self, other: &Self) -> std::cmp::Ordering {
         // Projection provides finite coordinates. Only a two-way ride
         // can reverse its stops without changing which trips are allowed.
-        // Labels determine both the fare and the exposed waypoint name.
+        // Existing paths check their original label separately in still_connects.
         let key = |link: &Self| {
             let [a, b] = link.stops.each_ref().map(|stop| stop.pos);
             if link.both && a > b { [b, a] } else { [a, b] }
         };
         self.both.cmp(&other.both)
             .then_with(|| key(self).partial_cmp(&key(other)).expect("finite link stops"))
-            .then_with(|| self.label.cmp(&other.label))
     }
 
     // Project each ride onto the straight walk. If every ride costs

@@ -1243,6 +1243,15 @@ fn unsupported_and_duplicate_stops_do_not_crowd_out_a_working_ferry() -> mlua::R
         assert(path:CheckOcclusionAsync(1) == 2)
         ferry.Attachment0 = west
         assert(path:CheckOcclusionAsync(1) == -1, "restored ferry still blocked")
+        path:ComputeAsync(west.WorldPosition,east.WorldPosition)
+        assert(path.Status == Enum.PathStatus.Success, "parallel returns displaced outbound search")
+        -- The winning label must be selected per agent, not per map.
+        local discounted = game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false, Costs={Return512=0.2}
+        })
+        discounted:ComputeAsync(east.WorldPosition,west.WorldPosition)
+        assert(discounted:GetWaypoints()[1].Label == "Return512")
+        assert(discounted:CheckOcclusionAsync(1) == -1)
         for _,link in workspace:GetChildren() do
             if link:IsA("PathfindingLink") then link.Label = "" end
         end
