@@ -5,6 +5,111 @@ use super::{add3, box_cut::cross, dot3, scale3, sub3, OwnedPool, PoolBranch, Poo
 
 type Face = [Vector; 3];
 
+impl PoolMesh {
+    // Build a local integration surface, not a query index. The shore and
+    // each disjoint dry tile have opposite caps, so shared flux cancels.
+    pub(super) fn with_tiles(
+        center: Vector,
+        ext: Vector,
+        n: Vector,
+        d: f64,
+        tiles: &[super::box_cut::Slab],
+    ) -> Option<Self> {
+        if tiles.len() > 30 {
+            return None;
+        }
+        // Keep artificial walls outside the body even on a flush contact.
+        let padding = scale3(ext, 1.25);
+        let mut faces = Vec::with_capacity(16 * (1 + tiles.len()));
+        let low = scale3(padding, -1.);
+        clipped_box(&mut faces, low, padding, n, d);
+        for &(a, b, _) in tiles {
+            let l = std::array::from_fn(|i| (a[i] - center[i]).max(low[i]));
+            let h = std::array::from_fn(|i| (b[i] - center[i]).min(padding[i]));
+            clipped_box(&mut faces, l, h, scale3(n, -1.), -d);
+        }
+        for face in &mut faces {
+            for p in face {
+                *p = add3(*p, center);
+            }
+        }
+        Some(Self {
+            low: add3(center, low),
+            high: add3(center, padding),
+            faces,
+            winding: 1.,
+            index: Vec::new(),
+            drained: Vec::new(),
+        })
+    }
+}
+
+fn clipped_box(out: &mut Vec<Face>, lo: Vector, hi: Vector, n: Vector, d: f64) {
+    let corners: [Vector; 8] = std::array::from_fn(|j| {
+        std::array::from_fn(|i| if j & (1 << i) == 0 { lo[i] } else { hi[i] })
+    });
+    let dist = corners.map(|p| dot3(p, n) - d);
+    if dist.iter().all(|&v| v >= 0.) {
+        return;
+    }
+    let mut cap = [[0.; 3]; 12];
+    let mut count = 0;
+    let mut fan = |poly: &[Vector]| {
+        if poly.len() < 3 {
+            return;
+        }
+        for pair in poly[1..].windows(2) {
+            let u = sub3(pair[0], poly[0]);
+            let v = sub3(pair[1], poly[0]);
+            if length(cross(u, v)) > 1e-14 * length(u) * length(v) {
+                out.push([poly[0], pair[0], pair[1]]);
+            }
+        }
+    };
+    for face in super::box_cut::Bounds::BOX_FACES {
+        let mut poly = [[0.; 3]; 6];
+        let mut len = 0;
+        let mut prev = face[3];
+        for i in face {
+            if (dist[prev] > 0.) != (dist[i] > 0.) {
+                // Interpolate each shared edge in the same direction.
+                let (a, b) = if dist[prev] > 0. {
+                    (i, prev)
+                } else {
+                    (prev, i)
+                };
+                let p = add3(
+                    corners[a],
+                    scale3(sub3(corners[b], corners[a]), dist[a] / (dist[a] - dist[b])),
+                );
+                if !cap[..count].contains(&p) {
+                    cap[count] = p;
+                    count += 1;
+                }
+                if dist[a] != 0. {
+                    poly[len] = p;
+                    len += 1;
+                }
+            }
+            if dist[i] <= 0. {
+                poly[len] = corners[i];
+                len += 1;
+            }
+            prev = i;
+        }
+        fan(&poly[..len]);
+    }
+    if count >= 3 {
+        let cap = &mut cap[..count];
+        let mid = scale3(cap.iter().copied().fold([0.; 3], add3), 1. / count as f64);
+        let u = sub3(cap[0], mid);
+        let v = cross(n, u);
+        let angle = |p: Vector| dot3(v, sub3(p, mid)).atan2(dot3(u, sub3(p, mid)));
+        cap.sort_unstable_by(|&a, &b| angle(a).total_cmp(&angle(b)));
+        fan(cap);
+    }
+}
+
 impl OwnedPool {
     pub(crate) fn add_shell(&mut self, mut next: PoolMesh) -> Option<()> {
         let Some(old) = &mut self.shell else {
@@ -223,6 +328,43 @@ mod tests {
             }
         }
         PoolMesh::from_shell(&FixedGeometry::test_triangles(points, faces)).unwrap()
+    }
+
+    #[test]
+    fn mixed_shore_uses_body_shape_and_wet_inertia() {
+        let mut pool = OwnedPool::default();
+        pool.add_shell(ramp(0., false)).unwrap();
+        pool.add_grid(vec![([0.; 3], [2., 4., 4.])]);
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let around_z = [s, -s, 0., s, s, 0., 0., 0., 1.];
+        let along_z = [0., 0., -1., 0., 1., 0., 1., 0., 0.];
+        // Dry if x>0 and y>x relative to the center: 45 degrees of
+        // the ball or round section. In rotated box coordinates this
+        // is the triangle 0<v<u<0.5, area 1/8 out of a total of 2.
+        for (shape, r, size, expected) in [
+            (0, around_z, [2.; 3], 0.875),
+            (2, along_z, [2.; 3], 0.875),
+            (1, around_z, [1., 2., 2.], 0.9375),
+        ] {
+            let wet = pool
+                .owned(
+                    &Default::default(),
+                    shape,
+                    [2.; 3],
+                    &r,
+                    size,
+                    None,
+                    Some([0., 0., 1.]),
+                )
+                .unwrap();
+            assert!((wet.fraction - expected).abs() < 1e-7, "{shape}: {wet:?}");
+            assert!(
+                wet.center[0] < 2. && wet.center[1] < wet.center[0],
+                "{shape}: {wet:?}"
+            );
+            assert!(wet.spin_load.is_some_and(|v| v[2] > 0.), "{shape}: {wet:?}");
+            assert!(wet.gradient > 0., "{shape}: {wet:?}");
+        }
     }
 
     #[test]

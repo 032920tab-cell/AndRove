@@ -529,23 +529,11 @@ impl PoolMesh {
         };
         let (lo,hi)=(sub3(center,ext),add3(center,ext));
         if !self.overlaps(lo,hi) { return None; }
-        let mut cuts=Columns::default();
-        let mut streamed=false;
+        let mut tiles=Vec::new();
         let mut add=|lower:Vector,upper:Vector| {
-                let start=std::array::from_fn(|i|lo[i].max(lower[i]));
-                let end=std::array::from_fn(|i|hi[i].min(upper[i]));
-                if (0..3).any(|i|start[i]>=end[i]) {return;}
-                streamed=true;
-                // Add only the dry portion of each disjoint streamed slab.
-                let shared=self.columns::<true>(start,end);
-                let span=sub3(end,start);
-                let volume=span.into_iter().product::<f64>();
-                let extra=volume-shared.volume;
-                cuts.volume+=extra;
-                cuts.moment=add3(cuts.moment,add3(scale3(sub3(start,lo),extra),
-                    sub3(scale3(span,volume*0.5),shared.moment)));
-                if end[1]<hi[1] && start[1]==lo[1] { cuts.area+=span[0]*span[2]; }
-                if start[1]==lo[1] { cuts.area-=shared.area; }
+            if (0..3).all(|i|lower[i]<hi[i] && upper[i]>lo[i]) {
+                tiles.push((lower,upper,1.));
+            }
         };
         for &(a,b,_) in slabs {add(a,b);}
         if grid.may_overlap(lo,hi) {
@@ -555,8 +543,8 @@ impl PoolMesh {
                 add(a,b);
             }) {return None;}
         }
-        if !streamed {
-            let boundary=self.boundary(center,lo,hi);
+        let boundary=self.boundary(center,lo,hi);
+        if tiles.is_empty() || matches!(boundary,Boundary::Uniform(true)) {
             if let Boundary::Uniform(full)=boundary {
                 return Some(if full {
                     crate::rust_host::frame_phases::local_physics::owned_shore_cut(
@@ -571,25 +559,51 @@ impl PoolMesh {
                 return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
                     shape,rotation,half,center,normal,height,omega));
             }
+        }
+        let mut cuts=Columns::default();
+        let mut combined=None;
+        if !tiles.is_empty() {
+            box_cut::merge_slabs(&mut tiles,1);
+            match boundary {
+                Boundary::Uniform(false)=>return OwnedPool::integrate(shape,center,axes,half,mesh,omega,
+                    |add|for &(a,b,s) in &tiles { add(a,b,s); }),
+                Boundary::Plane(n,d)=>combined=Self::with_tiles(center,ext,n,d,&tiles),
+                _=>{}
+            }
+        }
+        if let Some(pool)=combined.as_ref().or_else(||tiles.is_empty().then_some(self)) {
             if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
                 let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
-                if let Some(wet)=box_cut::mesh_shell(center,faces.iter().map(|t|t.map(rotate)),self,omega) {
+                if let Some(wet)=box_cut::mesh_shell(center,faces.iter().map(|t|t.map(rotate)),pool,omega) {
                     return Some(wet);
                 }
             } else if mesh.is_none() {
                 if shape==0 {
-                    if let Some(wet)=sphere::shell(self,center,half[0],omega) { return Some(wet); }
+                    if let Some(wet)=sphere::shell(pool,center,half[0],omega) { return Some(wet); }
                 }
                 if shape==2 {
-                    if let Some(wet)=tilted::shell(self,center,axes[0],half[0],half[1],omega) { return Some(wet); }
+                    if let Some(wet)=tilted::shell(pool,center,axes[0],half[0],half[1],omega) { return Some(wet); }
                 }
                 let body=box_cut::Bounds {shape,center,axes,half};
-                if let Some(wet)=body.in_shell(self,omega) { return Some(wet); }
+                if let Some(wet)=body.in_shell(pool,omega) { return Some(wet); }
             }
         }
         // Multiple intersecting boundaries use the same box integral as
         // local shell sampling. Fully immersed primitives retain their
         // own center of mass and inertia, including tilted wedges.
+        for (lower,upper,_) in tiles {
+            let start=std::array::from_fn(|i|lo[i].max(lower[i]));
+            let end=std::array::from_fn(|i|hi[i].min(upper[i]));
+            let shared=self.columns::<true>(start,end);
+            let span=sub3(end,start);
+            let volume=span.into_iter().product::<f64>();
+            let extra=volume-shared.volume;
+            cuts.volume+=extra;
+            cuts.moment=add3(cuts.moment,add3(scale3(sub3(start,lo),extra),
+                sub3(scale3(span,volume*0.5),shared.moment)));
+            if end[1]<hi[1] && start[1]==lo[1] { cuts.area+=span[0]*span[2]; }
+            if start[1]==lo[1] { cuts.area-=shared.area; }
+        }
         let base=self.columns::<true>(lo,hi);
         if base.volume<=0. {return None;}
         let total=8.*ext.into_iter().product::<f64>();
