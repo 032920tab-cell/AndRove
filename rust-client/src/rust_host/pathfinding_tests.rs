@@ -1187,6 +1187,43 @@ fn respects_pathfinding_modifier_passthrough_labels_and_costs() -> mlua::Result<
 }
 
 #[test]
+fn unsupported_stops_do_not_crowd_out_a_working_ferry() -> mlua::Result<()> {
+    let (lua, world, _sched) = setup();
+    lua.load(r#"
+        local function stop(x)
+            local dock = Instance.new("Part", workspace)
+            dock.Anchored = true
+            dock.Size = Vector3.new(16,2,16)
+            dock.Position = Vector3.new(x,-1,0)
+            local point = Instance.new("Attachment", dock)
+            point.Position = Vector3.yAxis
+            return point
+        end
+        west, east = stop(-24), stop(24)
+        floating = Instance.new("Attachment", west.Parent)
+        floating.Position = Vector3.new(24,1,0)
+        for i=1,513 do
+            local link = Instance.new("PathfindingLink", workspace)
+            link.Attachment0, link.Attachment1 = floating, east
+        end
+    "#).exec()?;
+    // Link selection uses lexical IDs, not creation order.
+    let last = world.borrow().nodes.class_ids_unordered(&["PathfindingLink"]).iter().max().unwrap().to_owned();
+    lua.globals().set("ferry",super::world::instance(&lua,&world,&last)?)?;
+    lua.load(r#"
+        local path = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+        ferry.Attachment0 = west
+        path:ComputeAsync(west.WorldPosition,east.WorldPosition)
+        assert(path.Status == Enum.PathStatus.Success, "missed ferry")
+        assert(path:CheckOcclusionAsync(1) == -1)
+        ferry.Attachment0 = floating
+        assert(path:CheckOcclusionAsync(1) == 2)
+        ferry.Attachment0 = west
+        assert(path:CheckOcclusionAsync(1) == -1)
+    "#).exec()
+}
+
+#[test]
 fn pathfinding_links_join_separate_docks_in_the_allowed_direction() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(

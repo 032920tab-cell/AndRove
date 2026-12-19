@@ -7,13 +7,6 @@ use super::*;
 const MAX_LINKS: usize = 512;
 const STOP_LAYER: u16 = u16::MAX;
 
-pub(super) struct Anchors {
-    ends: [[f64; 3]; 2],
-    label: String,
-    cost: f32,
-    both: bool,
-}
-
 pub(super) struct Stop {
     pub pos: [f64; 3],
     pub cost: f64,
@@ -27,7 +20,8 @@ pub(super) struct Link {
     both: bool,
 }
 
-pub(super) fn anchors<'w>(
+pub(super) fn project<'w>(
+    nav: &NavWorld,
     ctx: &WorldRef,
     world: &'w World,
     workspace: &str,
@@ -35,7 +29,7 @@ pub(super) fn anchors<'w>(
     mut ids: Vec<&str>,
     params: &AgentParameters,
     bounds: Bounds,
-) -> Vec<Anchors> {
+) -> Vec<Link> {
     if ids.is_empty() {
         return Vec::new();
     }
@@ -71,16 +65,22 @@ pub(super) fn anchors<'w>(
         let Some(b) = anchor(if modern { "EndAttachment" } else { "Attachment1" }) else {
             continue;
         };
+        if a == b { continue; }
         let label = bounded_label(prop("Label"));
         let cost = resolve_cost(&params.costs, &label, None) as f32;
-        if a == b || !cost.is_finite() {
+        if !cost.is_finite() {
             continue;
         }
+        // Only usable crossings consume graph slots. Project one pair at
+        // a time so rejected markers never accumulate in a staging list.
+        let Some(first) = project_stop(nav, params, a) else { continue };
+        let Some(last) = project_stop(nav, params, b) else { continue };
+        if coincident(first.pos, last.pos) { continue; }
         let both = prop(if modern { "Bidirectional" } else { "IsBidirectional" })
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        result.push(Anchors {
-            ends: [a, b],
+        result.push(Link {
+            stops: [first, last],
             label,
             cost,
             both,
@@ -92,40 +92,13 @@ pub(super) fn anchors<'w>(
     result
 }
 
-pub(super) fn project(
-    nav: &NavWorld,
-    params: &AgentParameters,
-    anchors: Vec<Anchors>,
-) -> Vec<Link> {
-    let project_stop = |[x, y, z]: [f64; 3]| {
-        // Accept markers just above the deck or embedded in its floor.
-        // Unlike a query endpoint, never search sideways across open space.
-        let (floor, _, _) = nav.supporting_storey(
-            [x, y, z], params.height.clamp(4.0, 12.0), STEP_CLIMB, params,
-        )?;
-        let (cost, label) = nav.evaluate_standing(x, floor, z, params)?;
-        Some(Stop {
-            pos: [x, floor, z],
-            cost,
-            label,
-        })
-    };
-    anchors
-        .into_iter()
-        .filter_map(|a| {
-            let first = project_stop(a.ends[0])?;
-            let last = project_stop(a.ends[1])?;
-            if coincident(first.pos, last.pos) {
-                return None;
-            }
-            Some(Link {
-                stops: [first, last],
-                label: a.label,
-                cost: a.cost,
-                both: a.both,
-            })
-        })
-        .collect()
+fn project_stop(nav: &NavWorld, params: &AgentParameters, [x,y,z]: [f64;3]) -> Option<Stop> {
+    // Markers may sit above or inside a deck, but must not snap sideways across water.
+    let (floor, _, _) = nav.supporting_storey(
+        [x, y, z], params.height.clamp(4.0, 12.0), STEP_CLIMB, params,
+    )?;
+    let (cost, label) = nav.evaluate_standing(x, floor, z, params)?;
+    Some(Stop { pos: [x, floor, z], cost, label })
 }
 
 pub(super) fn coincident(a: [f64; 3], b: [f64; 3]) -> bool {

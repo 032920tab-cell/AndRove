@@ -3268,9 +3268,7 @@ impl NavWorld {
                 solids.swap_remove(slot);
             }
         }
-        let anchors = links::anchors(ctx, &world, &workspace_id, &mut ws_memo, link_ids, params, query_bounds);
         drop(rows);
-        drop(world);
 
         let origin_x = expanded_bounds.low[0];
         let origin_z = expanded_bounds.low[2];
@@ -3350,7 +3348,9 @@ impl NavWorld {
             reduced_clearance,
             zone_buckets,
         };
-        nav.links = links::project(&nav, params, anchors);
+        nav.links = links::project(
+            &nav, ctx, &world, &workspace_id, &mut ws_memo, link_ids, params, query_bounds,
+        );
         Some(nav)
     }
 
