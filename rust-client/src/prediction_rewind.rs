@@ -673,7 +673,15 @@ impl Rewind {
         let mut remap = [(u32::MAX,u32::MAX);16];
         let mut count = 0;
         self.support_shapes.retain_mut(|(id,shape,key)| {
-            scene.query(shape.center,shape.center,&mut simulator.scratch);
+            // Thin elevator decks can move farther than their thickness
+            // while still within the controller's floor tolerance.
+            let mut low = shape.center;
+            let mut high = shape.center;
+            if *key != 0 {
+                low[1] -= FLOOR_SNAP;
+                high[1] += FLOOR_SNAP;
+            }
+            scene.query(low,high,&mut simulator.scratch);
             let mut matches = simulator.scratch.iter().copied().filter(|&i| {
                 if scene.support_key(i) != *key { return false; }
                 let candidate = scene.collider(i);
@@ -692,8 +700,9 @@ impl Rewind {
                 *key != 0 && candidate.kind == shape.kind && candidate.half == shape.half
                     && upright(&shape.rotation) && upright(&candidate.rotation)
                     && candidate.climbable == shape.climbable
-                    && candidate.center[1] == shape.center[1]
-                    && candidate.contains(shape.center) && shape.contains(candidate.center)
+                    && (candidate.center[1]-shape.center[1]).abs() < FLOOR_SNAP
+                    && candidate.contains([shape.center[0],candidate.center[1],shape.center[2]])
+                    && shape.contains([candidate.center[0],shape.center[1],candidate.center[2]])
             });
             let Some(new) = matches.next() else { return false; };
             if matches.next().is_some() { return false; }
