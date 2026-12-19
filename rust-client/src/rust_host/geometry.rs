@@ -1841,7 +1841,7 @@ pub(crate) struct RayCache {
 
 // Consecutive camera, ground and pointer rays often occupy one small
 // region. Retain row numbers in original order, not hits or filters. The
-// backing table may swap rows on removal; any refresh invalidates the list.
+// backing table may swap rows on removal; structural changes invalidate it.
 #[derive(Default)]
 struct RayWindow {
     region: Option<WorldAabb>,
@@ -1853,6 +1853,30 @@ struct RayWindow {
 impl RayWindow {
     const MIN_PARTS: usize = 512;
     const MAX_ROWS: usize = 512;
+
+    fn includes(&self, part: &CachedPart) -> bool {
+        // Non-default groups can require a slow-path check before culling.
+        part.flags & (PREP_POSE | PREP_DEFAULT_GROUP) != (PREP_POSE | PREP_DEFAULT_GROUP)
+            || (self.strict && (part.strict_shape < 0 || part.part_class() == PartClass::TriangleMesh
+                || part.pos.iter().any(|v| v.abs() > f32::MAX as f64)))
+            || self.region.unwrap().overlaps_center_extents(part.pos, part.ext)
+    }
+
+    fn update(&mut self, parts: &[CachedPart], index: usize) {
+        if !self.populated || self.region.is_none() { return; }
+        // A capped list is incomplete. Never make it selectable by removing
+        // an entry without first scanning the omitted tail.
+        if self.rows.len() >= Self::MAX_ROWS.min(parts.len() / 2) {
+            self.region = None;
+            return;
+        }
+        let row = index as u32;
+        match (self.includes(&parts[index]), self.rows.binary_search(&row)) {
+            (true, Err(at)) => self.rows.insert(at, row),
+            (false, Ok(at)) => { self.rows.remove(at); }
+            _ => {}
+        }
+    }
 
     fn select(&mut self, parts: &[CachedPart], query: WorldAabb, strict: bool) -> bool {
         if !self.region.is_some_and(|b| (0..3).all(|i| {
@@ -1872,16 +1896,9 @@ impl RayWindow {
             self.populated = true;
             self.strict = strict;
             self.rows.clear();
-            let region = self.region.unwrap();
             let limit = Self::MAX_ROWS.min(parts.len() / 2);
             for (row, part) in parts.iter().enumerate() {
-                // Non-default groups can require a slow-path check before
-                // culling, even for a part outside the spatial region.
-                if part.flags & (PREP_POSE | PREP_DEFAULT_GROUP) != (PREP_POSE | PREP_DEFAULT_GROUP)
-                    || (strict && (part.strict_shape < 0 || part.part_class() == PartClass::TriangleMesh
-                        || part.pos.iter().any(|v| v.abs() > f32::MAX as f64)))
-                    || region.overlaps_center_extents(part.pos, part.ext)
-                {
+                if self.includes(part) {
                     self.rows.push(row as u32);
                     if self.rows.len() == limit {
                         break;
@@ -2165,18 +2182,27 @@ impl RayCache {
             .map(|&i| i as usize)
     }
 
+    fn update_window(&mut self, index: usize) {
+        if let Some(window) = self.window.as_deref_mut() {
+            window.update(&self.parts, index);
+        }
+    }
+
     fn set(&mut self, world: &world::World, id: &str) {
         match (Self::prep(world, id), self.find(id)) {
             (Some((part_class, prep)), Some(i)) => {
                 self.parts[i].store(part_class, prep);
+                self.update_window(i);
             }
             (Some((part_class, prep)), None) => {
+                if let Some(window) = self.window.as_deref_mut() { window.region = None; }
                 let Ok(row) = u32::try_from(self.parts.len()) else { return };
                 self.parts.push(CachedPart::prepared(id, part_class, prep));
                 let (parts, hasher) = (&self.parts, &self.hasher);
                 self.index.insert_unique(hasher.hash_one(id), row, |&i| hasher.hash_one(&*parts[i as usize].id));
             }
             (None, Some(i)) => {
+                if let Some(window) = self.window.as_deref_mut() { window.region = None; }
                 let hasher = &self.hasher;
                 if let Ok(entry) = self.index.find_entry(hasher.hash_one(id), |&row| row as usize == i) {
                     entry.remove();
@@ -2200,9 +2226,6 @@ impl RayCache {
         if cache.ready && cache.epoch == epoch {
             return;
         }
-        if let Some(window) = cache.window.as_deref_mut() {
-            window.region = None;
-        }
         match world.nodes.take_changes() {
             Some(changed) if cache.ready => {
                 for (id, pose) in changed.iter() {
@@ -2212,6 +2235,7 @@ impl RayCache {
                         // turn a joint or attachment into a part.
                         let Some(i) = cache.find(id) else { continue };
                         if cache.parts[i].move_to_local_pose(world) {
+                            cache.update_window(i);
                             continue;
                         }
                     }
@@ -2219,6 +2243,7 @@ impl RayCache {
                 }
             }
             _ => {
+                cache.window = None;
                 cache.index.clear();
                 cache.parts.clear();
                 for id in world.nodes.ids() {

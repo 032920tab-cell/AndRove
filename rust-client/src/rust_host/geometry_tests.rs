@@ -4315,11 +4315,24 @@ fn camera_window_reuses_nearby_parts_and_refreshes_after_motion() -> mlua::Resul
     let start = std::time::Instant::now();
     lua.load("for i=1,100 do query() end").exec()?;
     eprintln!("100 camera query pairs: {:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    lua.load(r#"
+        local mover=workspace.P0
+        for i=1,100 do
+            mover.CFrame=CFrame.new(200+i,0,-4)
+            query()
+        end
+    "#).exec()?;
+    eprintln!("100 moving camera query pairs: {:?}", start.elapsed());
     assert!(w.borrow().ray_cache.borrow().window.as_ref().is_some_and(|window| {
         window.populated && window.rows.len() == 1
     }));
     lua.load(r#"
         local p=workspace.P2047
+        p.CFrame=CFrame.new(0,0,-4)
+        assert(#cam:GetPartsObscuringTarget({Vector3.new(0,0,-20)},{})==2)
+        p.CFrame=CFrame.new(200,0,-4)
+        query()
         p.CFrame=CFrame.new(0,0,-4)
         assert(#cam:GetPartsObscuringTarget({Vector3.new(0,0,-20)},{})==2)
         assert(math.abs(cam:GetLargestCutoffDistance({})-11)<.001)
@@ -5501,6 +5514,16 @@ fn a_full_ray_window_always_falls_back_without_hiding_later_candidates() -> mlua
     }
     let cache = w.ray_cache.borrow();
     assert_eq!(cache.window.as_ref().unwrap().rows.len(), super::RayWindow::MAX_ROWS);
+    let first = cache.parts[0].id.to_string();
+    drop(cache);
+    drop(w);
+    // Removing one row from a truncated window must not hide the tail.
+    ctx.borrow_mut().nodes.pose_data_mut(&first).unwrap().local_overrides
+        .write_frame([500., 0., 0.], super::IDENTITY_ROT);
+    let w = ctx.borrow();
+    let hit = super::cast_ray_in_world(&ctx, &w, "ws", [0., 10., 0.], [0., -1., 0.],
+        20., &filter, Some(&groups), &mut 0)?;
+    assert_eq!(hit.unwrap().id, last);
     Ok(())
 }
 
@@ -5544,6 +5567,8 @@ fn repeated_ray_windows_match_full_scans_after_moves_filters_and_removals() -> m
     ctx.borrow_mut().nodes.pose_data_mut("part0").unwrap().local_overrides
         .write_frame([310., 6., 190.], id);
     assert_eq!(cast(310., 190., &filter)?.unwrap().0, "part0");
+    // The very first query after motion should reuse the populated window.
+    assert!(ctx.borrow().ray_cache.borrow().window.as_ref().unwrap().populated);
     assert_eq!(compare(310., 190., &filter)?.as_deref(), Some("part0"));
     ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
         {"kind":"remove","sequence":1,"id":"part0"}
