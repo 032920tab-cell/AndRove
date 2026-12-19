@@ -6800,7 +6800,9 @@ fn swept_trigger_contacts(
                                 precise::sensor(body,member),a,precise::sensor(other,target),b,relative) { continue; }
                         }
                         if precise::moving_crossing(ctx,body,member,other,target,relative) {
-                            record_crossing(ctx,contacts, &member.id, &target.id);
+                            let info=translation_endpoints(track,start,bounds,relative,||
+                                Some((precise::sensor(body,member),precise::sensor(other,target))));
+                            record_visits(ctx,contacts,member.id,target.id,info);
                         }
                     }
                 }
@@ -6867,7 +6869,9 @@ fn swept_trigger_contacts(
                         precise::sensor(body,member),source,p,fixed.as_deref(),delta)) { return; }
                 }
                 if precise::fixed_crossing(ctx,meshes,body,member.id,precise::sensor(body,member),col,delta) {
-                    record_crossing(ctx,contacts, &member.id, &col.id);
+                    let info=translation_endpoints(track,start,col.bounds,delta,||
+                        Some((precise::sensor(body,member),precise::posed(ctx,&col.id,col.shape,col.bounds)?)));
+                    record_visits(ctx,contacts,member.id,&col.id,info);
                 }
             };
             if member.can_collide && excluded.is_none() {
@@ -6895,6 +6899,27 @@ fn swept_trigger_contacts(
             }
         }
     }
+}
+
+// A convex translation has at most one visit, but it need not include
+// either endpoint. Only join consecutive sweeps at a shared contact.
+fn translation_endpoints(track:bool, start:Aabb3, target:Aabb3, delta:[f64;3],
+    poses:impl FnOnce()->Option<(geometry::PosedPrimitive,geometry::PosedPrimitive)>
+) -> (usize,bool,bool) {
+    if !track || delta==[0.;3] {return (1,true,true);}
+    let end=Aabb3 {min:add3(start.min,delta),max:add3(start.max,delta)};
+    let begins=start.overlaps(&target,1e-8);
+    let ends=end.overlaps(&target,1e-8);
+    if !begins && !ends {return (1,false,false);}
+    let Some((mut part,post))=poses() else {return (1,begins,ends)};
+    if precise::oriented(part.shape as u8,&part.rotation)==1
+        && precise::oriented(post.shape as u8,&post.rotation)==1 {
+        return (1,begins,ends);
+    }
+    let touches=|p:&geometry::PosedPrimitive|geometry::FixedGeometry::primitives_within(p,&post,1e-8).unwrap_or(true);
+    let begins=begins && touches(&part);
+    part.position=add3(part.position,delta);
+    (1,begins,ends && touches(&part))
 }
 
 fn swept_member_bounds(body: &SimulatedAssembly, member: MemberView<'_>) -> Aabb3 {
@@ -15883,6 +15908,42 @@ mod tests {
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();
         patch(json!({"CollisionGroupData":{"$bytes_hex":"invalid"}}));
         lua.load("assert(not hit(), 'received matrix lost priority')").exec().unwrap();
+    }
+
+    #[test]
+    fn adjacent_substep_rebound_distinguishes_exit_from_continuous_touch() {
+        for (dt,moving) in [(0.032,false),(0.032,true),(0.008,false),(0.008,true)] {
+            for (x,expected) in [(5,"+-+-"),(10,"+-")] {
+                let (lua,_ctx,sched)=setup_world(Vec::new());
+                lua.globals().set("moving",moving).unwrap();
+                lua.globals().set("x",x).unwrap();
+                lua.globals().set("dt",dt).unwrap();
+                lua.load(r#"
+                    workspace.Gravity=0
+                    local function cube(at, anchored, solid)
+                        local p=Instance.new("Part",workspace)
+                        p.Size=Vector3.one
+                        p.Position=Vector3.new(at,30,0)
+                        p.Anchored=anchored
+                        p.CanCollide=solid
+                        p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1,100,100)
+                        return p
+                    end
+                    local wall=cube(11,true,true)
+                    local sensor=cube(x,not moving,false)
+                    local ball=cube(0,false,true)
+                    seen=""
+                    sensor.Touched:Connect(function(p) if p==ball then seen..="+" end end)
+                    sensor.TouchEnded:Connect(function(p) if p==ball then seen..="-" end end)
+                    ball.AssemblyLinearVelocity=Vector3.xAxis*(20/dt)
+                    workspace:StepPhysics(dt,if moving then {ball,sensor} else {ball})
+                    assert(ball.Position.X<1 and ball.AssemblyLinearVelocity.X<0,tostring(ball.Position))
+                "#).exec().unwrap();
+                let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+                assert!(result.errors.is_empty());
+                assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"moving={moving} x={x} dt={dt}");
+            }
+        }
     }
 
     #[test]
