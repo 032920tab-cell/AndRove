@@ -1905,8 +1905,8 @@ struct CachedPart {
     strict_shape: i8,
     class: u8,
     flags: u8,
-    // Fits in row padding. Only fallback sensor candidates populate it.
-    sensor_ready: std::cell::OnceCell<bool>,
+    // Fits in row padding. Only fallback candidates populate it.
+    geometry_ready: std::cell::OnceCell<bool>,
 }
 
 /// The row has a pose (otherwise it always takes the exact, slow path).
@@ -1954,7 +1954,7 @@ impl CachedPart {
         let mut part = Self {
             id: id.into(), pos: [0.; 3], ext: [0.; 3], size: [0.; 3],
             rot: None, shape: 0, strict_shape: -1, class: 0, flags: 0,
-            sensor_ready: Default::default(),
+            geometry_ready: Default::default(),
         };
         part.store(class, prep);
         part
@@ -1972,7 +1972,7 @@ impl CachedPart {
 
     /// Write `prep` into this row, reusing its rotation box.
     fn store(&mut self, class: PartClass, prep: RayPrep) {
-        self.sensor_ready.take();
+        self.geometry_ready.take();
         self.class = encode_part_class(class);
         match prep {
             RayPrep::Fallback => {
@@ -3370,7 +3370,7 @@ fn cast_ray_in_world(
     work: &mut usize,
 ) -> mlua::Result<Option<RayPick<Option<Json>>>> {
     let cf = CompiledFilter::new(filter, groups)?;
-    match cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |_| true)? {
+    match cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |row| query_geometry_available(world, row))? {
         RayScan::Clear(hit) => Ok(hit),
         RayScan::Blocked => Ok(None),
     }
@@ -4107,7 +4107,7 @@ pub(crate) fn ladder_cuts(
     // Keep their regular samples even if the window has no candidates.
     let mut needs_samples = cf.blocks_fast_cull();
     let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3], displaced: bool| -> mlua::Result<bool> {
-        if !sensor_geometry_available(&world, row) { return Ok(true); }
+        if !query_geometry_available(&world, row) { return Ok(true); }
         if row.flags & PREP_POSE != 0 && (!bounds.overlaps_center_extents(pos, ext)
             || !crate::humanoid_motion::ladder_strip_overlaps(origin, dir, pos, ext))
         {
@@ -4206,11 +4206,11 @@ pub(crate) fn ladder_cuts(
 }
 
 // A streamed part can enter the hierarchy before its spatial fields arrive.
-// Only sensor probes skip those rows. Keep terrain, validated fast poses,
+// Skip these candidates until the next update. Keep terrain, validated fast poses,
 // and present-but-malformed fields on their normal paths.
-fn sensor_geometry_available(world: &world::World, row: &CachedPart) -> bool {
+fn query_geometry_available(world: &world::World, row: &CachedPart) -> bool {
     row.flags & PREP_POSE != 0 || row.part_class() == PartClass::Terrain
-        || *row.sensor_ready.get_or_init(|| {
+        || *row.geometry_ready.get_or_init(|| {
             ["Size", "CFrame"].iter().all(|key| {
                 world::get_property_from_world(world, &row.id, key).is_ok()
             })
@@ -4233,7 +4233,7 @@ pub(crate) fn sensor_rays<'a>(
         cf.require_clear_origin = corner;
         let RayScan::Clear(mut hit) = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
             &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref()))
-                && sensor_geometry_available(&world, p))?
+                && query_geometry_available(&world, p))?
         else { return Ok(None) };
         if let Some((scene, owner)) = moving.filter(|_| !cf.impossible) {
             // Map the ray into each moving part's original frame. This keeps
@@ -4245,7 +4245,7 @@ pub(crate) fn sensor_rays<'a>(
                 if !bounds.overlaps_center_extents(pose.pos, [pose.radius; 3]) { continue; }
                 let Some(i) = cache.find(pose.id) else { continue };
                 let row = &cache.parts[i];
-                if !sensor_geometry_available(&world, row) { continue; }
+                if !query_geometry_available(&world, row) { continue; }
                 let rotate = |r: [f64; 9], v: [f64; 3]| {
                     std::array::from_fn(|j| r[j*3]*v[0]+r[j*3+1]*v[1]+r[j*3+2]*v[2])
                 };
@@ -5581,7 +5581,7 @@ fn overlap_query(
                 cache = world.ray_cache.borrow();
                 for row in cache.candidates(windowed) {
                     let id = row.id.as_ref();
-                    if id == root { continue; }
+                    if id == root || !query_geometry_available(&world, row) { continue; }
                     let cull = RayCache::bounds_cull(
                         &world, row, query_aabb, check_default_group, force_fallback_for_group,
                     );
@@ -5667,7 +5667,7 @@ fn overlap_query(
                 cache = world.ray_cache.borrow();
                 for row in cache.candidates(windowed) {
                     let id = row.id.as_ref();
-                    if id == root { continue; }
+                    if id == root || !query_geometry_available(&world, row) { continue; }
                     let cull = RayCache::bounds_cull(
                         &world, row, query_aabb, check_default_group, force_fallback_for_group,
                     );
@@ -5876,7 +5876,7 @@ fn region_query(
             let cache = world.ray_cache.borrow();
             for row in cache.candidates(windowed) {
                 let id = row.id.as_ref();
-                if id == root { continue; }
+                if id == root || !query_geometry_available(&world, row) { continue; }
                 let cull = RayCache::bounds_cull(
                     &world, row, query_aabb, check_default_group, force_fallback_for_group,
                 );

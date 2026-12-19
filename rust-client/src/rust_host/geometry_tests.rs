@@ -14,8 +14,8 @@ fn identity() -> CFrameValue {
 }
 
 #[test]
-fn sensor_readiness_is_lazy_and_invalidated_by_streamed_geometry() {
-    use super::{CachedPart, RayCache, sensor_geometry_available};
+fn query_readiness_is_lazy_and_invalidated_by_streamed_geometry() {
+    use super::{CachedPart, RayCache, query_geometry_available};
     #[cfg(target_pointer_width = "64")]
     assert!(std::mem::size_of::<CachedPart>() <= 112);
     let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
@@ -32,11 +32,11 @@ fn sensor_readiness_is_lazy_and_invalidated_by_streamed_geometry() {
         RayCache::refresh(&w);
         let cache = w.ray_cache.borrow();
         let row = &cache.parts[cache.find("p").unwrap()];
-        assert!(row.sensor_ready.get().is_none());
+        assert!(row.geometry_ready.get().is_none());
         for _ in 0..32 {
-            assert_eq!(sensor_geometry_available(&w, row), seq == 2);
+            assert_eq!(query_geometry_available(&w, row), seq == 2);
         }
-        if seq < 2 { assert_eq!(row.sensor_ready.get(), Some(&false)); }
+        if seq < 2 { assert_eq!(row.geometry_ready.get(), Some(&false)); }
     }
 }
 
@@ -1036,6 +1036,46 @@ fn query_groups_follow_edits_and_do_not_shadow_other_roots() -> mlua::Result<()>
     assert_eq!(get("ws")?.rows[0].mask, 2);
     change(json!(format!("Default^0^1\\{}^1^2", "x".repeat(4097))))?;
     assert!(!Rc::ptr_eq(&get("ws")?, &get("ws")?));
+    Ok(())
+}
+
+#[test]
+fn public_casts_skip_partial_parts_until_their_geometry_arrives() -> mlua::Result<()> {
+    let (lua, w) = spatial_test_world(vec![json!({
+        "id":"near","class_name":"Part","name":"Near","parent":"ws",
+        "server_owned":true,"properties":{"Shape":1,"CanQuery":true,"CanCollide":true,"Material":256}
+    })]);
+    lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;
+    lua.load(r#"
+        local far=Instance.new("Part",ws)
+        far.Size=Vector3.new(4,4,4)
+        far.CFrame=CFrame.new(0,0,-14)
+        function check(ready)
+            local target=if ready then ws.Near else far
+            local d=Vector3.new(0,0,-20)
+            assert(ws:Raycast(Vector3.zero,d).Instance==target)
+            assert(ws:FindPartOnRay(Ray.new(Vector3.zero,d))==target)
+            assert(ws:Spherecast(Vector3.zero,.5,d).Instance==target)
+            assert(ws:Blockcast(CFrame.new(),Vector3.one,d).Instance==target)
+            local n=if ready then 2 else 1
+            assert(#ws:GetPartBoundsInBox(CFrame.new(0,0,-10),Vector3.new(8,8,20))==n)
+            assert(#ws:GetPartBoundsInRadius(Vector3.new(0,0,-10),10)==n)
+            far.CFrame=CFrame.new(0,0,-6)
+            assert(#ws:GetPartsInPart(far)==n-1)
+            assert(ws:ArePartsTouchingOthers({far},0)==ready)
+            far.CFrame=CFrame.new(0,0,-14)
+        end
+        check(false)
+    "#).exec()?;
+    for (seq, fields) in [
+        (1, json!({"CFrame":{"$cframe":{"position":[0,0,-6],"rotation_id":2}}})),
+        (2, json!({"Size":{"$vector3":[2,2,2]}})),
+    ] {
+        w.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"near","fields":fields}
+        ]}), None).unwrap();
+        lua.load(format!("check({})", seq == 2)).exec()?;
+    }
     Ok(())
 }
 

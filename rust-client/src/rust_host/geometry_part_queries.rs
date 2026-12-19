@@ -3510,6 +3510,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
             let cache = world.ray_cache.borrow();
 
             for row in cache.candidates(windowed) {
+                if !query_geometry_available(&world, row) { continue; }
                 let candidate: &str = &row.id;
                 if candidate == root || candidate == id || row.part_class() == PartClass::Terrain {
                     continue;
@@ -3703,6 +3704,7 @@ fn are_parts_touching_others(
     let windowed = RayCache::select_window(&world, union_aabb, true);
     let cache = world.ray_cache.borrow();
     for row in cache.candidates(windowed) {
+        if !query_geometry_available(&world, row) { continue; }
         let candidate: &str = &row.id;
         if candidate == root || row.part_class() == PartClass::Terrain || part_set.contains(candidate) {
             continue;
@@ -4003,6 +4005,7 @@ fn sweep_world(
                 };
 
             for row in cache.candidates(windowed) {
+                if !query_geometry_available(&world, row) { continue; }
                 let candidate: &str = &row.id;
                 if candidate == root || exclude_id == Some(candidate) {
                     continue;
