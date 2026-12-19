@@ -1717,6 +1717,45 @@ fn unknown_group_queries_do_not_use_the_default_mask_or_register_names() -> mlua
 }
 
 #[test]
+fn spatial_queries_follow_service_groups_until_workspace_overrides() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,
+        "services":{"Workspace":"ws","PhysicsService":"phys"},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+            {"id":"phys","class_name":"PhysicsService","name":"PhysicsService","parent":"game",
+             "properties":{"CollisionGroups":"Default^0^1\\Ghost^1^2"}}
+        ]
+    });
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = mlua::Lua::new();
+    super::super::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        local phys = game:GetService("PhysicsService")
+        local model = Instance.new("WorldModel", workspace)
+        local part = Instance.new("Part", workspace)
+        part.Anchored = true
+        part.Position = Vector3.zero
+        part.CollisionGroup = "Ghost"
+        function check(allowed)
+            assert(phys:IsCollisionGroupRegistered("Ghost"))
+            assert(phys:CollisionGroupsAreCollidable("Default","Ghost") == allowed)
+            assert((workspace:Raycast(-Vector3.xAxis*8,Vector3.xAxis*16) ~= nil) == allowed)
+            assert(#workspace:GetPartBoundsInRadius(Vector3.zero,5) == (allowed and 1 or 0))
+            model.UseWorkspaceCollisionGroups = false
+            assert(not model:IsCollisionGroupRegistered("Ghost"))
+            model.UseWorkspaceCollisionGroups = true
+            assert(model:CollisionGroupsAreCollidable("Default","Ghost") == allowed)
+        end
+        check(false)
+    "#).exec()?;
+    super::world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^3\\Ghost^1^3"),None)?;
+    lua.load("check(true)").exec()?;
+    super::world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None)?;
+    lua.load("check(false)").exec()
+}
+
+#[test]
 fn world_model_switches_group_source_without_losing_local_matrix() -> mlua::Result<()> {
     let (lua, ctx) = spatial_test_world(vec![json!({
         "id":"model","class_name":"WorldModel","name":"View","parent":"ws",

@@ -5961,6 +5961,7 @@ impl GroupTable {
 
 struct WorkspaceGroups {
     id: Box<str>,
+    physics_service: Option<Box<str>>,
     epoch: u64,
     workspace_revision: u64,
     sequence: u64,
@@ -5972,7 +5973,10 @@ struct WorkspaceGroups {
 /// epochs include local writes, sequence covers receipts, and the service
 /// id distinguishes remaps. A WorldModel may have its own group matrix.
 pub(super) fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>> {
-    if world.services.get("Workspace").map(String::as_str) != Some(root) || root.len() > 128 {
+    let physics_service = world.services.get("PhysicsService").map(String::as_str);
+    if world.services.get("Workspace").map(String::as_str) != Some(root) || root.len() > 128
+        || physics_service.is_some_and(|id| id.len() > 128)
+    {
         return group_table_in_world(world, root).map(Rc::new);
     }
     let epoch = world.nodes.epoch();
@@ -5981,6 +5985,7 @@ pub(super) fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<
             && last.workspace_revision == world.snapshot.workspace_revision
             && last.sequence == world.sequence
             && last.id.as_ref() == root
+            && last.physics_service.as_deref() == physics_service
             && last.tolerate_unknown_sets == world.tolerate_unknown_sets
         {
             return Ok(Rc::clone(&last.table));
@@ -5991,6 +5996,7 @@ pub(super) fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<
     if table.rows.iter().map(|row| row.name.len()).sum::<usize>() <= 4096 {
         world.ray_cache.borrow_mut().groups = Some(Box::new(WorkspaceGroups {
             id: root.into(),
+            physics_service: physics_service.map(Into::into),
             epoch,
             workspace_revision: world.snapshot.workspace_revision,
             sequence: world.sequence,
@@ -6070,6 +6076,14 @@ pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Re
         }
     };
     let (raw, legacy) = if let Some(found) = source.and_then(read_group_prop)
+        .or_else(|| {
+            if independent { return None; }
+            // A streamed service may precede its entry in the service map.
+            let id = world.services.get("PhysicsService")
+                .filter(|id| world.nodes.is_live(id) && world.nodes.class_name(id) == Some("PhysicsService"))
+                .cloned().or_else(|| world.nodes.first_live_id_of_class("PhysicsService"))?;
+            read_group_prop(&id)
+        })
         .map(|(value, legacy)| (std::borrow::Cow::Owned(value), legacy))
         // Resolve both received encodings before either host encoding. A
         // supplied binary matrix must never mask a received legacy matrix.
