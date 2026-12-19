@@ -7794,6 +7794,13 @@ fn set_property_value_watched(
         ) && class.as_deref().is_some_and(|c| class_is_a(c, "BasePart")))
             || (class.as_deref() == Some("MaterialVariant")
                 && matches!(key, "BaseMaterial" | "CustomPhysicalProperties"))
+            // Host workspace settings can change without a node revision.
+            || (class.as_deref() == Some("Workspace") && matches!(
+                key,
+                "Gravity" | "GlobalWind" | "AirDensity" | "AirTurbulenceIntensity"
+                | "FluidForces" | "TouchesUseCollisionGroups"
+                | "FallHeightEnabled" | "FallenPartsDestroyHeight"
+            ))
             || class.as_deref().is_some_and(|c| actuator_input(c, key))
         {
             mutation["_base_physics_input"] = json!(old_value);

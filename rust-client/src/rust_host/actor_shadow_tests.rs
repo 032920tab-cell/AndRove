@@ -308,6 +308,54 @@ fn worker_constraint_settings_check_only_the_edited_input() {
 }
 
 #[test]
+fn unrelated_host_wind_does_not_cancel_worker_gravity() {
+    let (lua, root, worker, actor) = setup_worlds();
+    worker.load("workspace.Gravity=42").exec().unwrap();
+    root.borrow_mut().snapshot.patch_client_data(
+        [("workspaceSettings".to_owned(), json!({"GlobalWind":[80,0,0]}))].into_iter().collect()
+    );
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert_eq!(report.applied, 1);
+    for vm in [&lua, &worker] {
+        vm.load("assert(workspace.Gravity==42 and workspace.GlobalWind.X==80)").exec().unwrap();
+    }
+}
+
+#[test]
+fn worker_environment_edits_respect_newer_host_settings_in_simulation() {
+    for wind in [false, true] {
+        let (lua, root, worker, actor) = setup_worlds();
+        lua.load(r#"
+            box=Instance.new("Part",workspace)
+            box.Position=Vector3.new(0,100,0)
+            box.CanCollide=false
+        "#).exec().unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        let (edit, settings, check, motion) = if wind {
+            ("workspace.GlobalWind=Vector3.new(-100,0,0)",
+             json!({"FluidForces":"Experimental","GlobalWind":[100,0,0],"AirDensity":0.1,"Gravity":0}),
+             "assert(workspace.GlobalWind.X==100)", "assert(box.AssemblyLinearVelocity.X>0)")
+        } else {
+            ("workspace.Gravity=0", json!({"Gravity":60}),
+             "assert(workspace.Gravity==60)", "assert(math.abs(box.AssemblyLinearVelocity.Y+3)<.01)")
+        };
+        worker.load(edit).exec().unwrap();
+        root.borrow_mut().snapshot.patch_client_data(
+            [("workspaceSettings".to_owned(), settings)].into_iter().collect()
+        );
+        lua.load(check).exec().unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, 0, "{edit}");
+        assert_eq!(report.conflicts.len(), 1);
+        for vm in [&lua, &worker] {
+            vm.load(check).exec().unwrap();
+        }
+        lua.load("workspace:StepPhysics(.05,{box})").exec().unwrap();
+        lua.load(motion).exec().unwrap();
+    }
+}
+
+#[test]
 fn worker_force_edits_cannot_reverse_newer_engine_acceleration() {
     for class in ["VectorForce", "BodyForce"] {
         let (lua, root, worker, actor) = setup_worlds();
