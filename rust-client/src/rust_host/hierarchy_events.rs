@@ -427,6 +427,78 @@ pub(super) fn prepare(
     prepare_received(lua, ctx, actions, previous, &mut Default::default())
 }
 
+/// A snapshot carries final parents, not the intermediate edits. Reuse the
+/// normal hierarchy planner, restricting the comparison to changed headers
+/// unless this is the first sync or the bounded header log has expired.
+pub(super) fn prepare_snapshot(
+    lua: &Lua, ctx: &WorldRef, actor: &World, root: &World,
+    mark: Option<world::HeaderMark>, namespace: &str,
+) -> mlua::Result<Receipt> {
+    let observed = signals::observed_ids(lua, ctx, NAMES);
+    if observed.is_empty() && !["Changed", "property:Parent"].iter().any(|key|
+        !signals::observed_ids(lua, ctx, &[*key]).is_empty())
+    {
+        return Ok(Receipt::default());
+    }
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut note = |id: &str| {
+        if !seen.contains(id) {
+            seen.insert(id.to_owned());
+            ids.push(id.to_owned());
+        }
+        false
+    };
+    if mark.and_then(|m| root.nodes.header_changes_since(m, &mut note)).is_none() {
+        for id in root.header_order().chain(actor.header_order()) {
+            if actor.nodes.live_parent_str(id) != root.nodes.live_parent_str(id)
+                || actor.nodes.is_live(id) != root.nodes.is_live(id)
+            {
+                note(id);
+            }
+        }
+    }
+    let mut graph = Graph::new(actor);
+    let mut changes = Vec::new();
+    let mut removed = Vec::new();
+    for id in ids {
+        let Some(class) = root.nodes.live_class_name(&id) else {
+            if actor.nodes.is_live(&id) && !id.strip_prefix(namespace).is_some_and(|s| s.starts_with(':')) {
+                removed.push(id);
+            }
+            continue;
+        };
+        if !actor.nodes.is_live(&id) {
+            graph.set_parent(&id, None);
+            graph.created.insert(id.clone());
+        } else if actor.nodes.peek(&id).is_some_and(|node|
+            node.class_name == class && node.local_overrides.contains_key("Parent")
+                && node.local_revision >= root.nodes.local_revision(&id).unwrap_or_default())
+        {
+            continue;
+        }
+        let parent = root.nodes.live_parent(&id).filter(|p| root.nodes.is_live(p));
+        if let Some(change) = graph.move_node(&observed, &id, parent, false)? {
+            changes.push(change);
+        }
+    }
+    // Move surviving children out first, then detach removed trees top-down.
+    let gone: HashSet<_> = removed.iter().map(String::as_str).collect();
+    for id in &removed {
+        if graph.parent(id).is_some_and(|p| gone.contains(p.as_str())) { continue; }
+        for child in graph.subtree(id)? {
+            if !gone.contains(child.as_str()) { continue; }
+            if let Some(change) = graph.move_node(&observed, &child, None, true)? {
+                changes.push(change);
+            }
+            graph.dead.insert(child);
+        }
+    }
+    let mut receipt = Receipt::default();
+    if !changes.is_empty() { receipt.0.insert(0, changes); }
+    Ok(receipt)
+}
+
 pub(super) fn prepare_received(
     lua: &Lua,
     ctx: &WorldRef,

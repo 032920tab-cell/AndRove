@@ -1297,6 +1297,11 @@ fn actor_snapshot_destruction_releases_listeners_and_allows_recreation() -> mlua
         local own = Instance.new("Folder")
         ownListener = own.Changed:Connect(function() end)
         destroyed = 0
+        events = ""
+        workspace.DescendantRemoving:Connect(function() events ..= "D" end)
+        workspace.ChildRemoved:Connect(function() events ..= "C" end)
+        workspace.DescendantAdded:Connect(function() events ..= "d" end)
+        workspace.ChildAdded:Connect(function() events ..= "c" end)
         old = workspace.Item.Destroying:Connect(function() destroyed += 1 end)
     "#).exec()?;
     apply(5, json!({"sequence":5,"kind":"destroy","id":"item"}));
@@ -1309,7 +1314,42 @@ fn actor_snapshot_destruction_releases_listeners_and_allows_recreation() -> mlua
     apply(6, create(6));
     sync()?;
     connect()?;
+    let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load("assert(events == 'DCdc', events)").exec()?;
     lua.load("assert(not old.Connected and ownListener.Connected)").exec()
+}
+
+#[test]
+fn actor_snapshot_moves_subtree_without_replaying_common_ancestor_events() -> mlua::Result<()> {
+    let root = fixture();
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+        {"sequence":4,"kind":"create","node":{"id":"a","class_name":"Folder","name":"A","parent":"ws"}},
+        {"sequence":5,"kind":"create","node":{"id":"b","class_name":"Folder","name":"B","parent":"ws"}},
+        {"sequence":6,"kind":"create","node":{"id":"c","class_name":"Folder","name":"C","parent":"a"}},
+        {"sequence":7,"kind":"create","node":{"id":"d","class_name":"Folder","name":"D","parent":"c"}}
+    ]}), None).unwrap();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &actor)?;
+    lua.load(r#"
+        local c = workspace.A.C
+        events = ""
+        workspace.DescendantAdded:Connect(function() error("already below workspace") end)
+        workspace.A.DescendantRemoving:Connect(function(v) events ..= "-"..v.Name end)
+        workspace.B.DescendantAdded:Connect(function(v) events ..= "+"..v.Name end)
+        c.D.AncestryChanged:Connect(function(v,p) assert(v==c and p==workspace.B) events ..= "A" end)
+        c:GetPropertyChangedSignal("Parent"):Connect(function() events ..= "P" end)
+    "#).exec()?;
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+        {"sequence":8,"kind":"set","id":"c","fields":{"Parent":{"$ref":"b"}}}
+    ]}), None).unwrap();
+    for _ in 0..2 { super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&[])?; }
+    let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load("assert(events == '-C-D+C+DAP', events)").exec()
 }
 
 #[test]

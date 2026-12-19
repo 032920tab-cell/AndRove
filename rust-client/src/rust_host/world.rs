@@ -3283,6 +3283,7 @@ thread_local! {
 struct ActorSyncState {
     root_uid: u64,
     root_header_epoch: u64,
+    root_header_mark: Option<world_nodes::HeaderMark>,
     root_cursor: world_nodes::SyncCursor,
     own_cursor: world_nodes::SyncCursor,
     root_order_epoch: u64,
@@ -3319,6 +3320,7 @@ impl ActorSyncState {
     fn positioned(mut self, root: &World, fork: &World) -> Self {
         self.root_uid = root.uid;
         self.root_header_epoch = root.nodes.header_epoch();
+        self.root_header_mark = Some(root.nodes.header_mark());
         self.root_cursor = root.nodes.sync_cursor();
         self.own_cursor = fork.nodes.sync_cursor();
         self.root_order_epoch = root.order_epoch;
@@ -3758,6 +3760,17 @@ pub fn sync_actor_fork_with_lua(
     };
     let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
+    if journal.is_empty() && !listened.is_empty() {
+        let actor = actor_world.borrow();
+        let root = root_world.borrow();
+        let previous = actor.actor_sync.as_ref().filter(|state| state.root_uid == root.uid);
+        if previous.is_none_or(|state| state.root_header_epoch != root.nodes.header_epoch()) {
+            hierarchy_events = super::hierarchy_events::prepare_snapshot(
+                lua, actor_world, &actor, &root, previous.and_then(|state| state.root_header_mark),
+                &actor.local_namespace,
+            )?;
+        }
+    }
     let mut custom = super::custom_events::Replay::prepare(lua, actor_world, journal, actor_world.borrow().sequence);
     let mut health_events = super::humanoid_health::prepare(actor_world, journal, None, &Default::default(), &Default::default());
     let mut state_events = super::humanoid_state::prepare(actor_world, journal, None, &Default::default(), &Default::default(), &mut health_events)?;
@@ -3911,6 +3924,11 @@ pub fn sync_actor_fork_with_lua(
         state_events.publish(lua, actor_world, row_index)?;
         if row["kind"] == "curve_keys" {
             super::curves::replay_events(lua, actor_world, row)?;
+        }
+    }
+    if journal.is_empty() {
+        for id in hierarchy_events.publish(lua, actor_world, 0)? {
+            cleanup_received_destruction(lua, actor_world, &id);
         }
     }
     // Explicit removals already cleaned their listeners. Check the merged
