@@ -2,6 +2,17 @@
 use super::*;
 
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
+    [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
+        ConstraintEndpoint::Static { velocity, angular, .. } =>
+            (!non_zero_vec3(*velocity) && !non_zero_vec3(*angular))
+                || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { winch: None, .. }
+                    | ConstraintKind::Spring { limits_enabled: true, .. }
+                    | ConstraintKind::Prismatic { limits_enabled: true, .. })),
+        ConstraintEndpoint::Assembly { .. } => true,
+    }) && passive_load(mc, bodies)
+}
+
+pub(super) fn passive_load(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
     // A fixed hinge or prismatic rail has a single degree of freedom
     // even when mounted at the edge. The hinge drive includes orbital
     // inertia; a prismatic rail locks rotation and translates as a unit.
@@ -9,11 +20,7 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
         | ConstraintKind::Prismatic { spin: None, .. })
         && (mc.ep0.body().is_none() != mc.ep1.body().is_none());
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
-        ConstraintEndpoint::Static { velocity, angular, .. } =>
-            (!non_zero_vec3(*velocity) && !non_zero_vec3(*angular))
-                || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { winch: None, .. }
-                    | ConstraintKind::Spring { limits_enabled: true, .. }
-                    | ConstraintKind::Prismatic { limits_enabled: true, .. })),
+        ConstraintEndpoint::Static { .. } => true,
         ConstraintEndpoint::Assembly { asm_idx, local_pos, .. } => {
             let body = &bodies[*asm_idx];
             let center = body.inertia.as_ref().map_or([0.; 3], |mass| mass.center);

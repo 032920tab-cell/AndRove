@@ -3096,7 +3096,9 @@ fn moving_support_load(
                 1
             };
             let mut basis = frame;
-            for step in 0..steps {
+            let include_end = limited && cross3(col0(&frame), angular) == [0.; 3]
+                && matches!(class, "HingeConstraint" | "CylindricalConstraint" | "BallSocketConstraint");
+            for step in 0..steps + usize::from(include_end) {
                 if step != 0 {
                     advance_support(&mut basis, angular, None, dt / steps as f64);
                 }
@@ -5437,7 +5439,7 @@ fn run_simulation(
                             .motor(ctx, &spec.id, parts[0], parts[1], Some((&member_lookup, &assemblies)));
                     }
                 }
-                if may_substep {
+                if may_substep || cylinder::AngularImpact::limits(&spec.kind).is_some() {
                     for (side, ep) in [&spec.ep0, &spec.ep1].into_iter().enumerate() {
                         let ConstraintEndpoint::Static { velocity, angular, .. } = ep else { continue };
                         if *angular == [0.; 3] && *velocity == [0.; 3] { continue; }
@@ -5584,14 +5586,31 @@ fn run_simulation(
     // the virtual pin alongside the load before checking the predicted
     // impact, not again at the beginning of the next substep.
     let mut translating_pins = Vec::new();
-    moving_pins.retain(|&(index, side, _)| {
+    let mut spinning_pins = Vec::new();
+    moving_pins.retain(|&(index, side, linear)| {
+        let mc = &mech_constraints[index];
+        let pin = if side == 0 { &mc.ep0 } else { &mc.ep1 };
+        // An isolated bearing can rotate its reference frame without
+        // moving the pivot. Reject orbital motion, including a momentary
+        // cancellation between translation and rotation.
+        // Only axial twist has a fixed reference axis. Compound swing
+        // and universal joints need their coupled angular projection.
+        if linear == [0.; 3] && cylinder::AngularImpact::limits(&mc.kind).is_some()
+            && matches!(pin, ConstraintEndpoint::Static { velocity, angular, world_rot, .. }
+                if *velocity == [0.; 3] && cross3(col0(world_rot), *angular) == [0.; 3])
+            && rod::passive_load(mc, &assemblies)
+        {
+            spinning_pins.push((index, side));
+            return false;
+        }
         if pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok()
             || bouncing_rails.binary_search(&index).is_ok() {
             translating_pins.push((index, side));
             false
         } else { true }
     });
-    angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies)
+        || spinning_pins.binary_search_by_key(&index, |&(i, _)| i).is_ok());
     for &index in &pendulums {
         let mc = &mech_constraints[index];
         for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
@@ -5927,6 +5946,13 @@ fn run_simulation(
         if sweep {
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
                 h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, trace);
+        }
+        for &(index, side) in &spinning_pins {
+            let mc = &mut mech_constraints[index];
+            let ep = if side == 0 { &mut mc.ep0 } else { &mut mc.ep1 };
+            if let ConstraintEndpoint::Static { world_rot, angular, .. } = ep {
+                advance_support(world_rot, *angular, None, h);
+            }
         }
         for (index, hit) in angular_impacts.drain(..) {
             let mc = &mech_constraints[index];

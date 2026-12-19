@@ -2685,6 +2685,56 @@ fn angular_stops_and_brakes_use_support_spin_in_either_order() {
 }
 
 #[test]
+fn rotating_support_rebounds_at_midframe_twist_limit() {
+    for automatic in [false, true] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            cases = {}
+            for _,kind in {"HingeConstraint","CylindricalConstraint","BallSocketConstraint"} do
+                for _,reverse in {false,true} do
+                    for _,sign in {-1,1} do
+                        local base = Instance.new("Part",workspace)
+                        base.Anchored,base.CanCollide = true,false
+                        base.Position = Vector3.new(0,50,#cases*10)
+                        local tip = Instance.new("Part",workspace)
+                        tip.CanCollide,tip.Position = false,base.Position
+                        local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                        local c = Instance.new(kind,workspace)
+                        c.Attachment0,c.Attachment1 = if reverse then b else a,if reverse then a else b
+                        local twist = if kind=="BallSocketConstraint" then "Twist" else ""
+                        local angular = if kind=="CylindricalConstraint" then "Angular" else ""
+                        c[twist.."LowerAngle"],c[twist.."UpperAngle"] = -5,5
+                        c[twist..angular.."LimitsEnabled"] = true
+                        c[angular.."Restitution"] = .5
+                        table.insert(cases,{base,tip,sign,kind})
+                    end
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity = Vector3.xAxis*math.rad(600*t[3]) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,2,1./240.);
+            lua.load("for _,t in cases do assert(t[2].AssemblyAngularVelocity==Vector3.zero) end").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,sign,kind = unpack(t)
+                local speed = math.deg(tip.AssemblyAngularVelocity.X)
+                local angle = math.deg(tip.CFrame:ToOrientation())
+                assert(math.abs(speed-900*sign)<.01, kind.." speed "..speed)
+                assert(math.abs(angle-7.5*sign)<.01, kind.." angle "..angle)
+                assert(base.CFrame.UpVector == Vector3.yAxis)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn moving_rails_and_rotary_stops_engage_after_idle_short_frames() {
     let simulate = |automatic: bool| {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
