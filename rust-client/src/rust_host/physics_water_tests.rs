@@ -1118,6 +1118,16 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     assert!(!ball([0.,13.,4.8],true).touches,"sphere misses the shore edge");
     assert!(ball([0.,13.,4.+h],true).touches,"sphere tangent to shore edge");
     assert!(ball([0.,13.,4.65],true).touches);
+    assert_eq!(ball([0.,13.,4.8],false).fraction,0.);
+    assert_eq!(ball([0.,13.,4.+h],false).fraction,0.);
+    let quarter = ball([0.,12.,4.],false);
+    assert!((quarter.fraction-0.25).abs()<1e-8,"{quarter:?}");
+    assert!((quarter.gradient-0.375*h).abs()<1e-8,"{quarter:?}");
+    assert!((quarter.center[0]-0.375*h).abs()<1e-8,"{quarter:?}");
+    assert!((quarter.center[2]-3.625).abs()<1e-8,"{quarter:?}");
+    let slice = ball([0.,12.+h,4.],false);
+    assert!((slice.fraction-0.15625/2.).abs()<1e-8,"{slice:?}");
+    assert!((slice.gradient-0.5625*h/2.).abs()<1e-8,"{slice:?}");
     let wall = ball([4.5,11.,0.],false);
     assert!((wall.fraction-0.15625).abs()<1e-10,"{wall:?}");
     assert_eq!(wall.gradient,0.);

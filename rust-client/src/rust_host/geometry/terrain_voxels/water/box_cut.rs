@@ -895,6 +895,21 @@ fn shoreline_corners_match_box_intersections_in_both_windings() {
     };
     let omega = Some([1.,-2.,3.]);
     for _ in 0..2 {
+        for offset in [[0.;3],[-0.4,0.2,-0.1],[0.5,-0.2,0.4],[-0.8,-0.7,0.1],[0.9,0.9,0.]] {
+            let radius = 1.5;
+            let center = add3(hi,scale3(offset,radius));
+            let mut reference = sphere::Cut::default();
+            reference.omega = omega;
+            reference.add(center,radius,lo,hi,1.);
+            let expected = reference.finish(center,radius);
+            let wet = sphere::shell(&shell,center,radius,omega).unwrap();
+            assert!((wet.fraction-expected.fraction).abs()<2e-5,"{offset:?} {wet:?} {expected:?}");
+            assert!((wet.gradient-expected.gradient).abs()<1e-10,"{offset:?} {wet:?} {expected:?}");
+            if expected.fraction==0. { continue; }
+            assert!(length3(sub3(wet.center,expected.center))<0.0001,"{offset:?} {wet:?} {expected:?}");
+            assert!(length3(sub3(wet.spin_load.unwrap(),expected.spin_load.unwrap()))<0.0005,
+                "{offset:?} {wet:?} {expected:?}");
+        }
         for shape in [1,3,4] {
             for i in 0..20 {
                 let (s,c) = (i as f64 * 0.31).sin_cos();

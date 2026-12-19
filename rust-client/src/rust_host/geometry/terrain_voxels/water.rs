@@ -422,6 +422,9 @@ impl PoolMesh {
                     return Some(wet);
                 }
             } else if mesh.is_none() {
+                if shape==0 {
+                    if let Some(wet)=sphere::shell(self,center,half[0],omega) { return Some(wet); }
+                }
                 let body=box_cut::Bounds {shape,center,axes,half};
                 if let Some(wet)=body.in_shell(self,omega) { return Some(wet); }
             }
@@ -1662,6 +1665,9 @@ pub(crate) fn sample_bounds(
             if cost == 0 {
                 if let Some(cut) = plane_cut(high) { return cut; }
                 if !sensor {
+                    if let Some((center,r))=sphere {
+                        if let Some(wet)=sphere::shell(shell,center,r,omega) { return wet; }
+                    }
                     if let Some((part,center,rotation,half))=mesh {
                         if let Some(wet)=box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
                             .and_then(|probe|probe.in_shell(shell,omega)) { return wet; }
