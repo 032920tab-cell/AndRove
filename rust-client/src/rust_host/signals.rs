@@ -688,6 +688,22 @@ pub(super) fn has_signal_key(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> 
     state.signals.contains_key(&SignalKeyRef(world_key(ctx), id, key))
 }
 
+pub(super) fn property_interest(
+    lua: &Lua, ctx: &WorldRef, id: &str, mut visit: impl FnMut(&str),
+) -> bool {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return false };
+    let state = hub.borrow();
+    let uid = world_key(ctx);
+    let mut all = false;
+    if let Some(names) = state.keyed_instances.get(&ClosedKeyRef(uid, id)) {
+        names.visit(|name| {
+            all |= name.as_ref() == "Changed";
+            if let Some(key) = name.strip_prefix("property:") { visit(key); }
+        });
+    }
+    all
+}
+
 /// Return true for a whole-map subscription. Otherwise visit only the
 /// attribute keys this instance has individual signals for.
 pub(super) fn attribute_interest(

@@ -3757,6 +3757,7 @@ pub fn sync_actor_fork_with_lua(
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
     let watches_tags = collection_service.is_some_and(|id| listened.contains(id.as_str()));
     let mut tag_snapshot = None;
+    let mut property_snapshot = None;
     let mut collection_events = if watches_tags {
         super::collection_events::prepare(actor_world, journal, None)
     } else {
@@ -3774,6 +3775,9 @@ pub fn sync_actor_fork_with_lua(
             attribute_events = super::attribute_events::prepare_snapshot(
                 lua, actor_world, &actor, &root, &listened,
             );
+            property_snapshot = Some(super::property_events::Snapshot::capture(
+                lua, actor_world, &actor, &root, &listened,
+            ));
             if watches_tags {
                 let cursors = previous.filter(|state|
                     state.root_header_epoch == root.nodes.header_epoch()
@@ -3869,6 +3873,9 @@ pub fn sync_actor_fork_with_lua(
             }
         }
         actor.sync_actor_fork(&root);
+        if let Some(snapshot) = property_snapshot {
+            property_events = snapshot.finish(&actor);
+        }
         if let Some(snapshot) = tag_snapshot {
             collection_events = snapshot.finish(&actor);
         }
@@ -3953,6 +3960,7 @@ pub fn sync_actor_fork_with_lua(
         for id in hierarchy_events.publish(lua, actor_world, 0)? {
             cleanup_received_destruction(lua, actor_world, &id);
         }
+        property_events.publish(lua, actor_world, 0)?;
     }
     // Explicit removals already cleaned their listeners. Check the merged
     // fork, not just root: Actor-local instances are absent from root.

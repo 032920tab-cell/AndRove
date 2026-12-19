@@ -1275,6 +1275,51 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn actor_snapshot_properties_publish_final_values_and_skip_unchanged_keys() -> mlua::Result<()> {
+    let root = fixture();
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+        {"sequence":4,"kind":"create","node":{"id":"score","class_name":"IntValue",
+            "name":"Score","parent":"ws","properties":{"Value":1}}}
+    ]}), None).unwrap();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&actor)?;
+    lua.load(r#"
+        part, score, events = workspace.Part, workspace.Score, {}
+        function note(v) table.insert(events,tostring(v)) end
+        all = part.Changed:Connect(note)
+        part:GetPropertyChangedSignal("Anchored"):Connect(function() note(part.Anchored) end)
+        score.Changed:Connect(function(value) assert(value==score.Value) note(value) end)
+    "#).exec()?;
+    let sync = |rows: &[Json]| -> mlua::Result<()> {
+        super::world::sync_actor_fork_with_lua(&lua,&actor,&root,rows)?;
+        let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        Ok(())
+    };
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+        {"sequence":5,"kind":"set","id":"p","fields":{"Name":"Block","Anchored":true}},
+        {"sequence":6,"kind":"set","id":"score","fields":{"Value":2}},
+        {"sequence":7,"kind":"set","id":"score","fields":{"Value":3}}
+    ]}),None).unwrap();
+    sync(&[])?;
+    sync(&[])?;
+    lua.load(r#"
+        assert(table.concat(events,",")=="Anchored,true,Name,3",table.concat(events,","))
+        all:Disconnect()
+        events = {}
+    "#).exec()?;
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+        {"sequence":8,"kind":"set","id":"p","fields":{"Anchored":false}},
+        {"sequence":9,"kind":"set","id":"score","fields":{"Value":3}}
+    ]}),None).unwrap();
+    sync(&[])?;
+    lua.load("assert(table.concat(events,',')=='false', table.concat(events,','))").exec()
+}
+
+#[test]
 fn actor_snapshot_tags_follow_tree_membership_and_tag_edits() -> mlua::Result<()> {
     let root = fixture();
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,

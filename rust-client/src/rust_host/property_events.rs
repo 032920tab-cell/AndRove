@@ -318,6 +318,78 @@ pub(super) fn prepare_received<'a>(
     prepare_where(lua, ctx, actions, previous, hierarchy, |_| true)
 }
 
+/// Snapshot-only merges have no intermediate values. Capture the Actor's
+/// public reads and compare again after local overrides have been applied.
+#[derive(Default)]
+pub(super) struct Snapshot(Vec<(std::sync::Arc<str>, String, Option<Json>)>);
+
+impl Snapshot {
+    pub(super) fn capture(
+        lua: &Lua, ctx: &WorldRef, actor: &world::World, root: &world::World,
+        listened: &HashSet<std::sync::Arc<str>>,
+    ) -> Self {
+        let mut before = Vec::new();
+        for id in listened {
+            if actor.nodes.same_entry(id, &root.nodes) { continue; }
+            let Some(class) = actor.nodes.live_class_name(id) else { continue };
+            if root.nodes.live_class_name(id) != Some(class) { continue; }
+            let mut keys = std::collections::BTreeSet::new();
+            let all = super::signals::property_interest(lua, ctx, id, |key| {
+                keys.insert(key.to_owned());
+            });
+            if all && world::class_is_a_pub(class, "ValueBase") {
+                keys.insert("Value".into());
+            } else if all {
+                keys.insert("Name".into());
+                let mut add = |key: &str| {
+                    let public = public_alias(class, key).unwrap_or(key);
+                    if !public.starts_with('_') { keys.insert(public.to_owned()); }
+                };
+                for w in [actor, root] {
+                    w.nodes.with_node(id, |node| {
+                        for key in node.local_overrides.keys() { add(key); }
+                        for key in node.properties.keys() { add(key); }
+                        if let Some(projected) = &node.projected {
+                            if let rove_client_core::world::ReadOnlyField::Value(map) = projected.raw().properties() {
+                                for key in map.keys() { add(key); }
+                            }
+                        }
+                    });
+                }
+                if keys.contains("CFrame") && world::class_is_a_pub(class, "BasePart") {
+                    keys.extend(["Position","Orientation","Rotation"].map(String::from));
+                }
+            }
+            for key in keys {
+                // Dedicated hierarchy, lifecycle, wiring and mass observers own these.
+                if matches!(key.as_str(), "Parent" | "ClassName" | "Mass" | "ReplicationPV")
+                    || matches!((class,key.as_str()), ("Wire","Connected") | ("Player","Character")
+                        | ("Camera", "ViewportSize" | "FieldOfView" | "DiagonalFieldOfView" | "MaxAxisFieldOfView")
+                        | ("Players","LocalPlayer") | ("Workspace","CurrentCamera"))
+                { continue; }
+                let old = world::get_property_from_world(actor, id, &key).ok();
+                before.push((id.clone(),key,old));
+            }
+        }
+        Self(before)
+    }
+
+    pub(super) fn finish(self, actor: &world::World) -> Receipt<'static> {
+        let mut changes = Vec::new();
+        for (id,key,old) in self.0 {
+            let Ok(new) = world::get_property_from_world(actor, &id, &key) else { continue };
+            if old.as_ref().is_some_and(|v| property_equal(&key, v, &new)) { continue; }
+            changes.push(Change { id: id.to_string(), key, value: Some(Cow::Owned(new)) });
+        }
+        let mut receipt = Receipt::default();
+        if !changes.is_empty() {
+            changes.sort_unstable_by(|a,b| (&a.id,&a.key).cmp(&(&b.id,&b.key)));
+            receipt.0.insert(0,changes);
+        }
+        receipt
+    }
+}
+
 /// Property keys whose change reaches engine state (joint graphs, joint poses)
 /// through `world::emit_property_changed_value` even when no script listens.
 const ENGINE_OBSERVED_KEYS: &[&str] = &[
