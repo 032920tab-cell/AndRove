@@ -252,6 +252,25 @@ fn remote_terrain_edits_do_not_queue_unaffected_routes() -> mlua::Result<()> {
 }
 
 #[test]
+fn landing_cache_checks_the_support_band_below_the_feet() -> mlua::Result<()> {
+    let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
+    lua.load("t=workspace.Terrain").exec()?;
+    let mut monitor = Monitor::default();
+    monitor.sample(&ctx.borrow());
+    monitor.clear_air = Some(Bounds { low: [-1., 12.5, -1.], high: [1., 20., 1.] });
+    lua.load("t:FillBlock(CFrame.new(2,6,2),Vector3.one*4,Enum.Material.Rock)").exec()?;
+    monitor.sample(&ctx.borrow());
+    assert!(monitor.clear_air.is_some(), "distant floor reset landing cache");
+    lua.load(r#"
+        t:FillBlock(CFrame.new(202,10,2),Vector3.one*4,Enum.Material.Rock)
+        t:FillBlock(CFrame.new(2,10,2),Vector3.one*4,Enum.Material.Rock)
+    "#).exec()?;
+    monitor.sample(&ctx.borrow());
+    assert!(monitor.clear_air.is_none(), "missed floor half a stud below feet");
+    Ok(())
+}
+
+#[test]
 fn path_monitor_ignores_rig_motion_but_tracks_links_and_reparenting() -> mlua::Result<()> {
     let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
     lua.load(r#"
@@ -643,7 +662,17 @@ impl Monitor {
                 self.other_terrain_edits = Vec::new();
             }
             self.last_terrain_edit = if dirty { None } else { edits };
-            self.clear_air = None;
+            // The cache describes foot positions. A new floor just below
+            // those positions can support the agent without entering it.
+            if let Some(mut probe) = self.clear_air {
+                for axis in [0, 2] {
+                    probe.low[axis] -= 1e-4;
+                    probe.high[axis] += 1e-4;
+                }
+                probe.low[1] -= MAX_STEP_UP + 1e-4;
+                probe.high[1] += 0.08 + 1e-4;
+                if !self.terrain_misses(probe) { self.clear_air = None; }
+            }
             self.revision = self.revision.wrapping_add(1).max(1);
         }
         self.header = Some(header);

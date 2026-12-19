@@ -2770,6 +2770,32 @@ mod tests {
     }
 
     #[test]
+    fn navigation_fall_ignores_remote_edits_but_detects_new_terrain_underfoot() {
+        let (lua, _, _) = crate::rust_host::pathfinding_tests::setup();
+        pathfinding::LANDING_PROBES.with(|count| count.set(0));
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local t = workspace.Terrain
+            t:FillBlock(CFrame.new(0,-2,0),Vector3.new(80,4,40),Enum.Material.Grass)
+            local f = nav:CreatePathFollower({AgentCanJump=false})
+            f:SetDestination(Vector3.new(30,0,0))
+            f:Update(Vector3.zero)
+            for i=1,12 do
+                for _,x in {-768,768} do
+                    t:FillBlock(CFrame.new(x,14,i*8),Vector3.one*4,Enum.Material.Rock)
+                end
+                f:Update(Vector3.new(0,18-i/4,0))
+                assert(f.Status.Name=="TraversingPath",f.Status.Name)
+            end
+            t:FillBlock(CFrame.new(768,14,200),Vector3.one*4,Enum.Material.Rock)
+            t:FillBlock(CFrame.new(0,10,0),Vector3.new(80,4,40),Enum.Material.Rock)
+            f:Update(Vector3.new(0,12,0))
+            assert(f.Status.Name=="Failed",f.Status.Name)
+        "#).exec().unwrap();
+        assert_eq!(pathfinding::LANDING_PROBES.with(|count| count.get()),1);
+    }
+
+    #[test]
     fn navigation_rechecks_stacked_storeys_after_falling_and_returning() {
         let (lua, _) = setup();
         lua.load(r#"
