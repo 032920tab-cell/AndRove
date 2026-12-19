@@ -98,27 +98,30 @@ impl Cuts {
         self.record_box(pos, pos.map(|x| x.saturating_add(1)));
     }
 
-    fn fit_budget(&mut self, bounds: Option<[[i32; 3]; 2]>) {
+    fn fit_budget(&mut self, edges: [Vec<i32>; 3]) -> bool {
         let mut count = self.source_shape.iter().product::<usize>();
-        for axis in 0..3 {
+        let mut exact = true;
+        for (axis, mut boundaries) in edges.into_iter().enumerate() {
             let pitch = self.pitch[axis] * self.split[axis] as f64;
-            let mut split = self.split[axis];
-            if let Some(edges) = bounds {
-                split = (1..=split).find(|&n| {
-                    let unit = pitch / n as f64;
-                    edges.iter().all(|p| {
-                        let index = (f64::from(p[axis]) * CELL_SIZE - self.origin[axis]) / unit;
-                        index <= 0. || index >= (self.source_shape[axis] * n) as f64
-                            || aligned_index(index).fract() == 0.
-                    })
-                }).unwrap_or(split);
-            }
-            if count > 1_000_000 / split { split = 1; }
+            boundaries.sort_unstable();
+            boundaries.dedup();
+            let split = (1..=self.split[axis].min(1_000_000 / count)).find(|&n| {
+                let unit = pitch / n as f64;
+                boundaries.iter().all(|&edge| {
+                    let index = (f64::from(edge) * CELL_SIZE - self.origin[axis]) / unit;
+                    index <= 0. || index >= (self.source_shape[axis] * n) as f64
+                        || aligned_index(index).fract() == 0.
+                })
+            }).unwrap_or_else(|| {
+                exact = false;
+                if count <= 1_000_000 / self.split[axis] { self.split[axis] } else { 1 }
+            });
             self.pitch[axis] = pitch / split as f64;
             self.shape[axis] = self.source_shape[axis] * split;
             self.split[axis] = split;
             count *= split;
         }
+        exact
     }
 
     fn ranges(&self, min: [i32; 3], max: [i32; 3]) -> [std::ops::Range<usize>; 3] {
@@ -129,7 +132,10 @@ impl Cuts {
     }
 
     fn record_box(&mut self, min: [i32; 3], max: [i32; 3]) {
-        let [xs, ys, zs] = self.ranges(min, max);
+        self.record_ranges(self.ranges(min, max));
+    }
+
+    fn record_ranges(&mut self, [xs, ys, zs]: [std::ops::Range<usize>; 3]) {
         if xs.is_empty() || ys.is_empty() || zs.is_empty() {
             return;
         }
@@ -162,11 +168,40 @@ impl Cuts {
                 (i64::from(max[i]) - i64::from(min[i]) + 1) as u64));
             if volume == cells.len() as u64 {
                 let end = max.map(|x| x.saturating_add(1));
-                self.fit_budget(Some([min, end]));
+                self.fit_budget(std::array::from_fn(|i| vec![min[i], end[i]]));
                 self.record_box(min, end);
             } else {
-                self.fit_budget(None);
-                for cell in cells { self.record(cell); }
+                // Only exposed faces require subdivision. Adjacent edits
+                // can share a coarse cell, even on an irregular brush.
+                let edges = std::array::from_fn(|axis| {
+                    let mut edges = Vec::new();
+                    for &cell in &cells {
+                        for step in [-1, 1] {
+                            let mut neighbor = cell;
+                            neighbor[axis] = cell[axis].saturating_add(step);
+                            if cells.binary_search(&neighbor).is_err() {
+                                edges.push(cell[axis].max(neighbor[axis]));
+                            }
+                        }
+                    }
+                    edges
+                });
+                let exact = self.fit_budget(edges);
+                for cell in cells {
+                    let end = cell.map(|x| x.saturating_add(1));
+                    if exact {
+                        // Assign each refined cell to the edit containing
+                        // its lower corner, once even across internal faces.
+                        let mut ranges = self.ranges(cell, end);
+                        for i in 0..3 {
+                            let edge = (f64::from(end[i]) * CELL_SIZE - self.origin[i]) / self.pitch[i];
+                            ranges[i].end = (aligned_index(edge).ceil() as usize).min(self.shape[i]);
+                        }
+                        self.record_ranges(ranges);
+                    } else {
+                        self.record_box(cell, end);
+                    }
+                }
             }
         }
         self.update(ctx, id, MATERIAL_AIR);
@@ -196,7 +231,9 @@ impl Cuts {
             let Some(source) = Snapshot::read(&w, id) else {
                 return;
             };
-            if self.pending.take().is_some() { self.fit_budget(Some([min, max])); }
+            if self.pending.take().is_some() {
+                self.fit_budget(std::array::from_fn(|i| vec![min[i], max[i]]));
+            }
             let [xs, ys, zs] = self.ranges(min, max);
             if xs.is_empty() || ys.is_empty() || zs.is_empty() {
                 return;

@@ -1869,6 +1869,28 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn dense_terrain_cut_across_gaps_keeps_unedited_material() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[800,800,4],
+            "dimensions":[1,1,26],"occupancy":(0..26).map(|i| i != 1).collect::<Vec<_>>(),
+            "material":896
+        }}
+    })]);
+    lua.load(r#"
+        local t,v=workspace.Terrain,Vector3.new
+        local function hit(y,z)
+            return workspace:Raycast(v(-4,y,z),v(8,0,0))
+        end
+        assert(hit(6,2) and not hit(6,6) and hit(6,10))
+        t:FillBlock(CFrame.new(400,6,6),v(800,4,12),Enum.Material.Air)
+        assert(not hit(6,2) and not hit(6,10),"both strips must clear")
+        assert(hit(2,2) and hit(10,10) and hit(6,14),"neighbor lost")
+    "#).exec()
+}
+
+#[test]
 fn dense_terrain_refines_only_the_axes_crossed_by_edit_boundaries() -> mlua::Result<()> {
     for replace in [false, true] {
         let (lua, world) = spatial_test_world(vec![json!({
