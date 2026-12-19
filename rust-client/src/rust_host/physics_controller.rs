@@ -182,6 +182,7 @@ pub(super) struct Drive {
     pub(super) root: String,
     arc: Option<(V, V)>,
     sensor: Option<Probe>,
+    manual_support: Option<String>,
     mode: Mode,
     up: V,
     facing: V,
@@ -297,6 +298,7 @@ impl Drive {
         let mut facing = normalize3(read_vec3_prop(ctx, id, "FacingDirection").unwrap_or_default());
         let climbing = world::is_a(ctx, &active, "ClimbController");
         let mut automatic = None;
+        let mut manual_support = None;
         let speed = read_number(ctx, id, "BaseMoveSpeed").unwrap_or(16.).max(0.)
             * prop("MoveSpeedFactor", 1.);
         let mut input = bounded(read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(), 1.);
@@ -367,8 +369,9 @@ impl Drive {
                 material: -1,
                 coefficient: 0.,
             };
-            let contact = read_ref(ctx, &sensor, "SensedPart").and_then(|floor| {
-                if floor == root || joint_graph::world_root(ctx, &floor).as_ref() != Some(&scene) {
+            let sensed = read_ref(ctx, &sensor, "SensedPart");
+            let contact = sensed.as_deref().and_then(|floor| {
+                if floor == root || joint_graph::world_root(ctx, floor).as_ref() != Some(&scene) {
                     return None;
                 }
                 let (point, _) =
@@ -382,11 +385,11 @@ impl Drive {
                 } else if dot3(normal, up) <= 1e-6 {
                     return None;
                 } else {
-                    traction.sample(ctx, &floor, read_enum_val(ctx, &sensor, "SensedMaterial").unwrap_or(-1));
+                    traction.sample(ctx, floor, read_enum_val(ctx, &sensor, "SensedMaterial").unwrap_or(-1));
                 }
-                let (base, spin) = floor_motion(ctx, &floor, point);
-                let transport = if spin != [0.; 3] && read_bool(ctx, &floor, "Anchored") == Some(false) {
-                    read_vec3_prop(ctx, &floor, "AssemblyLinearVelocity").unwrap_or_default()
+                let (base, spin) = floor_motion(ctx, floor, point);
+                let transport = if spin != [0.; 3] && read_bool(ctx, floor, "Anchored") == Some(false) {
+                    read_vec3_prop(ctx, floor, "AssemblyLinearVelocity").unwrap_or_default()
                 } else {
                     [0.; 3]
                 };
@@ -408,6 +411,9 @@ impl Drive {
             }
             if automatic.is_none() && contact.is_none() {
                 return Ok(None);
+            }
+            if automatic.is_none() {
+                manual_support = sensed;
             }
             if climbing {
                 Mode::Climb {
@@ -440,6 +446,7 @@ impl Drive {
             root,
             arc: None,
             sensor: automatic.map(|(id, mount)| Probe { id, mount, filter: None }),
+            manual_support,
             mode,
             up,
             input,
@@ -465,6 +472,20 @@ impl Drive {
                 prop("BalanceMaxTorque", 10000.)
             },
         }))
+    }
+
+    // Keep the script's hit frame fixed, but evaluate the velocity field
+    // at that point using the current assembly pose, without a sensor scan.
+    pub(super) fn manual_body(&self, lookup: &MemberLookup<'_>) -> Option<usize> {
+        lookup.get(self.manual_support.as_deref()?).map(|&(index, _)| index)
+    }
+
+    pub(super) fn refresh_manual(&mut self, floor: &SimulatedAssembly) {
+        if let Mode::Ground { contact: Some(c), .. } | Mode::Climb { contact: Some(c), .. } = &mut self.mode {
+            c.transport = floor.lin_vel;
+            c.spin = floor.ang_vel;
+            c.base = add3(floor.lin_vel, cross3(floor.ang_vel, sub3(c.point, floor.center())));
+        }
     }
 
     // During a long explicit step the world still holds the starting
@@ -622,7 +643,7 @@ impl Drive {
                 let change = bounded(sub3(target, b.lin_vel), cap);
                 b.lin_vel = add3(b.lin_vel, change);
                 let rate = len3(spin);
-                if self.sensor.is_some() && rate * h > 1e-8 {
+                if rate * h > 1e-8 {
                     let axis = scale3(spin, rate.recip());
                     // Sideways climbing changes the speed around the ladder.
                     // Curve the achieved velocity, excluding straight transport
@@ -661,8 +682,7 @@ impl Drive {
                 };
                 let alignment = dot3(normal, up);
                 let rate = dot3(spin, up);
-                let rotating = alignment >= 1. - 1e-9 && self.sensor.is_some()
-                    && rate.abs() * h > 1e-8;
+                let rotating = alignment >= 1. - 1e-9 && rate.abs() * h > 1e-8;
                 // An offset foot or a corner ray locates the support, but
                 // the drive controls the root's orbit, not the ray's radius.
                 let base = if rotating {
@@ -1840,6 +1860,68 @@ mod checks {
                 assert(math.abs(body.AssemblyLinearVelocity.X-5.6)<.01,tostring(body.AssemblyLinearVelocity))
             end
         "#)
+    }
+
+    #[test]
+    fn manual_floor_tracks_translating_rotation_without_moving_hit_frame() {
+        run(r#"
+            workspace.Gravity=0
+            local floor=Instance.new("Part",workspace)
+            floor.Size=v(30,1,30)
+            floor.Position=v(0,10,0)
+            floor.AssemblyLinearVelocity=v(5,0,-2)
+            floor.AssemblyAngularVelocity=v(0,3,0)
+            p.Position=v(6,13.5,0)
+            p.AssemblyLinearVelocity=v(5,0,-20)
+            s.UpdateType=Enum.SensorUpdateType.Manual
+            s.SensedPart=floor
+            s.HitFrame=CFrame.new(0,10.5,0)
+            s.HitNormal=Vector3.yAxis
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            workspace:StepPhysics(.5)
+            local arm=v(6*math.cos(1.5),3.5,-6*math.sin(1.5))
+            local exit=v(5,0,-2)+v(0,3,0):Cross(arm)
+            assert((p.Position-floor.Position-arm).Magnitude<.002,tostring(p.Position))
+            assert((p.AssemblyLinearVelocity-exit).Magnitude<.002,tostring(p.AssemblyLinearVelocity))
+            assert(s.HitFrame.Position==v(0,10.5,0))
+        "#)
+    }
+
+    #[test]
+    fn manual_sensors_preserve_samples_while_following_rotation() {
+        for climb in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                local floor=workspace.Baseplate
+                local controller=g
+                m.MovingDirection=Vector3.zero
+                s.UpdateType=Enum.SensorUpdateType.Manual
+                s.HitFrame=CFrame.new(1,0,0)
+                s.HitNormal=Vector3.yAxis
+                if {climb} then
+                    controller=Instance.new("ClimbController",m)
+                    controller.MoveMaxForce=100000
+                    m.ClimbSensor=s
+                    s.SensorMode=Enum.SensorMode.Ladder
+                    s.HitNormal=Vector3.zAxis
+                end
+                g.StandForce=100000
+                s.SensedPart=floor
+                m.ActiveController=controller
+                for _, rate in {{-2,2}} do
+                    p.Position=v(6,3,0)
+                    floor.AssemblyAngularVelocity=v(0,rate,0)
+                    p.AssemblyLinearVelocity=v(0,0,-6*rate)
+                    workspace:StepPhysics(.25)
+                    local arm=v(6*math.cos(rate*.25),3,-6*math.sin(rate*.25))
+                    local exit=v(0,rate,0):Cross(arm)
+                    assert((p.Position-arm).Magnitude<.001,tostring(p.Position))
+                    assert((p.AssemblyLinearVelocity-exit).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+                    assert(s.HitFrame.Position==v(1,0,0) and s.SensedPart==floor)
+                end
+            "#))
+        }
     }
 
     #[test]
