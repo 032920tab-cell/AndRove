@@ -661,6 +661,26 @@ fn revision_translation_does_not_accept_a_stale_actor_write_chain() {
 }
 
 #[test]
+fn actor_destroy_checks_new_descendants_but_allows_unrelated_additions() {
+    for (parent, conflict) in [("workspace.Mover.A", true), ("workspace", false)] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        worker.load("workspace.Mover:Destroy()").exec().unwrap();
+        lua.load(format!("Instance.new('Folder', {parent}).Name='NewChild'")).exec().unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, usize::from(!conflict));
+        assert_eq!(report.conflicts.len(), usize::from(conflict));
+        for vm in [&lua, &worker] {
+            if conflict {
+                vm.load("assert(workspace.Mover.A.NewChild and workspace.Mover.B)").exec().unwrap();
+            } else {
+                vm.load("assert(workspace.NewChild and not workspace:FindFirstChild('Mover'))").exec().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn actor_created_then_destroyed_instances_replay_their_tagged_lifetime() {
     let (root_lua,root,actor_lua,actor)=setup_worlds();
     root.borrow_mut().effects.clear(); actor.borrow_mut().effects.clear();

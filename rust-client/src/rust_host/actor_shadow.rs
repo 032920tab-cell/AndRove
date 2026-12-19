@@ -124,6 +124,13 @@ fn depends_on_rejected(row: &Json, rejected: &HashMap<String, HashSet<u64>>) -> 
 }
 
 fn remember_rejected(row: &Json, rejected: &mut HashMap<String, HashSet<u64>>) {
+    // Destroy has no result revision. Still restore every tombstone from
+    // root, including when a rejected dependency skipped the whole row.
+    if row["kind"] == "destroy" {
+        for id in row["ids"].as_array().into_iter().flatten().filter_map(Json::as_str) {
+            rejected.entry(id.to_owned()).or_default();
+        }
+    }
     for write in std::iter::once(row).chain(row["writes"].as_array().into_iter().flatten()) {
         if let (Some(id), Some(n)) = (write["id"].as_str(), write["_result_local_revision"].as_u64()) {
             rejected.entry(id.to_owned()).or_default().insert(n);
@@ -270,6 +277,13 @@ fn destroy(lua: &Lua, root_world: &WorldRef, actor_id: &str, row: &Json) -> Resu
     let selected_set = selected.iter().collect::<std::collections::HashSet<_>>();
     let roots = {
         let world = root_world.borrow();
+        // Destroy walks the live subtree. New children need not change their
+        // parent's revision, so validate every edge before deleting any root.
+        for id in &selected {
+            if world.live_children(id).iter().any(|child| !selected_set.contains(child)) {
+                return Err(error(format!("stale Actor destroy mutation for {id}: children changed")));
+            }
+        }
         selected
             .iter()
             .filter(|id| {
