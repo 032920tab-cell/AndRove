@@ -355,6 +355,28 @@ fn constrained_values_deliver_each_received_number_in_order() {
             return i.Value,d.Value,z.Value,table.concat(ints,","),table.concat(doubles,","),count
         "#}));
         assert_eq!(result["values"], json!([9.0,0.75,2.0,"5,8,9","0.5,0.75",3.0]), "shared={shared}: {result}");
+        // A public field wins a tie, but must not shadow subsequent wire
+        // updates. Changed carries each intermediate number, including zero.
+        let delta = json!({"version":1,"delta":true,"sequence":16,"actions":[
+            {"kind":"set","sequence":9,"id":"i","fields":{"value":0}},
+            {"kind":"set","sequence":10,"id":"d","fields":{"Value":0.125}},
+            {"kind":"set","sequence":11,"id":"i","fields":{"Value":0}},
+            {"kind":"set","sequence":12,"id":"d","fields":{"value":0.125}},
+            {"kind":"set","sequence":13,"id":"i","fields":{"value":6}},
+            {"kind":"set","sequence":14,"id":"d","fields":{"value":0.625}},
+            {"kind":"set","sequence":15,"id":"i","fields":{"value":6}},
+            {"kind":"set","sequence":16,"id":"d","fields":{"value":0.625}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"],true,"{}",update["error"]);
+        let result = command(&mut session,json!({"op":"execute","source":r#"
+            return i.Value,d.Value,i:Clone().Value,d:Clone().Value,
+                table.concat(ints,","),table.concat(doubles,","),count
+        "#}));
+        assert_eq!(result["values"],json!([6.,0.625,6.,0.625,"5,8,9,0,6","0.5,0.75,0.125,0.625",5.]),
+            "shared={shared}: {}",result["error"]);
     }
 }
 

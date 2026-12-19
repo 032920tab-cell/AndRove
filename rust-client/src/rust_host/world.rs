@@ -5648,12 +5648,11 @@ type FieldAliases = (&'static str, &'static [&'static str]);
 
 fn received_field_aliases(class: &str) -> impl Iterator<Item = &'static FieldAliases> + use<> {
     let movers = if class.starts_with("Body") { super::world_aliases::MOVER_FIELDS } else { &[] };
-    RECEIVED_FIELD_ALIASES.iter().chain(movers).chain(rove_client_core::world::effect_aliases(class))
+    RECEIVED_FIELD_ALIASES.iter().chain(movers).chain(rove_client_core::world::ordered_numeric_aliases(class))
 }
 
 // First spelling wins equal revisions, as in ReadOnlyNode::latest_key.
 const RECEIVED_FIELD_ALIASES: &[FieldAliases] = &[
-    ("BallSocketConstraint", &["MaxFrictionTorque", "MaxFrictionTorqueXml"]),
     ("Instance", &["Archivable", "archivable"]),
     ("WeldConstraint", &["Part0Internal", "Part0"]),
     ("WeldConstraint", &["Part1Internal", "Part1"]),
@@ -6910,15 +6909,14 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
 
 pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> {
     match key {
-        "MaxFrictionTorque" if class == "BallSocketConstraint" => Some("MaxFrictionTorqueXml"),
         "Archivable" => Some("archivable"),
         "Color" if class_is_a(class, "BasePart") => Some("Color3uint8"),
         "Part0" | "Part1" if class == "WeldConstraint" => super::world_aliases::wire_key(class, key),
         "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
         "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
         "Shape" if class_is_a(class, "Part") => Some("shape"),
-        "Heat" | "Size" | "Opacity" | "RiseVelocity" | "RollOffMinDistance" | "RollOffMaxDistance" =>
-            super::world_aliases::effect_wire(class, key),
+        "Value" | "MaxFrictionTorque" | "Heat" | "Size" | "Opacity" | "RiseVelocity"
+        | "RollOffMinDistance" | "RollOffMaxDistance" => super::world_aliases::ordered_numeric_wire(class, key),
         _ => super::world_aliases::mover_wire(class, key),
     }
 }
@@ -9486,11 +9484,10 @@ fn clone_selected(
             "BodyAngularVelocity" => &["AngularVelocity", "MaxTorque"],
             "BodyPosition" => &["Position", "MaxForce"],
             "BodyVelocity" => &["Velocity", "MaxForce"],
-            "BallSocketConstraint" => &["MaxFrictionTorque"],
             _ => &["CollisionGroup", "Shape", "MaterialVariant", "Color"],
         };
-        let effects = rove_client_core::world::effect_aliases(&original.class_name);
-        for key in keys.iter().copied().chain(effects.iter().map(|(_,pair)| pair[0])) {
+        let numeric = rove_client_core::world::ordered_numeric_aliases(&original.class_name);
+        for key in keys.iter().copied().chain(numeric.iter().map(|(_,pair)| pair[0])) {
             if latest_wire_alias(key, &original.class_name)
                 .is_some_and(|wire| newer_wire(&original, key, wire))
             {
