@@ -80,6 +80,10 @@ pub(crate) fn property_in_world(ctx: &world::World, id: &str, key: &str) -> mlua
     let Some(projected) = ctx.nodes.projected(id) else {
         return world::get_property_from_world(ctx, id, key);
     };
+    if class == "WeldConstraint" && matches!(key, "Part0" | "Part1") {
+        // Select by revision before decoding: a newer null disconnects.
+        return world::get_property_from_world(ctx, id, key);
+    }
     if let Some(value) = projected.property(key).map_err(mlua::Error::RuntimeError)? {
         return Ok(value);
     }

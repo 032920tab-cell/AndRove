@@ -735,6 +735,11 @@ impl World {
                 if key == "Parent" {
                     Some(json!(self.nodes.parent(id).flatten()))
                 } else {
+                    let key = match key {
+                        "Part0Internal" => "Part0",
+                        "Part1Internal" => "Part1",
+                        _ => key,
+                    };
                     super::joint_graph::property_in_world(self, id, key).ok()
                 }
             })
@@ -3538,7 +3543,7 @@ const NAME_BYTE_BASE: u32 = 0x10_FF00;
 fn joint_topology_property(key: &str) -> bool {
     matches!(
         key,
-        "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Attachment0"
+        "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Attachment0"
             | "Attachment1" | "Mode" | "RelativeTo" | "IsKinematic"
     )
 }
@@ -5641,6 +5646,8 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
 
 // First spelling wins equal revisions, as in ReadOnlyNode::latest_key.
 const PART_FIELD_ALIASES: &[(&str, &[&str])] = &[
+    ("WeldConstraint", &["Part0Internal", "Part0"]),
+    ("WeldConstraint", &["Part1Internal", "Part1"]),
     ("Part", &["Shape", "shape"]),
     ("BasePart", &["MaterialVariant", "MaterialVariantSerialized"]),
     ("BasePart", &["CollisionGroup", "CollisionGroupReplicate", "CollisionGroupId"]),
@@ -5685,15 +5692,24 @@ pub(super) fn newer_group_wire(node: &Node) -> bool {
     newer_wire(node, "CollisionGroup", "CollisionGroupReplicate")
 }
 
+fn projected_wire_wins(p: &ProjectedNode, public: &str, wire: &str) -> bool {
+    if matches!(wire, "Part0Internal" | "Part1Internal") {
+        p.has_property(wire) && p.raw().latest_key(wire, public) == wire
+    } else {
+        p.raw().latest_key(public, wire) == wire
+    }
+}
+
 pub(super) fn newer_wire(node: &Node, public: &str, wire: &str) -> bool {
     if node.local_overrides.contains_key(public) { return false; }
     if let Some(p) = &node.projected {
-        return crate::physics_properties::latest_key(p.raw(),public,wire)
-            == wire;
+        return projected_wire_wins(p, public, wire);
     }
     node.properties.contains_key(wire) &&
         (!node.properties.contains_key(public) ||
-            node.revisions.get(wire) > node.revisions.get(public))
+            node.revisions.get(wire) > node.revisions.get(public) ||
+            (matches!(wire, "Part0Internal" | "Part1Internal")
+                && node.revisions.get(wire) == node.revisions.get(public)))
 }
 
 fn read_entry_property(
@@ -5713,8 +5729,7 @@ fn read_entry_property(
             newer_wire(node, key, wire)
         } else {
             !entry_local_data(entry).is_some_and(|d| d.local_overrides.contains_key(key))
-                && entry.projected().is_some_and(|p|
-                    crate::physics_properties::latest_key(p.raw(),key,wire) == wire)
+                && entry.projected().is_some_and(|p| projected_wire_wins(p,key,wire))
         };
         if use_wire {
             let raw = read_entry_property(world,id,wire,entry)?;
@@ -6885,6 +6900,7 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
 
 pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> {
     match key {
+        "Part0" | "Part1" if class == "WeldConstraint" => super::world_aliases::wire_key(class, key),
         "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
         "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
         "Shape" if class_is_a(class, "Part") => Some("shape"),
@@ -9408,6 +9424,17 @@ pub fn clone_instance_tree(
         };
         properties.extend(original.local_overrides.snapshots());
         let keys: &[&str] = match original.class_name.as_ref() {
+            "WeldConstraint" => {
+                // Clones lose revision ordering. Store only the effective
+                // endpoint, including a queued reference or explicit nil.
+                for (key, wire) in [("Part0","Part0Internal"),("Part1","Part1Internal")] {
+                    if let Ok(value) = get_property(ctx, source_id, key) {
+                        properties.remove(wire);
+                        properties.insert(key.into(),value);
+                    }
+                }
+                &[]
+            },
             "BodyForce" => &["Force"],
             "BodyThrust" => &["Force", "Location"],
             "BodyGyro" => &["CFrame", "MaxTorque"],

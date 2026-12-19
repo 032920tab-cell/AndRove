@@ -47,7 +47,8 @@ struct Cause {
 pub(crate) fn history_joint(class: &str) -> bool {
     joint_graph::rigid_class(class)
 }
-const JOINT_FIELDS: &[&str] = &["Part0", "Part1", "Attachment0", "Attachment1", "IsKinematic", "Enabled"];
+const JOINT_FIELDS: &[&str] = &["Part0", "Part1", "Part0Internal", "Part1Internal",
+    "Attachment0", "Attachment1", "IsKinematic", "Enabled"];
 fn is_assembly_create_class(class: &str) -> bool {
     history_joint(class)
         || matches!(

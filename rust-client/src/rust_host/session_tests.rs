@@ -688,6 +688,80 @@ fn received_mesh_and_part_fields_track_geometry_and_public_signals() {
 }
 
 #[test]
+fn streamed_weld_endpoints_retarget_detach_and_reconnect() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
+    let part = |id: &str, mass: i32| json!({"id":id,"class_name":"Part","name":id,"parent":"ws",
+        "received_creation_complete":true,"properties":{"Anchored":false,"Massless":false,"Mass":mass}});
+    for shared in [false,true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            part("a",1),part("b",2),part("c",4),
+            {"id":"j","class_name":"WeldConstraint","name":"Joint","parent":"ws",
+             "received_creation_complete":true,"properties":{"Enabled":true,"Part0":{"$ref":"a"},"Part1":{"$ref":"b"}}}
+        ]})).unwrap();
+        let mut session = Session::new();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}),shared.then_some(&view)).unwrap();
+        let result = command(&mut session,json!({"op":"execute","source":r#"
+            j=workspace.Joint
+            changes=0
+            for _,key in {"Part0","Part1"} do
+                j:GetPropertyChangedSignal(key):Connect(function() changes+=1 end)
+            end
+            function state()
+                local copy = j:Clone()
+                assert(copy.Part0 == j.Part0 and copy.Part1 == j.Part1, "stale cloned endpoint")
+                copy:Destroy()
+                return j.Part0 and j.Part0.Name or "-", j.Part1 and j.Part1.Name or "-",
+                    workspace.a.AssemblyMass,workspace.b.AssemblyMass,workspace.c.AssemblyMass,changes
+            end
+            return state()
+        "#}));
+        assert_eq!(result["values"],json!(["a","b",3.,3.,4.,0.]),"{}",result["error"]);
+        for (sequence,fields,expected) in [
+            (2,json!({"Part1Internal":{"$ref":"c"}}),json!(["a","c",5.,2.,5.,1.])),
+            (3,json!({"Part0Internal":null}),json!(["-","c",1.,2.,4.,2.])),
+            (4,json!({"Part0":{"$ref":"b"}}),json!(["b","c",1.,6.,6.,3.])),
+            (5,json!({"Part1":{"$ref":"a"}}),json!(["b","a",3.,3.,4.,4.])),
+            (6,json!({"Part1Internal":{"$ref":"a"}}),json!(["b","a",3.,3.,4.,4.])),
+            (7,json!({"Part0":{"$ref":"a"},"Part0Internal":null}),json!(["-","a",1.,2.,4.,5.])),
+        ] {
+            let delta = json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"j","fields":fields}]});
+            store.apply_delta(&delta).unwrap();
+            let next = SharedWorldView::projected(store.view(), context.clone());
+            let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"],true,"{}",update["error"]);
+            let result = command(&mut session,json!({"op":"execute","source":"return state()"}));
+            assert_eq!(result["values"],expected,"shared={shared} seq={sequence}: {}",result["error"]);
+        }
+        session.with_host_world(|_,ctx| {
+            ctx.borrow_mut().tolerate_unknown_sets = true;
+            Ok(())
+        }).unwrap().unwrap();
+        let create = json!({"sequence":10,"kind":"create","node":{"id":"late","class_name":"WeldConstraint",
+            "name":"Late","parent":"ws","properties":{"Enabled":true},"received_creation_complete":true}});
+        let delta = json!({"version":1,"delta":true,"sequence":10,"actions":[
+            {"sequence":8,"kind":"set","id":"late","fields":{"Part0":{"$ref":"c"},"Part1Internal":null}},
+            {"sequence":9,"kind":"set","id":"late","fields":{"Part0Internal":{"$ref":"a"},"Part1":{"$ref":"b"}}},
+            create]});
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":[create]})).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"],true,"{}",update["error"]);
+        let result = command(&mut session,json!({"op":"execute","source":"j=workspace.Late; return state()"}));
+        assert_eq!(result["values"],json!(["a","b",3.,3.,4.,5.]),"shared={shared}: {}",result["error"]);
+    }
+}
+
+#[test]
 fn serialized_material_variant_drives_density_and_mass_updates() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

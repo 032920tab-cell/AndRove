@@ -206,7 +206,10 @@ impl<'a> Alias<'a> {
         let explicit = fields.get(public).copied();
         let incoming = fields.get(wire).copied();
         if received {
-            if let Some(value) = explicit {
+            if incoming.is_some() && matches!(wire, "Part0Internal" | "Part1Internal") {
+                // Weld endpoints prefer the internal value on revision ties.
+                self.base = None;
+            } else if let Some(value) = explicit {
                 self.base = Some(Cow::Borrowed(value));
             } else if incoming.is_some() && world::latest_wire_alias(public, class) == Some(wire) {
                 // These aliases prefer the latest receipt. An explicit
