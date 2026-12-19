@@ -522,32 +522,44 @@ impl Drive {
     // Keep the sample in the sensed member's coordinates, not the assembly
     // root's: the latter can change when a weld joins or splits the platform.
     pub(super) fn manual_frame(
-        &self, scene: &str, lookup: &MemberLookup<'_>, bodies: &[SimulatedAssembly],
+        &mut self, ctx: &world::WorldRef, scene: &str, lookup: &MemberLookup<'_>, bodies: &[SimulatedAssembly],
         samples: &mut HashMap<String, ManualSample>,
     ) -> Option<(usize, usize, ManualFrame)> {
         let (sensor, support) = self.manual_support.as_ref()?;
-        let &(index, member) = lookup.get(support.as_str())?;
+        let moving = lookup.get(support.as_str()).copied();
         let c = match self.mode {
             Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact?,
             _ => return None,
         };
-        if let Some(old) = samples.get(sensor) {
-            if old.support == *support && old.scene == scene
-                && old.point == c.point && old.normal == c.normal
-            {
-                return Some((index, member, old.local));
-            }
-        }
-        let (pos, rot) = Self::frame(&bodies[index], member);
-        let inverse = transpose_mat(&rot);
-        let local = ManualFrame {
-            point: mul_mat_vec(&inverse, sub3(c.point, pos)),
-            normal: mul_mat_vec(&inverse, c.normal),
+        let (pos, rot) = match moving {
+            Some((index, member)) => Self::frame(&bodies[index], member),
+            None => read_part_frame(ctx, support)?,
         };
-        samples.insert(sensor.clone(), ManualSample {
-            support: support.clone(), scene: scene.to_owned(), point: c.point, normal: c.normal, local,
-        });
-        Some((index, member, local))
+        let local = if let Some(old) = samples.get(sensor).filter(|old|
+            old.support == *support && old.scene == scene && old.point == c.point && old.normal == c.normal
+        ) {
+            old.local
+        } else {
+            let inverse = transpose_mat(&rot);
+            let local = ManualFrame {
+                point: mul_mat_vec(&inverse, sub3(c.point, pos)),
+                normal: mul_mat_vec(&inverse, c.normal),
+            };
+            samples.insert(sensor.clone(), ManualSample {
+                support: support.clone(), scene: scene.to_owned(), point: c.point, normal: c.normal, local,
+            });
+            local
+        };
+        if let Some((index, member)) = moving {
+            return Some((index, member, local));
+        }
+        // Anchors and bodies excluded from this solve keep a fixed pose
+        // throughout the step, but scripts can move them between steps.
+        let point = add3(pos, mul_mat_vec(&rot, local.point));
+        let normal = normalize3(mul_mat_vec(&rot, local.normal));
+        let base = add3(c.base, cross3(c.spin, sub3(point, c.point)));
+        self.apply_manual_contact(Contact { point, normal, base, ..c });
+        None
     }
 
     pub(super) fn refresh_manual(&mut self, floor: &SimulatedAssembly, member: usize, frame: &ManualFrame) {
@@ -558,6 +570,11 @@ impl Drive {
             point, normal, transport: floor.lin_vel, spin: floor.ang_vel,
             base: add3(floor.lin_vel, cross3(floor.ang_vel, sub3(point, floor.center()))),
         };
+        self.apply_manual_contact(sample);
+    }
+
+    fn apply_manual_contact(&mut self, sample: Contact) {
+        let normal = sample.normal;
         match &mut self.mode {
             Mode::Ground { contact, .. } => {
                 *contact = (dot3(normal, self.up) > 1e-6).then_some(sample);
@@ -1984,6 +2001,38 @@ mod checks {
                 assert(not controller.Active,"rejoined support")
                 joint:Destroy()
                 assert(controller.Active,"destroyed weld")
+            "#))
+        }
+    }
+
+    #[test]
+    fn anchored_manual_floor_carries_contact_across_pose_and_anchor_changes() {
+        for anchored in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                local floor=Instance.new("Part",workspace)
+                floor.Size=v(12,1,12)
+                floor.Position=v(0,10,0)
+                floor.Anchored={anchored}
+                p.Position=v(0,13.5,0)
+                s.UpdateType=Enum.SensorUpdateType.Manual
+                s.SensedPart=floor
+                s.HitFrame=CFrame.new(0,10.5,0)
+                s.HitNormal=Vector3.yAxis
+                m.MovingDirection=Vector3.zero
+                m.ActiveController=g
+                workspace:StepPhysics(.01)
+                floor.Anchored=true
+                floor.CFrame=CFrame.new(0,10,0)*CFrame.Angles(math.pi,0,0)
+                m.MovingDirection=Vector3.xAxis
+                assert(not g.Active,"flipped floor still active")
+                workspace:StepPhysics(.05)
+                assert(p.AssemblyLinearVelocity.Magnitude<.001,"inactive floor drove rider")
+                floor.CFrame=CFrame.new(0,11,0)
+                assert(g.Active,"upright support not restored")
+                workspace:StepPhysics(.1)
+                assert(p.Position.Y>14.45 and p.Position.X>.4,tostring(p.Position))
+                assert(s.HitFrame.Position==v(0,10.5,0))
             "#))
         }
     }

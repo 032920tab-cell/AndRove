@@ -5658,9 +5658,9 @@ fn run_simulation(
             samples.retain(|id, sample| w.nodes.is_live(id) && w.nodes.is_live(&sample.support));
             trim_samples(samples);
         }
-        bound_controllers.iter().enumerate()
+        bound_controllers.iter_mut().enumerate()
         .filter_map(|(slot, (index, _, drive))| {
-            let (floor, member, frame) = drive.manual_frame(world_root_id, &member_lookup, &assemblies, samples)?;
+            let (floor, member, frame) = drive.manual_frame(ctx, world_root_id, &member_lookup, &assemblies, samples)?;
             if floor == *index { return None; }
             Some((slot, floor, member, frame))
         }).collect()
