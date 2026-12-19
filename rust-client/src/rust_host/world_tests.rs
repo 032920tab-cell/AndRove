@@ -2711,6 +2711,29 @@ fn transaction_state(world: &WorldRef) -> Json {
 }
 
 #[test]
+fn streamed_omitted_names_match_constructor_lookups() -> mlua::Result<()> {
+    let ctx = fixture();
+    let lua = Lua::new();
+    super::world::install(&lua, &ctx)?;
+    super::world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":7,"actions":[
+            {"kind":"create","sequence":4,"node":{"id":"blur","class_name":"BlurEffect","parent":"p"}},
+            {"kind":"create","sequence":5,"node":{"id":"event","class_name":"BindableEvent","parent":"p"}},
+            {"kind":"create","sequence":6,"node":{"id":"value","class_name":"StringValue","parent":"p"}},
+            {"kind":"create","sequence":7,"node":{"id":"explicit","class_name":"BlurEffect","name":"BlurEffect","parent":"p"}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local parent = workspace.Part
+        for name, class in pairs({Blur="BlurEffect", Event="BindableEvent", Value="StringValue"}) do
+            local item = parent:FindFirstChild(name)
+            assert(item and item.ClassName == class and item.Name == name, name)
+        end
+        assert(parent.BlurEffect ~= parent.Blur)
+    "#).exec()
+}
+
+#[test]
 fn early_parent_notifies_waiters_and_hierarchy_together() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
     for (same_batch, normalized) in [(false, false), (true, false), (false, true), (true, true)] {

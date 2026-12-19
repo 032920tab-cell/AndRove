@@ -199,6 +199,8 @@ mod tests {
         let original: Value = serde_json::from_str(source).unwrap();
         for (name, expected) in original["classes"].as_object().unwrap() {
             assert_eq!(catalog.get(name), Some(expected), "{name}");
+            let default = expected["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(name);
+            assert_eq!(rove_client_core::default_names::default_name(name), default, "{name}");
         }
         assert!(catalog.get("NotARealClass").is_none());
         std::thread::scope(|scope| {

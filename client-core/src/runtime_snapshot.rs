@@ -554,7 +554,7 @@ impl<'a> NodeBuilder<'a> {
                 Some(_) => return Err("world node name must be a string when present".into()),
                 None => {
                     let derived = match properties.and_then(|fields| fields.get("Name")) {
-                        None => class_name.to_owned(),
+                        None => crate::default_names::default_name(class_name).to_owned(),
                         Some(Value::String(name)) => name.clone(),
                         Some(Value::Object(encoded))
                             if encoded.len() == 1 && encoded.contains_key("$bytes_hex") =>
@@ -664,10 +664,10 @@ impl<'a> NodeBuilder<'a> {
             }
             ReadOnlyField::Missing => {
                 let derived = if prop_count == 0 {
-                    Cow::Borrowed(class_name)
+                    Cow::Borrowed(crate::default_names::default_name(class_name))
                 } else {
                     match ro_node.property("Name") {
-                        None => Cow::Borrowed(class_name),
+                        None => Cow::Borrowed(crate::default_names::default_name(class_name)),
                         Some(Value::String(name)) => Cow::Owned(name),
                         Some(Value::Object(encoded))
                             if encoded.len() == 1 && encoded.contains_key("$bytes_hex") =>
@@ -2378,6 +2378,28 @@ mod tests {
         let streamed = build_runtime_snapshot_from_view(&schema, &store.view(), &RuntimeSnapshotMetadata::default(), false, |_| Ok(())).unwrap();
         assert_eq!(streamed["nodes"].as_array().unwrap().len(), 20_501);
         assert_eq!(streamed["services"]["Workspace"], "w");
+    }
+
+    #[test]
+    fn startup_names_match_streamed_constructor_defaults_and_explicit_overrides() {
+        let raw = json!({"version":1,"sequence":1,"nodes":[
+            {"id":"a","class_name":"BlurEffect"},
+            {"id":"b","class_name":"BindableEvent","properties":{}},
+            {"id":"c","class_name":"StringValue","properties":{"Value":"test"}},
+            {"id":"d","class_name":"StringValue","properties":{"Name":"StringValue"}},
+            {"id":"e","class_name":"BlurEffect","name":"Custom","properties":{"Name":"Other"}},
+            {"id":"f","class_name":"BindableEvent","properties":{"Name":{"$bytes_hex":"50696e67"}}}
+        ]});
+        let schema = fixture_schema();
+        let meta = RuntimeSnapshotMetadata::default();
+        let store = crate::world::WorldStore::from_snapshot(&raw).unwrap();
+        let eager = build_runtime_snapshot(&schema, &raw, &meta).unwrap();
+        let streamed = build_runtime_snapshot_from_view(&schema, &store.view(), &meta, true, |_| Ok(())).unwrap();
+        for output in [eager, streamed] {
+            let names = output["nodes"].as_array().unwrap().iter()
+                .map(|node| node["name"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(names, ["Blur", "Event", "Value", "StringValue", "Custom", "Ping"]);
+        }
     }
 
     #[test]

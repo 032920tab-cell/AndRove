@@ -118,7 +118,9 @@ fn is_basepart_class(class: &str, cache: &mut HashMap<String, bool>) -> bool {
 fn initial(ctx: &WorldRef, id: &str, key: &str, created: Option<&Json>) -> Option<Json> {
     if let Some(node) = created {
         return match key {
-            "Name" => node.get("name").or_else(|| node.get("class_name")).cloned(),
+            "Name" => node.get("name").cloned().or_else(|| {
+                node["class_name"].as_str().map(|class| Json::from(world::default_instance_name(class)))
+            }),
             _ => node["properties"].get(key).cloned(),
         };
     }

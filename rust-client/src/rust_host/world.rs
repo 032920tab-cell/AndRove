@@ -2175,7 +2175,7 @@ impl World {
                         queued_name.or(received_name)
                     } else {
                         received_name.or(queued_name)
-                    }.unwrap_or(class_str);
+                    }.unwrap_or_else(|| default_instance_name(class_str));
                     let parent_str = record.get("parent")
                         .or_else(|| early_parent.as_ref().map(|(_, value)| value.as_ref()))
                         .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
@@ -8250,11 +8250,8 @@ fn constructor_class(class: &str) -> Option<&'static Json> {
 /// must get it too (Work at a Pizza Place / Grow a Garden read
 /// `Lighting.Blur`, which Rove had named "BlurEffect").
 pub(crate) fn default_instance_name(class: &str) -> &str {
-    constructor_catalog::class(class)
-        .and_then(|description| description.get("name"))
-        .and_then(Json::as_str)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(class)
+    // Name lookups alone should not decode a class's full property catalog.
+    rove_client_core::default_names::default_name(class)
 }
 
 fn local_player_constructor() -> &'static Json {
