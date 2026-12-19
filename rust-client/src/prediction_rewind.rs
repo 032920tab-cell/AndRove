@@ -269,6 +269,40 @@ enum PoolFrame {
 }
 
 impl PoolFrame {
+    fn compact(index: &PoolIndex) -> Self {
+        // Bound both the work per eviction and the retained history size.
+        // Only merge complete coincident faces: never bridge a dry channel
+        // or turn a stepped shoreline into a solid rectangular pool.
+        if !index.pools.is_empty() || index.len() > 256 {
+            return Self::Expired;
+        }
+        let mut boxes = index.aabbs();
+        for axis in 0..3 {
+            if boxes.len() <= 1 || index.len() <= 8 { break; }
+            let u = (axis + 1) % 3;
+            let v = (axis + 2) % 3;
+            boxes.sort_unstable_by(|a,b| {
+                a.minimum[u].total_cmp(&b.minimum[u])
+                    .then_with(|| a.maximum[u].total_cmp(&b.maximum[u]))
+                    .then_with(|| a.minimum[v].total_cmp(&b.minimum[v]))
+                    .then_with(|| a.maximum[v].total_cmp(&b.maximum[v]))
+                    .then_with(|| a.minimum[axis].total_cmp(&b.minimum[axis]))
+            });
+            boxes.dedup_by(|next, prior| {
+                if prior.maximum[axis] == next.minimum[axis]
+                    && [u,v].into_iter().all(|i| prior.minimum[i] == next.minimum[i]
+                        && prior.maximum[i] == next.maximum[i])
+                {
+                    prior.maximum[axis] = next.maximum[axis];
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        if boxes.len() <= 8 { Self::Tanks(boxes.into_boxed_slice()) } else { Self::Expired }
+    }
+
     fn restore(&self) -> Option<Option<PoolIndex>> {
         match self {
             Self::Dry => Some(None),
@@ -1284,11 +1318,7 @@ impl Rewind {
                 if let Some(i) = self.pools.len().checked_sub(9) {
                     let frame = &mut self.pools[i].1;
                     if let PoolFrame::Index(index) = frame {
-                        *frame = if index.pools.is_empty() && index.len() <= 8 {
-                            PoolFrame::Tanks(index.aabbs().into_boxed_slice())
-                        } else {
-                            PoolFrame::Expired
-                        };
+                        *frame = PoolFrame::compact(index);
                     }
                 }
             }
@@ -1598,6 +1628,37 @@ mod tests {
         assert_eq!(rewind.replayed_steps,16);
         assert_eq!(sim.state.center[1],expected);
         assert_eq!(sim.motion.state,crate::humanoid_motion::SWIMMING);
+    }
+
+    #[test]
+    fn replay_preserves_tiled_pools_and_dry_channels() {
+        use crate::collision_world::CollisionWorld;
+        use rove_client_core::physics::Aabb;
+        use std::sync::Arc;
+        let mut sim = test_simulator([0.,10.,0.]);
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        for tick in 101..=110 {
+            let mut tiles = Vec::new();
+            for z in (0..4).rev() {
+                for y in 0..2 {
+                    for x in [-8., 2., -5., 5.] {
+                        let start = [x, 2.+8.*y as f64, -8.+4.*z as f64];
+                        tiles.push(Aabb::new(start, [x+3.,start[1]+8.,start[2]+4.]).unwrap());
+                    }
+                }
+            }
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Arc::new(CollisionWorld::from_aabbs(&tiles)));
+            sim.set_surfaces(Arc::new(scene));
+            rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
+        }
+        let frame = &rewind.pools.iter().find(|row| row.0 == 101).unwrap().1;
+        let pool = frame.restore().expect("lost tiled scene").unwrap();
+        assert_eq!(pool.len(), 2);
+        for (x, fraction) in [(-5.,1.), (0.,0.), (2.,0.5), (5.,1.)] {
+            assert_eq!(pool.water_fraction([x,10.,0.], [1.;3], &mut Vec::new()).0, fraction);
+        }
     }
 
     #[test]
