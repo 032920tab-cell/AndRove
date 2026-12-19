@@ -5559,6 +5559,44 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_cylinder_cap_balances_across_a_mesh_opening() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),
+            ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
+        for kind in [1,5] {
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"deck","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[24,2,8]},
+                    "PhysicalConfigData":{"$bytes_hex":platform_hex(kind)},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
+                    "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":false,"CanCollide":true,"Shape":2,"Size":{"$vector3":[2,12,12]},
+                    "NetworkOwnerV3":9,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]));
+        let view=store.view();
+        for x in [-3_f64,-1.,1.,3.] {
+            for height in [1.,2.] {
+                let mut owner=OwnedPartPoses::default();
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,height,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}})]);
+                owner.advance(&view,&parents,9,true,0.);
+                let step=owner.advance(&view,&parents,9,true,0.2);
+                assert_eq!(step.parts.len(),1,"{kind} {x} {height} {:?}",owner.simulation.skipped);
+                let p=&step.parts[0];
+                if x.abs()<2. {
+                    assert!((p.position[1]-1.).abs()<1e-5 && p.angular.iter().all(|v|v.abs()<1e-5),
+                        "{x} {height} {p:?}");
+                } else {
+                    assert!(x*p.angular[2]>0.1 && p.position[1]<0.99,"{x} {height} {p:?}");
+                }
+            }
+        }
+        }
+    }
+
+    #[test]
     fn owned_compound_mesh_balances_only_when_both_feet_reach_the_deck() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),
             ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);

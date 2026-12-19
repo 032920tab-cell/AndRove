@@ -1230,6 +1230,11 @@ fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
     for (tile,target,point) in tiles {
         let mut emit = |r| points.push([dot3(r,x),0.,dot3(r,z)]);
         match (source,target) {
+            (None,None) if part.shape==2 || tile.shape==2 => {
+                if let Some((face,_)) = round::member_contact(part,&tile,[0.;3]) {
+                    drum::boundary(part,&tile,face,[0.;3],|p| emit(sub3(p,center)));
+                }
+            }
             (None,None) => { poly::face_points(center,n,part,&tile,emit); }
             (Some(mesh),None) => {
                 let local = precise::relative_to(part,&tile);
@@ -1693,7 +1698,10 @@ pub(crate) fn owned_box_flight(
                     let normal = dot3(dv,n);
                     let shift = scale3(sub3(dv,scale3(n,normal)),-height/normal);
                     let supported = if cap {
-                        len3(shift)<=radius && hits.iter().any(|p| supports(p.0,add3(foot,shift),2e-6))
+                        let center = add3(foot,shift);
+                        len3(shift)<=radius && (hits.iter().any(|p| supports(p.0,center,2e-6))
+                            || spans_center(&pose,center,n,source,hits.iter().map(|p|
+                                (obstacle(p.0),hull(p.0),p.1.point))))
                     } else if side {
                         (lo-1e-7..=hi+1e-7).contains(&dot3(shift,axle))
                     } else { true };
@@ -1746,7 +1754,9 @@ pub(crate) fn owned_box_flight(
                 let shift = scale3(balanced,-height/normal);
                 let center = add3(foot,shift);
                 let supported = if cap {
-                    len3(shift)<=radius && supports(index,center,2e-6)
+                    len3(shift)<=radius && (supports(index,center,2e-6)
+                        || (hull(index).is_some() && spans_center(&pose,center,n,source,
+                            std::iter::once((fixed,hull(index),face.point)))))
                 } else {
                     dot3(sub3(center,face.point),axle).abs()<=0.5*face.length+1e-7
                 };
@@ -1838,7 +1848,9 @@ pub(crate) fn owned_box_flight(
         // The center of a flat contact can be stationary while one edge
         // closes. Resolve that edge rather than discarding its torque.
         let mut check = |r| if closing(r) < closing(arm) - 1e-9 { arm = r; };
-        if hull(index).is_none() && source.is_none() {
+        if let Some(mesh) = hull(index).filter(|_| source.is_none() && face.area>0.) {
+            box_contact::mesh_patch(&pose,mesh,face.point,n,Some(pivot),|p| check(sub3(p,pivot)));
+        } else if hull(index).is_none() && source.is_none() {
             if shape==2 || fixed.shape==2 {
                 drum::boundary(&pose,&fixed,face,spin,|p| check(sub3(p,pivot)));
             } else {
