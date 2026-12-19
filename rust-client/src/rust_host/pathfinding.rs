@@ -2128,6 +2128,35 @@ fn overlapping_floor_costs_charge_only_the_highest_rate_per_interval() {
 }
 
 #[test]
+fn floor_and_zone_prices_multiply_only_on_their_shared_interval() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(8,1,8),v(0,-.5,0)
+        local ice=Instance.new("Part",workspace)
+        ice.Anchored,ice.Size,ice.Position=true,v(1,1,4),v(-1,-.5,0)
+        ice.Material=Enum.Material.Ice
+        zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide,zone.Size=true,false,v(.5,2,4)
+        Instance.new("PathfindingModifier",zone).Label="Danger"
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    params.radius = 0.5;
+    params.costs.insert("Ice".into(), 3.);
+    params.costs.insert("Danger".into(), 5.);
+    // Four studs of travel, one stud each of ice and danger. Their
+    // overlap is zero, half a stud, then a full stud.
+    for (center, expected) in [(1.,2.5),(-0.5,3.5),(-1.,4.5)] {
+        lua.load(format!("zone.Position=Vector3.new({center},1,0)")).exec().unwrap();
+        let nav = NavWorld::build(&ctx,&params,Bounds { low: [-5.;3], high: [5.;3] }).unwrap();
+        for x in [-2.,2.] {
+            assert_eq!(nav.edge_price([x,0.,0.],[-x,0.,0.],1.,&params),expected);
+        }
+    }
+}
+
+#[test]
 fn stacked_walk_probes_only_evaluate_the_reachable_storey() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -3430,6 +3459,34 @@ impl NavWorld {
         })
     }
 
+    fn edge_price(&self, from: [f64;3], to: [f64;3], destination: f32, params: &AgentParameters) -> f32 {
+        if !self.expensive_zones { return self.walk_cost(from, to, destination); }
+        // Standing cost already includes the destination zone.
+        let base = f64::from(destination) / self.zone_price(to, params);
+        let mut samples = self.zone_samples(from, to, params);
+        let count = samples.len() as f64;
+        if !self.expensive_floors {
+            return (base * samples.sum::<f64>() / count) as f32;
+        }
+
+        // Integrate floor crossings once per constant-price run. Averaging
+        // the two prices separately charges unrelated surfaces together.
+        let mut price = samples.next().unwrap_or(1.);
+        let mut start = 0.;
+        let mut point = from;
+        let mut total = 0.;
+        for (i, next) in samples.enumerate() {
+            if next == price { continue; }
+            let end = (i + 1) as f64 / count;
+            let boundary = [0,1,2].map(|k| from[k] + end * (to[k]-from[k]));
+            total += (end-start) * price * f64::from(self.walk_cost(point, boundary, base as f32));
+            start = end;
+            point = boundary;
+            price = next;
+        }
+        (total + (1.-start) * price * f64::from(self.walk_cost(point, to, base as f32))) as f32
+    }
+
     fn walk_cost(&self, from: [f64;3], to: [f64;3], destination: f32) -> f32 {
         let base = f64::from(destination);
         let n = (to[0]-from[0]).hypot(to[2]-from[2]).ceil().max(1.) as usize;
@@ -4697,17 +4754,7 @@ fn run_compute(
             let step_dist = distance(p1, p2);
             let dest_cost = if (nav.expensive_floors || nav.expensive_zones) && action == ACTION_WALK as u8
                 && p1[1] - p2[1] <= STEP_CLIMB {
-                let mut rate = dest_cost;
-                let mut multiplier = 1.;
-                if nav.expensive_zones {
-                    // Standing cost already includes the destination zone.
-                    rate = (f64::from(rate)/nav.zone_price(p2, params)) as f32;
-                    let samples = nav.zone_samples(p1,p2,params);
-                    let count = samples.len();
-                    multiplier = samples.sum::<f64>() / count as f64;
-                }
-                if nav.expensive_floors { rate = nav.walk_cost(p1, p2, rate); }
-                (f64::from(rate)*multiplier) as f32
+                nav.edge_price(p1, p2, dest_cost, params)
             } else { dest_cost };
             let tentative_g = cur_g + step_dist * dest_cost + extra_penalty;
             if let Some(&existing_idx) = index_by_key.get(&nkey) {
