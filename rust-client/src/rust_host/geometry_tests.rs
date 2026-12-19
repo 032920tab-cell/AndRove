@@ -4840,6 +4840,32 @@ fn make_joints_matches_decoded_patches_not_empty_mesh_bounds() -> mlua::Result<(
 }
 
 #[test]
+fn compound_ray_can_reenter_after_an_air_gap() -> mlua::Result<()> {
+    let (lua,_world)=spatial_test_world(vec![json!({
+        "id":"1:55","class_name":"UnionOperation","name":"Platforms","parent":"ws",
+        "server_owned":true,"received_creation_complete":true,
+        "properties":{"Anchored":true,"Size":{"$vector3":[6,1,2]},
+            "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(0)}}
+    })]);
+    lua.load(r#"
+        local p=workspace.Platforms
+        for _,cf in {CFrame.identity,CFrame.new(7,10,-5)*CFrame.Angles(.1,.7,.4)} do
+            p.CFrame=cf
+            for _,sign in {-1,1} do
+                local d=cf.RightVector*sign
+                local origin=cf.Position-d*2
+                local hit=workspace:Raycast(origin,d*6)
+                assert(hit and hit.Instance==p,"lost second platform")
+                assert(math.abs(hit.Distance-3)<.001 and hit.Normal:Dot(d)<-.999,"wrong entry")
+                assert(not workspace:Raycast(origin,d*2.99),"short ray")
+                assert(not workspace:Raycast(origin,-d*6),"exit")
+            end
+        end
+    "#).exec()
+}
+
+#[test]
 fn a_union_answers_spatial_queries_with_its_replicated_hulls_or_its_box() -> mlua::Result<()> {
     // weird strict dad's house hitbox: a 69 x 25 x 59 union whose
     // PhysicalConfigData holds six hulls with the garage (x 17..35, z 9..29

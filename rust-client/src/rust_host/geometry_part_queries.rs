@@ -2333,15 +2333,22 @@ impl FixedGeometry {
             return Ok(None);
         };
         if first.distance > 0. { return Ok(Some(first.distance)); }
+        let (exit,_) = Self::hull_boundaries(&self.0,&point,motion,work)?;
+        Ok(segment_distance(exit,limit))
+    }
 
-        // A camera inside a hull sees its exit. Start each reverse sweep
+    // Cameras need the first exit; workspace rays need the next entry.
+    fn hull_boundaries(body: &Body, point: &Body, motion: Motion, work: &mut usize)
+        -> mlua::Result<(f64,Option<(f64,V3)>)> {
+        let Motion { center: origin, direction, length: limit, .. } = motion;
+        // Start each reverse sweep
         // beyond the hull, not at the target (which may still be inside).
         // Merge connected intervals so a compound's internal faces are
         // invisible, without crossing any gap to a separate piece.
         let mut spans = Vec::new();
         let mut exit = 0_f64;
-        for i in 0..self.0.piece_count() {
-            let piece = self.0.piece(i);
+        for i in 0..body.piece_count() {
+            let piece = body.piece(i);
             let Some(entry) = sweep_pair(point.piece(0),piece,motion,limit,work)? else { continue };
             let far = dot3(sub3(piece.support(direction),origin),direction).max(0.) + 1.;
             let end = add3(origin,scale3(direction,far));
@@ -2350,14 +2357,14 @@ impl FixedGeometry {
             let Some(hit) = sweep_pair(back.piece(0),piece,reverse,far,work)? else { continue };
             let stop = far-hit.distance;
             if entry.distance == 0. { exit = exit.max(stop); }
-            else { spans.push((entry.distance,stop)); }
+            else { spans.push((entry.distance,stop,entry.normal)); }
         }
         spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
-        for (start,stop) in spans {
-            if start > exit+CONTACT_EPS { break; }
+        for (start,stop,normal) in spans {
+            if start > exit+CONTACT_EPS { return Ok((exit,Some((start,normal)))); }
             exit = exit.max(stop);
         }
-        Ok(segment_distance(exit,limit))
+        Ok((exit,None))
     }
 
     pub(super) fn ray_fidelity(ctx: &WorldRef, id: &str) -> Option<i64> {
@@ -2381,7 +2388,10 @@ impl FixedGeometry {
         }
         let point = Body::primitive(CFrameValue::new(origin,IDENTITY_ROT),[0.;3],0);
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
-        Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))
+        let Some(first) = sweep_pieces(&point,&body,motion,limit,true,work)? else { return Ok(None) };
+        if first.distance > 0. { return Ok(Some((first.distance,first.normal))); }
+        if body.piece_count()==1 { return Ok(None); }
+        Ok(Self::hull_boundaries(&body,&point,motion,work)?.1)
     }
     pub(in crate::rust_host) fn contact_piece_count(&self) -> usize {
         self.0.piece_count()
