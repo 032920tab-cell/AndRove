@@ -1945,6 +1945,40 @@ fn recommendation_chunks_follow_the_selected_context_and_deduplicate() {
 }
 
 #[test]
+fn catalog_search_hydrates_partial_references_before_filtering() {
+    let mut data=snapshot();
+    data["client_api"]=json!({
+        "avatarCatalog":{"data":[
+            {"assetId":7,"price":0,"creatorName":null},
+            {"bundleId":7,"price":8},
+            {"Id":8,"Name":null},{"Id":9,"Price":4},
+            {"assetId":7,"bundleId":7,"name":"Ambiguous"},
+            {"Id":10,"displayName":"Inline","Price":3}
+        ],"nextPageCursor":"next"},
+        "avatarCatalogPages":{"next":{"data":[{"Id":7,"Name":"Duplicate"},{"Id":11,"assetType":8}]}},
+        "items":{
+            "7":{"id":7,"displayName":"Blue Hat","price":45,"assetType":8,"creatorName":"Old","owned":true},
+            "8":{"id":8,"name":"Masked"},
+            "9":{"id":99,"name":"Wrong"},
+            "11":{"id":11,"name":"Blue Cap","price":2}
+        },
+        "bundles":{"7":{"id":7,"name":"Blue Set","bundleType":1,"price":50}}
+    });
+    let mut vm=Runtime::new(data,32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local rows=a:SearchCatalogAsync({SortType=Enum.CatalogSortType.PriceLowToHigh}):GetCurrentPage()
+        assert(#rows==4,#rows)
+        assert(rows[1].Name=="Blue Hat" and rows[1].Price==0 and rows[1].ItemType=="Asset")
+        assert(rows[1].CreatorName==nil and rows[1].Owned==nil)
+        assert(rows[2].Name=="Blue Cap" and rows[2].AssetType=="Hat")
+        assert(rows[3].Name=="Inline" and rows[4].Name=="Blue Set" and rows[4].ItemType=="Bundle")
+        local hats=a:SearchCatalog({SearchKeyword="Blue",MaxPrice=2,AssetTypes={Enum.AvatarAssetType.Hat}})
+        assert(#hats:GetCurrentPage()==2)
+    "#);
+}
+
+#[test]
 fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let rows: Vec<_> = (1..=10).map(|id| json!({"Id":id,"Name":"Hat","Price":id})).collect();

@@ -40,6 +40,12 @@ fn field_name(key: &str) -> String {
 // Translate the catalog's lowerCamelCase dictionaries. Do not interpret
 // arbitrary response fields as engine values or object references.
 fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
+    convert_into(lua, v, depth, None)
+}
+
+// Apply inline search fields to a freshly converted detail table. Explicit
+// null clears a detail value, including across different key spellings.
+fn convert_into(lua: &Lua, v: &Json, depth: u8, base: Option<mlua::Table>) -> Result<Value> {
     if depth > 16 {
         return Err(err("Catalog response too deeply nested"));
     }
@@ -52,9 +58,17 @@ fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
             Ok(Value::Table(t))
         }
         Json::Object(map) => {
-            let t = lua.create_table_with_capacity(0, map.len())?;
+            let overlay = base.is_some();
+            let t = match base {
+                Some(table) => table,
+                None => lua.create_table_with_capacity(0, map.len())?,
+            };
             for (key, value) in map {
                 let field = field_name(key);
+                if overlay && value.is_null() {
+                    t.raw_set(field, Value::Nil)?;
+                    continue;
+                }
                 if value.is_null()
                     || matches!(
                         field.as_str(),
@@ -182,14 +196,22 @@ fn append_rows(
     };
     for source in rows {
         let explicit = kind_of(source);
-        let kind = fixed.or(explicit).unwrap_or("Asset");
+        let search = fixed.is_none();
+        let asset_id = product_info::page_field(source, "AssetId", "assetId");
+        let bundle_id = product_info::page_field(source, "BundleId", "bundleId");
+        let kind = fixed.or(explicit).unwrap_or(if search && bundle_id.is_some() { "Bundle" } else { "Asset" });
+        if search && ((kind == "Asset" && bundle_id.is_some()) || (kind == "Bundle" && asset_id.is_some())) {
+            continue;
+        }
         if kind == "Invalid" || explicit.is_some_and(|v| v != kind) {
             continue;
         }
         let nested = source.get("Item").or_else(|| source.get("item"));
         let nested_id = nested.and_then(|v| v.get("AssetId").or_else(|| v.get("assetId")));
         let asset_rec = fixed == Some("Asset");
-        let id = source.as_i64().or_else(|| identity(source));
+        let id = source.as_i64().or_else(|| identity(source)).or_else(|| {
+            if search { asset_id.or(bundle_id)?.as_i64() } else { None }
+        });
         let id = if asset_rec {
             let asset = source.get("AssetId").or_else(|| source.get("assetId"));
             let id = id.or_else(|| asset.or(nested_id).and_then(Json::as_i64));
@@ -217,11 +239,12 @@ fn append_rows(
         {
             continue;
         }
-        let reference = source.is_number()
-            || source.as_object().is_some_and(|m| {
+        let inline_name = product_info::product_name(source);
+        let reference = source.is_number() || (search && inline_name.is_none())
+            || (!search && source.as_object().is_some_and(|m| {
                 m.keys()
                     .all(|k| matches!(k.as_str(), "id" | "Id" | "ItemType" | "itemType"))
-            });
+            }));
         let host;
         let mut row = source;
         if reference {
@@ -245,12 +268,19 @@ fn append_rows(
                 continue;
             }
         }
-        if fixed.is_none() && !row.get("Name").or_else(|| row.get("name")).is_some_and(Json::is_string) {
-            continue;
-        }
+        let name = if search {
+            let Some(name) = product_info::product_name(row).and_then(Json::as_str) else { continue };
+            Some(name)
+        } else { None };
         let Value::Table(item) = convert(lua, row, 1)? else {
             continue;
         };
+        if let Some(name) = name {
+            if reference && source.is_object() {
+                convert_into(lua, source, 1, Some(item.clone()))?;
+            }
+            item.raw_set("Name", name)?;
+        }
         item.raw_set("Id", id)?;
         item.raw_set("ItemType", kind)?;
         if asset_rec && nested.is_none() {
