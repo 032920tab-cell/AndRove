@@ -2025,12 +2025,13 @@ const LADDER_RAY_SPACING: f64 = 0.25;
 pub(crate) const LADDER_MAX_GAP: f64 = 2.0;
 pub(crate) const LADDER_MIN_GAP: f64 = 0.3;
 
-/// Launch heights tangent to the cylinder barrel. The signed distance
+/// Launch heights tangent to the barrel and at its climbable-normal limits.
+/// The signed distance
 /// between the ray and cylinder axis varies linearly with launch height.
 /// Near an end cap or the reach limit, fall back to the clipped box scan.
 pub(crate) fn cylinder_rung(
     origin: Vec3, dir: Vec3, reach: f64, center: Vec3, rot: [f64;9], half: Vec3,
-) -> Option<[f64;2]> {
+) -> Option<impl Iterator<Item=f64>> {
     let a = [rot[0],rot[3],rot[6]];
     let n = [dir[1]*a[2]-dir[2]*a[1], dir[2]*a[0]-dir[0]*a[2], dir[0]*a[1]-dir[1]*a[0]];
     if n[1].abs() < 1e-8 { return None; }
@@ -2047,7 +2048,31 @@ pub(crate) fn cylinder_rung(
             return None;
         }
     }
-    Some([center[1]+mid-span, center[1]+mid+span])
+    let y = center[1]+mid;
+    // In the barrel cross section u is the signed lateral offset in radii.
+    // The entering normal's vertical component is b*u - c*sqrt(1-u²).
+    // Split at ±0.5 so a grid cut through the axis cannot leave both
+    // midpoint samples on the ungrippable shoulders of a round rung.
+    let norm = norm2.sqrt();
+    let b = n[1]/norm;
+    let c = (dir[1]-cosine*a[1])/norm;
+    let amp2 = b*b+c*c;
+    let mut edges = [y-span,y+span,0.,0.];
+    let mut len = 2;
+    if amp2 > 0.25 {
+        let delta = (amp2-0.25).sqrt();
+        for v in [-0.5,0.5] {
+            for w in [-delta,delta] {
+                // Keep only the entering half of the circle.
+                if b*w-c*v > 0. && len < edges.len() {
+                    let u = (b*v+c*w)/amp2;
+                    edges[len] = y+span*b.signum()*u;
+                    len += 1;
+                }
+            }
+        }
+    }
+    Some(edges.into_iter().take(len))
 }
 
 /// Launch heights that enter a near-vertical box face. In part space the
@@ -2174,11 +2199,13 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
         let c = world.collider(id);
         let tilted = c.rotation[3].abs().max(c.rotation[5].abs()) > 1e-7;
         let mut add = |y| { insert_ladder_cut(&mut cuts, &mut n, y); };
-        if c.kind == crate::collision_world::ShapeKind::Cylinder && tilted {
-            let [lo,hi] = cylinder_rung(p,dir,reach,c.center,c.rotation,c.half)
-                .unwrap_or([c.minimum[1],c.maximum[1]]);
-            add(lo);
-            add(hi);
+        if c.kind == crate::collision_world::ShapeKind::Cylinder {
+            if let Some(edges) = cylinder_rung(p,dir,reach,c.center,c.rotation,c.half) {
+                edges.for_each(add);
+            } else {
+                add(c.minimum[1]);
+                add(c.maximum[1]);
+            }
         } else if tilted && c.kind == crate::collision_world::ShapeKind::Block {
             for y in rung_faces(p, dir, reach, c.center, c.rotation, c.half).flatten() {
                 add(y);
@@ -3381,6 +3408,16 @@ mod tests {
         let expected = Some([0., 0., 1.]);
         assert_eq!(ladder_ahead(&world, p, &r15(), dir, &mut scratch), expected);
         assert_eq!(truss_ahead(&world, p, &r15(), &input(dir), false, &mut scratch), expected);
+    }
+
+    #[test]
+    fn round_rungs_remain_climbable_across_vertical_motion() {
+        let rung = |y| Collider::new(ShapeKind::Cylinder,[0.,y,-1.25],I,[4.,0.125,0.125],false).unwrap();
+        let world = floor_world(vec![rung(1.),rung(2.)]);
+        for i in -8..=8 {
+            let pos = [0.,3.+i as f64/128.,0.];
+            assert!(ladder_ahead(&world,pos,&r15(),[0.,0.,-1.],&mut vec![]).is_some(),"offset {i}");
+        }
     }
 
     #[test]

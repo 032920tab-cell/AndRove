@@ -4153,14 +4153,14 @@ pub(crate) fn ladder_cuts(
             return Ok(true);
         }
         let mut cut = |y| crate::humanoid_motion::insert_ladder_cut(cuts, &mut n, y);
-        Ok(if dir[1] != 0. || rot[3].abs().max(rot[5].abs()) > 1e-7 {
-            if row.shape == 2 {
-                if let Some([lo,hi]) = crate::humanoid_motion::cylinder_rung(
-                    origin,dir,reach,pos,rot,scale3(row.size,0.5))
-                {
-                    return Ok(cut(lo) && cut(hi));
-                }
+        if row.shape == 2 {
+            if let Some(mut edges) = crate::humanoid_motion::cylinder_rung(
+                origin,dir,reach,pos,rot,scale3(row.size,0.5))
+            {
+                return Ok(edges.all(cut));
             }
+        }
+        Ok(if dir[1] != 0. || rot[3].abs().max(rot[5].abs()) > 1e-7 {
             crate::humanoid_motion::rung_faces(origin, dir, reach, pos, rot, scale3(row.size, 0.5))
                 .flatten().all(cut)
         } else {

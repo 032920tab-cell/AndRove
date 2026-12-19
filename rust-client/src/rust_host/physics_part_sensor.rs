@@ -762,6 +762,28 @@ mod checks {
     }
 
     #[test]
+    fn cylinder_ladder_does_not_depend_on_sample_grid_alignment() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local function rung(y)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Cylinder
+                p.Anchored,p.Size,p.Position=true,Vector3.new(4,.125,.125),Vector3.new(0,y,-2)
+                return p
+            end
+            local lo,hi=rung(21),rung(22)
+            local root=Instance.new("Part",workspace)
+            local s=Instance.new("ControllerPartSensor",root)
+            s.SensorMode=Enum.SensorMode.Ladder
+            s.SearchDistance,s.LadderSearchHeight,s.LadderSearchOffset=4,6,0
+            for i=-8,8 do
+                root.Position=Vector3.new(0,20+i/128,0)
+                assert(s.SensedPart==lo,"missed round rung at offset "..i)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn ladder_sensor_tracks_slanted_cylinder_rungs() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"
