@@ -1032,7 +1032,9 @@ impl World {
         let mut merged = root.nodes.clone();
         for actor_node in self.nodes.materialized_values() {
             let id = &actor_node.id;
-            if !root.nodes.contains_key(id) || actor_node.local_overrides.is_empty() {
+            if actor_node.local_overrides.is_empty()
+                || root.nodes.live_class_name(id) != Some(actor_node.class_name.as_str())
+            {
                 continue;
             }
             // Root's own record (shared, or an older copy of root's overrides)
@@ -1265,6 +1267,7 @@ impl World {
         let Some(actor_node) = actor_entry
             .peek_node()
             .filter(|node| !node.local_overrides.is_empty())
+            .filter(|node| root.nodes.live_class_name(id) == Some(node.class_name.as_str()))
         else {
             return false;
         };
@@ -3740,6 +3743,8 @@ pub fn sync_actor_fork_with_lua(
     // Instances this VM listens to: received changes to any other instance fire
     // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
+    let wiring = super::audio_wiring::before_actor_sync(lua, actor_world);
+    let mut replaced = Vec::new();
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
         &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
@@ -3771,6 +3776,17 @@ pub fn sync_actor_fork_with_lua(
         let mut actor = actor_world.borrow_mut();
         workspace_changed = actor.services.get("Workspace") != root.services.get("Workspace");
         sequence_changed = actor.sequence != root.sequence;
+        if sequence_changed {
+            for id in &listened {
+                if let (Some(old), Some(new)) =
+                    (actor.nodes.live_class_name(id), root.nodes.live_class_name(id))
+                {
+                    if old != new {
+                        replaced.push(id.clone());
+                    }
+                }
+            }
+        }
         if sequence_changed && actor.nodes.is_live(SNAPSHOT_ROOT)
             && (root.nodes.class_count(&["DataModel"]) > 1 || actor.nodes.class_count(&["DataModel"]) > 1)
             && world_globals::preferred_game(&actor) != world_globals::preferred_game(&root)
@@ -3824,6 +3840,9 @@ pub fn sync_actor_fork_with_lua(
             }
         }
         actor.sync_actor_fork(&root);
+    }
+    for id in replaced {
+        super::signals::detach_replaced(lua, actor_world, &id)?;
     }
     super::signals::reopen_created(lua, actor_world, journal.iter()
         .filter(|a| a["kind"] == "create")
@@ -3899,6 +3918,7 @@ pub fn sync_actor_fork_with_lua(
         }
     }
     service_moves.sort_unstable();
+    super::audio_wiring::publish(lua, actor_world, wiring)?;
     for (id, old, new) in service_moves {
         super::hierarchy_events::local_parent(lua, actor_world, &id, Some(old), Some(new))?;
     }

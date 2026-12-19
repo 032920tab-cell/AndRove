@@ -370,6 +370,11 @@ pub(super) fn before_destroy(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> Optio
         .any(|id| w.nodes.class_name(id).is_some_and(affects))
         .then(|| Snapshot(graph(lua, ctx)))
 }
+// An Actor can refresh directly from the root without an action journal.
+pub(super) fn before_actor_sync(lua: &Lua, ctx: &WorldRef) -> Option<Snapshot> {
+    watched(lua).then(|| Snapshot(graph(lua, ctx)))
+}
+
 pub(super) fn before_delta(
     lua: &Lua,
     ctx: &WorldRef,

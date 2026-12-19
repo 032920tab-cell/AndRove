@@ -1275,6 +1275,54 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn actor_audio_replacement_replays_wiring_once_with_or_without_journal() -> mlua::Result<()> {
+    for replay in [true, false] {
+        let root = fixture();
+        let apply = |seq, actions: Json| {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":actions});
+            root.borrow_mut().apply_delta(&delta, None).unwrap();
+        };
+        let sink = |seq, class| json!({"sequence":seq,"kind":"create","node":{
+            "id":"sink","name":"Sink","class_name":class,"parent":"ws"}});
+        apply(6, json!([
+            {"sequence":4,"kind":"create","node":{"id":"src","name":"Source","class_name":"AudioPlayer","parent":"ws"}},
+            sink(5,"AudioEmitter"),
+            {"sequence":6,"kind":"create","node":{"id":"link","name":"Link","class_name":"Wire","parent":"ws",
+                "properties":{"SourceInstance":{"$ref":"src"},"TargetInstance":{"$ref":"sink"}}}}
+        ]));
+        let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &queue)?;
+        super::install_bindings(&lua, &actor)?;
+        lua.load(r#"
+            assert(workspace.Link.Connected)
+            stale = workspace.Sink.WiringChanged:Connect(function() error("old sink") end)
+            workspace.Sink.Name = "ActorName"
+            events, toggles = "", 0
+            workspace.Source.WiringChanged:Connect(function(on)
+                events ..= if on then "+" else "-"
+            end)
+            workspace.Link:GetPropertyChangedSignal("Connected"):Connect(function()
+                toggles += 1
+            end)
+        "#).exec()?;
+        for (seq,class) in [(7,"Folder"),(8,"AudioEmitter")] {
+            let rows = [sink(seq,class)];
+            apply(seq, json!(rows));
+            super::world::sync_actor_fork_with_lua(&lua,&actor,&root,if replay { &rows } else { &[] })?;
+            super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&[])?;
+            let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+            assert!(step.errors.is_empty(),"{:?}",step.errors);
+            lua.load("assert(not stale.Connected, 'stale sink listener')").exec()?;
+            lua.load("assert(workspace.Sink and not workspace:FindFirstChild('ActorName'))").exec()?;
+        }
+        lua.load("assert(events=='-+' and toggles==2, events..':'..toggles)").exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn recreated_nodes_accept_native_listeners_after_committed_destruction() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
