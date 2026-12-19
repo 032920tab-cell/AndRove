@@ -31,7 +31,7 @@ pub(crate) struct Loads {
     pub primitive: Option<i64>,
     /// Empty for all-box geometry; missing trailing entries are blocks.
     pub shapes: Vec<u8>,
-    pub hulls: Vec<(usize,crate::rust_host::geometry::FixedGeometry)>,
+    pub hulls: Vec<(usize,std::sync::Arc<crate::rust_host::geometry::FixedGeometry>)>,
     pub moving_mesh: Option<std::sync::Arc<crate::rust_host::geometry::FixedGeometry>>,
     pub belts: Vec<Belt>,
     /// Friction and elasticity in the original sweep geometry order.

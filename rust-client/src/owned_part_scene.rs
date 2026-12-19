@@ -1280,6 +1280,7 @@ pub(crate) struct Scene {
     pub colliders: Vec<Item>,
     // Material codes parallel to contiguous terrain collider ranges.
     terrain_runs: Vec<(usize, Box<[i32]>)>,
+    terrain_meshes: HashMap<usize, Arc<crate::rust_host::geometry::FixedGeometry>>,
     mesh_pieces: HashMap<Arc<str>,OnceLock<Option<Vec<MeshPiece>>>>,
     moving_meshes: HashMap<Arc<str>,MovingMesh>,
     pub listeners: Vec<Item>,
@@ -1307,6 +1308,7 @@ impl TouchFilter {
 impl Scene {
     pub fn discard_colliders(&mut self) {
         self.terrain_runs = Vec::new();
+        self.terrain_meshes = HashMap::new();
         self.pool = None;
         self.colliders=Vec::new();
         self.mesh_pieces=HashMap::new();
@@ -1373,7 +1375,9 @@ impl Scene {
         if n.property_bool("CanCollide")==Some(false) { return None; }
         let data=n.property("CollisionGeometry")?;
         let root=node_workspace(view,n)?;
+        if self.colliders.len()>=65536 {self.overflow=true; return None;}
         if data["kind"]=="voxel_grid" {
+            if self.pool.is_some() {return None;}
             let mut water=Vec::new();
             let mut solids=Vec::new();
             let budget=65536-self.colliders.len();
@@ -1406,16 +1410,33 @@ impl Scene {
             return Some(());
         }
         let material=&data["material"];
-        if data["kind"]!="triangle_mesh"
-            || material.as_u64().or_else(||material["$enum"]["value"].as_u64())!=Some(2048) {
-            return None;
-        }
+        if data["kind"]!="triangle_mesh" {return None;}
+        let code=material.as_u64().or_else(||material["$enum"]["value"].as_u64())
+            .and_then(|v|i32::try_from(v).ok()).unwrap_or(256);
+        if code==1792 {return Some(());}
         let pose=if data["local_scaled"]==true {
             let (pos,rot)=crate::character_contacts::received_frame(view,n.id())?;
             Some((pos,rot,size_node(view,n)?))
         } else {None};
-        let shell=received_water_shell(&data,pose)?;
-        self.pool=Some((root, Arc::new(OwnedPool::Shell(PoolMesh::from_shell(&shell)?))));
+        let mut shell=received_water_shell(&data,pose)?;
+        if code==2048 {
+            if self.pool.is_some() {return None;}
+            self.pool=Some((root, Arc::new(OwnedPool::Shell(PoolMesh::from_shell(&shell)?))));
+            return Some(());
+        }
+        // Pad flat axes only for broad-phase culling. The narrow phase
+        // keeps the original triangles, including open edges and gaps.
+        let (lo,hi)=shell.translated_bounds([0.;3]);
+        let center=std::array::from_fn(|i|(lo[i]+hi[i])*0.5);
+        let half=std::array::from_fn(|i|((hi[i]-lo[i])*0.5).max(1e-5));
+        let bounds=OrientedBox::new(center,half,rove_client_core::physics::IDENTITY_ROTATION).ok()?;
+        shell.index_triangles(16*1024*1024);
+        let index=self.colliders.len();
+        let group=self.groups.get(&root).and_then(|table|table.id(n));
+        self.terrain_meshes.insert(index,Arc::new(shell));
+        self.terrain_runs.push((index,Box::new([code])));
+        self.colliders.push(Item {group,id:n.id().into(),workspace:root,bounds:Some(bounds),
+            supported:true,anchored:true,shape:None,hulls:None});
         Some(())
     }
 
@@ -1502,7 +1523,7 @@ impl Scene {
         }
         view.for_each_node(|n| {
             // Water is a force field, never a solid terrain extent.
-            if n.class_name()=="Terrain" && out.pool.is_none() && out.add_terrain(view,&n).is_some() {return;}
+            if n.class_name()=="Terrain" && out.add_terrain(view,&n).is_some() {return;}
             if !isa(n.class_name(), "BasePart", parents) {
                 return;
             }
@@ -1592,7 +1613,7 @@ impl Scene {
 
     pub fn sweep_geometry(&self, view: &WorldView, id: &str, root: &str, size: [f64;3],
         (low,high): ([f64;3],[f64;3]), peers: &[Arc<str>], piece_shapes:&mut Vec<(usize,u8)>,
-        hulls:&mut Vec<(usize,crate::rust_host::geometry::FixedGeometry)>,
+        hulls:&mut Vec<(usize,Arc<crate::rust_host::geometry::FixedGeometry>)>,
         materials:&mut Vec<(usize,i32)>) -> Result<Vec<OrientedSurface>, &'static str> {
         materials.clear();
         piece_shapes.clear();
@@ -1652,7 +1673,7 @@ impl Scene {
                         let points=piece.vertices.iter().map(|p|std::array::from_fn(|i|
                             b.center[i]+(0..3).map(|j|b.rotation[3*i+j]*b.half_size[j]*p[j]).sum::<f64>()
                         )).collect();
-                        hulls.push((output.len(),crate::rust_host::geometry::FixedGeometry::from_hulls(vec![points])));
+                        hulls.push((output.len(),Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(vec![points]))));
                     }
                     output.push(OrientedSurface{node_id:item.id.clone(),bounds});
                 }
@@ -1662,6 +1683,9 @@ impl Scene {
             if let Some((start,codes))=self.terrain_runs[..self.terrain_runs.partition_point(|(start,_)|*start<=index)].last() {
                 if let Some(&mat)=codes.get(index-*start) {
                     materials.push((output.len(),mat));
+                    if let Some(mesh)=self.terrain_meshes.get(&index) {
+                        hulls.push((output.len(),mesh.clone()));
+                    }
                 }
             }
             output.push(OrientedSurface {

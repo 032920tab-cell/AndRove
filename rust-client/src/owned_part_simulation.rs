@@ -1318,6 +1318,35 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_terrain_mesh_lands_on_faces_but_not_the_gap() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        for rise in [0.,4.] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":100.}},
+                {"id":"land","class_name":"Terrain","parent":"ws","properties":{"CanCollide":true,
+                    "CollisionGroupId":0,"CollisionGeometry":{"kind":"triangle_mesh","material":1536,
+                        "vertices":[[-8,-rise,-12],[8,rise,-12],[8,rise,-4],[-8,-rise,-4],
+                            [-8,0,4],[8,0,4],[8,0,12],[-8,0,12]],
+                        "triangles":[[0,2,1],[0,3,2],[4,6,5],[4,7,6]]}}},
+                {"id":"box","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8}}
+            ]));
+            let view=store.view();
+            let scene=Scene::build(&view,&parents);
+            let drop_at=|z| {
+                let mut loads=scene.loads(&view,"box",[2.;3]).unwrap();
+                let frame=PartFrame {id:1,position:[0.,2.,z],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[0.;3],angular:[0.;3]};
+                step_in_scene(&scene,&view,"box","ws",&frame,[2.;3],0.25,100.,&mut loads,&mut Vec::new(),false,0.).unwrap()
+            };
+            let (bank,hole,flat)=(drop_at(-8.),drop_at(0.),drop_at(8.));
+            assert!(hole.position[1]<0.,"{hole:?}");
+            assert!((flat.position[1]-1.).abs()<0.1,"{flat:?}");
+            assert!(bank.position[1]>0. && (rise==0. || bank.linear[0]<0.),"{bank:?}");
+        }
+    }
+
+    #[test]
     fn owned_dry_voxels_preserve_holes_and_surface_friction() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
         let store=created(json!([
