@@ -121,6 +121,9 @@ end
 function M.ResetTestRegistry(o)
     local s=registry(o)
     assert(not s.running,"Test run in progress")
+    -- Saved TestCase and execution context handles can outlive registration.
+    -- They need the case metadata, never the old callback or its captures.
+    for _,entry in s.tests do entry.fn=nil end
     s.suites,s.tests,s.ids,s.suiteCount={},{},{},0
     fire(o,"TestRegistryChanged")
 end
@@ -184,8 +187,11 @@ local function runOne(e)
     local outcome=if timed then status.TimedOut elseif failed then status.Fail elseif r.skip then status.Skipped else status.Pass
     local res={TestName=t.TestName,TestId=t.TestId,SuiteName=t.SuiteName,Duration=os.clock()-start,
         FailedChecks=r.failed,PassedChecks=r.passed,UncaughtError=uncaught,Status=outcome,SkipReason=r.skip or ""}
-    function res:GetTestTags() return t:GetTestTags() end
-    function res:GetFailures() return table.clone(r.failures) end
+    -- Tags and failures are finalized here. Keep only these arrays, not
+    -- the live case and execution state, reachable from a saved result.
+    local tags,failures=e.tags,r.failures
+    function res:GetTestTags() return table.clone(tags) end
+    function res:GetFailures() return table.clone(failures) end
     return result("TestResult",res)
 end
 function M.RunTestsAsync(o,filter)

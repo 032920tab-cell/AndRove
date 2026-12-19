@@ -1431,6 +1431,36 @@ fn registry_runs_real_callbacks_and_reports_checks() -> Result<()> {
 }
 
 #[test]
+fn test_runner_results_release_callbacks_after_registry_reset() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local ts = game:GetService("TestService")
+        local fixture = {payload=string.rep("x",65536)}
+        weakFixture = setmetatable({fixture},{__mode="v"})
+        savedCase = ts:RegisterTest("fixture",function(t,ctx)
+            savedContext = ctx
+            t:Check(#fixture.payload,65536)
+        end,{Tags={"snapshot"}})
+        savedRun = ts:RunTestsAsync()
+        assert(savedRun.Passed == 1)
+        ts:ResetTestRegistry()
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        assert(weakFixture[1] == nil,"result retained callback fixture")
+        assert(savedCase:GetTestTags()[1] == "snapshot")
+        assert(not pcall(function() savedContext:Skip("late") end))
+        assert(not pcall(function() savedCase:Check(1,1) end))
+        local result = savedRun:GetTests()[1]
+        local tags = result:GetTestTags()
+        tags[1] = "changed"
+        assert(result:GetTestTags()[1] == "snapshot")
+        assert(result.PassedChecks == 1 and result.TestName == "fixture")
+    "#).exec()
+}
+
+#[test]
 fn test_runner_allows_yielding_and_stops_waiters() -> Result<()> {
     let (lua, _world) = setup()?;
     let s = scheduler_for(&lua)?;
