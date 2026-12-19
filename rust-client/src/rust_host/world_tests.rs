@@ -5875,7 +5875,12 @@ fn projected_clone_remaps_queued_references_and_preserves_local_edits() -> mlua:
     super::install_bindings(&lua,&ctx)?;
     let parent = json!({"id":"folder","name":"Container","class_name":"Folder","parent":"ws"});
     let link = json!({"id":"link","name":"Link","class_name":"ObjectValue","parent":"folder"});
-    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":6,"nodes":[parent,link]})).unwrap();
+    let mut streamed = link.clone();
+    streamed["attributes_known"] = json!(true);
+    streamed["attributes"] = json!({"Score":7,"Offset":{"$vector3":[1,2,3]}});
+    streamed["collection_tags_known"] = json!(true);
+    streamed["collection_tags"] = json!(["Tracked"]);
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":6,"nodes":[parent,streamed]})).unwrap();
     let view = SharedWorldView::projected(store.view(),projection);
     ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
         {"sequence":4,"kind":"set","id":"link","fields":{"Value":{"$ref":"folder"}}},
@@ -5887,9 +5892,19 @@ fn projected_clone_remaps_queued_references_and_preserves_local_edits() -> mlua:
         assert(src.Link.Value == src)
         local first = src:Clone()
         assert(first.Link.Value == first, "queued reference not remapped")
+        assert(first.Link:GetAttribute("Score") == 7 and first.Link:HasTag("Tracked"))
+        assert(first.Link:GetAttribute("Offset") == Vector3.new(1,2,3))
+        src.Link:SetAttribute("Score", 9)
+        src.Link:SetAttribute("Offset", nil)
+        src.Link:RemoveTag("Tracked")
+        src.Link:AddTag("Updated")
         src.Link.Value = workspace.Part
         local second = src:Clone()
         assert(second.Link.Value == workspace.Part, "local override lost")
+        assert(second.Link:GetAttribute("Score") == 9 and second.Link:GetAttribute("Offset") == nil)
+        assert(second.Link:HasTag("Updated") and not second.Link:HasTag("Tracked"))
+        assert(first.Link:GetAttribute("Score") == 7 and first.Link:HasTag("Tracked"))
+        assert(not first.Link:HasTag("Updated"))
         assert(first.Link.Value == first, "earlier clone changed")
         src.Link.Value = nil
         assert(src:Clone().Link.Value == nil, "cleared reference restored")

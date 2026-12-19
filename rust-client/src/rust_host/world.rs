@@ -9303,13 +9303,9 @@ fn remap_clone_refs(
     if let Some(object) = value.as_object_mut() {
         if object.len() == 1 {
             for key in ["$ref", "$instance_handle"] {
-                if let Some(id) = object
-                    .get(key)
-                    .and_then(Json::as_str)
-                    .map(ToOwned::to_owned)
-                {
-                    if let Some(clone_id) = id_map.get(&id) {
-                        object.insert(key.into(), json!(clone_id));
+                if let Some(Json::String(id)) = object.get_mut(key) {
+                    if let Some(clone_id) = id_map.get(id.as_str()) {
+                        id.clone_from(clone_id);
                     }
                     return Ok(());
                 }
@@ -9515,9 +9511,14 @@ pub fn clone_instance_tree(
         for value in properties.values_mut() {
             remap_clone_refs(value, &id_map, 0)?;
         }
-        let attrs = serde_json::to_value(&original.attributes).map_err(mlua::Error::external)?;
-        let mut attributes = attrs;
-        remap_clone_refs(&mut attributes, &id_map, 0)?;
+        // The source wrapper is already a private copy. Move its compact
+        // metadata directly instead of serializing and rebuilding each map.
+        let (mut attributes, collection_tags) = original.data.as_mut()
+            .map(|data| (std::mem::take(&mut data.attributes), std::mem::take(&mut data.collection_tags)))
+            .unwrap_or_default();
+        for (_, value) in attributes.iter_mut() {
+            remap_clone_refs(value, &id_map, 1)?;
+        }
         let parent = if source_id == root_id {
             None
         } else {
@@ -9537,11 +9538,6 @@ pub fn clone_instance_tree(
             }}));
         }
         let clone_id = id_map[source_id].clone();
-        let collection_tags = original
-            .data
-            .as_mut()
-            .map(|data| std::mem::take(&mut data.collection_tags))
-            .unwrap_or_default();
         // A clone shares its class defaults again instead of keeping the full
         // map built above (identical contents), and reads the values it got
         // from its source from `layer`, or else shares them with the other
@@ -9572,7 +9568,7 @@ pub fn clone_instance_tree(
             data: crate::rust_host::world::NodeData {
                 properties,
                 local_overrides: Default::default(),
-                attributes: attributes.as_object().cloned().unwrap_or_default().into(),
+                attributes,
                 revisions: Default::default(),
                 local_revision: 0,
                 collection_tags,
