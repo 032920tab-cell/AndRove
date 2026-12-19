@@ -316,12 +316,19 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
             return register_graph(lua, ctx, &id, active);
         }
     }
+    let allow_curves = world::is_a(ctx, provider, "AnimationClipProvider");
     let id = world::instance_id(arg)
         .filter(|id| {
-            world::instance_belongs_to(arg, ctx) && world::is_a(ctx, id, "KeyframeSequence")
+            world::instance_belongs_to(arg, ctx) && (world::is_a(ctx, id, "KeyframeSequence")
+                || (allow_curves && world::is_a(ctx, id, "CurveAnimation")))
         })
-        .ok_or_else(|| err("animation registration expects a KeyframeSequence in this world"))?;
-    let clip = sequence(lua, ctx, &id)?;
+        .ok_or_else(|| err("invalid animation for this provider or world"))?;
+    let mut clip = sequence(lua, ctx, &id)?;
+    if world::is_a(ctx, &id, "CurveAnimation") {
+        let frames = crate::rust_host::curves::animation_frames(ctx, &id)?;
+        clip["length"] = frames.last().map(|frame| frame["time"].clone()).unwrap_or(json!(0.));
+        clip["keyframes"] = Json::Array(frames);
+    }
     let bytes = serde_json::to_vec(&clip).map_err(mlua::Error::external)?;
     let reference = format!(
         "{}://rove-{:x}",

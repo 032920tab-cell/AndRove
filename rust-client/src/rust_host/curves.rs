@@ -875,31 +875,38 @@ fn sample(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
             .map(Value::Number)
             .unwrap_or(Value::Nil),
         Data::Rotation(keys) => {
-            let end = keys.partition_point(|k| k.time <= time);
-            let rotation = if let Some(a) = keys.get(end.saturating_sub(1)) {
-                if let Some(b) = keys.get(end).filter(|_| end > 0) {
-                    let dt = b.time - a.time;
-                    let t = (time - a.time) / dt;
-                    let alpha = match a.interpolation {
-                        0 => 0.,
-                        1 => t,
-                        _ => hermite(0., 1., a.right.unwrap_or(0.), b.left.unwrap_or(0.), dt, t),
-                    };
-                    cframe::slerp(a.rotation, b.rotation, alpha)?
-                } else {
-                    a.rotation
-                }
-            } else {
-                [1., 0., 0., 0., 1., 0., 0., 0., 1.]
-            };
             Value::UserData(super::cframe::new_userdata(
                 lua,
-                CFrameValue::new([0.; 3], rotation).to_f32(),
+                CFrameValue::new([0.; 3], sample_rotation(keys, time)?).to_f32(),
             )?)
         }
         Data::Unknown => return Err(err("curve key data is unavailable in this snapshot")),
     }))
 }
+
+fn sample_rotation(keys: &[RotationKey], time: f64) -> mlua::Result<[f64; 9]> {
+    let end = keys.partition_point(|k| k.time <= time);
+    let rotation = if let Some(a) = keys.get(end.saturating_sub(1)) {
+        if let Some(b) = keys.get(end).filter(|_| end > 0) {
+            let dt = b.time - a.time;
+            let t = (time - a.time) / dt;
+            let alpha = match a.interpolation {
+                0 => 0.,
+                1 => t,
+                _ => hermite(0., 1., a.right.unwrap_or(0.), b.left.unwrap_or(0.), dt, t),
+            };
+            cframe::slerp(a.rotation, b.rotation, alpha)?
+        } else {
+            a.rotation
+        }
+    } else {
+        [1., 0., 0., 0., 1., 0., 0., 0., 1.]
+    };
+    Ok(rotation)
+}
+
+mod animation;
+pub(super) use animation::animation_frames;
 fn axis_child(ctx: &WorldRef, id: &str, axis: &str) -> Option<String> {
     world::children(ctx, id).into_iter().find(|child| {
         ctx.borrow()

@@ -1,0 +1,181 @@
+//! Snapshot authored channels into the same timeline used by curve assets.
+use super::*;
+
+#[derive(Default)]
+struct Joint {
+    position: [Option<Arc<Data>>; 3],
+    angles: [Option<Arc<Data>>; 3],
+    order: usize,
+    rotation: Option<Arc<Data>>,
+}
+
+fn values(axes: &[Option<Arc<Data>>; 3], t: f64) -> [f64; 3] {
+    std::array::from_fn(|i| match axes[i].as_deref() {
+        Some(Data::Float(keys)) => sample_float(keys, t).unwrap_or_default(),
+        _ => 0.,
+    })
+}
+
+pub(in crate::rust_host) fn animation_frames(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<Json>> {
+    let mut pending = vec![(id.to_owned(), Vec::<String>::new())];
+    let mut joints = Vec::new();
+    let mut numbers = Vec::new();
+    let mut markers = Vec::new();
+    let mut times = vec![0.];
+    let mut nodes = 0;
+    let mut read = |key: &str| -> mlua::Result<Arc<Data>> {
+        let data = data(ctx, key)?;
+        let len = data.len()?;
+        if times.len() + len > 65537 {
+            return Err(err("curve animation key limit exceeded"));
+        }
+        for i in 0..len {
+            let t = data.time(i);
+            if !(0. ..=86400.).contains(&t) {
+                return Err(err("invalid curve animation time"));
+            }
+            times.push(t);
+        }
+        Ok(data)
+    };
+    while let Some((folder, path)) = pending.pop() {
+        let mut joint = Joint::default();
+        let mut active = false;
+        for child in world::children(ctx, &folder) {
+            nodes += 1;
+            if nodes > 65536 || path.len() > 64 {
+                return Err(err("curve animation hierarchy limit exceeded"));
+            }
+            let name = ctx
+                .borrow()
+                .nodes
+                .get(&child)
+                .ok_or_else(|| err("missing curve"))?
+                .name
+                .clone();
+            if name.len() > 256 {
+                return Err(err("curve name too long"));
+            }
+            match class(ctx, &child)?.as_str() {
+                "Folder" => {
+                    let mut next = path.clone();
+                    next.push(name);
+                    pending.push((child, next));
+                }
+                "MarkerCurve" => {
+                    let data = read(&child)?;
+                    if let Data::Marker(keys) = data.as_ref() {
+                        for key in keys {
+                            markers.push((key.time as f64, json!({"name":name,"value":key.value})));
+                        }
+                    }
+                }
+                "FloatCurve" if path.ends_with(&["Head".into(), "FaceControls".into()]) => {
+                    let data = read(&child)?;
+                    if data.len()? > 0 {
+                        let mut channel = path.clone();
+                        channel.push(name);
+                        numbers.push((channel, data));
+                    }
+                }
+                "RotationCurve" if name == "Rotation" && !path.is_empty() => {
+                    let data = read(&child)?;
+                    if data.len()? > 0 {
+                        joint.rotation = Some(data);
+                        active = true;
+                    }
+                }
+                kind if !path.is_empty()
+                    && matches!(
+                        (kind, name.as_str()),
+                        ("Vector3Curve", "Position") | ("EulerRotationCurve", "Rotation")
+                    ) =>
+                {
+                    let axes = if kind == "Vector3Curve" {
+                        &mut joint.position
+                    } else {
+                        let order = world::get_property(ctx, &child, "RotationOrder")?;
+                        joint.order = order["$enum"]["value"]
+                            .as_u64()
+                            .filter(|n| *n < 6)
+                            .ok_or_else(|| err("invalid rotation order"))?
+                            as usize;
+                        &mut joint.angles
+                    };
+                    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                        if let Some(key) = axis_child(ctx, &child, axis) {
+                            let data = read(&key)?;
+                            active |= data.len()? > 0;
+                            axes[i] = Some(data);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if active {
+            joints.push((path, joint));
+        }
+    }
+    let channels = joints.len() + numbers.len();
+    if channels == 0 && markers.is_empty() {
+        return Err(err("empty curve animation"));
+    }
+    // The editable tree also needs one Keyframe and all intermediate
+    // folders/poses per sample. Count shared ancestors only once.
+    let mut paths = std::collections::HashSet::new();
+    for path in joints.iter().map(|j| &j.0).chain(numbers.iter().map(|n| &n.0)) {
+        for depth in 1..=path.len() {
+            paths.insert(&path[..depth]);
+        }
+    }
+    let node_budget = 65_535usize.saturating_sub(markers.len()) / (1 + paths.len());
+    let budget = (60_000 / channels.max(1)).min(20_000).min(node_budget);
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    if channels > 4096 || times.len() > budget || markers.len() > 20_000 {
+        return Err(err("curve animation exceeds preview limits"));
+    }
+    // Keep every authored time, even when reducing the 30 Hz sampling grid.
+    let length = *times.last().unwrap();
+    let steps = ((length * 30.).ceil() as usize).min(budget - times.len() + 1);
+    if channels != 0 {
+        times.extend((1..steps).map(|i| length * i as f64 / steps as f64));
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+    }
+    markers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut markers = markers.into_iter().peekable();
+    let mut frames = Vec::with_capacity(times.len());
+    let mut remaining = 32 * 1024 * 1024usize;
+    for time in times {
+        let mut poses = Vec::with_capacity(joints.len());
+        for (path, joint) in &joints {
+            let position = values(&joint.position, time);
+            let rotation = if let Some(Data::Rotation(keys)) = joint.rotation.as_deref() {
+                sample_rotation(keys, time)?
+            } else {
+                let [x, y, z] = values(&joint.angles, time);
+                cframe::ordered_euler(x, y, z, joint.order)?.rotation
+            };
+            poses.push(json!({"path":path,"position":position,"rotation":rotation}));
+        }
+        let mut faces = Vec::with_capacity(numbers.len());
+        for (path, data) in &numbers {
+            if let Data::Float(keys) = data.as_ref() {
+                faces.push(json!({"path":path,"value":sample_float(keys,time)}));
+            }
+        }
+        let mut events = Vec::new();
+        while markers.peek().is_some_and(|m| m.0 == time) {
+            events.push(markers.next().unwrap().1);
+        }
+        let frame = json!({"time":time,"name":"Keyframe","poses":poses,
+            "number_poses":faces,"markers":events});
+        remaining = remaining
+            .checked_sub(crate::json_bounds::encoded_len(&frame))
+            .ok_or_else(|| err("curve animation exceeds preview size limit"))?;
+        frames.push(frame);
+    }
+    Ok(frames)
+}

@@ -341,6 +341,61 @@ fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
 }
 
 #[test]
+fn local_curve_registration_snapshots_motion_and_markers() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        clip.Name="Reach"
+        clip.Loop=false
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        local x=pos:X()
+        x:SetKeys({FloatCurveKey.new(0,1,Enum.KeyInterpolationMode.Linear),FloatCurveKey.new(1,5)})
+        local rot=Instance.new("RotationCurve",root)
+        rot.Name="Rotation"
+        rot:SetKeys({RotationCurveKey.new(0,CFrame.identity,Enum.KeyInterpolationMode.Linear),
+            RotationCurveKey.new(1,CFrame.Angles(0,math.pi/2,0))})
+        local marker=Instance.new("MarkerCurve",clip)
+        marker.Name="Step"
+        marker:InsertMarkerAtTime(.5,"left")
+        local head=Instance.new("Folder",root)
+        head.Name="Head"
+        local angles=Instance.new("EulerRotationCurve",head)
+        angles.Name="Rotation"
+        angles.RotationOrder=Enum.RotationOrder.YXZ
+        angles:X():InsertKey(FloatCurveKey.new(0,.4))
+        angles:Y():InsertKey(FloatCurveKey.new(0,.3))
+        local expected=angles:GetRotationAtTime(.5)
+        local face=Instance.new("Folder",head)
+        face.Name="FaceControls"
+        local jaw=Instance.new("FloatCurve",face)
+        jaw.Name="JawDrop"
+        jaw:InsertKey(FloatCurveKey.new(.5,.75))
+        assert(not pcall(function() game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(clip) end))
+        local hash=provider:RegisterAnimationClip(clip)
+        x:InsertKey(FloatCurveKey.new(.5,9))
+        local active=provider:RegisterActiveAnimationClip(clip)
+        clip:Destroy()
+        for _,id in {hash,active} do
+            local copy=provider:GetAnimationClipAsync(id)
+            assert(copy.Name=="Reach" and not copy.Loop and copy.Length==1)
+            local mid=copy:GetKeyframes()[16]
+            assert(mid.Time==.5 and mid.Root.CFrame.X==(if id==hash then 3 else 9))
+            assert(math.abs(mid.Root.CFrame.LookVector.X+math.sqrt(.5))<.0001)
+            assert(mid.Step.Value=="left")
+            assert((mid.Root.Head.CFrame.LookVector-expected.LookVector).Magnitude<.00001)
+            assert(mid.Root.Head.FaceControls.JawDrop.Value==.75)
+        end
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn providers_return_independent_editable_trees_and_register_edits() {
     let (lua, ctx, scheduler) = setup();
     start(
