@@ -1182,6 +1182,21 @@ pub(crate) fn received_velocity(pv: &Value, key: &str) -> Result<Option<Value>, 
         "AssemblyAngularVelocity" | "RotVelocity" => 1,
         _ => return Ok(None),
     };
+    velocity_sample(pv, index, |raw| wrap_vector3(raw.clone()), |v| {
+        wrap_vector3(Value::Array(v.into_iter().map(Value::from).collect()))
+    })
+}
+
+// The store needs only presence, not a newly allocated vector, when a
+// complete packet supersedes the previous one.
+pub(crate) fn velocity_missing(pv: &Value, index: usize) -> bool {
+    matches!(velocity_sample(pv, index, |_| (), |_| ()), Ok(None))
+}
+
+fn velocity_sample<T>(
+    pv: &Value, index: usize, decoded: impl FnOnce(&Value) -> T,
+    compact: impl FnOnce([f64; 3]) -> T,
+) -> Result<Option<T>, String> {
     let pv = pv.get("$cframe").unwrap_or(pv);
     let Some(velocities) = pv.get("decoded_velocities").filter(|v| !v.is_null()) else {
         if pv.get("velocity_mode").is_some_and(|mode| mode != "compact") {
@@ -1189,13 +1204,12 @@ pub(crate) fn received_velocity(pv: &Value, key: &str) -> Result<Option<Value>, 
         }
         let Some(pair) = pv.get("packed_velocities").and_then(Value::as_array)
             .filter(|pair| pair.len() == 2) else { return Ok(None) };
-        return Ok(crate::physics::compact_velocity(&pair[index])
-            .map(|v| wrap_vector3(Value::Array(v.into_iter().map(Value::from).collect()))));
+        return Ok(crate::physics::compact_velocity(&pair[index]).map(compact));
     };
     let values = velocities.as_array().filter(|v| v.len() == 2)
         .ok_or("received PV velocities must contain two vectors")?;
     validate_vector3(&values[index], "received PV velocity")?;
-    Ok(Some(wrap_vector3(values[index].clone())))
+    Ok(Some(decoded(&values[index])))
 }
 
 fn projected_velocity(node: &ReadOnlyNode, key: &str) -> Result<Option<(Value, u64)>, String> {

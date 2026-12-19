@@ -693,6 +693,52 @@ mod tests {
     }
 
     #[test]
+    fn projected_frame_only_update_retains_independent_velocity_revisions() {
+        let context = ProjectionContext::new(&schema(), HashMap::new()).unwrap();
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":3,"nodes":[{
+            "id":"p","class_name":"Part","properties":{
+                "ReplicationPV":{"position":[4,5,6],"rotation":1,"decoded_velocities":[[4,0,0],[0,9,0]]},
+                "AssemblyLinearVelocity":{"$vector3":[8,0,0]},"RotVelocity":{"$vector3":[0,1,0]}
+            },"property_revisions":{"ReplicationPV":2,"AssemblyLinearVelocity":3,"RotVelocity":1}
+        }]})).unwrap();
+        let old = SharedWorldView::projected(store.view(), context.clone());
+        for (seq,pv) in [
+            (4,json!({"position":[12,5,6],"rotation":1})),
+            (5,json!({"position":[13,5,6],"rotation":1,"packed_velocities":[[32,0x7ff00000u32],[0,12]]})),
+            (6,json!({"position":[14,5,6],"rotation":1})),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"p","sequence":seq,"fields":{"ReplicationPV":pv}}
+            ]})).unwrap();
+            let view = SharedWorldView::projected(store.view(), context.clone());
+            let node = view.lookup_node("p").unwrap();
+            for (key,axis,speed,revision) in [
+                ("AssemblyLinearVelocity",0,if seq==4 {8.} else {2.},if seq==4 {3} else {5}),
+                ("Velocity",0,if seq==4 {4.} else {2.},if seq==4 {2} else {5}),
+                ("AssemblyAngularVelocity",1,9.,2),("RotVelocity",1,9.,2),
+            ] {
+                let value = node.property(key).unwrap().unwrap_or_default();
+                assert_eq!(value["$vector3"][axis].as_f64(),Some(speed),"{key} seq={seq}");
+                assert_eq!(node.revision(key).unwrap(),Some(json!(revision)),"{key} seq={seq}");
+                if revision != 3 {
+                    assert_eq!(node.origin(key).unwrap(),Some(json!("derived_received")));
+                }
+            }
+        }
+        let original = old.lookup_node("p").unwrap();
+        assert!(!original.raw().has_property("Velocity"));
+        assert_eq!(original.property("Velocity").unwrap(),Some(json!({"$vector3":[4,0,0]})));
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+            {"kind":"set","id":"p","sequence":7,"fields":{"Velocity":{"$vector3":[11,0,0]}}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context);
+        let node = view.lookup_node("p").unwrap();
+        assert_eq!(node.origin("Velocity").unwrap(),Some(json!("received")));
+        assert_eq!(node.revision("Velocity").unwrap(),Some(json!(7)));
+        assert_eq!(node.property("Velocity").unwrap(),Some(json!({"$vector3":[11,0,0]})));
+    }
+
+    #[test]
     fn packed_motion_matches_export_with_partial_or_overridden_components() {
         let schema = schema();
         let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();

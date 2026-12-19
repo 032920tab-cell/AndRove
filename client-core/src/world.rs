@@ -2254,6 +2254,45 @@ fn is_revision_tracked_property(key: &str) -> bool {
     )
 }
 
+const VELOCITY_PAIRS: [[&str; 2]; 2] = [
+    ["AssemblyLinearVelocity", "Velocity"],
+    ["AssemblyAngularVelocity", "RotVelocity"],
+];
+
+// A PV is a pose plus optional independent velocity samples. Before replacing
+// the packed record, preserve only samples that would otherwise disappear.
+fn carry_velocity_samples(
+    changed: &mut NodeRecord, fields: &Map<String, Value>,
+) -> Result<(u8, u64), String> {
+    let Some(pv) = fields.get("ReplicationPV") else { return Ok((0, 0)) };
+    if !changed.properties.contains_key("ReplicationPV") || crate::lightweight::omitted("ReplicationPV") {
+        return Ok((0, 0));
+    }
+    let mut previous = None;
+    let mut mask = 0;
+    let mut sequence = 0;
+    for (i, pair) in VELOCITY_PAIRS.iter().enumerate() {
+        if pair.iter().all(|key| fields.contains_key(*key))
+            || !crate::runtime_snapshot::velocity_missing(pv, i)
+        { continue; }
+        if previous.is_none() {
+            previous = changed.property("ReplicationPV");
+            sequence = changed.metadata.get_path_u64("property_revisions", "ReplicationPV")
+                .unwrap_or_else(|| changed.created_sequence_value());
+        }
+        let Some(old) = &previous else { break };
+        let Ok(Some(sample)) = crate::runtime_snapshot::received_velocity(old, pair[0]) else { continue };
+        for (j, &key) in pair.iter().enumerate() {
+            if fields.contains_key(key) || crate::lightweight::omitted(key) { continue; }
+            if changed.properties.contains_key(key) && changed.metadata.get_path_u64("property_revisions", key)
+                .unwrap_or_else(|| changed.created_sequence_value()) >= sequence { continue; }
+            changed.set_property_ref_with_shared(key, &sample, None)?;
+            mask |= 1 << (2 * i + j);
+        }
+    }
+    Ok((mask, sequence))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_set_to_record<'a>(
     changed: &mut NodeRecord,
@@ -2266,6 +2305,7 @@ fn apply_set_to_record<'a>(
     attribute_snapshot: Option<&Value>,
     tag_snapshot: Option<&Value>,
 ) -> Result<(), String> {
+    let (carried, sample_sequence) = carry_velocity_samples(changed, fields)?;
     for (key, value) in fields {
         if crate::lightweight::omitted(key) {
             take_compact(key);
@@ -2377,6 +2417,25 @@ fn apply_set_to_record<'a>(
                 .ok_or("property_revisions must be an object")?;
             for key in revision_keys {
                 revisions.insert(key.clone(), Value::from(sequence));
+            }
+            if carried != 0 {
+                for (i, key) in VELOCITY_PAIRS.into_iter().flatten().enumerate() {
+                    if carried & (1 << i) != 0 {
+                        revisions.insert(key.into(), Value::from(sample_sequence));
+                    }
+                }
+            }
+            if carried != 0 || metadata.contains_key("origins") {
+                let origins = metadata.entry("origins").or_insert_with(|| Value::Object(Map::new()));
+                if let Some(origins) = origins.as_object_mut() {
+                    for (i, key) in VELOCITY_PAIRS.into_iter().flatten().enumerate() {
+                        if carried & (1 << i) != 0 {
+                            origins.insert(key.into(), Value::from("derived_received"));
+                        } else if fields.contains_key(key) && origins.get(key).is_some_and(|v| v == "derived_received") {
+                            origins.insert(key.into(), Value::from("received"));
+                        }
+                    }
+                }
             }
         }
         changed.metadata = PackedMetadata::new(&metadata)?;
