@@ -373,6 +373,44 @@ fn routes_around_tall_wall_and_ignores_non_collidable_parts() -> mlua::Result<()
 }
 
 #[test]
+fn sliding_bridge_detects_gaps_between_walk_samples() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local function deck(x)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,v(32,1,12),v(x,-.5,0)
+            return p
+        end
+        deck(-15.8)
+        local right=deck(16.2)
+        local function route(dir)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge
+            })
+            p:ComputeAsync(v(-16*dir,1,0),v(16*dir,1,0))
+            return p
+        end
+        local path=route(1)
+        assert(#path:GetWaypoints()==2 and path:CheckOcclusionAsync(1)==-1)
+        -- The opening from x=.2 to .8 sits between whole-stud samples.
+        right.Position=v(16.8,-.5,0)
+        assert(path:CheckOcclusionAsync(1)==2,"missed gap")
+        for _,dir in {-1,1} do
+            assert(route(dir).Status==Enum.PathStatus.NoPath,"walked over gap")
+        end
+        local bridge=deck(.5)
+        bridge.Size=v(.8,1,2)
+        bridge.Position=v(.5,-.5,4)
+        local detour=route(1)
+        assert(detour.Status==Enum.PathStatus.Success,"side bridge")
+        assert(#detour:GetWaypoints()>2 and detour:CheckOcclusionAsync(1)==-1,"smoothed over gap")
+        bridge.Position=v(.5,-.5,0)
+        assert(path:CheckOcclusionAsync(1)==-1,"bridge restored")
+    "#).exec()
+}
+
+#[test]
 fn jumps_over_low_wall_and_gap_when_allowed_vs_nopath_when_disabled() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(

@@ -2598,6 +2598,65 @@ fn snap_rings_keep_original_tie_order_without_interior_points() {
 }
 
 impl NavWorld {
+    // A point sample on either bank does not prove the space between
+    // them is supported. Reject uncovered intervals, leaving actual
+    // standing height and slope checks to the ordinary layer probes.
+    fn spans_gap(&self, from: [f64;3], to: [f64;3], samples: usize, band: f64) -> bool {
+        if self.solids.len() == 1 && matches!(self.solids[0].geom, ShapeGeometry::AxisAlignedYBox { .. }) {
+            return false;
+        }
+        let delta = [0,1,2].map(|k| (to[k]-from[k])/samples as f64);
+        let mut spans = Vec::new();
+        for i in 0..samples {
+            let mid = [0,1,2].map(|k| from[k]+(i as f64+0.5)*delta[k]);
+            // Buckets include half a stud of padding; each probe spans
+            // at most one stud horizontally.
+            let Some(index) = self.bucket_index(mid[0],mid[2]) else { return true };
+            let mut reach = -0.5_f64;
+            spans.clear();
+            for &id in &self.solid_buckets[index] {
+                let solid = &self.solids[id as usize];
+                let b = solid.bounds;
+                let margin = band + delta[1].abs()*0.5;
+                if b.high[1] < mid[1]-margin || b.low[1] > mid[1]+margin { continue; }
+                let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                let mut clip = |a:f64,d:f64,h:f64| {
+                    let h = h+1e-5;
+                    if d == 0. { return a.abs() <= h; }
+                    let (p,q) = ((-h-a)/d,(h-a)/d);
+                    lo = lo.max(p.min(q));
+                    hi = hi.min(p.max(q));
+                    lo <= hi
+                };
+                if let ShapeGeometry::AxisAlignedYBox {center,half,rot_xz:r} = &solid.geom {
+                    if b.high[1] > mid[1]+margin { continue; }
+                    let mut axis = |x:f64,z:f64,h:f64| clip(
+                        x*(mid[0]-center[0])+z*(mid[2]-center[2]),x*delta[0]+z*delta[2],h);
+                    if !axis(r[0],r[2],half[0]) || !axis(r[1],r[3],half[2]) { continue; }
+                } else {
+                    // Conservative bounds for curved and mesh supports.
+                    if ![0,2].into_iter().all(|k| clip(mid[k]-(b.low[k]+b.high[k])*0.5,
+                        delta[k],(b.high[k]-b.low[k])*0.5)) { continue; }
+                }
+                if hi <= reach { continue; }
+                if lo <= reach {
+                    reach = hi;
+                    if reach >= 0.5 { break; }
+                } else {
+                    spans.push((lo,hi));
+                }
+            }
+            if reach >= 0.5 { continue; }
+            spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+            for &(lo,hi) in &spans {
+                if lo > reach { return true; }
+                reach = reach.max(hi);
+            }
+            if reach < 0.5 { return true; }
+        }
+        false
+    }
+
     // Conservatively clip the centerline against an obstacle expanded
     // by the agent's footprint. A miss proves the entire walk is clear.
     fn outside_walk(b: Bounds, from: [f64;3], to: [f64;3], height: f64, radius: f64) -> bool {
@@ -4112,6 +4171,7 @@ fn check_walk_step(
     let step_band = params.step_band();
 
     if dy >= -STEP_CLIMB - 1e-4 {
+        if nav.spans_gap(p1,p2,samples,rise+0.35) { return false; }
         if nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
         // Walk on flat ground, ramps, or steps within the configured rise.
         let mut support = p1[1];
@@ -4814,7 +4874,10 @@ fn run_compute(
         0
     };
     let max_drop_cells = (((params.radius + cell + 1.5) / cell).ceil() as i16).clamp(2, 6);
-    let max_reach_cells = max_jump_cells.max(max_drop_cells);
+    let max_climb_cells = if params.can_climb {
+        ((params.radius * 2. + 3.) / cell).floor() as i16
+    } else { 0 };
+    let max_reach_cells = max_jump_cells.max(max_drop_cells).max(max_climb_cells);
 
     let mut expanded = 0usize;
     let mut reached_idx: Option<u32> = None;
@@ -5049,6 +5112,16 @@ fn run_compute(
                                 &mut open,
                             );
                             landed_ground = true;
+                        } else if mult <= max_climb_cells && jy > y1 + STEP_CLIMB
+                            && check_climb_step(&nav, params, p1, p2)
+                        {
+                            // The top rung can be separated from the deck.
+                            // Sweep the dismount as part of the climb rather
+                            // than requiring a walk across unsupported air.
+                            try_push_neighbor(
+                                nkey, p2, jcols[jli].cost, TRUSS as u8, 1.0,
+                                &mut nodes, &mut index_by_key, &mut open,
+                            );
                         } else if params.can_jump
                             && mult <= max_jump_cells
                             && check_jump_arc(&nav, params, p1, p2)
@@ -5198,7 +5271,7 @@ fn walk_los_clear(
     }
     let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
-    if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
+    if nav.spans_gap(p1,p2,n,0.25) || nav.crosses_forbidden_floor(p1,p2,n) { return false; }
     let costly = |a,b,price:f64,fraction:f64| {
         let samples = (fraction * n as f64).ceil().max(1.) as usize;
         nav.floor_crossings(a, b, samples,
