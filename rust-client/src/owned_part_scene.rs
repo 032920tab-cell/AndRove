@@ -412,20 +412,27 @@ fn with_collision_rows<T>(
     read: impl FnOnce(&[(u8, &str, u32)]) -> T,
 ) -> Option<T> {
     const DEFAULT: &[(u8, &str, u32)] = &[(0, "Default", u32::MAX)];
-    let binary = view.read_only_node(root).and_then(|node| {
+    // Choose the source before decoding: an explicit empty workspace
+    // matrix resets the rules, and malformed rows must not revive stale ones.
+    let matrix = |id: &str| {
+        let node = view.read_only_node(id)?;
         let key = received::latest_key(&node, "CollisionGroupData", "CollisionGroups");
-        if key == "CollisionGroupData" { node.property(key) } else { None }
-    });
-    if let Some(v) = binary {
-        let raw = bytes(&v)?;
-        if raw.is_empty() {
-            return Some(read(DEFAULT));
-        }
+        Some((key, node.property(key)?))
+    };
+    let Some((key, value)) = matrix(root).or_else(|| view.physics_service_id().and_then(matrix)) else {
+        return received::constructor_known(view, root).then(|| read(DEFAULT));
+    };
+    let raw = bytes(&value)?;
+    if raw.is_empty() {
+        return Some(read(DEFAULT));
+    }
+    let mut rows;
+    if key == "CollisionGroupData" {
         if raw.len() < 2 || raw[0] != 1 || !(1..=32).contains(&raw[1]) {
             return None;
         }
         let count = raw[1] as usize;
-        let mut rows = Vec::with_capacity(count);
+        rows = Vec::with_capacity(count);
         let mut at = 2;
         for _ in 0..count {
             let header = raw.get(at..at + 7)?;
@@ -445,19 +452,9 @@ fn with_collision_rows<T>(
         if at != raw.len() {
             return None;
         }
-        validate_collision_rows(&rows)?;
-        return Some(read(&rows));
-    }
-    if let Some(v) = view
-        .get_property(root, "CollisionGroups")
-        .or_else(|| view.physics_service_id().and_then(|id| view.get_property(id, "CollisionGroups")))
-    {
-        let raw = bytes(&v)?;
+    } else {
         let text = std::str::from_utf8(&raw).ok()?;
-        if text.is_empty() {
-            return Some(read(DEFAULT));
-        }
-        let mut rows = Vec::new();
+        rows = Vec::new();
         for row in text.split('\\') {
             let mut parts = row.split('^');
             let (Some(f0), Some(f1), Some(f2), None) =
@@ -474,10 +471,9 @@ fn with_collision_rows<T>(
                 return None;
             }
         }
-        validate_collision_rows(&rows)?;
-        return Some(read(&rows));
     }
-    received::constructor_known(view, root).then(|| read(DEFAULT))
+    validate_collision_rows(&rows)?;
+    Some(read(&rows))
 }
 
 pub(crate) struct CharacterGroups {

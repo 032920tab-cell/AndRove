@@ -6350,6 +6350,15 @@ mod scene_cache_tests {
         sim.observe_scene_actions(&rows);
         sim.character_contacts(&store.view(), &parents, "1:1", &limbs, 0.01);
         assert_eq!(sim.character.active.len(), 1);
+        // The newer binary matrix permits both limbs, unlike the legacy row.
+        let rows = vec![json!({"kind":"set","sequence":7,"id":"1:10","fields":{
+            "CollisionGroupData":{"$bytes_hex":
+                "01030004ffffffff0744656661756c740104ffffffff07506c61796572730204ffffffff0653656e736f72"}
+        }})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":rows})).unwrap();
+        sim.observe_scene_actions(&rows);
+        sim.character_contacts(&store.view(), &parents, "1:1", &limbs, 0.02);
+        assert_eq!(sim.character.active.len(), 2);
         assert_eq!(sim.listeners.scans, 1);
         let mut check = |seq: u64, fields: Value, active: usize, begins: u64, ends: u64| {
             let rows = vec![json!({"kind":"set","sequence":seq,"id":"1:1","fields":fields})];
@@ -6360,9 +6369,9 @@ mod scene_cache_tests {
                 (active, begins, ends), "sequence {seq}");
         };
         // A workspace mask now overrides the service fallback.
-        check(7, json!({"CollisionGroups":"Default^0^-1\\Players^1^-5\\Sensor^2^-2"}), 0, 1, 1);
-        check(8, json!({"TouchesUseCollisionGroups":false}), 2, 3, 1);
-        check(9, json!({"TouchesUseCollisionGroups":true}), 0, 3, 3);
+        check(8, json!({"CollisionGroups":"Default^0^-1\\Players^1^-5\\Sensor^2^-2"}), 0, 2, 2);
+        check(9, json!({"TouchesUseCollisionGroups":false}), 2, 4, 2);
+        check(10, json!({"TouchesUseCollisionGroups":true}), 0, 4, 4);
     }
 
     #[test]

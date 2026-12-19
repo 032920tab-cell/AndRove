@@ -6431,11 +6431,12 @@ mod tests {
         p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
         assert_eq!(p.report()["ground_collider_count"], 1);
         let service = json!({"id":"1:8","class_name":"PhysicsService","properties":{
-            "CollisionGroups":"Default^0^0"}});
+            "CollisionGroupData":{"$bytes_hex":"01010004000000000744656661756c74"}}});
         for (seq, mut action, expected) in [
             (11,json!({"kind":"create","node":service}),0),
             (12,json!({"kind":"set","id":"1:8","fields":{"CollisionGroups":"Default^0^-1"}}),1),
-            (13,json!({"kind":"set","id":"1:8","fields":{"CollisionGroups":"Default^0^0"}}),0),
+            (13,json!({"kind":"set","id":"1:8","fields":{"CollisionGroupData":
+                {"$bytes_hex":"01010004000000000744656661756c74"}}}),0),
             (14,json!({"kind":"remove","id":"1:8"}),1),
             (15,json!({"kind":"create","node":service}),0),
             (16,json!({"kind":"set","id":"1:4","fields":{"CollisionGroups":""}}),1),
