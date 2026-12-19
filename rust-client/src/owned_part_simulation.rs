@@ -1317,6 +1317,49 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_voxel_lake_keeps_solid_banks_and_counts_streamed_overlap_once() {
+        let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"1:2","class_name":"Terrain","parent":"ws","properties":{"CanCollide":true,
+                "CollisionGroupId":0,"CollisionGeometry":{"kind":"voxel_grid",
+                    "origin":[-5,0,0],"cell_size":[6,8,8],"dimensions":[3,1,1],
+                    "occupancy":[true,true,true],"materials":[2048,896,2048]}}},
+            {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                "properties":{"Shape":1,"Size":{"$vector3":[2,2,2]},"Mass":8,"NetworkOwnerV3":9}}
+        ]));
+        let view=store.view();
+        let mut scene=Scene::build(&view,&parents);
+        for streamed in [false,true] {
+            if streamed {
+                let mut grid=crate::save_game::terrain::Liquid::default();
+                grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+                scene.water=Some(Arc::new(grid));
+            }
+            let loads=scene.loads(&view,"1:1",[2.;3]).unwrap();
+            let pool=loads.pool.as_ref().expect("missing snapshot lake");
+            let sample=|x,shape|pool.owned(loads.water.as_ref().unwrap(),shape,[x,4.,4.],
+                &[1.,0.,0.,0.,1.,0.,0.,0.,1.],[2.;3],None,None).unwrap_or_default().fraction;
+            for shape in 0..=4 {
+                assert!((sample(-2.,shape)-1.).abs()<1e-7);
+                assert_eq!(sample(4.,shape),0.);
+                assert!((sample(10.,shape)-1.).abs()<1e-7);
+            }
+            assert!((sample(-5.,0)-if streamed {1.} else {0.5}).abs()<1e-7);
+            assert!((sample(1.,0)-0.5).abs()<1e-7);
+            let mut frame=PartFrame {id:1,position:[-2.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            assert!(loads.water_step(loads.water.as_ref().unwrap(),&mut frame,[2.;3],120.,1./240.,false));
+            assert!((frame.linear[1]-0.5).abs()<1e-9,"{frame:?}");
+            assert!(frame.angular.iter().all(|v|v.abs()<1e-9));
+            let surfaces=scene.geometry_in(&view,"1:1","ws",[2.;3],([-6.;3],[14.;3]),&[]).unwrap();
+            assert_eq!(surfaces.len(),1);
+            assert_eq!(surfaces[0].bounds.center,[4.;3]);
+            assert_eq!(surfaces[0].bounds.half_size,[3.,4.,4.]);
+        }
+    }
+
+    #[test]
     fn owned_water_combines_sloping_snapshot_and_streamed_tiles() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),("Terrain".into(),"BasePart".into())]);
         for (streamed,fraction) in [(false,0.5),(true,0.875)] {

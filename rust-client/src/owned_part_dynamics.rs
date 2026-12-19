@@ -16,7 +16,7 @@ pub(crate) struct Belt {
 pub(crate) struct Loads {
     pub rockets: Vec<crate::rust_host::frame_phases::local_physics::OwnedRocket>,
     pub water: Option<std::sync::Arc<crate::save_game::terrain::Liquid>>,
-    pub pool: Option<std::sync::Arc<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>>,
+    pub pool: Option<std::sync::Arc<crate::rust_host::geometry::terrain_voxels::water::OwnedPool>>,
     pub mesh_volume: Option<f64>,
     pub air: Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)>,
     /// Upward support patches (area, friction, surface velocity) for stacks.

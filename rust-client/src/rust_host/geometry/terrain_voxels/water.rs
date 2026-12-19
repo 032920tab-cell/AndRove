@@ -152,6 +152,94 @@ use super::snapshot::Snapshot;
 type Tank = ([f64; 3], [f64; 3]);
 
 #[derive(Debug)]
+pub(crate) enum OwnedPool {
+    Shell(PoolMesh),
+    Grid { low:Vector, high:Vector, axis:usize, span:f64, runs:Box<[Tank]> },
+}
+
+impl OwnedPool {
+    pub(crate) fn grid(mut runs:Vec<Tank>) -> Option<Self> {
+        let (mut low,mut high)=*runs.first()?;
+        let mut longest=[0_f64;3];
+        for &(a,b) in &runs {
+            for i in 0..3 {
+                low[i]=low[i].min(a[i]);
+                high[i]=high[i].max(b[i]);
+                longest[i]=longest[i].max(b[i]-a[i]);
+            }
+        }
+        // Pick the dimension where the largest merged run covers the
+        // smallest fraction of the map. No second per-run index.
+        let selectivity=|i:usize|(high[i]-low[i])/longest[i];
+        let axis=(0..3).max_by(|&a,&b| selectivity(a).total_cmp(&selectivity(b)))?;
+        runs.sort_unstable_by(|a,b|a.0[axis].total_cmp(&b.0[axis]));
+        Some(Self::Grid {low,high,axis,span:longest[axis],runs:runs.into_boxed_slice()})
+    }
+
+    pub(crate) fn overlaps(&self, lo:Vector, hi:Vector) -> bool {
+        match self {
+            Self::Shell(shell)=>shell.overlaps(lo,hi),
+            Self::Grid {low,high,..}=>(0..3).all(|i|lo[i]<high[i] && hi[i]>low[i]),
+        }
+    }
+
+    pub(crate) fn owned(&self,grid:&crate::save_game::terrain::Liquid,shape:u8,
+        center:Vector,rotation:&[f64;9],size:Vector,mesh:Option<&FixedGeometry>,
+        omega:Option<Vector>) -> Option<Immersion> {
+        let (runs,k,span)=match self {
+            Self::Shell(shell)=>return shell.owned(grid,shape,center,rotation,size,mesh,omega),
+            Self::Grid {runs,axis,span,..}=>(runs,*axis,*span),
+        };
+        let half=crate::rust_host::geometry::collision_half(scale3(size,0.5),shape.into());
+        let axes=axes_rot(rotation);
+        let ext=std::array::from_fn(|i|(0..3).map(|j|axes[j][i].abs()*half[j]).sum());
+        let (lo,hi)=(sub3(center,ext),add3(center,ext));
+        if !self.overlaps(lo,hi) {return None;}
+        let intersects=|(a,b):&Tank|(0..3).all(|i|lo[i]<b[i] && hi[i]>a[i]);
+        let start=runs.partition_point(|(a,_)|a[k]+span<lo[k]);
+        let end=runs.partition_point(|(a,_)|a[k]<hi[k]);
+        let mut nearby=runs[start..end].iter().filter(|run|intersects(run));
+        let &first=nearby.next()?;
+        let mut slabs=Vec::new();
+        let mut snapshot=Some(first);
+        if grid.may_overlap(lo,hi) {
+            let (start,end)=aabb_cell_bounds(lo,hi)?;
+            let mut streamed=Vec::new();
+            if !grid.visit(start,end,512,|a,b,h| {
+                let tank=slab(a,b,h);
+                if intersects(&tank) {streamed.push((tank.0,tank.1,1.));}
+            }) {return None;}
+            if !streamed.is_empty() {
+                // Union, not replacement: streamed liquid adds to map
+                // water. Subtract its footprint before adding it once.
+                let old=std::iter::once(&first).chain(nearby.by_ref()).map(|&(a,b)|(a,b,1.)).collect();
+                slabs=box_cut::replace_slabs(old,streamed.clone(),streamed)?;
+                snapshot=None;
+            }
+        }
+        let visit=|add:&mut dyn FnMut(Vector,Vector,f64)| {
+            if let Some((a,b))=snapshot {
+                add(a,b,1.);
+                for &(a,b) in nearby { add(a,b,1.); }
+            } else {
+                for (a,b,sign) in slabs { add(a,b,sign); }
+            }
+        };
+        if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
+            let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+            return box_cut::integrate(center,faces.iter().map(|t|Some(t.map(rotate))),omega,visit);
+        }
+        if shape==0 {
+            let mut ball=sphere::Cut::default();
+            ball.omega=omega;
+            visit(&mut |a,b,sign|ball.add(center,half[0],a,b,sign));
+            return Some(ball.finish(center,half[0]));
+        }
+        Some(clip_oriented(box_cut::Bounds {shape,axes,half,center},omega,visit))
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct PoolMesh {
     low: [f64;3],
     high: [f64;3],

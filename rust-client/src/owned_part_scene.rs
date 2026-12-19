@@ -1270,7 +1270,7 @@ struct SolidMoments {
 #[derive(Default)]
 pub(crate) struct Scene {
     pub water: Option<Arc<crate::save_game::terrain::Liquid>>,
-    pub(crate) pool: Option<(Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>)>,
+    pub(crate) pool: Option<(Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::OwnedPool>)>,
     pub disjoint_flight: bool,
     // Only populated for the current physical step. Unresolved local
     // bodies still block nearby sweeps at their last authoritative pose.
@@ -1365,36 +1365,48 @@ impl Scene {
         self.pool.as_ref().is_some_and(|(_,pool)| pool.overlaps(lo,hi))
     }
 
-    fn water_shell(view:&WorldView, n:&ReadOnlyNode)
-        -> Option<(Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>)> {
-        use crate::rust_host::geometry::{received_water_shell,terrain_voxels::water::PoolMesh};
+    fn terrain_pool(&mut self,view:&WorldView, n:&ReadOnlyNode)
+        -> Option<(Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::OwnedPool>)> {
+        use crate::rust_host::geometry::{received_water_shell,terrain_voxels::water::{PoolMesh,OwnedPool}};
         if n.property_bool("CanCollide")==Some(false) { return None; }
         let data=n.property("CollisionGeometry")?;
+        let root=node_workspace(view,n)?;
+        if data["kind"]=="voxel_grid" {
+            let mut water=Vec::new();
+            let mut solids=Vec::new();
+            if !crate::rust_host::geometry::terrain_walk_grid(&data,65536-self.colliders.len(),None,|lo,hi,wet| {
+                if wet {water.push((lo,hi));} else {solids.push((lo,hi));}
+            }) {return None;}
+            let pool=OwnedPool::grid(water)?;
+            let group=self.groups.get(&root).and_then(|table|table.id(n));
+            for (lo,hi) in solids {
+                let center=std::array::from_fn(|i|(lo[i]+hi[i])*0.5);
+                let half=std::array::from_fn(|i|(hi[i]-lo[i])*0.5);
+                let bounds=OrientedBox::new(center,half,rove_client_core::physics::IDENTITY_ROTATION).ok();
+                self.colliders.push(Item {group,id:n.id().into(),workspace:root.clone(),
+                    bounds,supported:true,anchored:true,shape:None,hulls:None});
+            }
+            return Some((root,Arc::new(pool)));
+        }
         let material=&data["material"];
         if data["kind"]!="triangle_mesh"
             || material.as_u64().or_else(||material["$enum"]["value"].as_u64())!=Some(2048) {
             return None;
         }
-        let root=node_workspace(view,n)?;
         let pose=if data["local_scaled"]==true {
             let (pos,rot)=crate::character_contacts::received_frame(view,n.id())?;
             Some((pos,rot,size_node(view,n)?))
         } else {None};
         let shell=received_water_shell(&data,pose)?;
-        Some((root, Arc::new(PoolMesh::from_shell(&shell)?)))
+        Some((root, Arc::new(OwnedPool::Shell(PoolMesh::from_shell(&shell)?))))
     }
 
     pub fn build(view: &WorldView, parents: &HashMap<String, String>) -> Self {
         let mut out = Self::default();
         let mut listeners = HashSet::new();
         let mut roots = Vec::new();
-        let mut pool_id = None;
         view.for_each_node(|n| {
             match n.class_name() {
-                "Terrain" if out.pool.is_none() => {
-                    out.pool = Self::water_shell(view,&n);
-                    if out.pool.is_some() { pool_id = Some(n.shared_id()); }
-                }
                 "MaterialService" if out.material_service.is_none() => out.material_service = Some(n.shared_id()),
                 "MaterialVariant" if out.variants.len() <= 4096 => out.variants.push(n.shared_id()),
                 _ => {}
@@ -1472,7 +1484,10 @@ impl Scene {
         }
         view.for_each_node(|n| {
             // Water is a force field, never a solid terrain extent.
-            if pool_id.as_deref()==Some(n.id()) {return;}
+            if n.class_name()=="Terrain" && out.pool.is_none() {
+                out.pool=out.terrain_pool(view,&n);
+                if out.pool.is_some() {return;}
+            }
             if !isa(n.class_name(), "BasePart", parents) {
                 return;
             }
