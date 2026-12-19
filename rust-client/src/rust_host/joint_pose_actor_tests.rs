@@ -19,6 +19,37 @@ fn merge(lua: &Lua, root: &WorldRef, actor: &WorldRef) -> MergeReport {
 }
 
 #[test]
+fn rejected_joint_inputs_block_the_solver_and_dependent_limb_edits() {
+    for (input, action) in [
+        ("workspace.A", "workspace.A.AB.C0=CFrame.new(x,0,0)"),
+        ("workspace.B", "workspace.B.Position=Vector3.new(x,0,0)"),
+        ("workspace.A.AB", "workspace.A.AB.Transform=CFrame.new(x,0,0)"),
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        rig(&lua, &root, &actor);
+        worker.load(format!(r#"
+            local input={input}
+            input:SetAttribute("Offset",6)
+            local x=input:GetAttribute("Offset")
+            {action}
+        "#)).exec().unwrap();
+        movement::flush_joint_poses(&worker, &actor).unwrap();
+        worker.load("workspace.B.Transparency=.5; workspace.Part.Anchored=true").exec().unwrap();
+        lua.load(format!("{input}:SetAttribute('Offset',99)")).exec().unwrap();
+        let report = merge(&lua, &root, &actor);
+        assert_eq!(report.applied, 1, "{input}: {report:?}");
+        for vm in [&lua, &worker] {
+            vm.load(format!(r#"
+                assert({input}:GetAttribute("Offset")==99)
+                assert(workspace.A.AB.C0.X==4 and workspace.A.AB.Transform.X==0)
+                assert(workspace.B.Position.X==4 and workspace.C.Position.X==8)
+                assert(workspace.B.Transparency==0 and workspace.Part.Anchored)
+            "#)).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn actor_joint_writes_preserve_follow_up_edits_on_each_moved_limb() {
     for edit in [
         "workspace.A.AB.C0=CFrame.new(6,0,0)",

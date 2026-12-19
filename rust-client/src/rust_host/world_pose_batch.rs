@@ -331,6 +331,19 @@ fn commit_pose(
     if actor && (!writes.is_empty() || command.is_some()) {
         let mut command = command;
         if let Some(row) = command.as_mut().filter(|_| joint) {
+            // A stationary root or animation guard can supply a rejected
+            // input even when the solver never writes its pose.
+            let mut bases = JsonMap::new();
+            for key in ["affected", "members", "joints", "guards"] {
+                for id in row[key].as_array().into_iter().flatten().filter_map(Json::as_str) {
+                    if !bases.contains_key(id) {
+                        if let Some(revision) = world.nodes.local_revision(id) {
+                            bases.insert(id.to_owned(), json!(revision));
+                        }
+                    }
+                }
+            }
+            row["_base_local_revisions"] = Json::Object(bases);
             row["_batch_results"] = Json::Object(joint_results);
         }
         rows.push(command.unwrap_or_else(|| {
