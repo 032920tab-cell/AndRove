@@ -2043,6 +2043,31 @@ fn overlapping_floor_costs_charge_only_the_highest_rate_per_interval() {
 }
 
 #[test]
+fn ledge_drop_cannot_cross_a_low_exclusion_at_takeoff() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local deck=Instance.new("Part",workspace)
+        deck.Anchored,deck.Size,deck.Position=true,Vector3.new(12,2,12),Vector3.new(-6,2,0)
+        local ground=Instance.new("Part",workspace)
+        ground.Anchored,ground.Size,ground.Position=true,Vector3.new(12,2,12),Vector3.new(6,-1,0)
+        local zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide=true,false
+        zone.Size,zone.Position=Vector3.new(.1,1,16),Vector3.new(-.5,3.5,0)
+        modifier=Instance.new("NavigationModifier",zone)
+        modifier.Mode=Enum.NavigationModifierMode.Excluded
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    params.max_step = 3.;
+    let allowed = || {
+        let nav = NavWorld::build(&ctx, &params, Bounds { low: [-12.;3], high: [12.;3] }).unwrap();
+        check_walk_step(&nav, &params, [-2.,3.,0.], [2.,0.,0.])
+    };
+    assert!(!allowed(), "drop crossed a foot-height exclusion");
+    lua.load("modifier.Mode=Enum.NavigationModifierMode.Ignored").exec().unwrap();
+    assert!(allowed());
+}
+
+#[test]
 fn narrow_excluded_zones_block_walks_and_flights_until_ignored() {
     let (lua, ctx, _sched) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -2798,7 +2823,7 @@ impl NavWorld {
         Some((cost_mult, label))
     }
 
-    /// Check pure airborne cylinder clearance `[y_lo, y_hi]` at `(x, z, radius)` (used for jumps & drops).
+    /// Check pure airborne clearance across the full cylinder.
     fn cylinder_air_clear(
         &self,
         x: f64,
@@ -2806,6 +2831,14 @@ impl NavWorld {
         radius: f64,
         y_lo: f64,
         y_hi: f64,
+    ) -> bool {
+        self.cylinder_clear(x, z, radius, y_lo, y_hi, y_lo)
+    }
+
+    // Step faces can enter the leg band, but an excluded navigation
+    // volume blocks the whole agent, including its feet.
+    fn cylinder_clear(
+        &self, x: f64, z: f64, radius: f64, y_lo: f64, y_hi: f64, zone_lo: f64,
     ) -> bool {
         let Some(bidx) = self.bucket_index(x, z) else {
             return false;
@@ -2823,12 +2856,12 @@ impl NavWorld {
         for &zone_idx in &self.zone_buckets[bidx] {
             let zone = &self.zones[zone_idx as usize];
             if !zone.cost_mult.is_infinite()
-                || zone.bounds.high[1] < y_lo
+                || zone.bounds.high[1] < zone_lo
                 || zone.bounds.low[1] > y_hi
             {
                 continue;
             }
-            if zone.geom.intersects_cylinder(x, z, zone_radius(radius, zone.clearance_scale), y_lo, y_hi) {
+            if zone.geom.intersects_cylinder(x, z, zone_radius(radius, zone.clearance_scale), zone_lo, y_hi) {
                 return false;
             }
         }
@@ -3439,12 +3472,13 @@ fn check_walk_step(
             let sz = p1[2] + t * (p2[2] - p1[2]);
             let interp_y = p1[1] + t * dy;
             // Ensure upper body cylinder is clear all along the step (prevents thin-wall tunneling & corner clipping).
-            if !nav.cylinder_air_clear(
+            if !nav.cylinder_clear(
                 sx,
                 sz,
                 params.radius,
                 interp_y.max(p1[1].min(p2[1])) + step_band + 0.02,
                 interp_y.max(p1[1].max(p2[1])) + params.height - 0.02,
+                interp_y - 0.05,
             ) {
                 return false;
             }
@@ -3478,22 +3512,24 @@ fn check_walk_step(
             let t = i as f64 / samples as f64;
             let sx = p1[0] + t * (p2[0] - p1[0]);
             let sz = p1[2] + t * (p2[2] - p1[2]);
-            if !nav.cylinder_air_clear(
+            if !nav.cylinder_clear(
                 sx,
                 sz,
                 params.radius,
                 p1[1] + step_band + 0.02,
                 p1[1] + params.height - 0.02,
+                p1[1] - 0.05,
             ) {
                 return false;
             }
         }
-        nav.cylinder_air_clear(
+        nav.cylinder_clear(
             p2[0],
             p2[2],
             params.radius,
             p2[1] + step_band + 0.02,
             p1[1] + params.height - 0.02,
+            p2[1] - 0.05,
         )
     }
 }
