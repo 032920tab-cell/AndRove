@@ -1315,7 +1315,18 @@ fn actor_snapshot_received_physics_is_silent_until_explicit_motion() -> mlua::Re
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
         {"sequence":8,"kind":"set","id":"p","property":"CFrame","value":frame(8)}
     ]}),None).unwrap();
-    sync(8,"CFrame,Position,moved")
+    sync(8,"CFrame,Position,moved")?;
+    let mut pv = frame(9);
+    pv["$cframe"]["decoded_velocities"] = json!([[7,0,0],[0,2,0]]);
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+        {"sequence":9,"kind":"set","id":"p","fields":{"ReplicationPV":pv,"Anchored":false}}
+    ]}),None).unwrap();
+    sync(9,"Anchored")?;
+    lua.load("assert(workspace.Part.AssemblyLinearVelocity.X==7 and workspace.Part.RotVelocity.Y==2)").exec()?;
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":[
+        {"sequence":10,"kind":"set","id":"p","fields":{"ReplicationPV":frame(10),"AssemblyLinearVelocity":{"$vector3":[11,0,0]}}}
+    ]}),None).unwrap();
+    sync(10,"AssemblyLinearVelocity")
 }
 
 #[test]

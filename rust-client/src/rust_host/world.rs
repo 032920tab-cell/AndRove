@@ -3690,7 +3690,7 @@ pub(super) const MOTION_FIELDS: [&str; 5] = [
     "CFrame", "AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity",
 ];
 
-fn motion_row(pv: Json, sequence: u64) -> Result<JsonMap<String, Json>, String> {
+pub(super) fn motion_row(pv: Json, sequence: u64) -> Result<JsonMap<String, Json>, String> {
     let mut row = json!({"properties":{}, "property_revisions":{"ReplicationPV":sequence}});
     row["properties"]["ReplicationPV"] = pv;
     rove_client_core::runtime_snapshot::normalize_node_values(&mut row, None)?;

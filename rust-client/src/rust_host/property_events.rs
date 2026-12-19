@@ -408,6 +408,20 @@ fn motion_bit(key: &str) -> u8 {
     world::MOTION_FIELDS.iter().position(|&field| field == key).map_or(0, |i| 1 << i)
 }
 
+// The live adapter already expands PV and marks the derived fields. Direct
+// deltas can instead carry only PV; use the commit path's decoder for these.
+fn packed_motion(action: &Json) -> Option<serde_json::Map<String, Json>> {
+    let pv = if action.get("property").or_else(|| action.get("key")).and_then(Json::as_str) == Some("ReplicationPV") {
+        action.get("value")?
+    } else {
+        action.get("fields")?.get("ReplicationPV")?
+    };
+    if physics_silent(action, "ReplicationPV") && action["fields"].get("CFrame").is_some() {
+        return None;
+    }
+    world::motion_row(pv.clone(), action["sequence"].as_u64().unwrap_or_default()).ok()
+}
+
 // Run only after successful commit. Independent bits let an explicit pose
 // notify listeners even when velocities in that same packet are silent.
 pub(super) fn record_motion_mask(world: &mut world::World, action: &Json) {
@@ -417,11 +431,15 @@ pub(super) fn record_motion_mask(world: &mut world::World, action: &Json) {
     }
     let Some(id) = action["id"].as_str() else { return };
     let masked = action.get("_physics_fields").is_some();
-    if !masked && world.received_motion_masks.is_empty() { return; }
     if !matches!(action["kind"].as_str(), Some("set" | "set_property")) { return; }
+    let packed = packed_motion(action);
+    if !masked && packed.is_none() && world.received_motion_masks.is_empty() { return; }
     let old = world.received_motion_masks.get(id).copied().unwrap_or_default();
-    if !masked && old == 0 { return; }
+    if !masked && packed.is_none() && old == 0 { return; }
     let mut next = old;
+    if let Some(row) = packed {
+        for key in row.keys() { next |= motion_bit(key); }
+    }
     let mut update = |key: &str| {
         let bit = motion_bit(key);
         if bit == 0 { return; }
@@ -795,6 +813,23 @@ fn prepare_where<'a>(
             }
         }
         let received = previous.is_some() || action["sequence"].as_u64().is_some();
+        if received && is_basepart && fields.contains_key("ReplicationPV") {
+            if let Some(mut row) = packed_motion(action) {
+                // Explicit fields win ties. Do not install the derived value
+                // first or it would replace the baseline for the explicit edit.
+                for key in world::MOTION_FIELDS {
+                    if fields.contains_key(key) { continue; }
+                    let Some(value) = row.remove(key) else { continue };
+                    if key == "CFrame" {
+                        for alias in ["Position", "Orientation", "Rotation"] {
+                            let derived = super::movement::part_alias_from_frame(&value, alias).ok();
+                            values.insert(alias.into(), derived.map(Cow::Owned));
+                        }
+                    }
+                    values.insert(key.into(), Some(Cow::Owned(value)));
+                }
+            }
+        }
         let received_frame = fields
             .get("CFrame")
             .copied()
@@ -807,6 +842,7 @@ fn prepare_where<'a>(
             }
         }
         for (&key, &value) in &fields {
+            if received && is_basepart && key == "ReplicationPV" { continue; }
             if key == "Mass" && is_basepart {
                 continue; // Compare the resolved mass once below, including derived changes.
             }
@@ -1482,6 +1518,26 @@ mod tests {
         let keys = |i| receipt.0[&i].iter().map(|c| c.key.as_str()).collect::<Vec<_>>();
         assert_eq!(keys(4), ["CFrame","Position"]);
         assert_eq!(keys(5), ["C0"]);
+    }
+
+    #[test]
+    fn packed_motion_advances_silent_pose_and_velocity_baselines() {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({
+            "version":1,"sequence":0,"nodes":[{"id":"p","class_name":"Part","properties":{}}]
+        }),None).unwrap()));
+        let frame = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+        let mut pv = frame(8);
+        pv["$cframe"]["decoded_velocities"] = json!([[7,0,0],[0,2,0]]);
+        let actions = [
+            json!({"kind":"set","sequence":1,"id":"p","fields":{"ReplicationPV":pv}}),
+            json!({"kind":"set","sequence":2,"id":"p","fields":{"CFrame":frame(8),
+                "Velocity":{"$vector3":[7,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,2,0]}}}),
+            json!({"kind":"set","sequence":3,"id":"p","fields":{"ReplicationPV":pv,"CFrame":frame(12),
+                "Velocity":{"$vector3":[9,0,0]}}}),
+        ];
+        let receipt = prepare(&Lua::new(),&ctx,&actions,Some(0));
+        assert_eq!(receipt.rows(),1,"{:?}",receipt.0.keys());
+        assert_eq!(receipt.0[&2].iter().map(|c| c.key.as_str()).collect::<Vec<_>>(),["CFrame","Position","Velocity"]);
     }
 
     #[test]
