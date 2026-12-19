@@ -429,11 +429,14 @@ fn thin_step_above_walk_limit_needs_a_jump_between_samples() -> mlua::Result<()>
             curb.Anchored,curb.Parent=true,workspace
             set(1.4)
             assert(clear:CheckOcclusionAsync(1)==2,"raised mesh")
-            -- Triangle faces above .25 also trigger the separate floating
-            -- overhang check. Keep the shell below that threshold.
-            local top=options.CollisionFidelity and .8 or .2
-            curb.Position=v(.37,top-.7,0)
+            set(.8)
             assert(clear:CheckOcclusionAsync(1)==-1,"low mesh")
+            for _,dir in {-1,1} do
+                assert(route(false,dir).Status==Enum.PathStatus.Success,"low mesh route")
+            end
+            curb.Size=v(.06,.4,24)
+            curb.Position=v(.37,.6,0)
+            assert(clear:CheckOcclusionAsync(1)==2,"floating mesh with same top")
             curb:Destroy()
         end
     "#).exec()

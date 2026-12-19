@@ -1110,6 +1110,8 @@ enum ShapeGeometry {
     },
     Triangle {
         pts: [[f64; 3]; 3],
+        shell: Option<std::rc::Rc<super::geometry::FixedGeometry>>,
+        upper: std::cell::OnceCell<bool>,
     },
 }
 
@@ -1484,7 +1486,7 @@ mod curved_clearance_tests {
     fn triangle_support_slope_is_independent_of_winding() {
         let mut pts = [[0.; 3], [2., 2., 0.], [0., 4., 2.]];
         for _ in 0..2 {
-            let floor = ShapeGeometry::Triangle { pts };
+            let floor = ShapeGeometry::triangle(pts,None);
             let (_, height, up) = floor.column::<true>(0.5, 0.5).unwrap();
             assert_eq!(height, 1.5);
             assert!((up - 1. / 6_f64.sqrt()).abs() < 1e-9);
@@ -1534,6 +1536,23 @@ fn poly_planes(half: [f64;3], shape: i64, mut accept: impl FnMut([f64;3], f64) -
 }
 
 impl ShapeGeometry {
+    fn triangle(pts: [[f64;3];3], shell: Option<std::rc::Rc<super::geometry::FixedGeometry>>) -> Self {
+        Self::Triangle { pts, shell, upper: Default::default() }
+    }
+
+    // An upper face of a closed shell isn't a floating slab. Check both
+    // sides at its centroid without assuming a particular winding.
+    fn shell_top(&self) -> bool {
+        let Self::Triangle { pts: [a,b,c], shell: Some(mesh), upper } = self else { return false };
+        *upper.get_or_init(|| {
+            let mut p = [0,1,2].map(|k| (a[k]+b[k]+c[k])/3.);
+            p[1] -= 1e-6;
+            if !mesh.interior(p) { return false; }
+            p[1] += 2e-6;
+            !mesh.interior(p)
+        })
+    }
+
     fn poly_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64, min_up: f64,
         mut visit: impl FnMut(f64,f64) -> bool) -> bool {
         let Self::Polyhedron { frame, half, shape, .. } = self else { return false };
@@ -1780,7 +1799,7 @@ impl ShapeGeometry {
                 }
                 (lo <= hi && lo.is_finite() && hi.is_finite()).then_some((py + lo, py + hi, up))
             }
-            Self::Triangle { pts } => {
+            Self::Triangle { pts, .. } => {
                 // Vertical ray through (x, z) hitting triangle pts.
                 let ax = pts[0][0];
                 let az = pts[0][2];
@@ -1897,7 +1916,7 @@ impl ShapeGeometry {
                 };
                 primitives_overlap(&obstacle, &agent).unwrap_or(true)
             }
-            Self::Triangle { pts } => {
+            Self::Triangle { pts, .. } => {
                 let mut clipped = [[0.0; 2]; 12];
                 let mut count = 0usize;
                 for v in pts {
@@ -2764,7 +2783,7 @@ impl NavWorld {
                                 solid.geom.poly_crossings(center,step,band,0.,|a,b| a < b),
                             ShapeGeometry::Curved { .. } =>
                                 solid.geom.curved_crossings(center,step,band,0.,|a,b| a < b),
-                            ShapeGeometry::Triangle { pts } => raised(pts),
+                            ShapeGeometry::Triangle { pts, .. } => raised(pts),
                             ShapeGeometry::Hull { mesh,index,floors } => floors
                                 .get_or_init(|| mesh.navigation_hull_faces(*index)).iter().any(raised),
                             _ => false,
@@ -2829,7 +2848,7 @@ impl NavWorld {
                     hi = hi.min(p.max(q));
                     lo <= hi
                 };
-                if let ShapeGeometry::Triangle { pts } = &solid.geom {
+                if let ShapeGeometry::Triangle { pts, .. } = &solid.geom {
                     let Some(span) = triangle_support(pts,mid,delta,band,min_up) else { continue };
                     (lo,hi) = span;
                 } else if matches!(solid.geom, ShapeGeometry::Interior(_)) {
@@ -3232,7 +3251,7 @@ impl NavWorld {
                     continue 'expand;
                 }
                 let geom = match triangle {
-                    Some(pts) => ShapeGeometry::Triangle { pts },
+                    Some(pts) => ShapeGeometry::triangle(pts,mesh.closed_shell().then(|| mesh.clone())),
                     None => ShapeGeometry::Hull { mesh: mesh.clone(), index, floors: Default::default() },
                 };
                 let piece = SolidObstacle {
@@ -3491,7 +3510,7 @@ impl NavWorld {
                         solids.push(SolidObstacle {
                             clearance_scale: 1.,
                             bounds,
-                            geom: ShapeGeometry::Triangle { pts },
+                            geom: ShapeGeometry::triangle(pts,None),
                             cost_mult,
                             label: String::new(),
                             is_truss: false,
@@ -3638,6 +3657,7 @@ impl NavWorld {
                     floor_y + 0.08,
                     head_y - 0.02,
                 )
+                && !obs.geom.shell_top()
             {
                 return None;
             }
@@ -3734,7 +3754,7 @@ impl NavWorld {
                                 .all(|(a,b,h)| clip(h+a,b) && clip(h-a,-b)) { return false; }
                             (center[1]+half[1],0.)
                         }
-                        ShapeGeometry::Triangle { pts } => {
+                        ShapeGeometry::Triangle { pts, .. } => {
                             let Some(face) = triangle_walk(pts,mid,delta,0.,&mut clip) else { return false };
                             face
                         }
@@ -3754,7 +3774,7 @@ impl NavWorld {
                         mid[k]+reach < obs.bounds.low[k] || mid[k]-reach > obs.bounds.high[k]
                     }) { continue; }
                     let faces = floors.get_or_init(|| mesh.navigation_hull_faces(*index));
-                    if faces.iter().any(|&pts| crosses(&ShapeGeometry::Triangle { pts })) {
+                    if faces.iter().any(|&pts| crosses(&ShapeGeometry::triangle(pts,None))) {
                         return true;
                     }
                 } else if crosses(&obs.geom) {
