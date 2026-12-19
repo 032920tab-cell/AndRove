@@ -825,6 +825,7 @@ pub async fn connect_quic(
 #[cfg(all(feature = "transport", feature = "rbx-rtcio"))]
 pub async fn connect_rbx_rtcio_raw(
     allocation: &IssuedAllocation,
+    delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
 ) -> Result<
     (
         quinn::Endpoint,
@@ -833,14 +834,16 @@ pub async fn connect_rbx_rtcio_raw(
     ),
     TransportError,
 > {
-    // No datagram observer: quic_mux reads unreliable datagrams directly off the
-    // quinn connection, so the DatagramDelivery hook the WebTransport path uses
-    // must not intercept them here.
+    // The delivery observer (if any) is OUTGOING-only (sent/acknowledged/lost by
+    // packet number), so it coexists with quic_mux's own incoming-datagram reads;
+    // installing it lets send_tracked correlate our sent input datagrams with
+    // QUIC acks for the client-prediction clock estimator.
     // Step-by-step diagnostics, gated on ROVE_RAW_DEBUG so production stays quiet.
     // SessionRejected is a catch-all over three distinct steps; these lines name
     // the step and surface the real underlying error during bring-up.
     let dbg = std::env::var_os("ROVE_RAW_DEBUG").is_some();
-    let (endpoint, socket, certificate_failure) = build_quinn_endpoint(allocation, None).await?;
+    let (endpoint, socket, certificate_failure) =
+        build_quinn_endpoint(allocation, delivery).await?;
     if dbg {
         eprintln!("[raw] endpoint built; connecting to {} ...", allocation.endpoint);
     }

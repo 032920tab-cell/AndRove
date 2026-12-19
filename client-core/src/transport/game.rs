@@ -164,9 +164,19 @@ impl GameConnection {
         match self {
             Self::Wt(c) => delivery::send_tracked(c, delivery, wire, sequence, payload, step),
             #[cfg(feature = "rbx-rtcio")]
-            Self::Raw(c) => c
-                .send_unreliable(wire, sequence, payload)
-                .map_err(|_| "held-datagram-send-failed"),
+            Self::Raw(c) => {
+                // Raw QUIC datagram: the on-wire bytes are the Roblox packet
+                // itself, so register that exact packet (the outgoing observer's
+                // `sent` callback sees the same bytes) and send it on the quinn
+                // connection. Mirrors the WebTransport arm, which must additionally
+                // H3-wrap the on-wire form.
+                let packet = crate::channels::encode_datagram(wire, sequence, payload)
+                    .map_err(|_| "delivery-framing-invalid")?;
+                delivery.register(packet.clone(), step)?;
+                c.quic_connection()
+                    .send_datagram(bytes::Bytes::from(packet))
+                    .map_err(|_| "delivery-submission-failed")
+            }
         }
     }
 

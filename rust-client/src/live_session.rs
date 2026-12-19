@@ -4761,8 +4761,11 @@ pub fn run_with_options(
             if rove_client_core::transport::transport_mode()
                 == rove_client_core::transport::TransportMode::RbxRtcioRaw
             {
-                let (e, c, s) =
-                    rove_client_core::transport::connect_rbx_rtcio_raw(&allocation).await?;
+                let (e, c, s) = rove_client_core::transport::connect_rbx_rtcio_raw(
+                    &allocation,
+                    Some(delivery.clone()),
+                )
+                .await?;
                 return Ok::<_, TransportError>((e, GameConnection::Raw(c), s));
             }
             let (e, c, s) = rove_client_core::transport::connect_webtransport_with_delivery(
