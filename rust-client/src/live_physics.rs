@@ -2416,6 +2416,7 @@ pub(crate) struct ColliderMemo {
     pending_links: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     pending_parts: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     pair_rules: std::collections::HashSet<Arc<str>>,
+    physics_service: Option<Arc<str>>,
     terrain_ids: Vec<Arc<str>>,
     terrain_window: Option<([f64;3],f64)>,
     water_runs: Vec<Collider>,
@@ -3499,6 +3500,7 @@ fn received_surfaces_near(
     memo.pending_links.clear();
     memo.pending_parts.clear();
     memo.pair_rules.clear();
+    memo.physics_service = view.physics_service_id().map(Arc::from);
     let mut blocked = std::collections::HashSet::new();
     memo.terrain_ids.clear();
     let mut terrain_ranges = Vec::new();
@@ -5099,7 +5101,11 @@ impl LocalPrediction {
             && self.collider_memo.receive_links(view,class_parents,character.as_deref());
         let streamed = self.cached_colliders.is_some() && self.simulator.as_ref().is_some_and(|sim|
             self.collider_memo.streamed_into_path(sim,view,class_parents,character.as_deref()));
-        if recenter || links_changed || streamed { self.cached_colliders = None; }
+        if recenter || links_changed || streamed
+            || self.collider_memo.physics_service.as_deref() != view.physics_service_id()
+        {
+            self.cached_colliders = None;
+        }
         let collider_throttle_expired = self.cached_colliders.as_ref().is_none_or(|entry| {
             let age = now_monotonic - entry.built_at;
             !((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
@@ -6413,6 +6419,37 @@ mod tests {
             let (&index, motion) = sim.floor_motion.iter().next().unwrap();
             assert_eq!(sim.surfaces.collider(index).center, [60.,0.,0.]);
             assert_eq!(motion.linear, [8.,0.,0.]);
+        }
+    }
+
+    #[test]
+    fn prediction_tracks_service_collision_rules_across_streaming() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        assert_eq!(p.report()["ground_collider_count"], 1);
+        let service = json!({"id":"1:8","class_name":"PhysicsService","properties":{
+            "CollisionGroups":"Default^0^0"}});
+        for (seq, mut action, expected) in [
+            (11,json!({"kind":"create","node":service}),0),
+            (12,json!({"kind":"set","id":"1:8","fields":{"CollisionGroups":"Default^0^-1"}}),1),
+            (13,json!({"kind":"set","id":"1:8","fields":{"CollisionGroups":"Default^0^0"}}),0),
+            (14,json!({"kind":"remove","id":"1:8"}),1),
+            (15,json!({"kind":"create","node":service}),0),
+            (16,json!({"kind":"set","id":"1:4","fields":{"CollisionGroups":""}}),1),
+        ] {
+            action["sequence"] = json!(seq);
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[action]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind: 131, world_sequence: seq, world_delta: delta.into(),
+                events: vec![], pings: vec![], tags: vec![], regions: vec![],
+                metadata: vec![], property_changes: vec![],
+            });
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + (seq-10) as f64 * 0.005).unwrap();
+            assert_eq!(p.report()["ground_collider_count"], expected, "sequence {seq}");
         }
     }
 

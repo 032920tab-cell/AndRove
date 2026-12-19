@@ -408,7 +408,7 @@ fn validate_collision_rows(rows: &[(u8, &str, u32)]) -> Option<()> {
 }
 
 fn with_collision_rows<T>(
-    view: &WorldView, root: &str, service: Option<&str>,
+    view: &WorldView, root: &str,
     read: impl FnOnce(&[(u8, &str, u32)]) -> T,
 ) -> Option<T> {
     const DEFAULT: &[(u8, &str, u32)] = &[(0, "Default", u32::MAX)];
@@ -450,7 +450,7 @@ fn with_collision_rows<T>(
     }
     if let Some(v) = view
         .get_property(root, "CollisionGroups")
-        .or_else(|| service.and_then(|id| view.get_property(id, "CollisionGroups")))
+        .or_else(|| view.physics_service_id().and_then(|id| view.get_property(id, "CollisionGroups")))
     {
         let raw = bytes(&v)?;
         let text = std::str::from_utf8(&raw).ok()?;
@@ -507,11 +507,7 @@ impl CharacterGroups {
 
 impl ReceivedGroups {
     pub(crate) fn read(view: &WorldView, workspace: &str) -> Option<Self> {
-        Self::with_service(view, workspace, None)
-    }
-
-    fn with_service(view: &WorldView, workspace: &str, service: Option<&str>) -> Option<Self> {
-        with_collision_rows(view, workspace, service, |rows| {
+        with_collision_rows(view, workspace, |rows| {
             let mut masks = [0; 32];
             for &(id, _, mask) in rows { masks[id as usize] = mask; }
             Self {
@@ -791,7 +787,6 @@ const INDEX_REFRESH_SECONDS: f64 = 1.0;
 #[derive(Default)]
 pub(crate) struct ListenerIndex {
     scanned: bool,
-    physics_service: Option<Arc<str>>,
     /// Keep detached transmitters so a later Parent edit reactivates them.
     transmitters: HashSet<Arc<str>>,
     /// Seats and VehicleSeats (touch-interested without a script).
@@ -812,12 +807,6 @@ pub(crate) struct ListenerIndex {
 }
 
 impl ListenerIndex {
-    pub fn touch_groups(&self, view: &WorldView, workspace: &str) -> Option<ReceivedGroups> {
-        let service = self.physics_service.as_deref()
-            .filter(|id| view.class_name(id) == Some("PhysicsService"));
-        ReceivedGroups::with_service(view, workspace, service)
-    }
-
     /// The current listeners (as last built), for the report.
     pub fn items(&self) -> &[Item] {
         &self.items
@@ -880,11 +869,8 @@ impl ListenerIndex {
         if !self.scanned {
             self.transmitters.clear();
             self.seats.clear();
-            self.physics_service = None;
             view.for_each_node(|n| {
-                if n.class_name() == "PhysicsService" {
-                    self.physics_service = Some(n.shared_id());
-                } else if n.class_name() == "TouchTransmitter" {
+                if n.class_name() == "TouchTransmitter" {
                     self.transmitters.insert(n.shared_id());
                 } else if is_seat(n.class_name()) {
                     self.seats.insert(n.shared_id());
@@ -898,9 +884,7 @@ impl ListenerIndex {
         for id in std::mem::take(&mut self.created) {
             dirty |= self.ancestors.contains(id.as_str()) || self.listener_ids.contains(id.as_str());
             if let Some(n) = view.read_only_node(&id) {
-                if n.class_name() == "PhysicsService" {
-                    self.physics_service = Some(n.shared_id());
-                } else if n.class_name() == "TouchTransmitter" {
+                if n.class_name() == "TouchTransmitter" {
                     self.transmitters.insert(n.shared_id());
                     dirty = true;
                 } else if is_seat(n.class_name()) {
@@ -1382,16 +1366,12 @@ impl Scene {
     pub fn build(view: &WorldView, parents: &HashMap<String, String>) -> Self {
         let mut out = Self::default();
         let mut listeners = HashSet::new();
-        let mut service: Option<Arc<str>> = None;
         let mut roots = Vec::new();
         view.for_each_node(|n| {
             match n.class_name() {
                 "MaterialService" if out.material_service.is_none() => out.material_service = Some(n.shared_id()),
                 "MaterialVariant" if out.variants.len() <= 4096 => out.variants.push(n.shared_id()),
                 _ => {}
-            }
-            if n.class_name() == "PhysicsService" {
-                service = Some(n.shared_id());
             }
             if n.class_name() == "Workspace" {
                 roots.push(n.shared_id());
@@ -1453,7 +1433,7 @@ impl Scene {
             }
         });
         for root in roots {
-            if let Some(table) = ReceivedGroups::with_service(view, &root, service.as_deref()) {
+            if let Some(table) = ReceivedGroups::read(view, &root) {
                 out.groups.insert(root, table);
             }
         }

@@ -491,9 +491,8 @@ impl Simulation {
         // CanTouch remains independent of the collision matrix by default.
         let group_filtered =
             scene::field(view, root_workspace, "TouchesUseCollisionGroups") == Some(json!(true));
-        self.listeners.listeners(view, parents, now);
-        let groups = group_filtered.then(|| self.listeners.touch_groups(view, root_workspace)).flatten();
-        let listeners = self.listeners.items();
+        let listeners = self.listeners.listeners(view, parents, now);
+        let groups = group_filtered.then(|| scene::ReceivedGroups::read(view, root_workspace)).flatten();
         let c = &mut self.character;
         c.listeners = listeners.len();
         let generation = |id: &str| view.read_only_node(id).and_then(|n| n.created_sequence());
