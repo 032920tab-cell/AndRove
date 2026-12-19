@@ -373,6 +373,39 @@ fn routes_around_tall_wall_and_ignores_non_collidable_parts() -> mlua::Result<()
 }
 
 #[test]
+fn mesh_shell_does_not_support_a_walk_across_an_internal_slot() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local model=Instance.new("Model")
+        for _,side in {-1,1} do
+            local deck=Instance.new("Part",model)
+            deck.Size=v(32,1,12)
+            deck.Position=v(.5+side*16.3,-.5,0)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored=true
+        mesh.Parent=workspace
+        local bridge=Instance.new("Part",workspace)
+        bridge.Anchored,bridge.Size,bridge.Position=true,v(.8,1,12),v(.5,-.5,0)
+        local function route()
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge
+            })
+            p:ComputeAsync(v(-16,1,0),v(16,1,0))
+            return p
+        end
+        local p=route()
+        assert(#p:GetWaypoints()==2 and p:CheckOcclusionAsync(1)==-1,"connected deck")
+        bridge.CanCollide=false
+        assert(p:CheckOcclusionAsync(1)==2,"mesh bounds hid the slot")
+        assert(route().Status==Enum.PathStatus.NoPath,"walked over mesh slot")
+        bridge.CanCollide=true
+        assert(p:CheckOcclusionAsync(1)==-1,"rejoined deck")
+    "#).exec()
+}
+
+#[test]
 fn sliding_bridge_detects_gaps_between_walk_samples() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"

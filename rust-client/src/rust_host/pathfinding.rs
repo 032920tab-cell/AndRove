@@ -2597,6 +2597,23 @@ fn snap_rings_keep_original_tie_order_without_interior_points() {
     }
 }
 
+// Clip a horizontal walk projection against the three barycentric
+// half-spaces, returning the face height and its rate along the walk.
+fn triangle_walk([a,b,c]: &[[f64;3];3], mid: [f64;3], delta: [f64;3], tolerance: f64,
+    mut clip: impl FnMut(f64,f64) -> bool) -> Option<(f64,f64)> {
+    let u = [0,1,2].map(|k| b[k]-a[k]);
+    let v = [0,1,2].map(|k| c[k]-a[k]);
+    let det = u[0]*v[2]-u[2]*v[0];
+    if det.abs() < 1e-9 { return None; }
+    let coords = |x:f64,z:f64| ((x*v[2]-z*v[0])/det,(z*u[0]-x*u[2])/det);
+    let (s,t) = coords(mid[0]-a[0],mid[2]-a[2]);
+    let (ds,dt) = coords(delta[0],delta[2]);
+    if !clip(s+tolerance,ds) || !clip(t+tolerance,dt) || !clip(1.-s-t+tolerance,-ds-dt) {
+        return None;
+    }
+    Some((a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1]))
+}
+
 impl NavWorld {
     // A point sample on either bank does not prove the space between
     // them is supported. Reject uncovered intervals, leaving actual
@@ -2628,13 +2645,29 @@ impl NavWorld {
                     hi = hi.min(p.max(q));
                     lo <= hi
                 };
-                if let ShapeGeometry::AxisAlignedYBox {center,half,rot_xz:r} = &solid.geom {
+                if let ShapeGeometry::Triangle { pts } = &solid.geom {
+                    let mut inside = |a:f64,d:f64| {
+                        if d > 0. { lo = lo.max(-a/d); }
+                        else if d < 0. { hi = hi.min(-a/d); }
+                        else if a < 0. { return false; }
+                        lo <= hi
+                    };
+                    let Some((height,slope)) = triangle_walk(pts,mid,delta,1e-6,&mut inside)
+                        else { continue };
+                    let gap = mid[1]-height;
+                    let rate = delta[1]-slope;
+                    if !inside(band+gap,rate) || !inside(band-gap,-rate) { continue; }
+                } else if matches!(solid.geom, ShapeGeometry::Interior(_)) {
+                    // The shell tests containment, not support. Only the
+                    // mesh's individual faces can bridge an opening.
+                    continue;
+                } else if let ShapeGeometry::AxisAlignedYBox {center,half,rot_xz:r} = &solid.geom {
                     if b.high[1] > mid[1]+margin { continue; }
                     let mut axis = |x:f64,z:f64,h:f64| clip(
                         x*(mid[0]-center[0])+z*(mid[2]-center[2]),x*delta[0]+z*delta[2],h);
                     if !axis(r[0],r[2],half[0]) || !axis(r[1],r[3],half[2]) { continue; }
                 } else {
-                    // Conservative bounds for curved and mesh supports.
+                    // Conservative bounds for curved and convex supports.
                     if ![0,2].into_iter().all(|k| clip(mid[k]-(b.low[k]+b.high[k])*0.5,
                         delta[k],(b.high[k]-b.low[k])*0.5)) { continue; }
                 }
@@ -3544,16 +3577,9 @@ impl NavWorld {
                                 .all(|(a,b,h)| clip(h+a,b) && clip(h-a,-b)) { return false; }
                             (center[1]+half[1],0.)
                         }
-                        ShapeGeometry::Triangle { pts:[a,b,c] } => {
-                            let u = [0,1,2].map(|k| b[k]-a[k]);
-                            let v = [0,1,2].map(|k| c[k]-a[k]);
-                            let det = u[0]*v[2]-u[2]*v[0];
-                            if det.abs() < 1e-9 { return false; }
-                            let coords = |x:f64,z:f64| ((x*v[2]-z*v[0])/det,(z*u[0]-x*u[2])/det);
-                            let (s,t) = coords(mid[0]-a[0],mid[2]-a[2]);
-                            let (ds,dt) = coords(delta[0],delta[2]);
-                            if !clip(s,ds) || !clip(t,dt) || !clip(1.-s-t,-ds-dt) { return false; }
-                            (a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1])
+                        ShapeGeometry::Triangle { pts } => {
+                            let Some(face) = triangle_walk(pts,mid,delta,0.,&mut clip) else { return false };
+                            face
                         }
                         _ => return false,
                     };
