@@ -382,6 +382,32 @@ pub(super) struct Graph {
     edges: HashMap<NodeKey, Vec<Edge>>,
 }
 
+#[test]
+fn crowded_transfer_keeps_nearby_stop_across_bin_boundary() {
+    let (lua,ctx,_) = crate::rust_host::pathfinding_tests::setup();
+    lua.load(r#"
+        for _,x in {-1.25,0.75} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(1,2,1),Vector3.new(x,-1,1)
+        end
+    "#).exec().unwrap();
+    let params = AgentParameters::default();
+    let bounds = Bounds { low: [-16.;3], high: [16.;3] };
+    let mut nav = NavWorld::build(&ctx,&params,bounds).unwrap();
+    let stop = |x,z| Stop { pos:[x,0.,z], cost:1., label:String::new() };
+    // Sixteen older stops on a separate island are within the distance
+    // limit but unreachable on foot. The last two share a narrow deck.
+    for x in (0..16).map(|i| -1.25+i as f64*0.02).chain([0.5,0.7]) {
+        nav.links.push(Link { stops:[stop(x,1.),stop(-1.,1.4)], cost:1.,
+            label:String::new(), both:false });
+    }
+    let graph = Graph::build(&nav,&params,[0.;3],2.,bounds,|_,_| ColumnLayers::default());
+    for (a,b) in [(16,17),(17,16)] {
+        assert!(graph.from(key(a,0)).iter().any(|edge| edge.to == key(b,0)));
+        assert!(!graph.from(key(a,0)).iter().any(|edge| edge.action==ACTION_WALK && edge.to.gx<16));
+    }
+}
+
 impl Graph {
     fn connect(&mut self, from: NodeKey, to: NodeKey, position: [f64; 3], cost: f32, action: i32) {
         self.edges.entry(from).or_default().push(Edge {
@@ -413,6 +439,7 @@ impl Graph {
         let step_reach = STEP_CLIMB.max(params.step_band());
         let mut shared = HashMap::new();
         let mut stops: HashMap<(i16, i16), Vec<(NodeKey, &Stop)>> = HashMap::new();
+        let mut candidates = Vec::new();
         for (idx, link) in nav.links.iter().enumerate() {
             for (side, stop) in link.stops.iter().enumerate() {
                 let here = key(idx, side);
@@ -443,16 +470,13 @@ impl Graph {
                 // Two distinct stops can share a narrow platform without
                 // any intervening grid node. Check only local stops, and
                 // cap the extra work when a creator stacks hundreds of links.
-                let mut neighbors = 0;
-                'near: for dx in -1..=1 {
+                candidates.clear();
+                for dx in -1..=1 {
                     for dz in -1..=1 {
                         let Some(group) = stops.get(&(bin.0 + dx, bin.1 + dz)) else {
                             continue;
                         };
                         for &(prior, peer) in group {
-                            if neighbors >= 16 {
-                                break 'near;
-                            }
                             if prior.gx == here.gx
                                 || (peer.pos[1] - stop.pos[1]).abs() > step_reach
                                 || (peer.pos[0] - stop.pos[0]).hypot(peer.pos[2] - stop.pos[2])
@@ -460,14 +484,25 @@ impl Graph {
                             {
                                 continue;
                             }
-                            neighbors += 1;
-                            if check_walk_step(nav, params, peer.pos, stop.pos) {
-                                graph.connect(prior, here, stop.pos, stop.cost as f32, ACTION_WALK);
-                            }
-                            if check_walk_step(nav, params, stop.pos, peer.pos) {
-                                graph.connect(here, prior, peer.pos, peer.cost as f32, ACTION_WALK);
-                            }
+                            candidates.push((prior, peer));
                         }
+                    }
+                }
+                // Bin order is unrelated to reachability. Keep the nearest
+                // candidates when crowded, with deterministic ties.
+                if candidates.len() > 16 {
+                    candidates.select_nth_unstable_by(16, |(ka,a),(kb,b)| {
+                        distance(a.pos,stop.pos).total_cmp(&distance(b.pos,stop.pos))
+                            .then_with(|| (ka.gx,ka.gz).cmp(&(kb.gx,kb.gz)))
+                    });
+                    candidates.truncate(16);
+                }
+                for &(prior, peer) in &candidates {
+                    if check_walk_step(nav, params, peer.pos, stop.pos) {
+                        graph.connect(prior, here, stop.pos, stop.cost as f32, ACTION_WALK);
+                    }
+                    if check_walk_step(nav, params, stop.pos, peer.pos) {
+                        graph.connect(here, prior, peer.pos, peer.cost as f32, ACTION_WALK);
                     }
                 }
                 stops.entry(bin).or_default().push((here, stop));
