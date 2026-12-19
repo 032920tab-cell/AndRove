@@ -202,6 +202,7 @@ pub(super) struct Cuts {
     split: [usize; 3],
     indices: CutRuns,
     pending: Option<PendingCuts>,
+    pub(super) undo: Option<Vec<([i32; 3], Option<Voxel>)>>,
 }
 
 impl Cuts {
@@ -233,7 +234,8 @@ impl Cuts {
         // Even below the memory limit an aligned edit may need no
         // subdivision at all. Keep the direct path for native grids.
         let pending = (needs_edges || factor > 1).then(PendingCuts::default);
-        if needs_edges || g.occupancy.len() > 1_000_000 / factor {
+        let potentially_oversized = needs_edges || g.occupancy.len() > 1_000_000 / factor;
+        if potentially_oversized {
             let [_, ny, nz] = g.shape;
             let mut first = g.shape;
             let mut end = [0; 3];
@@ -263,10 +265,17 @@ impl Cuts {
             split,
             indices: CutRuns::default(),
             pending,
+            undo: potentially_oversized.then(Vec::new),
         })
     }
 
+    fn intersects(&self, min: [i32; 3], end: [i32; 3]) -> bool {
+        (0..3).all(|i| f64::from(end[i]) * CELL_SIZE > self.origin[i]
+            && f64::from(min[i]) * CELL_SIZE < self.origin[i] + self.pitch[i] * self.shape[i] as f64)
+    }
+
     pub(super) fn record(&mut self, pos: [i32; 3]) {
+        if self.undo.is_some() && !self.intersects(pos, pos.map(|x| x.saturating_add(1))) { return; }
         if let Some(cells) = &mut self.pending {
             cells.push(pos);
             return;
@@ -327,15 +336,24 @@ impl Cuts {
         }
     }
 
-    pub(super) fn apply(mut self, ctx: &WorldRef, id: &str) {
+    fn check_fit(&mut self, edges: [impl IntoIterator<Item = i32>; 3]) -> mlua::Result<bool> {
+        let exact = self.fit_budget(edges);
+        if !exact && self.undo.is_some() {
+            return Err(err("Terrain subdivision exceeds the 1000000 cell grid limit"));
+        }
+        Ok(exact)
+    }
+
+    pub(super) fn apply(mut self, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
         if let Some(pending) = self.pending.take() {
             let mut cells = match pending {
-                PendingCuts::Empty => return,
+                PendingCuts::Empty => return Ok(()),
                 PendingCuts::Ordered { min, max, last } if last == max => {
                     let end = max.map(|x| x.saturating_add(1));
-                    self.fit_budget(std::array::from_fn(|i| [min[i], end[i]]));
+                    self.check_fit(std::array::from_fn(|i| [min[i], end[i]]))?;
                     self.record_box(min, end);
-                    return self.update(ctx, id, MATERIAL_AIR);
+                    self.update(ctx, id, MATERIAL_AIR);
+                    return Ok(());
                 }
                 PendingCuts::Ordered { min, max, last } => PendingCuts::prefix(min, max, last),
                 PendingCuts::Scattered(cells) => cells,
@@ -356,13 +374,13 @@ impl Cuts {
                 (i64::from(max[i]) - i64::from(min[i]) + 1) as u64));
             if volume == cells.len() as u64 {
                 let end = max.map(|x| x.saturating_add(1));
-                self.fit_budget(std::array::from_fn(|i| [min[i], end[i]]));
+                self.check_fit(std::array::from_fn(|i| [min[i], end[i]]))?;
                 self.record_box(min, end);
             } else {
                 // Only exposed faces require subdivision. Adjacent edits
                 // can share a coarse cell, even on an irregular brush.
                 let edges = std::array::from_fn(|axis| exposed_edges(&cells, axis));
-                let exact = self.fit_budget(edges);
+                let exact = self.check_fit(edges)?;
                 for cell in cells {
                     let end = cell.map(|x| x.saturating_add(1));
                     if exact {
@@ -381,6 +399,7 @@ impl Cuts {
             }
         }
         self.update(ctx, id, MATERIAL_AIR);
+        Ok(())
     }
 
     fn source_index(&self, i: usize) -> usize {
@@ -401,18 +420,19 @@ impl Cuts {
         max: [i32; 3],
         matches: impl Fn(i32) -> bool,
         to: i32,
-    ) {
+    ) -> mlua::Result<()> {
+        if !self.intersects(min, max) { return Ok(()); }
         {
             let w = ctx.borrow();
             let Some(source) = Snapshot::read(&w, id) else {
-                return;
+                return Ok(());
             };
             if self.pending.take().is_some() {
-                self.fit_budget(std::array::from_fn(|i| [min[i], max[i]]));
+                self.check_fit(std::array::from_fn(|i| [min[i], max[i]]))?;
             }
             let [xs, ys, zs] = self.ranges(min, max);
             if xs.is_empty() || ys.is_empty() || zs.is_empty() {
-                return;
+                return Ok(());
             }
             for x in xs {
                 for y in ys.clone() {
@@ -426,6 +446,7 @@ impl Cuts {
             }
         }
         self.update(ctx, id, to);
+        Ok(())
     }
 
     fn update(self, ctx: &WorldRef, id: &str, target: i32) {

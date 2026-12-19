@@ -6670,6 +6670,12 @@ pub(crate) mod terrain_voxels {
                 if self.cells.len() < MAX_TERRAIN_CELLS || self.cells.contains_key(&cell)
                     || voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
                     cuts.record(cell);
+                    if let Some(undo) = &mut cuts.undo {
+                        let old = self.cells.get(&cell).copied();
+                        if old.is_some() || (voxel.material != MATERIAL_AIR && voxel.occupancy != 0) {
+                            undo.push((cell, old));
+                        }
+                    }
                 }
             }
             if voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
@@ -6872,10 +6878,19 @@ pub(crate) mod terrain_voxels {
             }
             let grid = entry.grids.entry(terrain_id.to_owned()).or_default();
             grid.cuts = cuts;
-            let res = f(grid);
+            let mut res = f(grid);
             let edited = grid.edited.take();
-            if let Some(cuts) = grid.cuts.take() {
-                cuts.apply(ctx, terrain_id);
+            if let Some(mut cuts) = grid.cuts.take() {
+                let undo = cuts.undo.as_mut().map(std::mem::take);
+                if let Err(error) = cuts.apply(ctx, terrain_id) {
+                    // The snapshot has not been changed. Undo the sparse
+                    // side in reverse order, including water and bounds.
+                    for (cell, old) in undo.unwrap_or_default().into_iter().rev() {
+                        grid.set_cell(cell, old.unwrap_or_else(|| Voxel::new(MATERIAL_AIR, 0)))?;
+                    }
+                    grid.edited = None;
+                    res = Err(error);
+                }
             }
             if grid.is_empty() {
                 grid.clear();
@@ -8378,7 +8393,7 @@ pub(crate) mod terrain_voxels {
             }
         }
         if let Some(cuts) = snapshot::Cuts::new(ctx, id) {
-            cuts.replace(ctx, id, c_min, c_max_excl, matches, target);
+            cuts.replace(ctx, id, c_min, c_max_excl, matches, target)?;
         }
         let volume = (0..3).map(|i| (c_max_excl[i] - c_min[i]) as usize).product::<usize>();
         mutate_grid(ctx, id, false, |grid| {

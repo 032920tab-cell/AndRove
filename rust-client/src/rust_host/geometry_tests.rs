@@ -1869,6 +1869,38 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn terrain_over_budget_edits_leave_sparse_and_received_geometry_in_sync() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4096,4096,4],
+            "dimensions":[1,1,1],"occupancy":[true],"material":896
+        }}
+    })]);
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        local function hit(x)
+            return workspace:Raycast(v(x,2,-4),v(0,0,7)).Material
+        end
+        t:FillBlock(CFrame.new(-2,2,2),v(4,4,4),m.Grass)
+        local region=Region3.new(v(-4,0,0),v(4,4,4))
+        for _,edit in {
+            function() t:FillBlock(CFrame.new(0,2,2),v(8,4,4),m.Air) end,
+            function() t:FillBlock(CFrame.new(0,2,2),v(8,4,4),m.Water) end,
+            function() t:ReplaceMaterial(region,4,m.Rock,m.Sand) end,
+        } do
+            local ok,why=pcall(edit)
+            assert(not ok and string.find(why,"subdivision"),tostring(why))
+            local values=t:ReadVoxels(region,4)
+            assert(values[1][1][1]==m.Grass and values[2][1][1]==m.Rock)
+            assert(hit(-2)==m.Grass and hit(2)==m.Rock)
+        end
+        t:FillBlock(CFrame.new(2,2048,2),v(4,4096,4),m.Air)
+        assert(not workspace:Raycast(v(2,2,-4),v(0,0,7)))
+    "#).exec()
+}
+
+#[test]
 fn aligned_terrain_edits_keep_native_resolution_until_a_partial_cut() -> mlua::Result<()> {
     let (lua, world) = spatial_test_world(vec![json!({
         "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
