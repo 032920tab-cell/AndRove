@@ -1077,6 +1077,7 @@ impl Nearby<'_> {
             }
             let [px, py, pz] = m.position;
             let mut rotating = None;
+            let mut drift = params.launch_drift;
             let landing = m.step_with_contacts(
                 &self.world,
                 &dims,
@@ -1111,11 +1112,16 @@ impl Nearby<'_> {
                     else { (walk.base, 0., [0.; 2]) }
                 },
                 |index, hit| {
+                    if let Some(hit) = &hit { hit.clip_launch(&mut drift); }
                     let fraction = hit.as_ref().map_or(1., |c| c.fraction);
                     let remaining = (steps as f64 - step as f64 - fraction) * (h / steps as f64);
                     touch(index, hit, remaining);
                 },
             );
+            if airborne && !m.grounded {
+                walk.base[0] = drift[0];
+                walk.base[2] = drift[1];
+            }
             if let (Some(floor), Some(hit)) = (m.floor, landing) {
                 let remaining = (steps as f64 - step as f64 - hit.fraction) * (h / steps as f64);
                 touch(floor.collider, Some(hit), remaining);

@@ -401,6 +401,22 @@ pub(crate) struct BodyContact {
     pub fraction: f64,
 }
 
+impl BodyContact {
+    /// Remove only the inherited speed actually stopped by a wall. Steering
+    /// away can already be cancelling part of the launch contribution.
+    pub(crate) fn clip_launch(&self, drift: &mut [f64; 2]) {
+        let [x, y, z] = self.normal;
+        if y.abs() >= 0.3 || *drift == [0.; 2] { return; }
+        let into = self.velocity[0] * x + self.velocity[2] * z;
+        let inherited = drift[0] * x + drift[1] * z;
+        if into < 0. && inherited < 0. {
+            let removed = into.max(inherited) / (x * x + z * z);
+            drift[0] -= removed * x;
+            drift[1] -= removed * z;
+        }
+    }
+}
+
 impl Motion {
     pub(crate) fn new(position: Vec3, velocity: Vec3, grounded: bool) -> Self {
         Self {

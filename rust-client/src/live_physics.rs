@@ -728,7 +728,9 @@ impl LivePhysicsSimulator {
                 }
                 let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
                 (base, 0., [0.; 2])
-            }, |_, _| {});
+            }, |_, hit| {
+                if let Some(hit) = hit { hit.clip_launch(&mut self.launch_drift); }
+            });
         if swimming {
             self.motion.grounded = false;
             self.motion.floor = None;
@@ -8291,6 +8293,24 @@ mod tests {
         let [vx,vy,vz] = jumping.state.velocity;
         assert!((vx-0.9).abs()<1e-7 && (vz+0.9).abs()<1e-7);
         assert!((vy-(51.8-jumping.gravity*jumping.stepper.step_seconds)).abs()<1e-7);
+    }
+
+    #[test]
+    fn airborne_wall_hit_does_not_restore_launch_speed_after_wall_disappears() {
+        for speed in [12., 360.] {
+            let mut body = snapshot();
+            body.body.center = [0., 8., 0.];
+            body.surfaces = vec![Aabb::new([0.52, 0., -5.], [0.7, 20., 5.]).unwrap()];
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.launch_drift = [speed, 7.];
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert!(!sim.state.grounded);
+            assert!(sim.state.velocity[0].abs() < 1e-6);
+            sim.set_surfaces(Arc::new(CollisionWorld::default()));
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert!(sim.state.velocity[0].abs() < 1e-6, "{:?}", sim.state);
+            assert!((sim.state.velocity[2] - 7.).abs() < 1e-6);
+        }
     }
 
     #[test]

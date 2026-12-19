@@ -4884,6 +4884,24 @@ fn jump_transfers_to_a_replacement_deck_only_with_contact() {
 }
 
 #[test]
+fn airborne_wall_hit_keeps_only_tangential_conveyor_momentum() {
+    run(r#"
+        local belt=block(0,1,0,80,2,80)
+        belt.AssemblyLinearVelocity=v(12,0,7)
+        local wall=block(1.25,8,0,.5,16,40)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        h.Jump=true
+        steps(2)
+        assert(math.abs(root.AssemblyLinearVelocity.X)<.001,tostring(root.AssemblyLinearVelocity))
+        wall:Destroy()
+        steps(1)
+        local speed=root.AssemblyLinearVelocity
+        assert(math.abs(speed.X)<.001 and math.abs(speed.Z-7)<.001,tostring(speed))
+    "#);
+}
+
+#[test]
 fn local_jump_switches_conveyors_at_the_ballistic_contact_time() {
     run(r#"
         workspace.Gravity=200
