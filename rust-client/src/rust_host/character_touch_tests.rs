@@ -780,6 +780,12 @@ fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
             assert(pad.CollisionGroup == group, tostring(pad.CollisionGroup))
             assert(pad.CollisionGroupId == (if group=="Ghost" then 3 else 0))
             assert(pad:CanCollideWith(root) == allowed)
+            local copy = pad:Clone()
+            copy.Parent = workspace
+            assert(copy.CollisionGroup == group, "clone name: "..copy.CollisionGroup)
+            assert(copy.CollisionGroupId == pad.CollisionGroupId, "clone id: "..copy.CollisionGroupId)
+            assert(copy:CanCollideWith(root) == allowed)
+            copy:Destroy()
             local ray = workspace:Raycast(Vector3.new(1.75,6,0),-Vector3.yAxis*5)
             assert((ray ~= nil and ray.Instance == pad) == allowed)
         end
@@ -792,6 +798,9 @@ fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
         (3,"CollisionGroupReplicate",json!("\u{0}Default"),"Default","+-+"),
         (4,"CollisionGroupId",json!(3),"Ghost","+-+-"),
     ] {
+        if seq == 4 {
+            lua.load("pad.CollisionGroup = 'Ghost'; pad.CollisionGroup = 'Default'").exec().unwrap();
+        }
         world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":seq,
             "actions":[{"kind":"set","sequence":seq,"id":"pad","fields":{(key):v}}]}),None).unwrap();
         pump(&lua,&ctx,&sched,3);

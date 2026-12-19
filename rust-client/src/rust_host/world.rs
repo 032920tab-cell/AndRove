@@ -3530,6 +3530,8 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
     node.local_overrides.remove(key);
     if matches!(key, "CollisionGroup" | "CollisionGroupReplicate") {
         node.local_overrides.remove("CollisionGroupId");
+    } else if key == "CollisionGroupId" {
+        node.local_overrides.remove("CollisionGroup");
     }
     if let Some(canonical) = super::world_aliases::canonical_key(&node.class_name, key) {
         node.local_overrides.remove(canonical);
@@ -9055,12 +9057,24 @@ pub fn clone_instance_tree(
                 properties.insert(key.into(), get_property(ctx, source_id, key)?);
             }
         }
-        // A cloned numeric group is superseded by a later named assignment.
-        // Do not resurrect it when the next clone flattens that assignment.
-        if original.local_overrides.contains_key("CollisionGroup")
-            && !original.local_overrides.contains_key("CollisionGroupId")
+        // Clones have no receipt revisions. Flatten competing membership
+        // fields before the snapshot tie-break can resurrect an older value.
+        // Keep explicit local IDs, including unregistered IDs on local clones.
+        if !original.local_overrides.contains_key("CollisionGroupId")
+            && properties.contains_key("CollisionGroupId")
         {
-            properties.remove("CollisionGroupId");
+            if original.local_overrides.contains_key("CollisionGroup") {
+                properties.remove("CollisionGroupId");
+            } else if original.server_owned
+                && (properties.contains_key("CollisionGroup") || properties.contains_key("CollisionGroupReplicate"))
+            {
+                if received_group_id(&ctx.borrow(), source_id).is_some() {
+                    properties.remove("CollisionGroup");
+                    properties.remove("CollisionGroupReplicate");
+                } else {
+                    properties.remove("CollisionGroupId");
+                }
+            }
         }
         // Flattening overrides discards the source pose and dimensions
         // needed to interpret world-space triangle vertices.
