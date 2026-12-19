@@ -776,6 +776,8 @@ impl Liquid {
                 budget-=1;
                 add(start,end,[0,255]);
             } else {
+                // First unvisited layer per X/Z column, relative to the query.
+                let mut next_y = [0u8;64];
                 for y in start[1]..=end[1] {
                     match layer {
                         Layer::Slab {..}=>unreachable!(),
@@ -792,22 +794,53 @@ impl Liquid {
                             while z<=end[2] {
                                 let base=Self::key([start[0],y,z]).1;
                                 let row=&cells[base..base+width];
+                                let column=base%64;
+                                let level=(y-start[1]) as u8;
                                 let first_z=z;
                                 z+=1;
                                 while z<=end[2] {
                                     let next=base+8*(z-first_z) as usize;
-                                    if &cells[next..next+width]!=row {break;}
+                                    if &cells[next..next+width]!=row
+                                        || next_y[next%64..next%64+width]!=next_y[column..column+width] {break;}
                                     z+=1;
                                 }
                                 let mut x=start[0];
                                 while x<=end[0] {
                                     let first_x=x;
-                                    let pair=row[(x-start[0]) as usize];
-                                    while x<end[0] && row[(x-start[0]+1) as usize]==pair {x+=1;}
-                                    if pair[1]>pair[0] {
+                                    let offset=(x-start[0]) as usize;
+                                    let pair=row[offset];
+                                    let consumed=next_y[column+offset]>level;
+                                    while x<end[0] {
+                                        let i=(x-start[0]+1) as usize;
+                                        if row[i]!=pair || (next_y[column+i]>level)!=consumed {break;}
+                                        x+=1;
+                                    }
+                                    if !consumed && pair[1]>pair[0] {
                                         if budget==0 {return false;}
                                         budget-=1;
-                                        add([first_x,y,first_z],[x,y,z-1],pair);
+                                        let mut top=pair[1];
+                                        let mut last_y=y;
+                                        let len=(x-first_x+1) as usize;
+                                        let rows=(z-first_z) as usize;
+                                        // Only an uninterrupted water column can be
+                                        // represented by a single bottom/top pair.
+                                        while top==255 && last_y<end[1] {
+                                            let above=base+offset+64*(last_y-y+1) as usize;
+                                            let next=cells[above];
+                                            if next[0]!=0 || next[1]==0 || !(0..rows).all(|r| {
+                                                let i=above+8*r;
+                                                cells[i..i+len].iter().all(|&v|v==next)
+                                            }) {break;}
+                                            last_y+=1;
+                                            top=next[1];
+                                        }
+                                        if last_y>y {
+                                            for r in 0..rows {
+                                                let i=column+offset+8*r;
+                                                next_y[i..i+len].fill((last_y-start[1]+1) as u8);
+                                            }
+                                        }
+                                        add([first_x,y,first_z],[x,last_y,z-1],[pair[0],top]);
                                     }
                                     x+=1;
                                 }
@@ -980,6 +1013,72 @@ mod tests {
         out.extend((raw.len() as u32).to_le_bytes());
         out.extend(frame);
         out
+    }
+
+    #[test]
+    fn irregular_water_slabs_cover_each_clipped_wet_cell_once() {
+        let mut lake = Liquid::default();
+        let mut seed = 123u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as usize
+        };
+        for _ in 0..128 {
+            let mut tile = [[0,0];512];
+            for i in 0..512 {
+                tile[i] = match draw()%8 {
+                    0 => [0,0],
+                    1 => [170,255],
+                    2 => [0,40],
+                    3 if i%8>0 => tile[i-1],
+                    4 if i%64>=8 => tile[i-8],
+                    _ => [0,255],
+                };
+            }
+            lake.write_layer([0;3], &tile);
+            let lo = [0;3].map(|_| (draw()%4) as i32);
+            let hi = [0;3].map(|_| 7-(draw()%4) as i32);
+            let mut restored = [[0,0];512];
+            assert!(lake.visit(lo,hi,512,|a,b,[base,top]| {
+                assert!((0..3).all(|i| lo[i]<=a[i] && a[i]<=b[i] && b[i]<=hi[i]));
+                for y in a[1]..=b[1] { for z in a[2]..=b[2] { for x in a[0]..=b[0] {
+                    let i = Liquid::key([x,y,z]).1;
+                    assert_eq!(restored[i], [0,0]);
+                    restored[i] = [if y==a[1] {base} else {0}, if y==b[1] {top} else {255}];
+                }}}
+            }));
+            for y in lo[1]..=hi[1] { for z in lo[2]..=hi[2] { for x in lo[0]..=hi[0] {
+                let i = Liquid::key([x,y,z]).1;
+                assert_eq!(restored[i], tile[i]);
+            }}}
+        }
+    }
+
+    #[test]
+    fn stacked_water_cuts_preserve_partial_ends_air_gaps_and_clipping() {
+        let mut lake = Liquid::default();
+        let mut tile = [[0,0];512];
+        for (y, level) in [[190,255],[0,255],[0,60],[0,0],[12,255],[0,255],[0,255],[0,24]]
+            .into_iter().enumerate() {
+            for z in 1..7 {
+                let i = y*64+z*8+2;
+                tile[i..i+3].fill(level);
+            }
+        }
+        lake.write_layer([0,-1,0], &tile);
+        let cuts = |lo,hi| {
+            let mut result = Vec::new();
+            assert!(lake.visit(lo,hi,2,|a,b,v| result.push((a,b,v))));
+            result
+        };
+        assert_eq!(cuts([0,-8,0],[7,-1,7]), vec![
+            ([2,-8,1],[4,-6,6],[190,60]),
+            ([2,-4,1],[4,-1,6],[12,24]),
+        ]);
+        assert_eq!(cuts([3,-7,2],[6,-2,5]), vec![
+            ([3,-7,2],[4,-6,5],[0,60]),
+            ([3,-4,2],[4,-2,5],[12,255]),
+        ]);
     }
 
     #[test]
@@ -1402,11 +1501,11 @@ mod tests {
         let mut tile=[[0,0];512];
         for row in tile.chunks_exact_mut(8) {row[0]=[0,255];}
         for x in -8..8 {lake.write_layer([x,0,0],&tile);}
-        // One channel per tile and Y layer, previously 1024 separate cuts.
+        // Each channel spans all eight Y layers in its tile.
         let mut cuts=0;
-        assert!(lake.visit([-64,0,0],[63,7,7],128,|_,_,_|cuts+=1));
-        assert_eq!(cuts,128);
-        assert!(!lake.visit([-64,0,0],[63,7,7],127,|_,_,_|{}));
+        assert!(lake.visit([-64,0,0],[63,7,7],16,|_,_,_|cuts+=1));
+        assert_eq!(cuts,16);
+        assert!(!lake.visit([-64,0,0],[63,7,7],15,|_,_,_|{}));
         for (rot,size) in [
             (rove_client_core::physics::IDENTITY_ROTATION,[512.,32.,32.]),
             ([0.,0.,1.,0.,1.,0.,-1.,0.,0.],[32.,32.,512.]),
