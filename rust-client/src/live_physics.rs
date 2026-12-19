@@ -1352,6 +1352,17 @@ impl LivePhysicsSimulator {
         self.set_limited_mover(velocity, axes, None)
     }
 
+    // A horizontal line controls only its own direction. Never restore
+    // that component on release, or discard the perpendicular one when
+    // a script refreshes the command in midair.
+    fn free_launch_motion(drift: [f64; 2], axes: humanoid_motion::MoverAxes) -> [f64; 2] {
+        if !axes.vertical_free() || drift == [0.; 2] {
+            return [0.; 2];
+        }
+        let [x, _, z] = axes.apply([drift[0], 0., drift[1]], [0.; 3]);
+        [x, z]
+    }
+
     fn set_limited_mover(
         &mut self,
         velocity: Option<[f64; 3]>,
@@ -1365,7 +1376,6 @@ impl LivePhysicsSimulator {
             if v.iter().any(|c| !c.is_finite() || c.abs() > 1.0e6) {
                 return Err(LivePhysicsError::InvalidIntent);
             }
-            self.launch_drift = [0.; 2];
             if limit.is_none() {
                 let v = axes.apply(self.state.velocity, v);
                 self.state.velocity = v;
@@ -1374,6 +1384,12 @@ impl LivePhysicsSimulator {
                 }
                 self.sync_motion_from_body();
             }
+        }
+        if self.mover_velocity.is_some() {
+            self.launch_drift = Self::free_launch_motion(self.launch_drift, self.mover_axes);
+        }
+        if velocity.is_some() && (self.mover_velocity.is_none() || axes != self.mover_axes) {
+            self.launch_drift = Self::free_launch_motion(self.launch_drift, axes);
         }
         self.mover_velocity = velocity;
         self.mover_axes = axes;
@@ -10873,6 +10889,32 @@ mod tests {
                     "steer={steer} belt={belt} {:?}", sim.state);
                 assert_eq!(sim.state.velocity, [6., 0., walk + belt]);
             }
+        }
+    }
+
+    #[test]
+    fn line_updates_and_release_preserve_only_uncontrolled_launch_motion() {
+        use humanoid_motion::MoverAxes;
+        let line = MoverAxes::Line([1., 0., 0.]);
+        for update in [None, Some(6.), Some(9.)] {
+            let mut body = snapshot();
+            body.body.center[1] = 0.5;
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+                linear: [12., 0., 3.], spin: [0.; 3], center: [0.; 3],
+            })]));
+            sim.set_mover_target(Some([6., 0., 0.]), line).unwrap();
+            assert!(sim.step_once([0.; 3], Some(50.), None).unwrap());
+            if let Some(speed) = update {
+                sim.set_mover_target(Some([speed, 0., 0.]), line).unwrap();
+            }
+            sim.step_once([0., 0., 1.], None, None).unwrap();
+            assert_eq!(sim.state.velocity[0], update.unwrap_or(6.));
+            assert_eq!(sim.state.velocity[2], 13., "update={update:?}");
+            sim.release_mover([0.; 3]).unwrap();
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [0., 3.]);
         }
     }
 
