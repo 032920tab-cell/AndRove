@@ -365,7 +365,13 @@ fn cylinder_cap(
     let a = half[0] * rot[3].abs();
     let b = extent - a;
     let height = (2. * wet.fraction - 1.) * extent;
-    wet.clip_plane = Some(([rot[3], rot[4], rot[5]], height));
+    // Use the axle-derived rim projection for both buoyancy and drag.
+    // A rounded frame can leave a radial component even when the extent
+    // solver has snapped the cylinder to a vertical axis.
+    let radial_length = rot[4].hypot(rot[5]);
+    let factor = if b > 0. && radial_length > 0. { b / (half[1] * radial_length) } else { 0. };
+    let normal = [rot[3], rot[4] * factor, rot[5] * factor];
+    wet.clip_plane = Some((normal, height));
     // Coordinates along the uphill axis and the uphill radius. At each
     // radial coordinate t, the wet length fraction is clamp(c - k*t, 0, 1).
     let (fraction, axial, radial, gradient) = if b <= a * 1e-8 {
@@ -400,8 +406,8 @@ fn cylinder_cap(
     let side = if radial == 0. { 0. } else { radial / b };
     let offset = mul_mat_vec(rot, [
         half[0] * rot[3].signum() * axial,
-        half[1].powi(2) * rot[4] * side,
-        half[2].powi(2) * rot[5] * side,
+        half[1].powi(2) * normal[1] * side,
+        half[2].powi(2) * normal[2] * side,
     ]);
     wet.fraction = fraction.min(1.);
     wet.gradient = gradient.max(0.);
@@ -519,6 +525,25 @@ fn box_waterline_matches_integrated_columns() {
             let error = len3(sub3(scale3(wet.center, wet.fraction), reference));
             assert!((wet.fraction - volume*norm).abs() < 2e-5 && error < 2e-5,
                 "{roll} {pitch} {f}: {wet:?} vs {reference:?}, error {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn thin_upright_disk_has_no_spurious_rim_drag_at_quarter_turn() {
+    let half = [0.05, 100., 100.];
+    let noise = std::f32::consts::FRAC_PI_2.cos() as f64;
+    for sign in [-1., 1.] {
+        for f in [0.00001, 0.5, 0.99999] {
+            let rot = [noise, -sign, 0., sign, noise, 0., 0., 0., 1.];
+            let extent = extents(2, &rot, half)[1];
+            assert_eq!(extent, half[0]);
+            let mut wet = water::Immersion { fraction:f, ..Default::default() };
+            cylinder_cap(&mut wet, [0.;3], &rot, half, extent);
+            let spin = wet_spin(2, half, &rot, [0.;3], &wet, [1.,0.,0.]);
+            assert!((spin[0] - 5000.).abs() < 1e-8 && spin[1].abs() < 1e-8,
+                "fraction {f}: {spin:?}");
         }
     }
 }
