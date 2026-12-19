@@ -686,23 +686,36 @@ impl Rewind {
                 if scene.support_key(i) != *key { return false; }
                 let candidate = scene.collider(i);
                 if candidate == shape { return true; }
+                if *key == 0 || candidate.kind != shape.kind || candidate.half != shape.half
+                    || candidate.climbable != shape.climbable
+                    || (candidate.center[1]-shape.center[1]).abs() >= FLOOR_SNAP {
+                    return false;
+                }
                 // A level deck may translate or yaw between builds. Its
                 // vertical axis is local Y for a block, X for a cylinder.
                 // Check both frames so a tilted edge cannot become a deck.
                 use crate::collision_world::ShapeKind;
-                let axis = match shape.kind {
-                    ShapeKind::Block => 1,
-                    ShapeKind::Cylinder => 0,
-                    _ => return false,
-                };
-                let upright = |r: &[f64;9]| r[axis].abs()<1e-7 && r[6+axis].abs()<1e-7
+                let upright = |r: &[f64;9],axis:usize| r[axis].abs()<1e-7 && r[6+axis].abs()<1e-7
                     && (r[3+axis].abs()-1.).abs()<1e-7;
-                *key != 0 && candidate.kind == shape.kind && candidate.half == shape.half
-                    && upright(&shape.rotation) && upright(&candidate.rotation)
-                    && candidate.climbable == shape.climbable
-                    && (candidate.center[1]-shape.center[1]).abs() < FLOOR_SNAP
-                    && candidate.contains([shape.center[0],candidate.center[1],shape.center[2]])
-                    && shape.contains([candidate.center[0],shape.center[1],candidate.center[2]])
+                let axis = usize::from(shape.kind == ShapeKind::Block);
+                if matches!(shape.kind,ShapeKind::Block | ShapeKind::Cylinder)
+                    && upright(&shape.rotation,axis) && upright(&candidate.rotation,axis) {
+                    return candidate.contains([shape.center[0],candidate.center[1],shape.center[2]])
+                        && shape.contains([candidate.center[0],shape.center[1],candidate.center[2]]);
+                }
+                // A translating ramp can retain its supporting plane even
+                // when its center lies outside the other solid. Check both
+                // footprints and reject changes in face or contact height.
+                if !matches!(shape.kind,ShapeKind::Block | ShapeKind::Wedge | ShapeKind::CornerWedge)
+                    || shape.rotation != candidate.rotation { return false; }
+                let top = shape.maximum[1].max(candidate.maximum[1]) + 1.;
+                let reach = top - shape.minimum[1].min(candidate.minimum[1]);
+                [shape.center,candidate.center].into_iter().all(|[x,_,z]| {
+                    let hit = |c: &crate::collision_world::Collider|
+                        c.raycast([x,top,z],[0.,-1.,0.],reach);
+                    matches!((hit(shape),hit(candidate)),(Some((a,n)),Some((b,m)))
+                        if n==m && n[1]>0. && (a-b).abs()<FLOOR_SNAP)
+                })
             });
             let Some(new) = matches.next() else { return false; };
             if matches.next().is_some() { return false; }

@@ -9398,6 +9398,41 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_takeoff_on_laterally_shifted_ramp() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.body.center = [10.,8.,0.];
+        body.body.half_size = [1.,3.,0.5];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.set_humanoid_shape(2.,45.);
+        let ramp = |z| {
+            let rot = [0.,0.,1.,0.,1.,0.,-1.,0.,0.];
+            let wedge = Collider::new(ShapeKind::Wedge,[10.,5.,z],rot,[10.,10.,20.],false).unwrap();
+            let mut scene = CollisionWorld::new(vec![wedge]);
+            scene.set_support_key(0,123);
+            Arc::new(scene)
+        };
+        sim.set_surfaces(ramp(0.));
+        sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
+            linear:[0.,0.,6.],spin:[0.;3],center:[10.,5.,0.],
+        })]));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,Some(server_pose(96,[10.,8.,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        let mut pose = server_pose(104,sim.state.center,0.);
+        pose.center[2] += 1.;
+        rewind.record_input(1,105,StepInput { direction:[0.;3],jump:Some(50.) });
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        assert_eq!(expected.velocity[2],6.);
+        sim.set_surfaces(ramp(0.25));
+        rewind.advance(&mut sim,112,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert!((sim.state.center[2]-expected.center[2]-1.).abs()<1e-8);
+    }
+
+    #[test]
     fn predicted_takeoff_works_while_running_up_and_down_a_ramp() {
         use prediction_rewind::{Rewind, StepInput};
         for x in [1., -1.] {
