@@ -310,6 +310,12 @@ pub(super) fn segment_distance(t: f64, limit: f64) -> Option<f64> {
 }
 
 fn ray_triangle(
+    o: [f64; 3], d: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], limit: f64,
+) -> Option<(f64, [f64; 3])> {
+    triangle_hit::<false>(o,d,a,b,c,limit)
+}
+
+fn triangle_hit<const HALF_OPEN: bool>(
     o: [f64; 3],
     d: [f64; 3],
     a: [f64; 3],
@@ -347,6 +353,15 @@ fn ray_triangle(
     }
     let det = wa + wb + wc;
     if det == 0. { return None; }
+    if HALF_OPEN {
+        // Give an edge to just one projected triangle per sheet. Normalize
+        // orientation first so reversing a face cannot change ownership.
+        let owns = |p: [f64;3], q: [f64;3]| {
+            (p[1] < q[1] || (p[1] == q[1] && p[0] < q[0])) == (det > 0.)
+        };
+        if (wa == 0. && !owns(v,w)) || (wb == 0. && !owns(w,u))
+            || (wc == 0. && !owns(u,v)) { return None; }
+    }
     let t = (wa*u[2] + wb*v[2] + wc*w[2]) / (det*d[z]);
     let t = segment_distance(t, limit)?;
     let mut n = cross(sub(b, a), sub(c, a));
@@ -570,7 +585,11 @@ fn ray_mesh_points(
         }
         best
     };
-    if (!front_faces_only && blocked_origin.is_none()) || !mesh_is_closed(&tris) {
+    if !front_faces_only && blocked_origin.is_none() {
+        return Ok(nearest(&tris));
+    }
+    let (closed,welded) = mesh_closure(&tris);
+    if !closed {
         return Ok(nearest(&tris));
     }
     // A corner probe must start in free space, even when its ray is
@@ -588,13 +607,34 @@ fn ray_mesh_points(
     // shared by several triangles counts once.
     let mut hits: Vec<(f64, [f64; 3])> = tris
         .iter()
-        .filter_map(|t| ray_triangle(o, d, t[0], t[1], t[2], f64::MAX))
+        .filter_map(|t| if welded {
+            triangle_hit::<true>(o,d,t[0],t[1],t[2],f64::MAX)
+        } else { ray_triangle(o, d, t[0], t[1], t[2], f64::MAX) })
         .collect();
     if !hits.iter().any(|h| segment_distance(h.0, limit).is_some()) {
         return Ok(None);
     }
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-    hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9 * a.0.abs().max(b.0.abs()).max(1.));
+    if welded {
+        // Two touching solids contribute an exit and an entry at the
+        // same distance. Neither is a boundary of the combined volume.
+        let mut kept = 0;
+        let mut i = 0;
+        while i < hits.len() {
+            let start = i;
+            let t = hits[i].0;
+            i += 1;
+            while i < hits.len() && (hits[i].0-t).abs() <= 1e-9*t.abs().max(1.) { i += 1; }
+            if (i-start)%2 == 1 {
+                hits[kept] = hits[start];
+                kept += 1;
+            }
+        }
+        hits.truncate(kept);
+        if hits.is_empty() { return Ok(None); }
+    } else {
+        hits.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9 * a.0.abs().max(b.0.abs()).max(1.));
+    }
     let d_len = d[0].hypot(d[1]).hypot(d[2]);
     let at = |t: f64| [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
     // Is the stretch just after the first crossing inside the solid? Probe it
@@ -650,7 +690,11 @@ fn paired_edges(edges: &MeshEdges, allow_welds: bool) -> bool {
     odd.is_empty()
 }
 
+#[cfg(test)]
 fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
+    mesh_closure(tris).0
+}
+fn mesh_closure(tris: &[[[f64; 3]; 3]]) -> (bool,bool) {
     let key = |v: [f64; 3]| v.map(|x| if x == 0. { 0 } else { x.to_bits() });
     let mut edges: std::collections::HashMap<([u64; 3], [u64; 3]), usize> =
         std::collections::HashMap::with_capacity(tris.len() * 3 / 2);
@@ -661,7 +705,7 @@ fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
             *edges.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
         }
     }
-    paired_edges(&edges, true)
+    (paired_edges(&edges, true), edges.values().any(|&n| n>2))
 }
 /// Odd/even containment along three skewed axes, majority vote (as in
 /// geometry_part_queries), so an axis that grazes an edge is outvoted.
@@ -672,13 +716,11 @@ fn mesh_contains(tris: &[[[f64; 3]; 3]], p: [f64; 3], work: &mut usize) -> mlua:
     }
     let mut inside = 0;
     for axis in [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]] {
-        let mut hits: Vec<f64> = tris
+        let hits = tris
             .iter()
-            .filter_map(|t| ray_triangle(p, axis, t[0], t[1], t[2], f64::MAX).map(|h| h.0))
-            .collect();
-        hits.sort_by(f64::total_cmp);
-        hits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.));
-        inside += usize::from(hits.len() % 2 == 1);
+            .filter(|t| triangle_hit::<true>(p, axis, t[0], t[1], t[2], f64::MAX).is_some())
+            .count();
+        inside += usize::from(hits % 2 == 1);
     }
     Ok(inside >= 2)
 }

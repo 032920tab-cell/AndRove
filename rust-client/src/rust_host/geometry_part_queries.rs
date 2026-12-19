@@ -653,15 +653,14 @@ impl Body {
                 // Odd/even containment preserves cavities and disconnected
                 // shells. Three directions avoid an edge-aligned parity ray.
                 let mut inside = 0;
-                let mut hits = Vec::new();
                 let axes = [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]];
                 for (i, axis) in axes.into_iter().enumerate() {
-                    hits.clear();
+                    let mut odd = false;
                     let candidates = index.ray_faces(self.bounds, p, axis, m.faces.len(), work)?;
                     for id in candidates {
                         charge(work, 1)?;
                         let face = &m.faces[id];
-                        if let Some((t, _)) = ray_triangle(
+                        if let Some((t, _)) = triangle_hit::<true>(
                             p,
                             axis,
                             m.vertices[face[0]],
@@ -672,12 +671,10 @@ impl Body {
                             if t <= CONTACT_EPS {
                                 return Ok(true);
                             }
-                            hits.push(t);
+                            odd = !odd;
                         }
                     }
-                    hits.sort_by(f64::total_cmp);
-                    hits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.));
-                    inside += usize::from(hits.len() % 2 == 1);
+                    inside += usize::from(odd);
                     // Only cast a third ray to break a split vote.
                     if i == 1 && inside != 1 {
                         return Ok(inside == 2);
@@ -915,7 +912,7 @@ impl PieceIndex {
         }))
     }
 
-    // Parity rays sort their hits by distance, so face order is irrelevant.
+    // Parity rays only toggle membership, so face order is irrelevant.
     // Clip the positive ray to the mesh box before looking up its axis span.
     fn ray_faces<'a>(&'a self, bounds: Bounds, p: V3, d: V3, count: usize, work: &mut usize)
         -> mlua::Result<impl Iterator<Item = usize> + 'a + use<'a>>

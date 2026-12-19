@@ -4472,6 +4472,39 @@ fn corner_rays_stop_inside_mesh_solids_but_not_cavities() -> mlua::Result<()> {
 }
 
 #[test]
+fn shared_mesh_faces_do_not_split_solid_interiors() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v=Vector3.new
+        local model=Instance.new("Model")
+        for _,x in {0,8} do
+            local p=Instance.new("Part",model)
+            p.Size,p.Position=Vector3.one*8,v(x,0,0)
+        end
+        local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+        mesh.Anchored,mesh.Parent=true,workspace
+        local probe=Instance.new("Part",workspace)
+        probe.Anchored,probe.Size=true,Vector3.one*.25
+        for _,x in {3.5,4.5} do
+            probe.Position=v(x,0,0)
+            assert(table.find(workspace:GetPartsInPart(probe),mesh),"lost interior "..x)
+            assert(workspace:ArePartsTouchingOthers({mesh},0),"missing contact")
+        end
+        probe:Destroy()
+        for _,dir in {-1,1} do
+            for _,y in {0,.7} do
+                local origin=v(4-dir,y,0)
+                local delta=v(dir*24,0,0)
+                assert(not workspace:Raycast(origin,delta),"internal seam")
+                assert(not workspace:Spherecast(origin,.2,delta),"interior sweep")
+                local entry=workspace:Raycast(v(4-dir*12,y,0),delta)
+                assert(entry and entry.Instance==mesh and math.abs(entry.Distance-4)<.001,"outer face")
+            end
+        end
+    "#).exec()
+}
+
+#[test]
 fn touching_others_accounts_for_welded_interiors_at_each_tolerance() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     lua.load(r#"
