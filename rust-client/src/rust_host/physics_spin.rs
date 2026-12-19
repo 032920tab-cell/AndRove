@@ -1217,6 +1217,68 @@ fn supports_foot(fixed: &Solid, foot: [f64;3], tolerance: f64) -> bool {
     round::surface_distance(offset,&fixed.rotation,half,fixed.shape as u8).1 <= tolerance
 }
 
+// The center is outside the support hull iff all contact rays fit in
+// an open half-plane. Keep the two extreme rays around a fixed anchor
+// instead of storing and sorting every clipped triangle vertex.
+#[derive(Default)]
+struct SupportSpan {
+    anchor: Option<[f64;2]>,
+    left: [f64;2],
+    right: [f64;2],
+    contains: bool,
+    area: bool,
+}
+
+impl SupportSpan {
+    fn add(&mut self, p: [f64;2]) {
+        if self.balanced() { return; }
+        if p == [0.;2] {
+            self.contains = true;
+            return;
+        }
+        let Some(a) = self.anchor else {
+            self.anchor = Some(p);
+            self.left = p;
+            self.right = p;
+            return;
+        };
+        let cross = |u:[f64;2], v:[f64;2]| u[0]*v[1]-u[1]*v[0];
+        let side = cross(a,p);
+        if side == 0. {
+            if a[0]*p[0]+a[1]*p[1] < 0. { self.contains = true; }
+            return;
+        }
+        self.area = true;
+        if side > 0. && cross(self.left,p)>0. { self.left = p; }
+        if side < 0. && cross(self.right,p)<0. { self.right = p; }
+        if cross(self.right,self.left) <= 0. { self.contains = true; }
+    }
+
+    fn balanced(&self) -> bool { self.contains && self.area }
+}
+
+#[test]
+fn streaming_support_span_matches_polygon_for_permuted_contacts() {
+    let mut seed = 23_u64;
+    for count in 0..24 {
+        for _ in 0..200 {
+            let mut sample = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 32) % 9) as f64 - 4.
+            };
+            let mut points: Vec<_> = (0..count).map(|_| [sample(),0.,sample()]).collect();
+            let hull = round::convex_boundary(points.clone());
+            let expected = hull.len() >= 4 && hull.windows(2).all(|p| cross3(p[0],p[1])[1] <= 1e-10);
+            for _ in 0..2 {
+                let mut span = SupportSpan::default();
+                for &[x,_,z] in &points { span.add([x,z]); }
+                assert_eq!(span.balanced(),expected,"{points:?}");
+                points.reverse();
+            }
+        }
+    }
+}
+
 // A gap below the center is stable if the clipped support polygon
 // surrounds its projection. Work in the plane of the contact, not XZ.
 fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
@@ -1225,10 +1287,10 @@ fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
     let seed = if n[0].abs()<0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
     let z = normalize3(cross3(seed,n));
     let x = cross3(n,z);
-    let mut points = Vec::new();
+    let mut span = SupportSpan::default();
     let mut posed = None;
     for (tile,target,point) in tiles {
-        let mut emit = |r| points.push([dot3(r,x),0.,dot3(r,z)]);
+        let mut emit = |r| span.add([dot3(r,x),dot3(r,z)]);
         match (source,target) {
             (None,None) if part.shape==2 || tile.shape==2 => {
                 if let Some((face,_)) = round::member_contact(part,&tile,[0.;3]) {
@@ -1256,8 +1318,7 @@ fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
             }
         }
     }
-    let hull = round::convex_boundary(points);
-    hull.len() >= 4 && hull.windows(2).all(|p| cross3(p[0],p[1])[1] <= 1e-10)
+    span.balanced()
 }
 
 // A rigid surface split into tiles still has one friction footprint.
