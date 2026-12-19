@@ -667,19 +667,13 @@ fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
     } else {
         None
     };
-    let (node_parent, node_class, node_revision) = ctx
+    let (node_parent, node_class) = ctx
         .borrow()
         .nodes
-        .with_node(id, |node| {
-            (
-                node.parent.clone(),
-                node.class_name.clone(),
-                node.local_revision,
-            )
-        })
+        .with_node(id, |node| (node.parent.clone(), node.class_name.clone()))
         .ok_or_else(|| err("attachment unavailable"))?;
     let raw = components(ctx, id).ok();
-    let input = json!({"frame":raw,"parent_frame":parent,"parent":node_parent,"class":node_class,"revision":node_revision,
+    let input = json!({"frame":raw,"parent_frame":parent,"parent":node_parent,"class":node_class,
         "sequence":ctx.borrow().sequence,"transform":if node_class=="Bone"{world::get_property(ctx,id,"Transform").ok()}else{None}});
     Ok(format!(
         "{:x}",
@@ -753,8 +747,15 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
         }
     };
     let command = if world::uses_actor_namespace(ctx) {
+        // Actor and root allocate revisions independently. Keep the fence
+        // outside the pose fingerprint so earlier accepted edits can remap it.
+        let w = ctx.borrow();
+        let base = w.nodes.local_revision(id).ok_or_else(|| err("attachment unavailable"))?;
+        let result = fields.keys().fold(w.local_revision_stamp(), |rev, _| rev.wrapping_add(1).max(1));
         Some(
-            json!({"kind":"attachment_pose","id":id,"property":key,"value":input,"fingerprint":fingerprint(ctx,id,key)?}),
+            json!({"kind":"attachment_pose","id":id,"property":key,"value":input,
+                "_base_local_revision":base,"_result_local_revision":result,
+                "fingerprint":fingerprint(ctx,id,key)?}),
         )
     } else {
         None
@@ -799,7 +800,9 @@ pub(crate) fn replay_attachment_pose(
     let input = row
         .get("value")
         .ok_or_else(|| err("attachment command needs a value"))?;
-    let matched = row["fingerprint"]
+    let base = row["_base_local_revision"].as_u64()
+        .ok_or_else(|| err("attachment command needs a revision"))?;
+    let matched = root.borrow().nodes.local_revision(id) == Some(base) && row["fingerprint"]
         .as_str()
         .is_some_and(|expected| fingerprint(root, id, key).is_ok_and(|actual| actual == expected));
     if !matched {

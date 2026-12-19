@@ -25,6 +25,30 @@ fn merge(lua: &Lua, root: &WorldRef, actor: &WorldRef) -> MergeReport {
 }
 
 #[test]
+fn actor_bone_sequence_survives_unrelated_root_changes() {
+    let (lua, root, worker, actor) = setup_worlds();
+    rig(&lua, &root, &actor);
+    worker.load(r#"
+        local a=workspace.Rig.Point
+        a.WorldPosition=Vector3.new(15,2,3)
+        a.Transform=CFrame.new(0,4,0)
+        a.Position=Vector3.new(7,8,9)
+        a.Visible=true
+    "#).exec().unwrap();
+    lua.load("workspace.Part.Anchored=true").exec().unwrap();
+    let report = merge(&lua, &root, &actor);
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    assert_eq!(report.applied, 4);
+    for vm in [&lua, &worker] {
+        vm.load(r#"
+            local a=workspace.Rig.Point
+            assert(a.WorldPosition==Vector3.new(17,8,9))
+            assert(a.Transform.Y==4 and a.Visible and workspace.Part.Anchored)
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn actor_attachment_local_world_and_bone_writes_replay_in_order() {
     let (lua, root, actor_lua, actor) = setup_worlds();
     rig(&lua, &root, &actor);
