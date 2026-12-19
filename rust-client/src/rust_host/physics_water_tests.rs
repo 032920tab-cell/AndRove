@@ -1532,6 +1532,28 @@ fn overlapping_sloped_lakes_share_displacement_and_buoyancy_center() {
 }
 
 #[test]
+fn joined_lakes_upright_cylinder_preserves_waterline_and_spin() {
+    let lakes=[-4,0].into_iter().enumerate().map(|(i,x)|json!({
+        "id":format!("lake{i}"),"class_name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[x,8,-4],
+            "cell_size":[4,4,4],"dimensions":[1,2,2],"occupancy":vec![true;4],
+            "materials":vec![2048;4]}}
+    })).collect();
+    let (_,ctx,_)=tests::setup_world(lakes);
+    for sign in [-1.,1.] {
+        let rot=[0.,-sign,0.,sign,0.,0.,0.,0.,1.];
+        let wet=geometry::terrain_voxels::water::combined_sample(&ctx,
+            &["lake0","lake1"].map(Arc::from),None,2,[0.,16.,0.],&rot,[3.,2.,2.],
+            Some([1.,2.,-1.]),false).unwrap();
+        assert!((wet.fraction-0.5).abs()<1e-9);
+        assert!((wet.gradient-1./6.).abs()<1e-9,"gradient {}",wet.gradient);
+        assert!(len3(sub3(wet.center,[0.,14.5,0.]))<1e-9);
+        // Radius 2, wet height 3: transverse inertia 1+9/12, axial inertia 2.
+        assert!(len3(sub3(wet.spin_load.unwrap(),[1.75,4.,-1.75]))<1e-9);
+    }
+}
+
+#[test]
 fn joined_lakes_sensor_tracks_quarter_turns_edits_and_motion() {
     let lakes=[-4,0].into_iter().enumerate().map(|(i,x)|json!({
         "id":format!("lake{i}"),"class_name":"Terrain","name":format!("Lake{i}"),

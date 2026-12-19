@@ -2553,7 +2553,18 @@ fn clip_oriented(
 ) -> Immersion {
     if body.shape == 2 {
         let mut cut = CylinderCut { omega, ..Default::default() };
-        visit(&mut |a, b, sign| tilted::add(&mut cut, body, a, b, sign));
+        // Axial sections have no side chord at a vertical waterline.
+        // Integrate cardinal cylinders directly so the cap area contributes
+        // to the restoring force, without quadrature per slab.
+        let axle=body.axes[0];
+        if let Some(axis)=(0..3).find(|&i|axle[i].abs()==1.
+            && axle[(i+1)%3]==0. && axle[(i+2)%3]==0.) {
+            let mut size=[body.half[1]*2.;3];
+            size[axis]=body.half[0]*2.;
+            visit(&mut |a,b,sign|cut.add(axis,body.center,size,a,b,sign));
+        } else {
+            visit(&mut |a, b, sign| tilted::add(&mut cut, body, a, b, sign));
+        }
         return cut.finish(body.center);
     }
     let mut cut = box_cut::Cut::with_spin(omega);
