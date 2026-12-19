@@ -86,6 +86,9 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
         let mut poses = Vec::new();
         let mut numbers = Vec::new();
         let mut markers = Vec::new();
+        // A depth-first stream of ASCII kind/depth pairs preserves the exact
+        // parent and sibling order even when several paths are identical.
+        let mut layout = String::new();
         let mut metadata = json!({});
         save(key, &mut metadata, &|| "frame".into())?;
         let mut pending = world::children(ctx, key)
@@ -106,6 +109,7 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
             }
             let node_name = name(ctx, &node)?;
             if world::is_a(ctx, &node, "KeyframeMarker") && path.is_empty() {
+                layout.push_str("M!");
                 save(&node, &mut metadata, &|| format!("marker:{}", markers.len()))?;
                 markers.push(
                     json!({"name":node_name,"value":world::get_property(ctx,&node,"Value")?}),
@@ -113,15 +117,11 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 continue;
             }
             path.push(node_name.clone());
-            let class = if world::is_a(ctx, &node, "Pose") { "Pose" }
-                else if world::is_a(ctx, &node, "NumberPose") { "NumberPose" }
-                else { "Folder" };
-            if class == "Pose" {
-                save(&node, &mut metadata, &|| format!("pose:{}", poses.len()))?;
-            } else {
-                save(&node, &mut metadata, &|| animation_tree::attribute_key(class, &path))?;
-            }
+            let depth = (b' ' + path.len() as u8) as char;
             if world::is_a(ctx, &node, "Pose") {
+                layout.push('P');
+                layout.push(depth);
+                save(&node, &mut metadata, &|| format!("pose:{}", poses.len()))?;
                 let frame = world::get_property(ctx, &node, "CFrame")?;
                 let mut sample = json!({"path":path,"position":frame.get("$cframe").and_then(|v| v.get("position")),"rotation":frame.get("$cframe").and_then(|v| v.get("rotation"))});
                 // Constructor defaults use integers; rebuilt poses use floats.
@@ -156,14 +156,22 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 if world::children(ctx, &node).iter().any(|id| world::is_a(ctx, id, "PoseBase")) {
                     return Err(err("number pose children are unsupported"));
                 }
+                layout.push('N');
+                layout.push(depth);
+                save(&node, &mut metadata, &|| format!("number:{}", numbers.len()))?;
                 numbers.push(json!({"path":path,"value":world::get_property(ctx,&node,"Value")?.as_f64().ok_or_else(||err("invalid number pose value"))?,
                     "weight":world::get_property(ctx,&node,"Weight")?.as_f64().ok_or_else(||err("invalid number pose weight"))?,
                     "easing_style":enum_number(ctx,&node,"EasingStyle",0)?,"easing_direction":enum_number(ctx,&node,"EasingDirection",0)?}));
                 continue;
-            } else if !(world::is_a(ctx, &node, "Folder")
+            } else if world::is_a(ctx, &node, "Folder")
                 && node_name == "FaceControls"
                 && path.len() >= 2
-                && path[path.len() - 2] == "Head")
+                && path[path.len() - 2] == "Head"
+            {
+                save(&node, &mut metadata, &|| format!("folder:{}", layout.len()/2))?;
+                layout.push('F');
+                layout.push(depth);
+            } else
             {
                 // Not a pose (an editor's leftover value object): Roblox ignores it
                 // and everything under it.
@@ -180,6 +188,9 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
             }
         }
         let mut frame = json!({"time":time,"name":name(ctx,key)?,"poses":poses,"number_poses":numbers,"markers":markers});
+        if layout.len() != poses.len() * 2 {
+            frame["preview_layout"] = Json::String(layout);
+        }
         if let Some(attrs) = metadata.get_mut("preview_attributes") {
             frame["preview_attributes"] = attrs.take();
         }

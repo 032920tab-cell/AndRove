@@ -437,6 +437,53 @@ fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
 }
 
 #[test]
+fn local_facial_branches_keep_parents_empty_folders_and_sibling_order() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        local f=Instance.new("Keyframe",seq)
+        for i=1,2 do
+            local head=Instance.new("Pose",f)
+            head.Name="Head"
+            local face=Instance.new("Folder",head)
+            face.Name="FaceControls"
+            face:SetAttribute("Index",i)
+            for j=1,2 do
+                local jaw=Instance.new("NumberPose",face)
+                jaw.Name="JawDrop"
+                jaw.Value=(i*2+j)/8
+                jaw:SetAttribute("Row",i*10+j)
+            end
+            Instance.new("Pose",head).Name="FaceControls"
+            Instance.new("Folder",head).Name="FaceControls"
+            Instance.new("KeyframeMarker",f).Name="Step"
+        end
+        local hash=provider:RegisterAnimationClip(seq)
+        seq:Destroy()
+        local copy=provider:GetAnimationClipAsync(hash)
+        local nodes=copy:GetKeyframes()[1]:GetChildren()
+        assert(#nodes==4)
+        for i=1,2 do
+            assert(nodes[i*2].Name=="Step")
+            local children=nodes[i*2-1]:GetChildren()
+            assert(#children==3 and children[2]:IsA("Pose"))
+            assert(children[1]:GetAttribute("Index")==i)
+            assert(children[3]:IsA("Folder") and #children[3]:GetChildren()==0)
+            local jaws=children[1]:GetChildren()
+            assert(#jaws==2)
+            for j,jaw in jaws do
+                assert(jaw.Value==(i*2+j)/8 and jaw:GetAttribute("Row")==i*10+j)
+            end
+        end
+        assert(provider:RegisterAnimationClip(copy)==hash)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn local_pose_order_and_repeated_branches_survive_registration() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

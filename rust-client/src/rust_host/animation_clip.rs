@@ -103,12 +103,13 @@ impl KeyframeMeta {
     /// Compilation already checked paths, values, easing and weights. Duplicate
     /// keys at the same time force raw storage, so only raw rows can contain
     /// the same channel twice within one frame.
-    pub fn preview_number_count(&self) -> mlua::Result<usize> {
+    pub fn preview_number_count(&self, authored_layout: bool) -> mlua::Result<usize> {
         if let Some(channels) = &self.numbers {
             return Ok(channels.len());
         }
         let Some(rows) = self.field("number_poses") else { return Ok(0) };
         let rows = rows.as_array().ok_or_else(|| err("invalid animation number_poses"))?;
+        if authored_layout { return Ok(rows.len()); }
         let mut seen = std::collections::HashSet::new();
         for row in rows {
             if !seen.insert(&row["path"]) {
