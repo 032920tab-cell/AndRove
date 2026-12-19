@@ -3229,10 +3229,16 @@ fn moving_support_load(
             // A translating pin can exhaust the slack during the last
             // substep. The squared distance is convex over a straight
             // flight, so only the two endpoints can be farthest away.
-            if class == "RopeConstraint" && !driven && angular == [0.; 3] {
+            if angular == [0.; 3] && ((class == "RopeConstraint" && !driven)
+                || (class == "SpringConstraint" && hi.is_finite())) {
                 *idle_support_dt = Some(dt);
                 let end = sub3(delta, scale3(velocity, dt));
                 if dot3(end, end) > hi * hi { return true; }
+                // Compression can cross and leave the excluded sphere
+                // within one frame. Test the interior, not just the ends.
+                if lo > 0. && springs::compression(delta, scale3(velocity, -1.), lo, dt).is_some() {
+                    return true;
+                }
             }
             // Test the same virtual pin samples as the solver without
             // advancing the anchored part or waking a still-slack joint.
@@ -5572,20 +5578,18 @@ fn run_simulation(
         }
     }
     pendulums.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
-    // Exact rope drift uses the relative velocity of both ends. Advance
+    spring_stops.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    // Exact distance impacts use the relative velocity of both ends. Advance
     // its virtual pin alongside the bob before checking the predicted
     // impact, not again at the beginning of the next substep.
-    let mut translating_ropes = Vec::new();
+    let mut translating_pins = Vec::new();
     moving_pins.retain(|&(index, side, _)| {
-        if matches!(mech_constraints[index].kind, ConstraintKind::Rope { .. })
-            && pendulums.binary_search(&index).is_ok()
-        {
-            translating_ropes.push((index, side));
+        if pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok() {
+            translating_pins.push((index, side));
             false
         } else { true }
     });
     bouncing_rails.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
-    spring_stops.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     for &index in &pendulums {
         let mc = &mech_constraints[index];
@@ -5928,7 +5932,7 @@ fn run_simulation(
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| hit.resolve(mc, b));
         }
-        for &(index, side) in &translating_ropes {
+        for &(index, side) in &translating_pins {
             let mc = &mut mech_constraints[index];
             let ep = if side == 0 { &mut mc.ep0 } else { &mut mc.ep1 };
             if let ConstraintEndpoint::Static { world_pos, velocity, .. } = ep {
@@ -5973,8 +5977,7 @@ fn run_simulation(
         pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
         for (index, ((binding, sample), joint)) in joint_loads.iter_mut().zip(&mech_constraints).enumerate() {
-            let at_end = !translating_ropes.is_empty() && matches!(joint.kind, ConstraintKind::Rope { .. })
-                && translating_ropes.binary_search_by_key(&index, |&(i, _)| i).is_ok();
+            let at_end = translating_pins.binary_search_by_key(&index, |&(i, _)| i).is_ok();
             sample.finish_support(ctx, joint, binding, &scan.parts, if at_end { elapsed } else { elapsed - h });
         }
         for (index, _, drive) in &mut bound_controllers {

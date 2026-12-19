@@ -3748,6 +3748,50 @@ fn rotating_plane_wakes_at_the_projected_point() {
 }
 
 #[test]
+fn translating_spring_stops_catch_midframe_in_both_directions() {
+    for reverse in [false, true] {
+        for automatic in [false, true] {
+            let (lua, ctx, sched) = tests::setup_world(Vec::new());
+            lua.globals().set("reverse", reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                cases = {}
+                for i, spec in {{4.75,-30,4.5},{2.25,30,2.5},{.25,30,.625}} do
+                    local base = Instance.new("Part",workspace)
+                    base.Anchored, base.CanCollide = true,false
+                    base.Position = Vector3.new(0,50,i*10)
+                    local tip = Instance.new("Part",workspace)
+                    tip.CanCollide = false
+                    tip.Position = base.Position + Vector3.xAxis*spec[1]
+                    local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                    local joint = Instance.new("SpringConstraint",workspace)
+                    joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
+                    joint.Stiffness,joint.Damping = 0,0
+                    joint.LimitsEnabled,joint.MaxLength = true,5
+                    joint.MinLength = if i == 3 then .125 else 2
+                    table.insert(cases,{base,tip,spec})
+                end
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            lua.load("for _,c in cases do c[1].AssemblyLinearVelocity = Vector3.xAxis*c[3][2] end").exec().unwrap();
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            } else {
+                lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+            }
+            lua.load(r#"
+                for i,c in cases do
+                    local base,tip,spec = unpack(c)
+                    assert(math.abs(tip.Position.X-spec[3]) < 1e-5, i.." position "..tip.Position.X)
+                    assert(math.abs(tip.AssemblyLinearVelocity.X-spec[2]) < 1e-5, i.." velocity "..tip.AssemblyLinearVelocity.X)
+                    assert(base.Position.X == 0)
+                end
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn moving_anchor_wakes_short_spring_after_crossing_the_tip() {
     let simulate = |automatic: bool, reverse: bool| {
         let (lua, ctx, sched) = tests::setup_world(Vec::new());
@@ -3767,8 +3811,8 @@ fn moving_anchor_wakes_short_spring_after_crossing_the_tip() {
             joint.LimitsEnabled,joint.MinLength,joint.MaxLength = true,2^-23,1
         "#).exec().unwrap();
         tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
-        // At sample two the pin has passed the tip and is receding,
-        // but the gap is still only half the minimum length.
+        // The first substep crosses the minimum. The load must stay
+        // ahead of the moving pin, not reappear on the opposite side.
         lua.load("base.AssemblyLinearVelocity = Vector3.new(60*5*2^-24,0,0)").exec().unwrap();
         if automatic {
             tests::pump_frames(&lua,&ctx,&sched,1,1./30.);
@@ -3779,7 +3823,8 @@ fn moving_anchor_wakes_short_spring_after_crossing_the_tip() {
     };
     for reverse in [false,true] {
         let explicit = simulate(false,reverse);
-        assert!((explicit - 3.*2f64.powi(-24)).abs() < 1e-12, "{explicit}");
+        // Two substeps of five units of travel, plus two units of clearance.
+        assert!((explicit - 12.*2f64.powi(-24)).abs() < 1e-12, "{explicit}");
         assert_eq!(simulate(true,reverse), explicit);
     }
 }
