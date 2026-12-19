@@ -776,9 +776,16 @@ fn air_point_velocity(ctx: &world::WorldRef, part: &str, pos: V) -> V {
     geometry::velocity_at_point(ctx, part, pos).unwrap_or_else(|_| {
         // A partial snapshot can still supply linear motion without a
         // complete mass report or both velocity fields.
-        let (v, w) = air_motion(ctx, part);
+        let members = geometry::mass_assembly_members(ctx, part).unwrap_or_default();
+        let root = (!members.is_empty()).then(|| geometry::mass_assembly_root(ctx, &members, part).ok())
+            .flatten();
+        let root = root.as_deref().unwrap_or(part);
+        let source = if ctx.borrow().nodes.server_owned(part) == Some(true) { part } else { root };
+        let (v, w) = air_motion(ctx, source);
         if w == ZERO { return v; }
-        let center = geometry::assembly_center_for_motion(ctx,part).unwrap_or(pos);
+        let center = geometry::assembly_center_for_members(ctx,part,&members)
+            .or_else(|| read_part_frame(ctx,root).map(|frame| frame.0))
+            .unwrap_or(pos);
         add3(v,cross3(w,sub3(pos,center)))
     })
 }
@@ -1100,6 +1107,43 @@ mod checks {
             assert(not s.Active,"open channel")
             s.Position=v(6,30,0)
             assert(s.Active,"solid rim")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn partial_rotating_weld_uses_root_origin_until_mass_arrives() {
+        let (lua,ctx,_) = tests::setup_world(vec![json!({
+            "id":"hub","class_name":"Part","name":"Hub","parent":"ws",
+            "received_creation_complete":true,"properties":{
+                "Anchored":false,"Massless":false,"RootPriority":20,"Size":{"$vector3":[4,2,2]},
+                "Shape":{"$enum":{"type":"PartType","value":1}},
+                "CFrame":{"$cframe":{"position":[5,20,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[4,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,2,0]}
+            }
+        })]);
+        lua.load(r#"
+            local hub=workspace.Hub
+            local tip=Instance.new("Part",workspace)
+            tip.Name="WindTip"
+            tip.Size=hub.Size
+            tip.Position=Vector3.new(25,20,0)
+            local link=Instance.new("WeldConstraint",tip)
+            link.Part0,link.Part1=hub,tip
+            local wind=Instance.new("AtmosphereSensor",tip)
+            assert(tip.AssemblyRootPart==hub)
+            assert(wind.RelativeWindVelocity==Vector3.new(-4,0,40),tostring(wind.RelativeWindVelocity))
+        "#).exec().unwrap();
+        let tip = ctx.borrow().nodes.class_ids("Part").into_iter()
+            .find(|id| world::get_property(&ctx,id,"Name").unwrap()=="WindTip").unwrap();
+        assert_eq!(air_point_velocity(&ctx,&tip,[27.,20.,0.]), [4.,0.,-44.]);
+        lua.load(r#"
+            local hub,tip=workspace.Hub,workspace.WindTip
+            local wind=tip:FindFirstChildOfClass("AtmosphereSensor")
+            hub.CustomPhysicalProperties=PhysicalProperties.new(.7,.3,.5)
+            tip.CustomPhysicalProperties=hub.CustomPhysicalProperties
+            assert(wind.RelativeWindVelocity==Vector3.new(-4,0,20))
+            assert(wind.RelativeWindVelocity==-tip:GetVelocityAtPosition(tip.Position))
         "#).exec().unwrap();
     }
 
