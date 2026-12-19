@@ -1431,7 +1431,21 @@ pub(crate) fn sample_bounds(
         }
         let local_cost = cost;
         if let Some(Pool::Shell(shell)) = &pool {
-            if shell.drains(lo,hi).next().is_some() { cost += 1; }
+            if shell.drains(lo,hi).next().is_some() {
+                cost += 1;
+            } else if cost > 0 && (primitive_cut.is_some() || sphere.is_some()) {
+                // The grid estimate counts empty space between sparse edits.
+                // Only a real override in the probe (including sensor headroom)
+                // should disable the exact plane cut.
+                if let Some(grid) = grid {
+                    let mut overlaps = false;
+                    for_each_cell_in_grid_aabb(grid, low, high, |_, _| {
+                        overlaps = true;
+                        false
+                    });
+                    if !overlaps { cost = 0; }
+                }
+            }
         }
         if let (Some(Pool::Shell(shell)),Some(cut)) = (&pool,primitive_cut) {
             if cost == 0 {
