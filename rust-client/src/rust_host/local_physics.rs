@@ -10530,14 +10530,14 @@ fn valid_floor_parent(w: &world::World, support: &str, scene: &str, humanoid: &s
     in_world_root_except(w, support, scene, Some(character.as_ref()))
 }
 
-fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
-    let mut cur = std::borrow::Cow::Borrowed(start);
+pub(super) fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
+    let mut cur = start;
     for _ in 0..=w.nodes.len() {
-        if exclude == Some(cur.as_ref()) { return false; }
+        if exclude == Some(cur) { return false; }
         if cur == ancestor {
-            return true;
+            return w.nodes.is_live(cur);
         }
-        let Some((class, true, Some(parent))) = w.nodes.ancestry_header(&cur) else {
+        let Some((class, true, Some(parent))) = w.nodes.ancestry_ref(cur) else {
             return false;
         };
         if matches!(class, "WorldModel" | "Workspace") {

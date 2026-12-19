@@ -232,17 +232,7 @@ fn can_touch(ctx: &world::WorldRef, id: &str) -> bool {
 }
 
 fn in_workspace(ctx: &world::WorldRef, id: &str, workspace: &str) -> bool {
-    let world = ctx.borrow();
-    let mut current = world.nodes.live_parent(id);
-    for _ in 0..512 {
-        match current {
-            Some(parent) if parent == workspace => return true,
-            Some(parent) if world.nodes.class_name(&parent) == Some("WorldModel") => return false,
-            Some(parent) => current = world.nodes.live_parent(&parent),
-            None => return false,
-        }
-    }
-    false
+    local_physics::in_world_root_except(&ctx.borrow(), id, workspace, None)
 }
 
 // Keep a single departure per sampled pair even if both endpoints
@@ -331,10 +321,8 @@ fn listener_region(ctx: &world::WorldRef, listeners: &BTreeSet<&str>, count: usi
 fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Option<&str>,
     poll: bool, listeners: &BTreeSet<&str>) -> Vec<Arc<str>> {
     let eligible = |id: &Arc<str>| {
-        ctx.borrow().nodes.is_live(id)
+        local_physics::in_world_root_except(&ctx.borrow(), id, workspace, character)
             && local_physics::read_bool(ctx, id, "Anchored") != Some(true)
-            && in_workspace(ctx, id, workspace)
-            && character.is_none_or(|character| !in_workspace(ctx, id, character))
     };
     if poll {
         let Some(movers) = lua.app_data_ref::<OwnedMovers>()

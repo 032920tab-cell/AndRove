@@ -215,6 +215,40 @@ fn a_disabled_connection_is_skipped_and_runs_again_once_enabled() {
 }
 
 #[test]
+fn deep_touch_tracks_world_transfers_in_events_and_polling() {
+    let mut nodes = vec![json!({"id":"preview","class_name":"WorldModel","parent":"ws"})];
+    for i in 0..600 {
+        let parent = if i == 0 { "ws".to_owned() } else { format!("layer{}", i-1) };
+        nodes.push(json!({"id":format!("layer{i}"),"class_name":"Folder","parent":parent}));
+    }
+    nodes.push(part("wall","Wall","layer599",true,[3.,1.,2.],[0.,5.,0.]));
+    let (lua,ctx,sched) = setup_with(true,nodes);
+    lua.globals().set("wall",world::instance(&lua,&ctx,"wall").unwrap()).unwrap();
+    lua.load(r#"
+        events = {}
+        local head = workspace.Tester.Head
+        head.Touched:Connect(function(p) if p == wall then table.insert(events,"+") end end)
+        wall.TouchEnded:Connect(function(p) if p == head then table.insert(events,"-") end end)
+        function touching()
+            return table.find(head:GetTouchingParts(),wall) ~= nil
+        end
+    "#).exec().unwrap();
+    for (parent, expected) in [("ws","+"),("preview","+-"),("ws","+-+")] {
+        if expected != "+" {
+            let seq = ctx.borrow().sequence + 1;
+            world::apply_delta_with_lua(&lua,&ctx,&json!({
+                "version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","id":"layer0","sequence":seq,"fields":{"Parent":parent}}
+                ]
+            }),None).unwrap();
+        }
+        pump(&lua,&ctx,&sched,2);
+        assert_eq!(eval::<String>(&lua,"return table.concat(events)"),expected);
+        assert_eq!(eval::<bool>(&lua,"return touching()"),parent == "ws");
+    }
+}
+
+#[test]
 fn character_contacts_follow_local_and_received_world_transfers() {
     let (lua, ctx, sched) = setup(true);
     lua.load(r#"
