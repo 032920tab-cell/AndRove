@@ -17,7 +17,7 @@ pub(super) fn install(ctx: &world::WorldRef) {
         };
         let active = world::is_a(ctx, &parent, "ControllerManager")
             && read_ref(ctx, &parent, "ActiveController").as_deref() == Some(id)
-            && Drive::read(lua, ctx, &parent)?.is_some_and(|d| d.active_now(lua, ctx));
+            && Drive::read(lua, ctx, &parent)?.is_some_and(|d| d.active());
         Ok(Some(Value::Boolean(active)))
     });
 }
@@ -87,7 +87,7 @@ pub(super) fn publish(
             match joint_graph::world_root(ctx, &manager) {
                 Some(root) if root != scene => continue,
                 Some(_) if read_ref(ctx, &manager, "ActiveController").as_deref() == Some(&id) => {
-                    active = Drive::read(lua, ctx, &manager)?.is_some_and(|d| d.active_now(lua, ctx));
+                    active = Drive::read(lua, ctx, &manager)?.is_some_and(|d| d.active());
                 }
                 _ => {}
             }
@@ -248,34 +248,17 @@ pub(super) fn sensor_scene<'a>(
     scene
 }
 
-impl Drive {
-    // Script reads and notifications happen outside the substep loop. Use
-    // the same contact normal as the solver without resampling the sensor.
-    fn active_now(&self, lua: &Lua, ctx: &world::WorldRef) -> bool {
-        let Some((sensor, floor)) = &self.manual_support else { return self.active() };
-        let contact = match self.mode {
-            Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact,
-            _ => return self.active(),
-        };
-        let Some(c) = contact else { return false };
-        let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return true };
-        let Ok(state) = state.0.try_borrow() else { return true };
-        let Some(sample) = state.manual_samples.get(sensor) else { return true };
-        if state.world_uid != ctx.borrow().uid || sample.support != *floor
-            || sample.point != c.point || sample.normal != c.normal
-            || !in_world_root(&ctx.borrow(), floor, &sample.scene)
-        {
-            return true;
-        }
-        let Some((_, rot)) = read_part_frame(ctx, floor) else { return true };
-        let normal = normalize3(mul_mat_vec(&rot, sample.local.normal));
-        match self.mode {
-            Mode::Ground { .. } => dot3(normal, self.up) > 1e-6,
-            Mode::Climb { .. } => normalize3(plane(normal, self.up)) != [0.; 3],
-            _ => true,
-        }
-    }
+fn cached_frame(
+    lua: &Lua, ctx: &world::WorldRef, sensor: &str, floor: &str, scene: &str, point: V, normal: V,
+) -> Option<ManualFrame> {
+    let state = lua.app_data_ref::<LocalPhysicsRef>()?;
+    let state = state.0.try_borrow().ok()?;
+    let sample = state.manual_samples.get(sensor)?;
+    (state.world_uid == ctx.borrow().uid && sample.support == floor && sample.scene == scene
+        && sample.point == point && sample.normal == normal).then_some(sample.local)
+}
 
+impl Drive {
     pub(super) fn needs_probe(&self) -> bool {
         self.sensor.is_some()
     }
@@ -410,6 +393,7 @@ impl Drive {
                 material: -1,
                 coefficient: 0.,
             };
+            let manual = read_enum_val(ctx, &sensor, "UpdateType") == Some(1);
             let sensed = read_ref(ctx, &sensor, "SensedPart");
             let contact = sensed.as_deref().and_then(|floor| {
                 // A manual sample can outlive a weld edit. Reject support
@@ -422,12 +406,21 @@ impl Drive {
                 let (point, _) =
                     parse_cframe_json(&world::get_property(ctx, &sensor, "HitFrame").ok()?)?;
                 let normal = normalize3(read_vec3_prop(ctx, &sensor, "HitNormal").unwrap_or(up));
+                // A cached manual contact can face a different direction now.
+                // Keep the original sample for matching and substep refresh,
+                // even if the original normal no longer agrees with manager up.
+                let current = if manual {
+                    cached_frame(lua, ctx, &sensor, floor, &scene, point, normal)
+                        .and_then(|frame| read_part_frame(ctx, floor)
+                            .map(|(_, rot)| normalize3(mul_mat_vec(&rot, frame.normal))))
+                        .unwrap_or(normal)
+                } else { normal };
                 if climbing {
-                    facing = scale3(normalize3(plane(normal, up)), -1.);
+                    facing = scale3(normalize3(plane(current, up)), -1.);
                     if facing == [0.; 3] {
                         return None;
                     }
-                } else if dot3(normal, up) <= 1e-6 {
+                } else if dot3(current, up) <= 1e-6 {
                     return None;
                 } else {
                     traction.sample(ctx, floor, read_enum_val(ctx, &sensor, "SensedMaterial").unwrap_or(-1));
@@ -446,7 +439,6 @@ impl Drive {
                     transport,
                 })
             });
-            let manual = read_enum_val(ctx, &sensor, "UpdateType") == Some(1);
             if manual {
                 manual_support = sensed.map(|floor| (sensor, floor));
             } else {
@@ -2001,6 +1993,36 @@ mod checks {
                 assert(not controller.Active,"rejoined support")
                 joint:Destroy()
                 assert(controller.Active,"destroyed weld")
+            "#))
+        }
+    }
+
+    #[test]
+    fn manual_floor_rotates_with_manager_up_before_contact_validation() {
+        for anchored in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                local floor=Instance.new("Part",workspace)
+                floor.Size=v(12,1,12)
+                floor.Position=v(0,10,0)
+                floor.Anchored={anchored}
+                p.Position=v(0,13.5,0)
+                s.UpdateType=Enum.SensorUpdateType.Manual
+                s.SensedPart=floor
+                s.HitFrame=CFrame.new(0,10.5,0)
+                s.HitNormal=Vector3.yAxis
+                m.MovingDirection=Vector3.zero
+                m.ActiveController=g
+                workspace:StepPhysics(.01)
+                floor.CFrame=CFrame.new(0,10,0)*CFrame.Angles(0,0,-math.pi/2)
+                p.Position=v(3.5,10,0)
+                assert(not g.Active,"vertical floor")
+                m.UpDirection=Vector3.xAxis
+                m.MovingDirection=Vector3.zAxis
+                assert(g.Active,"new up direction matches rotated support")
+                workspace:StepPhysics(.05)
+                assert(math.abs(p.AssemblyLinearVelocity.Z-6)<.001,tostring(p.AssemblyLinearVelocity))
+                assert(s.HitNormal==Vector3.yAxis)
             "#))
         }
     }
