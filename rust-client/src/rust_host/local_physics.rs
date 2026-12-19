@@ -17854,6 +17854,18 @@ mod tests {
             fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,math.pi/2,0)
             place(6,6,7)
             place(8,6,0)
+            fixed.CFrame = CFrame.new(0,20,0)*CFrame.Angles(0,-math.atan2(3,4),0)
+            -- Both caps constrain the contact: lateral offsets 3 and 4.
+            place(7,1,7)
+            place(-7,-1,7)
+            place(7.601,1,0)
+            place(7.54,1,math.sqrt(25-3.72^2)+math.sqrt(25-4.9^2))
+            place(0,0,10)
+            -- One cap against a curved side. The shared supporting
+            -- plane touches the two sections at heights 4 and 5.
+            fixed.Size = v(4,2*math.sqrt(34),2*math.sqrt(34))
+            place(0,6.6,9)
+            place(0,-6.6,9)
         "#).exec().unwrap();
     }
 

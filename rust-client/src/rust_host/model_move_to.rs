@@ -386,9 +386,41 @@ fn horizontal_drum_heights(drum: &BoxPose, other: &BoxPose, delta: [f64; 3]) -> 
         } else if (u*rot[6] - v*rot[0]).abs() <= f32::EPSILON as f64 {
             if along >= half + cap { return None; }
             chord(radius + side, across)?
-        } else {
-            // Perpendicular drums: each cap limits the other's chord.
+        } else if (u*rot[0] + v*rot[6]).abs() <= f32::EPSILON as f64 {
             chord(radius, (across - cap).max(0.))? + chord(side, (along - half).max(0.))?
+        } else {
+            // For two horizontal sections with half-widths p and q, the
+            // four rectangle axes give two independent lower bounds and
+            // two coupled ones: p+c*q >= d and c*p+q >= e.
+            let len = rot[0].hypot(rot[6]);
+            let (a, b) = (rot[0]/len, rot[6]/len);
+            let c = (u*a + v*b).abs();
+            let s = (u*b - v*a).abs();
+            let p_min = (((x*a + z*b).abs() - cap - half*c)/s).max(0.);
+            let q_min = ((along - half - cap*c)/s).max(0.);
+            let d = across - cap*s;
+            let e = (z*a - x*b).abs() - half*s;
+            let mut low = p_min.max(d - c*side).max((e - side)/c);
+            if low >= radius || q_min >= side { return None; }
+            // The sum of the two chord heights is concave. At the
+            // minimum feasible q for each p, its maximum is either an
+            // endpoint, a change of active constraint or a stationary
+            // point. Bisect the slope, including the corners.
+            let mut high = radius.min(low.max(d - c*q_min).max((e - q_min)/c));
+            let width = |p: f64| q_min.max((d-p)/c).max(e-c*p);
+            let height = |r: f64, w: f64| ((r-w).max(0.)*(r+w)).sqrt();
+            for _ in 0..48 {
+                if high - low <= 1e-12 { break; }
+                let p = (low + high)*0.5;
+                let q = width(p);
+                let slope = if q == q_min { 0. } else if q == e-c*p { c } else { c.recip() };
+                if slope*q*height(radius,p) > p*height(side,q) {
+                    low = p;
+                } else {
+                    high = p;
+                }
+            }
+            height(radius,high) + height(side,width(high))
         }
     };
     (span > y).then_some((-span - y, span - y))
@@ -408,14 +440,8 @@ fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
         }
         let horizontal = |p: &BoxPose| p.shape == 2 && p.frame.r[3].abs() <= f32::EPSILON as f64;
         let (drum, other) = if horizontal(a) { (a, b) } else { (b, a) };
-        if horizontal(drum) {
-            let r = drum.frame.r;
-            let s = other.frame.r;
-            if upright(other) || (horizontal(other)
-                && (r[0]*s[0] + r[6]*s[6]).abs().min((r[0]*s[6] - r[6]*s[0]).abs()) <= f32::EPSILON as f64)
-            {
-                return horizontal_drum_heights(drum, other, a.frame.relative_to(b.frame.p).p);
-            }
+        if horizontal(drum) && (upright(other) || horizontal(other)) {
+            return horizontal_drum_heights(drum, other, a.frame.relative_to(b.frame.p).p);
         }
     }
     if matches!((a.shape, b.shape), (0, 2) | (2, 0)) {
@@ -735,6 +761,40 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     }
     world::pose_events(lua, ctx, changes)?;
     Ok(MultiValue::new())
+}
+
+#[test]
+fn model_move_to_crossed_drums_match_common_support_planes() {
+    // A plane with normal (nx,1,nz) touches a horizontal cylinder on
+    // its rim. Align two such points to construct an exact contact,
+    // independently of the section overlap calculation.
+    for i in 1..36 {
+        for j in 0..24 {
+            let (nz, nx) = (j as f64 * 0.31 + 0.17).sin_cos();
+            let drum = |angle: f64, half: f64, radius: f64| {
+                let (s, c) = angle.sin_cos();
+                let end = half.copysign(nx*c + nz*s);
+                let lateral = nz*c - nx*s;
+                let height = radius / lateral.hypot(1.);
+                let offset = height * lateral;
+                let pose = BoxPose {
+                    mesh: None,
+                    shape: 2,
+                    half: [half, radius, radius],
+                    frame: Frame { p: [0.; 3], r: [c,0.,-s, 0.,1.,0., s,0.,c] },
+                };
+                (pose, [end*c - offset*s, height, end*s + offset*c])
+            };
+            let (mut a, p) = drum(0.3, 2., 4.);
+            let (b, q) = drum(0.3 + (i as f64 * 5.).to_radians(), 3., 1.5);
+            a.frame.p = [p[0]+q[0], 0., p[2]+q[2]];
+            for (first, second) in [(&a,&b), (&b,&a)] {
+                let (low, high) = blocked_heights(first, second).unwrap();
+                assert!((high - p[1] - q[1]).abs() < 1e-8, "{i} {j}: {high}");
+                assert_eq!(low, -high);
+            }
+        }
+    }
 }
 
 #[test]
