@@ -145,6 +145,34 @@ fn queued_move_to_rechecks_obstacle_lift_without_rejecting_unrelated_motion() {
 }
 
 #[test]
+fn queued_pivots_check_the_effective_source_but_not_unrelated_offsets() {
+    for (receiver, edited, stale) in [
+        ("workspace.Mover", "A", true),
+        ("workspace.Mover.A", "A", true),
+        ("workspace.Mover", "B", false),
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        prepare_pivot_model(&lua, &root, &actor);
+        lua.load("workspace.Mover.PrimaryPart=workspace.Mover.A").exec().unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.load(format!("{receiver}:PivotTo(CFrame.new(10,0,0))")).exec().unwrap();
+        let id = root.borrow().nodes.values().find(|n| n.name == edited).unwrap().id.clone();
+        world::set_engine_property(
+            &root, &id, "PivotOffset",
+            json!({"$cframe":{"position":[3,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}), None,
+        ).unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.conflicts.len(), usize::from(stale), "{receiver} / {edited}");
+        let x = if stale { -2 } else { 10 };
+        lua.load(format!(r#"
+            local m=workspace.Mover
+            assert(m.A.Position.X=={x} and m.B.Position.X=={x}+4)
+            assert(m.{edited}.PivotOffset.X==3)
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn queued_model_moves_reject_newer_engine_poses_without_revision_changes() {
     for command in [
         "workspace.Mover:PivotTo(CFrame.new(10,0,0))",

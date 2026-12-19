@@ -683,7 +683,7 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
         return Ok(MultiValue::new());
     };
     let mut next = records(ctx, &ids, false)?;
-    let digest = actor_pose_digest(ctx, &next);
+    let digest = actor_pose_digest(ctx, &next, None);
     place(ctx, id, &ids, &root, position, &mut next)?;
     // Prepare before committing any pose, including queue capacity validation.
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;

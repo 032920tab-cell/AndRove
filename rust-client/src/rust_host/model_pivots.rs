@@ -735,9 +735,16 @@ fn records(ctx: &WorldRef, ids: &[String], legacy: bool) -> mlua::Result<Vec<Rec
 }
 // Physics feedback can replace frames without advancing the script revision.
 // Keep a fixed-size digest rather than duplicating every pose in the journal.
-fn pose_digest(records: &[Record]) -> String {
+fn pose_digest(records: &[Record], source: Option<Frame>) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
+    // PivotTo uses the composed pivot, which can change independently
+    // of the world frames (e.g. a primary part's PivotOffset).
+    if let Some(source) = source {
+        for n in source.p.into_iter().chain(source.r) {
+            hash.update(n.to_le_bytes());
+        }
+    }
     for record in records {
         hash.update((record.id.len() as u64).to_le_bytes());
         hash.update(record.id.as_bytes());
@@ -748,8 +755,8 @@ fn pose_digest(records: &[Record]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn actor_pose_digest(ctx: &WorldRef, records: &[Record]) -> Option<String> {
-    world::uses_actor_namespace(ctx).then(|| pose_digest(records))
+fn actor_pose_digest(ctx: &WorldRef, records: &[Record], source: Option<Frame>) -> Option<String> {
+    world::uses_actor_namespace(ctx).then(|| pose_digest(records, source))
 }
 
 pub(crate) fn move_members_match(
@@ -758,7 +765,14 @@ pub(crate) fn move_members_match(
 ) -> bool {
     let Ok(ids) = descendants(ctx, root) else { return false };
     let Ok(mut current) = records(ctx, &ids, legacy) else { return false };
-    if current.len() != writes.len() || pose_digest(&current) != digest { return false; }
+    if current.len() != writes.len() { return false; }
+    let source = if !legacy && destination.is_none() {
+        let Ok(frame) = pivot(ctx, root, Some(&ids)) else { return false };
+        Some(frame)
+    } else {
+        None
+    };
+    if pose_digest(&current, source) != digest { return false; }
     if let Some(destination) = destination {
         // MoveTo also depends on obstacles outside the model. Recompute
         // placement without publishing any fields or movement intents.
@@ -1005,7 +1019,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     }
     let source = pivot(ctx, id, Some(&ids))?;
     let current = records(ctx, &ids, false)?;
-    let digest = actor_pose_digest(ctx, &current);
+    let digest = actor_pose_digest(ctx, &current, Some(source));
     // Cache original world poses. Even f64 offsets can lose small part
     // coordinates when the pivot is arbitrarily far from the geometry.
     let baseline = cached_baseline(lua, ctx, id, source, &current).unwrap_or_else(|| {
@@ -1094,7 +1108,7 @@ fn legacy_move(
     }
     let relocate = target.move_from(source)?;
     let mut next = records(ctx, &ids, true)?;
-    let digest = actor_pose_digest(ctx, &next);
+    let digest = actor_pose_digest(ctx, &next, None);
     for r in &mut next {
         r.frame = if exact.as_ref() == Some(&r.id) {
             target
