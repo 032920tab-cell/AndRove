@@ -3933,8 +3933,6 @@ impl MechanicalConstraintSpec {
                         ConstraintKind::Hinge(spin) if self.class == "HingeConstraint"
                             && spin.free_bearing() && cross3(col0(world_rot), *angular) == [0.; 3] => {}
                         ConstraintKind::Socket(socket) if socket.free_bearing() => {}
-                        ConstraintKind::Rod { limits: None, .. }
-                        | ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. } => {}
                         _ => return None,
                     }
                     let att = if self.ep0.body().is_none() { &self.att0_id } else { &self.att1_id };
@@ -7584,6 +7582,21 @@ fn build_mechanical_constraint_spec(
             Rail::local(ctx, id, cls == "CylindricalConstraint").0,
         _ => return None,
     };
+
+    // Distance-only joints sample the pin, never its orientation. Strip
+    // irrelevant spin before selecting the exact arc and impact solvers
+    // and building the list of supports to advance between substeps.
+    if matches!(kind, ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. }
+        | ConstraintKind::Rod { limits: None, .. })
+    {
+        for (endpoint, part) in [(&mut ep0, part0), (&mut ep1, part1)] {
+            if let ConstraintEndpoint::Static { velocity, angular, .. } = endpoint {
+                if *angular != [0.; 3] && stationary_pin(ctx, part, *velocity) {
+                    *angular = [0.; 3];
+                }
+            }
+        }
+    }
 
     Some(MechanicalConstraintSpec {
         id: id.to_owned(),

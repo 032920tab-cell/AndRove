@@ -12296,6 +12296,28 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn stationary_spinning_pin_preserves_rope_impact_and_residual_travel() {
+    run(r#"
+        p.Anchored=true
+        a.Position=v(2,0,0)
+        local q,b=body(0)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Length,rope.Restitution=5,.5
+        for _,reverse in {false,true} do
+            rope.Attachment0,rope.Attachment1=if reverse then b else a,if reverse then a else b
+            for _,spin in {0,12} do
+                p.AssemblyAngularVelocity=v(spin,0,0)
+                q.Position=v(6.75,49.875,0)
+                q.AssemblyLinearVelocity=v(120,60,0)
+                workspace:StepPhysics(1/240)
+                near(q.AssemblyLinearVelocity,v(-60,60,0),"impact spin="..spin)
+                near(q.Position,v(6.875,50.125,0),"remaining flight spin="..spin)
+            end
+        end
+    "#);
+}
+
+#[test]
 fn rope_rebound_uses_the_impact_normal_and_remaining_step() {
     run(r#"
         p.Anchored=true
