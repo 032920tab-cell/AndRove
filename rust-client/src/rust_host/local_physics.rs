@@ -3898,16 +3898,26 @@ impl MechanicalConstraintSpec {
         }
         if matches!(self.kind, ConstraintKind::Plane | ConstraintKind::Prismatic { .. }) {
             let reversed = self.ep0.body().is_some();
-            let axis = col0(if reversed { &frame } else {
-                let Static { world_rot, .. } = &self.ep0 else { return None };
-                world_rot
-            });
+            let Static { world_rot: fixed, .. } = (if reversed { &self.ep1 } else { &self.ep0 })
+                else { return None };
+            let (a,b) = if reversed { (&frame, fixed) } else { (fixed, &frame) };
+            let axis = col0(a);
             let reaction = if reversed { sub3(anchor, body.center()) } else { arm };
-            if reaction[0] != 0. || reaction[2] != 0. { return None; }
             let supported = match self.kind {
-                ConstraintKind::Plane => axis[0].hypot(axis[2]) <= JOINT_REST_ANGLE,
-                ConstraintKind::Prismatic { limits_enabled, lower_limit, upper_limit, .. } => {
+                ConstraintKind::Plane => axis[0].hypot(axis[2]) <= JOINT_REST_ANGLE
+                    && reaction[0] == 0. && reaction[2] == 0.,
+                ConstraintKind::Prismatic { ref spin, limits_enabled, lower_limit, upper_limit, .. } => {
                     let sign = if reversed { -1. } else { 1. };
+                    // A slider resists every rotation. A cylindrical guide
+                    // leaves only spin about attachment 1, even on a moving rail.
+                    if let Some(spin) = spin {
+                        let drive = sign * dot3(col0(b), [-reaction[2], 0., reaction[0]]);
+                        if drive.abs() > GRAVITY_ARM_EPS
+                            && !spin.angular_stop(a,b).is_some_and(|stop| stop.blocks(drive))
+                        {
+                            return None;
+                        }
+                    }
                     let station = sign * dot3(delta, axis);
                     axis[1].abs() <= JOINT_REST_ANGLE || (limits_enabled &&
                         slider::Stop::at(station, lower_limit.min(upper_limit), lower_limit.max(upper_limit))

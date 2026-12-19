@@ -2837,6 +2837,41 @@ fn vertical_rail_drive_must_overcome_weight_to_leave_stop() {
 }
 
 #[test]
+fn offset_rails_sleep_at_vertical_stops_and_release_in_both_orders() {
+    for class in ["PrismaticConstraint","CylindricalConstraint"] {
+        for reverse in [false,true] {
+            let (lua,ctx,sched) = tests::setup_world(Vec::new());
+            lua.globals().set("kind",class).unwrap();
+            lua.globals().set("reverse",reverse).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 60
+                local base = Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide = true,false
+                base.Position = Vector3.new(0,50,0)
+                tip = Instance.new("Part",workspace)
+                tip.CanCollide = false
+                tip.Position = Vector3.new(2,47,0)
+                local a,b = Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                a.Axis,b.Axis = Vector3.yAxis,Vector3.yAxis
+                b.Position = Vector3.new(-2,0,0)
+                rail = Instance.new(kind,workspace)
+                rail.LimitsEnabled,rail.LowerLimit,rail.UpperLimit = true,-3,3
+                rail.Attachment0,rail.Attachment1 = if reverse then b else a,if reverse then a else b
+            "#).exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,10,1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+            lua.load("assert((tip.Position-Vector3.new(2,47,0)).Magnitude < 1e-5)").exec().unwrap();
+            assert_eq!(before,state.borrow().runs,"{class} kept stepping, reverse={reverse}");
+            lua.load("rail.LimitsEnabled=false").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+            lua.load("assert(tip.Position.Y < 47 and tip.AssemblyLinearVelocity.Y < 0)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn resting_rail_supports_gravity_without_repeated_restitution() {
     run(r#"
         workspace.Gravity=196.2
