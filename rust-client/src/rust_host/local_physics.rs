@@ -20128,6 +20128,48 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_material_edits_leave_middle_support_asleep() {
+        for snapshot in [false,true] {
+            let nodes = if snapshot {
+                let mut mats=vec![896;21];
+                mats[4..17].fill(1280);
+                vec![json!({
+                    "id":"land","name":"Terrain","class_name":"Terrain","parent":"ws","server_owned":true,
+                    "properties":{"CanCollide":true,"CanTouch":true,"CollisionGeometry":{
+                        "kind":"voxel_grid","origin":[0,20,0],"cell_size":[4,4,4],
+                        "dimensions":[21,1,1],"occupancy":vec![true;21],"materials":mats
+                    }}
+                })]
+            } else { Vec::new() };
+            let (lua,ctx,sched) = setup_world(nodes);
+            lua.globals().set("snapshot",snapshot).unwrap();
+            lua.load(r#"
+                t=workspace.Terrain
+                function box(x,m)
+                    if not snapshot then t:FillBlock(CFrame.new(x,22,2),Vector3.one*4,m) end
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,28,2)
+                    p.AssemblyLinearVelocity=-Vector3.yAxis
+                    return p
+                end
+                a,b,c=box(2,Enum.Material.Rock),box(42,Enum.Material.Sand),box(82,Enum.Material.Rock)
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,45,1./60.);
+            let state=ensure_state(&lua);
+            assert_eq!(state.borrow().sleeping.len(),3);
+            lua.load(r#"
+                t:ReplaceMaterial(Region3.new(Vector3.new(0,20,0),Vector3.new(84,24,4)),
+                    4,Enum.Material.Rock,Enum.Material.Air)
+                workspace:StepPhysics(1/60,{})
+            "#).exec().unwrap();
+            assert_eq!(state.borrow().sleeping.len(),1,"snapshot={snapshot}");
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            lua.load("assert(a.Position.Y<25 and c.Position.Y<25 and math.abs(b.Position.Y-25)<.01)").exec().unwrap();
+        }
+    }
+
+    #[test]
     fn distant_voxel_writes_leave_terrain_sleepers_idle() {
         let (lua,ctx,sched) = setup_world(Vec::new());
         lua.load(r#"

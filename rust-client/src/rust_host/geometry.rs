@@ -8367,6 +8367,41 @@ pub(crate) mod terrain_voxels {
         Ok(MultiValue::new())
     }
 
+    // Track a few disconnected material patches without allocating per cell.
+    // At capacity widen an existing box: extra wakes are safe, lost edits aren't.
+    #[derive(Default)]
+    struct EditPatches {
+        boxes: [[[i32; 3]; 2]; 8],
+        len: usize,
+    }
+
+    impl EditPatches {
+        fn add(&mut self, cell: [i32; 3]) {
+            let slot = self.boxes[..self.len].iter().position(|[lo, hi]| {
+                (0..3).all(|i| cell[i] >= lo[i].saturating_sub(1)
+                    && cell[i] <= hi[i].saturating_add(1))
+            });
+            if slot.is_none() && self.len < self.boxes.len() {
+                self.boxes[self.len] = [cell; 2];
+                self.len += 1;
+                return;
+            }
+            let [lo, hi] = &mut self.boxes[slot.unwrap_or(0)];
+            for i in 0..3 {
+                lo[i] = lo[i].min(cell[i]);
+                hi[i] = hi[i].max(cell[i]);
+            }
+        }
+
+        fn publish(&self, ctx: &WorldRef, id: &str) {
+            if self.len < 2 { return; }
+            let mut w = ctx.borrow_mut();
+            for &bounds in &self.boxes[1..self.len] {
+                w.nodes.note_terrain_region(id, bounds);
+            }
+        }
+    }
+
     // Edit native received layers in place; converting them into sparse
     // four-stud averages would move surviving layers and consume edit slots.
     fn edit_occupied(
@@ -8408,17 +8443,13 @@ pub(crate) mod terrain_voxels {
             cuts.replace(ctx, id, c_min, c_max_excl, matches, target)?;
         }
         let volume = (0..3).map(|i| (c_max_excl[i] - c_min[i]) as usize).product::<usize>();
+        let mut patches = EditPatches::default();
         mutate_grid(ctx, id, false, |grid| {
             let before = grid.len();
-            let edited = &mut grid.edited;
             let mut replace = |cell: [i32; 3], voxel: &mut Voxel, water: &mut water::Counts| {
                 let Some(next) = transform(*voxel) else { return true };
                 if next == *voxel { return true; }
-                let [lo, hi] = edited.get_or_insert([cell; 2]);
-                for i in 0..3 {
-                    lo[i] = lo[i].min(cell[i]);
-                    hi[i] = hi[i].max(cell[i]);
-                }
+                patches.add(cell);
                 water.change(cell, Some(*voxel), (next.occupancy != 0).then_some(next));
                 if next.occupancy == 0 {
                     return false;
@@ -8447,8 +8478,10 @@ pub(crate) mod terrain_voxels {
                 });
                 grid.bounds_dirty |= grid.len() != before;
             }
+            if patches.len > 0 { grid.edited = Some(patches.boxes[0]); }
             Ok(())
         })?;
+        patches.publish(ctx, id);
         Ok(MultiValue::new())
     }
 
