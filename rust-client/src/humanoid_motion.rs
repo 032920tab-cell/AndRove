@@ -1094,6 +1094,7 @@ impl Motion {
         // recover the time of impact or a roof grazed at the jump apex.
         let rise = p[1] - self.position[1];
         let mut turnaround = lift_start;
+        let mut lift_ceiling = None;
         if !grounded && (lift_start.is_some() || rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
             let impact = if let Some((at, low, _, speed)) = lift_start {
@@ -1127,6 +1128,7 @@ impl Motion {
                 let mut velocity = v;
                 if let Some((at, _, _, speed)) = lift_start {
                     velocity[1] = (-gravity * dt * (fraction - at)).min(speed);
+                    lift_ceiling = Some((fraction, hit.position[1] - offset));
                 } else if let Some(initial) = airborne_vy {
                     velocity[1] = initial + (v[1] - initial) * fraction;
                 }
@@ -1219,18 +1221,37 @@ impl Motion {
             }
         }
         let ballistic = airborne_vy.filter(|_| !grounded && v[1] == end_vy).map(|vy| (vy, end_vy));
-        let correct_side = |id, mut hit: Option<BodyContact>, speeds: Option<(f64, f64)>, duration: f64| {
+        let correct_side = |id, mut hit: Option<BodyContact>, speeds: Option<(f64, f64)>, start: f64, duration: f64| {
             if let (Some((vy, last)), Some(c)) = (speeds, &mut hit) {
                 // The side sweep follows the chord. Restore the height
                 // and incoming speed on the free-flight arc at impact.
                 let t = c.fraction;
-                let lift = 0.5 * (vy - last) * dt * duration * t * (1. - t);
+                let (lift, speed) = if let Some((at, low, _, cap)) = lift_start {
+                    // The chord can cross both the floor and speed limit
+                    // when a roof interrupts the lift. Use absolute time.
+                    let fraction = start + duration * t;
+                    let (height, speed) = if fraction < at {
+                        let elapsed = dt * fraction;
+                        let speed = incoming_y - gravity * elapsed;
+                        (self.position[1] + 0.5 * (incoming_y + speed) * elapsed, speed)
+                    } else if let Some((_, height)) = lift_ceiling.filter(|(end, _)| fraction >= *end) {
+                        (height, 0.)
+                    } else {
+                        let elapsed = dt * (fraction - at);
+                        let ramp = elapsed.min(cap / -gravity);
+                        let speed = -gravity * ramp;
+                        (low[1] + speed * (elapsed - 0.5 * ramp), speed)
+                    };
+                    (height - c.position[1], speed)
+                } else {
+                    (0.5 * (vy - last) * dt * duration * t * (1. - t), vy + (last - vy) * t)
+                };
                 c.position[1] += lift;
                 if c.normal[1] == 0. {
                     let shape = world.collider(id);
                     c.point[1] = (c.point[1] + lift).clamp(shape.minimum[1], shape.maximum[1]);
                 }
-                c.velocity[1] = vy + (last - vy) * t;
+                c.velocity[1] = speed;
             }
             hit
         };
@@ -1264,7 +1285,7 @@ impl Motion {
                 let mut clipped = peak;
                 let before = flight;
                 sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, None, &mut |id, hit| {
-                    let mut hit = correct_side(id, hit, Some((incoming_y, up)), fraction);
+                    let mut hit = correct_side(id, hit, Some((incoming_y, up)), 0., fraction);
                     if let Some(c) = &mut hit { c.fraction *= fraction; }
                     touch(id, hit);
                 });
@@ -1296,7 +1317,7 @@ impl Motion {
                 };
                 let probe = flight_probe.as_mut().filter(|q| start == self.position && q.end == at);
                 sweep_body_sides(world, start, &mut clipped, &mut flight, dims, scratch, probe, &mut |id, hit| {
-                    let mut hit = correct_side(id, hit, speeds, duration);
+                    let mut hit = correct_side(id, hit, speeds, offset, duration);
                     if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
                     touch(id, hit);
                 });
@@ -1395,7 +1416,7 @@ impl Motion {
             } else {
                 let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
                 sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, &mut |id, hit| {
-                    let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
+                    let mut hit = correct_side(id, hit, remaining_arc, offset, 1. - offset);
                     if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
                     touch(id, hit);
                 });
@@ -1413,7 +1434,7 @@ impl Motion {
                 let mut slots = rows.iter_mut();
                 let mut segment = |start, mut end, mut velocity, offset: f64, duration: f64, initial| {
                     sweep_body_sides(world, start, &mut end, &mut velocity, dims, scratch, None, &mut |other, contact| {
-                        let contact = correct_side(other, contact, initial, duration);
+                        let contact = correct_side(other, contact, initial, offset, duration);
                         if let (Some(slot), Some(mut c)) = (slots.next(), contact) {
                             c.fraction = offset + duration * c.fraction;
                             *slot = Some((other, c));
@@ -3068,6 +3089,31 @@ mod tests {
             assert!((m.position[1] - 3.005).abs() < 1e-7, "{m:?}");
             assert!((m.velocity[1] - 1.).abs() < 1e-7);
             assert!(!m.grounded);
+        }
+    }
+
+    #[test]
+    fn braking_lift_wall_reports_follow_the_floor_ramp_and_coast() {
+        for speed in [10., 100.] {
+            for (time, height, vy) in [
+                (0.01, 3.025, -3.), (0.022, 3.0002, 0.2), (0.027, 3.00225, 0.5)
+            ] {
+                let wall = block([speed * time + 0.8, 4., 0.], [0.1, 10., 8.]);
+                let mut cmd = input([0.; 3]);
+                cmd.mover_velocity = Some([0., 0.5, 0.]);
+                cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 100.));
+                let mut m = Motion::new([0., 3.06, 0.], [speed, -4., 0.], false);
+                let mut wall_hit = None;
+                m.step_with_contacts(&floor_world(vec![wall]), &r15(), &params(), &cmd, 0.03,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |id, hit| {
+                        if id == 1 && wall_hit.is_none() { wall_hit = hit; }
+                    });
+                let hit = wall_hit.expect("wall impact");
+                assert!((hit.fraction * 0.03 - time).abs() < 1e-7);
+                assert!((hit.velocity[1] - vy).abs() < 1e-7, "{time}: {}", hit.velocity[1]);
+                assert!((hit.position[1] - height).abs() < 1e-7, "{time}: {}", hit.position[1]);
+            }
         }
     }
 
