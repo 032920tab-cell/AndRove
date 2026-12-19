@@ -1858,6 +1858,24 @@ fn pathfinding_reads_received_links_and_local_edits_without_expanding_the_map() 
             "IsBidirectional":false},"received_creation_complete":true}),
     ];
     for projected in [true, false] {
+        // A stop needs the leaf's translation and its parents' frames,
+        // not a rotation that has not yet arrived for the leaf itself.
+        let mut partial = nodes.clone();
+        partial[4]["properties"]["CFrame"] = json!({"$cframe":{"position":[0,1,0]}});
+        partial[4]["received_creation_complete"] = json!(false);
+        let (lua, _world, _sched) = navigation_snapshot(projected, partial);
+        lua.load(r#"
+            local a = workspace.West.A
+            assert(a.WorldPosition == Vector3.new(-24,0,0))
+            local path = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+            path:ComputeAsync(a.WorldPosition,workspace.East.B.WorldPosition)
+            assert(path.Status == Enum.PathStatus.Success, "position-only stop")
+            assert(path:CheckOcclusionAsync(1) == -1)
+            workspace.West.Position = Vector3.new(-26,-1,0)
+            assert(path:CheckOcclusionAsync(1) == 2, "moved stop")
+            workspace.West.Position = Vector3.new(-24,-1,0)
+            assert(path:CheckOcclusionAsync(1) == -1, "restored stop")
+        "#).exec()?;
         let (lua, world, _sched) = navigation_snapshot(projected, nodes.clone());
         lua.load(r#"
             service = game:GetService("PathfindingService")

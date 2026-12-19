@@ -624,6 +624,18 @@ fn components(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     })
 }
 
+fn transformed_position(parent: Frame, raw: &Json) -> mlua::Result<[f64; 3]> {
+    let p = rotated(parent, position(raw)?);
+    Ok(std::array::from_fn(|i| parent.p[i] + p[i]))
+}
+
+// A point needs the parents' rotations but not the leaf's own rotation.
+pub(crate) fn world_position(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
+    readable_attachment(ctx, id)?;
+    let raw = world::get_property(ctx, id, "CFrame")?;
+    transformed_position(parent_frame(ctx, id, false)?, &raw)
+}
+
 pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     readable_attachment(ctx, id)?;
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
@@ -651,8 +663,7 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     }
     let parent = property_parent(ctx, id, key)?;
     if key == "WorldPosition" {
-        let p = rotated(parent, position(&raw)?);
-        return Ok(json!({"$vector3":std::array::from_fn::<_,3,_>(|i|parent.p[i]+p[i])}));
+        return Ok(json!({"$vector3":transformed_position(parent, &raw)?}));
     }
     local_value(
         &parent.mul(Frame::decode(&raw)?)?.json(),

@@ -71,7 +71,7 @@ pub(super) fn project<'w>(
                 {
                     return None;
                 }
-                let p = movement::spatial_frame(ctx, &att)?.position;
+                let p = movement::attachment_world_position(ctx, &att).ok()?;
                 if !(0..3).all(|i| p[i] >= bounds.low[i] && p[i] <= bounds.high[i]) {
                     return None;
                 }
