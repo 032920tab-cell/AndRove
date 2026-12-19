@@ -262,11 +262,60 @@ impl WaterWindow {
 
 type PoolIndex = std::sync::Arc<crate::collision_world::CollisionWorld>;
 
+// Fragmented grids reuse the same axis intervals across many runs. Keep
+// their exact endpoints: rounding a shoreline can change the swimming state.
+#[derive(Debug)]
+struct GridFrame {
+    intervals: Box<[[f64;2]]>,
+    runs: Box<[[u8;3]]>,
+    shell: Option<crate::rust_host::geometry::terrain_voxels::water::ReplayShell>,
+}
+
+impl GridFrame {
+    fn capture(boxes: &[rove_client_core::physics::Aabb],
+        shell: Option<crate::rust_host::geometry::terrain_voxels::water::ReplayShell>) -> Option<Self> {
+        let mut intervals = Vec::new();
+        let mut runs = Vec::with_capacity(boxes.len());
+        for b in boxes {
+            let mut run = [0;3];
+            for (i,slot) in run.iter_mut().enumerate() {
+                let pair = [b.minimum[i],b.maximum[i]];
+                let index = match intervals.iter().position(|v| *v == pair) {
+                    Some(index) => index,
+                    None => {
+                        if intervals.len() == 64 { return None; }
+                        intervals.push(pair);
+                        intervals.len()-1
+                    }
+                };
+                *slot = index as u8;
+            }
+            runs.push(run);
+        }
+        Some(Self { intervals: intervals.into_boxed_slice(), runs: runs.into_boxed_slice(), shell })
+    }
+
+    fn restore(&self) -> Option<PoolIndex> {
+        use crate::collision_world::{Collider, CollisionWorld};
+        use rove_client_core::physics::Aabb;
+        let mut tanks = Vec::with_capacity(self.runs.len());
+        for run in &self.runs {
+            let pairs = run.map(|v| self.intervals[v as usize]);
+            let bounds = Aabb::new(pairs.map(|p|p[0]),pairs.map(|p|p[1])).ok()?;
+            tanks.push(Collider::from_aabb(bounds)?);
+        }
+        let mut water = CollisionWorld::new(tanks);
+        if let Some(shell) = &self.shell { water.pools = shell.restore(); }
+        Some(std::sync::Arc::new(water))
+    }
+}
+
 #[derive(Debug)]
 enum PoolFrame {
     Dry,
     Index(PoolIndex),
     Tanks(Box<[rove_client_core::physics::Aabb]>),
+    Grid(Box<GridFrame>),
     Mixed(Box<(Box<[rove_client_core::physics::Aabb]>,
         crate::rust_host::geometry::terrain_voxels::water::ReplayShell)>),
     Expired,
@@ -304,11 +353,17 @@ impl PoolFrame {
                 }
             });
         }
-        if boxes.len() > 8 { return Self::Expired; }
-        let bounds = boxes.into_boxed_slice();
-        if !index.pools.is_empty() {
+        let shell = if index.pools.is_empty() { None } else {
             use crate::rust_host::geometry::terrain_voxels::water::ReplayShell;
             let Some(shell) = ReplayShell::capture(&index.pools) else { return Self::Expired };
+            Some(shell)
+        };
+        if boxes.len() > 8 {
+            return GridFrame::capture(&boxes,shell)
+                .map_or(Self::Expired, |frame| Self::Grid(Box::new(frame)));
+        }
+        let bounds = boxes.into_boxed_slice();
+        if let Some(shell) = shell {
             return Self::Mixed(Box::new((bounds, shell)));
         }
         Self::Tanks(bounds)
@@ -318,6 +373,7 @@ impl PoolFrame {
         match self {
             Self::Dry => Some(None),
             Self::Index(pool) => Some(Some(pool.clone())),
+            Self::Grid(frame) => frame.restore().map(Some),
             Self::Mixed(scene) => {
                 let mut water = crate::collision_world::CollisionWorld::from_aabbs(&scene.0);
                 water.pools = scene.1.restore();
@@ -1788,6 +1844,44 @@ mod tests {
         for (x, fraction) in [(-5.,1.), (0.,0.), (2.,0.5), (5.,1.)] {
             assert_eq!(pool.water_fraction([x,10.,0.], [1.;3], &mut Vec::new()).0, fraction);
         }
+    }
+
+    #[test]
+    fn replay_keeps_fragmented_water_after_the_scene_drains() {
+        use crate::collision_world::CollisionWorld;
+        use rove_client_core::physics::Aabb;
+        use std::sync::Arc;
+        let mut sim = test_simulator([0.,10.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        let mut tiles = Vec::new();
+        for x in -8..8 {
+            for z in -8..8 {
+                let (x,z) = (x as f64*24.,z as f64*24.);
+                tiles.push(Aabb::new([x-8.,2.,z-8.],[x+8.,18.,z+8.]).unwrap());
+            }
+        }
+        for tick in 101..=112 {
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Arc::new(CollisionWorld::from_aabbs(&tiles)));
+            sim.set_surfaces(Arc::new(scene));
+            rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
+        }
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,116,None,0.,|_,_|{}).unwrap();
+        let frame = &rewind.pools.iter().find(|row| row.0 == 101).unwrap().1;
+        let pool = frame.restore().expect("lost fragmented water").unwrap();
+        assert_eq!(pool.len(),256);
+        for (x,wet) in [(0.,1.), (12.,0.), (168.,1.), (-192.,1.), (-184.,0.5)] {
+            assert_eq!(pool.water_fraction([x,10.,0.],[1.;3],&mut Vec::new()).0,wet);
+        }
+        let expected = sim.state;
+        let pose = ServerPose { step:Some(100), center:[2.,10.,0.], velocity:[0.;3], rotation:None };
+        rewind.advance(&mut sim,116,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,16);
+        assert_eq!(sim.state.center[1],expected.center[1]);
+        assert_eq!(sim.state.velocity,expected.velocity);
     }
 
     #[test]
