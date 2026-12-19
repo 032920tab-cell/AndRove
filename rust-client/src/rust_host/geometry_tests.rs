@@ -1869,6 +1869,35 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn coarse_snapshot_edits_use_the_required_subdivision_not_a_fixed_search_limit() -> mlua::Result<()> {
+    for (width, x, divisions) in [(1028, 4, 257), (4096, 2048, 1024), (4096, 0, 2)] {
+        let (lua, world) = spatial_test_world(vec![json!({
+            "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+            "properties":{"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[0,0,0],"cell_size":[width,4,4],
+                "dimensions":[1,1,1],"occupancy":[true],"material":896
+            }}
+        })]);
+        lua.globals().set("x", x)?;
+        lua.globals().set("length", if divisions == 2 { 2048 } else { 4 })?;
+        lua.load(r#"
+            local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+            local function hit(p)
+                return workspace:Raycast(v(p,8,2),v(0,-12,0))
+            end
+            assert(hit(x+2))
+            t:FillBlock(CFrame.new(x+length/2,2,2),v(length,4,4),m.Air)
+            assert(not hit(x+2) and not hit(x+length-2),"cut still solid")
+            assert(hit(x+length+2),"adjacent terrain removed")
+        "#).exec()?;
+        let w = world.borrow();
+        let data = super::terrain_geometry(&w, "terrain")?;
+        assert_eq!(data["dimensions"], json!([divisions,1,1]));
+    }
+    Ok(())
+}
+
+#[test]
 fn terrain_edit_combines_padding_trim_and_axis_selection() -> mlua::Result<()> {
     for (replace, whole) in [(false, false), (true, false), (true, true)] {
         // Neither shrinking the grid (26 * 200 * 200) nor splitting

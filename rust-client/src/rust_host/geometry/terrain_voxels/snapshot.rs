@@ -12,6 +12,22 @@ fn aligned_index(index: f64) -> f64 {
     }
 }
 
+// Find a denominator for a fractional source-cell coordinate without
+// scanning up to a million candidate grid sizes. Continued fraction
+// convergents grow at least as fast as the Fibonacci sequence.
+fn edge_divisions(index: f64, limit: usize) -> Option<usize> {
+    let mut fraction = index.fract();
+    let (mut previous, mut current) = (0, 1);
+    loop {
+        if aligned_index(index * current as f64).fract() == 0. { return Some(current); }
+        let reciprocal = fraction.recip();
+        let term = reciprocal.floor() as usize;
+        if term == 0 || term > (limit - previous) / current { return None; }
+        (previous, current) = (current, previous + term * current);
+        fraction = reciprocal.fract();
+    }
+}
+
 // A sparse edit supersedes the decoded geometry inside its four-stud
 // footprint. Keep the received property immutable and copy it only on
 // the first actual cut. All spatial consumers read the same override.
@@ -33,15 +49,17 @@ impl Cuts {
         // Refine only axes where a four-stud boundary splits source
         // cells. Keep the decoded grid within its original work limit.
         let mut split = [1; 3];
+        let mut needs_edges = false;
         for i in 0..3 {
             let pitch = g.cell_size[i];
             let aligned = |v: f64| v.is_finite() && aligned_index(v).fract() == 0.;
-            for n in 1..=256 {
+            if let Some(n) = (1..=256).find(|&n| {
                 let unit = pitch / n as f64;
-                if aligned(CELL_SIZE / unit) && aligned(g.origin[i] / unit) {
-                    split[i] = n;
-                    break;
-                }
+                aligned(CELL_SIZE / unit) && aligned(g.origin[i] / unit)
+            }) {
+                split[i] = n;
+            } else {
+                needs_edges = true;
             }
         }
         // Sparse receipts can be mostly empty padding. Only scan for
@@ -49,9 +67,9 @@ impl Cuts {
         let mut start = [0; 3];
         let mut shape = g.shape;
         let mut origin = g.origin;
-        let mut pending = None;
+        let mut pending = needs_edges.then(Vec::new);
         let factor = split.iter().product::<usize>();
-        if g.occupancy.len() > 1_000_000 / factor {
+        if needs_edges || g.occupancy.len() > 1_000_000 / factor {
             let [_, ny, nz] = g.shape;
             let mut first = g.shape;
             let mut end = [0; 3];
@@ -107,13 +125,13 @@ impl Cuts {
             let pitch = self.pitch[axis] * self.split[axis] as f64;
             boundaries.sort_unstable();
             boundaries.dedup();
-            let split = (1..=self.split[axis].min(1_000_000 / count)).find(|&n| {
-                let unit = pitch / n as f64;
-                boundaries.iter().all(|&edge| {
-                    let index = (f64::from(edge) * CELL_SIZE - self.origin[axis]) / unit;
-                    index <= 0. || index >= (extent[axis] * n) as f64
-                        || aligned_index(index).fract() == 0.
-                })
+            let budget = 1_000_000 / count;
+            let split = boundaries.iter().try_fold(1usize, |n, &edge| {
+                let index = (f64::from(edge) * CELL_SIZE - self.origin[axis]) / pitch;
+                if index <= 0. || index >= extent[axis] as f64 { return Some(n); }
+                // Keep all earlier boundaries aligned by refining only
+                // in multiples of the subdivisions already required.
+                edge_divisions(index * n as f64, budget / n).map(|factor| factor * n)
             }).unwrap_or_else(|| {
                 exact = false;
                 if count <= 1_000_000 / self.split[axis] { self.split[axis] } else { 1 }
