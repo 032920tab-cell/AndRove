@@ -629,7 +629,11 @@ impl Motion {
         // has cleared the edge, cast the full fall (including lateral
         // transport) instead of limiting this step to stair snap distance.
         let support = if was_grounded {
-            support_at(self.position, dims.leg + GROUND_SNAP, scratch)
+            // Stair following needs downward acceleration. Without it a
+            // lower belt could carry a hovering rider indefinitely. Let
+            // the falling cast handle any remaining downward velocity.
+            let snap = if gravity > 0. { GROUND_SNAP } else { LAND_TOLERANCE };
+            support_at(self.position, dims.leg + snap, scratch)
         } else { None };
         let was_grounded = support.is_some();
 
@@ -2697,6 +2701,30 @@ mod tests {
         run(&world, &mut m, input([1.0, 0.0, 0.0]), 1.0);
         assert!((m.position[0] - 4.25).abs() < 0.01, "{:?}", m.position);
         assert!((m.position[1] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weightless_step_down_waits_for_real_conveyor_contact() {
+        let world = floor_world(vec![]);
+        let settings = Params::new(16., 0., 89.);
+        for vy in [0., -60.] {
+            let mut m = Motion::new([0., 3.5, 0.], [0., vy, 0.], true);
+            let hit = m.step_with_contacts(&world, &r15(), &settings, &input([0.; 3]),
+                1. / 60., &mut vec![], false, true, |floor| {
+                    let speed = if floor.is_some() { 12. } else { 0. };
+                    ([speed, 0., 0.], 0., [0.; 2])
+                }, |_, _| {});
+            if vy == 0. {
+                assert!(!m.grounded && m.floor.is_none() && hit.is_none(), "{m:?}");
+                assert_eq!(m.position, [0., 3.5, 0.]);
+                assert_eq!(m.velocity, [0.; 3]);
+            } else {
+                assert!(m.grounded);
+                assert!((hit.unwrap().fraction - 0.5).abs() < 1e-8);
+                assert!((m.position[0] - 0.1).abs() < 1e-8);
+                assert_eq!(m.velocity, [12., 0., 0.]);
+            }
+        }
     }
 
     #[test]

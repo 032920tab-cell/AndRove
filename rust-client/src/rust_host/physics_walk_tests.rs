@@ -2296,6 +2296,24 @@ fn fixed_floor_summary_tracks_ballistic_touchdown_on_a_corner_probe() {
 }
 
 #[test]
+fn removing_support_in_zero_gravity_does_not_attach_a_lower_belt() {
+    run(r#"
+        workspace.Gravity=0
+        local belt=block(0,19,0,40,1,40)
+        belt.AssemblyLinearVelocity=v(12,0,0)
+        local deck=block(0,19.75,0,40,.5,40)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        deck:Destroy()
+        steps(3)
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        assert((root.Position-v(0,23,0)).Magnitude<.0001,tostring(root.Position))
+        assert(root.AssemblyLinearVelocity.Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
 fn airborne_gap_does_not_attach_to_a_belt_before_contact() {
     for gap in [0.04, 0.34] {
         run(&format!(r#"
