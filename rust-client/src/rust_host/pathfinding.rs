@@ -1534,6 +1534,43 @@ fn poly_planes(half: [f64;3], shape: i64, mut accept: impl FnMut([f64;3], f64) -
 }
 
 impl ShapeGeometry {
+    fn poly_crossings(&self, mid: [f64;3], delta: [f64;3], band: f64,
+        mut visit: impl FnMut(f64,f64) -> bool) -> bool {
+        let Self::Polyhedron { frame, half, shape, .. } = self else { return false };
+        // At parameter t, the vertical displacement y from the
+        // walk to a face satisfies up*y = gap + rate*t.
+        // Clip each upper face against the remaining half-spaces
+        // and the same foot-height band as a horizontal floor.
+        let local = mul_rot_t(&frame.rotation, [0,1,2].map(|k| mid[k]-frame.position[k]));
+        let step = mul_rot_t(&frame.rotation, delta);
+        let vertical = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
+        let mut faces = [(0.,0.,0.); 8];
+        let mut count = 0;
+        poly_planes(*half, *shape, |n,e| {
+            let dot = |v:[f64;3]| n[0]*v[0]+n[1]*v[1]+n[2]*v[2];
+            faces[count] = (dot(vertical), e-dot(local), -dot(step));
+            count += 1;
+            true
+        });
+        let faces = &faces[..count];
+        for &(up,gap,rate) in faces {
+            if up <= 1e-12 { continue; }
+            let (a,b) = (gap/up, rate/up);
+            let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+            let mut clip = |x:f64,d:f64| {
+                if d > 0. { lo = lo.max(-x/d); }
+                else if d < 0. { hi = hi.min(-x/d); }
+                else if x < 0. { return false; }
+                lo <= hi
+            };
+            if clip(band+a,b) && clip(band-a,-b)
+                && faces.iter().all(|&(u,g,r)| clip(g-u*a+1e-10,r-u*b)) {
+                if visit(lo,hi) { return true; }
+            }
+        }
+        false
+    }
+
     // Split at the projected outline and both edges of the foot-height
     // band. Between consecutive roots the upper surface is either always
     // inside the band or always outside it, even on an inclined cylinder.
@@ -2614,6 +2651,20 @@ fn triangle_walk([a,b,c]: &[[f64;3];3], mid: [f64;3], delta: [f64;3], tolerance:
     Some((a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1]))
 }
 
+fn triangle_support(pts: &[[f64;3];3], mid: [f64;3], delta: [f64;3], band: f64) -> Option<(f64,f64)> {
+    let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+    let mut inside = |a:f64,d:f64| {
+        if d > 0. { lo = lo.max(-a/d); }
+        else if d < 0. { hi = hi.min(-a/d); }
+        else if a < 0. { return false; }
+        lo <= hi
+    };
+    let (height,slope) = triangle_walk(pts,mid,delta,1e-6,&mut inside)?;
+    let gap = mid[1]-height;
+    let rate = delta[1]-slope;
+    (inside(band+gap,rate) && inside(band-gap,-rate)).then_some((lo,hi))
+}
+
 impl NavWorld {
     // A point sample on either bank does not prove the space between
     // them is supported. Reject uncovered intervals, leaving actual
@@ -2653,17 +2704,8 @@ impl NavWorld {
                     lo <= hi
                 };
                 if let ShapeGeometry::Triangle { pts } = &solid.geom {
-                    let mut inside = |a:f64,d:f64| {
-                        if d > 0. { lo = lo.max(-a/d); }
-                        else if d < 0. { hi = hi.min(-a/d); }
-                        else if a < 0. { return false; }
-                        lo <= hi
-                    };
-                    let Some((height,slope)) = triangle_walk(pts,mid,delta,1e-6,&mut inside)
-                        else { continue };
-                    let gap = mid[1]-height;
-                    let rate = delta[1]-slope;
-                    if !inside(band+gap,rate) || !inside(band-gap,-rate) { continue; }
+                    let Some(span) = triangle_support(pts,mid,delta,band) else { continue };
+                    (lo,hi) = span;
                 } else if matches!(solid.geom, ShapeGeometry::Interior(_)) {
                     // The shell tests containment, not support. Only the
                     // mesh's individual faces can bridge an opening.
@@ -2674,12 +2716,24 @@ impl NavWorld {
                         x*(mid[0]-center[0])+z*(mid[2]-center[2]),x*delta[0]+z*delta[2],h);
                     if !axis(r[0],r[2],half[0]) || !axis(r[1],r[3],half[2]) { continue; }
                 } else {
-                    // Cull the whole subsegment before solving curved surfaces.
+                    // Cull the whole subsegment before solving individual surfaces.
                     if ![0,2].into_iter().all(|k| clip(mid[k]-(b.low[k]+b.high[k])*0.5,
                         delta[k],(b.high[k]-b.low[k])*0.5)) { continue; }
                     if matches!(solid.geom, ShapeGeometry::Curved { .. }) {
                         if solid.geom.curved_crossings(mid,delta,band,cover) { break; }
                         continue;
+                    }
+                    if matches!(solid.geom, ShapeGeometry::Polyhedron { .. }) {
+                        if solid.geom.poly_crossings(mid,delta,band,cover) { break; }
+                        continue;
+                    }
+                    if let ShapeGeometry::Hull { mesh, index, floors } = &solid.geom {
+                        let faces = floors.get_or_init(|| mesh.navigation_hull_faces(*index));
+                        if !faces.is_empty() {
+                            if faces.iter().filter_map(|pts| triangle_support(pts,mid,delta,band))
+                                .any(|(a,b)| cover(a,b)) { break; }
+                            continue;
+                        }
                     }
                 }
                 if cover(lo,hi) { break; }
@@ -3530,38 +3584,10 @@ impl NavWorld {
                     }
                     continue;
                 }
-                if let ShapeGeometry::Polyhedron { frame, half, shape, .. } = &obs.geom {
-                    // At parameter t, the vertical displacement y from the
-                    // walk to a face satisfies up*y = gap + rate*t.
-                    // Clip each upper face against the remaining half-spaces
-                    // and the same foot-height band as a horizontal floor.
-                    let local = mul_rot_t(&frame.rotation, [0,1,2].map(|k| mid[k]-frame.position[k]));
-                    let step = mul_rot_t(&frame.rotation, delta);
-                    let vertical = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
-                    let mut faces = [(0.,0.,0.); 8];
-                    let mut count = 0;
-                    poly_planes(*half, *shape, |n,e| {
-                        let dot = |v:[f64;3]| n[0]*v[0]+n[1]*v[1]+n[2]*v[2];
-                        faces[count] = (dot(vertical), e-dot(local), -dot(step));
-                        count += 1;
-                        true
-                    });
-                    let faces = &faces[..count];
-                    for &(up,gap,rate) in faces {
-                        if up <= 1e-12 { continue; }
-                        let (a,b) = (gap/up, rate/up);
-                        let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
-                        let mut clip = |x:f64,d:f64| {
-                            if d > 0. { lo = lo.max(-x/d); }
-                            else if d < 0. { hi = hi.min(-x/d); }
-                            else if x < 0. { return false; }
-                            lo <= hi
-                        };
-                        if clip(0.12+a,b) && clip(0.12-a,-b)
-                            && faces.iter().all(|&(u,g,r)| clip(g-u*a+1e-10,r-u*b)) {
-                            let t = |v| (i as f64 + 0.5 + v) / samples as f64;
-                            if visit(obs.cost_mult, t(lo), t(hi)) { return true; }
-                        }
+                if matches!(obs.geom, ShapeGeometry::Polyhedron { .. }) {
+                    let t = |v| (i as f64 + 0.5 + v) / samples as f64;
+                    if obs.geom.poly_crossings(mid, delta, 0.12, |a,b| visit(obs.cost_mult,t(a),t(b))) {
+                        return true;
                     }
                     continue;
                 }

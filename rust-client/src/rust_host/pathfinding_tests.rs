@@ -373,6 +373,46 @@ fn routes_around_tall_wall_and_ignores_non_collidable_parts() -> mlua::Result<()
 }
 
 #[test]
+fn rotated_bridge_checks_real_faces_instead_of_box_corners() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local function deck(x)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,v(32,1,12),v(x,-.5,0)
+            return p
+        end
+        deck(-15.8)
+        deck(16.8)
+        local filler=deck(.5)
+        local path=game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false,WaypointSpacing=math.huge
+        })
+        path:ComputeAsync(v(-16,1,0),v(16,1,0))
+        assert(#path:GetWaypoints()==2)
+        filler:Destroy()
+        local source=Instance.new("Part")
+        source.Size=v(1,.1,1)
+        local hull=game:GetService("GeometryService"):BakeToMeshAsync(source,{
+            CollisionFidelity=Enum.CollisionFidelity.Hull
+        })
+        for _,bridge in {Instance.new("Part"),Instance.new("WedgePart"),Instance.new("CornerWedgePart"),hull} do
+            bridge.Size=source.Size
+            bridge.Anchored,bridge.Parent=true,workspace
+            local function check(z,expected)
+                bridge.CFrame=CFrame.new(.5,-.06,z)*CFrame.Angles(0,math.pi/4,0)*CFrame.Angles(.01,0,0)
+                assert(path:CheckOcclusionAsync(1)==expected,bridge.ClassName.." offset "..z)
+            end
+            check(0,-1)
+            check(.6,2)
+            check(-.6,2)
+            check(.2,-1)
+            bridge:Destroy()
+        end
+    "#).exec()
+}
+
+#[test]
 fn round_bridge_edges_do_not_support_their_bounding_box_corners() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"
