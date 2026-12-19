@@ -762,6 +762,34 @@ mod checks {
     }
 
     #[test]
+    fn ball_ladder_tracks_pitch_lateral_offset_and_reach() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local function rung(y)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Ball
+                p.Anchored,p.Size,p.Position=true,Vector3.new(.125,.125,.125),Vector3.new(0,y,-2)
+                return p
+            end
+            local lo,hi=rung(21),rung(22)
+            local root=Instance.new("Part",workspace)
+            local s=Instance.new("ControllerPartSensor",root)
+            s.SensorMode=Enum.SensorMode.Ladder
+            s.LadderSearchHeight,s.LadderSearchOffset=6,0
+            for _,slope in {0,.25,-.25} do
+                for _,x in {0,.04,-.06,.07} do
+                    root.CFrame=CFrame.new(x,20,0)*CFrame.Angles(math.atan(slope),0,0)
+                    s.SearchDistance=3
+                    local expected=if math.abs(x)<.0625 then lo else nil
+                    assert(s.SensedPart==expected,"slope "..slope.." x "..x)
+                    s.SearchDistance=1.9
+                    assert(not s.SensedPart)
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn cylinder_ladder_does_not_depend_on_sample_grid_alignment() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"

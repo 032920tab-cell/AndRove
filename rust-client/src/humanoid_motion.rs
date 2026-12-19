@@ -2025,9 +2025,53 @@ const LADDER_RAY_SPACING: f64 = 0.25;
 pub(crate) const LADDER_MAX_GAP: f64 = 2.0;
 pub(crate) const LADDER_MIN_GAP: f64 = 0.3;
 
+/// Slice the sphere by the vertical scan plane. Each point on the resulting
+/// circle maps back to launch height by subtracting the ray's rise.
+pub(crate) fn ball_rung(
+    origin: Vec3, dir: Vec3, reach: f64, center: Vec3, half: Vec3,
+    mut cut: impl FnMut(f64) -> bool,
+) -> bool {
+    let radius = half[0].min(half[1]).min(half[2]);
+    let horizontal = dir[0].hypot(dir[2]);
+    let x = center[0]-origin[0];
+    let z = center[2]-origin[2];
+    if horizontal < 1e-10 {
+        let square = radius*radius-x*x-z*z;
+        if square < 0. { return true; }
+        let edge = square.sqrt().copysign(dir[1]);
+        return cut(center[1]-edge) && cut(center[1]-edge-reach*dir[1]);
+    }
+    let depth = (x*dir[0]+z*dir[2])/horizontal;
+    let lateral = (x*dir[2]-z*dir[0])/horizontal;
+    let square = radius*radius-lateral*lateral;
+    if square <= 0. { return true; }
+    let slope = dir[1]/horizontal;
+    let mid = center[1]-depth*slope;
+    let span = square.sqrt()*slope.hypot(1.);
+    if !cut(mid-span) || !cut(mid+span) { return false; }
+    // The surface crosses the normal threshold at ±half the sphere
+    // radius, not half the (possibly much smaller) section radius.
+    let limit = radius*0.5;
+    if square > limit*limit {
+        let near = (square-limit*limit).sqrt();
+        for y in [-limit,limit] {
+            if near > y*slope && !cut(mid+y+near*slope) { return false; }
+            if -near > y*slope && !cut(mid+y-near*slope) { return false; }
+        }
+    }
+    // A finite ray may start inside the ball or stop before a tangent.
+    for t in [0.,reach] {
+        let d = t*horizontal-depth;
+        if d*d >= square { continue; }
+        let dy = (square-d*d).sqrt();
+        let y = center[1]-t*dir[1];
+        if !cut(y-dy) || !cut(y+dy) { return false; }
+    }
+    true
+}
+
 /// Launch heights tangent to the barrel and at its climbable-normal limits.
-/// The signed distance
-/// between the ray and cylinder axis varies linearly with launch height.
+/// The signed distance between ray and axis varies linearly with launch height.
 /// Near an end cap or the reach limit, fall back to the clipped box scan.
 pub(crate) fn cylinder_rung(
     origin: Vec3, dir: Vec3, reach: f64, center: Vec3, rot: [f64;9], half: Vec3,
@@ -2199,7 +2243,11 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
         let c = world.collider(id);
         let tilted = c.rotation[3].abs().max(c.rotation[5].abs()) > 1e-7;
         let mut add = |y| { insert_ladder_cut(&mut cuts, &mut n, y); };
-        if c.kind == crate::collision_world::ShapeKind::Cylinder {
+        if c.kind == crate::collision_world::ShapeKind::Ball {
+            if !ball_rung(p,dir,reach,c.center,c.half,|y| insert_ladder_cut(&mut cuts,&mut n,y)) {
+                break;
+            }
+        } else if c.kind == crate::collision_world::ShapeKind::Cylinder {
             if let Some(edges) = cylinder_rung(p,dir,reach,c.center,c.rotation,c.half) {
                 edges.for_each(add);
             } else {
@@ -3412,11 +3460,13 @@ mod tests {
 
     #[test]
     fn round_rungs_remain_climbable_across_vertical_motion() {
-        let rung = |y| Collider::new(ShapeKind::Cylinder,[0.,y,-1.25],I,[4.,0.125,0.125],false).unwrap();
-        let world = floor_world(vec![rung(1.),rung(2.)]);
-        for i in -8..=8 {
-            let pos = [0.,3.+i as f64/128.,0.];
-            assert!(ladder_ahead(&world,pos,&r15(),[0.,0.,-1.],&mut vec![]).is_some(),"offset {i}");
+        for kind in [ShapeKind::Cylinder, ShapeKind::Ball] {
+            let rung = |y| Collider::new(kind,[0.,y,-1.25],I,[4.,0.125,0.125],false).unwrap();
+            let world = floor_world(vec![rung(1.),rung(2.)]);
+            for i in -8..=8 {
+                let pos = [0.,3.+i as f64/128.,0.];
+                assert!(ladder_ahead(&world,pos,&r15(),[0.,0.,-1.],&mut vec![]).is_some(),"{kind:?} offset {i}");
+            }
         }
     }
 
