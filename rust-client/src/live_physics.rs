@@ -843,10 +843,11 @@ impl LivePhysicsSimulator {
         }
         self.running_base = [0.; 2];
         self.sampled_transfer = None;
+        let mut left_support = false;
         // Transport uses the starting contact. If its probe left that
         // collider, running feedback belongs to the new coplanar floor.
         if let Some(old) = self.motion.floor.filter(|f| f.collider != u32::MAX
-            && self.surfaces.len() > 1 && (!moving.is_empty() || replay.is_some_and(|s| s.motion.is_some())
+            && (!moving.is_empty() || replay.is_some_and(|s| s.motion.is_some())
                 || self.replay_transfer.is_some()))
         {
             let c = self.surfaces.collider(old.collider);
@@ -856,11 +857,15 @@ impl LivePhysicsSimulator {
             let left_bounds = [0,2].into_iter().any(|i| point[i] < c.minimum[i] || point[i] > c.maximum[i]);
             let simple = c.kind == ShapeKind::Block && c.rotation == rove_client_core::physics::IDENTITY_ROTATION;
             if left_bounds || (!simple && !c.contains(point)) {
-                if let Some(next) = humanoid_motion::probe_floor(&self.surfaces, self.motion.position,
-                    dims, &params, dims.leg + 1e-5, &mut self.scratch)
-                    .filter(|next| (next.height-old.height).abs() <= 1e-5)
-                {
-                    self.motion.floor = Some(next);
+                let next = humanoid_motion::probe_floor(&self.surfaces, self.motion.position,
+                    dims, &params, dims.leg + 1e-5, &mut self.scratch);
+                if let Some(next) = next {
+                    if (next.height-old.height).abs() <= 1e-5 {
+                        self.motion.floor = Some(next);
+                    }
+                } else if left_bounds && input.forced.is_none() && input.floor_hint.is_none()
+                    && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED) {
+                    left_support = true;
                 }
             }
         }
@@ -877,6 +882,14 @@ impl LivePhysicsSimulator {
             if let Some(m) = contact.motion {
                 let [vx, _, vz] = m.at(floor.support_point(self.motion.position, dims.root_half));
                 self.running_base = [vx, vz];
+            }
+            // The last foot has left the deck. Keep the belt contribution
+            // for airborne steering, but don't publish a stale support.
+            if left_support && contact.motion.is_some() {
+                if !input.keep_velocity { self.inherit_floor_motion(); }
+                self.running_base = [0.; 2];
+                self.motion.clear_floor_after_pivot();
+                self.motion.set_state(humanoid_motion::FREEFALL);
             }
         }
         if self.motion.state != previous_state {
@@ -8533,6 +8546,35 @@ mod tests {
             rider.step_once([0.; 3], None, None).unwrap();
             assert_eq!(rider.launch_drift, [12., -3.]);
         }
+    }
+
+    #[test]
+    fn belt_exit_releases_last_foot_on_crossing_step_and_replays_drift() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [-0.25,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces = vec![Aabb::new([-10.,-1.,-10.],[0.,0.,10.]).unwrap()];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[120.,0.,0.], spin:[0.;3], center:[0.;3],
+        })]));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        assert!(sim.state.grounded, "rear corners still supported");
+        rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center[0],0.75);
+        assert!(!sim.state.grounded && sim.motion.floor.is_none());
+        assert_eq!(sim.motion.state, humanoid_motion::FREEFALL);
+        assert_eq!(sim.launch_drift, [120.,0.]);
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        sim.floor_motion = Arc::default();
+        rewind.advance(&mut sim,104,Some(server_pose(100,[-0.25,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center[..2],expected.center[..2]);
+        assert_eq!(sim.state.center[2],1.);
+        assert_eq!(sim.state.velocity,expected.velocity);
     }
 
     #[test]
