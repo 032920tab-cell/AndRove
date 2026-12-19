@@ -708,13 +708,17 @@ impl LivePhysicsSimulator {
             self.launch_drift = [0.; 2];
         }
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
-        let [x, z] = self.launch_drift;
+        let mut params = *params;
+        params.launch_drift = self.launch_drift;
+        // Line movers project the inherited motion onto their free axes
+        // in the support callback. Ordinary walking integrates it earlier.
+        let [x, z] = if input.mover_velocity.is_some() { self.launch_drift } else { [0.; 2] };
         let position = self.motion.position;
         let moving = &self.floor_motion;
         let sampled = &mut self.sampled_support;
         let replay = self.replay_support;
         let previous_state = self.motion.state;
-        self.motion.step_with_contacts(&self.surfaces, dims, params, &input, self.stepper.step_seconds,
+        self.motion.step_with_contacts(&self.surfaces, dims, &params, &input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |floor| {
                 if let Some(f) = floor {
                     let contact = SupportSample::resolve(f.collider, moving, replay);
@@ -8288,6 +8292,40 @@ mod tests {
         let [vx,vy,vz] = jumping.state.velocity;
         assert!((vx-0.9).abs()<1e-7 && (vz+0.9).abs()<1e-7);
         assert!((vy-(51.8-jumping.gravity*jumping.stepper.step_seconds)).abs()<1e-7);
+    }
+
+    #[test]
+    fn launch_drift_lasts_until_the_exact_landing_instant() {
+        for belt in [0., -4.] {
+            let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+            let half = sim.stepper.step_seconds / 2.;
+            sim.state.center[1] = 0.5 + 10. * half + 0.5 * sim.gravity * half * half;
+            sim.state.velocity = [12., -10., 0.];
+            sim.launch_drift = [12., 0.];
+            sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+                linear: [belt, 0., 0.], spin: [0.; 3], center: [0.; 3],
+            })]));
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert!(sim.state.grounded);
+            assert!((sim.state.center[0] - (12. + belt) * half).abs() < 1e-7, "{:?}", sim.state);
+            assert_eq!(sim.state.velocity[0], belt);
+            assert_eq!(sim.launch_drift, [0.; 2]);
+        }
+    }
+
+    #[test]
+    fn launch_drift_can_reach_a_ledge_outside_the_initial_footprint() {
+        let mut body = snapshot();
+        body.surfaces = vec![Aabb::new([0.6, -1., -2.], [4., 0., 2.]).unwrap()];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let half = sim.stepper.step_seconds / 2.;
+        sim.state.center[1] = 0.5 + 10. * half + 0.5 * sim.gravity * half * half;
+        sim.state.velocity = [360., -10., 0.];
+        sim.launch_drift = [360., 0.];
+        sim.step_once([0.; 3], None, None).unwrap();
+        assert!(sim.state.grounded, "{:?}", sim.state);
+        assert!((sim.state.center[0] - 360. * half).abs() < 1e-7, "{:?}", sim.state);
+        assert_eq!(sim.state.velocity[0], 0.);
     }
 
     #[test]

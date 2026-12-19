@@ -64,6 +64,8 @@ pub(crate) struct Dimensions {
 /// The per-step settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Params {
+    /// World-space horizontal velocity inherited at takeoff, until touchdown.
+    pub launch_drift: [f64; 2],
     pub walk_speed: f64,
     pub gravity: f64,
     /// cos(MaxSlopeAngle): a floor whose normal's Y is below this is too steep.
@@ -73,7 +75,7 @@ pub(crate) struct Params {
 impl Params {
     pub(crate) fn new(walk_speed: f64, gravity: f64, max_slope_angle_degrees: f64) -> Self {
         let angle = if max_slope_angle_degrees.is_finite() { max_slope_angle_degrees.clamp(0.0, 89.9) } else { DEFAULT_MAX_SLOPE_ANGLE };
-        Self { walk_speed, gravity, max_slope_cos: angle.to_radians().cos() }
+        Self { walk_speed, gravity, max_slope_cos: angle.to_radians().cos(), launch_drift: [0.; 2] }
     }
 }
 
@@ -636,6 +638,16 @@ impl Motion {
             }
         }
 
+        // Include inherited velocity in the falling foot cast and side sweep,
+        // not just the endpoint. A landing replaces it partway through dt.
+        let launch = if !was_grounded && climb.is_none() && !input.keep_velocity
+            && !self.sliding && input.mover_velocity.is_none()
+        {
+            params.launch_drift
+        } else { [0.; 2] };
+        v[0] += launch[0];
+        v[2] += launch[1];
+
         // Tilted constraints project some gravity horizontally. Use the same
         // mean velocity for the foot cast, wall probe and integrated endpoint.
         // Keep the other half of the velocity change for the final tangent.
@@ -918,7 +930,9 @@ impl Motion {
             if can_ride {
                 let (mut base, spin, translation) = support_velocity(surface);
                 rotating_landing = None;
-                if let Some(f) = surface.filter(|_| !was_grounded && dt > 0. && (spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some())) {
+                if let Some(f) = surface.filter(|_| !was_grounded && dt > 0.
+                    && (launch != [0.; 2] || spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some()))
+                {
                     let (elapsed, dx, dz) = if let Some(hit) = impact {
                         (hit.fraction * dt, hit.position[0] - start[0], hit.position[2] - start[2])
                     } else {
@@ -927,6 +941,8 @@ impl Motion {
                     };
                     start[0] += dx;
                     start[2] += dz;
+                    v[0] -= launch[0];
+                    v[2] -= launch[1];
                     if elapsed > 0. {
                         let y = f.height + dims.root_half[1] + dims.leg;
                         carry_start = Some(([start[0], y, start[2]], elapsed / dt));
