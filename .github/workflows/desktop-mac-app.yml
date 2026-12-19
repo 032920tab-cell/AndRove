@@ -80,6 +80,12 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           rm -f "$RUNNER_TEMP/cert.p12"
 
+      - name: Build the UI viewer bundles
+        working-directory: ui
+        run: |
+          npm install
+          npm run build
+
       - name: Build Rove.app
         working-directory: desktop
         env:
