@@ -1072,6 +1072,16 @@ fn sloping_water_preserves_primitive_cuts_between_distant_edits() {
         assert_eq!(actual.center, expected.center);
         assert_eq!(actual.gradient, expected.gradient);
     }
+    // A rock in the overhead sensor band cannot make a dry ball touch
+    // the bank, even when the ball's bounding box intersects the water.
+    lua.load(format!("{SETUP}\n{}",r#"
+        t:FillBlock(cf(2,18,2),v(4,4,4),Enum.Material.Rock)
+    "#)).exec().unwrap();
+    let sense = |y| physics_water::immersion(&ctx, "pond", "probe", 0,
+        [0.,y,0.], &rot, [1.;3], true);
+    assert!(!sense(13.5).touches);
+    assert!(sense(12. + 2_f64.sqrt()).touches);
+    assert!(!sense(12.5).submerged);
     // A real override inside the probe still replaces the shell.
     lua.load(format!("{SETUP}\n{}",r#"
         t:FillBlock(cf(0,12,0),v(8,8,8),Enum.Material.Rock)

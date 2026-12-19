@@ -1447,39 +1447,60 @@ pub(crate) fn sample_bounds(
                 }
             }
         }
-        if let (Some(Pool::Shell(shell)),Some(cut)) = (&pool,primitive_cut) {
-            if cost == 0 {
-                let margin = pad.max(1e-9);
-                let center = scale3(add3(min,max),0.5);
-                if let Some((normal,height)) = shell.single_plane(center,
-                    min.map(|v| v-margin), high.map(|v| v+margin)) {
-                    return cut(normal,height);
-                }
-            }
-        }
-        if let (Some(Pool::Shell(shell)),Some((center,r))) = (&pool,sphere) {
-            if cost == 0 && r > 0. {
+        if let Some(Pool::Shell(shell)) = &pool {
+            let plane_cut = |upper: Vector| {
                 let margin = pad.max(1e-9);
                 let lower = min.map(|v| v-margin);
-                let upper = high.map(|v| v+margin);
-                if let Some((normal,height)) = shell.single_plane(center,lower,upper) {
-                    let f = (0.5+0.5*height/r).clamp(0.,1.);
-                    let mut cap = Immersion {
-                        fraction: f*f*(3.-2.*f),
-                        center: sub3(center,scale3(normal,3.*r*(1.-f).powi(2)/(3.-2.*f))),
-                        gradient: 3.*f*(1.-f)*normal[1].max(0.)/r,
-                        touches: height >= -r-pad,
-                        shape_clipped: true,
-                        ..Immersion::default()
-                    };
-                    if sensor && height >= r {
-                        // The overhead sensor covers a disk swept vertically
-                        // from the ball's top, not the corners of its AABB.
-                        let reach = r*normal[0].hypot(normal[2])
-                            + r*normal[1]+CELL_SIZE*normal[1].max(0.);
-                        cap.submerged = height >= reach;
+                let upper = upper.map(|v| v+margin);
+                if let Some(cut) = primitive_cut {
+                    let center = scale3(add3(min,max),0.5);
+                    let (normal,height) = shell.single_plane(center,lower,upper)?;
+                    return Some(cut(normal,height));
+                }
+                let (center,r) = sphere?;
+                if r <= 0. { return None; }
+                let (normal,height) = shell.single_plane(center,lower,upper)?;
+                let f = (0.5+0.5*height/r).clamp(0.,1.);
+                let mut cap = Immersion {
+                    fraction: f*f*(3.-2.*f),
+                    center: sub3(center,scale3(normal,3.*r*(1.-f).powi(2)/(3.-2.*f))),
+                    gradient: 3.*f*(1.-f)*normal[1].max(0.)/r,
+                    touches: height >= -r-pad,
+                    shape_clipped: true,
+                    ..Immersion::default()
+                };
+                if sensor && height >= r {
+                    // The overhead sensor covers a disk swept vertically
+                    // from the ball's top, not the corners of its AABB.
+                    let reach = r*normal[0].hypot(normal[2])
+                        + r*normal[1]+CELL_SIZE*normal[1].max(0.);
+                    cap.submerged = height >= reach;
+                }
+                Some(cap)
+            };
+            if cost == 0 {
+                if let Some(cut) = plane_cut(high) { return cut; }
+            }
+            // A second boundary or edit above the body can invalidate the
+            // overhead test without changing contact. A partial cut already
+            // rules out full submersion; a full cut still needs headroom.
+            if sensor && (primitive_cut.is_some() || sphere.is_some()) {
+                let top = max.map(|v| v+pad);
+                let mut clear = true;
+                if cost > 0 {
+                    let end = aabb_cell_bounds(low, top).map_or(hi, |(_, end)| end);
+                    clear = shell.drains(lo,end).next().is_none();
+                    if let Some(grid) = grid {
+                        for_each_cell_in_grid_aabb(grid, low, top, |_, _| {
+                            clear = false;
+                            false
+                        });
                     }
-                    return cap;
+                }
+                if clear {
+                    if let Some(cut) = plane_cut(top) {
+                        if cut.fraction < 1. { return cut; }
+                    }
                 }
             }
         }
