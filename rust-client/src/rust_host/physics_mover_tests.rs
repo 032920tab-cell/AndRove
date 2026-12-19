@@ -3501,6 +3501,56 @@ fn moving_rails_engage_only_outward_stops_and_hold_locked_sliders() {
 }
 
 #[test]
+fn tangential_plane_motion_sleeps_only_when_the_reaction_stays_centered() {
+    let mut reference = 0.;
+    for (moving_tip, automatic) in [(true,false), (true,true), (false,true)] {
+        let (lua,ctx,sched) = tests::setup_world(Vec::new());
+        lua.globals().set("movingTip", moving_tip).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 60
+            base = Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide = true,false
+            base.Position = Vector3.new(0,50,0)
+            body = Instance.new("Part",workspace)
+            body.Size,body.CanCollide = Vector3.one,false
+            body.Position = base.Position
+            local a = Instance.new("Attachment",if movingTip then body else base)
+            local b = Instance.new("Attachment",if movingTip then base else body)
+            a.Axis = Vector3.yAxis
+            local joint = Instance.new("PlaneConstraint",workspace)
+            joint.Attachment0,joint.Attachment1 = a,b
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,8,1./60.);
+        lua.load("base.AssemblyLinearVelocity = Vector3.xAxis * 12").exec().unwrap();
+        if moving_tip {
+            if automatic {
+                tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+                lua.load("assert(body.AssemblyAngularVelocity.Magnitude < 1e-6)").exec().unwrap();
+                tests::pump_frames(&lua,&ctx,&sched,1,1./15.);
+            } else {
+                lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
+            }
+            let spin: f64 = lua.load("return body.AssemblyAngularVelocity.Z").eval().unwrap();
+            if automatic {
+                assert!((spin-reference).abs() < 1e-5, "spin={spin}, explicit={reference}");
+            } else {
+                assert!(spin > 0.001, "explicit spin={spin}");
+                reference = spin;
+            }
+        } else {
+            tests::pump_frames(&lua,&ctx,&sched,3,1./60.);
+            let state = ensure_state(&lua);
+            let before = state.borrow().runs;
+            tests::pump_frames(&lua,&ctx,&sched,6,1./60.);
+            assert_eq!(state.borrow().runs, before, "tangential motion kept a level plane awake");
+            lua.load("base.AssemblyLinearVelocity = Vector3.yAxis * 3").exec().unwrap();
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            lua.load("assert(body.AssemblyLinearVelocity.Y > 2.9)").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn plane_gravity_uses_the_slide_direction_and_projected_support_point() {
     let coarse = plane_gravity_error(60);
     let fine = plane_gravity_error(240);

@@ -3862,6 +3862,14 @@ impl MechanicalConstraintSpec {
             return None;
         }
         let (anchor, endpoint) = match (&self.ep0, &self.ep1) {
+            // Sliding attachment 0 along its own plane changes neither
+            // the surface nor the point of application (attachment 1).
+            // The reverse is not equivalent: a sliding point can tip a
+            // dynamic plane by moving its reaction away from the center.
+            (Static { world_pos, world_rot, velocity, angular }, end @ Assembly { .. })
+                if matches!(self.kind, ConstraintKind::Plane)
+                    && *angular == [0.; 3]
+                    && dot3(*velocity, col0(world_rot)).abs() <= 1e-12 => (*world_pos, end),
             (Static { world_pos, velocity, angular, .. }, end @ Assembly { .. })
             | (end @ Assembly { .. }, Static { world_pos, velocity, angular, .. })
                 if !non_zero_vec3(*velocity) && !non_zero_vec3(*angular) => (*world_pos, end),
