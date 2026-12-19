@@ -340,6 +340,7 @@ pub(super) struct Rewind {
     // Keep only changes to the contacted surface, never a whole moving-world
     // map per tick. Collider indices are valid only within one scene.
     supports: VecDeque<(u32, Option<super::SupportSample>)>,
+    transfers: VecDeque<(u32, super::SupportSample)>,
     support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
@@ -537,6 +538,7 @@ impl Rewind {
         self.movers.clear();
         self.controllers.clear();
         self.supports.clear();
+        self.transfers.clear();
         self.support_scene = Default::default();
     }
 
@@ -584,6 +586,9 @@ impl Rewind {
             while self.supports.len() > 1 && ahead(oldest, self.supports[1].0) >= 0 {
                 self.supports.pop_front();
             }
+            while self.transfers.front().is_some_and(|row| ahead(oldest,row.0) >= 0) {
+                self.transfers.pop_front();
+            }
             while self.movers.len() > 1 && ahead(oldest, self.movers[1].0) >= 0 {
                 self.movers.pop_front();
             }
@@ -618,6 +623,7 @@ impl Rewind {
         }
         let hint = if self.mapped_floor { None } else { self.floor };
         simulator.sampled_support = None;
+        simulator.sampled_transfer = None;
         let jumped = if let Some(RecordedInput { step: at, launch: Some(sample), .. }) = entry {
             // Unlike movement, the seat release is a one-step event.
             let release = *at == step && simulator.motion.allows_state(crate::humanoid_motion::JUMPING);
@@ -639,10 +645,14 @@ impl Rewind {
         self.apply_block(simulator, &input);
         if self.support_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces) {
             self.supports.clear();
+            self.transfers.clear();
             self.support_scene = std::sync::Arc::downgrade(&simulator.surfaces);
         }
         if self.supports.back().and_then(|row| row.1) != simulator.sampled_support {
             self.supports.push_back((step, simulator.sampled_support));
+        }
+        if let Some(contact) = simulator.sampled_transfer {
+            self.transfers.push_back((step, contact));
         }
         if jumped {
             self.jumping = true;
@@ -1122,6 +1132,10 @@ impl Rewind {
             changes = self.supports.split_off(split);
             support = self.supports.back().and_then(|row| row.1);
         }
+        let mut transfers = if self.support_scene.as_ptr() == std::sync::Arc::as_ptr(&simulator.surfaces) {
+            let split = self.transfers.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
+            self.transfers.split_off(split)
+        } else { VecDeque::new() };
         let mut water_change = self.water.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
         let mut pool_change = self.pools.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
         let mut restored_pool = None;
@@ -1160,6 +1174,9 @@ impl Rewind {
                 support = changes.pop_front().unwrap().1;
             }
             simulator.replay_support = support;
+            if transfers.front().is_some_and(|row| row.0 == step) {
+                simulator.replay_transfer = transfers.pop_front().map(|row| row.1);
+            }
             if !confirmed_teleport {
                 // Reconciliation runs before recording this frame's scene.
                 // No entries means all previous steps were dry, even when
@@ -1178,6 +1195,7 @@ impl Rewind {
             simulator.replay_pool = None;
             simulator.replay_water = None;
             simulator.replay_support = None;
+            simulator.replay_transfer = None;
             if let Err(error) = result {
                 live_controller.restore(simulator);
                 simulator.vertical_accel = live_lift;

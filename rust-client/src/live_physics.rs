@@ -468,6 +468,8 @@ pub struct LivePhysicsSimulator {
     replay_pool: Option<Option<Arc<CollisionWorld>>>,
     sampled_support: Option<SupportSample>,
     replay_support: Option<SupportSample>,
+    sampled_transfer: Option<SupportSample>,
+    replay_transfer: Option<SupportSample>,
     // Horizontal floor velocity at the end of the last simulated step.
     // The live motion map and character dimensions may already be newer.
     running_base: [f64; 2],
@@ -564,6 +566,8 @@ impl LivePhysicsSimulator {
             replay_pool: None,
             sampled_support: None,
             replay_support: None,
+            sampled_transfer: None,
+            replay_transfer: None,
             running_base: [0.; 2],
             motion,
             leg_height: 0.0,
@@ -838,11 +842,34 @@ impl LivePhysicsSimulator {
             self.motion.floor = None;
         }
         self.running_base = [0.; 2];
+        self.sampled_transfer = None;
+        // Transport uses the starting contact. If its probe left that
+        // collider, running feedback belongs to the new coplanar floor.
+        if let Some(old) = self.motion.floor.filter(|f| f.collider != u32::MAX
+            && self.surfaces.len() > 1 && (!moving.is_empty() || replay.is_some_and(|s| s.motion.is_some())
+                || self.replay_transfer.is_some()))
+        {
+            let c = self.surfaces.collider(old.collider);
+            let point = old.support_point(self.motion.position, dims.root_half);
+            if [0,2].into_iter().any(|i| point[i] < c.minimum[i] || point[i] > c.maximum[i]) {
+                if let Some(next) = humanoid_motion::probe_floor(&self.surfaces, self.motion.position,
+                    dims, &params, dims.leg + 1e-5, &mut self.scratch)
+                    .filter(|next| (next.height-old.height).abs() <= 1e-5)
+                {
+                    self.motion.floor = Some(next);
+                }
+            }
+        }
         if let Some(floor) = self.motion.floor {
             // A motor may suppress transport, but running speed is still
             // relative to the floor. Record that contact for replay too.
-            let contact = SupportSample::resolve(floor.collider, moving, replay);
-            *sampled = Some(contact);
+            let contact = SupportSample::resolve(floor.collider, moving, self.replay_transfer
+                .filter(|s| s.collider == floor.collider).or(replay));
+            if sampled.is_some_and(|s| s.collider != floor.collider) {
+                self.sampled_transfer = Some(contact);
+            } else {
+                *sampled = Some(contact);
+            }
             if let Some(m) = contact.motion {
                 let [vx, _, vz] = m.at(floor.support_point(self.motion.position, dims.root_half));
                 self.running_base = [vx, vz];
@@ -8606,6 +8633,35 @@ mod tests {
             prediction.simulator = Some(sim.clone());
             assert_eq!(prediction.feedback().unwrap()["running_speed"],0.);
         }
+    }
+
+    #[test]
+    fn replay_keeps_both_conveyors_on_a_single_step_transfer() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [-0.75,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces = vec![
+            Aabb::new([-10.,-1.,-10.],[0.,0.,10.]).unwrap(),
+            Aabb::new([0.,-1.,-10.],[10.,0.,10.]).unwrap(),
+        ];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let belts = |x,y| Arc::new(HashMap::from([
+            (0, SurfaceMotion { linear:[x,0.,0.], spin:[0.;3], center:[0.;3] }),
+            (1, SurfaceMotion { linear:[y,0.,0.], spin:[0.;3], center:[0.;3] }),
+        ]));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        sim.floor_motion = belts(360.,6.);
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motion.floor.unwrap().collider, 1);
+        assert_eq!(sim.running_base, [6.,0.]);
+        let expected = sim.state;
+        sim.floor_motion = belts(-12.,-20.);
+        rewind.advance(&mut sim,101,Some(server_pose(100,[-0.75,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center[0], expected.center[0]);
+        assert_eq!(sim.state.velocity, expected.velocity);
+        assert_eq!(sim.running_base, [6.,0.]);
     }
 
     #[test]
