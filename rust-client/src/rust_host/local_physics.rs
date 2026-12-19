@@ -5722,6 +5722,7 @@ fn run_simulation(
     // sample. Split at contact so the ordinary impulse and collision
     // solvers get the remaining flight, including the rebound.
     let mut orbital_gravity = false;
+    let mut initial_orbital_stops = Vec::new();
     if !end_pins.is_empty() {
         let count = assemblies.len().max(1);
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
@@ -5743,8 +5744,20 @@ fn run_simulation(
             let delta = sub3(position,*world_pos);
             let tangent = sub3(*velocity,linear);
             let drift = sub3(speed,linear);
-            if let Some(time) = rod::ballistic_catch(delta,tangent,*angular,drift,gravity,(lo,hi),dt) {
-                boundaries.push(time);
+            // Contact at frame start has no earlier flight to split.
+            // Resolve it before gravity and swept motion; the closing
+            // speed here is the incoming speed at the attachment.
+            let distance = len3(delta);
+            let radial = dot3(delta,sub3(drift,tangent));
+            let initial = (distance == hi && radial > 0.) || (distance == lo && radial < 0.);
+            let impact = if initial {
+                initial_orbital_stops.push((index,distance,restitution,radial > 0.));
+                Some(0.)
+            } else {
+                rod::ballistic_catch(delta,tangent,*angular,drift,gravity,(lo,hi),dt)
+            };
+            if let Some(time) = impact {
+                if !initial { boundaries.push(time); }
                 rod::rebound_boundaries(delta,tangent,*angular,drift,gravity,(lo,hi),restitution,
                     dt,time,&mut boundaries,cap-regular_steps);
                 if gravity != 0. {
@@ -5876,6 +5889,13 @@ fn run_simulation(
         previous_h = h;
         let (mover_loads, joint_loads) = readings.split_at_mut(first_joint);
         let joint_loads = if substep + 1 == substeps { joint_loads } else { &mut [] };
+        if substep == 0 {
+            for &(index,length,restitution,upper) in &initial_orbital_stops {
+                let mc = &mech_constraints[index];
+                loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                    |b| project_distance_constraint(&mc.ep0,&mc.ep1,b,length,restitution,upper,!upper));
+            }
+        }
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             asm.freefall_y = asm.lin_vel[1] - gravity * h;

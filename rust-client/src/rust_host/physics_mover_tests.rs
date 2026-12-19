@@ -12734,6 +12734,46 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
+fn rotating_stops_apply_incoming_speed_before_the_first_flight() {
+    run(r#"
+        local dt=1/60
+        for _,gravity in {0,60} do
+            workspace.Gravity=gravity
+            for _,kind in {"rope","extension","compression"} do
+                for _,reverse in {false,true} do
+                    local sign=if kind=="compression" then -1 else 1
+                    local base,a=body(0)
+                    base.Anchored=true
+                    a.Position=Vector3.xAxis*(-2*sign)
+                    local q,b=body(5-2*sign)
+                    base.AssemblyAngularVelocity=Vector3.zAxis*6
+                    local tangent=base.AssemblyAngularVelocity:Cross(a.Position)
+                    q.AssemblyLinearVelocity=tangent+Vector3.xAxis*(30*sign)
+                    local c=Instance.new(if kind=="rope" then "RopeConstraint" else "SpringConstraint",workspace)
+                    c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                    if kind=="rope" then
+                        c.Length,c.Restitution=5,.5
+                    else
+                        c.Stiffness,c.Damping,c.LimitsEnabled=0,0,true
+                        c.MaxLength=if sign==1 then 5 else 10
+                        c.MinLength=if sign==1 then 1 else 5
+                    end
+                    local start=q.Position
+                    local after=tangent-Vector3.xAxis*(if kind=="rope" then 15 else 0)
+                    local drop=Vector3.yAxis*(gravity*dt)
+                    workspace:StepPhysics(dt,{q})
+                    near(q.Position,start+(after-drop*.5)*dt,kind.." travel")
+                    near(q.AssemblyLinearVelocity,after-drop,kind.." release")
+                    c:Destroy()
+                    base:Destroy()
+                    q:Destroy()
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn rotating_rope_rebounds_twice_before_frame_end() {
     run(r#"
         local dt=1/60
