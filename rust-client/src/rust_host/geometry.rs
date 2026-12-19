@@ -6878,8 +6878,9 @@ pub(crate) mod terrain_voxels {
             }
             let grid = entry.grids.entry(terrain_id.to_owned()).or_default();
             grid.cuts = cuts;
-            let mut res = f(grid);
+            let res = f(grid);
             let edited = grid.edited.take();
+            let mut rollback_error = None;
             if let Some(mut cuts) = grid.cuts.take() {
                 let undo = cuts.undo.as_mut().map(std::mem::take);
                 if let Err(error) = cuts.apply(ctx, terrain_id) {
@@ -6889,7 +6890,7 @@ pub(crate) mod terrain_voxels {
                         grid.set_cell(cell, old.unwrap_or_else(|| Voxel::new(MATERIAL_AIR, 0)))?;
                     }
                     grid.edited = None;
-                    res = Err(error);
+                    rollback_error = Some(error);
                 }
             }
             if grid.is_empty() {
@@ -6908,6 +6909,9 @@ pub(crate) mod terrain_voxels {
                     guard.shrink_to(0);
                 }
             }
+            // A complete rollback changed neither the snapshot nor its
+            // sparse overlay. Keep the collision cache and sleepers valid.
+            if let Some(error) = rollback_error { return Err(error); }
             // Also notify on a partially completed edit. A failed bulk
             // write may already have changed the cells under a body.
             if let Some(bounds) = edited {

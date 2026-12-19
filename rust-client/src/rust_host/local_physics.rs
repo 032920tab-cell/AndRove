@@ -20009,6 +20009,42 @@ mod tests {
     }
 
     #[test]
+    fn rejected_terrain_cut_keeps_support_cache_and_sleepers_idle() {
+        let (lua,ctx,sched) = setup_world(vec![json!({
+            "id":"land","name":"Terrain","class_name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CanTouch":true,"CollisionGeometry":{
+                "kind":"voxel_grid","origin":[0,20,0],"cell_size":[4096,4,4096],
+                "dimensions":[1,1,1],"occupancy":[true],"material":896
+            }}
+        })]);
+        lua.load(r#"
+            t=workspace.Terrain
+            p=Instance.new("Part",workspace)
+            p.Size=Vector3.one*2
+            p.Position=Vector3.new(2,28,2)
+            p.AssemblyLinearVelocity=-Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),1);
+        let before=state.borrow().runs;
+        let epoch=ctx.borrow().nodes.terrain_epoch();
+        lua.load(r#"
+            assert(math.abs(p.Position.Y-25)<.01)
+            local ok,why=pcall(function()
+                t:FillBlock(CFrame.new(2,22,2),Vector3.one*4,Enum.Material.Water)
+            end)
+            assert(not ok and string.find(why,"subdivision"),tostring(why))
+        "#).exec().unwrap();
+        assert_eq!(ctx.borrow().nodes.terrain_epoch(),epoch,"rollback invalidated terrain");
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(state.borrow().runs,before,"rollback woke sleeping body");
+        lua.load("t:FillBlock(CFrame.new(2,22,2048),Vector3.new(4,4,4096),Enum.Material.Air)").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(p.Position.Y<25)").exec().unwrap();
+    }
+
+    #[test]
     fn distant_voxel_writes_leave_terrain_sleepers_idle() {
         let (lua,ctx,sched) = setup_world(Vec::new());
         lua.load(r#"
