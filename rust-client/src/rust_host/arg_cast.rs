@@ -399,9 +399,7 @@ impl RString {
     /// Instance names preserve arbitrary Lua bytes, unlike reflected text.
     pub(crate) fn instance_name(&self, lua: &Lua, position: usize) -> mlua::Result<String> {
         if let Value::String(value) = &self.0 {
-            let bytes = value.as_bytes();
-            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-            return Ok(super::world::name_text_from_bytes(&bytes[..end]));
+            return Ok(super::world::name_text_from_bytes(&value.as_bytes()));
         }
         self.text(lua, position)
     }

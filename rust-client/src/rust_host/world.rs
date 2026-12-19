@@ -3514,15 +3514,17 @@ fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
     compact_node_data(node);
 }
 
-/// Name text for name bytes: valid UTF-8 stays as is; each other byte `b` (always
-/// 0x80..=0xFF) becomes the private-use character U+10FF00 + b, which
-/// `name_bytes` turns back into that byte, so a name reads back as assigned.
+/// Lua name assignment ends at NUL. Use that otherwise unavailable character
+/// to escape invalid bytes without reserving any valid Unicode name.
 pub(crate) fn name_text_from_bytes(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let bytes = &bytes[..end];
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
         for &byte in chunk.invalid() {
-            text.push(char::from_u32(NAME_BYTE_BASE + u32::from(byte)).unwrap_or('\u{FFFD}'));
+            text.push('\0');
+            text.push(char::from(byte));
         }
     }
     text
@@ -3530,23 +3532,23 @@ pub(crate) fn name_text_from_bytes(bytes: &[u8]) -> String {
 
 /// The bytes a name text stands for (see `name_text_from_bytes`).
 pub(crate) fn name_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
-    if !text.chars().any(|c| (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&(c as u32))) {
+    if !text.as_bytes().contains(&0) {
         return std::borrow::Cow::Borrowed(text.as_bytes());
     }
     let mut bytes = Vec::with_capacity(text.len());
-    for c in text.chars() {
-        let code = c as u32;
-        if (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&code) {
-            bytes.push((code - NAME_BYTE_BASE) as u8);
-        } else {
-            let mut buffer = [0u8; 4];
-            bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\0' {
+            if let Some(byte) = chars.next_if(|ch| ('\u{80}'..='\u{ff}').contains(ch)) {
+                bytes.push(byte as u8);
+                continue;
+            }
         }
+        let mut buffer = [0u8; 4];
+        bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
     }
     std::borrow::Cow::Owned(bytes)
 }
-
-const NAME_BYTE_BASE: u32 = 0x10_FF00;
 
 fn joint_topology_property(key: &str) -> bool {
     matches!(
@@ -10298,8 +10300,7 @@ impl InstanceHandle {
             // names are text: such bytes are kept as `name_text_from_bytes` marks.
             Value::String(name) => {
                 let bytes = name.as_bytes();
-                let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
-                name_text_from_bytes(&bytes[..end.min(100)])
+                name_text_from_bytes(&bytes[..bytes.len().min(100)])
             }
             other => {
                 return Err(mlua::Error::RuntimeError(format!(
@@ -10396,7 +10397,7 @@ impl UserData for InstanceHandle {
                     };
                 }
             };
-            let raw_key: &str = &raw_key;
+            let raw_key: &str = raw_key.split_once('\0').map_or(&raw_key, |(prefix, _)| prefix);
             let ctx = this.ctx()?;
             // Deprecated spellings (`:clone()`, `:destroy()`, `:getService()`)
             // resolve exactly like the canonical member, including built-in

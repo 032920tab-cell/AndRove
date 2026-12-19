@@ -2132,6 +2132,27 @@ fn cyclic_ancestry_does_not_report_self_or_expand_full_names() -> mlua::Result<(
 }
 
 #[test]
+fn unicode_names_do_not_alias_non_utf8_bytes() -> mlua::Result<()> {
+    let ctx = fixture();
+    let lua = Lua::new();
+    super::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        local parent = workspace.Part
+        local unicode, raw = utf8.char(0x10FFC8), string.char(200)
+        local a, b = Instance.new("Folder", parent), Instance.new("Folder", parent)
+        a.Name, b.Name = unicode, raw
+        assert(a.Name == unicode and b.Name == raw, "name round trip")
+        assert(parent[unicode] == a and parent[raw] == b, "index")
+        assert(parent:FindFirstChild(unicode) == a and parent:FindFirstChild(raw) == b, "lookup")
+        assert(parent:WaitForChild(raw) == b and parent:WaitForChild(unicode) == a, "wait")
+        b.Parent = a
+        b.Name = raw .. unicode .. string.char(255)
+        assert(b:GetFullName() == "Workspace.Part." .. unicode .. "." .. raw .. unicode .. string.char(255))
+        assert(b:Clone().Name == b.Name)
+    "#).exec()
+}
+
+#[test]
 fn renamed_children_keep_byte_names_in_cached_searches_and_waits() -> mlua::Result<()> {
     let ctx = fixture();
     let lua = Lua::new();
