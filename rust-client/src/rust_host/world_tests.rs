@@ -5763,6 +5763,66 @@ fn terrain_is_always_anchored_as_on_roblox() {
 }
 
 #[test]
+fn assembly_reports_follow_queued_anchoring_and_motion_order() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for shared in [false,true] {
+        for input in ["Anchored","Massless","RootPriority","CFrame","ReplicationPV"] {
+            for report_first in [false,true] {
+                let ctx = fixture();
+                ctx.borrow_mut().tolerate_unknown_sets = true;
+                let lua = Lua::new();
+                super::install_bindings(&lua,&ctx)?;
+                let frame = json!({"$cframe":{"position":[3,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+                let pose = matches!(input,"CFrame" | "ReplicationPV");
+                let mut queued = match input {
+                    "Anchored" | "Massless" => json!({(input):false}),
+                    "RootPriority" => json!({"RootPriority":10}),
+                    _ => json!({(input):frame}),
+                };
+                let mut created = json!({"AssemblyMass":17,"AssemblyCenterOfMass":{"$vector3":[9,0,0]}});
+                if report_first { std::mem::swap(&mut queued,&mut created); }
+                // Keep the fallback geometry older than either packet so
+                // only the field under test can invalidate the report.
+                let mut revisions = json!({"Shape":1});
+                if !pose {
+                    created["CFrame"] = frame;
+                    created["Mass"] = json!(8);
+                    revisions["CFrame"] = json!(1);
+                    revisions["Mass"] = json!(2);
+                    if input != "Anchored" {
+                        created["Anchored"] = json!(false);
+                        revisions["Anchored"] = json!(1);
+                    }
+                }
+                created["Shape"] = json!(1);
+                let node = json!({"id":"late","name":"Late","class_name":"Part","parent":"ws",
+                    "property_revisions":revisions,
+                    "properties":created});
+                let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":5,"nodes":[
+                    {"id":"ws","class_name":"Workspace","properties":{}},node]})).unwrap();
+                let view = SharedWorldView::projected(store.view(),projection.clone());
+                ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+                    {"sequence":4,"kind":"set","id":"late","fields":queued},
+                    {"sequence":5,"kind":"create","node":node}
+                ]}),shared.then_some(&view)).unwrap();
+                lua.globals().set("mass",if report_first && !pose { 8 } else { 17 })?;
+                lua.globals().set("center",if report_first { 3 } else { 9 })?;
+                lua.load(r#"
+                    local p = workspace.Late
+                    assert(p.AssemblyMass == mass, tostring(p.AssemblyMass))
+                    assert(p.AssemblyCenterOfMass.X == center, tostring(p.AssemblyCenterOfMass))
+                "#).exec()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn created_mass_reports_supersede_queued_geometry_until_next_shape_edit() -> mlua::Result<()> {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};

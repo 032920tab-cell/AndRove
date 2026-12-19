@@ -2263,11 +2263,19 @@ impl World {
                     if !early.is_empty() && class_is_a(class_str, "BasePart") {
                         let mass_field = |key: &str| {
                             super::geometry::part_mass_properties::is_input(key)
-                                || matches!(key, "AssemblyMass" | "AssemblyCenterOfMass" | "CenterOfMass")
+                                || matches!(key, "AssemblyMass" | "AssemblyCenterOfMass" | "CenterOfMass" | "UnscaledCofm")
                         };
-                        if early.keys().any(|key| mass_field(key)) {
+                        let assembly_input = |key: &str| matches!(key,
+                            "Anchored" | "Massless" | "RootPriority" | "CFrame" | "ReplicationPV"
+                            | "Position" | "Orientation" | "Rotation");
+                        // Pose alone can expire the world-space center, not
+                        // the mass. Only track these inputs for assembly reports.
+                        let assembly = ["AssemblyMass", "AssemblyCenterOfMass"].iter().any(|key|
+                            early.contains_key(*key) || record.get("properties").is_some_and(|p| p.get(*key).is_some()));
+                        let relevant = |key: &str| mass_field(key) || (assembly && assembly_input(key));
+                        if early.keys().any(|key| relevant(key)) {
                             if let Some(fields) = record.get("properties").and_then(Json::as_object) {
-                                for key in fields.keys().filter(|key| mass_field(key)) {
+                                for key in fields.keys().filter(|key| relevant(key)) {
                                     if !revisions.contains_key(key)
                                         && !projected.as_ref().is_some_and(|p| p.revision(key).ok().flatten().is_some())
                                     {
