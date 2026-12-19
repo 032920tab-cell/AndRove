@@ -5541,6 +5541,42 @@ fn shared_and_one_shot_spatial_filters_match_at_index_boundaries() {
 }
 
 #[test]
+fn dense_window_narrows_around_local_queries() {
+    let parts = (0..2048).map(|i| {
+        let x = if i == 0 { 0 } else { 20 + i % 40 };
+        json!({"id":format!("p{i}"),"name":format!("P{i}"),"class_name":"Part","parent":"ws",
+            "properties":{"Size":{"$vector3":[2,2,2]},"Shape":1,
+                "CFrame":{"$cframe":{"position":[x,0,0],"rotation_id":2}}}})
+    }).collect();
+    let (_lua, ctx) = spatial_test_world(parts);
+    let query = |x: f64| {
+        let w = ctx.borrow();
+        let low = [x - 1., -5., -1.];
+        let high = [x + 1., 5., 1.];
+        let (cache, windowed) = super::RayCache::camera_rows(&w, low, high);
+        let count = cache.camera_candidates(windowed, low, high).count();
+        (windowed, count)
+    };
+    query(0.);
+    query(0.);
+    let start = std::time::Instant::now();
+    let mut reused = 0;
+    for i in 0..1000 {
+        let (cached, count) = query((i % 2) as f64);
+        assert_eq!(count, 1);
+        reused += usize::from(cached);
+    }
+    eprintln!("dense camera: {reused} reused in {:?}", start.elapsed());
+    assert_eq!(reused, 1000);
+    ctx.borrow_mut().nodes.pose_data_mut("p1").unwrap().local_overrides
+        .write_frame([0.; 3], super::IDENTITY_ROT);
+    assert_eq!(query(0.), (true, 2));
+    let full = query(40.);
+    assert!(!full.0 && full.1 > 1);
+    assert_eq!(query(40.).1, full.1);
+}
+
+#[test]
 fn a_full_ray_window_always_falls_back_without_hiding_later_candidates() -> mlua::Result<()> {
     // Identical poses force a dense window. The first N entries are not
     // necessarily the nearest hit, and must never become the search set.

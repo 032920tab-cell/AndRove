@@ -1855,11 +1855,15 @@ impl RayWindow {
     const MAX_ROWS: usize = 512;
 
     fn includes(&self, part: &CachedPart) -> bool {
+        Self::includes_in(part, self.region.unwrap(), self.strict)
+    }
+
+    fn includes_in(part: &CachedPart, region: WorldAabb, strict: bool) -> bool {
         // Non-default groups can require a slow-path check before culling.
         part.flags & (PREP_POSE | PREP_DEFAULT_GROUP) != (PREP_POSE | PREP_DEFAULT_GROUP)
-            || (self.strict && (part.strict_shape < 0 || part.part_class() == PartClass::TriangleMesh
+            || (strict && (part.strict_shape < 0 || part.part_class() == PartClass::TriangleMesh
                 || part.pos.iter().any(|v| v.abs() > f32::MAX as f64)))
-            || self.region.unwrap().overlaps_center_extents(part.pos, part.ext)
+            || region.overlaps_center_extents(part.pos, part.ext)
     }
 
     fn can_patch(&mut self, old_len: usize) -> bool {
@@ -1910,11 +1914,28 @@ impl RayWindow {
             self.strict = strict;
             self.rows.clear();
             let limit = Self::MAX_ROWS.min(parts.len() / 2);
+            let wide = self.region.unwrap();
+            let mut narrowed = false;
             for (row, part) in parts.iter().enumerate() {
                 if self.includes(part) {
                     self.rows.push(row as u32);
                     if self.rows.len() == limit {
-                        break;
+                        // Crowding in the padding alone shouldn't force full scans.
+                        // Stay inside the old bounds so no earlier row needs revisiting.
+                        if !narrowed {
+                            let tight = WorldAabb {
+                                low: std::array::from_fn(|i| wide.low[i].max(query.low[i] - 8.)),
+                                high: std::array::from_fn(|i| wide.high[i].min(query.high[i] + 8.)),
+                            };
+                            self.rows.retain(|&r| Self::includes_in(&parts[r as usize], tight, strict));
+                            self.region = Some(tight);
+                            narrowed = true;
+                        }
+                        if self.rows.len() == limit {
+                            // Keep the wider fallback area to avoid rebuilding on jitter.
+                            self.region = Some(wide);
+                            break;
+                        }
                     }
                 }
             }
