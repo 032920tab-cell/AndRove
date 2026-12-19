@@ -171,6 +171,55 @@ pub(super) fn catalog_search(lua: &Lua, ctx: &WorldRef, params: Value) -> Result
         .call((params, rows))
 }
 
+pub(super) fn asset_uri_id(uri: &str) -> Option<u64> {
+    let digits = uri.strip_prefix("rbxassetid://")
+        .or_else(|| uri.strip_prefix("https://www.roblox.com/asset/?id="))
+        .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?;
+    digits.parse::<u64>().ok().filter(|id| (1..1<<53).contains(id))
+}
+
+// An asset ID identifies a single type even while its frame data is absent.
+// Retain only numeric identities, not discarded images or their host records.
+#[derive(Default)]
+struct ImageIds(std::collections::HashSet<u64>);
+
+pub(super) fn animated_image_clips(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Option<Table>> {
+    let Some(key) = asset_uri_id(uri) else { return Ok(None) };
+    let id = key.to_string();
+    let data = super::client_data::keyed_record(lua, ctx, "animatedImages", &id);
+    let Some(data) = data.filter(|row| row.is_object()) else {
+        if lua.app_data_ref::<ImageIds>().is_some_and(|ids| ids.0.contains(&key)) {
+            return Err(mlua::Error::runtime("Animated image unavailable"));
+        }
+        return Ok(None);
+    };
+    if lua.app_data_ref::<ImageIds>().is_none() {
+        lua.set_app_data(ImageIds::default());
+    }
+    {
+        let mut ids = lua.app_data_mut::<ImageIds>().unwrap();
+        if ids.0.len() >= 4096 && !ids.0.contains(&key) {
+            return Err(mlua::Error::runtime("Animated image identity budget exceeded"));
+        }
+        ids.0.insert(key);
+    }
+    let provider = world::ensure_client_service(lua, ctx, "AnimationClipProvider")?;
+    let module = library(lua, ctx, "Rove.AnimatedImages", include_str!("animated_images.luau"))?;
+    module.get::<Function>("playerClips")?.call((provider, id, values::from_json(lua, &data)?)).map(Some)
+}
+
+pub(super) fn sync_video_frame(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<bool> {
+    library(lua, ctx, "Rove.Media", include_str!("media.luau"))?
+        .raw_get::<Function>("syncFrame")?
+        .call(world::instance(lua, ctx, id)?)
+}
+
+pub(super) fn video_available(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<bool> {
+    library(lua, ctx, "Rove.Media", include_str!("media.luau"))?
+        .raw_get::<Function>("videoAvailable")?
+        .call(uri)
+}
+
 pub(super) fn image_content(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Value> {
     library(lua, ctx, "Rove.AssetOperations", include_str!("asset_operations.luau"))?
         .raw_get::<Function>("imageContent")?
@@ -229,6 +278,12 @@ pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 }
 
 pub(super) fn install(ctx: &WorldRef) {
+    for key in ["IsLoaded", "TimeLength", "Resolution"] {
+        world::register_class_keyed_getter(ctx, "VideoFrame", key, |lua, ctx, id, _| {
+            sync_video_frame(lua, ctx, id)?;
+            Ok(None)
+        });
+    }
     commerce::install(ctx);
     feature_params::install(ctx);
     const FEATURES: &str = include_str!("feature_tables.luau");
@@ -343,7 +398,7 @@ pub(super) fn install(ctx: &WorldRef) {
             ),
             ("VideoPlayer", &["LoadAsync", "Play", "Pause", "Unload"]),
             ("HapticEffect", &["Play", "Stop", "SetWaveformKeys", "GetWaveformKeys"]),
-            ("SoundService", &["SetInputDevice"]),
+            ("SoundService", &["SetInputDevice", "GetInputDevice"]),
             ("VideoService", &["CreateVideoSamplerAsync"]),
         ],
     );
@@ -374,6 +429,17 @@ pub(super) fn install(ctx: &WorldRef) {
         )],
     );
     const ASSETS: &str = include_str!("asset_operations.luau");
+    for name in ["GetAnimatedImageClipsChangedSignal", "AddAnimatedImageClipAsync",
+        "GetAnimatedImageClipFramesAsync", "GetAnimatedImageClipsAsync",
+        "GetAnimatedImageFrameIndexAtTimeAsync"] {
+        world::register_class_keyed_getter(ctx, "AnimationClipProvider", name, |lua, ctx, _, key| {
+            let module = library(lua, ctx, "Rove.AnimatedImages", include_str!("animated_images.luau"))?;
+            yielding(lua, ctx, "AnimationClipProvider", key, module)
+        });
+    }
+    world::register_class_keyed_getter(ctx, "TextDocument", "ReadAsync", |lua, ctx, _, key| {
+        yielding(lua, ctx, "TextDocument", key, library(lua, ctx, "Rove.AssetOperations", ASSETS)?)
+    });
     for name in ["CreateDecalAsync", "CreateTextureAsync", "GetLatestVersionUriAsync", "LoadAssetAsync"] {
         world::register_class_keyed_getter(ctx, "AssetService", name, |lua, ctx, _, key| {
             yielding(lua, ctx, "AssetService", key, library(lua, ctx, "Rove.AssetOperations", ASSETS)?)
@@ -542,6 +608,10 @@ pub(super) fn install(ctx: &WorldRef) {
             ),
         ],
     );
+    world::register_class_keyed_getter(ctx, "SocialService", "PromptRateExperienceAsync", |lua, ctx, _, key| {
+        yielding(lua, ctx, "SocialService", key,
+            library(lua, ctx, "Rove.Interactions", include_str!("service_interactions.luau"))?)
+    });
     // These methods can wait for session friend IDs. Calling them through
     // local_methods would put a non-yieldable Rust frame under the lookup.
     for name in [
@@ -702,7 +772,6 @@ pub(super) fn install(ctx: &WorldRef) {
                 &["SetTouchpadMode", "GetTouchpadMode", "RequestNavigation"],
             ),
             ("Chat", &["RegisterChatCallback", "InvokeChatCallback"]),
-            ("Controller", &["BindButton", "UnbindButton", "GetButton"]),
         ],
     );
     local_methods(
@@ -771,6 +840,104 @@ fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, group
 }
 
 const STATE: &str = "Rove.Engine.InstanceState";
+
+// Local previews keep authored joints separate from opaque asset bytes.
+type RigJoint = (String, u16, i32, [[f64; 12]; 3]);
+const TRANSFORMS: [&str; 3] = ["GetPreTransforms", "GetPostTransforms", "GetTransforms"];
+
+pub(super) fn snapshot_rig(lua: &Lua, id: &str) -> Result<Option<serde_json::Value>> {
+    let Some(objects) = lua.named_registry_value::<Option<Table>>(STATE)? else { return Ok(None) };
+    let Some(state) = objects.raw_get::<Option<Table>>(id)? else { return Ok(None) };
+    let Some(rig) = state.raw_get::<Option<Table>>("rig")? else { return Ok(None) };
+    let names = rig.raw_get::<Table>("GetNames")?;
+    let parents = rig.raw_get::<Table>("GetParents")?;
+    let labels = rig.raw_get::<Table>("GetLabels")?;
+    let mut rows = Vec::<RigJoint>::with_capacity(names.raw_len());
+    for index in 1..=names.raw_len() {
+        let mut frames = [[0.; 12]; 3];
+        for (key, data) in TRANSFORMS.into_iter().zip(&mut frames) {
+            let ud = rig.raw_get::<Table>(key)?.raw_get::<mlua::AnyUserData>(index)?;
+            let cf = super::cframe::userdata_value(&ud)?;
+            if !cf.rotation_known || !cf.position.iter().chain(&cf.rotation).all(|v| v.is_finite()) {
+                return Err(mlua::Error::runtime("Invalid animation rig transform"));
+            }
+            data[..3].copy_from_slice(&cf.position);
+            data[3..].copy_from_slice(&cf.rotation);
+        }
+        let label = super::enums::enum_item_value(&labels.raw_get(index)?)?;
+        rows.push((names.raw_get(index)?, parents.raw_get(index)?, label, frames));
+    }
+    serde_json::to_value(rows).map(Some).map_err(mlua::Error::external)
+}
+
+pub(super) fn validate_rig(rows: &serde_json::Value) -> Result<usize> {
+    use serde::Deserialize;
+    let rows = rows.as_array().filter(|a| (1..=1024).contains(&a.len()))
+        .ok_or_else(|| mlua::Error::runtime("Invalid animation rig size"))?;
+    for (i, row) in rows.iter().enumerate() {
+        let (_, parent, label, frames) = RigJoint::deserialize(row).map_err(mlua::Error::external)?;
+        if usize::from(parent) > i || super::enums::catalog_name("RigLabel", label.into()).is_none()
+            || !frames.iter().flatten().all(|n| (*n as f32).is_finite()) {
+            return Err(mlua::Error::runtime("Invalid animation rig joint"));
+        }
+    }
+    Ok(rows.len())
+}
+
+pub(super) fn restore_rig(lua: &Lua, id: &str, rows: &serde_json::Value) -> Result<()> {
+    let rows = rows.as_array().ok_or_else(|| mlua::Error::runtime("Invalid animation rig"))?;
+    let rig = lua.create_table()?;
+    for key in ["GetNames","GetParents","GetLabels"].into_iter().chain(TRANSFORMS) {
+        rig.raw_set(key, lua.create_table_with_capacity(rows.len(), 0)?)?;
+    }
+    for (i, row) in rows.iter().enumerate() {
+        use serde::Deserialize;
+        let (name,parent,label,frames) = RigJoint::deserialize(row).map_err(mlua::Error::external)?;
+        let label = super::enums::enum_item_by_value(lua, "RigLabel", label)?
+            .ok_or_else(|| mlua::Error::runtime("Invalid animation rig label"))?;
+        rig.raw_get::<Table>("GetNames")?.raw_set(i+1, name)?;
+        rig.raw_get::<Table>("GetParents")?.raw_set(i+1, parent)?;
+        rig.raw_get::<Table>("GetLabels")?.raw_set(i+1, label)?;
+        for (key, data) in TRANSFORMS.into_iter().zip(frames) {
+            let cf = super::cframe::CFrameValue::new(data[..3].try_into().unwrap(), data[3..].try_into().unwrap());
+            rig.raw_get::<Table>(key)?.raw_set(i+1, super::cframe::new_userdata(lua, cf)?)?;
+        }
+    }
+    let objects = state_objects(lua)?;
+    let state = lua.create_table()?;
+    state.raw_set("rig", rig)?;
+    objects.raw_set(id, state)
+}
+
+pub(super) fn reset_animation_pins(
+    lua: &Lua, ctx: &WorldRef, id: &str, previous: Option<&serde_json::Value>,
+) -> Result<()> {
+    // Untouched nodes derive defaults lazily. Avoid loading the authoring
+    // module or allocating per-node state when there is nothing to reset.
+    if !signals::has_receivers(lua, ctx, id, "InputPinsChanged")? {
+        if let Some(objects) = lua.named_registry_value::<Option<Table>>(STATE)? {
+            if let Some(state) = objects.raw_get::<Option<Table>>(id)? {
+                state.raw_set("pins", Value::Nil)?;
+            }
+        }
+        return Ok(());
+    }
+    let module = library(lua, ctx, "Rove.Authoring", include_str!("authoring.luau"))?;
+    let old = previous.map(|v| world::value_from_json(lua, ctx, v)).transpose()?;
+    module.raw_get::<Function>("resetPins")?.call((world::instance(lua, ctx, id)?, old))
+}
+
+fn state_objects(lua: &Lua) -> Result<Table> {
+    Ok(match lua.named_registry_value::<Option<Table>>(STATE)? {
+        Some(t) => t,
+        None => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(STATE, &t)?;
+            lua.set_app_data(Stateful);
+            t
+        }
+    })
+}
 
 // Share immutable authored data, never active playback or session state.
 pub(super) fn clone_authored(lua: &Lua, source: &str, target: &str, key: &str) -> Result<()> {
@@ -843,6 +1010,25 @@ pub(super) fn forget(lua: &Lua, id: &str) {
         }
     }
 }
+fn capture_index(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
+    let weak = std::rc::Rc::downgrade(ctx);
+    lua.create_function(move |_, (uri, frames): (String, Option<Table>)| {
+        let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+        let Some(frames) = frames else {
+            ctx.borrow_mut().recorded_frames.remove(&uri);
+            return Ok(());
+        };
+        let mut samples = Vec::with_capacity(frames.raw_len());
+        for row in frames.sequence_values::<Table>() {
+            let row = row?;
+            let image = super::editable::retain_frame(&row.raw_get("Captured")?)?;
+            samples.push((row.raw_get::<f64>("Time")?, image.id().to_owned()));
+        }
+        ctx.borrow_mut().recorded_frames.insert(uri, samples);
+        Ok(())
+    })
+}
+
 fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table> {
     if let Some(table) = lua.named_registry_value::<Option<Table>>(slot)? {
         return Ok(table);
@@ -875,15 +1061,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
     let owner = current.clone();
     let state = lua.create_function(move |lua, obj: Value| {
         let (_, id) = owner(&obj)?;
-        let objects = match lua.named_registry_value::<Option<Table>>(STATE)? {
-            Some(t) => t,
-            None => {
-                let t = lua.create_table()?;
-                lua.set_named_registry_value(STATE, &t)?;
-                lua.set_app_data(Stateful);
-                t
-            }
-        };
+        let objects = state_objects(lua)?;
         if let Some(t) = objects.raw_get::<Option<Table>>(id.as_str())? {
             return Ok(t);
         }
@@ -940,6 +1118,16 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                 )?;
                 Ok(!matches!(outcome, super::scheduler::TaskOutcome::Completed(_)))
             })?)
+        } else if slot == "Rove.AnimatedImages" {
+            let weak = std::rc::Rc::downgrade(ctx);
+            Some(lua.create_function(move |lua, (provider, key): (Value, String)| {
+                let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+                let id = world::instance_id_in(&provider, &ctx)
+                    .ok_or_else(|| mlua::Error::runtime("Expected AnimationClipProvider"))?;
+                signals::signal(lua, &ctx, &id, &key)
+            })?)
+        } else if slot == "Rove.Interactions" {
+            Some(super::rating_host::binding(lua)?)
         } else if slot == "Rove.Captures" {
             Some(super::capture_host::binding(lua, ctx)?)
         } else if slot == "Rove.AvatarRules" {
@@ -951,6 +1139,7 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         } else {
             None
         },
+        if slot == "Rove.Captures" { Some(capture_index(lua, ctx)?) } else { None },
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)

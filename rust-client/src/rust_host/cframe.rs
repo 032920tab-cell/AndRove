@@ -360,7 +360,7 @@ fn inverse(c: &CFrameValue) -> mlua::Result<CFrameValue> {
 fn columns(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> [f64; 9] {
     [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
 }
-fn euler(x: f64, y: f64, z: f64, yxz: bool) -> mlua::Result<CFrameValue> {
+pub(super) fn euler(x: f64, y: f64, z: f64, yxz: bool) -> mlua::Result<CFrameValue> {
     // Roblox takes NaN and infinite angles too; the result is NaN.
     // G3D Matrix3::fromEulerAnglesXYZ / YXZ: X*Y*Z or Y*X*Z, with
     // float32 angles, sines and cosines.
@@ -1523,7 +1523,7 @@ fn look_frame(at: F3, direction: F3, up: F3) -> CFrameValue {
 }
 /// The 7-number CFrame.new: the quaternion times 1/|q| in float32 (a zero
 /// or non-finite quaternion gives NaN components, as on Roblox).
-fn quat_matrix_new(q: [f32; 4]) -> [f64; 9] {
+pub(super) fn quat_matrix_new(q: [f32; 4]) -> [f64; 9] {
     let [x, y, z, w] = q;
     let inv = 1. / (x * x + y * y + z * z + w * w).sqrt();
     quat_matrix32([(x * inv) as f64, (y * inv) as f64, (z * inv) as f64, (w * inv) as f64])
@@ -1615,9 +1615,7 @@ fn decode(lua: &Lua, j: &Json) -> mlua::Result<Value> {
             json_num(r8).ok_or_else(|| err("invalid CFrame rotation"))?,
         ];
         CFrameValue::new(pos, rotation)
-    } else if let Some(rotation) =
-        wire_rotation(raw_obj).or_else(|| crate::live_physics::parse_frame_rotation(raw))
-    {
+    } else if let Some(rotation) = wire_rotation(raw_obj) {
         // Received CFrames carry a compact rotation id (1..=36) or a packed
         // quaternion instead of a matrix; physics already decodes both. Keep
         // the wire form so an untouched value encodes back exactly.
@@ -1637,8 +1635,8 @@ fn decode(lua: &Lua, j: &Json) -> mlua::Result<Value> {
     };
     Ok(Value::UserData(new_userdata(lua, c.to_f32())?))
 }
-// A property's numeric rotation is a rotation id (36 values), not the physics
-// packets' 24-value selector, so property values are decoded here first.
+// A property's numeric rotation is an axis pair, not a dense physics
+// selector. Never reinterpret invalid pairs as unrelated valid poses.
 /// The rotation of a received CFrame that does not carry its nine numbers: a rotation id
 /// (`rotation_id`, or a number under `rotation` for optional CFrames), or Roblox's 6-byte
 /// compressed quaternion as hex (`packed_rotation` when the id is 0, or a string under
@@ -1649,10 +1647,11 @@ pub(crate) fn wire_rotation(raw: &serde_json::Map<String, Json>) -> Option<[f64;
             .and_then(Json::as_str)
             .and_then(crate::live_physics::unpack_hex_quaternion_matrix)
     };
-    match raw.get("rotation_id").and_then(Json::as_u64) {
-        Some(0) => return packed(raw.get("packed_rotation")),
-        Some(id) => return axis_aligned_rotation(id),
-        None => {}
+    if let Some(id) = raw.get("rotation_id") {
+        return match id.as_u64()? {
+            0 => packed(raw.get("packed_rotation")),
+            id => axis_aligned_rotation(id),
+        };
     }
     match raw.get("rotation") {
         Some(Json::Number(id)) => id.as_u64().and_then(axis_aligned_rotation),
@@ -1661,28 +1660,16 @@ pub(crate) fn wire_rotation(raw: &serde_json::Map<String, Json>) -> Option<[f64;
     }
 }
 
-/// The rotation Roblox's wire format names by a small id instead of nine numbers: one of
-/// the 24 axis-aligned rotations, `id = 6 * right + up + 1`, where `right` and `up` are the
-/// faces (Right, Top, Back, Left, Bottom, Front) its first two columns point at.
-pub(super) fn axis_aligned_rotation(id: u64) -> Option<[f64; 9]> {
-    const FACES: [[f64; 3]; 6] = [
-        [1., 0., 0.],
-        [0., 1., 0.],
-        [0., 0., 1.],
-        [-1., 0., 0.],
-        [0., -1., 0.],
-        [0., 0., -1.],
-    ];
-    let index = id.checked_sub(1)?;
-    let (right, up) = ((index / 6) as usize, (index % 6) as usize);
-    if right >= 6 || right % 3 == up % 3 {
-        return None;
+/// Geometry accepts position-only frames, but a supplied rotation that
+/// cannot be decoded is not evidence of an axis-aligned body.
+pub(crate) fn compact_or_position_only(raw: &serde_json::Map<String, Json>) -> Option<[f64; 9]> {
+    if !raw.contains_key("rotation") && !raw.contains_key("rotation_id") && !raw.contains_key("packed_rotation") {
+        return Some(IDENTITY_ROT);
     }
-    let (x, y) = (FACES[right], FACES[up]);
-    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
-    // Row-major, with x, y and z as the columns.
-    Some([x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]])
+    wire_rotation(raw)
 }
+
+pub(super) use rove_client_core::physics::axis_aligned_rotation;
 
 #[cfg(test)]
 #[test]

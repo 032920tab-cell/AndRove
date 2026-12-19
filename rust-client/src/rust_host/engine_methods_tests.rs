@@ -20,6 +20,763 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
 }
 
 #[test]
+fn vehicle_controls_stay_suspended_until_neutral_after_chat_or_focus_loss() -> Result<()> {
+    use crate::rust_host::input;
+    use serde_json::json;
+    let (lua,ctx)=setup()?;
+    let _sched=scheduler_for(&lua)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    lua.load(r#"
+        seat=Instance.new("VehicleSeat",workspace)
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        Instance.new("Part",model).Name="HumanoidRootPart"
+        local player=game:GetService("Players").LocalPlayer
+        player.Character=model
+        box=Instance.new("TextBox",player.PlayerGui)
+        seat:Sit(h)
+        function axes(t,s)
+            assert(seat.ThrottleFloat==t and seat.SteerFloat==s,
+                tostring(seat.ThrottleFloat)..","..tostring(seat.SteerFloat))
+        end
+    "#).exec()?;
+    let stick=|x:f64| input::action(&lua,&ctx,&json!([{
+        "input_type":"Gamepad1","key_code":"Thumbstick1","phase":"change","position":[x,0,0]
+    }]));
+    let pedal=|phase:&str,z:f64| input::action(&lua,&ctx,&json!([{
+        "input_type":"Gamepad1","key_code":"ButtonR2","phase":phase,"position":[0,0,z]
+    }]));
+    stick(0.75)?;
+    pedal("begin",0.5)?;
+    lua.load("axes(1,.75); box:CaptureFocus(); axes(0,0); box:ReleaseFocus()").exec()?;
+    pedal("change",0.6)?;
+    stick(0.625)?;
+    lua.load(r#"
+        axes(0,0)
+        local u=game:GetService("UserInputService")
+        assert(u:IsGamepadButtonDown("Gamepad1","ButtonR2"))
+        for _,input in u:GetGamepadState("Gamepad1") do
+            if input.KeyCode==Enum.KeyCode.Thumbstick1 then assert(input.Position.X==.625) end
+        end
+    "#).exec()?;
+    stick(0.125)?;
+    stick(-0.5)?;
+    lua.load("axes(0,-.5)").exec()?;
+    pedal("end",0.)?;
+    pedal("begin",0.3)?;
+    lua.load("axes(1,-.5)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Focus","phase":"end"}]))?;
+    stick(0.5)?;
+    lua.load("axes(0,0)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Focus","phase":"begin"}]))?;
+    stick(0.75)?;
+    lua.load("axes(0,0)").exec()?;
+    stick(0.)?;
+    stick(0.5)?;
+    lua.load("axes(0,.5)").exec()
+}
+
+#[test]
+fn vehicle_gamepad_priority_deadzone_and_reconnect() -> Result<()> {
+    use crate::rust_host::input;
+    use serde_json::json;
+    let (lua, ctx) = setup()?;
+    let _sched = scheduler_for(&lua)?;
+    let gamepads = |enabled: bool| input::update_capabilities(&lua, &json!({"GamepadEnabled":enabled}));
+    gamepads(true)?;
+    lua.load(r#"
+        seat=Instance.new("VehicleSeat",workspace)
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        Instance.new("Part",model).Name="HumanoidRootPart"
+        game:GetService("Players").LocalPlayer.Character=model
+        seat:Sit(h)
+        function axes(x,y)
+            assert(math.abs(seat.SteerFloat-x)<.00001 and math.abs(seat.ThrottleFloat-y)<.00001,
+                tostring(seat.SteerFloat)..","..tostring(seat.ThrottleFloat))
+        end
+    "#).exec()?;
+    let stick = |device: &str,x: f64,y: f64| input::action(&lua,&ctx,&json!([{
+        "input_type":device,"key_code":"Thumbstick1","phase":"change","position":[x,y,0]
+    }]));
+    stick("Gamepad4",0.15,0.15)?;
+    lua.load("axes(.15,.15)").exec()?;
+    stick("Gamepad4",0.,0.2)?;
+    lua.load("axes(0,0)").exec()?;
+    stick("Gamepad4",0.5,0.75)?;
+    stick("Gamepad8",-1.,-1.)?;
+    lua.load("axes(.5,.75)").exec()?;
+    input::update_capabilities(&lua,&json!({"KeyboardEnabled":true}))?;
+    let key = |name:&str,phase:&str| input::action(&lua,&ctx,&json!([{
+        "input_type":"Keyboard","key_code":name,"phase":phase
+    }]));
+    key("W","begin")?;
+    key("Up","begin")?;
+    key("S","begin")?;
+    lua.load("axes(.5,0)").exec()?;
+    key("W","end")?;
+    key("A","begin")?;
+    key("D","begin")?;
+    stick("Gamepad4",-0.25,-0.5)?;
+    lua.load("axes(0,0)").exec()?;
+    key("S","end")?;
+    key("A","end")?;
+    lua.load("axes(1,1)").exec()?;
+    key("D","end")?;
+    key("Up","end")?;
+    lua.load("axes(-.25,-.5)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Gamepad2","key_code":"ButtonX","phase":"begin"}]))?;
+    lua.load("axes(0,0)").exec()?;
+    stick("Gamepad2",-0.5,0.25)?;
+    stick("Gamepad4",1.,1.)?;
+    lua.load("axes(-.5,.25)").exec()?;
+    let pedal = |slot: &str, key: &str, phase: &str| input::action(&lua,&ctx,&json!([{
+        "input_type":slot,"key_code":key,"phase":phase
+    }]));
+    pedal("Gamepad4","ButtonL2","begin")?;
+    lua.load("axes(-.5,.25)").exec()?;
+    pedal("Gamepad2","ButtonR2","begin")?;
+    lua.load("axes(-.5,1)").exec()?;
+    let device = |slot: &str, phase: &str| input::action(&lua, &ctx, &json!([{
+        "input_type":slot,"phase":phase
+    }]));
+    device("Gamepad2","disconnect")?;
+    lua.load("axes(1,0)").exec()?;
+    device("Gamepad1","connect")?;
+    lua.load("axes(0,0)").exec()?;
+    device("Gamepad1","disconnect")?;
+    lua.load("axes(1,0)").exec()?;
+    pedal("Gamepad4","ButtonL2","end")?;
+    lua.load("axes(1,1)").exec()?;
+    gamepads(false)?;
+    lua.load("axes(0,0)").exec()?;
+    gamepads(true)?;
+    stick("Gamepad8",0.,-0.75)?;
+    lua.load("axes(0,-.75)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Gamepad8","key_code":"ButtonR2","phase":"begin"}]))?;
+    lua.load("axes(0,.25)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Focus","phase":"end"}]))?;
+    lua.load("axes(0,0)").exec()
+}
+
+#[test]
+fn vehicle_triggers_drive_sleeping_wheels_and_cancel_on_disconnect() -> Result<()> {
+    use crate::rust_host::{frame_phases::local_physics::step_auto, input};
+    use serde_json::json;
+    let (lua, ctx) = setup()?;
+    let _sched = scheduler_for(&lua)?;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":true}))?;
+    lua.load(r#"
+        workspace.Gravity=0
+        seat=Instance.new("VehicleSeat",workspace)
+        seat.Anchored=true
+        seat.MaxSpeed,seat.Torque,seat.TurnSpeed=20,100000,2
+        wheel=Instance.new("Part",workspace)
+        wheel.Size=Vector3.new(1,4,4)
+        wheel.Position=Vector3.new(3,0,0)
+        wheel.CanCollide=false
+        local axle=Instance.new("Rotate",seat)
+        axle.Part0,axle.Part1=seat,wheel
+        axle.C1=CFrame.Angles(0,math.pi/2,0)
+        axle.C0=CFrame.new(3,0,0)*axle.C1
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        Instance.new("Part",model).Name="HumanoidRootPart"
+        game:GetService("Players").LocalPlayer.Character=model
+        seat:Sit(h)
+        function speed(expected)
+            local actual=wheel.AssemblyAngularVelocity.X
+            assert(math.abs(actual-expected)<.001,tostring(actual).." expected "..expected)
+        end
+    "#).exec()?;
+    let frame = || step_auto(&lua, &ctx, 1./60.);
+    let pad = |key, phase, pos: [f64;3]| input::action(&lua,&ctx,&json!([{
+        "input_type":"Gamepad1","key_code":key,"phase":phase,"position":pos
+    }]));
+    for _ in 0..4 { frame()?; }
+    lua.load("speed(0)").exec()?;
+    pad("ButtonR2","begin",[0.,0.,0.3])?;
+    frame()?;
+    lua.load("assert(seat.ThrottleFloat==1,'accelerator'); speed(-10)").exec()?;
+    pad("Thumbstick1","change",[0.5,-0.25,0.])?;
+    frame()?;
+    lua.load("assert(seat.ThrottleFloat==.75); speed(-6)").exec()?;
+    pad("ButtonL2","begin",[0.,0.,1.])?;
+    frame()?;
+    lua.load("assert(seat.ThrottleFloat==-.25); speed(4)").exec()?;
+    pad("ButtonR2","end",[0.;3])?;
+    frame()?;
+    lua.load("speed(10)").exec()?;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":false}))?;
+    frame()?;
+    lua.load("assert(seat.ThrottleFloat==0 and seat.SteerFloat==0)").exec()
+}
+
+#[test]
+fn default_controller_and_local_vehicle_input_follow_occupancy() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    let _sched = scheduler_for(&lua)?;
+    use crate::rust_host::input;
+    use serde_json::json;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true,"KeyboardEnabled":true}))?;
+    lua.load(r#"
+        local service=game:GetService("ControllerService")
+        local controller=service:FindFirstChildOfClass("HumanoidController")
+        assert(controller and controller.Parent==service)
+        assert(game:GetService("ControllerService")==service and #service:GetChildren()==1)
+        controller:BindButton(Enum.Button.Jump,"jump")
+        seat=Instance.new("VehicleSeat",workspace)
+        local model=Instance.new("Model",workspace)
+        h=Instance.new("Humanoid",model)
+        Instance.new("Part",model).Name="HumanoidRootPart"
+        player=game:GetService("Players").LocalPlayer
+        player.Character=model
+        local vim=game:GetService("VirtualInputManager")
+        function key(k,d) vim:SendKeyEvent(d,Enum.KeyCode[k],false,nil) end
+        key("W",true)
+        assert(seat.Throttle==0)
+        seat:Sit(h)
+        assert(seat.Throttle==1 and seat.Occupant==h,"held throttle")
+        key("Left",true)
+        assert(seat.Steer==-1)
+        key("S",true)
+        assert(seat.Throttle==0)
+        key("S",false)
+        seat.SteerFloat=.5
+        key("Left",false)
+        assert(seat.SteerFloat==.5)
+        h.Sit=false
+        assert(seat.Throttle==0 and seat.SteerFloat==.5)
+        key("W",false)
+        seat:Sit(h)
+    "#).exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Keyboard","key_code":"W","phase":"begin","processed":true}]))?;
+    lua.load("assert(seat.Throttle==0); key('W',false)").exec()?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Gamepad1","key_code":"Thumbstick1","phase":"change","position":[0.25,-0.75,0]}]))?;
+    lua.load("assert(seat.SteerFloat==.25 and seat.ThrottleFloat==-.75)").exec()?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":false}))?;
+    lua.load(r#"
+        assert(seat.SteerFloat==0 and seat.ThrottleFloat==0)
+        local box=Instance.new("TextBox",player.PlayerGui)
+        key("W",true)
+        box:CaptureFocus()
+        assert(seat.Throttle==0,"typing should cancel driving")
+        key("W",false)
+        box:ReleaseFocus()
+        key("Up",true)
+        assert(seat.Throttle==1)
+        player.Character=nil
+        assert(seat.Throttle==0)
+    "#).exec()
+}
+
+#[test]
+fn skateboard_generated_mount_retires_with_rider_or_board() -> Result<()> {
+    for change in [
+        "rider.Health=0",
+        "motor.Enabled=false",
+        "motor:Destroy()",
+        "model.Parent=nil",
+        "board.Parent=nil",
+        "player.Character=Instance.new('Model',workspace)",
+        "rider:Destroy()",
+        "root:Destroy()",
+    ] {
+        let (lua, _w) = setup()?;
+        let sched = scheduler_for(&lua)?;
+        lua.load(r#"
+            board=Instance.new("SkateboardPlatform",workspace)
+            board.Anchored=true
+            board.Size=Vector3.new(4,1,8)
+            board.Position=Vector3.new(0,50,0)
+            player=game:GetService("Players").LocalPlayer
+            function mount()
+                model=Instance.new("Model",workspace)
+                rider=Instance.new("Humanoid",model)
+                rider.EvaluateStateMachine=false
+                rider.BreakJointsOnDeath=false
+                root=Instance.new("Part",model)
+                root.Name="HumanoidRootPart"
+                root.Size=Vector3.new(2,2,2)
+                root.Position=Vector3.new(0,51.5,0)
+                player.Character=model
+                workspace:StepPhysics(1/60)
+                assert(board.ControllingHumanoid==rider,"mount failed")
+            end
+            mount()
+            motor=board:FindFirstChildOfClass("Motor6D")
+            ctrl=board.Controller
+            leaves=0
+            board.Unequipped:Connect(function() leaves+=1 end)
+        "#).exec()?;
+        lua.load(change).exec()?;
+        lua.load(r#"
+            workspace:StepPhysics(1/60)
+            workspace:StepPhysics(1/60)
+            assert(motor.Parent==nil,"stale motor")
+            assert(ctrl.Parent==nil and board.Controller==nil,"stale controller")
+            assert(board.ControllingHumanoid==nil,"stale rider")
+        "#).set_name(change).exec()?;
+        tick(&lua, &sched);
+        if change != "rider:Destroy()" {
+            lua.load("assert(leaves==1,leaves)").set_name(change).exec()?;
+        }
+        lua.load("model:Destroy(); board.Parent=workspace; mount()").set_name(change).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn skateboard_contact_mount_and_escape_require_new_contact_to_remount() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.Anchored=true
+        board.Size=Vector3.new(4,1,8)
+        board.CFrame=CFrame.new(0,50,0)*CFrame.Angles(0,math.pi/2,0)
+        local model=Instance.new("Model",workspace)
+        local rider=Instance.new("Humanoid",model)
+        rider.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Size=Vector3.new(2,2,2)
+        root.Position=Vector3.new(3,51.5,0)
+        game:GetService("Players").LocalPlayer.Character=model
+        local function step() workspace:StepPhysics(1/60) end
+        mounts,leaves=0,0
+        board.Equipped:Connect(function() mounts+=1 end)
+        board.Unequipped:Connect(function() leaves+=1 end)
+        step()
+        assert(board.ControllingHumanoid==rider,"did not mount")
+        local motor=board:FindFirstChildOfClass("Motor6D")
+        assert(motor and motor.Part1==root)
+        step()
+        assert((root.Position-Vector3.new(3,51.5,0)).Magnitude<.01,"mount moved rider")
+        local vim=game:GetService("VirtualInputManager")
+        vim:SendKeyEvent(true,Enum.KeyCode.Escape,false,nil)
+        vim:SendKeyEvent(false,Enum.KeyCode.Escape,false,nil)
+        for i=1,4 do step() end
+        assert(motor.Parent==nil and board.Controller==nil,"remounted without leaving")
+        root.Position=Vector3.new(10,51.5,0)
+        step()
+        root.Position=Vector3.new(0,51.5,0)
+        step()
+        assert(board.ControllingHumanoid==rider,"no remount")
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load("assert(mounts==2 and leaves==1)").exec()
+}
+
+#[test]
+fn skateboard_auto_wakes_from_rest_tracks_keys_and_releases_pinned_rider() -> Result<()> {
+    use crate::rust_host::frame_phases::local_physics::step_auto;
+    let (lua, world) = setup()?;
+    let _sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,100)
+        floor.Position=Vector3.new(0,48,0)
+        board=Instance.new("SkateboardPlatform",workspace)
+        board.Size=Vector3.new(2,2,4)
+        board.Position=Vector3.new(0,50,0)
+        board.Anchored=true
+        local model=Instance.new("Model",workspace)
+        rider=Instance.new("Humanoid",model)
+        rider.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Position=board.Position
+        root.CanCollide=false
+        game:GetService("Players").LocalPlayer.Character=model
+        motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        local vim=game:GetService("VirtualInputManager")
+        function push(down)
+            vim:SendKeyEvent(down,Enum.KeyCode.W,false,nil)
+        end
+    "#).exec()?;
+    let frame = || step_auto(&lua, &world, 1./60.);
+    frame()?;
+    lua.load("assert(board.ControllingHumanoid==rider,'idle mount'); ctrl=board.Controller").exec()?;
+    frame()?;
+    frame()?;
+    lua.load("push(true)").exec()?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==1,'idle key'); board.Anchored=false").exec()?;
+    for _ in 0..8 { frame()?; }
+    lua.load("assert(board.Position.Z<0,'no drive'); push(false)").exec()?;
+    for _ in 0..12 { frame()?; }
+    lua.load("assert(ctrl.Throttle==0 and math.abs(board.AssemblyLinearVelocity.Z)<.001,'no brake')").exec()?;
+    for _ in 0..4 { frame()?; }
+    let before = crate::rust_host::frame_phases::local_physics::simulation_runs(&lua);
+    for _ in 0..10 { frame()?; }
+    assert_eq!(crate::rust_host::frame_phases::local_physics::simulation_runs(&lua), before);
+    use crate::rust_host::input;
+    use serde_json::json;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":true}))?;
+    let stick = |x: f64, y: f64| input::action(&lua, &world, &json!([{
+        "input_type":"Gamepad1","key_code":"Thumbstick1","phase":"change","position":[x,y,0]
+    }]));
+    stick(0.1, 0.1)?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==0 and ctrl.Steer==0)").exec()?;
+    stick(-0.25, 0.5)?;
+    frame()?;
+    lua.load(r#"
+        assert(ctrl.Throttle==.5 and ctrl.Steer==-.25)
+        assert(board.AssemblyLinearVelocity.Z<0, "stick did not wake board")
+        push(true)
+    "#).exec()?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==1 and ctrl.Steer==-.25); push(false)").exec()?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==.5)").exec()?;
+    input::action(&lua,&world,&json!([{"input_type":"Focus","phase":"end"}]))?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==0 and ctrl.Steer==0)").exec()?;
+    input::action(&lua,&world,&json!([{"input_type":"Focus","phase":"begin"}]))?;
+    stick(0., -0.75)?;
+    frame()?;
+    lua.load("assert(ctrl.Throttle==-.75)").exec()?;
+    input::update_capabilities(&lua, &json!({"GamepadEnabled":false}))?;
+    for _ in 0..12 { frame()?; }
+    lua.load("assert(ctrl.Throttle==0 and ctrl.Steer==0)").exec()?;
+    lua.load("push(true)").exec()?;
+    frame()?;
+    lua.load("assert(board.AssemblyLinearVelocity.Z<0,'sleeping board did not wake'); board.Anchored=true").exec()?;
+    frame()?;
+    lua.load("motor.Enabled=false").exec()?;
+    frame()?;
+    lua.load("assert(ctrl.Parent==nil and board.ControllingHumanoid==nil,'pinned release')").exec()
+}
+
+#[test]
+fn skateboard_ground_drive_brakes_and_leaves_the_floor() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,100)
+        floor.Position=Vector3.new(0,48,0)
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.Size=Vector3.new(2,2,4)
+        board.Position=Vector3.new(0,50,0)
+        board.CustomPhysicalProperties=PhysicalProperties.new(1,.5,0,1,100)
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        h.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Position=board.Position
+        root.CanCollide=false
+        local motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        local function step() workspace:StepPhysics(1/60) end
+        states={}
+        board.MoveStateChanged:Connect(function(new,old)
+            table.insert(states,old.Name..">"..new.Name)
+        end)
+        for i=1,10 do board.Throttle=1 step() end
+        assert(board.Throttle==0)
+        local speed=-board.AssemblyLinearVelocity.Z
+        assert(speed>1 and board.Position.Z<0,tostring(board.AssemblyLinearVelocity))
+        board.StickyWheels=false
+        board.Throttle=0
+        step()
+        local coast=-board.AssemblyLinearVelocity.Z
+        assert(coast>0 and coast<speed,coast)
+        board.StickyWheels=true
+        for i=1,10 do step() end
+        assert(math.abs(board.AssemblyLinearVelocity.Z)<.001,"brake")
+        floor:Destroy()
+        board.Throttle=1
+        board.Steer=1
+        step()
+        assert(board.AssemblyLinearVelocity.Y<0 and math.abs(board.AssemblyLinearVelocity.Z)<.001)
+        assert(board.Steer==0 and math.abs(board.AssemblyAngularVelocity.Y)<.001)
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load(r#"
+        local actual=table.concat(states,",")
+        assert(actual=="Stopped>Pushing,Pushing>Coasting,Coasting>Stopping,Stopping>Stopped,Stopped>AirFree",actual)
+    "#).exec()
+}
+
+#[test]
+fn skateboard_pushes_back_on_a_free_platform() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local function part(class,y,size)
+            local p=Instance.new(class,workspace)
+            p.Size=size
+            p.Position=Vector3.new(0,y,0)
+            p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            return p
+        end
+        local floor=part("Part",46,Vector3.new(100,2,100))
+        floor.Anchored=true
+        local platform=part("Part",48,Vector3.new(12,2,12))
+        local board=part("SkateboardPlatform",50,Vector3.new(2,2,4))
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        h.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Position=board.Position
+        root.CanCollide=false
+        local motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        board.Throttle,board.Steer=1,1
+        workspace:StepPhysics(1/60)
+        local a,b=board.AssemblyLinearVelocity,platform.AssemblyLinearVelocity
+        assert(a.Z<0 and b.Z>0, tostring(a).." vs "..tostring(b))
+        local momentum=a*board.AssemblyMass+b*platform.AssemblyMass
+        assert(math.abs(momentum.Z)<.001,tostring(momentum))
+        assert(board.AssemblyAngularVelocity.Y<0 and platform.AssemblyAngularVelocity.Y>0)
+    "#).exec()
+}
+
+#[test]
+fn skateboard_tracks_turntable_spin_and_releases_in_air() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,100)
+        floor.Position=Vector3.new(0,48,0)
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.Size=Vector3.new(2,2,4)
+        board.Position=Vector3.new(0,50,0)
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        h.EvaluateStateMachine=false
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        root.Position=board.Position
+        root.CanCollide=false
+        local motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        for _,spin in {.5,-.5,0,.5} do
+            floor.AssemblyAngularVelocity=Vector3.yAxis*spin
+            for _=1,10 do workspace:StepPhysics(1/60) end
+            local yaw=board.AssemblyAngularVelocity.Y
+            assert(math.abs(yaw-spin)<.001, tostring(yaw).." expected "..spin)
+            assert(board.AssemblyLinearVelocity.Magnitude<.001)
+        end
+        floor.Parent=nil
+        workspace:StepPhysics(1/60)
+        assert(board.AssemblyLinearVelocity.Y<0)
+        assert(math.abs(board.AssemblyAngularVelocity.Y-.5)<.001)
+        floor.Parent=workspace
+        -- Move the center of mass without moving the board's root.
+        local ballast=Instance.new("Part",workspace)
+        ballast.CanCollide=false
+        ballast.Size=Vector3.new(2,2,4)
+        ballast.CFrame=board.CFrame*CFrame.new(2,0,0)
+        board.RootPriority=127
+        local weld=Instance.new("WeldConstraint",board)
+        weld.Part0,weld.Part1=board,ballast
+        for _=1,15 do workspace:StepPhysics(1/60) end
+        local center=board.AssemblyCenterOfMass
+        assert((center-board.Position).Magnitude>.25)
+        local expected=floor:GetVelocityAtPosition(center)
+        assert((board.AssemblyLinearVelocity-expected).Magnitude<.002,
+            tostring(board.AssemblyLinearVelocity).." expected "..tostring(expected))
+        -- An asymmetric body can tumble in free flight. Its angular
+        -- momentum, not each component of angular velocity, is invariant.
+        local function momentum()
+            return board:AngularAccelerationToTorque(board.AssemblyAngularVelocity)
+        end
+        assert(math.abs(board.AssemblyAngularVelocity.Y-.5)<.001)
+        local initial=momentum()
+        floor:Destroy()
+        workspace:StepPhysics(1/60)
+        assert(board.AssemblyLinearVelocity.Y<0)
+        assert((momentum()-initial).Magnitude<initial.Magnitude*.001,
+            tostring(momentum()).." before "..tostring(initial))
+    "#).exec()
+}
+
+#[test]
+fn filtered_skateboard_drive_follows_the_mounted_rigid_assembly() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local floor = Instance.new("Part", workspace)
+        floor.Anchored = true
+        floor.Size = Vector3.new(100,2,100)
+        floor.Position = Vector3.new(0,48,0)
+        local board = Instance.new("SkateboardPlatform", workspace)
+        board.Size = Vector3.new(2,2,4)
+        board.Position = Vector3.new(0,50,0)
+        local model = Instance.new("Model", workspace)
+        local h = Instance.new("Humanoid", model)
+        h.EvaluateStateMachine = false
+        local root = Instance.new("Part", model)
+        root.Name = "HumanoidRootPart"
+        root.Position = board.Position
+        root.CanCollide = false
+        local motor = Instance.new("Motor6D", board)
+        motor.Part0, motor.Part1 = board, root
+        local limb = Instance.new("Part", model)
+        limb.Position = root.Position
+        limb.CanCollide, limb.Massless = false, true
+        local weld = Instance.new("WeldConstraint", root)
+        weld.Part0, weld.Part1 = root, limb
+        board.Throttle, board.Steer = 1, 1
+        workspace:StepPhysics(1/15, {floor})
+        assert(not board.Controller and board.Throttle == 1 and board.Steer == 1)
+        workspace:StepPhysics(1/15, {limb})
+        assert(board.Controller and board.ControllingHumanoid == h, "missing rider")
+        assert(board.AssemblyLinearVelocity.Z < -1 and board.AssemblyAngularVelocity.Y < 0)
+        assert(board.Throttle == 0 and board.Steer == 0)
+        weld.Enabled = false
+        board.Throttle = -1
+        workspace:StepPhysics(1/15, {limb})
+        assert(board.Throttle == -1)
+    "#).exec()
+}
+
+#[test]
+fn skateboard_steering_reverses_when_backing_up() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(100,2,100)
+        floor.Position=Vector3.new(0,48,0)
+        for _,direction in {1,-1} do
+            local board=Instance.new("SkateboardPlatform",workspace)
+            board.Size=Vector3.new(2,2,4)
+            board.Position=Vector3.new(direction*10,50,0)
+            local model=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",model)
+            h.EvaluateStateMachine=false
+            local root=Instance.new("Part",model)
+            root.Name="HumanoidRootPart"
+            root.Position=board.Position
+            root.CanCollide=false
+            local motor=Instance.new("Motor6D",board)
+            motor.Part0,motor.Part1=board,root
+            board.Throttle,board.Steer=direction,1
+            workspace:StepPhysics(1/15)
+            assert(-direction*board.AssemblyLinearVelocity.Z>1)
+            assert(-direction*board.AssemblyAngularVelocity.Y>0)
+            assert(board.Throttle==0 and board.Steer==0)
+        end
+    "#).exec()
+}
+
+#[test]
+fn skateboard_axes_follow_local_input_and_release() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local model=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",model)
+        local root=Instance.new("Part",model)
+        root.Name="HumanoidRootPart"
+        game:GetService("Players").LocalPlayer.Character=model
+        local board=Instance.new("SkateboardPlatform",workspace)
+        board.Anchored=true
+        local motor=Instance.new("Motor6D",board)
+        motor.Part0,motor.Part1=board,root
+        local function step() workspace:StepPhysics(1/60) end
+        step()
+        local c=board.Controller
+        axes={}
+        local vim=game:GetService("VirtualInputManager")
+        vim:SendKeyEvent(true,Enum.KeyCode.Escape,false,nil)
+        vim:SendKeyEvent(false,Enum.KeyCode.Escape,false,nil)
+        step()
+        assert(motor.Parent==board and c==board.Controller,"removed scripted joint")
+        c.AxisChanged:Connect(function(k) table.insert(axes,k) end)
+        local function key(name,pressed)
+            vim:SendKeyEvent(pressed,Enum.KeyCode[name],false,nil)
+            step()
+        end
+        key("W",true)
+        key("A",true)
+        step()
+        assert(c.Throttle==1 and c.Steer==-1)
+        key("S",true)
+        assert(c.Throttle==0)
+        key("W",false)
+        assert(c.Throttle==-1)
+        key("S",false)
+        key("A",false)
+        assert(c.Throttle==0 and c.Steer==0)
+        motor:Destroy()
+        step()
+        assert(board.Controller==nil and c.Parent==nil)
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load(r#"
+        assert(table.concat(axes)=="ThrottleSteerThrottleThrottleThrottleSteer",table.concat(axes))
+    "#).exec()
+}
+
+#[test]
+fn skateboard_rider_and_controller_transitions() -> Result<()> {
+    let (lua, _w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        local board=Instance.new("SkateboardPlatform",workspace)
+        local function character(name)
+            local model=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",model)
+            h.Name=name
+            local root=Instance.new("Part",model)
+            root.Name="HumanoidRootPart"
+            return h,root
+        end
+        local a,p=character("A")
+        local b,q=character("B")
+        board.Anchored=true
+        local motor=Instance.new("Motor6D",board)
+        local function step() workspace:StepPhysics(1/60) end
+        events,legacy={},{}
+        local controllers={}
+        board.Equipped:Connect(function(h,ctrl)
+            assert(ctrl==controllers[h.Name])
+            table.insert(events,"+"..h.Name)
+        end)
+        board.Unequipped:Connect(function(h) table.insert(events,"-"..h.Name) end)
+        board.equipped:Connect(function(h,ctrl)
+            assert(ctrl==controllers[h.Name])
+            table.insert(legacy,"+"..h.Name)
+        end)
+        board.unequipped:Connect(function(h) table.insert(legacy,"-"..h.Name) end)
+        assert(not pcall(function() board.ControllingHumanoid=a end))
+        motor.Part0,motor.Part1=board,p
+        step()
+        local c=board.Controller
+        controllers.A=c
+        assert(c:IsA("SkateboardController") and board.ControllingHumanoid==a and not a.Sit)
+        assert(not pcall(function() c.Steer=1 end))
+        step()
+        assert(board.Controller==c)
+        motor.Part0,motor.Part1=q,board
+        step()
+        assert(c.Parent==nil and board.ControllingHumanoid==b)
+        controllers.B=board.Controller
+        motor.Enabled=false
+        step()
+        assert(board.Controller==nil and board.ControllingHumanoid==nil)
+        motor:Destroy()
+        step()
+    "#).exec()?;
+    tick(&lua, &sched);
+    lua.load(r#"
+        for _,list in {events,legacy} do
+            assert(table.concat(list)=="+A-A+B-B",table.concat(list))
+        end
+    "#).exec()
+}
+
+#[test]
 fn vehicle_seat_tracks_legacy_hinges_across_rigid_chassis_only() -> Result<()> {
     let (lua, _w) = setup()?;
     let sched = scheduler_for(&lua)?;
@@ -64,6 +821,147 @@ fn vehicle_seat_tracks_legacy_hinges_across_rigid_chassis_only() -> Result<()> {
 }
 
 #[test]
+fn rig_loads_reverse_order_at_limit_and_rejects_cycles_atomically() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local model=Instance.new("Model")
+        local parts={}
+        for i=1,1026 do
+            local p=Instance.new("Part",model)
+            p.Name=tostring(i)
+            parts[i]=p
+        end
+        local function motor(i)
+            local j=Instance.new("Motor6D",model)
+            j.Name="Neck"
+            j.Part0,j.Part1=parts[i],parts[i+1]
+            return j
+        end
+        for i=1024,2,-1 do motor(i) end
+        local first=motor(1)
+        local rig=Instance.new("AnimationRigData")
+        assert(rig:LoadFromModel(model))
+        local names,parents=rig:GetNames(),rig:GetParents()
+        assert(#names==1024)
+        for i=1,1024 do
+            assert(names[i]==tostring(i+1) and parents[i]==i-1)
+        end
+        parts[2].Name="Changed"
+        first.Part0=parts[1025]
+        assert(not rig:LoadFromModel(model))
+        first.Part0=parts[1]
+        local extra=motor(1025)
+        assert(not rig:LoadFromModel(model))
+        assert(rig:GetNames()[1]=="2" and #rig:GetParents()==1024)
+        extra:Destroy()
+        assert(rig:LoadFromModel(model) and rig:GetNames()[1]=="Changed")
+    "#).exec()
+}
+
+#[test]
+fn mixed_rig_preserves_socket_offsets_and_bone_hierarchy() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local model=Instance.new("Model")
+        local root=Instance.new("Part",model)
+        local hand=Instance.new("Part",model)
+        hand.Name="Hand"
+        local finger=Instance.new("Bone",hand)
+        finger.Name="Index1"
+        finger.CFrame=CFrame.new(1,0,0)
+        finger.Transform=CFrame.Angles(0,.25,0)
+        local joint=Instance.new("AnimationConstraint",hand)
+        joint.Name="Left Wrist"
+        local spine=Instance.new("Bone",root)
+        spine.Name="Spine"
+        spine.CFrame=CFrame.new(0,2,0)
+        spine.Transform=CFrame.new(0,1,0)
+        local outer=Instance.new("Attachment",spine)
+        outer.CFrame=CFrame.new(0,0,3)
+        local socket=Instance.new("Attachment",outer)
+        socket.CFrame=CFrame.new(0,4,0)
+        local inner=Instance.new("Attachment",hand)
+        inner.CFrame=CFrame.new(0,0,1)
+        joint.Attachment0,joint.Attachment1=socket,inner
+        joint.Transform=CFrame.new(2,0,0)
+        local rig=Instance.new("AnimationRigData")
+        assert(rig:LoadFromModel(model))
+        assert(table.concat(rig:GetNames(),",")=="Spine,Hand,Index1")
+        assert(table.concat(rig:GetParents(),",")=="0,1,2")
+        local pre,post,t=rig:GetPreTransforms(),rig:GetPostTransforms(),rig:GetTransforms()
+        assert(pre[1]==spine.CFrame and pre[2]==outer.CFrame*socket.CFrame and pre[3]==finger.CFrame)
+        assert(post[1]==CFrame.identity and post[2]==inner.CFrame:Inverse())
+        assert(t[1]==spine.Transform and t[2]==joint.Transform and t[3]==finger.Transform)
+        assert(rig:GetLabels()[2]==Enum.RigLabel.LeftWrist)
+        for _,name in {"GetEnumItems","FromName","FromValue","Custom joint"} do
+            joint.Name=name
+            assert(rig:LoadFromModel(model))
+            assert(rig:GetLabels()[2]==Enum.RigLabel.Invalid,name)
+        end
+        joint.Name="Left Wrist"
+        assert(rig:LoadFromModel(model) and rig:GetLabels()[2]==Enum.RigLabel.LeftWrist)
+        local conflict=Instance.new("Motor6D",model)
+        conflict.Part0,conflict.Part1=root,hand
+        assert(not rig:LoadFromModel(model))
+        assert(#rig:GetNames()==3)
+        conflict:Destroy()
+        joint:Destroy()
+        hand:Destroy()
+        assert(rig:LoadFromModel(model) and rig:GetNames()[1]=="Spine")
+        spine.Parent=model
+        local chest=Instance.new("Bone",spine)
+        chest.Name="Chest"
+        assert(rig:LoadFromModel(model))
+        assert(table.concat(rig:GetNames(),",")=="Spine,Chest")
+        assert(table.concat(rig:GetParents(),",")=="0,1")
+    "#).exec()
+}
+
+#[test]
+fn animation_pin_events_only_fire_for_changed_lists() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local t=Enum.AnimationNodeType
+        pinNode=Instance.new("AnimationNodeDefinition")
+        pinNode.NodeType=t.GraphOutput
+        changes=0
+        pinNode.InputPinsChanged:Connect(function() changes+=1 end)
+        pinNode.NodeType=t.SpeedNode
+        pinNode.NodeType=t.AddNode
+        pinNode.NodeType=t.AddNode
+        pinNode:AddInputPin("Extra")
+        pinNode.NodeType=t.OverNode
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load("assert(changes==3,tostring(changes))").exec()
+}
+
+#[test]
+fn animation_pins_reset_on_each_type_change() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local n=Instance.new("AnimationNodeDefinition")
+        local t=Enum.AnimationNodeType
+        n.NodeType=t.Blend1DNode
+        n:AddInputPin("Walk")
+        local copy=n:Clone()
+        n.NodeType=t.ClipNode
+        n.NodeType=t.Blend1DNode
+        assert(#n:GetOrderedInputPinNames()==0)
+        assert(copy:GetOrderedInputPinNames()[1]=="Walk")
+        copy.NodeType=t.Blend1DNode
+        assert(copy:GetOrderedInputPinNames()[1]=="Walk")
+        for kind,pins in {OverNode="Base,Over",SubtractNode="A,B",CompositeNode="Base",
+            OneShotNode="Base,OneShot",AddNode="Base,Additive",SpeedNode="Pose",
+            MaskNode="Pose",GraphOutput="Pose"} do
+            n.NodeType=t[kind]
+            assert(table.concat(n:GetOrderedInputPinNames(),",")==pins,kind)
+        end
+    "#).exec()
+}
+
+#[test]
 fn authors_rigs_and_orders_pins() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(
@@ -86,12 +984,28 @@ fn authors_rigs_and_orders_pins() -> Result<()> {
         node:SetOrderedInputPinNames({"b","a"})
         node:RemoveInputPin("b")
         assert(table.concat(node:GetOrderedInputPinNames(),",")=="a")
+        local other=node:Clone()
+        assert(other:GetOrderedInputPinNames()[1]=="a")
+        other.NodeType=Enum.AnimationNodeType.GraphOutput
+        assert(other:GetOrderedInputPinNames()[1]=="Pose")
+        assert(node:GetOrderedInputPinNames()[1]=="a")
         local m=Instance.new("Model")
         local a,b=Instance.new("Part",m),Instance.new("Part",m)
         b.Name="Head"
         j.Name,j.Part0,j.Part1,j.Parent="Neck",a,b,m
         local rig=Instance.new("AnimationRigData")
         assert(rig:LoadFromModel(m) and rig:GetNames()[1]=="Head")
+        local copy=rig:Clone()
+        assert(copy:GetNames()[1]=="Head","clone lost joint names")
+        b.Name="Renamed"
+        j.C0=CFrame.new(1,2,3)
+        assert(rig:LoadFromModel(m))
+        assert(copy:GetNames()[1]=="Head" and rig:GetNames()[1]=="Renamed")
+        assert(copy:GetPreTransforms()[1]==CFrame.identity)
+        assert(rig:GetPreTransforms()[1]==j.C0)
+        copy:GetNames()[1]="Modified"
+        rig:Destroy()
+        assert(copy:GetNames()[1]=="Head")
     "#,
     )
     .exec()
@@ -160,6 +1074,172 @@ fn query_layer_and_route_video() -> Result<()> {
         assert(w.Connected and w.SourceInstance:GetOutputPins()[1]=="Output")
         assert(w.SourceInstance:GetConnectedWires("Output")[1]==w)
     "#).exec()
+}
+
+#[test]
+fn script_built_seat_weld_tracks_its_endpoints_and_parent() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local seat=Instance.new("Seat",workspace)
+        local second=Instance.new("VehicleSeat",workspace)
+        local m=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",m)
+        local root=Instance.new("Part",m)
+        root.Name="HumanoidRootPart"
+        local weld=Instance.new("Weld",seat)
+        weld.Name="SeatWeld"
+        weld.Part0=seat
+        assert(not seat.Occupant)
+        weld.Part1=root
+        assert(seat.Occupant==h and h.SeatPart==seat and h.Sit, "late endpoint")
+        weld.Name="Other"
+        assert(not seat.Occupant and not h.SeatPart and not h.Sit)
+        weld.Name="SeatWeld"
+        assert(seat.Occupant==h)
+        weld.Parent=second
+        assert(not seat.Occupant and not second.Occupant and not h.SeatPart)
+        weld.Part0=second
+        assert(second.Occupant==h and h.SeatPart==second)
+        weld:Destroy()
+        assert(not h.Sit and not second.Occupant and not h.SeatPart)
+    "#).exec()
+}
+
+#[test]
+fn reassigned_sit_weld_survives_the_previous_rider_standing() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local function rider()
+            local m=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",m)
+            local root=Instance.new("Part",m)
+            root.Name="HumanoidRootPart"
+            return h,root
+        end
+        seat=Instance.new("Seat",workspace)
+        old=rider()
+        new,root=rider()
+        events={}
+        old.Seated:Connect(function(active) table.insert(events,tostring(active)) end)
+        seat:Sit(old)
+        seat.SeatWeld.Part1=root
+        old.Jump=true
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load(r#"
+        assert(table.concat(events,",")=="true,false",table.concat(events,","))
+        assert(seat.SeatWeld.Part1==root and seat.Occupant==new and new.SeatPart==seat)
+        assert(not old.Sit and not old.SeatPart)
+        new.Jump=true
+        assert(not seat:FindFirstChild("SeatWeld") and not new.SeatPart and not seat.Occupant)
+    "#).exec()
+}
+
+#[test]
+fn destroying_local_rider_removes_generated_weld() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        seat=Instance.new("Seat",workspace)
+        local m=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",m)
+        Instance.new("Part",m).Name="HumanoidRootPart"
+        seat:Sit(h)
+        assert(seat.Occupant==h)
+        h:Destroy()
+        assert(not seat.Occupant)
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(not seat:FindFirstChild('SeatWeld'))").exec()
+}
+
+#[test]
+fn disabled_seated_state_blocks_both_sit_and_weld_transitions() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local seat=Instance.new("Seat",workspace)
+        local m=Instance.new("Model",workspace)
+        local h=Instance.new("Humanoid",m)
+        Instance.new("Part",m).Name="HumanoidRootPart"
+        h:SetStateEnabled(Enum.HumanoidStateType.Seated,false)
+        count=0
+        h.Seated:Connect(function() count+=1 end)
+        h.Sit=true
+        assert(h:GetState()==Enum.HumanoidStateType.Running)
+        h.Sit=false
+        seat:Sit(h)
+        assert(h.Sit and h.SeatPart==seat and seat.Occupant==h)
+        assert(h:GetState()==Enum.HumanoidStateType.Running)
+        seat.SeatWeld:Destroy()
+        assert(not h.Sit and not h.SeatPart)
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load("assert(count==0,count)").exec()
+}
+
+#[test]
+fn script_weld_releases_current_rider_on_jump_stand_and_disable() -> Result<()> {
+    for release in ["h.Sit=false", "h.Jump=true", "seat.Disabled=true"] {
+        let (lua, _world) = setup()?;
+        let s = scheduler_for(&lua)?;
+        lua.load(r#"
+            seat=Instance.new("VehicleSeat",workspace)
+            local m=Instance.new("Model",workspace)
+            h=Instance.new("Humanoid",m)
+            local root=Instance.new("Part",m)
+            root.Name="HumanoidRootPart"
+            local other=Instance.new("Weld",seat)
+            other.Name="SeatWeld"
+            other.Part0=seat
+            spare=other
+            link=Instance.new("Weld",seat)
+            link.Name="SeatWeld"
+            link.Part0,link.Part1=root,seat
+            assert(h.Sit and seat.Occupant==h)
+        "#).exec()?;
+        lua.load(release).exec()?;
+        tick(&lua, &s);
+        lua.load(r#"
+            assert(not h.Sit and not h.SeatPart and not seat.Occupant, "still occupied")
+            assert(not link.Parent and spare.Parent==seat, "wrong weld removed")
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn local_seat_state_and_events_follow_sit_jump_and_weld_release() -> Result<()> {
+    for release in ["h.Sit=false", "h.Jump=true", "seat.SeatWeld:Destroy()", "seat.Disabled=true"] {
+        let (lua, _world) = setup()?;
+        let s = scheduler_for(&lua)?;
+        lua.load(r#"
+            seat=Instance.new("Seat",workspace)
+            local m=Instance.new("Model",workspace)
+            h=Instance.new("Humanoid",m)
+            Instance.new("Part",m).Name="HumanoidRootPart"
+            events={}
+            h.StateChanged:Connect(function(old,new)
+                table.insert(events,old.Name..">"..new.Name)
+            end)
+            h.Seated:Connect(function(active,part)
+                table.insert(events,active and part.Name or "off")
+            end)
+            seat:Sit(h)
+            assert(h:GetState()==Enum.HumanoidStateType.Seated,h:GetState().Name)
+        "#).exec()?;
+        lua.load(release).exec()?;
+        tick(&lua, &s);
+        tick(&lua, &s);
+        lua.load(r#"
+            assert(not seat.Occupant and not h.SeatPart and not h.Sit)
+            assert(h:GetState()==Enum.HumanoidStateType.Running,h:GetState().Name)
+        "#).exec()?;
+        assert_eq!(lua.load("return table.concat(events,',')").eval::<String>()?,
+            "Running>Seated,Seat,Seated>Running,off", "{release}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -393,6 +1473,37 @@ fn test_runner_allows_yielding_and_stops_waiters() -> Result<()> {
     "#,
     )
     .exec()
+}
+
+#[test]
+fn presence_fills_only_missing_names_from_matching_host_profiles() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    super::world::set_engine_property(&w, "player", "UserId", json!(10), None)?;
+    let game = w.borrow().nodes.first_live_id_of_class("DataModel").unwrap();
+    super::world::set_engine_property(&w, &game, "GameId", json!(12), None)?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "friendsOnline":{"10":{"userPresences":[
+            {"userId":21,"userPresenceType":4,"universeId":12},
+            {"userId":22,"userPresenceType":2,"universeId":12,"Username":"Current"},
+            {"userId":23,"userPresenceType":2,"universeId":12,"displayName":"Fresh"},
+            {"userId":24,"userPresenceType":2,"universeId":12,"UserName":"Fallback","DisplayName":""},
+            {"userId":25,"userPresenceType":2,"universeId":12,"username":"Inline","display_name":"Only"}
+        ]}},
+        "userInfo":{"22":{"Id":22,"Username":"Previous","DisplayName":"Host"},
+            "23":{"Username":"Profile","DisplayName":"Old"},
+            "24":{"Id":99,"Username":"Wrong","DisplayName":"Wrong"}}
+    });
+    lua.load(r#"
+        local p=game.Players.LocalPlayer
+        for _,rows in {p:GetFriendsOnlineAsync(4),p:GetFriendsInUniverseAsync()} do
+            assert(#rows==4)
+            assert(rows[1].VisitorId==22 and rows[1].UserName=="Current" and rows[1].DisplayName=="Host")
+            assert(rows[2].UserName=="Profile" and rows[2].DisplayName=="Fresh")
+            assert(rows[3].UserName=="Fallback" and rows[3].DisplayName=="Fallback")
+            assert(rows[4].UserName=="Inline" and rows[4].DisplayName=="Only")
+        end
+    "#).exec()
 }
 
 #[test]
@@ -876,7 +1987,9 @@ fn appearance_lookup_builds_a_rig_and_preserves_multiple_roles() -> Result<()> {
 
 #[test]
 fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Result<()> {
-    let (lua, _w) = setup()?;
+    let (lua, w) = setup()?;
+    lua.load("assert(not pcall(assets.GetComposedDecalLayers,assets,Instance.new('Decal')))").exec()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"pluginTest":true});
     lua.load(r#"
         local function image(r,g,b,a)
             local x=assets:CreateEditableImage({Size=v(1,1)})
@@ -889,14 +2002,29 @@ fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Resul
         assert(d.ColorMapContent==red and d.MetalnessMapContent==red)
         assert(assets:CreateTextureAsync({NormalMap=blue}):IsA("Texture"))
         assert(not pcall(assets.CreateDecalAsync,assets,{ColorMap=Content.fromAssetId(2)}))
-        assets:ComposeDecalAsync(d,{first,{ColorMap=blue,MetalnessMap=image(0,255,0,0)}})
+        assert(#assets:GetComposedDecalLayers(d)==0)
+        assert(not pcall(assets.GetComposedDecalLayers,assets,nil))
+        assert(not pcall(assets.GetComposedDecalLayers,assets,Instance.new("Part")))
+        assets:ComposeDecalAsync(d,{first,{ColorMap=blue,MetalnessMap=image(0,255,0,0),UVScale=v(2,1)}})
         local function bytes(x)
             return buffer.tostring(x:ReadPixelsBuffer(v(0,0),v(1,1)))
         end
-        assert(bytes(d.ColorMapContent.Object)==string.char(127,0,128,255))
-        assert(bytes(d.MetalnessMapContent.Object)==string.char(127,128,0,255))
-        local last=d.ColorMapContent
-        assert(not pcall(assets.ComposeDecalAsync,assets,d,{first,{}}) and d.ColorMapContent==last)
+        assert(d.ColorMapContent==Content.none and d.MetalnessMapContent==Content.none)
+        local rows=assets:GetComposedDecalLayers(d)
+        assert(#rows==2 and rows[1].ColorMap==red and rows[2].ColorMap==blue)
+        assert(rows[1].UVScale==nil and rows[1].NormalMap==nil)
+        assert(rows[2].UVScale==v(2,1) and rows[2].UVOffset==v(0,0))
+        assert(bytes(rows[2].MetalnessMap.Object)==string.char(0,255,0,0))
+        local other=Instance.new("Decal")
+        assets:ComposeDecalAsync(other,rows)
+        rows[1].ColorMap=nil
+        assert(not pcall(assets.ComposeDecalAsync,assets,d,{first,{}}))
+        assert(not pcall(assets.ComposeDecalAsync,assets,d,table.create(9,first)))
+        assert(assets:GetComposedDecalLayers(d)[1].ColorMap==red)
+        local clone=d:Clone()
+        assert(#assets:GetComposedDecalLayers(clone)==2)
+        clone.Texture="rbxassetid://42"
+        assert(#assets:GetComposedDecalLayers(clone)==0 and #assets:GetComposedDecalLayers(d)==2)
         local status,saved=assets:CreateDataModelContentAsync(red)
         assert(status==Enum.CreateContentResult.Success and saved.SourceType==Enum.ContentSourceType.Opaque)
         assert(saved.Object==nil and saved.Uri==nil)
@@ -905,6 +2033,7 @@ fn layers_blend_with_color_coverage_and_opaque_contents_are_snapshots() -> Resul
         assert(bytes(copy)==string.char(255,0,0,255))
         d.ColorMapContent=saved
         assert(d.ColorMapContent==saved)
+        assert(#assets:GetComposedDecalLayers(d)==0)
         local code=assets:CreateAssetAsync(copy,Enum.AssetType.Image)
         assert(code==Enum.CreateAssetResult.PermissionDenied)
     "#).exec()
@@ -1111,6 +2240,129 @@ fn explicit_asset_pins_round_trip_without_relabeling_older_versions() -> Result<
         assert(not pcall(assets.CreateEditableMeshAsync,assets,pin(35)))
         assert(not pcall(insert.GetLatestAssetVersionAsync,insert,36))
     "#).exec()
+}
+
+#[test]
+fn animated_image_player_uses_live_clip_durations_and_frame_boundaries() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"animatedImages":{"42":{
+        "Frames":["A","B"],"Clips":{"Walk":[{"FrameName":"A","Duration":0.25},{"FrameName":"B","Duration":0.5}]}
+    }}});
+    lua.load(r#"
+        image=Content.fromAssetId(42)
+        p=Instance.new("AnimationPlayer", workspace)
+        p.AnimationContent=image
+        p:SetParameter("Clip","Walk")
+        p:Play()
+    "#).exec()?;
+    let id=super::world::instance_id(&lua.globals().get::<mlua::Value>("p")?).unwrap();
+    let frame=|| super::world::stored_property(&w,&id,"CurrentFrame").and_then(|v| v.as_u64());
+    crate::rust_host::playback::step(&lua,&w,0.25)?;
+    assert_eq!(frame(),Some(2));
+    assert!(w.borrow().effects.get("animation_requests").is_none());
+    crate::rust_host::playback::step(&lua,&w,0.5)?;
+    assert_eq!(frame(),Some(1));
+    lua.load(r#"
+        assert(p.TimePosition==0)
+        local provider=game:GetService("AnimationClipProvider")
+        provider:AddAnimatedImageClipAsync(image,"Walk",{{FrameName="B",Duration=.125}})
+        p.Loop=false
+    "#).exec()?;
+    crate::rust_host::playback::step(&lua,&w,0.25)?;
+    lua.load("assert(p.TimePosition==.125 and not p.IsPlaying); p:Play()").exec()?;
+    crate::rust_host::playback::step(&lua,&w,0.0625)?;
+    lua.load("assert(p.TimePosition==.0625 and p.IsPlaying); p.AnimationContent=Content.fromAssetId(43)").exec()?;
+    w.borrow_mut().snapshot["client_api"]["animatedImages"]["43"] = serde_json::json!({
+        "Frames":["A"],"Clips":{"Walk":[{"FrameName":"missing","Duration":1}]}
+    });
+    crate::rust_host::playback::step(&lua,&w,0.25)?;
+    assert_eq!(frame(),Some(0));
+    assert!(w.borrow().effects.get("animation_requests").is_none());
+    lua.load("assert(not p.IsPlaying)").exec()
+}
+
+#[test]
+fn animated_image_clips_are_session_local_timed_and_observable() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"animatedImages":{"42":{
+        "Frames":["A","B"],"Clips":{"Idle":[{"FrameName":"A","Duration":1}]}
+    }}});
+    lua.load(r#"
+        provider=game:GetService("AnimationClipProvider")
+        image=Content.fromAssetId(42)
+        events={}
+    "#).exec()?;
+    let sched=scheduler_for(&lua)?;
+    lua.load(r#"
+        provider:GetAnimatedImageClipsChangedSignal(image):Connect(function(names)
+            table.insert(events,table.concat(names,","))
+        end)
+        provider:GetAnimatedImageClipsChangedSignal(Content.fromAssetId(43)):Connect(function()
+            error("wrong image")
+        end)
+        local input={{FrameName="B",Duration=.25},{FrameName="A",Duration=.5}}
+        task.spawn(function()
+            provider:AddAnimatedImageClipAsync(image,"Walk",input)
+            done=true
+        end)
+        assert(not done)
+        input[1].FrameName="A"
+    "#).exec()?;
+    tick(&lua,&sched);
+    tick(&lua,&sched);
+    lua.load("assert(done and table.concat(events,';')=='Idle;Idle,Walk',table.concat(events,';'))").exec()?;
+    lua.load(r#"
+        local f=provider:GetAnimatedImageClipFramesAsync(image,"Walk")
+        assert(f[1].FrameName=="B" and f[2].Duration==.5)
+        f[1].Duration=10
+        local function at(t) return provider:GetAnimatedImageFrameIndexAtTimeAsync(image,"Walk",t) end
+        assert(at(0)==1 and at(.249)==1 and at(.25)==2 and at(.74)==2)
+        assert(table.concat(provider:GetAnimatedImageClipsAsync(image),",")=="Idle,Walk")
+        for _,bad in {{{FrameName="X",Duration=1}},{{FrameName="A",Duration=0}}, {}} do
+            assert(not pcall(provider.AddAnimatedImageClipAsync,provider,image,"Walk",bad))
+        end
+        assert(at(.25)==2)
+        provider:AddAnimatedImageClipAsync(image,"Walk",{{FrameName="B",Duration=1}})
+        assert(at(.25)==1)
+        assert(not pcall(provider.GetAnimatedImageClipsAsync,provider,Content.fromAssetId(43)))
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load("assert(#events==3 and events[3]=='Idle,Walk')").exec()
+}
+
+#[test]
+fn text_document_reads_only_admitted_text_and_captures_the_requested_asset() -> Result<()> {
+    let (lua, w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        doc=Instance.new("TextDocument")
+        assert(not pcall(doc.ReadAsync,workspace))
+        assert(not pcall(doc.ReadAsync,doc))
+        doc.TextContent=Content.fromUri("https://example.invalid/?id=42")
+        assert(not pcall(doc.ReadAsync,doc))
+        doc.TextContent=Content.fromAssetId(42)
+        task.spawn(function() result=doc:ReadAsync() end)
+        doc.TextContent=Content.fromAssetId(43)
+        assert(result==nil)
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "textDocuments":{"42":"Hello 🌍\nline two","43":"","44":42}
+    });
+    tick(&lua,&sched);
+    lua.load(r#"
+        assert(result=="Hello 🌍\nline two", tostring(result))
+        task.spawn(function() empty=doc:ReadAsync() end)
+        for _, id in {44,45} do
+            local other=Instance.new("TextDocument")
+            other.TextContent=Content.fromAssetId(id)
+            task.spawn(function()
+                assert(not pcall(other.ReadAsync,other))
+                rejected=(rejected or 0)+1
+            end)
+        end
+    "#).exec()?;
+    tick(&lua,&sched);
+    lua.load("assert(empty=='' and rejected==2)").exec()
 }
 
 #[test]
@@ -1378,6 +2630,76 @@ fn single_collider_separates_physics_from_avatar_queries() -> Result<()> {
 }
 
 #[test]
+fn avatar_neck_tracks_socket_containers_and_ignores_unrelated_folders() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(r#"
+        for _, action in {"detach", "destroy", "move", "socket", "optional"} do
+            local m = game.Players:CreateHumanoidModelFromDescriptionAsync(
+                Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            m.Parent = workspace
+            local h, neck = m.Humanoid, m:FindFirstChild("Neck", true)
+            h.BreakJointsOnDeath = false
+            h.RequiresNeck = action ~= "optional"
+            local container = Instance.new("Folder", m.Head)
+            local inner = Instance.new("Folder", container)
+            neck.Attachment1.Parent = inner
+            local unrelated = Instance.new("Folder", m.Head)
+            Instance.new("Attachment", unrelated).Name = neck.Attachment1.Name
+            unrelated:Destroy()
+            local second = Instance.new("Folder", m.Head)
+            container.Parent = second
+            assert(h.Health > 0, "same head or unrelated attachment")
+            if action == "destroy" then container:Destroy()
+            elseif action == "move" then container.Parent = m.UpperTorso
+            elseif action == "socket" then neck.Attachment1:Destroy()
+            else container.Parent = nil end
+            assert((h.Health > 0) == (action == "optional"), action)
+        end
+    "#).exec()
+}
+
+#[test]
+fn avatar_requires_neck_follows_deep_sockets_and_shadowed_joints() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(r#"
+        local function rig()
+            local m = game.Players:CreateHumanoidModelFromDescriptionAsync(
+                Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            m.Parent = workspace
+            m.Humanoid.BreakJointsOnDeath = false
+            return m.Humanoid, m:FindFirstChild("Neck", true)
+        end
+        local h, neck = rig()
+        local parent = h.Parent.Head
+        for i = 1,270 do parent = Instance.new("Attachment", parent) end
+        neck.Attachment1.Parent = parent
+        assert(h.Health > 0, "connected deep socket")
+        neck.Attachment1.Parent = nil
+        assert(h.Health == 0, "detached deep socket")
+        local other, link = rig()
+        local holder = Instance.new("Folder", other.Parent.Head)
+        link.Parent = holder
+        assert(other.Health > 0, "joint still inside character")
+        holder.Parent = nil
+        assert(other.Health == 0, "joint left with its folder")
+        local shadowed, joint = rig()
+        local folder = Instance.new("Folder", shadowed.Parent)
+        local decoy = Instance.new("StringValue", joint.Parent)
+        decoy.Name = "Neck"
+        joint.Parent = folder
+        assert(shadowed.Health > 0, "joint moved within character")
+        joint.Attachment1.Parent = nil
+        assert(shadowed.Health == 0, "hidden joint lost its socket")
+        local optional, loose = rig()
+        optional.RequiresNeck = false
+        local group = Instance.new("Model", optional.Parent)
+        loose.Parent = group
+        group.Parent = nil
+        assert(optional.Health > 0, "optional joint removed with model")
+    "#).exec()
+}
+
+#[test]
 fn avatar_requires_neck_observes_transient_disconnects_and_opt_out() -> Result<()> {
     let (lua, _ctx) = setup()?;
     lua.load(r#"
@@ -1449,6 +2771,73 @@ fn avatar_requires_neck_observes_transient_disconnects_and_opt_out() -> Result<(
         replacement.Parent=nil
         assert(p.Health==0,"detach replacement")
     "#).exec()
+}
+
+#[test]
+fn local_seated_death_releases_rider_without_reviving_or_breaking_opt_out_rig() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local function rider()
+            local m=Instance.new("Model",workspace)
+            local h=Instance.new("Humanoid",m)
+            local root=Instance.new("Part",m)
+            root.Name="HumanoidRootPart"
+            local motor=Instance.new("Motor6D",root)
+            motor.Part0=root
+            motor.Part1=Instance.new("Part",m)
+            return h,motor
+        end
+        events={}
+        for _,breakRig in {true,false} do
+            local seat=Instance.new("Seat",workspace)
+            local h,motor=rider()
+            h.BreakJointsOnDeath=breakRig
+            seat:Sit(h)
+            h.Seated:Connect(function(active) table.insert(events,tostring(active)) end)
+            h.Died:Connect(function() table.insert(events,"dead") end)
+            h.Health=0
+            assert(h:GetState()==Enum.HumanoidStateType.Dead)
+            assert(not h.Sit and not h.SeatPart and not seat.Occupant,"still seated: "..tostring(breakRig))
+            assert((motor.Parent==nil)==breakRig)
+            local nextRider=rider()
+            seat:Sit(nextRider)
+            assert(seat.Occupant==nextRider and nextRider.SeatPart==seat)
+        end
+    "#).exec()?;
+    tick(&lua, &s);
+    assert_eq!(lua.load("return table.concat(events,',')").eval::<String>()?, "false,dead,false,dead");
+    Ok(())
+}
+
+#[test]
+fn received_seated_death_does_not_echo_local_weld_destruction() -> Result<()> {
+    let (lua, ctx) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        seat=Instance.new("Seat",workspace)
+        local rig=Instance.new("Model",workspace)
+        h=Instance.new("Humanoid",rig)
+        Instance.new("Part",rig).Name="HumanoidRootPart"
+        h.BreakJointsOnDeath=false
+        seat:Sit(h)
+        assert(h.SeatPart==seat)
+    "#).exec()?;
+    let id=super::world::instance_id(&lua.globals().get("h")?).unwrap();
+    let mutations=||ctx.borrow().effects["mutations"].as_array().unwrap().len();
+    let before=mutations();
+    super::world::apply_delta_with_lua(&lua,&ctx,&serde_json::json!({
+        "version":1,"sequence":2,"delta":true,"actions":[
+            {"sequence":2,"kind":"set","id":id,"fields":{"Health":0}}
+        ]
+    }),None)?;
+    lua.load(r#"
+        assert(not h.Sit and not h.SeatPart and not seat.Occupant)
+        assert(not seat:FindFirstChild("SeatWeld") and h:GetState()==Enum.HumanoidStateType.Dead)
+    "#).exec()?;
+    tick(&lua, &s);
+    assert_eq!(mutations(),before);
+    Ok(())
 }
 
 #[test]
@@ -1628,7 +3017,7 @@ fn native_asset_jobs_capture_options_and_commit_after_resume() -> Result<()> {
         assert(not copy.FixedSize and part.CollisionFidelity==Enum.CollisionFidelity.Box)
         assert(surface.ColorMapContent==pixel and image~=pixel.Object and image.Size==v(1,1))
         assert(status==Enum.CreateContentResult.Success and saved.SourceType==Enum.ContentSourceType.Opaque)
-        assert(composed==0 and decal.ColorMapContent.Object.Size==v(1,1))
+        assert(composed==0 and decal.ColorMapContent==Content.none)
     "#).exec()
 }
 
@@ -1724,6 +3113,225 @@ fn haptic_waveforms_round_trip_without_sharing_mutable_keys() -> Result<()> {
         saved[1].Value=0.25
         copy:SetWaveformKeys(saved)
         assert(copy:GetWaveformKeys()[1].Value==0.25 and #effect:GetWaveformKeys()==0)
+    "#).exec()
+}
+
+#[test]
+fn video_frame_uses_host_media_and_tracks_playback_events() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "video":{"rbxassetid://33":{"Width":2,"Height":1,"TimeLength":1},
+                 "rbxassetid://34":{"Width":0,"Height":1,"TimeLength":1}}
+    });
+    lua.load(r#"
+        f=Instance.new("VideoFrame",workspace)
+        events={}
+        for _,name in {"Loaded","Played","Paused","DidLoop","Ended"} do
+            f[name]:Connect(function(uri) table.insert(events,name..":"..uri) end)
+        end
+        f.Video="rbxassetid://33"
+        local result
+        game:GetService("ContentProvider"):PreloadAsync({f},function(_,s) result=s end)
+        assert(result==Enum.AssetFetchStatus.Success)
+        assert(f.IsLoaded and f.Resolution==Vector2.new(2,1) and f.TimeLength==1)
+        f:Play()
+        f:Play()
+    "#).exec()?;
+    let advance = |dt| -> Result<()> {
+        super::super::playback::step(&lua, &w, dt)?;
+        tick(&lua, &s);
+        Ok(())
+    };
+    advance(0.25)?;
+    lua.load("assert(f.TimePosition==.25); f:Pause()").exec()?;
+    advance(0.5)?;
+    lua.load("assert(f.TimePosition==.25); f.Looped=true; f.Playing=true").exec()?;
+    advance(1.0)?;
+    lua.load("assert(f.TimePosition==.25 and f.Playing); f.Looped=false").exec()?;
+    advance(0.75)?;
+    lua.load(r#"
+        assert(not f.Playing and f.TimePosition==1)
+        assert(#events==6,table.concat(events,","))
+        for i,name in {"Loaded","Played","Paused","Played","DidLoop","Ended"} do
+            assert(events[i]==name..":rbxassetid://33",table.concat(events,","))
+        end
+        f:Play()
+        assert(f.TimePosition==0)
+        f.VideoContent=Content.fromAssetId(34)
+        assert(not f.IsLoaded and f.TimeLength==0 and f.Resolution==Vector2.zero)
+    "#).exec()?;
+    advance(0.5)?;
+    lua.load("assert(f.TimePosition==0 and #events==7)").exec()?;
+    w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+        ("video".into(), serde_json::json!({
+            "rbxassetid://34":{"Width":4,"Height":2,"TimeLength":2}
+        }))
+    ]));
+    super::super::client_data::refresh_video_frames(&lua, &w).unwrap();
+    advance(0.25)?;
+    lua.load(r#"
+        assert(events[8]=="Loaded:rbxassetid://34" and events[9]=="Played:rbxassetid://34")
+        assert(f.TimePosition==.25 and f.Resolution==Vector2.new(4,2))
+        f:Destroy()
+    "#).exec()?;
+    advance(0.5)
+}
+
+#[test]
+fn video_sampler_supports_full_editable_image_size_and_rejects_bad_pixels() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"video":{
+        "rbxassetid://33":{"Width":1024,"Height":1024,"TimeLength":3,"Frames":[
+            {"Time":0,"Pixels":{"$buffer_hex":"123456FF".repeat(1024*1024)}},
+            {"Time":1,"Pixels":{"$buffer_hex":"00"}},
+            {"Time":2,"Pixels":{"$buffer_hex":"ZZ".repeat(4*1024*1024)}}
+        ]}
+    }});
+    lua.load(r#"
+        local s=game:GetService("VideoService"):CreateVideoSamplerAsync(Content.fromAssetId(33))
+        local rows=s:GetSamplesAtTimesAsync({0,1,2,.5})
+        assert(rows[1].Image.SourceType==Enum.ContentSourceType.Opaque)
+        assert(rows[1].Image==rows[4].Image and rows[2]==nil and rows[3]==nil)
+        local img=assets:CreateEditableImageAsync(rows[1].Image)
+        local pixel=img:ReadPixelsBuffer(v(1023,1023),v(1,1))
+        assert(buffer.readu32(pixel,0)==0xFF563412)
+        img:Destroy()
+        retained=rows[1].Image
+    "#).exec()?;
+    lua.gc_collect()?;
+    assert_eq!(w.borrow().assets.texture_bytes(), 4*1024*1024);
+    lua.load("retained=nil").exec()?;
+    lua.gc_collect()?;
+    assert_eq!(w.borrow().assets.texture_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn video_sampler_decodes_only_requested_host_frames() -> Result<()> {
+    let (lua, w) = setup()?;
+    let frames: Vec<_> = (0..8).map(|i| serde_json::json!({
+        "Time":i, "Pixels":{"$buffer_hex":format!("{i:02X}0000FF").repeat(128*128)}
+    })).collect();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"video":{
+        "rbxassetid://33":{"Width":128,"Height":128,"TimeLength":8,"Frames":frames}
+    }});
+    lua.load(r#"
+        vs=game:GetService("VideoService")
+        content=Content.fromAssetId(33)
+        local p=Instance.new("VideoPlayer",workspace)
+        p.VideoContent=content
+        assert(p:LoadAsync()==Enum.AssetFetchStatus.Success)
+        p:Destroy()
+    "#).exec()?;
+    lua.gc_collect()?;
+    let before = lua.used_memory();
+    lua.load("sampler=vs:CreateVideoSamplerAsync(content)").exec()?;
+    lua.gc_collect()?;
+    let extra = lua.used_memory().saturating_sub(before);
+    eprintln!("Lua heap for video sampler: {extra} bytes");
+    assert!(extra < 128*128*4);
+    lua.load(r#"
+        local rows=sampler:GetSamplesAtTimesAsync({6.5,0,6.75,8,-1,9})
+        assert(rows[1].Time==6 and rows[2].Time==0 and rows[4].Time==7)
+        assert(rows[1].Image==rows[3].Image and not rows[5] and not rows[6])
+        for _,i in {1,2,4} do
+            local image=assets:CreateEditableImageAsync(rows[i].Image)
+            assert(buffer.readu8(image:ReadPixelsBuffer(v(0,0),v(1,1)),0)==rows[i].Time)
+            image:Destroy()
+        end
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]["video"]["rbxassetid://33"]["TimeLength"] = serde_json::json!(9);
+    lua.load(r#"
+        assert(not pcall(sampler.GetSamplesAtTimesAsync,sampler,{1}))
+        assert(vs:CreateVideoSamplerAsync(content).TimeLength==9)
+    "#).exec()
+}
+
+#[test]
+fn video_players_do_not_retain_frame_buffers_for_timeline_playback() -> Result<()> {
+    let (lua, w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"video":{
+        "rbxassetid://33":{"Width":256,"Height":256,"TimeLength":2,
+            "Frames":[{"Time":0,"Pixels":{"$buffer_hex":"FF0000FF".repeat(256*256)}}]},
+        "rbxassetid://34":{"Width":0,"Height":1,"TimeLength":2},
+        "rbxassetid://35":{"Width":1,"Height":1,"TimeLength":"bad"}
+    }});
+    lua.load(r#"
+        players={}
+        for i=1,8 do
+            local p=Instance.new("VideoPlayer",workspace)
+            p.VideoContent=Content.fromAssetId(33)
+            players[i]=p
+        end
+        players[1]:Play()
+    "#).exec()?;
+    lua.gc_collect()?;
+    let before = lua.used_memory();
+    lua.load("for i=2,8 do players[i]:Play() end").exec()?;
+    lua.gc_collect()?;
+    let extra = lua.used_memory().saturating_sub(before);
+    eprintln!("Lua heap for 7 additional video players: {extra} bytes");
+    assert!(extra < 256 * 1024, "retained at least one full frame");
+    super::super::playback::step(&lua, &w, 0.25)?;
+    lua.load(r#"
+        for _,p in players do
+            assert(p.IsPlaying and p.IsLoaded and p.TimePosition==.25)
+            assert(p.Resolution==Vector2.new(256,256) and p.TimeLength==2)
+        end
+        for _,id in {34,35} do
+            local p=players[1]
+            p.VideoContent=Content.fromAssetId(id)
+            assert(p:LoadAsync()==Enum.AssetFetchStatus.Failure)
+            assert(not p.IsPlaying and not p.IsLoaded and p.TimeLength==0)
+        end
+    "#).exec()
+}
+
+#[test]
+fn unrelated_media_updates_preserve_loaded_players_and_video_status() -> Result<()> {
+    use serde_json::json;
+    let (lua, w) = setup()?;
+    let mut data = json!({
+        "video":{"rbxassetid://33":{"Width":2,"Height":1,"TimeLength":2}},
+        "speech":{"voice":{"Test":{"Samples":[0,1,0,-1],"Rate":4}}}
+    });
+    w.borrow_mut().snapshot["client_api"] = data.clone();
+    lua.load(r#"
+        player=Instance.new("VideoPlayer",workspace)
+        player.VideoContent=Content.fromAssetId(33)
+        speech=Instance.new("AudioTextToSpeech",workspace)
+        speech.VoiceId,speech.Text="voice","Test"
+        cp=game:GetService("ContentProvider")
+        cp:Preload(player)
+        uri=player.VideoContent.Uri
+        assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.Success)
+        player:Play()
+        speech:Play()
+    "#).exec()?;
+    for topic in ["speech", "video"] {
+        super::super::playback::step(&lua, &w, 0.25)?;
+        data[topic]["other"] = json!({});
+        w.borrow_mut().snapshot.patch_client_data(serde_json::Map::from_iter([
+            (topic.into(), data[topic].clone())
+        ]));
+        lua.load(r#"
+            local t=player.TimePosition
+            assert(t>0 and t==speech.TimePosition)
+            assert(player:LoadAsync()==Enum.AssetFetchStatus.Success)
+            assert(player.TimePosition==t and player.IsPlaying,"video restarted")
+            assert(speech:LoadAsync()==Enum.AssetFetchStatus.Success)
+            assert(speech.TimePosition==t and speech.IsPlaying,"speech restarted")
+            assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.Success)
+        "#).exec()?;
+    }
+    data["video"]["rbxassetid://33"]["Width"] = json!(8);
+    data["speech"]["voice"]["Test"]["Rate"] = json!(8);
+    w.borrow_mut().snapshot.patch_client_data(data.as_object().unwrap().clone());
+    lua.load(r#"
+        assert(cp:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.None)
+        assert(player:LoadAsync()==Enum.AssetFetchStatus.Success and player.Resolution.X==8)
+        assert(speech:LoadAsync()==Enum.AssetFetchStatus.Success and speech.TimeLength==.5)
     "#).exec()
 }
 
@@ -1915,12 +3523,38 @@ fn capture_permissions_callbacks_and_preview_pixels() -> Result<()> {
         local sampler=game:GetService("VideoService"):CreateVideoSamplerAsync(Content.fromObject(movie))
         local shot=sampler:GetSamplesAtTimesAsync({.5})[1]
         assert(shot.Time==.5 and assets:CreateEditableImageAsync(shot.Image).Size.X==160)
+        screen=Instance.new("VideoFrame",game.Players.LocalPlayer.PlayerGui.Main)
+        screen.Size=UDim2.fromOffset(160,120)
+        screen.VideoContent=Content.fromObject(movie)
+        assert(screen.IsLoaded and screen.TimeLength==.5)
+        screen:Play()
+    "#).exec()?;
+    let preview = || -> Result<Option<String>> {
+        let frame = super::super::gui::render_view(&w, false)?;
+        let video = frame["gui"].as_array().unwrap().iter()
+            .find(|g| g["class"] == "VideoFrame").unwrap();
+        let key = video["localImage"].as_str();
+        if let Some(key) = key {
+            assert!(frame["localImages"][key].as_str().unwrap().starts_with("iVBORw0KGgo"));
+        }
+        Ok(key.map(str::to_owned))
+    };
+    let first = preview()?.expect("first recorded sample");
+    super::super::playback::step(&lua, &w, 0.5)?;
+    let last = preview()?.expect("last recorded sample");
+    assert_ne!(first, last);
+    lua.load(r#"
+        local sampler=game:GetService("VideoService"):CreateVideoSamplerAsync(Content.fromObject(movie))
+        retained=sampler:GetSamplesAtTimesAsync({.5})[1].Image
         local t=game:GetService("TestService")
         for i=1,8 do assert(t:CaptureScreenshotAsync()) end
-        assert(assets:CreateEditableImageAsync(shot.Image).Size.X==160)
+        assert(assets:CreateEditableImageAsync(retained).Size.X==160)
         assert(not pcall(assets.CreateEditableImageAsync,assets,Content.fromObject(saved)))
         assert(not pcall(game:GetService("VideoService").CreateVideoSamplerAsync,game:GetService("VideoService"),Content.fromObject(movie)))
-    "#).exec()
+        assert(not screen.IsLoaded and screen.TimeLength==0)
+    "#).exec()?;
+    assert!(preview()?.is_none());
+    Ok(())
 }
 
 #[test]

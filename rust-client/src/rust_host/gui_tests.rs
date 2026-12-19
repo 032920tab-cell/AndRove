@@ -20,6 +20,16 @@ fn snapshot() -> WorldRef {
 }
 
 #[test]
+fn touch_world_hit_excludes_visible_panels_only() {
+    let ctx=snapshot();
+    assert!(touch_hits_gui(&ctx,[400.,310.]));
+    assert!(!touch_hits_gui(&ctx,[40.,60.]));
+    ctx.borrow_mut().nodes.get_mut("frame").unwrap().local_overrides
+        .insert("Visible".into(),json!(false));
+    assert!(!touch_hits_gui(&ctx,[400.,310.]));
+}
+
+#[test]
 fn terrain_and_player_projection_follow_topology_and_missing_services() {
     let ctx = snapshot();
     let first = render(&ctx).unwrap();
@@ -114,6 +124,45 @@ fn udim2_anchor_and_scale_project_to_expected_box() {
     let mut cache = HashMap::new();
     let b = box_for(&ctx, "frame", &d, &mut cache, &mut HashSet::new(), 0).unwrap();
     assert_eq!([b.x, b.y, b.w, b.h], [300., 238., 200., 100.]);
+}
+
+#[test]
+fn animated_image_projects_selected_asset_without_overwriting_label() -> mlua::Result<()> {
+    let ctx=snapshot();
+    ctx.borrow_mut().snapshot["client_api"]=json!({"animatedImages":{"42":{
+        "Frames":["A","B"],"FrameImages":{"A":"rbxassetid://101","B":"rbxassetid://102"},
+        "DefaultClip":"Walk","Clips":{"Walk":[{"FrameName":"A","Duration":0.25},{"FrameName":"B","Duration":0.5}]}
+    }}});
+    let lua=mlua::Lua::new();
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    lua.globals().set("panel",world::instance(&lua,&ctx,"frame")?)?;
+    lua.load(r#"
+        label=Instance.new("ImageLabel",panel)
+        label.Size=UDim2.fromOffset(48,48)
+        label.Image="rbxassetid://99"
+        p=Instance.new("AnimationPlayer",label)
+        p.AnimationContent=Content.fromAssetId(42)
+        assert(p:GetParameter("Clip")=="Walk")
+        p:Play()
+    "#).exec()?;
+    let check=|expected:&str| -> mlua::Result<()> {
+        crate::rust_host::playback::step(&lua,&ctx,0.)?;
+        let frame=render(&ctx)?;
+        let label=frame["gui"].as_array().unwrap().iter().find(|g|g["class"]=="ImageLabel")
+            .unwrap_or_else(|| panic!("missing image: {}",frame["gui"]));
+        assert_eq!(label["image"],expected);
+        Ok(())
+    };
+    check("rbxassetid://101")?;
+    lua.load(r#"
+        p:SetParameter("CurrentFrame",2)
+        assert(p:GetParameter("CurrentFrame")==2 and p.TimePosition==.25)
+        assert(not pcall(p.SetParameter,p,"CurrentFrame",3))
+        p:Pause()
+    "#).exec()?;
+    check("rbxassetid://102")?;
+    lua.load("assert(label.Image=='rbxassetid://99'); p:Destroy()").exec()?;
+    check("rbxassetid://99")
 }
 
 #[test]

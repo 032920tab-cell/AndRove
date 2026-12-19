@@ -140,6 +140,9 @@ fn assembly_link(class:&str, parents:&HashMap<String,String>) -> bool {
 }
 
 impl OwnedPartPoses {
+    pub(crate) fn water_grid(&self) -> Option<&Arc<crate::save_game::terrain::Liquid>> {
+        self.simulation.water_grid()
+    }
     pub(crate) fn receive_water(&mut self,packet:&[u8]) {
         self.simulation.receive_water(packet);
     }
@@ -229,52 +232,35 @@ impl OwnedPartPoses {
             if node.class_name()=="AnimationConstraint" && !crate::owned_part_scene::kinematic(view,node.id()) {
                 return;
             }
-            // Keep incomplete replicated hinges guarded until both endpoints
-            // are available. Complete hinges are solved as independent bodies.
-            if node.class_name()=="HingeConstraint" {
-                use crate::owned_part_scene::{attachment_part,attachment_frame_ready,workspace};
-                let Some(root) = workspace(view,node.id()) else { return };
+            let legacy = is_a(node.class_name(),"JointInstance",parents);
+            let parts = if node.class_name() != "WeldConstraint" && !legacy {
+                use crate::owned_part_scene::{attachment_owner,attachment_frame_ready,workspace};
                 let refs = [node.property("Attachment0"),node.property("Attachment1")];
                 let sockets = refs.each_ref().map(|v|v.as_ref()?.get("$ref")?.as_str());
-                let parts = sockets.map(|s|s.and_then(|id|attachment_part(view,id)));
-                // A same-body hinge has no relative motion. Cross-world
-                // references are inactive, not a partially loaded assembly.
-                if parts[0].is_some() && parts[0]==parts[1] { return; }
-                if parts.iter().flatten().any(|p|workspace(view,p).as_ref()!=Some(&root)) { return; }
-                let mut ready = parts.iter().all(Option::is_some);
-                for mut id in sockets.into_iter().flatten() {
-                    for _ in 0..256 {
-                        if !matches!(view.class_name(id),Some("Bone"|"Attachment")) { break; }
-                        ready &= *hinge_frames.entry(shared_node_id(view,id))
-                            .or_insert_with(||attachment_frame_ready(view,id));
-                        let Some(parent) = view.parent(id) else { break };
-                        id = parent;
+                let owners = sockets.map(|s|s.and_then(|id|attachment_owner(view,id, |_| {})));
+                // A known non-part boundary disables the whole link. Missing
+                // ancestry still guards the known end while the other streams in.
+                if owners.contains(&Some(None)) { return; }
+                let parts = owners.map(Option::flatten);
+                if node.class_name()=="HingeConstraint" {
+                    let Some(root) = workspace(view,node.id()) else { return };
+                    if parts[0].is_some() && parts[0]==parts[1] { return; }
+                    if parts.iter().flatten().any(|p|workspace(view,p).as_ref()!=Some(&root)) { return; }
+                    // Complete hinges are solved as independent bodies.
+                    let mut ready = parts.iter().all(Option::is_some);
+                    for socket in sockets.into_iter().flatten() {
+                        attachment_owner(view, socket, |id| {
+                            ready &= *hinge_frames.entry(shared_node_id(view,id))
+                                .or_insert_with(||attachment_frame_ready(view,id));
+                        });
                     }
+                    if ready { return; }
                 }
-                if !ready {
-                    for part in parts.into_iter().flatten() {
-                        connected.insert(shared_node_id(view,part));
-                    }
-                }
-                return;
-            }
-            let legacy = is_a(node.class_name(),"JointInstance",parents);
-            let parts = if node.class_name() == "WeldConstraint" || legacy {
-                // Use the same endpoint precedence as the received weld solver.
-                [("Part0","Part0Internal"),("Part1","Part1Internal")].map(|(name,internal)| {
-                    let endpoint = |key| {
-                        let v = node.property(key)?;
-                        Some(shared_node_id(view, v.get("$ref")?.as_str()?))
-                    };
-                    if node.class_name() == "WeldConstraint" {
-                        endpoint(internal).or_else(|| endpoint(name))
-                    } else { endpoint(name) }
-                })
+                parts.map(|part|part.map(|id|shared_node_id(view,id)))
             } else {
-                ["Attachment0","Attachment1"].map(|key| {
-                    let reference = node.property(key)?;
-                    let part = crate::owned_part_scene::attachment_part(view,reference["$ref"].as_str()?)?;
-                    Some(shared_node_id(view,part))
+                received::joint_keys(&node).map(|key| {
+                    let v = node.property(key)?;
+                    Some(shared_node_id(view, v.get("$ref")?.as_str()?))
                 })
             };
             if !inactive_link(view,node.id(),&parts,legacy) {
@@ -511,84 +497,67 @@ impl OwnedPartPoses {
     }
 }
 
-fn compact_velocity(value: &Value) -> Option<[f64; 3]> {
-    if value.is_null() {
-        return Some([0.; 3]);
-    }
-    let pair = value.as_array().filter(|v| v.len() == 2)?;
-    let header = u8::try_from(pair[0].as_u64()?).ok()?;
-    let word = u32::try_from(pair[1].as_u64()?).ok()?;
-    if header == 0 {
-        return (word == 0).then_some([0.; 3]);
-    }
-    let exponent = i32::from(header >> 4) - 1;
-    if !(0..=14).contains(&exponent) {
-        return None;
-    }
-    let signed = |v: u32| {
-        if v & 0x800 != 0 {
-            v as i32 - 4096
-        } else {
-            v as i32
-        }
-    };
-    let q = [
-        signed(word >> 20),
-        signed((word >> 8) & 4095),
-        signed(((word & 255) << 4) | u32::from(header & 15)),
-    ];
-    if q.contains(&-2048) {
-        return None;
-    }
-    Some(q.map(|v| v as f64 * 2_f64.powi(exponent) / 2047.))
-}
+use rove_client_core::physics::compact_velocity;
 
 pub(crate) fn velocities(
     view: &WorldView,
     node: &rove_client_core::world::ReadOnlyNode,
 ) -> Result<([f64; 3], [f64; 3], &'static str), &'static str> {
-    if let Some(pv) = node.property("ReplicationPV") {
-        let pv = pv.get("$cframe").unwrap_or(&pv);
-        if let Some(v) = pv
-            .get("decoded_velocities")
-            .and_then(Value::as_array)
-            .filter(|v| v.len() == 2)
-        {
-            return Ok((
-                vector(&v[0]).ok_or("received_velocity_invalid")?,
-                vector(&v[1]).ok_or("received_velocity_invalid")?,
-                "received_replication_pv",
-            ));
+    // This path handles isolated parts. Select spin and translation separately:
+    // a later angular edit must not resurrect stale linear motion.
+    let component = |modern, legacy| {
+        let key = node.latest_key(modern, legacy);
+        if !node.has_property(key) || node.latest_key(key, "ReplicationPV") != key {
+            return Ok(None);
         }
-        if pv.get("velocity_mode").is_some_and(|v| v != "compact") {
-            return Err("received_velocity_format_unsupported");
-        }
-        let v = pv["packed_velocities"]
-            .as_array()
-            .filter(|v| v.len() == 2)
-            .ok_or("received_velocity_unavailable")?;
-        return Ok((
-            compact_velocity(&v[0]).ok_or("received_velocity_invalid")?,
-            compact_velocity(&v[1]).ok_or("received_velocity_invalid")?,
-            "received_replication_pv",
-        ));
+        node.property_vec3(key)
+            .filter(|v| v.iter().all(|n| n.is_finite() && n.abs() < 1e9))
+            .or_else(|| vector(&node.property(key)?))
+            .map(Some).ok_or("received_velocity_invalid")
+    };
+    let linear = component("AssemblyLinearVelocity", "Velocity")?;
+    let angular = component("AssemblyAngularVelocity", "RotVelocity")?;
+    if let (Some(linear), Some(angular)) = (linear, angular) {
+        return Ok((linear, angular, "received_velocity_properties"));
     }
-    if !received::constructor_known(view, node.id()) {
+    let pv = node.property("ReplicationPV");
+    if pv.is_none() && !received::constructor_known(view, node.id()) {
         return Err("received_velocity_unavailable");
     }
-    static INITIAL: OnceLock<Value> = OnceLock::new();
-    let catalog = INITIAL.get_or_init(|| {
-        serde_json::from_str(include_str!(
-            "../../runtime/physics-initial-velocities-745.json"
-        ))
-        .expect("pinned initial velocities")
-    });
-    let v = &catalog[node.class_name()];
-    Ok((
-        vector(&v[0]).ok_or("constructor_velocity_unavailable")?,
-        vector(&v[1]).ok_or("constructor_velocity_unavailable")?,
-        "local_constructor_initial_state",
-    ))
+    let missing = |index: usize| {
+        if let Some(packet) = &pv {
+            return packet_component(packet, index);
+        }
+        static INITIAL: OnceLock<Value> = OnceLock::new();
+        let catalog = INITIAL.get_or_init(|| {
+            serde_json::from_str(include_str!("../../runtime/physics-initial-velocities-745.json"))
+                .expect("pinned initial velocities")
+        });
+        vector(&catalog[node.class_name()][index]).ok_or("constructor_velocity_unavailable")
+    };
+    let source = if linear.is_some() || angular.is_some() {
+        "mixed_velocity_sources"
+    } else if pv.is_some() {
+        "received_replication_pv"
+    } else {
+        "local_constructor_initial_state"
+    };
+    Ok((linear.map_or_else(|| missing(0), Ok)?, angular.map_or_else(|| missing(1), Ok)?, source))
+}
+
+pub(crate) fn packet_component(packet: &Value, index: usize) -> Result<[f64; 3], &'static str> {
+    let pv = packet.get("$cframe").unwrap_or(packet);
+    if let Some(decoded) = pv.get("decoded_velocities").filter(|v| !v.is_null()) {
+        return decoded.as_array().filter(|v| v.len() <= 2)
+            .and_then(|v| v.get(index)).and_then(vector)
+            .ok_or("received_velocity_invalid");
+    }
+    if pv.get("velocity_mode").is_some_and(|v| v != "compact") {
+        return Err("received_velocity_format_unsupported");
+    }
+    let packed = pv["packed_velocities"].as_array().filter(|v| v.len() == 2)
+        .and_then(|pair| pair.get(index)).ok_or("received_velocity_unavailable")?;
+    compact_velocity(packed).ok_or("received_velocity_invalid")
 }
 
 #[cfg(test)]

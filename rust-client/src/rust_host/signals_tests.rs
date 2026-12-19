@@ -28,6 +28,106 @@ fn tick(lua: &Lua, sched: &scheduler::SchedulerRef) -> scheduler::StepReport {
 }
 
 #[test]
+fn cleanup_many_instances_preserves_unrelated_and_shared_signal_names() -> mlua::Result<()> {
+    let (lua, world, _) = fixture();
+    let cb = lua.create_function(|_, ()| Ok(()))?;
+    let ids: Vec<_> = (0..2000).map(|i| format!("object{i}")).collect();
+    for id in &ids {
+        for name in ["Changed", "Touched", "marker:step"] {
+            signals::connect_owned(&lua, &world, id, name, cb.clone(), "batch", false)?;
+        }
+    }
+    signals::connect_owned(&lua, &world, "keep", "Changed", cb, "other", false)?;
+    let start = Instant::now();
+    for id in &ids {
+        signals::cleanup_instance(&lua, &world, id)?;
+    }
+    eprintln!("cleanup 2000 objects with 6000 keys: {:?}", start.elapsed());
+    assert!(signals::none_keyed(&lua, &world, ids.iter().map(String::as_str)));
+    assert!(!signals::may_observe_touches(&lua));
+    assert!(signals::has_signal_key(&lua, &world, "keep", "Changed"));
+    for i in 0..500 {
+        let callback = lua.create_function(|_, ()| Ok(()))?;
+        signals::connect_owned(&lua, &world, "many", &format!("marker:{i}"), callback, "large", false)?;
+    }
+    for i in 0..499 {
+        signals::disconnect_owned(&lua, &world, "many", &format!("marker:{i}"), "large")?;
+    }
+    assert!(signals::has_signal_key(&lua, &world, "many", "marker:499"));
+    signals::cleanup_instance(&lua, &world, "many")?;
+    assert_eq!(signals::diagnostics(&lua)?.active_signal_keys, 1);
+    Ok(())
+}
+
+#[test]
+fn timeline_interest_tracks_large_sets_across_resizes() -> mlua::Result<()> {
+    let (lua, world, _) = fixture();
+    let cb = lua.create_function(|_, ()| Ok(()))?;
+    let add = |name: &str| signals::connect_owned(&lua, &world, "track", name, cb.clone(), "test", false);
+    let remove = |name: &str| signals::disconnect_owned(&lua, &world, "track", name, "test");
+    let check = |frames, loops| {
+        let interest = signals::timeline_interest(&lua, &world, "track");
+        assert_eq!((interest.frames, interest.loops), (frames, loops));
+    };
+    add("DidLoop")?;
+    add("KeyframeReached")?;
+    for i in 0..500 { add(&format!("marker:{i}"))?; }
+    for i in 0..32 { add(&format!("prop:{i}"))?; }
+    let start = Instant::now();
+    for _ in 0..10_000 { check(true, true); }
+    eprintln!("10000 timeline queries: {:?}", start.elapsed());
+    remove("DidLoop")?;
+    for i in 0..500 { remove(&format!("marker:{i}"))?; }
+    check(true, false);
+    assert!(!signals::timeline_interest(&lua, &world, "track").markers);
+    remove("KeyframeReached")?;
+    check(false, false);
+    add("DidLoop")?;
+    check(false, true);
+    add("marker:step")?;
+    assert!(signals::timeline_interest(&lua, &world, "track").markers);
+    for i in 0..32 { remove(&format!("prop:{i}"))?; }
+    check(true, true);
+    remove("marker:step")?;
+    check(false, true);
+    Ok(())
+}
+
+#[test]
+fn disconnected_signal_indexes_release_names_without_emptying_hub() -> mlua::Result<()> {
+    let (lua, world, sched) = fixture();
+    let connect = |id: &str, name: &str, owner: &str| {
+        signals::connect_owned(&lua, &world, id, name, lua.create_function(|_, ()| Ok(()))?, owner, false)
+    };
+    connect("keep", "Changed", "stable")?;
+    connect("track", "marker:left", "left")?;
+    connect("track", "marker:right", "right")?;
+    connect("track", "DidLoop", "right")?;
+    connect("track", "Changed", "stable")?;
+    signals::cleanup_owner(&lua, "left")?;
+    assert!(signals::timeline_interest(&lua, &world, "track").frames);
+    signals::cleanup_owner(&lua, "right")?;
+    let interest = signals::timeline_interest(&lua, &world, "track");
+    assert!(!interest.frames && !interest.loops);
+    assert!(!signals::none_keyed(&lua, &world, std::iter::once("track")));
+    let event = signals::signal(&lua, &world, "part", "Touched")?;
+    lua.globals().set("event", event)?;
+    lua.load("a = event:Connect(function() end); b = event:Once(function() end); a:Disconnect()").exec()?;
+    assert!(signals::may_observe_touches(&lua));
+    signals::fire(&lua, &world, "part", "Touched", MultiValue::new())?;
+    assert!(tick(&lua, &sched).errors.is_empty());
+    assert!(!signals::may_observe_touches(&lua));
+    for i in 0..500 {
+        let name = format!("marker:{i}");
+        connect("temp", &name, "churn")?;
+        signals::disconnect_owned(&lua, &world, "temp", &name, "churn")?;
+    }
+    assert!(signals::none_keyed(&lua, &world, ["part", "temp"].into_iter()));
+    assert_eq!(signals::diagnostics(&lua)?.active_signal_keys, 2);
+    Ok(())
+}
+
+#[test]
 fn cancelled_signal_waiters_cannot_resume_on_delivery_or_destruction() {
     for delivery in ["native", "compatibility", "destroy"] {
         let (lua, world, sched) = fixture();

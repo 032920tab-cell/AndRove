@@ -19,30 +19,22 @@ struct Body {
 // Traverse attachment chains only, never a child part or a nested accessory.
 // Keep direct sockets first and resolve transforms only for the matched pair.
 fn sockets(w: &world::World, part: &str) -> (Vec<String>, usize) {
-    let mut ids = w.live_children(part);
-    ids.retain(|id| matches!(w.nodes.class_name(id), Some("Attachment" | "Bone")));
-    let direct = ids.len();
-    let mut cursor = 0;
-    let mut level_end = ids.len();
-    for _ in 1..256 {
-        while cursor < level_end {
-            let children = w.live_children(&ids[cursor]);
-            ids.extend(children.into_iter().filter(|id|
-                matches!(w.nodes.class_name(id), Some("Attachment" | "Bone"))));
-            cursor += 1;
-        }
-        if ids.len() == level_end { break; }
-        level_end = ids.len();
-    }
+    // The indexed breadth-first walk guards against cycles and keeps
+    // direct sockets ahead of nested ones regardless of chain length.
+    let ids = world::world_descendants_except(w, part, |id|
+        !matches!(w.nodes.class_name(id), Some("Attachment" | "Bone")));
+    let direct = ids.iter().take_while(|id|
+        w.nodes.live_parent_str(id).as_deref() == Some(part)).count();
     (ids, direct)
 }
 
 fn socket_offset(ctx: &WorldRef, part: &str, socket: &str) -> Option<CFrameValue> {
     let w = ctx.borrow();
-    let mut id = socket.to_owned();
-    let mut frame = read_cframe_or_identity(ctx, &id, "CFrame");
-    for _ in 0..256 {
-        id = w.nodes.live_parent(&id)?;
+    let mut id = std::borrow::Cow::Borrowed(socket);
+    let mut frame = read_cframe_or_identity(ctx, socket, "CFrame");
+    // Match the attachment world-frame limit, including the socket.
+    for _ in 1..w.nodes.len().min(100_000) {
+        id = w.nodes.live_parent_str(&id)?;
         if id == part {
             return Some(frame);
         }

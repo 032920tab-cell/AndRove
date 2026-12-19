@@ -47,6 +47,30 @@ fn run_after(body: &str, after: &str) {
 }
 
 #[test]
+fn filtered_step_drives_a_humanoid_through_a_welded_member() {
+    run(r#"
+        local limb = Instance.new("Part", rig)
+        limb.Size = Vector3.one
+        limb.CFrame = root.CFrame + v(0,2,0)
+        limb.CanCollide = false
+        limb.Massless = true
+        local weld = Instance.new("WeldConstraint", root)
+        weld.Part0, weld.Part1 = root, limb
+        local loose = Instance.new("Part", rig)
+        loose.Position = v(0,10,10)
+        walk()
+        workspace:StepPhysics(1/60, {loose})
+        assert(root.Position == v(0,3,0))
+        local frozen = loose.Position
+        for i=1,20 do workspace:StepPhysics(1/60, {limb}) end
+        assert(root.Position.X > 2, tostring(root.Position))
+        assert(math.abs(root.Position.Y - 3) < .05, tostring(root.Position))
+        assert((limb.Position - root.Position - v(0,2,0)).Magnitude < .01)
+        assert(loose.Position == frozen)
+    "#)
+}
+
+#[test]
 fn disabled_state_machine_leaves_motion_and_collision_to_parts() {
     run(r#"
         h.EvaluateStateMachine=false
@@ -140,6 +164,70 @@ fn unsampled_floor_reads_follow_slope_limit_changes() {
         h.MaxSlopeAngle=50
         assert(h.FloorMaterial==Enum.Material.Brick,tostring(h.FloorMaterial))
         assert(math.abs(h:GetRelativeVelocityAtFloor().Z+4)<.001)
+    "#);
+}
+
+#[test]
+fn corner_floor_probe_tracks_terrain_edits_and_partial_water_cells() {
+    run(r#"
+        local t=workspace.Terrain
+        root.CFrame=CFrame.new(-.5,23,-.25)
+        local lip=block(.4,19.9,.2,.18,.2,.18)
+        lip.Material=Enum.Material.Slate
+        lip.AssemblyLinearVelocity=v(7,0,0)
+        local function check(visible, label)
+            local material=if visible then Enum.Material.Slate else Enum.Material.Air
+            assert(h.FloorMaterial==material,label.." "..tostring(h.FloorMaterial))
+            local relative=h:GetRelativeVelocityAtFloor()
+            assert(math.abs(relative.X+(if visible then 7 else 0))<.001,label.." "..tostring(relative))
+        end
+        check(true,"initial")
+        local function fill(mat)
+            t:FillBlock(CFrame.new(2,22,2),v(4,4,4),mat)
+        end
+        fill(Enum.Material.Rock)
+        check(false,"solid")
+        fill(Enum.Material.Air)
+        check(true,"dug out")
+        fill(Enum.Material.Water)
+        check(true,"water")
+        local region=Region3.new(v(0,20,0),v(4,24,4))
+        local mats,occ=t:ReadVoxels(region,4)
+        occ[1][1][1]=.5
+        t:WriteVoxels(region,4,mats,occ)
+        check(true,"partial water")
+        fill(Enum.Material.Rock)
+        check(false,"refill")
+    "#);
+}
+
+#[test]
+fn embedded_corner_cannot_sense_a_hidden_ledge() {
+    run(r#"
+        root.CFrame=CFrame.new(0,23,0)
+        local lip=block(.9,19.9,.45,.18,.2,.18)
+        lip.Material=Enum.Material.Slate
+        lip.AssemblyLinearVelocity=v(7,0,0)
+        local wall=block(.9,23,.45,.2,12,.2)
+        local function check(visible)
+            local material=if visible then Enum.Material.Slate else Enum.Material.Air
+            assert(h.FloorMaterial==material,tostring(h.FloorMaterial))
+            local relative=h:GetRelativeVelocityAtFloor()
+            assert(math.abs(relative.X+(if visible then 7 else 0))<.001,tostring(relative))
+        end
+        check(false)
+        wall.CanCollide=false
+        check(true)
+        wall.CanCollide=true
+        local skip=Instance.new("NoCollisionConstraint",workspace)
+        skip.Part0,skip.Part1=root,wall
+        check(true)
+        skip:Destroy()
+        wall.Shape=Enum.PartType.Ball
+        wall.Size=v(.2,.2,.2)
+        check(false)
+        wall.Position=v(.98,23,.53)
+        check(true)
     "#);
 }
 
@@ -655,6 +743,61 @@ fn moving_goal_follows_wall_rebound_even_without_touch_events() {
 }
 
 #[test]
+fn moving_goal_orbit_checks_height_at_the_crossing() {
+    for height in [3, 20] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            local target=block(0,{height},10,1,1,1)
+            target.CanCollide=false
+            target.CanTouch=false
+            target.Anchored=false
+            target.AssemblyAngularVelocity=v(0,120*math.pi,0)
+            h:MoveTo(v(10,{height},10),target)
+            workspace:StepPhysics(1/60)
+            assert((h.MoveDirection==Vector3.zero)==({height}==3),"wrong orbit height")
+        "#));
+    }
+}
+
+#[test]
+fn moving_goal_turns_around_inside_the_arrival_radius() {
+    run(r#"
+        workspace.Gravity=0
+        local target=block(4,3,5,1,1,1)
+        target.Anchored=false
+        target.CanTouch=false
+        local wall=block(0,3,5,1,6,2)
+        wall.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+        target.CustomPhysicalProperties=wall.CustomPhysicalProperties
+        target.AssemblyLinearVelocity=v(-360,0,0)
+        h:MoveTo(v(4,3,0),target)
+        workspace:StepPhysics(1/60)
+        assert(math.abs(target.Position.X-4)<.01,tostring(target.Position))
+        assert(h.MoveDirection==Vector3.zero,"missed closest approach at impact")
+    "#);
+}
+
+#[test]
+fn moving_goal_turn_at_substep_boundary_matches_separate_steps() {
+    for split in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            local target=block(4,3,5,1,1,1)
+            target.Anchored=false
+            target.CanTouch=false
+            local wall=block(0,3,5,1,6,2)
+            wall.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+            target.CustomPhysicalProperties=wall.CustomPhysicalProperties
+            target.AssemblyLinearVelocity=v(-180,0,0)
+            h:MoveTo(v(4,3,0),target)
+            if {split} then steps(2) else workspace:StepPhysics(2/60) end
+            assert(math.abs(target.Position.X-4)<.01,tostring(target.Position))
+            assert(h.MoveDirection==Vector3.zero,"missed substep boundary, split={split}")
+        "#));
+    }
+}
+
+#[test]
 fn moving_goal_checks_the_rotated_offset_not_the_chord() {
     run(r#"
         workspace.Gravity=0
@@ -817,6 +960,33 @@ fn conveyor_passing_beside_a_goal_does_not_finish_the_walk() {
 }
 
 #[test]
+fn explicit_step_respects_disabled_jump_and_landing_states() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local h, root = workspace.Hero.Humanoid, workspace.Hero.HumanoidRootPart
+        local states = Enum.HumanoidStateType
+        changes = {}
+        h.StateChanged:Connect(function(_,new) table.insert(changes,new.Name) end)
+        h:SetStateEnabled(states.Jumping,false)
+        h.Jump = true
+        workspace:StepPhysics(.05)
+        assert(math.abs(root.Position.Y - 3) < .001, root.Position.Y)
+        assert(h:GetState() == states.Running)
+        h:SetStateEnabled(states.Jumping,true)
+        h:SetStateEnabled(states.Landed,false)
+        h.JumpPower = 30
+        h.Jump = true
+        workspace:StepPhysics(.45)
+        assert(h:GetState() == states.Running, h:GetState().Name)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+    lua.load(r#"
+        local log = table.concat(changes,",")
+        assert(log=="Jumping,Freefall,Running",log)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn complete_jump_in_one_step_preserves_landing_events() {
     let (lua, ctx, sched) = tests::hero_world();
     lua.load(r#"
@@ -971,6 +1141,259 @@ fn collision_filters_still_exclude_solids_and_sensors() {
 }
 
 #[test]
+fn moving_goal_waits_for_vertical_overlap_even_with_a_simulated_marker() {
+    for x in [1, 4] {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.globals().set("x", x).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            root=workspace.Hero.HumanoidRootPart
+            h=workspace.Hero.Humanoid
+            target=Instance.new("Part",workspace)
+            target.CanCollide=false
+            target.Position=Vector3.new(x,20,0)
+            results={}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(target.Position,target)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 24, 1./60.);
+        lua.load(r#"
+            assert(#results==0,"arrived below stationary marker")
+            assert(math.abs(root.Position.X-x)<.1,tostring(root.Position))
+            target.AssemblyLinearVelocity=Vector3.new(0,-30,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 20, 1./60.);
+        lua.load(r#"
+            assert(target.Position.Y>9 and target.Position.Y<11,tostring(target.Position))
+            assert(#results==0,"arrived before descent reached walker")
+            target.AssemblyLinearVelocity=Vector3.new(0,-1200,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load(r#"
+            assert(target.Position.Y<0,tostring(target.Position))
+            assert(#results==1 and results[1]==true,"missed vertical crossing")
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn filtered_move_to_does_not_count_a_frozen_marker_as_a_flyby() {
+    for collide in [false,true] {
+        let (lua,ctx,sched) = tests::hero_world();
+        lua.globals().set("collide",collide).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            root=workspace.Hero.HumanoidRootPart
+            h=workspace.Hero.Humanoid
+            target=Instance.new("Part",workspace)
+            target.CanCollide=collide
+            target.Position=Vector3.new(1,20,0)
+            target.AssemblyLinearVelocity=Vector3.new(300,0,0)
+            results={}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(target.Position,target)
+            workspace:StepPhysics(.1,{root})
+            assert(target.Position.X==1)
+            assert(root.Position.X>.8,"finished below excluded marker: "..tostring(root.Position))
+            target.Anchored=true
+            target.CanCollide=false
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load(r#"
+            assert(#results==0,"premature arrival")
+            target.Position=Vector3.new(1,3,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(#results==1 and results[1]==true)").exec().unwrap();
+    }
+}
+
+#[test]
+fn move_to_welded_marker_on_an_anchored_deck_is_not_a_flyby() {
+    let (lua, ctx, sched) = tests::hero_world();
+    lua.load(r#"
+        local v = Vector3.new
+        local deck=Instance.new("Part",workspace)
+        deck.Anchored=true
+        deck.Position=v(0,19,0)
+        local marker=Instance.new("Part",workspace)
+        marker.CanCollide=false
+        marker.Position=v(0,20,0)
+        local weld=Instance.new("WeldConstraint",deck)
+        weld.Part0,weld.Part1=deck,marker
+        local h=workspace.Hero.Humanoid
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+        h:MoveTo(marker.Position,marker)
+    "#).exec().unwrap();
+    tests::pump_frames(&lua,&ctx,&sched,4,1./60.);
+    lua.load("assert(#results==0,'arrived underneath welded marker')").exec().unwrap();
+}
+
+#[test]
+fn anchored_move_to_tracks_the_floor_after_platform_relocation() {
+    for duration in [1./60., 0.5] {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.globals().set("duration", duration).unwrap();
+        lua.load(r#"
+            local v = Vector3.new
+            deck = Instance.new("Part",workspace)
+            deck.Anchored = true
+            deck.Size = v(16,2,16)
+            deck.CFrame = CFrame.new(6,19,0)
+            h = workspace.Hero.Humanoid
+            root = workspace.Hero.HumanoidRootPart
+            results = {}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(v(4,20,0),deck)
+            workspace:StepPhysics(duration)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,24,1./60.);
+        lua.load(r#"
+            assert(#results==0,"arrived underneath deck at "..tostring(root.Position))
+            deck.CFrame = CFrame.new(12,-1,0)*CFrame.Angles(0,math.pi/2,0)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,45,1./60.);
+        lua.load(r#"
+            assert(#results==1 and results[1]==true,tostring(results[1]))
+            assert((root.Position-Vector3.new(12,3,2)).Magnitude<=1.51,tostring(root.Position))
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn coarse_move_to_finishes_on_landing_before_belt_carries_rider_away() {
+    run_after(r#"
+        workspace.Gravity=120
+        workspace.Baseplate.AssemblyLinearVelocity=v(24,0,0)
+        block(-8,19,0,16,2,12)
+        root.CFrame=CFrame.new(-2,23,0)
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+        h:MoveTo(v(4,0,0))
+        workspace:StepPhysics(1)
+        assert(root.Position.X>7,tostring(root.Position))
+        assert(h.MoveDirection==Vector3.zero,tostring(h.MoveDirection))
+    "#, "assert(#results==1 and results[1]==true,tostring(results[1]))");
+}
+
+#[test]
+fn coarse_move_to_keeps_full_speed_during_drops_and_climbs() {
+    for coarse in [true,false] {
+        let step = if coarse { "workspace:StepPhysics(1)" } else { "steps(60)" };
+        run_after(&format!(r#"
+            workspace.Gravity=80
+            block(-8,19,0,16,2,12)
+            root.CFrame=CFrame.new(-2,23,0)
+            results={{}}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(v(4,0,0))
+            {step}
+            assert(math.abs(root.Position.Y-3)<.02,tostring(root.Position))
+            assert(math.abs(root.Position.X-4)<1.5,tostring(root.Position))
+        "#), "assert(#results==1 and results[1]==true,tostring(results[1]))");
+        run_after(&format!(r#"
+            block(3,4,0,2,8,2,"TrussPart")
+            block(3,12,0,2,8,2,"TrussPart")
+            block(12,8,0,16,16,16)
+            results={{}}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(v(2,16,0))
+            {step}
+            assert(root.Position.Y>12,tostring(root.Position))
+            {step}
+            assert(math.abs(root.Position.Y-19)<.02,tostring(root.Position))
+            assert(math.abs(root.Position.X-2)<1.5,tostring(root.Position))
+        "#), "assert(#results==1 and results[1]==true,tostring(results[1]))");
+    }
+}
+
+#[test]
+fn move_to_drop_waits_for_lower_floor_and_times_out_over_a_void() {
+    for (gravity, reached) in [(50, true), (0, false)] {
+        let (lua, ctx, sched) = tests::hero_world();
+        lua.globals().set("gravity", gravity).unwrap();
+        lua.load(r#"
+            workspace.Gravity=gravity
+            local deck=Instance.new("Part",workspace)
+            deck.Anchored=true
+            deck.Size=Vector3.new(16,2,12)
+            deck.Position=Vector3.new(-8,19,0)
+            root=workspace.Hero.HumanoidRootPart
+            root.CFrame=CFrame.new(-2,23,0)
+            h=workspace.Hero.Humanoid
+            results={}
+            h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+            h:MoveTo(Vector3.new(4,0,0))
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,26,1./60.);
+        lua.load(r#"
+            assert(root.Position.Y>12,tostring(root.Position))
+            assert(#results==0,"finished in midair at "..tostring(root.Position))
+        "#).exec().unwrap();
+        if !reached {
+            lua.load("for i=1,8 do workspace:StepPhysics(1) end").exec().unwrap();
+        }
+        tests::pump_frames(&lua,&ctx,&sched,65,1./60.);
+        lua.globals().set("reached",reached).unwrap();
+        lua.load(r#"
+            assert(#results==1 and results[1]==reached,tostring(results[1]).." "..tostring(root.Position))
+            if reached then
+                assert(math.abs(root.Position.Y-3)<.02 and math.abs(root.Position.X-4)<1.5,tostring(root.Position))
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn move_to_climb_waypoint_stays_active_until_the_upper_landing() {
+    run_after(r#"
+        block(3,4,0,2,8,2,"TrussPart")
+        block(3,12,0,2,8,2,"TrussPart")
+        block(12,8,0,16,16,16)
+        local path=game:GetService("PathfindingService"):CreatePath({
+            AgentCanClimb=true,AgentCanJump=false
+        })
+        path:ComputeAsync(root.Position,v(12,18,0))
+        assert(path.Status==Enum.PathStatus.Success,tostring(path.Status))
+        local points=path:GetWaypoints()
+        local landing
+        for i,wp in points do
+            if wp.Label=="Climb" then landing=points[i+1].Position end
+        end
+        assert(landing and landing.Y==16,tostring(landing))
+        results={}
+        h.MoveToFinished:Connect(function(ok) table.insert(results,ok) end)
+        h:MoveTo(landing)
+        steps(35)
+        assert(h:GetState()==Enum.HumanoidStateType.Climbing,
+            tostring(root.Position).." toward "..tostring(landing))
+        steps(80)
+        assert(root.Position.Y>18.9,tostring(root.Position))
+        assert(h.MoveDirection==Vector3.zero,tostring(h.MoveDirection))
+    "#, "assert(#results==1 and results[1]==true,tostring(results[1]))");
+}
+
+#[test]
+fn character_climbs_stacked_trusses_and_regular_rungs_to_the_deck() {
+    for ladder in [
+        r#"block(3,4,0,2,8,2,"TrussPart")
+           block(3,12,0,2,8,2,"TrussPart")"#,
+        r#"for y=1,15,2 do block(2.5,y+.5,0,1,1,4) end"#,
+    ] {
+        run(&format!(r#"
+            block(12,8,0,16,16,16)
+            {ladder}
+            walk()
+            steps(55)
+            assert(h:GetState()==Enum.HumanoidStateType.Climbing,tostring(root.Position))
+            steps(60)
+            assert(root.Position.Y>18.9 and root.Position.X>4,tostring(root.Position))
+        "#));
+    }
+}
+
+#[test]
 fn climbing_trusses_respects_state_enablement() {
     run(r#"
         block(4,12,0,2,24,2,"TrussPart")
@@ -1098,6 +1521,23 @@ fn floor_material_tracks_support_and_takeoff() {
         steps(1)
         assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
     "#);
+}
+
+#[test]
+fn jump_rechecks_climbing_contact_before_takeoff() {
+    for change in ["ladder:Destroy()", "ladder.CanCollide=false", "ladder.Position=v(40,15,0)"] {
+        run(&format!(r#"
+            local ladder=block(4,15,0,2,30,2,"TrussPart")
+            walk()
+            steps(30)
+            assert(h:GetState()==Enum.HumanoidStateType.Climbing)
+            {change}
+            h.Jump=true
+            steps(3)
+            assert(h:GetState()==Enum.HumanoidStateType.Freefall,h:GetState().Name)
+            assert(root.AssemblyLinearVelocity.Y<12,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
 }
 
 #[test]
@@ -2189,6 +2629,826 @@ fn walking_jump_reports_ballistic_ceiling_contact_even_on_short_rises() {
 }
 
 #[test]
+fn falling_ceiling_does_not_hit_before_the_gap_closes() {
+    run(r#"
+        workspace.Gravity=3600
+        local roof=block(0,24.35,0,10,.2,10)
+        roof.Anchored=false
+        roof.AssemblyLinearVelocity=v(0,-30,0)
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,90,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(math.abs(root.AssemblyLinearVelocity.Y-30)<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
+fn falling_ceiling_hits_at_constant_relative_speed() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local roof=block(0,23.1,0,10,.2,10)
+        roof.Anchored=false
+        roof.AssemblyLinearVelocity=v(0,-30,0)
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,90,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==roof then impact=impact or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(impact,"missing falling roof report")
+        local t=1/120
+        assert(math.abs(impact.Time-t)<.000001,tostring(impact.Time))
+        assert(math.abs(impact.Point.Y-(22+90*t-1800*t*t))<.001,tostring(impact.Point))
+        assert(math.abs(impact.RelativeVelocity.Y+120)<.001,tostring(impact.RelativeVelocity))
+    "#);
+}
+
+#[test]
+fn vertical_force_and_line_drive_share_the_same_external_acceleration() {
+    for vertical in [false, true] {
+        for reverse in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=100
+                root.CFrame=CFrame.new(0,10,0)
+                local f=Instance.new("BodyForce")
+                f.Force=Vector3.yAxis*root.AssemblyMass*60
+                local d=Instance.new("LinearVelocity")
+                d.Attachment0=Instance.new("Attachment",root)
+                d.RelativeTo=Enum.ActuatorRelativeTo.World
+                d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                d.LineDirection=if {vertical} then Vector3.yAxis else Vector3.xAxis
+                d.LineVelocity=6
+                d.ForceLimitsEnabled=true
+                d.MaxForce=100*root.AssemblyMass
+                if {reverse} then d.Parent=root end
+                f.Parent=root
+                d.Parent=root
+                h:Move(Vector3.zAxis,false)
+                steps(12)
+                local goal=if {vertical} then v(0,10.9,3.2) else v(1.02,9.2,3.2)
+                local speed=if {vertical} then v(0,6,16) else v(6,-8,16)
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-speed).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
+fn orientation_only_blocks_auto_rotate_on_constrained_yaw() {
+    for two in [false,true] {
+        run(&format!(r#"
+            local hold=Instance.new("AlignOrientation",root)
+            local a=Instance.new("Attachment",root)
+            hold.Attachment0=a
+            hold.RigidityEnabled=true
+            local b=Instance.new("Attachment",block(40,3,0,1,1,1))
+            if {two} then
+                hold.Attachment1=b
+            else
+                hold.Mode=Enum.OrientationAlignmentMode.OneAttachment
+            end
+            local up=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+            local function check(kind,axis,goal,turn)
+                root.CFrame=CFrame.new(0,3,0)
+                root.AssemblyAngularVelocity=Vector3.zero
+                a.CFrame=axis
+                b.CFrame=goal
+                hold.CFrame=goal
+                hold.AlignType=kind
+                walk()
+                steps(6)
+                local x=root.CFrame.LookVector.X
+                assert(turn and x>.5 or not turn and math.abs(x)<.001,tostring(kind)..": "..tostring(x))
+                assert(math.abs(root.Position.X-1.6)<.001,tostring(root.Position))
+            end
+            check(Enum.AlignType.PrimaryAxisParallel,up,up,true)
+            check(Enum.AlignType.PrimaryAxisParallel,CFrame.identity,CFrame.identity,false)
+            check(Enum.AlignType.PrimaryAxisPerpendicular,CFrame.identity,up,true)
+            check(Enum.AlignType.PrimaryAxisPerpendicular,CFrame.identity,CFrame.Angles(0,math.pi/2,0),false)
+            check(Enum.AlignType.AllAxes,up,up,false)
+        "#));
+    }
+}
+
+#[test]
+fn orientation_holds_facing_during_swimming() {
+    for legacy in [false,true] {
+        run(&format!(r#"
+            workspace.Terrain:FillBlock(CFrame.new(0,12,0),v(64,16,64),Enum.Material.Water)
+            root.CFrame=CFrame.new(0,10,0)
+            local hold
+            if {legacy} then
+                hold=Instance.new("BodyGyro",root)
+                hold.MaxTorque=Vector3.yAxis*1e6
+            else
+                hold=Instance.new("AlignOrientation",root)
+                hold.Attachment0=Instance.new("Attachment",root)
+                hold.Mode=Enum.OrientationAlignmentMode.OneAttachment
+                hold.RigidityEnabled=true
+            end
+            hold.CFrame=CFrame.identity
+            walk()
+            steps(12)
+            assert(h:GetState()==Enum.HumanoidStateType.Swimming)
+            assert((root.Position-v(2.8,10,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.CFrame.LookVector+Vector3.zAxis).Magnitude<.001,tostring(root.CFrame))
+        "#));
+    }
+}
+
+#[test]
+fn angular_drives_own_facing_without_taking_over_translation() {
+    for legacy in [false,true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,8,0)
+            local spin
+            if {legacy} then
+                spin=Instance.new("BodyAngularVelocity",root)
+                spin.MaxTorque=Vector3.yAxis*1e6
+                spin.P=1e6
+            else
+                spin=Instance.new("AngularVelocity",root)
+                spin.Attachment0=Instance.new("Attachment",root)
+                spin.RelativeTo=Enum.ActuatorRelativeTo.World
+                spin.MaxTorque=1e6
+            end
+            spin.AngularVelocity=Vector3.yAxis*3
+            walk()
+            steps(6)
+            assert((root.Position-v(1.6,7.5,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.CFrame.LookVector-CFrame.Angles(0,.3,0).LookVector).Magnitude<.001,tostring(root.CFrame))
+            assert((root.AssemblyLinearVelocity-v(16,-10,0)).Magnitude<.001)
+            spin.AngularVelocity=Vector3.zero
+            steps(6)
+            assert((root.Position-v(3.2,6,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.CFrame.LookVector-CFrame.Angles(0,.3,0).LookVector).Magnitude<.001)
+            spin:Destroy()
+            steps(6)
+            assert(root.CFrame.LookVector.X>0)
+        "#));
+    }
+}
+
+#[test]
+fn counter_torque_restores_walking_until_disabled() {
+    run(r#"
+        workspace.Gravity=100
+        root.CFrame=CFrame.new(0,8,0)
+        local f=Instance.new("VectorForce",root)
+        f.Attachment0=Instance.new("Attachment",root)
+        f.Attachment0.Position=v(1,0,0)
+        f.Force=Vector3.yAxis*root.AssemblyMass*100
+        local t=Instance.new("Torque",root)
+        t.Attachment0=Instance.new("Attachment",root)
+        t.Attachment0.CFrame=CFrame.Angles(0,math.pi/2,0)
+        t.Torque=Vector3.xAxis*f.Force.Y
+        walk()
+        steps(6)
+        assert((root.Position-v(1.6,8,0)).Magnitude<.001,tostring(root.Position))
+        assert(root.AssemblyAngularVelocity.Magnitude<.001)
+        t.Enabled=false
+        steps(3)
+        assert(root.AssemblyAngularVelocity.Magnitude>1)
+    "#);
+}
+
+#[test]
+fn mirrored_angled_thrusters_walk_only_when_yaw_also_balances() {
+    for yaw in [0, 20] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,8,0)
+            for _,sign in ipairs({{-1,1}}) do
+                local f=Instance.new("VectorForce",root)
+                f.Attachment0=Instance.new("Attachment",root)
+                f.Attachment0.Position=v(sign,1,0)
+                -- The rig turns toward its walk direction; the thrust axes
+                -- must turn with the lever arms to stay balanced.
+                f.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+                f.Force=v(-30*sign,50,{yaw}*sign)*root.AssemblyMass
+            end
+            walk()
+            steps(6)
+            if {yaw}==0 then
+                assert((root.Position-v(1.6,8,0)).Magnitude<.001,tostring(root.Position))
+                assert(root.AssemblyAngularVelocity.Magnitude<.001,tostring(root.AssemblyAngularVelocity))
+            else
+                assert(math.abs(root.AssemblyAngularVelocity.Y)>1,tostring(root.AssemblyAngularVelocity))
+            end
+        "#));
+    }
+}
+
+#[test]
+fn balanced_vertical_thrusters_preserve_walking_until_one_cuts_out() {
+    run(r#"
+        workspace.Gravity=100
+        root.CFrame=CFrame.new(0,8,0)
+        local left=Instance.new("VectorForce",root)
+        left.Attachment0=Instance.new("Attachment",root)
+        left.Attachment0.Position=v(-2,0,-1)
+        left.Force=Vector3.yAxis*root.AssemblyMass*40
+        local right=Instance.new("BodyThrust",root)
+        right.Location=v(1,0,.5)
+        right.Force=Vector3.yAxis*root.AssemblyMass*80
+        walk()
+        steps(6)
+        assert((root.Position-v(1.6,8.1,0)).Magnitude<.001,tostring(root.Position))
+        assert(root.AssemblyAngularVelocity.Magnitude<.001)
+        left.Enabled=false
+        steps(3)
+        assert(root.AssemblyAngularVelocity.Magnitude>1)
+    "#);
+}
+
+#[test]
+fn attachment_force_through_mass_center_preserves_walking_but_offset_spins() {
+    for offset in [0,1] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,8,0)
+            local a=Instance.new("Attachment",root)
+            a.Position=v({offset},2,0)
+            local f=Instance.new("VectorForce",root)
+            f.Attachment0=a
+            f.RelativeTo=Enum.ActuatorRelativeTo.World
+            f.Force=Vector3.yAxis*root.AssemblyMass*100
+            walk()
+            steps(6)
+            if {offset}==0 then
+                assert((root.Position-v(1.6,8,0)).Magnitude<.001,tostring(root.Position))
+                assert(root.AssemblyAngularVelocity.Magnitude<.001)
+            else
+                assert(root.AssemblyAngularVelocity.Magnitude>1)
+            end
+        "#));
+    }
+}
+
+#[test]
+fn centered_attachment_lift_tracks_rotation_while_walking() {
+    for reference in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,8,0)
+            local f=Instance.new("VectorForce",root)
+            f.Attachment0=Instance.new("Attachment",root)
+            f.ApplyAtCenterOfMass=true
+            local axis=f.Attachment0
+            if {reference} then
+                axis=Instance.new("Attachment",block(50,3,0,1,1,1))
+                f.Attachment1=axis
+                f.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+            end
+            axis.CFrame=CFrame.Angles(0,0,math.pi/2)
+            f.Force=Vector3.xAxis*root.AssemblyMass*100
+            walk()
+            steps(6)
+            assert((root.Position-v(1.6,8,0)).Magnitude<.001,tostring(root.Position))
+            axis.CFrame=CFrame.Angles(0,0,-math.pi/2)
+            steps(6)
+            assert((root.Position-v(3.2,7,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(16,-20,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
+fn centered_vertical_forces_preserve_walking_and_integrate_net_weight() {
+    for legacy in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,4,0)
+            local f
+            if {legacy} then
+                f=Instance.new("BodyForce",root)
+            else
+                f=Instance.new("VectorForce",root)
+                f.Attachment0=Instance.new("Attachment",root)
+                f.RelativeTo=Enum.ActuatorRelativeTo.World
+                f.ApplyAtCenterOfMass=true
+            end
+            local weight=Vector3.yAxis*root.AssemblyMass*100
+            f.Force=weight*.5
+            walk()
+            steps(6)
+            assert((root.Position-v(1.6,3.75,0)).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(16,-5,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            steps(8)
+            assert(math.abs(root.Position.Y-3)<.001,tostring(root.Position))
+            local extra=Instance.new("BodyForce",root)
+            extra.Force=weight
+            steps(6)
+            assert(math.abs(root.Position.Y-3.25)<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(16,5,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            extra:Destroy()
+            f:Destroy()
+            steps(12)
+            assert(math.abs(root.Position.Y-3)<.001,tostring(root.Position))
+        "#));
+    }
+}
+
+#[test]
+fn submerged_vertical_drives_spend_force_on_motion_not_weight() {
+    for legacy in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=240
+            workspace.Terrain:FillBlock(CFrame.new(0,12,0),v(64,16,64),Enum.Material.Water)
+            root.CFrame=CFrame.new(0,10,0)
+            local drive
+            if {legacy} then
+                drive=Instance.new("BodyVelocity",root)
+                drive.P=10000*root.AssemblyMass
+                drive.MaxForce=Vector3.yAxis*120*root.AssemblyMass
+                drive.Velocity=Vector3.yAxis*9
+            else
+                drive=Instance.new("LinearVelocity",root)
+                drive.Attachment0=Instance.new("Attachment",root)
+                drive.RelativeTo=Enum.ActuatorRelativeTo.World
+                drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                drive.LineDirection=Vector3.yAxis
+                drive.LineVelocity=9
+                drive.ForceLimitsEnabled=true
+                drive.MaxForce=120*root.AssemblyMass
+            end
+            walk()
+            steps(12)
+            local expected=v(2.8,10+9*(.2-.075/2),0)
+            assert((root.Position-expected).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(14,9,0)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            assert(h:GetState()==Enum.HumanoidStateType.Swimming)
+            workspace.Terrain:Clear()
+            steps(1)
+            assert(math.abs(root.AssemblyLinearVelocity.Y-7)<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
+fn line_drive_preserves_dry_walking_and_swimming_across_water_edges() {
+    run(r#"
+        workspace.Terrain:FillBlock(CFrame.new(12,4,0),v(16,8,64),Enum.Material.Water)
+        local d=Instance.new("LinearVelocity",root)
+        d.Attachment0=Instance.new("Attachment",root)
+        d.RelativeTo=Enum.ActuatorRelativeTo.World
+        d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+        d.LineDirection=Vector3.xAxis
+        d.LineVelocity=60
+        d.ForceLimitsEnabled=false
+        h:Move(Vector3.zAxis,false)
+        local function check(x,z,swimming)
+            assert(math.abs(root.Position.X-x)<.001,tostring(root.Position))
+            assert(math.abs(root.Position.Y-3)<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(60,0,z)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            assert((h:GetState()==Enum.HumanoidStateType.Swimming)==swimming,tostring(h:GetState()))
+        end
+        steps(2)
+        check(2,16,false)
+        steps(8)
+        check(10,14,true)
+        steps(14)
+        check(24,16,false)
+    "#);
+}
+
+#[test]
+fn legacy_body_velocity_keeps_walking_and_integrates_proportional_force() {
+    for low_gain in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,4,0)
+            local drive=Instance.new("BodyVelocity",root)
+            drive.Velocity=v(12,100,100)
+            drive.P=({low_gain} and 6 or 10000)*root.AssemblyMass
+            drive.MaxForce=v(120,0,0)*root.AssemblyMass
+            h:Move(Vector3.zAxis,false)
+            local x,speed=0,0
+            for i=1,12 do
+                local nextSpeed=if {low_gain} then speed+.1*(12-speed) else math.min(12,speed+2)
+                x+=(speed+nextSpeed)/120
+                speed=nextSpeed
+                steps(1)
+            end
+            assert((root.Position-v(x,3,3.2)).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(speed,0,16)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            drive:Destroy()
+            steps(1)
+            assert((root.AssemblyLinearVelocity-v(0,0,16)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
+fn multiple_character_drives_release_independent_axes_on_removal() {
+    for reverse in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,4,0)
+            local function line(axis,speed,cap)
+                local d=Instance.new("LinearVelocity",root)
+                d.Attachment0=Instance.new("Attachment",root)
+                d.RelativeTo=Enum.ActuatorRelativeTo.World
+                d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                d.LineDirection=axis
+                d.LineVelocity=speed
+                d.ForceLimitsEnabled=true
+                d.MaxForce=cap*root.AssemblyMass
+                return d
+            end
+            local x,z
+            if {reverse} then z=line(Vector3.zAxis,8,80) end
+            x=line(Vector3.xAxis,6,120)
+            if not z then z=line(Vector3.zAxis,8,80) end
+            h:Move(-Vector3.zAxis,false)
+            steps(12)
+            assert((root.Position-v(1.05,3,1.2)).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(6,0,8)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            z:Destroy()
+            steps(3)
+            assert((root.AssemblyLinearVelocity-v(6,0,-16)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            x:Destroy()
+            steps(3)
+            assert((root.AssemblyLinearVelocity-v(0,0,-16)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
+fn two_way_drive_shares_impulse_without_overriding_walking() {
+    for depth in [1, 2] {
+        for vector in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                h.AutoRotate=false
+                local support=block(40,20,0,2,2,{depth})
+                support.Anchored=false
+                local d=Instance.new("LinearVelocity",root)
+                d.Attachment0=Instance.new("Attachment",root)
+                d.Attachment1=Instance.new("Attachment",support)
+                d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                d.ReactionForceEnabled=true
+                d.ForceLimitsEnabled=true
+                d.MaxForce=120*root.AssemblyMass
+                if {vector} then
+                    d.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+                    d.VectorVelocity=v(9,0,12)
+                    h:Move(Vector3.zero,false)
+                else
+                    d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                    d.LineDirection=Vector3.xAxis
+                    d.LineVelocity=15
+                    h:Move(Vector3.zAxis,false)
+                end
+                local axis=if {vector} then v(.6,0,.8) else Vector3.xAxis
+                local free=if {vector} then Vector3.zero else Vector3.zAxis*16
+                local mass=root.AssemblyMass
+                local other=support.AssemblyMass
+                local speed=15*other/(mass+other)
+                steps(12)
+                local u=root.AssemblyLinearVelocity-free
+                local w=support.AssemblyLinearVelocity
+                assert((u-w-axis*15).Magnitude<.001,tostring(u-w))
+                assert((u*mass+w*other).Magnitude<.001,tostring(u*mass+w*other))
+                local goal=v(0,3,0)+axis*speed*(.2-speed/240)+free*.2
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+            "#));
+        }
+    }
+}
+
+#[test]
+fn reference_drive_tracks_support_velocity_and_attachment_rotation() {
+    for anchored in [true, false] {
+        run(&format!(r#"
+            workspace.Gravity=0
+            h.AutoRotate=false
+            local support=block(40,20,0,2,2,2)
+            support.Anchored={anchored}
+            local d=Instance.new("LinearVelocity",root)
+            d.Attachment0=Instance.new("Attachment",root)
+            d.Attachment1=Instance.new("Attachment",support)
+            d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+            d.ReactionForceEnabled={anchored}
+            d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            d.LineDirection=Vector3.xAxis
+            d.LineVelocity=7
+            d.ForceLimitsEnabled=true
+            d.MaxForce=120*root.AssemblyMass
+            for _,yaw in {{0,math.pi/2}} do
+                d.Attachment1.CFrame=CFrame.Angles(0,yaw,0)
+                local axis=d.Attachment1.WorldCFrame.RightVector
+                local free=v(-axis.Z,0,axis.X)
+                support.AssemblyLinearVelocity=axis*5+free*3
+                root.CFrame=CFrame.new(0,3,0)
+                root.AssemblyLinearVelocity=Vector3.zero
+                h:Move(free,false)
+                steps(12)
+                local goal=v(0,3,0)+axis*1.8+free*3.2
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-axis*12-free*16).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+                assert((support.AssemblyLinearVelocity-axis*5-free*3).Magnitude<.001)
+            end
+        "#));
+    }
+}
+
+#[test]
+fn attachment_drive_rotates_powered_and_free_axes_with_character() {
+    for vector in [false, true] {
+        run(&format!(r#"
+            h.AutoRotate=false
+            local a=Instance.new("Attachment",root)
+            a.CFrame=CFrame.Angles(0,-math.pi/2,0)
+            local d=Instance.new("LinearVelocity",root)
+            d.Attachment0=a
+            d.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+            d.ForceLimitsEnabled=true
+            if {vector} then
+                d.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+                d.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+                d.VectorVelocity=v(12,50,50)
+                d.MaxAxesForce=v(120,0,0)*root.AssemblyMass
+            else
+                d.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                d.LineDirection=Vector3.xAxis
+                d.LineVelocity=12
+                d.MaxForce=120*root.AssemblyMass
+            end
+            for _,yaw in {{0,math.pi/2,math.pi}} do
+                root.CFrame=CFrame.new(0,3,0)*CFrame.Angles(0,yaw,0)
+                root.AssemblyLinearVelocity=Vector3.zero
+                local axis=a.WorldCFrame.RightVector
+                local free=v(-axis.Z,0,axis.X)
+                h:Move(free,false)
+                steps(12)
+                local goal=v(0,3,0)+axis*1.8+free*3.2
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-axis*12-free*16).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            end
+        "#));
+    }
+}
+
+#[test]
+fn world_vector_drives_only_powered_axes_on_a_character() {
+    for (caps, position, velocity) in [
+        ("120,0,0", "1.05,3,3.2", "6,0,16"),
+        ("120,0,80", "1.05,3,1.2", "6,0,8"),
+        ("120,200,0", "1.05,5.5,3.2", "6,10,16"),
+        ("120,200,80", "1.05,5.5,1.2", "6,10,8"),
+    ] {
+        run(&format!(r#"
+            workspace.Gravity=100
+            root.CFrame=CFrame.new(0,4,0)
+            local drive=Instance.new("LinearVelocity",root)
+            drive.Attachment0=Instance.new("Attachment",root)
+            drive.RelativeTo=Enum.ActuatorRelativeTo.World
+            drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+            drive.VectorVelocity=v(6,10,8)
+            drive.ForceLimitsEnabled=true
+            drive.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+            drive.MaxAxesForce=v({caps})*root.AssemblyMass
+            h:Move(Vector3.zAxis,false)
+            steps(12)
+            assert((root.Position-v({position})).Magnitude<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v({velocity})).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
+fn world_vector_drive_spends_one_force_budget_against_gravity() {
+    run(r#"
+        workspace.Gravity=100
+        root.CFrame=CFrame.new(0,10,0)
+        local drive=Instance.new("LinearVelocity",root)
+        drive.Attachment0=Instance.new("Attachment",root)
+        drive.RelativeTo=Enum.ActuatorRelativeTo.World
+        drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Vector
+        drive.VectorVelocity=v(6,10,8)
+        drive.ForceLimitsEnabled=true
+        drive.ForceLimitMode=Enum.ForceLimitMode.Magnitude
+        drive.MaxForce=v(60,200,80).Magnitude*root.AssemblyMass
+        h:Move(Vector3.zAxis,false)
+        steps(12)
+        assert((root.Position-v(.9,11.5,1.2)).Magnitude<.001,tostring(root.Position))
+        assert((root.AssemblyLinearVelocity-drive.VectorVelocity).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+    "#);
+}
+
+#[test]
+fn world_plane_preserves_free_motion_and_respects_force_budgets() {
+    for vertical in [false, true] {
+        for separate in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity=if {vertical} then 0 else 100
+                root.CFrame=CFrame.new(0,4,0)
+                local drive=Instance.new("LinearVelocity",root)
+                drive.Attachment0=Instance.new("Attachment",root)
+                drive.RelativeTo=Enum.ActuatorRelativeTo.World
+                drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Plane
+                drive.PrimaryTangentAxis=Vector3.xAxis
+                drive.SecondaryTangentAxis=if {vertical} then Vector3.yAxis else Vector3.zAxis
+                drive.PlaneVelocity=Vector2.new(6,8)
+                drive.ForceLimitsEnabled=true
+                drive.MaxForce=100*root.AssemblyMass
+                if {separate} then
+                    drive.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+                    drive.MaxPlanarAxesForce=Vector2.new(120,80)*root.AssemblyMass
+                end
+                h:Move(Vector3.zAxis,false)
+                steps(12)
+                local x=if {separate} then 1.05 else .9
+                local goal=if {vertical} then v(x,5.2,3.2) else v(x,3,1.2)
+                local speed=if {vertical} then v(6,8,16) else v(6,0,8)
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-speed).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
+fn world_line_preserves_cross_axis_walking_and_floor_height() {
+    for limited in [false, true] {
+        for diagonal in [false, true] {
+            run(&format!(r#"
+                local axis=if {diagonal} then v(3,0,4).Unit else Vector3.xAxis
+                local across=v(-axis.Z,0,axis.X)
+                local drive=Instance.new("LinearVelocity",root)
+                drive.Attachment0=Instance.new("Attachment",root)
+                drive.RelativeTo=Enum.ActuatorRelativeTo.World
+                drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                drive.LineDirection=axis
+                drive.LineVelocity=12
+                drive.ForceLimitsEnabled={limited}
+                drive.MaxForce=120*root.AssemblyMass
+                h:Move(across,false)
+                steps(12)
+                local distance=if {limited} then 1.8 else 2.4
+                local goal=v(0,3,0)+axis*distance+across*3.2
+                assert((root.Position-goal).Magnitude<.001,tostring(root.Position))
+                assert((root.AssemblyLinearVelocity-axis*12-across*16).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
+fn vertical_drive_hovers_walks_and_lands_on_a_belt() {
+    for limited in [false, true] {
+        run(&format!(r#"
+            workspace.Gravity=120
+            local belt=block(0,9.5,0,80,1,80)
+            belt.AssemblyLinearVelocity=v(0,0,6)
+            root.CFrame=CFrame.new(0,15,0)
+            local drive=Instance.new("LinearVelocity",root)
+            drive.Attachment0=Instance.new("Attachment",root)
+            drive.RelativeTo=Enum.ActuatorRelativeTo.World
+            drive.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            drive.LineDirection=-Vector3.yAxis
+            drive.LineVelocity=0
+            drive.ForceLimitsEnabled={limited}
+            drive.MaxForce=2400*root.AssemblyMass
+            walk()
+            steps(6)
+            assert((root.Position-v(1.6,15,0)).Magnitude<.001,tostring(root.Position))
+            drive.LineVelocity=30
+            steps(12)
+            assert(belt.AssemblyLinearVelocity.Z==6,tostring(belt.AssemblyLinearVelocity))
+            assert(math.abs(root.Position.Y-13)<.001,tostring(root.Position))
+            assert((root.AssemblyLinearVelocity-v(16,0,6)).Magnitude<.001,tostring(root.AssemblyLinearVelocity))
+            assert(h:GetState()==Enum.HumanoidStateType.Running,tostring(h:GetState()))
+            drive.LineVelocity=-30
+            steps(2)
+            assert(root.Position.Y>13.5,tostring(root.Position))
+        "#));
+    }
+}
+
+#[test]
+fn vertical_lift_coasts_after_reaching_speed_in_either_direction() {
+    for initial in [0, 60] {
+        for n in [1, 2, 5] {
+            run(&format!(r#"
+                workspace.Gravity=600
+                root.CFrame=CFrame.new(0,20,0)
+                root.AssemblyLinearVelocity=v(0,{initial},0)
+                local lift=Instance.new("LinearVelocity",root)
+                lift.Attachment0=Instance.new("Attachment",root)
+                lift.RelativeTo=Enum.ActuatorRelativeTo.World
+                lift.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                lift.LineDirection=Vector3.yAxis
+                lift.LineVelocity=30
+                lift.ForceLimitsEnabled=true
+                lift.MaxForce=({initial}==0 and 4200 or 3000)*root.AssemblyMass
+                h:Move(Vector3.zero,false)
+                for i=1,{n} do workspace:StepPhysics(1/(60*{n})) end
+                local expected=20+({initial}+30)/240+30/120
+                assert(math.abs(root.Position.Y-expected)<.0001,tostring(root.Position))
+                assert(math.abs(root.AssemblyLinearVelocity.Y-30)<.001,tostring(root.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
+fn moving_ceiling_measures_lift_speed_at_impact() {
+    // Both trajectories reach the roof at 1/120 s. The roof is
+    // free to fall, but only the character experiences the drive.
+    for (initial, target, rise, speed) in [(0, 200, 0.125, 30), (90, 30, 0.625, 60)] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local roof=block(0,22.1+{rise},0,10,.2,10)
+            roof.Anchored=false
+            roof.AssemblyLinearVelocity=v(3,0,0)
+            root.CFrame=CFrame.new(0,20,0)
+            root.AssemblyLinearVelocity=v(0,{initial},0)
+            local lift=Instance.new("LinearVelocity",root)
+            lift.Attachment0=Instance.new("Attachment",root)
+            lift.RelativeTo=Enum.ActuatorRelativeTo.World
+            lift.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            lift.LineDirection=Vector3.yAxis
+            lift.LineVelocity={target}
+            lift.ForceLimitsEnabled=true
+            lift.MaxForce=3600*root.AssemblyMass
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==roof then impact=impact or p end end
+            end)
+            steps(1)
+        "#),&format!(r#"
+            assert(impact,"missing lift impact")
+            assert(math.abs(impact.Time-1/120)<.00001,tostring(impact.Time))
+            assert(math.abs(impact.Point.Y-(22+{rise}))<.001,tostring(impact.Point))
+            assert(math.abs(impact.RelativeVelocity.Y+{speed})<.01,tostring(impact.RelativeVelocity))
+        "#));
+    }
+}
+
+#[test]
+fn moving_ceiling_reports_contact_before_the_jump_slows() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local roof=block(0,23.1,0,10,.2,10)
+        roof.Anchored=false
+        local drive=Instance.new("BodyVelocity",roof)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(0,10,0)
+        roof.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,120,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==roof then impact=impact or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(impact,"missing rising roof report")
+        local t=1/90
+        assert(math.abs(impact.Time-t)<.00001,tostring(impact.Time))
+        assert(math.abs(impact.Point.Y-(23+10*t))<.001,tostring(impact.Point))
+        assert(math.abs(impact.RelativeVelocity.Y+70)<.01,tostring(impact.RelativeVelocity))
+    "#);
+}
+
+#[test]
+fn moving_ceiling_catches_a_jump_between_clear_endpoints() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local roof=block(0,22.2,0,10,.2,10)
+        roof.Anchored=false
+        local drive=Instance.new("BodyVelocity",roof)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(6,0,0)
+        roof.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,30,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==roof then impact=impact or p end end
+        end)
+        steps(1)
+        after=root.AssemblyLinearVelocity.Y
+    "#,r#"
+        assert(impact,"missing roof report")
+        local speed=math.sqrt(30^2-2*3600*.1)
+        assert(math.abs(impact.Time-(30-speed)/3600)<.00001,tostring(impact.Time))
+        assert(math.abs(impact.Point.Y-22.1)<.001,tostring(impact.Point))
+        assert(math.abs(impact.RelativeVelocity.Y+speed)<.01,tostring(impact.RelativeVelocity))
+        assert(impact.Normal.Y<-.99 and after < -30,tostring(after))
+    "#);
+}
+
+#[test]
 fn fixed_ceiling_report_uses_sphere_impact_point_time_and_jump_velocity() {
     run_after(r#"
         workspace.Gravity=0
@@ -2217,6 +3477,159 @@ fn fixed_ceiling_report_uses_sphere_impact_point_time_and_jump_velocity() {
 }
 
 #[test]
+fn moving_bank_lands_on_the_highest_supported_corner() {
+    for angle in [20, -20] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local bank=block(.9,20,0,.3,.2,8)
+            bank.CFrame=bank.CFrame*CFrame.Angles(math.rad({angle}),0,0)
+            bank.Anchored=false
+            bank.AssemblyLinearVelocity=v(0,12,0)
+            local n=bank.CFrame.UpVector
+            local z=math.sign(n.Z)*-.45
+            local y=20+(.1-z*n.Z)/n.Y
+            expectedTime=(22-y)/282
+            expectedPoint=v(.9,y+12*expectedTime,z)
+            root.CFrame=CFrame.new(0,25,0)
+            root.AssemblyLinearVelocity=v(0,-270,0)
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==bank then first=first or p end end
+            end)
+            steps(1)
+            clearance=root.Position.Y-bank.Position.Y-(y-20)
+        "#),r#"
+            assert(first,"missed moving edge")
+            assert((first.Point-expectedPoint).Magnitude<.001,tostring(first.Point).." vs "..tostring(expectedPoint))
+            assert(math.abs(first.Time-expectedTime)<.00001,tostring(first.Time))
+            assert(math.abs(clearance-3)<.001,tostring(clearance))
+        "#);
+    }
+}
+
+#[test]
+fn landing_summary_follows_a_tilted_moving_deck_surface() {
+    for speed in [3, -180, 180] {
+        run_after(&format!(r#"
+        workspace.Gravity=0
+        speed={speed}
+        local deck=block(0,20,0,20,.2,10)
+        deck.CFrame=deck.CFrame*CFrame.Angles(0,0,math.rad(20))
+        normal=deck.CFrame.UpVector
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(speed,30,0)
+        root.CFrame=CFrame.new(0,25,0)
+        root.AssemblyLinearVelocity=v(0,-270,0)
+        h:Move(Vector3.zero,false)
+        deck:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then landing=landing or p end end
+        end)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==deck then reaction=reaction or p end end
+        end)
+        steps(1)
+    "#),r#"
+        assert(landing and reaction,"missing landing")
+        assert((landing.Normal+normal).Magnitude<.001,tostring(landing.Normal))
+        local center=Vector3.new(0,20,0)+Vector3.new(speed,30,0)*landing.Time
+        assert(math.abs((landing.Point-center):Dot(normal)-.1)<.001,tostring(landing.Point))
+        assert(math.abs(landing.Point.Y-(22-270*landing.Time))<.001,tostring(landing.Time))
+        assert(math.abs(landing.Point.X)<.0001,tostring(landing.Point))
+        assert((landing.RelativeVelocity-Vector3.new(-speed,-300,0)).Magnitude<.001,tostring(landing.RelativeVelocity))
+        assert(landing.Normal==-reaction.Normal and landing.Point==reaction.Point)
+        assert(landing.RelativeVelocity==-reaction.RelativeVelocity)
+        "#);
+    }
+}
+
+#[test]
+fn landing_summary_catches_a_deck_after_relative_motion_reverses() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local deck=block(0,20,0,20,.2,10)
+        deck.Anchored=false
+        local drive=Instance.new("BodyVelocity",deck)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(6,-10,0)
+        deck.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,23.3,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==deck then landing=landing or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(landing,"missing landing")
+        local t=(10+math.sqrt(100+7200*.2))/3600
+        assert(math.abs(landing.Time-t)<.000001,tostring(landing.Time))
+        assert(math.abs(landing.RelativeVelocity.Y-(3600*t-10))<.001,tostring(landing.RelativeVelocity))
+        assert(math.abs(landing.Point.Y-20.1+10*t)<.001,tostring(landing.Point))
+    "#);
+}
+
+#[test]
+fn landing_summary_preserves_relative_speed_under_shared_gravity() {
+    // A third body forces height sorting. The faster fall puts the
+    // rider's root below the deck at frame end, reversing pair order.
+    for speed in [180, 360] {
+        run_after(&format!(r#"
+        workspace.Gravity=3600
+        block(50,10,0,2,2,2).Anchored=false
+        local deck=block(0,20,0,20,.2,10)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(0,-30,0)
+        root.CFrame=CFrame.new(0,25,0)
+        closing={speed}
+        root.AssemblyLinearVelocity=v(0,-30-closing,0)
+        h:Move(Vector3.zero,false)
+        deck:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then landing=landing or p end end
+        end)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==deck then reaction=reaction or p end end
+        end)
+        steps(1)
+    "#),r#"
+        assert(landing and reaction,"missing landing")
+        local t=1.9/closing
+        assert(math.abs(landing.RelativeVelocity.Y+closing)<.001,tostring(landing.RelativeVelocity))
+        assert(math.abs(landing.Time-t)<.000001,tostring(landing.Time))
+        assert(math.abs(landing.Point.Y-(20.1-30*t-1800*t*t))<.001,tostring(landing.Point))
+        assert(landing.Point==reaction.Point and landing.Time==reaction.Time)
+        assert(landing.RelativeVelocity==-reaction.RelativeVelocity)
+    "#);
+    }
+}
+
+#[test]
+fn landing_summary_samples_accelerating_rider_at_touchdown() {
+    run_after(r#"
+        workspace.Gravity=360
+        local deck=block(0,20,0,20,.2,10)
+        deck.Anchored=false
+        local drive=Instance.new("BodyVelocity",deck)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(0,30,0)
+        deck.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,25,0)
+        root.AssemblyLinearVelocity=v(0,-270,0)
+        h:Move(Vector3.zero,false)
+        deck:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==root then landing=landing or p end end
+        end)
+        steps(1)
+    "#,r#"
+        assert(landing,"missing landing")
+        local t=3.8/(300+math.sqrt(300^2+720*1.9))
+        assert(math.abs(landing.RelativeVelocity.Y+300+360*t)<.001,tostring(landing.RelativeVelocity))
+        assert(math.abs(landing.Time-t)<.000001,tostring(landing.Time))
+        assert(math.abs(landing.Point.Y-20.1-30*t)<.001,tostring(landing.Point))
+    "#);
+}
+
+#[test]
 fn landing_summary_uses_the_moving_deck_at_contact_not_frame_end() {
     run_after(r#"
         workspace.Gravity=0
@@ -2236,6 +3649,61 @@ fn landing_summary_uses_the_moving_deck_at_contact_not_frame_end() {
         assert(math.abs(landing.Time-t)<.00001,tostring(landing.Time))
         assert(math.abs(landing.Point.Y-20.1-30*t)<.001,tostring(landing.Point))
         assert(landing.Normal.Y<-.99 and landing.RelativeVelocity.Y==-300)
+    "#);
+}
+
+#[test]
+fn driven_side_panel_meets_the_capsule_at_the_jump_apex() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local panel=block(-4,21.35,0,.1,.1,8)
+        panel.Anchored=false
+        local drive=Instance.new("BodyVelocity",panel)
+        drive.MaxForce=v(1e9,1e9,1e9)
+        drive.P=1e9
+        drive.Velocity=v(384,0,0)
+        panel.AssemblyLinearVelocity=drive.Velocity
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,30,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==panel then impact=impact or p end end
+        end)
+        steps(1)
+        spin=panel.AssemblyAngularVelocity
+    "#,r#"
+        assert(impact,"missing panel at apex")
+        assert(math.abs(impact.Time-1/120)<.000001,tostring(impact.Time))
+        assert(impact.Normal.X>.99,tostring(impact.Normal))
+        assert((impact.Point-Vector3.new(-.75,21.35,0)).Magnitude<.001,tostring(impact.Point))
+        assert((impact.RelativeVelocity-Vector3.new(384,0,0)).Magnitude<.001,tostring(impact.RelativeVelocity))
+        assert(spin.Magnitude<.001,tostring(spin))
+    "#);
+}
+
+#[test]
+fn falling_side_panel_keeps_the_contact_centered_during_free_fall() {
+    run_after(r#"
+        workspace.Gravity=3600
+        local panel=block(-4,20,0,.1,5,8)
+        panel.Anchored=false
+        panel.AssemblyLinearVelocity=v(480,-30,0)
+        root.CFrame=CFrame.new(0,20,0)
+        root.AssemblyLinearVelocity=v(0,-30,0)
+        h:Move(Vector3.zero,false)
+        root:BindToCollisionSummaries(function(rows)
+            for _,p in rows do if p.Part1==panel then impact=impact or p end end
+        end)
+        steps(1)
+        spin=panel.AssemblyAngularVelocity
+    "#,r#"
+        assert(impact,"missing falling side panel")
+        local t=3.2/480
+        assert(math.abs(impact.Time-t)<.000001,tostring(impact.Time))
+        assert(impact.Normal.X>.99 and math.abs(impact.Point.X+.75)<.001)
+        assert(math.abs(impact.Point.Y-(20-30*t-1800*t*t))<.001,tostring(impact.Point))
+        assert((impact.RelativeVelocity-Vector3.new(480,0,0)).Magnitude<.001,tostring(impact.RelativeVelocity))
+        assert(spin.Magnitude<.001,tostring(spin))
     "#);
 }
 
@@ -3344,6 +4812,142 @@ fn fast_belt_stops_at_a_thin_wall_without_reporting_idle() {
 }
 
 #[test]
+fn rotating_ledge_uses_the_supporting_corner_for_relative_speed_and_jump() {
+    for anchored in [true, false] {
+        run(&format!(r#"
+            local deck=block(.9,19,.45,.4,2,.4)
+            deck.Anchored={anchored}
+            deck.AssemblyLinearVelocity=v(4,0,0)
+            deck.AssemblyAngularVelocity=v(0,3,0)
+            root.CFrame=CFrame.new(0,23,0)
+            local point=v(.9,20,.45)
+            local expected=deck:GetVelocityAtPosition(point)
+            local relative=h:GetRelativeVelocityAtFloor()
+            assert((relative+expected).Magnitude<.001,"relative "..tostring(relative))
+            h.Jump=true
+            steps(1)
+            local launch=root.AssemblyLinearVelocity
+            assert(launch.Y>30 and ((launch-expected)*v(1,0,1)).Magnitude<.05,
+                "launch "..tostring(launch).." expected "..tostring(expected))
+        "#));
+    }
+}
+
+#[test]
+fn jump_samples_a_new_loose_platform_before_the_first_pair_solve() {
+    run(r#"
+        local deck=block(0,1,0,28,2,12)
+        deck.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(6,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h.Jump=true
+        steps(1)
+        local velocity=root.AssemblyLinearVelocity
+        assert(velocity.Y>30 and math.abs(velocity.X-6)<.05,tostring(velocity))
+        assert(h.FloorMaterial==Enum.Material.Air)
+    "#);
+}
+
+#[test]
+fn jump_transfers_to_a_replacement_deck_only_with_contact() {
+    for mode in ["solid", "gap", "filtered", "sensor"] {
+        run(&format!(r#"
+            local deck=block(0,1,0,20,2,12)
+            deck.Anchored=false
+            root.CFrame=CFrame.new(0,5,0)
+            steps(4)
+            assert(h.FloorMaterial~=Enum.Material.Air)
+            deck:Destroy()
+            local next=block(0,1,0,20,2,12)
+            next.Anchored=false
+            next.AssemblyLinearVelocity=v(-7,0,0)
+            local mode="{mode}"
+            if mode=="filtered" then
+                local skip=Instance.new("NoCollisionConstraint",workspace)
+                skip.Part0,skip.Part1=root,next
+            elseif mode=="sensor" then
+                next.CanCollide=false
+            elseif mode=="gap" then
+                root.CFrame=CFrame.new(0,6,0)
+            end
+            h.Jump=true
+            steps(1)
+            local velocity=root.AssemblyLinearVelocity
+            if mode=="solid" then
+                assert(velocity.Y>30 and math.abs(velocity.X+7)<.05,tostring(velocity))
+            else
+                assert(velocity.Y<1,mode.." "..tostring(velocity))
+            end
+        "#));
+    }
+}
+
+#[test]
+fn wall_on_first_unsupported_step_stops_conveyor_momentum() {
+    run(r#"
+        local belt=block(-4.95,1,0,10,2,80)
+        belt.AssemblyLinearVelocity=v(12,0,7)
+        -- The rear foot is clear of the belt at X=1. The capsule meets
+        -- the wall at X=1.1 on the first step without floor support.
+        local wall=block(2.1,8,0,.5,16,40)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        steps(5)
+        assert(math.abs(root.Position.X-1)<.001,tostring(root.Position))
+        steps(1)
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        assert(math.abs(root.AssemblyLinearVelocity.X)<.001,tostring(root.AssemblyLinearVelocity))
+        wall:Destroy()
+        steps(1)
+        local speed=root.AssemblyLinearVelocity
+        assert(math.abs(speed.X)<.001 and math.abs(speed.Z-7)<.001,tostring(speed))
+    "#);
+}
+
+#[test]
+fn airborne_wall_hit_keeps_only_tangential_conveyor_momentum() {
+    run(r#"
+        local belt=block(0,1,0,80,2,80)
+        belt.AssemblyLinearVelocity=v(12,0,7)
+        local wall=block(1.25,8,0,.5,16,40)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        h.Jump=true
+        steps(2)
+        assert(math.abs(root.AssemblyLinearVelocity.X)<.001,tostring(root.AssemblyLinearVelocity))
+        wall:Destroy()
+        steps(1)
+        local speed=root.AssemblyLinearVelocity
+        assert(math.abs(speed.X)<.001 and math.abs(speed.Z-7)<.001,tostring(speed))
+    "#);
+}
+
+#[test]
+fn local_jump_switches_conveyors_at_the_ballistic_contact_time() {
+    run(r#"
+        workspace.Gravity=200
+        local belt=block(0,1,0,80,2,80)
+        belt.AssemblyLinearVelocity=v(12,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        h.UseJumpPower=true
+        h.JumpPower=10.5
+        h.Jump=true
+        steps(1)
+        belt.AssemblyLinearVelocity=v(-4,0,0)
+        steps(5)
+        assert(math.abs(root.Position.X-1.2)<.0001,tostring(root.Position))
+        steps(1)
+        local flight=2*10.5/200
+        local expected=12*flight-4*(7/60-flight)
+        assert(math.abs(root.Position.X-expected)<.0001,tostring(root.Position).." expected "..expected)
+        assert(math.abs(root.AssemblyLinearVelocity.X+4)<.001,tostring(root.AssemblyLinearVelocity))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.001)
+    "#);
+}
+
+#[test]
 fn immediate_jump_inherits_the_actual_support() {
     run(r#"
         local belt=block(0,1,0,120,2,12)
@@ -3383,6 +4987,83 @@ fn moving_a_rider_clear_of_a_belt_discards_old_support_without_a_world_change() 
         steps(1)
         assert(h.FloorMaterial==Enum.Material.Grass)
         assert(math.abs(root.Position.X-(30-7/60))<.001,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn sleeping_rider_loses_floor_when_its_folder_enters_a_world_model() {
+    run(r#"
+        local room=Instance.new("WorldModel",workspace)
+        local folder=Instance.new("Folder",workspace)
+        local deck=block(0,19.5,0,40,1,12)
+        deck.Parent=folder
+        deck.Material=Enum.Material.Slate
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        steps(90)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        folder.Parent=room
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        folder.Parent=rig
+        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Slate)
+    "#);
+}
+
+#[test]
+fn sampled_floor_follows_support_folder_out_of_workspace_between_steps() {
+    run(r#"
+        local folder=Instance.new("Folder",workspace)
+        local belt=block(0,19.5,0,40,1,12)
+        belt.Parent=folder
+        belt.Material=Enum.Material.Slate
+        belt.AssemblyLinearVelocity=v(9,0,0)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        steps(3)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        folder.Parent=nil
+        assert(h.FloorMaterial==Enum.Material.Air,"stale floor: "..tostring(h.FloorMaterial))
+        local rel=h:GetRelativeVelocityAtFloor()
+        assert((rel-root.AssemblyLinearVelocity).Magnitude<.001,tostring(rel))
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.001)
+        folder.Parent=rig
+        assert(h.FloorMaterial==Enum.Material.Air,"character floor: "..tostring(h.FloorMaterial))
+        assert((h:GetRelativeVelocityAtFloor()-root.AssemblyLinearVelocity).Magnitude<.001)
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Slate)
+    "#);
+}
+
+#[test]
+fn sampled_floor_tracks_welded_collision_exclusions_between_steps() {
+    run(r#"
+        local belt=block(0,19.5,0,40,1,12)
+        belt.Material=Enum.Material.Slate
+        belt.AssemblyLinearVelocity=v(9,0,0)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        local extra=block(0,25,0,1,1,1)
+        extra.Anchored=false
+        extra.CanCollide=false
+        local link=Instance.new("WeldConstraint",workspace)
+        link.Enabled=false
+        link.Part0,link.Part1=root,extra
+        local rule=Instance.new("NoCollisionConstraint",workspace)
+        rule.Part0,rule.Part1=extra,belt
+        steps(3)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        link.Enabled=true
+        assert(h.FloorMaterial==Enum.Material.Air,"stale floor: "..tostring(h.FloorMaterial))
+        local rel=h:GetRelativeVelocityAtFloor()
+        assert((rel-root.AssemblyLinearVelocity).Magnitude<.001,tostring(rel))
+        link.Enabled=false
+        assert(h.FloorMaterial==Enum.Material.Slate)
     "#);
 }
 

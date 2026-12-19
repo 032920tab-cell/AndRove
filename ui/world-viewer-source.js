@@ -1,6 +1,7 @@
 import * as T from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
-import {createWorldRenderer} from './world-renderer-factory.js';
+import {createWorldRenderer,shadowCounter} from './world-renderer-factory.js';
+import {gpuTimer} from './world-gpu-timer.js';
 import {WorldAssets} from './world-assets.js';
 import {EditableAssets} from './world-editable.js';
 import {WorldEffects} from './world-effects.js';
@@ -17,6 +18,8 @@ const OWN_POSE_BLEND_MS=100;
 
 export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPresent=null,loadAsset=null,immutableFrames=false}={}) {
     let renderer=createWorldRenderer({forceSoftware});
+    let timer=gpuTimer(renderer);
+    let shadows=shadowCounter(renderer);
     const stage=document.createElement('div');stage.className='world-stage';stage.style.cssText='position:absolute;inset:0;z-index:0';container.prepend(stage);
     const scene=new T.Scene(),camera=new T.PerspectiveCamera(70,1,.1,10000);camera.position.set(12,10,18);
     const controls=new OrbitControls(camera,stage);controls.enableDamping=true;controls.dampingFactor=.12;controls.maxDistance=3000;controls.minDistance=.5;
@@ -39,7 +42,18 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPr
     const editable=new EditableAssets(changed);
     const effects=new WorldEffects(scene);
     const lamps=new LocalLights(scene);
-    const stats=()=>({...assets.stats,meshBounds,skinnedMeshes,render:renderStats});
+    const renderMetrics=(extended=false)=>{
+        const gpuFrameMs=timer?.read();
+        if(!renderStats)return null;
+        const render={...renderStats};
+        if(gpuFrameMs!==undefined)render.gpuFrameMs=gpuFrameMs;
+        if(!extended){
+            delete render.shadowDrawCalls;
+            delete render.shadowTriangles;
+        }
+        return render;
+    };
+    const stats=()=>({...assets.stats,meshBounds,skinnedMeshes,render:renderMetrics()});
     function setupRenderer(){
         renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.outputColorSpace=T.SRGBColorSpace;
         if(renderer.roveBackend==='webgl'){renderer.shadowMap.enabled=shadowEnabled;renderer.shadowMap.type=T.PCFShadowMap;renderer.toneMapping=T.ACESFilmicToneMapping;renderer.toneMappingExposure=1;pmrem=new T.PMREMGenerator(renderer);}
@@ -204,6 +218,8 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPr
     function release(value){try{value.setAnimationLoop(null);value.dispose();if(!value.getContext?.().isContextLost?.())value.forceContextLoss?.();}catch{}}
     function useSoftware(){
         if(destroyed||renderer.roveBackend==='software')return;const previous=renderer;renderer=createWorldRenderer({forceSoftware:true});
+        timer?.dispose();timer=null;renderStats=null;
+        shadows?.dispose();shadows=null;
         environment?.dispose();environment=null;pmrem?.dispose();pmrem=null;scene.environment=null;skyLevel=-1;lightingKey='';lighting(lastFrame?.lighting);frames=0;fps=0;last=performance.now();setupRenderer();resize();release(previous);request();
     }
     function draw(time){
@@ -223,8 +239,15 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPr
         sun.target.position.copy(center);
         sun.position.copy(center).addScaledVector(scene.userData.sunDirection,140);
         effects.update(camera);
+        timer?.begin(now);
         const renderStarted=performance.now();
-        try{renderer.render(scene,camera);const info=renderer.info?.render;renderStats={backend:renderer.roveBackend,cpuFrameMs:performance.now()-renderStarted,...(info?{drawCalls:info.calls,triangles:info.triangles}:{})};}catch(error){if(renderer.roveBackend==='webgl')return useSoftware();throw error;}
+        try{
+            renderer.render(scene,camera);
+            const info=renderer.info?.render, cpuFrameMs=performance.now()-renderStarted;
+            renderStats={backend:renderer.roveBackend,...(cpuFrameMs>=0&&cpuFrameMs<=1000?{cpuFrameMs}:{}),
+                ...(shadows?shadows.counts():info?{drawCalls:info.calls,triangles:info.triangles}:{})};
+        }catch(error){if(renderer.roveBackend==='webgl')return useSoftware();throw error;}
+        finally{timer?.end();}
         onPresent?.(renderer.domElement);
         frames++;if(now-last>1000){fps=Math.round(frames*1000/(now-last));frames=0;last=now;}
     }
@@ -232,10 +255,13 @@ export function mount(container,{forceSoftware=false,onBackendChange=()=>{},onPr
     controls.addEventListener('change',request);
     document.addEventListener('visibilitychange',request);
     return {frame,async capture(guiRoot,fontCss=''){if(pending!==null)cancelAnimationFrame(pending);pending=null;previous=-Infinity;draw(performance.now());const url=await compositeScreenCapture({worldCanvas:renderer.domElement,guiRoot,fontCss}),prefix='data:image/png;base64,';if(!url.startsWith(prefix)||url.length===prefix.length)throw new Error('The renderer did not produce a PNG');return url.slice(prefix.length);},setMode(value){mode=value;controls.enabled=mode!=='script';lastFocus=null;ready=false;changed();},direction(x,z){const forward=new T.Vector3();camera.getWorldDirection(forward);forward.y=0;forward.normalize();const right=new T.Vector3().crossVectors(forward,camera.up).normalize(),v=right.multiplyScalar(x).addScaledVector(forward,-z);if(v.length()>1)v.normalize();return [v.x,0,v.z];},
+        renderMetrics,
         get fps(){return fps;},get backend(){return renderer.roveBackend;},get reducedDetail(){return renderer.truncated===true;},get stats(){return stats();},
         dispose(){
             if(destroyed)return;
             destroyed=true;
+            timer?.dispose();timer=null;
+            shadows?.dispose();shadows=null;
             if(pending!==null)cancelAnimationFrame(pending);
             controls.removeEventListener('change',request);
             document.removeEventListener('visibilitychange',request);

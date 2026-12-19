@@ -253,10 +253,7 @@ impl Inputs {
             .nodes
             .live_parent(id)
             .ok_or_else(|| err("Missing Decal"))?;
-        let game = ctx
-            .borrow()
-            .nodes
-            .first_live_id_of_class("DataModel")
+        let game = world::preferred_game(&ctx.borrow())
             .ok_or_else(|| err("Missing DataModel"))?;
         if !world::is_a(ctx, &decal, "Decal") || !world::is_inside(ctx, id, &game) {
             return Err(err("Expected Decal in DataModel"));

@@ -22,8 +22,14 @@ struct State {
     place_settings: BTreeMap<String, bool>,
     hit_touch_mode: Option<i32>,
     plugin_settings: BTreeMap<String, Json>,
-    navigation_configs: BTreeSet<String>,
+    navigation_configs: BTreeMap<String, BTreeSet<String>>,
     followers: BTreeMap<String, Follower>,
+    follower_gc: Option<mlua::Table>,
+    navigation_monitor: Option<Box<pathfinding::NavigationMonitor>>,
+    // Only IDs, so resetting or destroying the last owner frees the route.
+    recent_followers: std::collections::VecDeque<String>,
+    #[cfg(test)]
+    route_builds: usize,
     tests: BTreeMap<String, Json>,
     suites: BTreeMap<String, TestSuiteState>,
     test_cases: BTreeMap<String, TestCaseState>,
@@ -61,29 +67,92 @@ struct ScreenshotRequest {
 
 #[derive(Clone)]
 struct Follower {
+    factory_created: bool,
     agent: AgentParameters,
-    allowed: BTreeSet<String>,
-    costs: BTreeMap<String, f64>,
     destination: Option<[f64; 3]>,
     arrival_radius: f64,
+    root_height: f64,
     position: Option<[f64; 3]>,
-    waypoints: Vec<NavigationWaypoint>,
+    checked: Option<u64>,
+    search_origin: [f64; 3],
+    #[cfg(test)]
+    searches: usize,
+    waypoints: Rc<Vec<NavigationWaypoint>>,
     index: usize,
-    auto_generate: bool,
+    link_start: Option<usize>,
 }
 
 impl Default for Follower {
     fn default() -> Self {
         Self {
             agent: AgentParameters::default(),
-            allowed: BTreeSet::new(),
-            costs: BTreeMap::new(),
+            factory_created: false,
             destination: None,
             arrival_radius: 0.0,
+            root_height: 0.,
             position: None,
-            waypoints: Vec::new(),
+            checked: None,
+            search_origin: [0.; 3],
+            #[cfg(test)]
+            searches: 0,
+            waypoints: Rc::default(),
             index: 0,
-            auto_generate: true,
+            link_start: None,
+        }
+    }
+}
+
+impl Follower {
+    fn feet(&self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        [x, y - self.root_height, z]
+    }
+
+    fn at_destination(&self, position: [f64; 3]) -> bool {
+        self.destination.is_some_and(|goal| {
+            distance(position, goal) <= self.arrival_radius
+                || distance(self.feet(position), goal) <= self.arrival_radius
+        })
+    }
+
+    fn advance_walk(&mut self, previous: Option<[f64; 3]>, position: [f64; 3]) {
+        if self.link_start.is_some() { return; }
+        if self.at_destination(position) {
+            self.index = self.waypoints.len();
+            return;
+        }
+        // A single update can cross several points. Consume only the ordered
+        // prefix on the swept segment; never skip a turn or an outgoing action.
+        let from = self.feet(previous.unwrap_or(position));
+        let position = self.feet(position);
+        let delta: [f64; 3] = std::array::from_fn(|i| position[i] - from[i]);
+        let length2 = delta.iter().map(|v| v * v).sum::<f64>();
+        let mut last = 0.;
+        while let Some(point) = self.waypoints.get(self.index) {
+            if point.action != "Walk" { break; }
+            let t = if length2 > 0. {
+                let dot = (0..3).map(|i| (point.position[i] - from[i]) * delta[i]).sum::<f64>();
+                (dot / length2).clamp(0., 1.)
+            } else { 1. };
+            if t < last { break; }
+            let closest = std::array::from_fn(|i| from[i] + t * delta[i]);
+            // The end of a snapped path can differ from the requested goal.
+            // Intermediate points tolerate a small amount of steering error.
+            let tolerance = if self.index + 1 == self.waypoints.len() { 1e-5 } else { 0.25 };
+            if distance(point.position, closest) > tolerance { break; }
+            self.index += 1;
+            last = t;
+        }
+    }
+
+    fn route_status(&self) -> i32 {
+        if self.link_start.is_some() {
+            3
+        } else if self.index >= self.waypoints.len()
+            || self.position.is_some_and(|p| self.at_destination(p))
+        {
+            4
+        } else {
+            2
         }
     }
 }
@@ -339,16 +408,35 @@ const FACS_FIELDS: &[&str] = &[
     "UpperLipSuck",
 ];
 
+fn facial_weights(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; FACS_FIELDS.len()]> {
+    if !world::is_a(ctx, id, "FaceControls") {
+        return Err(mlua::Error::RuntimeError("Expected a FaceControls instance".into()));
+    }
+    let mut weights = [0.; FACS_FIELDS.len()];
+    for (&field, weight) in FACS_FIELDS.iter().zip(&mut weights) {
+        *weight = world::face_number(ctx, id, field)?
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| mlua::Error::RuntimeError(format!("Invalid facial weight: {field}")))?;
+    }
+    Ok(weights)
+}
+
 fn get_static_facial_pose(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    expect_class(ctx, id, "FaceControls", "GetStaticFacialPose")?;
-    Ok(MultiValue::from_vec(vec![world::clone_instance(
-        lua, ctx, id,
-    )?]))
+    // A pose is a value snapshot, not a clone of the head's descendants.
+    // Share constructor defaults for all the neutral weights.
+    let fields = FACS_FIELDS.iter().zip(facial_weights(ctx, id)?)
+        .filter(|(_, value)| *value != 0.)
+        .map(|(&field, value)| (field.to_owned(), json!(value)))
+        .collect();
+    let pose = world::create_initialized_instance(
+        lua, ctx, "FaceControls", None, Some(("FaceControls", fields)), None,
+    )?;
+    Ok(MultiValue::from_vec(vec![pose]))
 }
 
 fn set_static_facial_pose(
@@ -357,14 +445,16 @@ fn set_static_facial_pose(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    expect_class(ctx, id, "FaceControls", "SetStaticFacialPose")?;
-    let pose = args.front().and_then(world::instance_id).ok_or_else(|| {
+    let pose = args.front().filter(|value| world::instance_belongs_to(value, ctx))
+        .and_then(world::instance_id).ok_or_else(|| {
         mlua::Error::RuntimeError("SetStaticFacialPose expects a FaceControls instance".into())
     })?;
-    expect_class(ctx, &pose, "FaceControls", "SetStaticFacialPose")?;
-    for field in FACS_FIELDS {
-        let value = world::stored_property(ctx, &pose, field).unwrap_or(json!(0.0));
-        world::set_property(lua, ctx, id, field, value)?;
+    let weights = facial_weights(ctx, &pose)?;
+    let current = facial_weights(ctx, id)?;
+    for ((&field, value), previous) in FACS_FIELDS.iter().zip(weights).zip(current) {
+        if value != previous {
+            world::set_property(lua, ctx, id, field, json!(value))?;
+        }
     }
     Ok(MultiValue::new())
 }
@@ -571,7 +661,7 @@ fn hit_touch_set(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Re
 fn navigation_add(
     lua: &Lua,
     ctx: &WorldRef,
-    _: &str,
+    id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let configuration = args.front().and_then(world::instance_id).ok_or_else(|| {
@@ -585,17 +675,21 @@ fn navigation_add(
         "NavigationMeshConfiguration",
         "AddNavigationMeshConfiguration",
     )?;
+    if !ctx.borrow().nodes.is_live(id) || !ctx.borrow().nodes.is_live(&configuration) {
+        return Err(mlua::Error::RuntimeError("Cannot register destroyed navigation objects".into()));
+    }
     state(lua)
         .borrow_mut()
         .navigation_configs
+        .entry(id.to_owned()).or_default()
         .insert(configuration);
     Ok(MultiValue::new())
 }
 
 fn navigation_remove(
     lua: &Lua,
-    _: &WorldRef,
-    _: &str,
+    ctx: &WorldRef,
+    id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let configuration = args.front().and_then(world::instance_id).ok_or_else(|| {
@@ -603,40 +697,158 @@ fn navigation_remove(
             "RemoveNavigationMeshConfiguration expects a NavigationMeshConfiguration".into(),
         )
     })?;
-    state(lua)
-        .borrow_mut()
-        .navigation_configs
-        .remove(&configuration);
+    expect_class(ctx, &configuration, "NavigationMeshConfiguration", "RemoveNavigationMeshConfiguration")?;
+    let s = state(lua);
+    let mut s = s.borrow_mut();
+    if let Some(configs) = s.navigation_configs.get_mut(id) {
+        configs.remove(&configuration);
+        if configs.is_empty() { s.navigation_configs.remove(id); }
+    }
     Ok(MultiValue::new())
 }
 
-fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    let options = args.front().cloned();
-    let agent = pathfinding::navigation_parameters(options.clone())?;
-    let auto_generate = match options {
+pub(super) fn clone_navigation_follower(
+    lua: &Lua, source: &str, target: &str, ids: &std::collections::HashMap<String, String>,
+) {
+    let state = state(lua);
+    let mut state = state.borrow_mut();
+    let agent = state.followers.get(source)
+        .map(|f| f.agent.cloned_for_tree(ids)).unwrap_or_else(AgentParameters::navigation_default);
+    // The new follower has its own destination, progress and search cache.
+    state.followers.insert(target.to_owned(), Follower {
+        agent, factory_created: true, ..Follower::default()
+    });
+}
+
+pub(super) fn clone_navigation_generator(
+    lua: &Lua, source: &str, target: &str, ids: &std::collections::HashMap<String, String>,
+) {
+    let Some(s) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
+    let mut state = s.borrow_mut();
+    let Some(configs) = state.navigation_configs.get(source) else { return };
+    // Registrations are stored outside the ordinary Instance properties.
+    // Remap references inside this clone, retaining external configurations.
+    let copied = configs.iter().map(|id| ids.get(id).unwrap_or(id).clone()).collect();
+    state.navigation_configs.insert(target.to_owned(), copied);
+}
+
+pub(super) fn forget_navigation_object(lua: &Lua, id: &str) {
+    let Some(s) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
+    s.borrow_mut().navigation_configs.retain(|generator, configs| {
+        configs.remove(id);
+        generator != id && !configs.is_empty()
+    });
+}
+
+// A weak value disappears after collection. Avoid scanning all retained
+// followers on every creation while a script is building a batch.
+fn prune_followers(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let state = state(lua);
+    let mut state = state.borrow_mut();
+    if state.follower_gc.is_none() {
+        // Once armed, finish the last partial batch after a collection,
+        // even if an earlier sweep left fewer than 32 records.
+        if state.followers.len() < 32 { return Ok(()); }
+        let marker = lua.create_table()?;
+        let meta = lua.create_table()?;
+        meta.set("__mode", "v")?;
+        marker.set_metatable(Some(meta))?;
+        state.follower_gc = Some(marker);
+    }
+    let marker = state.follower_gc.as_ref().unwrap();
+    if !marker.raw_get::<Value>(1)?.is_nil() { return Ok(()); }
+    marker.raw_set(1, lua.create_table()?)?;
+    let cache = world::instance_cache_table(lua, ctx)?;
+    let mut gone = Vec::new();
+    {
+        let w = ctx.borrow();
+        for (id, follower) in &state.followers {
+            if !follower.factory_created || w.nodes.parent(id).flatten().is_some()
+                || w.nodes.live_class_name(id) != Some("NavigationPathFollower")
+                || world::instance_belongs_to(&cache.raw_get_existing_str::<Value>(id.as_bytes())?, ctx)
+                || super::signals::has_instance_signals(lua, ctx, id)
+                || !w.live_children(id).is_empty()
+                || w.nodes.tags_of(id).is_some_and(|tags| !tags.is_empty())
+            { continue; }
+            gone.push(id.clone());
+        }
+        pathfinding::protect_object_references(&w, "NavigationPathFollower", &mut gone);
+    }
+    if gone.is_empty() { return Ok(()); }
+    for id in &gone { state.followers.remove(id); }
+    ctx.borrow_mut().forget_unreferenced_paths(&gone);
+    Ok(())
+}
+
+fn auto_generation(options: Option<&Value>) -> mlua::Result<bool> {
+    Ok(match options {
         Some(Value::Table(table)) => table.get::<Option<bool>>("AutoGenerateNavigation")?.unwrap_or(true),
         _ => true,
-    };
+    })
+}
+
+pub(super) fn navigation_query_parameters(
+    lua: &Lua, ctx: &WorldRef, options: Option<&Value>,
+) -> mlua::Result<AgentParameters> {
+    let mut agent = pathfinding::navigation_parameters(ctx, options.cloned())?;
+    if !auto_generation(options)? {
+        agent.refresh_coverage(ctx, false, &state(lua).borrow().navigation_configs);
+    }
+    Ok(agent)
+}
+
+fn create_path_follower(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let agent = pathfinding::navigation_parameters(ctx, args.front().cloned())?;
+    let auto_generate = auto_generation(args.front())?;
+    prune_followers(lua, ctx)?;
     let instance = world::create_internal_instance(lua, ctx, "NavigationPathFollower", None)?;
     let id = world::instance_id(&instance).ok_or_else(|| mlua::Error::RuntimeError("path follower creation failed".into()))?;
     world::set_property(lua, ctx, &id, "AutoGenerateNavigation", Json::Bool(auto_generate))?;
-    state(lua).borrow_mut().followers.insert(id.clone(), Follower { agent, auto_generate, ..Follower::default() });
+    state(lua).borrow_mut().followers.insert(id.clone(), Follower { agent, factory_created: true, ..Follower::default() });
     follower_status(lua, ctx, &id, 0)?;
     Ok(MultiValue::from_vec(vec![instance]))
 }
 
-fn follower_allow_all(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+pub(super) fn forget_follower(lua: &Lua, id: &str) {
+    let Some(state) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
+    let mut state = state.borrow_mut();
+    state.followers.remove(id);
+    if state.followers.is_empty() {
+        state.recent_followers = Default::default();
+        state.navigation_monitor = None;
+        state.follower_gc = None;
+    }
+}
+
+// Snapshot followers can predate the local registry. A destroyed handle,
+// however, must not recreate a route or its cost tables.
+fn live_follower<'a>(state: &'a mut State, ctx: &WorldRef, id: &str) -> mlua::Result<&'a mut Follower> {
+    if !ctx.borrow().nodes.is_live(id) {
+        return Err(mlua::Error::RuntimeError("NavigationPathFollower was destroyed".into()));
+    }
+    Ok(register_follower(&mut state.followers, id))
+}
+
+fn register_follower<'a>(followers: &'a mut BTreeMap<String, Follower>, id: &str) -> &'a mut Follower {
+    followers.entry(id.into()).or_insert_with(|| Follower {
+        agent: AgentParameters::navigation_default(),
+        ..Follower::default()
+    })
+}
+
+fn follower_allow_all(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     let state = state(lua);
     let mut state = state.borrow_mut();
-    let follower = state.followers.entry(id.into()).or_default();
-    follower.allowed = ["Walk", "Jump", "Climb", "Swim"].into_iter().map(str::to_owned).collect();
-    pathfinding::navigation_allowed(&mut follower.agent, &follower.allowed);
+    let follower = live_follower(&mut state, ctx, id)?;
+    if pathfinding::navigation_allowed(&mut follower.agent, None) {
+        follower.checked = None;
+    }
     Ok(MultiValue::new())
 }
 
 fn follower_set_allowed(
     lua: &Lua,
-    _: &WorldRef,
+    ctx: &WorldRef,
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
@@ -646,26 +858,37 @@ fn follower_set_allowed(
         .ok_or_else(|| {
             mlua::Error::RuntimeError("SetAllowedTraversalTypes expects an array".into())
         })?;
+    // Sequence iteration stops silently at holes. Validate every key before
+    // changing permissions so a malformed update cannot drop a live link.
+    let invalid = || mlua::Error::RuntimeError(
+        "SetAllowedTraversalTypes expects a dense array of nonempty strings".into());
     let mut allowed = BTreeSet::new();
-    for value in table.sequence_values::<Value>() {
-        allowed.insert(
-            values::to_json(lua, &value?)?
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        );
+    let mut count = 0;
+    let len = table.raw_len();
+    for pair in table.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        if !matches!(key, Value::Integer(i) if i > 0 && i as usize <= len) {
+            return Err(invalid());
+        }
+        let Value::String(name) = value else { return Err(invalid()) };
+        let name = name.to_str().map_err(|_| invalid())?;
+        if name.is_empty() { return Err(invalid()); }
+        allowed.insert(name.to_owned());
+        count += 1;
     }
+    if count != len { return Err(invalid()); }
     let state = state(lua);
     let mut state = state.borrow_mut();
-    let follower = state.followers.entry(id.into()).or_default();
-    pathfinding::navigation_allowed(&mut follower.agent, &allowed);
-    follower.allowed = allowed;
+    let follower = live_follower(&mut state, ctx, id)?;
+    if pathfinding::navigation_allowed(&mut follower.agent, Some(allowed)) {
+        follower.checked = None;
+    }
     Ok(MultiValue::new())
 }
 
 fn follower_set_costs(
     lua: &Lua,
-    _: &WorldRef,
+    ctx: &WorldRef,
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
@@ -673,18 +896,13 @@ fn follower_set_costs(
         .front()
         .and_then(|value| value.as_table())
         .ok_or_else(|| mlua::Error::RuntimeError("SetCosts expects a dictionary".into()))?;
-    let mut costs = BTreeMap::new();
-    for pair in table.pairs::<String, f64>() {
-        let (key, value) = pair?;
-        if value.is_finite() && value > 0.0 {
-            costs.insert(key, value);
-        }
-    }
+    let costs = pathfinding::parse_navigation_costs(table)?;
     let state = state(lua);
     let mut state = state.borrow_mut();
-    let follower = state.followers.entry(id.into()).or_default();
-    pathfinding::navigation_costs(&mut follower.agent, costs.clone());
-    follower.costs = costs;
+    let follower = live_follower(&mut state, ctx, id)?;
+    if pathfinding::navigation_costs(&mut follower.agent, costs) {
+        follower.checked = None;
+    }
     Ok(MultiValue::new())
 }
 
@@ -722,10 +940,13 @@ fn follower_set_destination(
     };
     let state = state(lua);
     let mut state = state.borrow_mut();
-    let follower = state.followers.entry(id.into()).or_default();
+    let follower = live_follower(&mut state, ctx, id)?;
     follower.destination = Some(destination);
+    follower.link_start = None;
+    follower.checked = None;
     follower.arrival_radius = arrival_radius;
-    follower.waypoints.clear();
+    follower.root_height = 0.;
+    follower.waypoints = Rc::default();
     follower.position = None;
     follower.index = 0;
     drop(state);
@@ -734,42 +955,149 @@ fn follower_set_destination(
 }
 
 fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let auto_generate = world::get_property(ctx, id, "AutoGenerateNavigation")?.as_bool().unwrap_or(true);
     let position = args.front().ok_or_else(|| mlua::Error::RuntimeError("Update expects a Vector3".into())).and_then(|value| vec3(lua, value))?;
     let state = state(lua);
-    let (agent, destination, compute) = {
+    let (previous, compute, can_generate) = {
         let mut state = state.borrow_mut();
-        let follower = state.followers.entry(id.into()).or_default();
-        follower.position = Some(position);
-        (
-            follower.agent.clone(),
-            follower.destination,
-            follower.auto_generate && follower.destination.is_some() && follower.waypoints.is_empty(),
-        )
+        let State { followers, navigation_monitor, navigation_configs, .. } = &mut *state;
+        let follower = match followers.get_mut(id) {
+            Some(follower) => follower,
+            None if ctx.borrow().nodes.is_live(id) => register_follower(followers, id),
+            None => return Err(mlua::Error::RuntimeError("NavigationPathFollower was destroyed".into())),
+        };
+        let previous = follower.position.replace(position);
+        if follower.agent.refresh_coverage(ctx, auto_generate, navigation_configs) {
+            follower.checked = None;
+        }
+        let can_generate = auto_generate || follower.destination.is_some_and(|goal| {
+            follower.agent.covered(position) && follower.agent.covered(goal)
+        });
+        if !can_generate && (follower.checked.is_some() || !follower.waypoints.is_empty()) {
+            follower.checked = None;
+            follower.waypoints = Rc::default();
+            follower.link_start = None;
+            follower.index = 0;
+        }
+        let compute = follower.destination.filter(|_| can_generate).and_then(|destination| {
+            match follower.agent.refresh_configuration(ctx) {
+                Ok(true) => follower.checked = None,
+                Ok(false) => {}
+                Err(_) => {
+                    follower.checked = None;
+                    follower.link_start = None;
+                    follower.waypoints = Rc::default();
+                    follower.index = 0;
+                    return None;
+                }
+            }
+            // Share one change cursor across followers, separate from Path
+            // signal delivery so Update cannot consume Blocked notifications.
+            let monitor = navigation_monitor.get_or_insert_with(Default::default);
+            let revision = monitor.navigation_revision(ctx);
+            if follower.checked.is_some_and(|checked| monitor.unaffected(
+                checked, &follower.agent, follower.search_origin, destination,
+            )) {
+                follower.checked = Some(revision);
+            }
+            let displaced = follower.checked == Some(revision) && previous != Some(position)
+                && follower.link_start.is_none() && (follower.waypoints.is_empty()
+                    || (!follower.at_destination(position) && {
+                        // A completed path has no steering corridor left. Stay
+                        // near its snapped endpoint during a jump, but restart
+                        // even for short horizontal moves outside the goal.
+                        let remaining = &follower.waypoints[follower.index.saturating_sub(1)..];
+                        let end = remaining[0].position;
+                        (follower.index == follower.waypoints.len()
+                            && (position[0] - end[0]).hypot(position[2] - end[2]) > 1e-5)
+                            || follower.agent.off_route(ctx, monitor, follower.feet(position), remaining)
+                    }));
+            (follower.checked != Some(revision) || displaced).then(|| {
+                // Mid-link positions can snap to the wrong floor. Recheck
+                // the edge from its entrance, not from midair.
+                let start = follower.link_start.map_or(position, |i| follower.waypoints[i].position);
+                // Displacement invalidates progress, not the path itself.
+                // Only reuse it when both the origin and revision still match.
+                let reuse = (displaced && start == follower.search_origin)
+                    .then(|| Rc::clone(&follower.waypoints));
+                (follower.agent.clone(), start, destination, revision, reuse)
+            })
+        });
+        (previous, compute, can_generate)
     };
-    let computed = compute.then(|| navigation_result(ctx, &agent, position, destination.unwrap()));
+    let computed = compute.map(|(agent, start, destination, revision, reuse)| {
+        let shared = reuse.or_else(|| {
+            let s = state.borrow();
+            s.recent_followers.iter().rev().find_map(|source| {
+                if source == id { return None; }
+                let other = s.followers.get(source)?;
+                (other.checked == Some(revision) && other.search_origin == start
+                    && other.destination == Some(destination) && other.agent == agent)
+                    .then(|| Rc::clone(&other.waypoints))
+            })
+        });
+        let points = shared.unwrap_or_else(|| {
+            #[cfg(test)]
+            { state.borrow_mut().route_builds += 1; }
+            let (status, points) = pathfinding::navigation_compute(ctx, &agent, start, destination);
+            Rc::new(if status == "Success" { points } else { Vec::new() })
+        });
+        (revision, start, points)
+    });
     let status = {
         let mut state = state.borrow_mut();
-        let follower = state.followers.entry(id.into()).or_default();
-        if let Some((path_status, waypoints)) = computed {
-            if path_status == "Success" && !waypoints.is_empty() {
-                follower.waypoints = waypoints;
-                follower.index = usize::from(follower.waypoints.len() > 1);
-            } else {
-                follower.waypoints.clear();
+        if computed.is_some() {
+            let recent = &mut state.recent_followers;
+            let prior = recent.iter().position(|key| key == id).and_then(|i| recent.remove(i));
+            if recent.len() >= 8 { recent.pop_front(); }
+            recent.push_back(prior.unwrap_or_else(|| id.to_owned()));
+        }
+        let follower = state.followers.get_mut(id).unwrap();
+        let mut sweep_start = previous;
+        if let Some((revision, start, waypoints)) = computed {
+            follower.search_origin = start;
+            #[cfg(test)]
+            { follower.searches += 1; }
+            follower.checked = Some(revision);
+            if waypoints.is_empty() {
+                follower.link_start = None;
                 follower.index = 0;
+            } else {
+                // The route is on the floor; Update may track the root.
+                // A link recheck starts at the original entrance, not the
+                // current body position, so retain its calibrated height.
+                if follower.link_start.is_none() {
+                    let offset = position[1] - waypoints[0].position[1];
+                    follower.root_height = if (0.0..=follower.agent.height).contains(&offset) {
+                        offset
+                    } else { 0. };
+                }
             }
+            // Returning to the original start can produce the exact same
+            // path. Its old cursor and sweep still belong to the prior trip.
+            let restart = previous != Some(position) && follower.link_start.is_none();
+            if !waypoints.is_empty() && (restart || follower.waypoints != waypoints) {
+                sweep_start = None;
+                if let Some(i) = follower.link_start.filter(|&i| {
+                    waypoints.len() >= 2 && follower.waypoints.get(i..i+2) == waypoints.get(..2)
+                }) {
+                    follower.link_start = Some(0);
+                    follower.index = follower.index.saturating_sub(i).min(waypoints.len());
+                } else {
+                    follower.link_start = None;
+                    // Skip only an ordinary start, not an outgoing jump or link.
+                    follower.index = usize::from(waypoints.len() > 1 && waypoints[0].action == "Walk");
+                }
+            }
+            follower.waypoints = waypoints;
         }
         if follower.destination.is_none() {
             0
         } else if follower.waypoints.is_empty() {
-            if follower.auto_generate { 5 } else { 1 }
+            if can_generate { 5 } else { 1 }
         } else {
-            let final_distance = follower.destination.map(|destination| distance(position, destination)).unwrap_or(f64::INFINITY);
-            if final_distance <= follower.arrival_radius || follower.index >= follower.waypoints.len() {
-                4
-            } else {
-                2
-            }
+            follower.advance_walk(sweep_start, position);
+            follower.route_status()
         }
     };
     follower_status(lua, ctx, id, status)?;
@@ -778,15 +1106,6 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
 
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-}
-
-fn navigation_result(
-    ctx: &WorldRef,
-    agent: &AgentParameters,
-    start: [f64; 3],
-    finish: [f64; 3],
-) -> (String, Vec<NavigationWaypoint>) {
-    pathfinding::navigation_compute(ctx, agent, start, finish)
 }
 
 fn follower_next_position(
@@ -822,7 +1141,7 @@ fn follower_next_waypoint(
             return Ok(MultiValue::from_vec(vec![Value::Nil]));
         };
         follower.index = follower.index.saturating_add(1).min(follower.waypoints.len());
-        (waypoint, if follower.index >= follower.waypoints.len() { 4 } else { 2 })
+        (waypoint, follower.route_status())
     };
     follower_status(lua, ctx, id, status)?;
     Ok(MultiValue::from_vec(vec![follower_waypoint_value(lua, &waypoint)?]))
@@ -831,19 +1150,19 @@ fn follower_next_waypoint(
 fn follower_waypoint_value(lua: &Lua, waypoint: &NavigationWaypoint) -> mlua::Result<Value> {
     let table = lua.create_table()?;
     table.set("position", lua_vec3(lua, waypoint.position)?)?;
-    table.set("action", enum_value(lua, "PathWaypointAction", &waypoint.action, if waypoint.action == "Jump" { 1 } else { 0 })?)?;
+    table.set("action", super::enums::enum_item(lua, "PathWaypointAction", waypoint.action)?)?;
     table.set("label", waypoint.label.as_str())?;
     Ok(Value::Table(table))
 }
 
 fn follower_previous_waypoint(
     lua: &Lua,
-    _: &WorldRef,
+    ctx: &WorldRef,
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let state = state(lua);
-    let waypoint = {
+    let (waypoint, status) = {
         let mut state = state.borrow_mut();
         let Some(follower) = state.followers.get_mut(id) else {
             return Ok(MultiValue::from_vec(vec![Value::Nil]));
@@ -852,11 +1171,12 @@ fn follower_previous_waypoint(
             return Ok(MultiValue::from_vec(vec![Value::Nil]));
         }
         follower.index -= 1;
-        follower.waypoints.get(follower.index).cloned()
+        (follower.waypoints.get(follower.index).cloned(), follower.route_status())
     };
     let Some(waypoint) = waypoint else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
+    follower_status(lua, ctx, id, status)?;
     Ok(MultiValue::from_vec(vec![follower_waypoint_value(lua, &waypoint)?]))
 }
 
@@ -866,8 +1186,13 @@ fn follower_enter_link(
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let linked = state(lua).borrow().followers.get(id).is_some_and(|follower| {
-        follower.waypoints.get(follower.index).is_some_and(|waypoint| waypoint.action == "Jump")
+    let linked = state(lua).borrow_mut().followers.get_mut(id).is_some_and(|follower| {
+        if follower.link_start.is_some() || !follower.waypoints.get(follower.index)
+            .is_some_and(|waypoint| matches!(waypoint.action, "Jump" | "Custom")) {
+            return false;
+        }
+        follower.link_start = Some(follower.index);
+        true
     });
     if linked {
         follower_status(lua, ctx, id, 3)?;
@@ -881,17 +1206,33 @@ fn follower_exit_link(
     id: &str,
     _: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    follower_status(lua, ctx, id, 2)?;
+    let status = state(lua).borrow_mut().followers.get_mut(id).and_then(|follower| {
+        let entrance = follower.link_start.take()?;
+        // Explicit waypoint reads may already have advanced past the entrance.
+        // A position-only caller must not be sent back to the same link.
+        follower.index = follower.index.max(entrance + 1).min(follower.waypoints.len());
+        if let Some(position) = follower.position {
+            follower.advance_walk(None, position);
+        }
+        Some(follower.route_status())
+    });
+    if let Some(status) = status {
+        follower_status(lua, ctx, id, status)?;
+    }
     Ok(MultiValue::new())
 }
 
 fn follower_reset(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     let state = state(lua);
     let mut state = state.borrow_mut();
-    if let Some(follower) = state.followers.get_mut(id) {
+    {
+        let follower = live_follower(&mut state, ctx, id)?;
         follower.destination = None;
+        follower.root_height = 0.;
+        follower.link_start = None;
+        follower.checked = None;
         follower.position = None;
-        follower.waypoints.clear();
+        follower.waypoints = Rc::default();
         follower.index = 0;
     }
     drop(state);
@@ -2172,6 +2513,29 @@ mod tests {
     }
 
     #[test]
+    fn static_pose_copies_only_weights_without_requiring_archivable() {
+        let (lua, _world) = setup();
+        lua.load(r#"
+            local face = Instance.new("FaceControls")
+            face.JawDrop = .75
+            face.LeftEyeClosed = .25
+            face.Archivable = false
+            face:SetAttribute("metadata", true)
+            Instance.new("Folder", face)
+            local pose = face:GetStaticFacialPose()
+            assert(pose and pose.Parent == nil and #pose:GetChildren() == 0)
+            assert(pose:GetAttribute("metadata") == nil)
+            assert(pose.JawDrop == .75 and pose.LeftEyeClosed == .25)
+            pose.JawDrop = .5
+            assert(face.JawDrop == .75)
+            face.JawRight = .75
+            face:SetStaticFacialPose(pose)
+            assert(face.JawDrop == .5 and face.JawRight == 0)
+            assert(not face.Archivable and #face:GetChildren() == 1)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn account_material_facs_and_slim_state_are_real() {
         let (lua, _) = setup();
         lua.load(r#"
@@ -2204,6 +2568,986 @@ mod tests {
             local names = {}
             for _, problem in ipairs(problems) do names[problem.Name] = true end
             assert(names.HasHumanoid and names.PartNotAnchored and names.CsgMissingAssetId)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_gc_preserves_reachable_followers() {
+        let (lua, ctx) = setup();
+        lua.load(r#"
+            nav = game:GetService("NavigationService")
+            held = nav:CreatePathFollower()
+            ref = Instance.new("ObjectValue", workspace)
+            ref.Value = nav:CreatePathFollower()
+            folder = Instance.new("Folder", workspace)
+            nav:CreatePathFollower().Parent = folder
+            connection = nav:CreatePathFollower().Changed:Connect(function() end)
+            for i=1,96 do nav:CreatePathFollower() end
+        "#).exec().unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        lua.load(r#"
+            fresh = nav:CreatePathFollower()
+            for _, f in {held, ref.Value, folder:GetChildren()[1], fresh} do
+                f:SetDestination(Vector3.zero)
+                assert(f.Status.Name == "Waiting")
+            end
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.len(), 5);
+        // The setup snapshot has an additional non-factory follower.
+        assert_eq!(ctx.borrow().nodes.class_ids("NavigationPathFollower").len(), 6);
+    }
+
+    #[test]
+    fn navigation_destroy_releases_routes_without_disturbing_other_followers() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Size, floor.Position, floor.Anchored = Vector3.new(100,2,20), Vector3.new(0,-1,0), true
+            local function route()
+                local f = nav:CreatePathFollower({WaypointSpacing=1})
+                f:SetDestination(Vector3.xAxis*30)
+                f:Update(Vector3.zero)
+                assert(f:GetNextPosition())
+                return f
+            end
+            survivor = route()
+            for i = 1, 32 do
+                local f = route()
+                f:Destroy()
+                pcall(function() f:SetDestination(Vector3.zero) end)
+                pcall(function() f:SetCosts({Lift=1}) end)
+            end
+            assert(survivor:GetNextPosition())
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.len(), 1);
+        lua.load("survivor:Reset()").exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().waypoints.capacity(), 0);
+        lua.load("survivor:Destroy()").exec().unwrap();
+        let s = state(&lua);
+        assert!(s.borrow().followers.is_empty());
+        assert!(s.borrow().navigation_monitor.is_none());
+    }
+
+    #[test]
+    fn navigation_recovers_after_displacement_without_searching_on_long_strides() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            for _,z in {0, 80} do
+                local floor = Instance.new("Part", workspace)
+                floor.Size, floor.Position, floor.Anchored = Vector3.new(120,2,48), Vector3.new(0,-1,z), true
+            end
+            local f = nav:CreatePathFollower({WaypointSpacing=2, AgentCanJump=false})
+            f:SetDestination(Vector3.new(48,0,0))
+            f:Update(Vector3.new(-48,0,0))
+            f:Update(Vector3.new(-12,0,0))
+            assert(f:GetNextPosition().X > -12)
+            f:Update(Vector3.new(-12,0,18))
+            local nextPoint = f:GetNextPosition()
+            assert(nextPoint and nextPoint.Z > 14, "still steering toward the old path")
+            f:Update(Vector3.new(-12,0,80))
+            assert(f.Status.Name == "Failed" and not f:GetNextPosition(), "stranded on another island")
+            for _=1,20 do f:Update(Vector3.new(-12,0,80)) end
+            f:Update(Vector3.new(16,0,0))
+            assert(f.Status.Name == "TraversingPath" and f:GetNextPosition().X > 16)
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
+    }
+
+    #[test]
+    fn navigation_group_shares_route_storage_but_not_progress_or_costs() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            floor = Instance.new("Part", workspace)
+            floor.Size, floor.Position, floor.Anchored = Vector3.new(120,2,20), Vector3.new(0,-1,0), true
+            group = {}
+            start, goal = Vector3.new(-48,0,0), Vector3.new(48,0,0)
+            for i=1,32 do
+                local f = nav:CreatePathFollower({WaypointSpacing=1})
+                f:SetDestination(goal)
+                f:Update(start)
+                group[i] = f
+            end
+            local first = group[2]:GetNextPosition()
+            group[1]:Update(Vector3.zero)
+            assert(group[1]:GetNextPosition().X > 0 and group[2]:GetNextPosition() == first)
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 1);
+        {
+            let s = state(&lua);
+            let s = s.borrow();
+            let first = s.followers.values().next().unwrap().waypoints.as_ptr();
+            assert!(s.followers.values().all(|f| f.waypoints.as_ptr() == first));
+        }
+        lua.load(r#"
+            floor.Material = Enum.Material.Grass
+            for _, f in group do f:Update(start) end
+            group[2]:SetCosts({Grass=math.huge})
+            group[2]:Update(start)
+            assert(group[2].Status.Name == "Failed" and group[3]:GetNextPosition())
+            group[1]:Reset()
+            assert(group[3]:GetNextPosition())
+            floor:Destroy()
+            for i=3,32 do
+                group[i]:Update(start)
+                assert(group[i].Status.Name == "Failed")
+            end
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 4);
+    }
+
+    #[test]
+    fn navigation_followers_ignore_distant_terrain_but_not_missed_edits() {
+        let (lua, _, _) = crate::rust_host::pathfinding_tests::setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local t = workspace.Terrain
+            local function bridge(material)
+                t:FillBlock(CFrame.new(0,-2,0), Vector3.new(16,4,16), material)
+            end
+            t:FillBlock(CFrame.new(0,-2,0), Vector3.new(64,4,16), Enum.Material.Grass)
+            local start, goal = Vector3.new(-24,0,0), Vector3.new(24,0,0)
+            local followers = {}
+            for i=1,4 do
+                local f = nav:CreatePathFollower({AgentCanJump=false})
+                f:SetDestination(goal)
+                f:Update(start)
+                assert(f.Status.Name == "TraversingPath")
+                followers[i] = f
+            end
+            local function update(expected)
+                for _,f in followers do
+                    f:Update(start)
+                    assert(f.Status.Name == expected, f.Status.Name)
+                end
+            end
+            for i=1,8 do
+                t:FillBlock(CFrame.new(512+i*8,2,0), Vector3.one*8, Enum.Material.Rock)
+                update("TraversingPath")
+            end
+            bridge(Enum.Material.Air)
+            followers[1]:Update(start)
+            t:FillBlock(CFrame.new(-512,2,0), Vector3.one*8, Enum.Material.Rock)
+            update("Failed")
+            bridge(Enum.Material.Grass)
+            update("TraversingPath")
+        "#).exec().unwrap();
+        for f in state(&lua).borrow().followers.values() {
+            assert_eq!(f.searches, 3, "initial path, broken bridge, restored bridge");
+        }
+    }
+
+    #[test]
+    fn navigation_fall_reuses_clear_air_until_a_platform_appears() {
+        let (lua, _) = setup();
+        pathfinding::LANDING_PROBES.with(|count| count.set(0));
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function platform(y)
+                local floor = Instance.new("Part", workspace)
+                floor.Size, floor.Position, floor.Anchored = Vector3.new(80,2,40), Vector3.new(0,y-1,0), true
+            end
+            platform(0)
+            local f = nav:CreatePathFollower({AgentCanJump=false})
+            f:SetDestination(Vector3.new(30,0,0))
+            f:Update(Vector3.zero)
+            for i=1,60 do
+                f:Update(Vector3.new(i/60, 18-i/10, 0))
+                assert(f.Status.Name == "TraversingPath")
+            end
+            platform(12)
+            f:Update(Vector3.new(1,12,0))
+            assert(f.Status.Name == "Failed", f.Status.Name)
+        "#).exec().unwrap();
+        assert_eq!(pathfinding::LANDING_PROBES.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn navigation_rechecks_stacked_storeys_after_falling_and_returning() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            for _,y in {0, 16} do
+                local floor = Instance.new("Part", workspace)
+                floor.Size, floor.Position, floor.Anchored = Vector3.new(80,2,40), Vector3.new(0,y-1,0), true
+            end
+            local f = nav:CreatePathFollower({AgentCanJump=false, WaypointSpacing=2})
+            f:SetDestination(Vector3.new(30,16,0))
+            f:Update(Vector3.new(0,19,0))
+            assert(f:GetNextPosition().Y == 16)
+            f:Update(Vector3.new(0,11,0))
+            assert(f:GetNextPosition().Y == 16, "changed route in midair")
+            f:Update(Vector3.new(0,3,0))
+            assert(f.Status.Name == "Failed" and not f:GetNextPosition(), "kept unreachable upper floor")
+            f:Update(Vector3.new(0,19,0))
+            assert(f.Status.Name == "TraversingPath" and f:GetNextPosition().Y == 16)
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 3);
+    }
+
+    #[test]
+    fn navigation_tracks_root_height_without_consuming_other_floors() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Size, floor.Position, floor.Anchored = Vector3.new(80,2,20), Vector3.new(0,-1,0), true
+            local goal = Vector3.xAxis * 24
+            local f = nav:CreatePathFollower({WaypointSpacing=2, AgentHeight=5})
+            for _, height in {3, 1.5, 0} do
+                local lift = Vector3.yAxis * height
+                f:SetDestination(goal, 0.25)
+                f:Update(lift)
+                f:Update(Vector3.xAxis * 9 + lift)
+                local nextPoint = f:GetNextPosition()
+                assert(nextPoint.X > 9 and nextPoint.X < 13 and nextPoint.Y == 0,
+                    "root height "..height.." stuck at "..tostring(nextPoint))
+                f:Update(Vector3.new(9, 12, 0))
+                f:Update(Vector3.new(18, 12, 0))
+                assert(f:GetNextPosition() == nextPoint, "advanced from another floor")
+                f:Update(nextPoint + lift)
+                f:Update(goal + lift - Vector3.xAxis * 0.125)
+                assert(f.Status.Name == "Arrived" and not f:GetNextPosition())
+            end
+            f:SetDestination(goal)
+            f:Update(Vector3.new(0, 12, 0))
+            local first = f:GetNextPosition()
+            f:Update(Vector3.new(12, 12, 0))
+            assert(f:GetNextPosition() == first, "used out-of-body snap distance as root height")
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 4);
+    }
+
+    #[test]
+    fn navigation_rewinds_partial_route_on_return_to_start() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav=game:GetService("NavigationService")
+            local v=Vector3.new
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored,floor.Size,floor.Position=true,v(100,2,20),v(0,-1,0)
+            local f=nav:CreatePathFollower({WaypointSpacing=2,AgentCanJump=false})
+            local start=v(-20,3,0)
+            f:SetDestination(v(20,0,0))
+            f:Update(start)
+            local first=f:GetNextPosition()
+            for i=1,10 do
+                f:Update(v(10,3,0))
+                assert(f:GetNextPosition().X>10)
+                f:Update(start)
+                assert(f:GetNextPosition()==first,"skipped waypoints on return")
+            end
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 1);
+    }
+
+    #[test]
+    fn navigation_follower_resumes_after_displacement_from_goal() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav=game:GetService("NavigationService")
+            local v=Vector3.new
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored,floor.Size,floor.Position=true,v(100,2,20),v(0,-1,0)
+            local f=nav:CreatePathFollower({WaypointSpacing=2,AgentCanJump=false})
+            local start,goal=v(-20,3,0),v(20,0,0)
+            f:SetDestination(goal,0.5)
+            f:Update(start)
+            local first=f:GetNextPosition()
+            f:Update(v(20,3,0))
+            assert(f.Status.Name=="Arrived")
+            f:Update(v(19.75,3,0))
+            assert(f.Status.Name=="Arrived" and not f:GetNextPosition())
+            -- Same start and goal as before: the route is identical but
+            -- its exhausted cursor must not be reused.
+            f:Update(start)
+            assert(f.Status.Name=="TraversingPath" and f:GetNextPosition()==first,"stale arrival")
+            f:Update(v(20,3,0))
+            f:Update(v(4,3,0))
+            assert(f.Status.Name=="TraversingPath" and f:GetNextPosition().X>4)
+            f:Update(v(20,3,0))
+            f:Update(v(19,3,0))
+            assert(f.Status.Name=="TraversingPath" and f:GetNextPosition().X==20)
+            f:Update(v(20,3,0))
+            f:Update(v(0,3,80))
+            assert(f.Status.Name=="Failed" and not f:GetNextPosition())
+            f:Update(start)
+            assert(f.Status.Name=="TraversingPath")
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 5);
+    }
+
+    #[test]
+    fn navigation_position_updates_advance_walk_points_in_order() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Size, floor.Position, floor.Anchored = Vector3.new(80,2,20), Vector3.new(0,-1,0), true
+            local goal = Vector3.xAxis * 24
+            local f = nav:CreatePathFollower({WaypointSpacing=2})
+            f:SetDestination(goal, 0.25)
+            f:Update(Vector3.zero)
+            local first = f:GetNextPosition()
+            assert(first.X > 0 and first.X < 5)
+            f:Update(first)
+            assert(f:GetNextPosition().X > first.X, "stuck at reached point")
+            f:Update(Vector3.xAxis * 15)
+            local nextPoint = f:GetNextPosition()
+            assert(nextPoint.X > 15 and nextPoint.X < 19, "missed intermediate steps")
+            f:Update(Vector3.xAxis * 20 + Vector3.zAxis * 5)
+            assert(f:GetNextPosition() == nextPoint, "cut across an off-route point")
+            f:Update(nextPoint)
+            assert(f:GetNextPosition().X > nextPoint.X)
+            f:Update(goal - Vector3.xAxis * 0.125)
+            assert(f.Status.Name == "Arrived" and not f:GetNextPosition())
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 1);
+    }
+
+    #[test]
+    fn navigation_follower_replans_when_a_bridge_disappears_and_returns() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function slab(x)
+                local part = Instance.new("Part", workspace)
+                part.Anchored = true
+                part.Size, part.Position = Vector3.new(30,2,16), Vector3.new(x,-1,0)
+                return part
+            end
+            slab(-30)
+            local bridge = slab(0)
+            slab(30)
+            local start, goal = Vector3.new(-30,0,0), Vector3.new(30,0,0)
+            local follower = nav:CreatePathFollower({AgentCanJump=false})
+            follower:SetDestination(goal)
+            follower:Update(start)
+            assert(follower.Status.Name == "TraversingPath")
+            follower:GetNextWaypoint()
+            local nextPoint = follower:GetNextPosition()
+            assert(nextPoint)
+            local hud = Instance.new("ScreenGui")
+            follower:Update(start)
+            assert(follower:GetNextPosition() == nextPoint, "unrelated edit reset progress")
+            bridge.CanCollide = false
+            follower:Update(start)
+            assert(follower.Status.Name == "Failed" and not follower:GetNextPosition(), "stale bridge")
+            for _ = 1, 50 do follower:Update(start) end
+            bridge.CanCollide = true
+            follower:Update(start)
+            assert(follower.Status.Name == "TraversingPath" and follower:GetNextPosition())
+            bridge:Destroy()
+            follower:Update(start)
+            assert(follower.Status.Name == "Failed")
+            follower:Update(goal)
+            assert(follower.Status.Name == "Arrived")
+        "#).exec().unwrap();
+        // Initial route, three bridge edits, and a new start after failure.
+        assert_eq!(state(&lua).borrow().followers.values().next().unwrap().searches, 5);
+    }
+
+    #[test]
+    fn navigation_follower_uses_live_settings_and_forbidden_link_costs() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function stop(y)
+                local part = Instance.new("Part", workspace)
+                part.Anchored = true
+                part.Size, part.Position = Vector3.new(18,2,18), Vector3.new(0,y-1,0)
+                local a = Instance.new("Attachment", part)
+                a.Position = Vector3.yAxis
+                return a
+            end
+            local low, high = stop(0), stop(24)
+            local link = Instance.new("PathfindingLink", workspace)
+            link.Attachment0, link.Attachment1, link.Label = low, high, "Lift"
+            local f = nav:CreatePathFollower({AutoGenerateNavigation=false})
+            local function expect(status)
+                f:Update(low.WorldPosition)
+                assert(f.Status.Name == status, f.Status.Name.." expected "..status)
+            end
+            f:SetDestination(high.WorldPosition)
+            expect("Waiting")
+            f.AutoGenerateNavigation = true
+            expect("TraversingPath")
+            f:SetCosts({Lift=math.huge})
+            expect("Failed")
+            assert(not f:GetNextPosition())
+            for _,value in {0, -1, 0/0, false} do
+                assert(not pcall(function() f:SetCosts({Lift=1, Bad=value}) end))
+                expect("Failed")
+            end
+            f:SetCosts({})
+            expect("TraversingPath")
+            f.AutoGenerateNavigation = false
+            f:SetDestination(high.WorldPosition)
+            expect("Waiting")
+            f.AutoGenerateNavigation = true
+            expect("TraversingPath")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_material_filters_refresh_routes_on_parts_and_terrain() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local options = {NavigationMeshConfiguration=cfg, AgentCanJump=false}
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,40)
+            floor.Position, floor.Material = Vector3.new(0,-.5,0), Enum.Material.Ice
+            workspace.Terrain:FillBlock(CFrame.new(0,-2,200), Vector3.new(96,4,40), Enum.Material.Grass)
+            for _,z in {0,200} do
+                local a,b = Vector3.new(-20,0,z), Vector3.new(20,0,z)
+                local f = nav:CreatePathFollower(options)
+                f:SetDestination(b)
+                for _,list in {"Ice", "Grass", "Ice, Grass", "Metal", ""} do
+                    cfg.SupportedMaterials = list
+                    local ok = list == "" or string.find(list, z==0 and "Ice" or "Grass") ~= nil
+                    local route = nav:FindPathAsync(a,b,options)
+                    assert((route.status.Name=="Success")==ok, z.." "..list.." "..route.status.Name)
+                    f:Update(a)
+                    assert((f.Status.Name=="TraversingPath")==ok, z.." "..list.." "..f.Status.Name)
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_modifier_scales_clearance_for_model_walls() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,12)
+            local walls = Instance.new("Model", workspace)
+            for _,side in {-1,1} do
+                local wall = Instance.new("Part", walls)
+                wall.Anchored, wall.Size = true, Vector3.new(8,30,40)
+                wall.Position = Vector3.new(0,15,side*21.5)
+            end
+            local m = Instance.new("NavigationModifier", walls)
+            local start, goal = Vector3.new(-20,.5,0), Vector3.new(20,.5,0)
+            local options = {AgentCanJump=false, AgentRadius=2}
+            local f = nav:CreatePathFollower(options)
+            f:SetDestination(goal)
+            for _,scale in {0,.5,1,.6,2,0} do
+                m.ClearanceScale = scale
+                local fits = scale > 0 and scale < .75
+                f:Update(start)
+                assert((f.Status.Name=="TraversingPath")==fits, scale.." "..f.Status.Name)
+                local route = nav:FindPathAsync(start,goal,options)
+                assert((route.status.Name=="Success")==fits, scale.." "..route.status.Name)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_modifier_changes_invalidate_followers() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,12)
+            local wall = Instance.new("Part", workspace)
+            wall.Anchored, wall.Size = true, Vector3.new(4,30,100)
+            wall.Position = Vector3.new(0,15,0)
+            local m = Instance.new("NavigationModifier", wall)
+            local modes = Enum.NavigationModifierMode
+            assert(m.Mode == modes.Obstacle, typeof(m.Mode).." "..tostring(m.Mode))
+            assert(m.Label == "" and m.ClearanceScale == 0, tostring(m.Label).." "..tostring(m.ClearanceScale))
+            local start, goal = Vector3.new(-20,.5,0), Vector3.new(20,.5,0)
+            local options = {AgentCanJump=false}
+            local f = nav:CreatePathFollower(options)
+            f:SetDestination(goal)
+            local function check(expected)
+                f:Update(start)
+                assert((f.Status.Name=="TraversingPath")==expected, tostring(m.Mode).." "..f.Status.Name)
+                local route = nav:FindPathAsync(start,goal,options)
+                assert((route.status.Name=="Success")==expected, tostring(m.Mode).." "..route.status.Name)
+            end
+            check(false)
+            m.Mode = modes.Ignored
+            check(true)
+            m.Mode = modes.Excluded
+            check(false)
+            m.Mode = modes.Ignored
+            check(true)
+            m.Parent = nil
+            check(false)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_mesh_limits_use_surface_slope_even_across_the_ramp() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local ramp = Instance.new("Part", workspace)
+            ramp.Anchored, ramp.Size = true, Vector3.new(40,1,40)
+            ramp.CFrame = CFrame.Angles(0,0,math.rad(30))
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local options = {NavigationMeshConfiguration=cfg, AgentCanJump=false}
+            local start = ramp.CFrame * Vector3.new(0,.5,-10)
+            local goal = ramp.CFrame * Vector3.new(0,.5,10)
+            local f = nav:CreatePathFollower(options)
+            f:SetDestination(goal)
+            for _,angle in {31,29,30,0,45} do
+                cfg.AgentMaxSlopeAngle = angle
+                local expected = angle >= 30
+                local route = nav:FindPathAsync(start, goal, options)
+                assert((route.status==Enum.PathStatus.Success)==expected, angle.." "..route.status.Name)
+                f:Update(start)
+                assert((f.Status.Name=="TraversingPath")==expected, angle.." "..f.Status.Name)
+                assert((nav:ProjectToNavMesh(start,options)~=nil)==expected)
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_mesh_dimensions_and_step_height_drive_routes() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function part(size, position)
+                local p = Instance.new("Part", workspace)
+                p.Anchored, p.Size, p.Position = true, size, position
+            end
+            part(Vector3.new(60,1,60), Vector3.new(0,-.5,0))
+            part(Vector3.new(12,2,7), Vector3.new(0,1,0))
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local options = {NavigationMeshConfiguration=cfg, AgentCanJump=false}
+            local start, goal = Vector3.new(0,0,15), Vector3.new(0,2,0)
+            local f = nav:CreatePathFollower(options)
+            f:SetDestination(goal)
+            local function expect(ok)
+                local route = nav:FindPathAsync(start, goal, options)
+                assert((route.status == Enum.PathStatus.Success) == ok, route.status.Name)
+                f:Update(start)
+                assert((f.Status.Name == "TraversingPath") == ok, f.Status.Name)
+            end
+            expect(true)
+            cfg.AgentMaxStepHeight = 1
+            expect(false)
+            cfg.AgentMaxStepHeight = 2
+            expect(true)
+            part(Vector3.new(60,1,60), Vector3.new(0,8.5,0))
+            cfg.AgentHeight = 7
+            expect(false)
+            cfg.AgentHeight = 5
+            expect(true)
+            assert(not pcall(function() nav:CreatePathFollower({NavigationMeshConfiguration=workspace}) end))
+            cfg:Destroy()
+            f:Update(start)
+            assert(f.Status.Name == "Failed" and not f:GetNextPosition())
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_follower_clones_keep_settings_but_not_running_routes() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,30)
+            floor.Material = Enum.Material.Ice
+            local model = Instance.new("Model", workspace)
+            local cfg = Instance.new("NavigationMeshConfiguration", model)
+            cfg.SupportedMaterials = "Ice"
+            local generator = Instance.new("NavigationGenerator", model)
+            generator:AddNavigationMeshConfiguration(cfg)
+            local f = game:GetService("NavigationService"):CreatePathFollower({
+                NavigationMeshConfiguration=cfg, AutoGenerateNavigation=false
+            })
+            f.Name, f.Parent = "Follower", model
+            local a, b = Vector3.new(-20,.5,0), Vector3.new(20,.5,0)
+            f:SetDestination(b)
+            f:Update(a)
+            assert(f.Status.Name == "TraversingPath")
+            local copy = model:Clone()
+            copy.Parent = workspace
+            local other = copy.Follower
+            assert(other.Status.Name=="Ready" and not other.AutoGenerateNavigation)
+            assert(not other:GetNextPosition())
+            other:Update(a)
+            assert(other.Status.Name=="Ready")
+            other:SetDestination(b)
+            other:Update(a)
+            assert(other.Status.Name=="TraversingPath")
+            copy.NavigationMeshConfiguration.SupportedMaterials = "Grass"
+            other:Update(a)
+            assert(other.Status.Name=="Failed")
+            f:Update(a)
+            assert(f.Status.Name=="TraversingPath" and f:GetNextPosition())
+            model:Destroy()
+            copy.NavigationMeshConfiguration.SupportedMaterials = "Ice"
+            other:Update(a)
+            assert(other.Status.Name=="TraversingPath")
+            copy:Destroy()
+        "#).exec().unwrap();
+        assert!(state(&lua).borrow().followers.is_empty());
+    }
+
+    #[test]
+    fn navigation_generator_clones_remap_local_configs_and_keep_external_ones() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,40)
+            local model = Instance.new("Model", workspace)
+            local g = Instance.new("NavigationGenerator", model)
+            local cfg = Instance.new("NavigationMeshConfiguration", model)
+            local external = Instance.new("NavigationMeshConfiguration")
+            g:AddNavigationMeshConfiguration(cfg)
+            g:AddNavigationMeshConfiguration(external)
+            local copy = model:Clone()
+            local copiedCfg = copy.NavigationMeshConfiguration
+            local function available(config)
+                return nav:ProjectToNavMesh(Vector3.new(0,.5,0), {
+                    NavigationMeshConfiguration=config, AutoGenerateNavigation=false
+                }) ~= nil
+            end
+            assert(available(cfg) and available(external) and not available(copiedCfg))
+            copy.Parent = workspace
+            assert(available(copiedCfg))
+            copy.NavigationGenerator:RemoveNavigationMeshConfiguration(external)
+            assert(available(external))
+            copy.NavigationGenerator:AddNavigationMeshConfiguration(external)
+            model.Parent = nil
+            assert(not available(cfg) and available(copiedCfg) and available(external))
+            model:Destroy()
+            assert(available(copiedCfg) and available(external))
+            external:Destroy()
+            assert(available(copiedCfg))
+            copy:Destroy()
+        "#).exec().unwrap();
+        assert!(state(&lua).borrow().navigation_configs.is_empty());
+    }
+
+    #[test]
+    fn navigation_manual_queries_require_coverage_including_projected_ground() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,30)
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local opts = {AutoGenerateNavigation=false, NavigationMeshConfiguration=cfg}
+            local a,b = Vector3.new(-10,.5,0),Vector3.new(10,.5,0)
+            local function check(ok)
+                local path = nav:FindPathAsync(a,b,opts)
+                assert((path.status.Name=="Success")==ok)
+                assert((nav:ProjectToNavMesh(a,opts)~=nil)==ok)
+                assert((nav:SnapToNavMesh(b,opts)~=nil)==ok)
+            end
+            check(false)
+            local g = Instance.new("NavigationGenerator",floor)
+            g.Radius = 15
+            g:AddNavigationMeshConfiguration(cfg)
+            check(true)
+            g.Enabled = false
+            check(false)
+            g.Enabled = true
+            g.Position = Vector3.new(0,20,0)
+            check(false)
+            local high = Vector3.new(0,20,0)
+            assert(nav:ProjectToNavMesh(high,opts)==nil)
+            opts.AutoGenerateNavigation = true
+            assert(nav:ProjectToNavMesh(high,opts)~=nil)
+            check(true)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_generators_cover_detours_but_not_small_gaps() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,80)
+            local cfg = Instance.new("NavigationMeshConfiguration")
+            local function region(x,z)
+                local g = Instance.new("NavigationGenerator", floor)
+                g.Position, g.Radius = Vector3.new(x,.5,z), 10
+                g:AddNavigationMeshConfiguration(cfg)
+                return g
+            end
+            local left,right = region(-10.05,0),region(10.05,0)
+            local f = game:GetService("NavigationService"):CreatePathFollower({
+                AutoGenerateNavigation=false, NavigationMeshConfiguration=cfg,
+                AgentCanJump=false, WaypointSpacing=math.huge
+            })
+            f:SetDestination(Vector3.new(15,.5,0))
+            local function check(status)
+                f:Update(Vector3.new(-15,.5,0))
+                assert(f.Status.Name==status, f.Status.Name.." expected "..status)
+            end
+            check("Failed")
+            local bridge = region(0,12)
+            check("TraversingPath")
+            assert(f:GetNextPosition().Z > 1)
+            bridge.Enabled = false
+            check("Failed")
+            right.Position = Vector3.new(9,.5,0)
+            check("TraversingPath")
+            left:Destroy()
+            check("Waiting")
+            f.AutoGenerateNavigation = true
+            check("TraversingPath")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_manual_follower_tracks_registered_generator_coverage() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local floor = Instance.new("Part", workspace)
+            floor.Anchored, floor.Size = true, Vector3.new(100,1,20)
+            local g = Instance.new("NavigationGenerator", floor)
+            local c = Instance.new("NavigationMeshConfiguration")
+            local f = game:GetService("NavigationService"):CreatePathFollower({
+                NavigationMeshConfiguration=c, AutoGenerateNavigation=false
+            })
+            f:SetDestination(Vector3.new(20,.5,0))
+            local function check(expected)
+                f:Update(Vector3.new(-10,.5,0))
+                assert(f.Status.Name==expected, f.Status.Name.." expected "..expected)
+                if expected=="Waiting" then assert(not f:GetNextPosition()) end
+            end
+            g:AddNavigationMeshConfiguration(Instance.new("NavigationMeshConfiguration"))
+            check("Waiting")
+            g:AddNavigationMeshConfiguration(c)
+            check("TraversingPath")
+            g.Radius = 15
+            check("Waiting")
+            g.Radius = 30
+            check("TraversingPath")
+            g.Enabled = false
+            check("Waiting")
+            g.Enabled = true
+            g.Position = Vector3.new(100,0,0)
+            check("Waiting")
+            g.Position = Vector3.zero
+            check("TraversingPath")
+            g:RemoveNavigationMeshConfiguration(c)
+            check("Waiting")
+            g:AddNavigationMeshConfiguration(c)
+            check("TraversingPath")
+            g:Destroy()
+            check("Waiting")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_generators_track_parent_frames_and_own_their_configurations() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.CFrame = CFrame.new(10,20,30)*CFrame.Angles(0,math.pi/2,0)
+            g = Instance.new("NavigationGenerator",p)
+            h = Instance.new("NavigationGenerator")
+            c = Instance.new("NavigationMeshConfiguration")
+            assert(g.Enabled and g.Radius == 200 and g.GenerationScope == Enum.NavigationGenerationScope.All)
+            assert(c.AgentHeight == 5 and c.AgentRadius == 1.5 and c.AgentMaxStepHeight == 2)
+            assert(c.AgentMaxSlopeAngle == 45.5 and c.SupportedMaterials == "")
+            g.Position = Vector3.new(2,3,4)
+            assert((g.WorldPosition - p.CFrame * g.Position).Magnitude < .001)
+            g.WorldCFrame = CFrame.new(4,5,6)*CFrame.Angles(.3,.2,.1)
+            assert((g.WorldPosition - Vector3.new(4,5,6)).Magnitude < .001)
+            local rotation = g.WorldCFrame.Rotation
+            g.WorldPosition = Vector3.new(1,2,3)
+            assert((g.WorldCFrame.LookVector - rotation.LookVector).Magnitude < .001)
+            p.Position += Vector3.yAxis
+            assert((g.WorldPosition - Vector3.new(1,3,3)).Magnitude < .001)
+            g:AddNavigationMeshConfiguration(c)
+            h:AddNavigationMeshConfiguration(c)
+            g:RemoveNavigationMeshConfiguration(c)
+            assert(not pcall(function() h:RemoveNavigationMeshConfiguration(p) end))
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().navigation_configs.len(), 1);
+        lua.load("c:Destroy()").exec().unwrap();
+        assert!(state(&lua).borrow().navigation_configs.is_empty());
+    }
+
+    #[test]
+    fn navigation_follower_reuses_unchanged_traversal_permissions() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav=game:GetService("NavigationService")
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored,floor.Size,floor.Position=true,Vector3.new(80,2,20),Vector3.new(0,-1,0)
+            local f=nav:CreatePathFollower()
+            local start=Vector3.new(-24,0,0)
+            f:SetDestination(Vector3.new(24,0,0))
+            f:SetAllowedTraversalTypes({"Walk","Jump"})
+            f:Update(start)
+            assert(f.Status.Name=="TraversingPath")
+            for i=1,10 do
+                f:SetAllowedTraversalTypes({"Jump","Walk","Walk"})
+                f:Update(start)
+            end
+            f:AllowAllTraversalTypes()
+            f:Update(start)
+            f:AllowAllTraversalTypes()
+            f:Update(start)
+        "#).exec().unwrap();
+        assert_eq!(state(&lua).borrow().route_builds, 2);
+    }
+
+    #[test]
+    fn navigation_links_respect_direction_permissions_and_live_edits() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local nav = game:GetService("NavigationService")
+            local function stop(y)
+                local part = Instance.new("Part", workspace)
+                part.Anchored = true
+                part.Size, part.Position = Vector3.new(20,2,20), Vector3.new(0,y-1,0)
+                local a = Instance.new("Attachment", part)
+                a.Position = Vector3.yAxis
+                return a
+            end
+            local a,b = stop(0),stop(64)
+            local link = Instance.new("NavigationLink", workspace)
+            link.StartAttachment, link.EndAttachment = a,b
+            link.TraversalType, link.Label, link.Bidirectional = "Elevator", "North", false
+            local p,q = a.WorldPosition,b.WorldPosition
+            local route = nav:FindPathAsync(p,q)
+            assert(route.status == Enum.PathStatus.Success, route.status.Name)
+            assert(route.waypoints[1].action == Enum.PathWaypointAction.Custom)
+            assert(route.waypoints[1].label == "North")
+            assert(nav:FindPathAsync(q,p).status == Enum.PathStatus.NoPath)
+            local loaded = workspace.Follower
+            assert(loaded.AutoGenerateNavigation and loaded.Status.Name == "Ready")
+            local cloned = loaded:Clone()
+            for _, f in ipairs({loaded, cloned}) do
+                f:Update(p)
+                assert(f.Status.Name == "Ready")
+                f:SetDestination(q)
+                f:Update(p)
+                assert(f:EnterLink())
+                f:Reset()
+                assert(f.Status.Name == "Ready" and not f:GetNextPosition())
+                f:Destroy()
+                assert(not pcall(function() f:Reset() end))
+                assert(not pcall(function() f:Update(p) end))
+            end
+            local allowed, blocked = nav:CreatePathFollower(), nav:CreatePathFollower()
+            allowed:SetDestination(q)
+            blocked:SetDestination(q)
+            allowed:SetAllowedTraversalTypes({"Walk","Elevator"})
+            blocked:SetAllowedTraversalTypes({"Walk","North"})
+            allowed:Update(p)
+            blocked:Update(p)
+            assert(allowed:GetNextPosition() and blocked.Status.Name == "Failed")
+            for _,bad in {{false},{"Walk",123},{[2]="Elevator"},{Walk=true},{""},{string.char(255)}} do
+                assert(not pcall(function() allowed:SetAllowedTraversalTypes(bad) end))
+                allowed:Update(p)
+                assert(allowed:GetNextPosition(),"invalid permissions replaced a valid route")
+            end
+            link.TraversalType = "Cable"
+            allowed:Update(p)
+            assert(allowed.Status.Name == "Failed")
+            allowed:AllowAllTraversalTypes()
+            allowed:Update(p)
+            assert(allowed:EnterLink())
+            allowed:ExitLink()
+            allowed:SetCosts({North=math.huge})
+            allowed:Update(p)
+            assert(allowed.Status.Name == "Failed")
+            link.Bidirectional = true
+            assert(nav:FindPathAsync(q,p).status == Enum.PathStatus.Success)
+            link.EndAttachment = nil
+            assert(nav:FindPathAsync(q,p).status == Enum.PathStatus.NoPath)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn navigation_preserves_custom_links_at_the_start_of_a_route() {
+        let (lua, _) = setup();
+        lua.load(r#"
+            local service = game:GetService("NavigationService")
+            local function stop(y)
+                local part = Instance.new("Part", workspace)
+                part.Anchored = true
+                part.Size, part.Position = Vector3.new(18,2,18), Vector3.new(0,y-1,0)
+                local a = Instance.new("Attachment", part)
+                a.Position = Vector3.yAxis
+                return a
+            end
+            -- Keep the landing outside the lower floor's endpoint snap radius.
+            local low, high = stop(0), stop(96)
+            local link = Instance.new("PathfindingLink", workspace)
+            link.Attachment0, link.Attachment1, link.Label = low, high, "Lift"
+            local options = {AgentCanJump=false}
+            local start, goal = low.WorldPosition, high.WorldPosition
+            local route = service:FindPathAsync(start, goal, options)
+            assert(route.status == Enum.PathStatus.Success and #route.waypoints == 2)
+            local function check(w)
+                assert(w.action == Enum.PathWaypointAction.Custom, tostring(w.action))
+                assert(w.label == "Lift" and w.position == start)
+            end
+            check(route.waypoints[1])
+            local follower = service:CreatePathFollower(options)
+            follower:SetDestination(goal)
+            follower:Update(start)
+            assert(follower:EnterLink() and follower.Status.Name == "TraversingLink")
+            follower:Update(start:Lerp(goal, 0.25))
+            assert(follower.Status.Name == "TraversingLink", follower.Status.Name)
+            check(follower:GetNextWaypoint())
+            assert(follower.Status.Name == "TraversingLink")
+            -- Force a fresh search near the upper floor. The active edge
+            -- still begins below, even though the cursor has moved ahead.
+            follower:SetCosts({Lift=2})
+            follower:Update(start:Lerp(goal, 0.75))
+            assert(follower.Status.Name == "TraversingLink")
+            assert(follower:GetNextPosition() == goal)
+            follower:ExitLink()
+            assert(follower.Status.Name == "TraversingPath")
+            assert(not follower:EnterLink())
+            assert(follower:GetNextPosition() == goal)
+            assert(follower:GetNextWaypoint().action == Enum.PathWaypointAction.Walk)
+            follower:ExitLink()
+            assert(follower.Status.Name == "Arrived")
+            follower:SetDestination(goal)
+            follower:Update(start)
+            assert(follower:EnterLink())
+            follower:Update(goal)
+            follower:ExitLink()
+            assert(follower.Status.Name == "Arrived")
+            assert(not follower:GetNextPosition() and not follower:EnterLink())
+            follower:SetDestination(goal)
+            follower:Update(start)
+            assert(follower:EnterLink())
+            follower:Update(start:Lerp(goal, 0.75))
+            follower:ExitLink()
+            assert(not follower:EnterLink() and follower:GetNextPosition() == goal)
+            assert(follower:GetNextWaypoint().position == goal)
+            assert(follower.Status.Name == "Arrived")
+            assert(follower:GetPreviousWaypoint().position == goal)
+            assert(follower.Status.Name == "TraversingPath")
+            high.Parent.Position += Vector3.xAxis * 100
+            follower:Update(start)
+            assert(follower.Status.Name == "Failed" and not follower:GetNextPosition())
+            high.Parent.Position -= Vector3.xAxis * 100
+            follower:Update(start)
+            assert(follower.Status.Name == "TraversingPath")
+            follower:Reset()
+            follower:ExitLink()
+            assert(follower.Status.Name == "Ready")
+            follower:SetDestination(goal)
+            follower:Update(start)
+            assert(follower:EnterLink())
+            link:Destroy()
+            follower:Update(start:Lerp(goal, 0.75))
+            follower:ExitLink()
+            assert(follower.Status.Name == "Failed" and not follower:EnterLink())
         "#).exec().unwrap();
     }
 

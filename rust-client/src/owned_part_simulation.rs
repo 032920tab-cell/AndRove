@@ -29,7 +29,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
     frame: &PartFrame, size: [f64;3], dt: f64, gravity: f64, loads: &mut dynamics::Loads,
     path: &mut reactions::Path, trace: bool, start_time:f64) -> Result<PartFrame,&'static str> {
     let (mut low,mut high) = dynamics::motion_bounds(frame.position,frame.linear,dt,gravity,loads);
-    let margin=offset_margin(loads.center_offset());
+    let margin=offset_margin(loads.sweep_offset(size));
     low=low.map(|v|v-margin);
     high=high.map(|v|v+margin);
     let mut piece_shapes=Vec::new();
@@ -90,7 +90,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         // Even with no initial contacts, a motor can leave the predicted
         // bounds and return before the end of the frame.
         let track_bounds = !geometry.is_empty() || (!scene.disjoint_flight &&
-            (loads.water.is_some() || loads.air.is_some() || !loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
+            (loads.water.is_some() || loads.air.is_some() || !loads.rockets.is_empty() || !loads.positions.is_empty() || loads.servo.iter().chain(&loads.extra_linear)
                 .any(|s| s.max_force.contains(&f64::INFINITY))));
         let result = dynamics::step_interval(frame,size,dt,gravity,loads,&geometry,&mut |start,end,duration| {
             if track_bounds {
@@ -294,6 +294,9 @@ impl Simulation {
         }
         self.active=updated;
         output
+    }
+    pub(super) fn water_grid(&self) -> Option<&Arc<crate::save_game::terrain::Liquid>> {
+        self.scene.water.as_ref().filter(|grid| !grid.empty())
     }
     pub(super) fn receive_water(&mut self,packet:&[u8]) {
         let water=self.scene.water.get_or_insert_with(Default::default);
@@ -836,8 +839,9 @@ impl Simulation {
                     // and group data. Unknown policy is not a separation.
                     transitioned.retain(|(source, _), _| source != &id);
                     if let Some(filter) = filter {
+                        let pivot = loads.sweep_offset(size);
                         let radius = size.iter().map(|v| v*v).sum::<f64>().sqrt()*0.5 + 1e-6
-                            +offset_margin(loads.center_offset());
+                            +offset_margin(pivot);
                         // Include stationary endpoints and any displacement
                         // due to overlap recovery outside the traced arcs.
                         for k in 0..3 {
@@ -924,7 +928,7 @@ impl Simulation {
                                         *end,mesh,target,inside,next)).flatten();
                                     if start.angular != [0.;3] && *duration > 0. && query.shape != 0 {
                                         let count = crate::rust_host::frame_phases::local_physics::owned_arc_flips(
-                                            start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh,inside,next);
+                                            start,*end,size,*duration,target,query.shape,(pivot,loads.mesh_tensor.as_deref()),mesh,inside,next);
                                         swept |= !inside && count >= 2;
                                         flips += count;
                                     } else if let Some(count) = runs {
@@ -933,10 +937,10 @@ impl Simulation {
                                     } else if inside!=next {
                                         flips += 1;
                                     } else if inside {
-                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh) {
+                                        if owned_sensor_separates(start,*end,size,*duration,target,query.shape,(pivot,loads.mesh_tensor.as_deref()),mesh) {
                                             flips += 2;
                                         }
-                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,loads.center_offset(),mesh) {
+                                    } else if owned_sensor_crosses(start,*end,size,*duration,target,query.shape,(pivot,loads.mesh_tensor.as_deref()),mesh) {
                                         swept = true;
                                         flips += 2;
                                     }
@@ -1124,6 +1128,7 @@ mod scene_cache_tests {
         for (a,b) in [("a","b"),("b","a")] {
             for (limit,cap,spin,expected) in [
                 (180_f64,160.,[0.;3],0.5),
+                (180.,f64::NEG_INFINITY,[0.;3],0.),
                 (45.,0.,[0.,0.,-2.],1.),
                 (0.,0.,[0.,0.,-2.],0.),
             ] {
@@ -1137,7 +1142,8 @@ mod scene_cache_tests {
                         "CFrame":{"position":[0,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
                     {"id":"joint","class_name":"TorsionSpringConstraint","parent":"ws","received_creation_complete":true,
                         "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
-                            "Stiffness":1000.,"Damping":0.,"MaxTorque":cap,"LimitsEnabled":true,
+                            "Stiffness":1000.,"Damping":0.,
+                            "MaxTorque":if cap.is_infinite() {json!({"$number":"-inf"})} else {json!(cap)},"LimitsEnabled":true,
                             "MaxAngle":limit,"Restitution":0.5}}
                 ]));
                 let view = store.view();
@@ -1351,6 +1357,61 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_mesh_internal_faces_do_not_catch_wind_or_displace_water_twice() {
+        use crate::rust_host::frame_phases::local_physics::OwnedAir;
+        let mut grid=crate::save_game::terrain::Liquid::default();
+        grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+        for (left,right) in [((-2.,0.),(0.,2.)),((-2.,1.),(0.,2.)),((-2.,2.),(-1.,1.))] {
+            let blocks=[left,right].into_iter().map(|(lo,hi)| {
+                (0..8).map(|i| [if i&1==0 {lo} else {hi},
+                    if i&2==0 {-1.} else {1.},if i&4==0 {-1.} else {1.}]).collect()
+            }).collect();
+            let mesh=Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(blocks));
+            let size=[4.,2.,2.];
+            let loads=crate::owned_part_dynamics::Loads {
+                mass:8.,moving_mesh:Some(mesh.clone()),
+                air:Some((OwnedAir::new([20.,0.,0.],0.01,0.),0.)),
+                ..Default::default()
+            };
+            let start=PartFrame{id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            let h=1./240.;
+            let p=dynamics::step_traced(&start,size,h,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+            assert!((p.linear[0]-h).abs()<1e-9,"{left:?} {right:?}: {p:?}");
+            let wet=crate::rust_host::geometry::terrain_voxels::water::received_mesh(
+                &grid,&mesh,[0.,4.,4.],&start.rotation,size,None).unwrap();
+            assert!((wet.fraction-0.5).abs()<1e-8 && (wet.center[0]+1.).abs()<1e-8,"{wet:?}");
+        }
+    }
+
+    #[test]
+    fn owned_mesh_wind_excludes_gaps_and_respects_mass_offset() {
+        use crate::rust_host::frame_phases::local_physics::OwnedAir;
+        let blocks = [-2.,2.].into_iter().map(|x| {
+            (0..8).map(|i| [x+if i&1==0 {-1.} else {1.},
+                if i&2==0 {-1.} else {1.},if i&4==0 {-1.} else {1.}]).collect()
+        }).collect();
+        let mesh=Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(blocks));
+        let h=1./240.;
+        for rotation in [rove_client_core::physics::IDENTITY_ROTATION,[0.,0.,1.,0.,1.,0.,-1.,0.,0.]] {
+            let axis=[rotation[2],rotation[5],rotation[8]];
+            let loads=crate::owned_part_dynamics::Loads {
+                mass:8.,moving_mesh:Some(mesh.clone()),
+                air:Some((OwnedAir::new(axis.map(|v|20.*v),0.01,0.),0.)),
+                wedge:Some(Box::new(([0.5,0.,0.],[[0.1,0.,0.],[0.,0.1,0.],[0.,0.,0.1]]))),
+                ..Default::default()
+            };
+            let start=PartFrame{id:1,position:[0.;3],rotation,linear:[0.;3],angular:[0.;3]};
+            let p=dynamics::step_traced(&start,[6.,2.,2.],h,0.,&loads,&[],&mut |_,_,_|{}).unwrap();
+            // Two 2x2 faces at pressure 2, acting half a stud left of the pivot.
+            for i in 0..3 {
+                assert!((p.linear[i]-axis[i]*2.*h).abs()<1e-9,"{p:?}");
+            }
+            assert!((p.angular[1]-0.8*h).abs()<1e-9,"{p:?}");
+        }
+    }
+
+    #[test]
     fn owned_wedges_air_pressure_turns_about_mass_center() {
         let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("CornerWedgePart".into(),"BasePart".into())]);
         for (class,wind,force,torque) in [
@@ -1414,6 +1475,11 @@ mod scene_cache_tests {
             (8,"ws",json!({"FluidForces":0}),0.),
             (9,"ws",json!({"FluidForces":1,"AirDensity":1e8}),12.),
             (10,"ws",json!({"AirDensity":1.,"GlobalWind":{"$vector3":[0,0,0]}}),0.),
+            (11,"ws",json!({"FluidForces":"Experimental","GlobalWind":{"$vector3":[12,0,0]}}),0.6),
+            (12,"ws",json!({"FluidForces":{"$enum":{"type":"Material","value":1}}}),0.),
+            (13,"ws",json!({"FluidForces":{"$enum":{"name":"Default","value":1}}}),0.),
+            (14,"ws",json!({"FluidForces":{"$enum":{"name":"Experimental"}}}),0.6),
+            (15,"ws",json!({"FluidForces":{"$enum":1},"GlobalWind":{"$vector3":[0,0,0]}}),0.),
         ] {
             store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":id,"fields":fields}
@@ -1452,12 +1518,55 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn coupled_rockets_hover_without_gravity_drift() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RocketPropulsion".into(),"BodyMover".into()),("LinearVelocity".into(),"Constraint".into())]);
+        for (reacts,wet) in [(true,false),(false,false),(true,true),(false,true)] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                {"id":"linear","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
+                        "ForceLimitsEnabled":false,"ReactionForceEnabled":reacts,"VectorVelocity":{"$vector3":[0,0,0]}}},
+                {"id":"r1","class_name":"RocketPropulsion","parent":"1:1","properties":{"Active":reacts,"MaxSpeed":0,"CartoonFactor":0}},
+                {"id":"r2","class_name":"RocketPropulsion","parent":"1:2","properties":{"Active":true,"MaxSpeed":0,"CartoonFactor":0}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            if wet { owner.receive_water(&water_packet(&[1,255,0,0,0,129,7,0])); }
+            for (id,x) in [("1:1",-6.),("1:2",-2.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,4,4],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let mut sim=std::mem::take(&mut owner.simulation);
+            let solved=reactions::prepare(&mut sim.scene,&sim.bodies,&owner,&view,&parents,9,0.1);
+            assert_eq!(solved.len(),2);
+            for body in solved.into_values() {
+                let p=body.unwrap().frame;
+                assert!(p.linear[1].abs()<1e-9 && (p.position[1]-4.).abs()<1e-9,
+                    "reacts={reacts} wet={wet}: {p:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_coupled_drives_share_scripted_force_and_torque_on_first_step() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RocketPropulsion".into(),"BodyMover".into()),
             ("AngularVelocity".into(),"Constraint".into()),("LinearVelocity".into(),"Constraint".into()),
             ("BodyThrust".into(),"BodyMover".into()),("BodyForce".into(),"BodyMover".into())]);
         for (source,socket) in [("1:1","a"),("1:2","b")] {
-            for world in [false,true] {
+            for (class,reacts) in [("BodyThrust",true),("BodyForce",true),
+                ("RocketPropulsion",true),("RocketPropulsion",false)] {
+                if !reacts && source != "1:2" { continue; }
+                let rocket = class == "RocketPropulsion";
                 let store = created(json!([
                     {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
                     {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -1468,14 +1577,16 @@ mod scene_cache_tests {
                     {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
                     {"id":"linear","class_name":"LinearVelocity","parent":"ws","received_creation_complete":true,
                         "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
-                            "ForceLimitsEnabled":false,"ReactionForceEnabled":true,"VectorVelocity":{"$vector3":[0,0,0]}}},
+                            "ForceLimitsEnabled":false,"ReactionForceEnabled":reacts,"VectorVelocity":{"$vector3":[0,0,0]}}},
                     {"id":"angular","class_name":"AngularVelocity","parent":"ws","received_creation_complete":true,
                         "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"RelativeTo":1,
-                            "MaxTorque":10000.,"ReactionTorqueEnabled":true,"AngularVelocity":{"$vector3":[0,0,0]}}},
-                    {"id":"push","class_name":if world {"BodyForce"} else {"BodyThrust"},"parent":source,
-                        "properties":{"Force":{"$vector3":[480,0,0]},"Location":{"$vector3":[0,1,0]}}},
+                            "MaxTorque":10000.,"ReactionTorqueEnabled":reacts,"AngularVelocity":{"$vector3":[0,0,0]}}},
+                    {"id":"push","class_name":class,"parent":source,
+                        "properties":{"Force":{"$vector3":[480,0,0]},"Location":{"$vector3":[0,1,0]},
+                            "Active":true,"TargetOffset":{"$vector3":[100,0,0]},"MaxThrust":480,
+                            "TurnP":100000,"MaxTorque":{"$vector3":[0,480,0]}}},
                     {"id":"spin","class_name":"Torque","parent":"ws","received_creation_complete":true,
-                        "properties":{"Enabled":world,"Attachment0":{"$ref":socket},"RelativeTo":2,"Torque":{"$vector3":[0,0,-480]}}}
+                        "properties":{"Enabled":class=="BodyForce","Attachment0":{"$ref":socket},"RelativeTo":2,"Torque":{"$vector3":[0,0,-480]}}}
                 ]));
                 let view = store.view();
                 let mut owner = OwnedPartPoses::default();
@@ -1487,10 +1598,12 @@ mod scene_cache_tests {
                 owner.advance(&view,&parents,9,true,0.);
                 let step = owner.advance(&view,&parents,9,true,1./240.);
                 assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
-                // Impulses +2 and -2 shared by total mass 6 and inertia 4.
+                // One-way followers add no mass or inertia to the reference.
+                let speed = if reacts { 1./3. } else { 0.5 };
+                let spin = if reacts { -0.5 } else { -0.75 };
                 for p in step.parts {
-                    assert!((p.linear[0]-1./3.).abs()<1e-8 && (p.angular[2]+0.5).abs()<1e-8,
-                        "source={source} world={world}: {p:?}");
+                    assert!((p.linear[0]-speed).abs()<1e-8 && (p.angular[if rocket {1} else {2}]-spin).abs()<1e-8,
+                        "source={source} class={class} reacts={reacts}: {p:?}");
                 }
             }
         }
@@ -1667,6 +1780,15 @@ mod scene_cache_tests {
                 for (mut settings,x,v,expected) in [
                     (json!({}),2.,3.,3.),
                     (json!({"ActuatorType":1,"Velocity":8.,"MotorMaxForce":240.}),0.,0.,0.5),
+                    (json!({"ActuatorType":"Motor","Velocity":8.,"MotorMaxForce":240.}),0.,0.,0.5),
+                    (json!({"ActuatorType":{"$enum":{"type":"Material","value":1}},
+                        "Velocity":8.,"MotorMaxForce":240.}),0.,0.,0.),
+                    (json!({"ActuatorType":{"$enum":{"type":"Material","value":1}},
+                        "Velocity":8.,"MotorMaxForce":240.,"LimitsEnabled":true,
+                        "LowerLimit":1.,"UpperLimit":1.}),2.,6.,0.),
+                    (json!({"AngularActuatorType":{"$enum":{"type":"ActuatorType","name":"Motor"}},
+                        "MotorMaxTorque":160.,"AngularVelocity":10.,
+                        "ActuatorType":{"$enum":"Servo"},"TargetPosition":6.,"ServoMaxForce":10000.,"Speed":3.}),0.,0.,3.),
                     (json!({"ActuatorType":1,"Velocity":8.,"MotorMaxForce":10000.,"MotorMaxAcceleration":60.}),0.,0.,0.25),
                     (json!({"ActuatorType":2,"TargetPosition":6.,"ServoMaxForce":10000.,"Speed":3.}),0.,0.,3.),
                     (json!({"LimitsEnabled":true,"UpperLimit":2.,"Restitution":0.5}),1.99,6.,-3.),
@@ -1709,6 +1831,7 @@ mod scene_cache_tests {
         for (class,props,spin,expected) in [
             ("BallSocketConstraint",json!({}),[3.,0.,0.],[3.,0.,0.]),
             ("BallSocketConstraint",json!({"MaxFrictionTorque":160.}),[3.,0.,0.],[2.5,0.,0.]),
+            ("BallSocketConstraint",json!({"MaxFrictionTorqueXml":160.}),[3.,0.,0.],[2.5,0.,0.]),
             ("BallSocketConstraint",json!({"LimitsEnabled":true,"UpperAngle":0.}),[0.,3.,0.],[0.;3]),
             ("BallSocketConstraint",json!({"LimitsEnabled":true,"UpperAngle":1.,"Restitution":0.5}),[0.,0.,6.],[0.,0.,-3.]),
             ("BallSocketConstraint",json!({"TwistLimitsEnabled":true,"TwistLowerAngle":-1.,"TwistUpperAngle":1.}),[6.,0.,0.],[0.;3]),
@@ -1718,6 +1841,10 @@ mod scene_cache_tests {
             ("HingeConstraint",json!({"LimitsEnabled":true,"LowerAngle":-1.,"UpperAngle":1.,
                 "Restitution":0.5}),[6.,0.,0.],[-3.,0.,0.]),
             ("HingeConstraint",json!({"ActuatorType":1,"MotorMaxTorque":160.,
+                "AngularVelocity":7.}),[0.;3],[0.5,0.,0.]),
+            ("HingeConstraint",json!({"ActuatorType":{"$enum":{"name":"None","value":1}},
+                "MotorMaxTorque":160.,"AngularVelocity":7.}),[0.;3],[0.;3]),
+            ("HingeConstraint",json!({"ActuatorType":{"$enum":1},"MotorMaxTorque":160.,
                 "AngularVelocity":7.}),[0.;3],[0.5,0.,0.]),
             ("HingeConstraint",json!({"ActuatorType":{"$enum":{"value":1}},"MotorMaxTorque":10000.,
                 "AngularVelocity":7.,"MotorMaxAcceleration":60.}),[0.;3],[0.25,0.,0.]),
@@ -1731,7 +1858,7 @@ mod scene_cache_tests {
                 settings["Enabled"] = json!(true);
                 settings["Attachment0"] = json!({"$ref":a});
                 settings["Attachment1"] = json!({"$ref":b});
-                let store = created(json!([
+                let mut store = created(json!([
                     {"id":"ws","class_name":"Workspace","properties":{}},
                     {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
                     {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
@@ -1756,6 +1883,17 @@ mod scene_cache_tests {
                     assert!((out.angular[i]-expected[i]).abs()<1e-6,"{settings} {out:?}");
                 }
                 if class=="UniversalConstraint" { assert!(out.rotation[4].abs()<1e-7); }
+                if settings.get("MaxFrictionTorqueXml").is_some() {
+                    for (seq,fields,speed) in [(10,json!({"MaxFrictionTorque":0.}),3.),
+                                               (11,json!({"MaxFrictionTorqueXml":320.}),2.)] {
+                        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                            {"kind":"set","sequence":seq,"id":"joint","fields":fields}
+                        ]})).unwrap();
+                        let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+                        let out = dynamics::step_traced(&start,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                        assert!((out.angular[0]-speed).abs()<1e-6,"{fields} {out:?}");
+                    }
+                }
             }
         }
     }
@@ -1839,6 +1977,135 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn received_terrain_is_a_static_attachment_frame_for_joints_and_movers() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("Terrain".into(),"BasePart".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"ground","class_name":"Terrain","parent":"ws","properties":{}},
+            {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+            {"id":"b","class_name":"Attachment","parent":"ground","properties":{
+                "CFrame":{"position":[4,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]}}},
+            {"id":"rope","class_name":"RopeConstraint","parent":"ws","received_creation_complete":true,
+                "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Length":4.}},
+            {"id":"push","class_name":"VectorForce","parent":"ws","received_creation_complete":true,
+                "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                    "RelativeTo":1,"Force":{"$vector3":[8,0,0]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+        assert_eq!(loads.positions[0].target,[4.,0.,0.]);
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[-4.,0.,0.], angular:[0.;3] };
+        let out = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        assert!(out.linear[0].abs()<1e-5 && (out.linear[1]-4./240.).abs()<1e-6,"{out:?}");
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+            {"kind":"set","sequence":8,"id":"ground","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[10,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,3]},
+                "AssemblyCenterOfMass":{"$vector3":[1,2,3]}}}
+        ]})).unwrap();
+        let updated = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+        assert_eq!(updated.positions[0].support,[0.;3]);
+        assert!(updated.positions[0].pivot.is_none());
+        let next = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&updated,&[],&mut |_,_,_| {}).unwrap();
+        assert_eq!(next.linear,out.linear);
+        assert_eq!(next.angular,out.angular);
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":[
+            {"kind":"set","sequence":9,"id":"rope","fields":{"Enabled":false}},
+            {"kind":"create","sequence":10,"node":{"id":"line","class_name":"LineForce",
+                "parent":"ws","received_creation_complete":true,"properties":{"Enabled":true,
+                "Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                "ApplyAtCenterOfMass":true,"Magnitude":8.}}}
+        ]})).unwrap();
+        let scene = Scene::build(&store.view(),&parents);
+        let centered = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+        assert_eq!(centered.positions[0].target,[0.;3]);
+        assert!(centered.positions[0].pivot.is_none());
+    }
+
+    #[test]
+    fn received_joint_crosses_folders_but_not_independent_frames() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RodConstraint".into(),"Constraint".into())]);
+        for class in ["Folder","Configuration","Model","Camera"] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                    "CFrame":{"position":[4,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"bone","class_name":"Bone","parent":"base","properties":{
+                    "CFrame":{"position":[0,1,0],"rotation_id":2},
+                    "Transform":{"position":[0,2,0],"rotation_id":2}}},
+                {"id":"holder","class_name":class,"parent":"bone","properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"holder","properties":{
+                    "CFrame":{"position":[0,0,3],"rotation_id":2}}},
+                {"id":"joint","class_name":"RodConstraint","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Length":5.}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let loads = scene.loads(&store.view(),"bob",[2.;3]).unwrap();
+            if matches!(class,"Folder"|"Configuration") {
+                assert_eq!(loads.positions.len(),1,"{class}");
+                assert_eq!(loads.positions[0].target,[4.,3.,3.],"{class}");
+            } else {
+                assert!(loads.positions.is_empty(),"{class}");
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_force_rows_wait_for_power_but_keep_passive_stops() {
+        for (class,off,on) in [
+            ("SpringConstraint",json!({"Stiffness":0,"Damping":0}),json!({"Damping":1})),
+            ("SpringConstraint",json!({"Stiffness":20,"MaxForce":0}),json!({"LimitsEnabled":true})),
+            ("TorsionSpringConstraint",json!({"MaxTorque":{"$number":"-inf"}}),json!({"LimitEnabled":true})),
+            ("TorsionSpringConstraint",json!({"Stiffness":0,"Damping":0}),json!({"LimitsEnabled":true})),
+            ("LineForce",json!({"Magnitude":0}),json!({"Magnitude":-10})),
+            ("LineForce",json!({"MaxForce":0,"InverseSquareLaw":true}),json!({"InverseSquareLaw":false})),
+            ("VectorForce",json!({"Force":{"$vector3":[0,0,0]}}),json!({"Force":{"$vector3":[2,0,0]}})),
+            ("Torque",json!({"Torque":{"$vector3":[0,0,0]}}),json!({"Torque":{"$vector3":[2,0,0]}})),
+        ] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+            let mut props = json!({"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                "RelativeTo":1,"ReactionForceEnabled":true});
+            props.as_object_mut().unwrap().extend(off.as_object().unwrap().clone());
+            let mut store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"bob","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":false}},
+                {"id":"a","class_name":"Attachment","parent":"bob","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"base","properties":{}},
+                {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,"properties":props}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let ids = ["bob".to_owned(),"base".to_owned()];
+            for (seq,id,fields) in [
+                (7,"joint",off),
+                (8,"b",json!({"CFrame":{"position":[0,0,0],"rotation_id":2}})),
+                (9,"joint",on),
+            ] {
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":id,"fields":fields}
+                ]})).unwrap();
+                let view = store.view();
+                let rows = scene.reactions(&view,ids.iter(),|_|true,|_|0.);
+                let loads = scene.loads(&view,"bob",[2.;3]);
+                if seq<9 {
+                    assert!(rows.is_empty() && loads.is_ok(),"{class} {seq}: {loads:?}");
+                } else if matches!(class,"Torque"|"VectorForce") {
+                    assert_eq!(loads.err(),Some("attachment_force_unavailable"));
+                } else {
+                    assert_eq!(rows.len(),1,"{class}");
+                    assert_eq!(loads.err(),Some("distance_requires_coupled_body"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_joint_waits_for_late_pose_but_ignores_inactive_links() {
         for class in ["RodConstraint","RopeConstraint","SpringConstraint","PlaneConstraint",
             "BallSocketConstraint","UniversalConstraint","TorsionSpringConstraint",
@@ -1854,7 +2121,7 @@ mod scene_cache_tests {
                     "position":[0,0,0],"rotation_id":2},"Transform":{}}},
                 {"id":"b","class_name":"Attachment","parent":"bone","received_creation_complete":true,"properties":{}},
                 {"id":"joint","class_name":class,"parent":"ws","received_creation_complete":true,
-                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Stiffness":10.}}
             ]));
             let scene = Scene::build(&store.view(),&parents);
             assert!(matches!(scene.loads(&store.view(),"bob",[2.;3]),Err("distance_reference_unavailable")),"{class}");
@@ -2027,12 +2294,82 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn centered_line_force_resolves_rotated_support_mass_when_center_is_omitted() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("WedgePart".into(),"BasePart".into()),("MeshPart".into(),"BasePart".into())]);
+        for (class,expected) in [("WedgePart",[5.,0.,1.]),("Part",[5.,0.,1.]),("MeshPart",[4.,1.,0.])] {
+            let mut store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+                {"id":"base","class_name":class,"parent":"ws","properties":{"Anchored":true,
+                    "Shape":3,"Size":{"$vector3":[6,6,6]},"InitialSize":{"$vector3":[3,3,3]},
+                    "UnscaledVolume":27.,"UnscaledCofm":{"$vector3":[0.5,0,0]},
+                    "CFrame":{"position":[4,0,0],"rotation":[0,-1,0,1,0,0,0,0,1]},
+                    "AssemblyLinearVelocity":{"$vector3":[2,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,0,3]}}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "ApplyAtCenterOfMass":true,"Magnitude":8.}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let check = |store:&WorldStore, point| {
+                let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+                let d = &loads.positions[0];
+                assert_eq!(d.target,point,"{class}");
+                assert_eq!(d.support,[2.,0.,0.],"{class}");
+            };
+            check(&store,expected);
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+                {"kind":"set","sequence":7,"id":"base","fields":{"AssemblyCenterOfMass":{"$vector3":[9,8,7]}}}
+            ]})).unwrap();
+            check(&store,[9.,8.,7.]);
+        }
+    }
+
+    #[test]
+    fn centered_line_force_uses_translating_center_for_legacy_and_assembly_velocity() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LineForce".into(),"Constraint".into())]);
+        let mut store = created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+            {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+            {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":true,
+                "AssemblyCenterOfMass":{"$vector3":[4,0,0]},"CFrame":{"position":[4,2,0],"rotation_id":2},
+                "AssemblyLinearVelocity":{"$vector3":[1,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,0,3]}}},
+            {"id":"b","class_name":"Attachment","parent":"base","properties":{
+                "CFrame":{"position":[0,2,0],"rotation_id":2}}},
+            {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
+                "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                    "ApplyAtCenterOfMass":true,"Magnitude":8.}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        for legacy in [false,true] {
+            if legacy {
+                // At the part origin, spin contributes -6 along X.
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+                    {"kind":"set","sequence":7,"id":"base","fields":{"Velocity":{"$vector3":[-5,0,0]}}}
+                ]})).unwrap();
+            }
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3], angular:[0.;3] };
+            let out = dynamics::step_traced(&frame,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            assert!((out.linear[0]-1.).abs()<1e-8 && out.linear[1].abs()<1e-8,"legacy={legacy} {out:?}");
+            assert_eq!(loads.positions[0].support,[1.,0.,0.]);
+            assert!(loads.positions[0].pivot.is_none());
+        }
+    }
+
+    #[test]
     fn owned_line_force_respects_reaction_caps_and_application_points() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LineForce".into(),"Constraint".into())]);
         for (fixed,react,centered,inverse,magnitude,cap,force) in [
             (false,false,false,false,48.,1.,48.),
             (false,true,false,true,-960.,24.,-24.),
+            (false,true,false,true,-960.,f64::NEG_INFINITY,0.),
             (false,true,true,true,768.,90.,48.),
             (true,false,false,true,768.,90.,48.),
             (true,true,true,false,-48.,1.,-48.),
@@ -2050,7 +2387,8 @@ mod scene_cache_tests {
                     "CFrame":{"position":[0,1,0],"rotation_id":2}}},
                 {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
                     "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
-                        "Magnitude":magnitude,"InverseSquareLaw":inverse,"MaxForce":cap,
+                        "Magnitude":magnitude,"InverseSquareLaw":inverse,
+                        "MaxForce":if cap.is_infinite() {json!({"$number":"-inf"})} else {json!(cap)},
                         "ReactionForceEnabled":react,"ApplyAtCenterOfMass":centered}}
             ]));
             let view = store.view();
@@ -2156,6 +2494,8 @@ mod scene_cache_tests {
                 (11,json!({"WinchForce":10000.}),0.,3.),
                 (12,json!({"WinchTarget":5.}),0.,-3.),
                 (13,json!({"WinchEnabled":false}),0.,0.),
+                (14,json!({"WinchEnabled":true,"Length":4.,"WinchForce":{"$number":"-inf"}}),-4.,2.),
+                (15,json!({"Length":6.,"WinchForce":{"$number":"inf"}}),0.,-3.),
             ] {
                 store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                     {"kind":"set","sequence":seq,"id":"rope","fields":fields}
@@ -2199,9 +2539,10 @@ mod scene_cache_tests {
                     {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
                         "properties":{"Enabled":true,"Attachment0":{"$ref":a},"Attachment1":{"$ref":b},
                             "Length":if class=="RodConstraint" {free} else if limit {3.} else {6.},
-                            "WinchEnabled":true,"WinchForce":cap,"WinchTarget":free,
+                            "WinchEnabled":true,"WinchForce":if limit && reverse {json!({"$number":"-inf"})} else {json!(cap)},"WinchTarget":free,
                             "WinchSpeed":3.,"WinchResponsiveness":45.,"Restitution":0.,
-                            "Stiffness":120.,"Damping":12.,"FreeLength":free,"MaxForce":cap,
+                            "Stiffness":120.,"Damping":12.,"FreeLength":free,
+                            "MaxForce":if limit && reverse {json!({"$number":"-inf"})} else {json!(cap)},
                             "LimitsEnabled":limit,"MinLength":1.,"MaxLength":3.,
                             "LimitAngle0":30.,"LimitAngle1":60.}}
                 ]));
@@ -2301,6 +2642,104 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn stacked_line_forces_deliver_full_impulse_with_fixed_and_moving_supports() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LineForce".into(),"Constraint".into())]);
+        for fixed in [false,true] {
+            let mut nodes = json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false,
+                        "Anchored":fixed,"CFrame":{"position":[10,0,0],"rotation_id":2}}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}}
+            ]);
+            for i in 0..32 {
+                nodes.as_array_mut().unwrap().push(json!({"id":format!("line{i}"),"class_name":"LineForce",
+                    "parent":"ws","received_creation_complete":true,"properties":{"Attachment0":{"$ref":"a"},
+                        "Attachment1":{"$ref":"b"},"ReactionForceEnabled":true,"Magnitude":15.}}));
+            }
+            let store = created(nodes);
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",10.)] {
+                if fixed && x>0. { continue; }
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":37,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),if fixed {1} else {2},"{}",owner.report());
+            assert!((step.parts[0].linear[0]-1.).abs()<1e-9,"fixed={fixed}: {:?}",step.parts);
+            if !fixed { assert!((step.parts[1].linear[0]+0.5).abs()<1e-9); }
+        }
+    }
+
+    #[test]
+    fn one_way_followers_sample_thrust_without_changing_reference_flight() {
+        for class in ["LineForce","LinearVelocity","AngularVelocity","RocketPropulsion"] {
+            let rocket = class == "RocketPropulsion";
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),
+                ("BodyThrust".into(),"BodyMover".into()),(class.into(),if rocket {"BodyMover"} else {"Constraint"}.into())]);
+            let run = |enabled| {
+                let store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                    {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":2.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"1:2","class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":4.,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,"CanCollide":false}},
+                    {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                    {"id":"push","class_name":"BodyThrust","parent":"1:2",
+                        "properties":{"Force":{"$vector3":[960,0,0]},"Location":{"$vector3":[0,1,0]}}},
+                    {"id":"follow","class_name":class,"parent":if rocket {"1:1"} else {"ws"},"received_creation_complete":true,
+                        "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":enabled,
+                            "Active":enabled,"Target":{"$ref":"1:2"},"TargetOffset":{"$vector3":[0,10,0]},
+                            "CartoonFactor":0,"MaxSpeed":10,"MaxThrust":12000,"ThrustD":0,
+                            "RelativeTo":1,"ReactionForceEnabled":false,"ReactionTorqueEnabled":false,
+                            "ForceLimitsEnabled":false,"VectorVelocity":{"$vector3":[0,0,0]},"Magnitude":480.,
+                            "AngularVelocity":{"$vector3":[0,0,0]},"MaxTorque":if rocket {json!({"$vector3":[0,0,0]})} else {json!(10000.)}}}
+                ]));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,x) in [("1:1",0.),("1:2",10.)] {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":7,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                [1.,5.,17.].map(|tick| {
+                    let step = owner.advance(&view,&parents,9,true,tick/240.);
+                    assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+                    step.parts
+                })
+            };
+            let free = run(false);
+            let followed = run(true);
+            for (step,(baseline,pair)) in free.iter().zip(&followed).enumerate() {
+                let (b,expected) = (&pair[1],&baseline[1]);
+                for (x,y) in b.position.iter().chain(&b.rotation).chain(&b.linear).chain(&b.angular)
+                    .zip(expected.position.iter().chain(&expected.rotation).chain(&expected.linear).chain(&expected.angular)) {
+                    assert!((x-y).abs()<1e-9,"{class} step={step}: {b:?} vs {expected:?}");
+                }
+            }
+            let a = &followed[0][0];
+            if rocket {
+                assert!((a.linear[0]-10./2_f64.sqrt()).abs()<1e-8,"{a:?}");
+                let last = &followed[2][0];
+                assert!(last.linear[0]>last.linear[1]+0.2,"{last:?}");
+            } else if class=="AngularVelocity" {
+                assert!((a.angular[2]+1.5).abs()<1e-8,"{a:?}");
+            } else {
+                assert!((a.linear[0]-1.).abs()<1e-8,"{class} {a:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_pair_substeps_keep_moving_reference_time() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LineForce".into(),"Constraint".into()),("AlignPosition".into(),"Constraint".into()),
@@ -2320,7 +2759,7 @@ mod scene_cache_tests {
                 {"id":"c","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
                 {"id":"line","class_name":"LineForce","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":coupled,
-                        "Magnitude":0.,"ReactionForceEnabled":true}},
+                        "Magnitude":240.,"ReactionForceEnabled":true}},
                 {"id":"pull","class_name":"AlignPosition","parent":"ws","received_creation_complete":true,
                     "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"c"},"RigidityEnabled":true}},
                 {"id":"turn","class_name":"AlignOrientation","parent":"ws","received_creation_complete":true,
@@ -2337,6 +2776,9 @@ mod scene_cache_tests {
             let step = owner.advance(&view,&parents,9,true,1./60.);
             assert_eq!(step.parts.len(),2,"{}",owner.report());
             let p = &step.parts[0];
+            // A real reaction must reach the second body. A zero magnitude
+            // would silently exercise independent integration in both cases.
+            assert!((step.parts[1].linear[0] + if coupled {1.} else {0.}).abs()<1e-7);
             assert!((p.position[0]-0.2).abs()<1e-7,"coupled={coupled} {p:?}");
             assert!((p.rotation[3]-0.05_f64.sin()).abs()<1e-7,"coupled={coupled} {p:?}");
             assert!((p.linear[0]-12.).abs()<1e-7 && (p.angular[2]-3.).abs()<1e-7,"{p:?}");
@@ -2646,6 +3088,60 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn powerless_drives_do_not_wait_for_poses_or_couple_moving_parts() {
+        for (class,fields) in [
+            ("AlignPosition",json!({"MaxForce":0})),
+            ("AlignPosition",json!({"ForceLimitMode":1,"MaxAxesForce":{"$vector3":[0,-1,0]}})),
+            ("AlignOrientation",json!({"MaxTorque":0})),
+            ("AngularVelocity",json!({"MaxTorque":{"$number":"-inf"}})),
+            ("LinearVelocity",json!({"ForceLimitsEnabled":true,"MaxForce":0})),
+            ("LinearVelocity",json!({"ForceLimitsEnabled":true,"ForceLimitMode":1,
+                "VelocityConstraintMode":1,"MaxPlanarAxesForce":{"$vector2":[0,-1]}})),
+            ("LinearVelocity",json!({"ForceLimitsEnabled":true,"ForceLimitMode":1,
+                "VelocityConstraintMode":2,"MaxAxesForce":{"$vector3":[0,0,0]}})),
+        ] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
+            let mut props = json!({"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                "Enabled":true,"Mode":1,"RelativeTo":1,"RigidityEnabled":false,
+                "ReactionForceEnabled":true,"ReactionTorqueEnabled":true});
+            props.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            for complete in [false,true] {
+                let mut store = created(json!([
+                    {"id":"ws","class_name":"Workspace","properties":{}},
+                    {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                    {"id":"base","class_name":"Part","parent":"ws","properties":{"Anchored":false,
+                        "CFrame":{"position":[3,0,0],"rotation_id":2}}},
+                    {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":complete,"properties":{}},
+                    {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                    {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,"properties":props}
+                ]));
+                let view = store.view();
+                let scene = Scene::build(&view,&parents);
+                let ids = ["box".to_owned(),"base".to_owned()];
+                assert!(scene.reactions(&view,ids.iter(),|_|true,|_|0.).is_empty(),"{class} {fields}");
+                let loads = scene.loads(&view,"box",[2.;3]).unwrap_or_else(|e|panic!("{class} {fields}: {e}"));
+                assert!(loads.angular.is_none() && loads.velocity_drives.is_empty()
+                    && loads.positions.is_empty() && loads.orientations.is_empty());
+                let restored = match class {
+                    "LinearVelocity" => json!({"ForceLimitsEnabled":false}),
+                    "AngularVelocity" => json!({"MaxTorque":10}),
+                    _ => json!({"RigidityEnabled":true}),
+                };
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+                    {"kind":"set","sequence":7,"id":"drive","fields":restored}
+                ]})).unwrap();
+                let view = store.view();
+                if complete {
+                    assert_eq!(scene.reactions(&view,ids.iter(),|_|true,|_|0.).len(),1,"{class} {fields}");
+                } else {
+                    assert_eq!(scene.loads(&view,"box",[2.;3]).err(),Some("attachment_force_unavailable"),
+                        "{class} {fields}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn inactive_velocity_drives_and_alignment_ignore_pending_attachment_frames() {
         for class in ["AlignPosition","AlignOrientation","LinearVelocity","AngularVelocity","VectorForce","Torque"] {
             let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"Constraint".into())]);
@@ -2661,7 +3157,7 @@ mod scene_cache_tests {
                         {"id":"b","class_name":"Attachment","parent":target,"received_creation_complete":pending!="b","properties":{}},
                         {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
                             "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
-                                "Mode":1,"RelativeTo":1,"Enabled":true}}
+                                "Mode":1,"RelativeTo":1,"Enabled":true,"Torque":{"$vector3":[1,0,0]}}}
                     ]));
                     let view = store.view();
                     let scene = Scene::build(&view,&parents);
@@ -2702,6 +3198,37 @@ mod scene_cache_tests {
             let expected = if relative == 1 { [2./std::f64::consts::PI;2] } else { [1.,0.] };
             for i in 0..2 {
                 assert!((out.linear[i]-expected[i]).abs()<0.02,"relative={relative}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_wedge_support_uses_inferred_center_for_rope_and_alignment() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("WedgePart".into(),"BasePart".into())]);
+        for class in ["RopeConstraint","AlignPosition"] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{}},
+                {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                {"id":"a","class_name":"Attachment","parent":"box","received_creation_complete":true,"properties":{}},
+                {"id":"base","class_name":"WedgePart","parent":"ws","properties":{"Anchored":true,
+                    "Size":{"$vector3":[6,6,6]},"CFrame":{"position":[4,0,0],"rotation_id":2},
+                    "AssemblyAngularVelocity":{"$vector3":[0,0,std::f64::consts::TAU]}}},
+                {"id":"b","class_name":"Attachment","parent":"base","received_creation_complete":true,"properties":{}},
+                {"id":"drive","class_name":class,"parent":"ws","received_creation_complete":true,
+                    "properties":{"Enabled":true,"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "Length":4,"Mode":1,"RigidityEnabled":true,"ApplyAtCenterOfMass":true}}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            assert_eq!(loads.positions[0].pivot.unwrap().0,[4.,-1.,1.],"{class}");
+            if class == "AlignPosition" {
+                let frame = PartFrame { id:1, position:[4.,0.,0.], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[0.;3], angular:[0.;3] };
+                let out = dynamics::step_traced(&frame,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                for (actual,expected) in out.position.into_iter().zip([3.,-1.,0.]) {
+                    assert!((actual-expected).abs()<0.001,"{out:?}");
+                }
             }
         }
     }
@@ -2896,6 +3423,40 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn rotated_velocity_brakes_hold_under_load_with_packed_attachment_axes() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("LinearVelocity".into(),"Constraint".into()),("BodyForce".into(),"BodyMover".into())]);
+        let c = f64::from(std::f32::consts::FRAC_1_SQRT_2);
+        for count in [1,2] {
+            for mode in [0,1,2] {
+                let mut nodes = json!([
+                    {"id":"ws","class_name":"Workspace","properties":{}},
+                    {"id":"box","class_name":"Part","parent":"ws","properties":{"Mass":2.}},
+                    {"id":"a","class_name":"Attachment","parent":"box","properties":{"CFrame":{
+                        "position":[0,0,0],"rotation":[c,-c,0,c,c,0,0,0,1]}}},
+                    {"id":"push","class_name":"BodyForce","parent":"box",
+                        "properties":{"Force":{"$vector3":[480000,480000,0]}}}
+                ]);
+                for i in 0..count {
+                    nodes.as_array_mut().unwrap().push(json!({"id":format!("brake{i}"),"class_name":"LinearVelocity",
+                        "parent":"ws","received_creation_complete":true,"properties":{"Enabled":true,
+                            "RelativeTo":0,"Attachment0":{"$ref":"a"},"VelocityConstraintMode":mode,
+                            "LineDirection":{"$vector3":[1,0,0]},"LineVelocity":0,"PlaneVelocity":{"$vector2":[0,0]},
+                            "VectorVelocity":{"$vector3":[0,0,0]},"ForceLimitsEnabled":false}}));
+                }
+                let store = created(nodes);
+                let view = store.view();
+                let loads = Scene::build(&view,&parents).loads(&view,"box",[2.;3]).unwrap();
+                let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                    linear:[0.,0.,7.], angular:[0.;3] };
+                let out = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                assert!(out.linear[0].hypot(out.linear[1])<1e-8,"count={count} mode={mode}: {out:?}");
+                assert!((out.linear[2]-if mode==2 {0.} else {7.}).abs()<1e-9,"{out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn owned_linear_velocity_oblique_lines_share_load_without_stopping_free_axis() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),
             ("LinearVelocity".into(),"Constraint".into())]);
@@ -2964,6 +3525,12 @@ mod scene_cache_tests {
         advance(&store.view(),[0.,0.,7.],0.,[3.,4.,0.]);
         edit(&mut store,11,json!({"VectorVelocity":{"$vector3":[{"$number":"inf"},0.,0.]}}));
         assert_eq!(scene.loads(&store.view(),"box",[2.;3]).err(),Some("linear_drive_property_unavailable"));
+        edit(&mut store,12,json!({"ForceLimitMode":1,"VectorVelocity":{"$vector3":[3.,4.,0.]},
+            "MaxAxesForce":{"$vector3":[480.,{"$number":"-inf"},0.]}}));
+        advance(&store.view(),[0.,0.,7.],0.,[1.,0.,7.]);
+        edit(&mut store,13,json!({"VelocityConstraintMode":1,
+            "MaxPlanarAxesForce":{"$vector2":[{"$number":"-inf"},960.]}}));
+        advance(&store.view(),[0.,3.,0.],120.,[0.,2.5,-2.]);
     }
 
     #[test]
@@ -3137,6 +3704,125 @@ mod scene_cache_tests {
         // Fixed world force, rotating arm. Torque falls as the arm turns toward Y.
         assert!(turned.angular[2]>5.7 && turned.angular[2]<5.99, "{turned:?}");
         assert!((turned.linear[1]-4.).abs()<1e-9 && turned.linear[0].abs()<1e-9);
+        let actions = json!([
+            {"kind":"create","sequence":14,"node":{"id":"folder","class_name":"Folder","parent":"box","properties":{}}},
+            {"kind":"set","sequence":15,"id":"a","fields":{"Parent":{"$ref":"folder"}}}
+        ]);
+        sim.note_scene_actions(actions.as_array().unwrap());
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":actions})).unwrap();
+        assert_eq!(advance(&mut sim,&store.view(),"box").linear,turned.linear);
+        edit(&mut sim,&mut store,16,"folder",json!({"Parent":{"$ref":"other"}}));
+        assert_eq!(advance(&mut sim,&store.view(),"box").linear,[0.;3]);
+        assert_eq!(advance(&mut sim,&store.view(),"other").linear,turned.linear);
+    }
+
+    #[test]
+    fn inactive_body_movers_do_not_override_free_flight_or_require_missing_targets() {
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[1.,2.,0.], angular:[0.,0.,1.] };
+        for (class,props) in [
+            ("RocketPropulsion",json!({})),
+            ("RocketPropulsion",json!({"Active":false,"Target":{"$ref":"missing"}})),
+            ("RocketPropulsion",json!({"Active":true,"MaxThrust":0,"CartoonFactor":0})),
+            ("RocketPropulsion",json!({"Active":true,"MaxThrust":0,"MaxTorque":{"$vector3":[0,0,0]}})),
+            ("BodyVelocity",json!({"P":0,"Velocity":{"$vector3":[20,20,20]},"MaxForce":{"$vector3":[500,500,500]}})),
+            ("BodyVelocity",json!({"MaxForce":{"$vector3":[0,0,0]}})),
+            ("BodyPosition",json!({"P":0,"D":0})),
+            ("BodyGyro",json!({"MaxTorque":{"$vector3":[0,0,0]}})),
+            ("BodyAngularVelocity",json!({"P":0})),
+            ("BodyThrust",json!({"Force":{"$vector3":[0,0,0]}})),
+        ] {
+            let parents = HashMap::from([("Part".into(),"BasePart".into()),(class.into(),"BodyMover".into())]);
+            let store = created(json!([
+                {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+                {"id":"motor","parent":"box","class_name":class,"properties":props}
+            ]));
+            let scene = Scene::build(&store.view(),&parents);
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap_or_else(|e|panic!("{class}: {e}"));
+            let out = dynamics::step_traced(&frame,[2.;3],1./240.,120.,&loads,&[],&mut |_,_,_| {}).unwrap();
+            assert_eq!(out.linear,[1.,1.5,0.],"{class}");
+            assert!(loads.servo.is_none() && loads.angular.is_none(),"{class}");
+        }
+    }
+
+    #[test]
+    fn rocket_abort_restores_other_forces_in_a_cached_scene() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RocketPropulsion".into(),"BodyMover".into()),("BodyForce".into(),"BodyMover".into())]);
+        let mut store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+            {"id":"rocket","parent":"box","class_name":"RocketPropulsion",
+                "properties":{"Active":false,"MaxThrust":0,"TargetOffset":{"$vector3":[20,0,0]},
+                    "MaxTorque":{"$vector3":[100,100,0]}}},
+            {"id":"lift","parent":"box","class_name":"BodyForce","properties":{"Force":{"$vector3":[0,240,0]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        for (seq,active) in [(4,false),(5,true),(6,false)] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"rocket","fields":{"Active":active}}
+            ]})).unwrap();
+            let loads = scene.loads(&store.view(),"box",[2.;3]);
+            let out = dynamics::step_traced(&frame,[2.;3],1./240.,120.,&loads.unwrap(),&[],&mut |_,_,_| {}).unwrap();
+            assert_eq!(out.linear,[0.;3]);
+            if active {
+                assert!(out.angular[1] < 0. && out.angular[1] >= -0.312501, "{out:?}");
+            } else {
+                assert_eq!(out.angular,[0.;3]);
+            }
+        }
+    }
+
+    #[test]
+    fn rocket_tracks_moving_target_with_world_offset_and_limited_thrust() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("RocketPropulsion".into(),"BodyMover".into())]);
+        let store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+            {"id":"goal","class_name":"Part","properties":{"Anchored":false,
+                "CFrame":{"$cframe":{"position":[5,0,0],"rotation":[0,0,1,0,1,0,-1,0,0]}},
+                "AssemblyLinearVelocity":{"$vector3":[0,100,0]}}},
+            {"id":"rocket","parent":"box","class_name":"RocketPropulsion","properties":{
+                "Active":true,"Target":{"$ref":"goal"},"TargetOffset":{"$vector3":[5,0,0]},
+                "MaxThrust":480,"MaxSpeed":12,"ThrustD":0,"CartoonFactor":0}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        let step = |dt| dynamics::step_traced(&frame,[2.;3],dt,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        let first = step(1./240.);
+        assert_eq!(first.linear,[1.,0.,0.]);
+        let later = step(0.1);
+        assert!(later.linear[0]>7. && later.linear[1]>7. && later.linear[2]==0.,"{later:?}");
+        assert!((later.linear[0].hypot(later.linear[1])-12.).abs()<1e-7);
+        assert_eq!(later.angular,[0.;3]);
+    }
+
+    #[test]
+    fn damping_only_movers_brake_without_targets_until_gain_returns() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),
+            ("BodyPosition".into(),"BodyMover".into()),("BodyGyro".into(),"BodyMover".into())]);
+        let mut store = created(json!([
+            {"id":"box","class_name":"Part","properties":{"Mass":2.}},
+            {"id":"spring","parent":"box","class_name":"BodyPosition",
+                "properties":{"P":0,"D":480,"MaxForce":{"$vector3":[1000,1000,1000]}}},
+            {"id":"gyro","parent":"box","class_name":"BodyGyro",
+                "properties":{"P":0,"D":320,"MaxTorque":{"$vector3":[1000,1000,1000]}}}
+        ]));
+        let scene = Scene::build(&store.view(),&parents);
+        let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+        let frame = PartFrame { id:1, position:[10.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[2.,0.,0.], angular:[0.,0.,2.] };
+        let out = dynamics::step_traced(&frame,[2.;3],1./240.,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
+        assert!((out.linear[0]-1.).abs()<1e-8 && (out.angular[2]-1.).abs()<1e-8,"{out:?}");
+        for (seq,id,error) in [(4,"gyro","invalid_angular_drive"),(5,"spring","position_servo_property_unavailable")] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":id,"fields":{"P":100}}
+            ]})).unwrap();
+            assert_eq!(scene.loads(&store.view(),"box",[2.;3]).err(),Some(error));
+        }
     }
 
     #[test]
@@ -3716,6 +4402,42 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn passive_wedge_sweep_reaches_beyond_the_box_center_radius() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        for (shape,solid) in [(3,false),(4,false),(3,true),(4,true)] {
+            let y = if shape==3 {-2.3} else {-2.8};
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","received_creation_complete":true,
+                    "properties":{"Gravity":0.,"TouchesUseCollisionGroups":false}},
+                {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":shape,"CanTouch":true,"NetworkOwnerV3":9,"Size":{"$vector3":[1,12,1]}}},
+                {"id":"1:8","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"CanTouch":true,"CanCollide":solid,
+                        "Size":{"$vector3":[1.2,1,0.3]},"CFrame":{"position":[0,y,7.7],"rotation_id":2}}},
+                {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":"1:1","received_sequence":view.sequence(),
+                "created_sequence":view.read_only_node("1:1").unwrap().created_sequence(),"received_owner":9,
+                "cframe":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            owner.advance(&view,&parents,9,true,0.);
+            let h = 1./240.;
+            owner.simulation.bodies.get_mut("1:1").unwrap().frame.angular[0] = std::f64::consts::PI/h;
+            let step = owner.advance(&view,&parents,9,true,h);
+            let sim = &owner.simulation;
+            assert_eq!(step.parts.len(),1,"{shape} {:?}",sim.skipped);
+            if solid {
+                // The stationary center of mass can only acquire linear
+                // velocity from an impact during this half-turn.
+                assert!(step.parts[0].linear.iter().any(|v|v.abs()>1e-6),"{shape} {:?}",step.parts[0]);
+            } else {
+                assert_eq!((sim.begins,sim.ends,sim.active.len()),(1,1,0),"{shape} {:?}",step.parts[0]);
+            }
+        }
+    }
+
+    #[test]
     fn owned_sensor_counts_thin_contacts_between_rotating_beam_samples() {
         let store=created(json!([
             {"id":"ws","class_name":"Workspace","properties":{}},
@@ -3729,7 +4451,7 @@ mod scene_cache_tests {
             let start=PartFrame{id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
                 linear:[0.;3],angular:[0.,turns*std::f64::consts::TAU,0.]};
             let flips=crate::rust_host::frame_phases::local_physics::owned_arc_flips(
-                &start,[0.;3],[20.,1.,0.04],1.,&scene.listeners[0],1,[0.;3],None,false,false);
+                &start,[0.;3],[20.,1.,0.04],1.,&scene.listeners[0],1,([0.;3],None),None,false,false);
             assert_eq!(flips,4*turns.abs() as usize,"{turns}");
         }
     }
@@ -4199,6 +4921,42 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn centered_line_force_between_unequal_wedges_uses_both_mass_centers() {
+        let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("LineForce".into(),"Constraint".into())]);
+        for reacts in [false,true] {
+            let store = created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":0.}},
+                {"id":"1:1","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":2.,"Size":{"$vector3":[6,6,6]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"1:2","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":4.,"Size":{"$vector3":[6,12,12]},"NetworkOwnerV3":9,"CanCollide":false}},
+                {"id":"a","class_name":"Attachment","parent":"1:1","received_creation_complete":true,"properties":{}},
+                {"id":"b","class_name":"Attachment","parent":"1:2","received_creation_complete":true,"properties":{}},
+                {"id":"pull","class_name":"LineForce","parent":"ws","received_creation_complete":true,
+                    "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},
+                        "Magnitude":4896.,"InverseSquareLaw":true,"ReactionForceEnabled":reacts,"ApplyAtCenterOfMass":true}}
+            ]));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,x) in [("1:1",0.),("1:2",10.)] {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            let step = owner.advance(&view,&parents,9,true,1./240.);
+            assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+            // Centers (0,-1,1) and (10,-2,2): distance squared 102, force 48.
+            for (p,factor) in step.parts.iter().zip([1.,if reacts {-0.5} else {0.}]) {
+                for (actual,axis) in p.linear.iter().zip([10.,-1.,1.]) {
+                    assert!((actual-0.1*factor*axis/102_f64.sqrt()).abs()<1e-8,"{reacts} {p:?}");
+                }
+                assert_eq!(p.angular,[0.;3]);
+            }
+        }
+    }
+
+    #[test]
     fn owned_wedges_position_reaction_uses_both_mass_centers() {
         let parents = HashMap::from([("WedgePart".into(),"BasePart".into()),("AlignPosition".into(),"Constraint".into())]);
         for reacts in [false,true] {
@@ -4413,6 +5171,127 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_mesh_uses_scaled_received_inertia_even_with_zero_offset() {
+        let store=created(json!([
+            {"id":"ws","class_name":"Workspace"},
+            {"id":"m","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"CollisionFidelity":2,"Size":{"$vector3":[4,2,2]},
+                    "InitialSize":{"$vector3":[2,2,2]},"UnscaledVolume":4.,
+                    "UnscaledVolInertiaDiags":{"$vector3":[1.6,1.6,1.6]},
+                    "UnscaledVolInertiaOffDiags":{"$vector3":[0,0,0]},
+                    "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]));
+        let loads=Scene::default().loads(&store.view(),"m",[4.,2.,2.]).unwrap();
+        let (center,inverse)=**loads.wedge.as_ref().unwrap();
+        assert_eq!(center,[0.;3]);
+        for (i,moment) in [3.2,8.,8.].into_iter().enumerate() {
+            assert!((inverse[i][i]*moment-1.).abs()<1e-6);
+        }
+        // A unit-mass isotropic tensor must keep a non-principal spin
+        // constant, even when the bounding box is elongated.
+        let mut store=store;
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","sequence":3,"id":"m","fields":{
+                "UnscaledVolInertiaDiags":{"$vector3":[1.6,1.,1.]}}}
+        ]})).unwrap();
+        let loads=Scene::default().loads(&store.view(),"m",[4.,2.,2.]).unwrap();
+        let mut frame=PartFrame{id:1,position:[0.;3],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[2.,3.,0.]};
+        crate::rust_host::frame_phases::local_physics::owned_box_flight(
+            &mut frame,[4.,2.,2.],[0.;3],[0.;3],None,0.1,&[],&loads).unwrap();
+        assert!(frame.angular[2].abs()<1e-6,"{frame:?}");
+    }
+
+    #[test]
+    fn moving_mesh_revisions_refresh_mass_center_and_inertia() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into())]);
+        let mut store=created(json!([
+            {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+            {"id":"m","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[6,2,4]},
+                "PhysicalConfigData":{"$bytes_hex":platform_hex(1)},"CollisionFidelity":0,
+                "Mass":64.,"CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}}
+        ]));
+        let mut sim=Simulation::default();
+        sim.refresh_scene(&store.view(),&parents);
+        let initial=sim.scene.loads(&store.view(),"m",[6.,2.,4.]).unwrap();
+        assert_eq!(initial.mass,64.);
+        let mut size=[6.,2.,4.];
+        for (fields,mass) in [
+            (json!({"PhysicalConfigData":{"$bytes_hex":platform_hex(3)}}),48.),
+            (json!({"Size":{"$vector3":[12,2,4]}}),96.),
+            (json!({"Mass":91.}),91.),
+            (json!({"CollisionFidelity":2}),192.),
+            (json!({"CollisionFidelity":0,"Mass":90.}),90.),
+        ] {
+            let seq=store.view().sequence()+1;
+            let rows=vec![json!({"kind":"set","sequence":seq,"id":"m","fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            sim.observe_scene_actions(&rows);
+            let view=store.view();
+            sim.refresh_scene(&view,&parents);
+            if fields.get("Size").is_some() { size[0]=12.; }
+            let actual=sim.scene.body_mass(&view,"m",size).unwrap();
+            assert!((actual-mass).abs()<1e-6,"revision {seq}: {actual} vs {mass}");
+            let loads=sim.scene.loads(&view,"m",size).unwrap();
+            if fields["CollisionFidelity"]==2 {
+                assert!(loads.moving_mesh.is_none());
+            } else {
+                let scale=size[0]/6.;
+                assert!((loads.center_offset()[0]+scale*2./3.).abs()<1e-8);
+                assert!((loads.mesh_tensor.unwrap()[0][1]-scale*8./27.).abs()<1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn owned_mesh_missing_volume_uses_solid_platforms_not_gap() {
+        let parents=HashMap::from([("MeshPart".into(),"TriangleMeshPart".into()),
+            ("TriangleMeshPart".into(),"BasePart".into())]);
+        for (kind,volume,reported) in [(1,32.,false),(3,24.,false),(5,26.,false),(3,23.,true)] {
+            let store=created(json!([
+                {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
+                {"id":"m","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":false,"CanCollide":true,"Size":{"$vector3":[6,2,4]},
+                    "PhysicalConfigData":{"$bytes_hex":platform_hex(kind)},"CollisionFidelity":0,
+                    "InitialSize":{"$vector3":[6,2,4]},
+                    "UnscaledVolume":if reported {json!(volume)} else {Value::Null},
+                    "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}}
+            ]));
+            let view=store.view();
+            let mut scene=Scene::build(&view,&parents);
+            let mut grid=crate::save_game::terrain::Liquid::default();
+            grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+            scene.water=Some(Arc::new(grid));
+            let size=[6.,2.,4.];
+            let mass=scene.body_mass(&view,"m",size).unwrap();
+            assert!((mass-2.*volume).abs()<1e-6,"kind {kind}: mass {mass}");
+            let loads=scene.loads(&view,"m",size).unwrap();
+            assert!((loads.mesh_volume.unwrap()-volume).abs()<1e-6);
+            if kind == 3 {
+                // The right platform is a ramp with half the left box's mass.
+                let center = loads.center_offset();
+                for (actual,expected) in center.into_iter().zip([-2./3.,-1./9.,2./9.]) {
+                    assert!((actual-expected).abs()<1e-8,"center {center:?}");
+                }
+                let tensor = loads.mesh_tensor.as_ref().unwrap();
+                assert!((tensor[0][1]-8./27.).abs()<1e-8);
+                assert!((tensor[0][2]+16./27.).abs()<1e-8);
+            } else if kind == 1 {
+                let tensor = loads.mesh_tensor.as_ref().expect("missing platform inertia");
+                for (i,expected) in [5./3.,17./3.,14./3.].into_iter().enumerate() {
+                    assert!((tensor[i][i]-expected).abs()<1e-8,"tensor {tensor:?}");
+                }
+            }
+            let mut p=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3]};
+            assert!(loads.water_step(scene.water.as_ref().unwrap(),&mut p,size,120.,1./240.,false));
+            assert_eq!(p.angular,[0.;3]);
+        }
+    }
+
+    #[test]
     fn owned_mesh_mass_revisions_and_water_use_scaled_volume() {
         let mut store=created(json!([
             {"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}},
@@ -4528,6 +5407,49 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn fully_wet_owned_mesh_uses_received_inertia_and_buoyancy_center() {
+        let mut grid=crate::save_game::terrain::Liquid::default();
+        grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+        let tensor=[[0.25,0.,0.],[0.,0.25,0.],[0.,0.,0.25]];
+        let inverse=crate::rust_host::frame_phases::local_physics::inverse_wedge_tensor(tensor,4.).unwrap();
+        let loads=crate::owned_part_dynamics::Loads {
+            mass:4.,mesh_volume:Some(4.),mesh_tensor:Some(Box::new(tensor)),
+            wedge:Some(Box::new(([0.5,0.,0.],inverse))),..Default::default()
+        };
+        let mut frame=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[4.,0.,0.]};
+        let h=1./240.;
+        assert!(loads.water_step(&grid,&mut frame,[2.;3],120.,h,false));
+        assert_eq!(frame.linear,[0.,120.*h,0.]);
+        assert_eq!(frame.angular[2],0.);
+        let expected=4./(1.+0.3*h*2.)/(1.+8.*h);
+        assert!((frame.angular[0]-expected).abs()<1e-9,"{frame:?}");
+    }
+
+    #[test]
+    fn owned_water_drag_uses_wet_spin_and_off_center_slip() {
+        let mut grid=crate::save_game::terrain::Liquid::default();
+        grid.receive(&water_packet(&[1,255,0,0,0,129,7,0]));
+        let size=[2.,2.,2.];
+        let loads=crate::owned_part_dynamics::Loads {
+            mass:8.,inverse_moments:[3./16.;3],..Default::default()
+        };
+        let mut frame=PartFrame{id:1,position:[-4.,4.,4.],rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3],angular:[0.,0.,6.]};
+        let h=1./240.;
+        assert!(loads.water_step(&grid,&mut frame,size,0.,h,false));
+        let drag=0.3*h*24_f64.sqrt();
+        let expected=6./(1.+drag)/(1.+8.*h);
+        assert!((frame.angular[2]-expected).abs()<1e-9,"{frame:?}");
+        assert_eq!(frame.linear,[0.;3]);
+        frame.position[1]=8.;
+        frame.angular=[0.,0.,6.];
+        assert!(loads.water_step(&grid,&mut frame,size,0.,h,false));
+        assert!(frame.linear[0]<0. && frame.angular[2]<6./(1.+4.*h),"{frame:?}");
+        assert!(frame.linear[0]+0.5*frame.angular[2]>0.,"drag reversed slip");
+    }
+
+    #[test]
     fn owned_compound_mesh_water_excludes_the_gap() {
         let size=[24.,2.,4.];
         let mut grid=crate::save_game::terrain::Liquid::default();
@@ -4544,7 +5466,7 @@ mod scene_cache_tests {
             assert!(loads.water_step(&grid,&mut p,size,120.,1./240.,false));
             assert!((p.linear[1]-0.5).abs()<1e-8,"{p:?}");
             let sample=|center,rotation|crate::rust_host::geometry::terrain_voxels::water::received_mesh(
-                &grid,loads.moving_mesh.as_ref().unwrap(),center,rotation,size).unwrap();
+                &grid,loads.moving_mesh.as_ref().unwrap(),center,rotation,size,None).unwrap();
             let wet=sample(p.position,&p.rotation);
             let y=if kind==5 {3.8} else {4.};
             assert!((wet.center[0]+4.).abs()<1e-8 && (wet.center[1]-y).abs()<1e-8,"{wet:?}");

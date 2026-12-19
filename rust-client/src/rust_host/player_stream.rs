@@ -6,7 +6,19 @@ use mlua::{Lua, Value};
 use serde_json::Value as Json;
 use std::{rc::Rc, sync::Arc, time::Instant};
 
-const SETTINGS: &[(&str, &str)] = &[
+macro_rules! workspace_settings {
+    ($(($key:literal, $kind:literal)),* $(,)?) => {
+        pub(in crate::rust_host) const SETTINGS: &[(&str, &str, &str)] = &[
+            $(($key, $kind, concat!("property:", $key))),*
+        ];
+    };
+}
+
+workspace_settings! {
+    ("AuthorityMode", "AuthorityMode"),
+    ("NextGenerationPhysicsSolver", "RolloutState"),
+    ("PredictiveStreamingMode", "PredictiveStreamingMode"),
+    ("StreamOutBehavior", "StreamOutBehavior"),
     ("StreamingEnabled", "bool"),
     ("StreamingAdaptiveRadius", "bool"),
     ("StreamingMinRadius", "int"),
@@ -18,18 +30,68 @@ const SETTINGS: &[(&str, &str)] = &[
     ("ReplicationFrequency", "ReplicationMode"),
     ("ReplicationThroughput", "ReplicationMode"),
     ("InsertPoint", "Vector3"),
-];
+}
 
 pub(super) fn install_settings(ctx: &WorldRef) {
-    for &(key, _) in SETTINGS {
+    for &(key, _, _) in SETTINGS {
         world::register_class_keyed_getter(ctx, "Workspace", key, setting);
     }
     world::register_class_keyed_getter(ctx, "Player", "FrustumStreaming", setting);
 }
 
-fn workspace_value(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
-    world::stored_property(ctx, id, key)
-        .or_else(|| client_data::keyed_record(lua, ctx, "workspaceSettings", key))
+fn streaming_settings(lua: &Lua, ctx: &WorldRef) -> (Option<bool>, f64) {
+    let ws = ctx.borrow().services.get("Workspace").cloned();
+    let property = |key: &str| {
+        let id = ws.as_deref()?;
+        world::stored_property(ctx, id, key)
+            .or_else(|| client_data::keyed_record(lua, ctx, "workspaceSettings", key))
+    };
+    // A missing flag is not proof that streaming is disabled: the
+    // receive owner may already have observed stream regions.
+    let enabled = property("StreamingEnabled").and_then(|v| v.as_bool());
+    let range = property("StreamingMinRadius")
+        .and_then(|v| radius(&v).map(|n| n as f64))
+        .unwrap_or(64.)
+        .clamp(1., 512.);
+    (enabled, range)
+}
+
+pub(in crate::rust_host) fn refresh_requests(lua: &Lua, ctx: &WorldRef) {
+    let Some(queue) = lua.app_data_ref::<Arc<Prefetch>>().map(|q| q.clone()) else { return };
+    if queue.active() {
+        let (enabled, range) = streaming_settings(lua, ctx);
+        queue.refresh_settings(enabled, range);
+    }
+}
+
+pub(in crate::rust_host) fn received_settings(
+    lua: &Lua, ctx: &WorldRef, delta: &Json, actions: &[Json],
+    starting_sequence: u64, previous_player: Option<&str>,
+) {
+    let Some(queue) = lua.app_data_ref::<Arc<Prefetch>>().map(|q| q.clone()) else { return };
+    if !queue.active() { return; }
+    let w = ctx.borrow();
+    if super::live_local_player(&w) != previous_player {
+        // Requests are scoped to the player that started the yielding call.
+        queue.cancel_all();
+        return;
+    }
+    let workspace = w.services.get("Workspace").map(String::as_str);
+    let affected = delta.get("services").and_then(|s| s.get("Workspace")).is_some()
+        || delta.get("client_api").is_some()
+        || actions.iter().any(|action| {
+            if action["sequence"].as_u64().unwrap_or(0) <= starting_sequence { return false; }
+            let id = action["id"].as_str().or_else(|| action["node"]["id"].as_str());
+            if id.is_none() || id != workspace { return false; }
+            action["kind"] != "set" || ["StreamingEnabled", "StreamingMinRadius"].iter().any(|key| {
+                action["property"].as_str() == Some(*key) || action["fields"].get(*key).is_some()
+            })
+        });
+    drop(w);
+    if affected {
+        let (enabled, range) = streaming_settings(lua, ctx);
+        queue.refresh_settings(enabled, range);
+    }
 }
 
 fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
@@ -47,7 +109,7 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
             client_data::keyed_record(lua, ctx, "frustumStreaming", &uid.to_string()),
         )
     } else {
-        let Some(&(_, kind)) = SETTINGS.iter().find(|(name, _)| *name == key) else {
+        let Some(&(_, kind, _)) = SETTINGS.iter().find(|(name, _, _)| *name == key) else {
             return Ok(None);
         };
         (
@@ -59,7 +121,7 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
     Ok(match kind {
         "bool" => raw.as_bool().map(Value::Boolean),
         "int" => radius(&raw).map(Value::Integer),
-        "Vector3" => raw.as_array().filter(|a| a.len() == 3).and_then(|a| {
+        "Vector3" => raw.get("$vector3").unwrap_or(&raw).as_array().filter(|a| a.len() == 3).and_then(|a| {
             let number = |i: usize| a[i].as_f64().map(|n| n as f32).filter(|n| n.is_finite());
             Some(Value::Vector(mlua::Vector::new(
                 number(0)?,
@@ -67,14 +129,27 @@ fn setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Optio
                 number(2)?,
             )))
         }),
-        name => match raw.as_str() {
-            Some(item) => enums::enum_item(lua, name, item).ok().map(Value::UserData),
-            None => match raw.as_i64().and_then(|v| i32::try_from(v).ok()) {
-                Some(v) => enums::enum_item_by_value(lua, name, v)?.map(Value::UserData),
-                None => None,
-            },
+        name => match client_data::enum_code(name, &raw) {
+            Some(code) => enums::enum_item_by_value(lua, name, code)?.map(Value::UserData),
+            None => None,
         },
     })
+}
+
+pub(in crate::rust_host) fn observed_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    use crate::rust_host::{compat_members, values};
+    // A stored value masks host updates, even when its topic is removed.
+    if world::stored_property(ctx, id, key).is_some() {
+        return None;
+    }
+    let value = match setting(lua, ctx, id, key).ok()? {
+        Some(value) => value,
+        None => {
+            let class = if key == "FrustumStreaming" { "Player" } else { "Workspace" };
+            values::from_json(lua, &compat_members::client_default(class, key)?).ok()?
+        }
+    };
+    values::to_json(lua, &value).ok()
 }
 
 fn radius(value: &Json) -> Option<i64> {
@@ -123,14 +198,7 @@ pub(super) fn getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
             let Some(queue) = lua.app_data_ref::<Arc<Prefetch>>().map(|q| q.clone()) else {
                 return Ok(None);
             };
-            let ws = ctx.borrow().services.get("Workspace").cloned();
-            let property = |key: &str| {
-                ws.as_ref()
-                    .and_then(|ws| workspace_value(lua, &ctx, ws, key))
-            };
-            // A missing flag is not proof that streaming is disabled: the
-            // receive owner may already have observed stream regions.
-            let enabled = property("StreamingEnabled").and_then(|v| v.as_bool());
+            let (enabled, radius) = streaming_settings(lua, &ctx);
             if enabled == Some(false) {
                 return Ok(None);
             }
@@ -139,10 +207,6 @@ pub(super) fn getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
                     "RequestStreamAroundAsync requires a yieldable thread",
                 ));
             }
-            let radius = property("StreamingMinRadius")
-                .and_then(|v| radius(&v).map(|n| n as f64))
-                .unwrap_or(64.)
-                .clamp(1., 512.);
             let Some(ticket) =
                 queue.request(pos, radius, timeout, enabled == Some(true), Instant::now())
             else {

@@ -2,16 +2,326 @@
 use super::*;
 
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
+    // A fixed hinge or prismatic rail has a single degree of freedom
+    // even when mounted at the edge. The hinge drive includes orbital
+    // inertia; a prismatic rail locks rotation and translates as a unit.
+    let fixed_axis = matches!(mc.kind, ConstraintKind::Hinge(_)
+        | ConstraintKind::Prismatic { spin: None, .. })
+        && (mc.ep0.body().is_none() != mc.ep1.body().is_none());
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
             !non_zero_vec3(*velocity) && !non_zero_vec3(*angular),
         ConstraintEndpoint::Assembly { asm_idx, local_pos, .. } => {
             let body = &bodies[*asm_idx];
             let center = body.inertia.as_ref().map_or([0.; 3], |mass| mass.center);
-            body.joint_count == 1 && body.movers.is_empty() && body.humanoid_id.is_none()
-                && !body.controller_driven && len3(sub3(*local_pos, center)) < 1e-8
+            // The slider sweep accounts for gravity per endpoint. A flying
+            // humanoid on a rail has no ground reaction or walking solver.
+            let flying_rail = body.humanoid_flying && matches!(mc.kind, ConstraintKind::Prismatic { .. });
+            body.joint_count == 1 && body.movers.is_empty() && (body.humanoid_id.is_none() || flying_rail)
+                && !body.controller_driven && (fixed_axis || len3(sub3(*local_pos, center)) < 1e-8)
         }
     })
+}
+
+// Split a polynomial at its turning points so a brief crossing with
+// both endpoints on the same side isn't missed. Times are fractions of
+// one frame. Only sign-changing roots matter; grazing needs no impulse.
+fn roots(c: &[f64], out: &mut [f64; 4]) -> usize {
+    let degree = c.len() - 1;
+    if degree == 0 { return 0; }
+    if c[degree] == 0. { return roots(&c[..degree], out); }
+    if degree == 1 {
+        let t = -c[0] / c[1];
+        if t > 0. && t < 1. { out[0] = t; return 1; }
+        return 0;
+    }
+    if degree == 2 {
+        let disc = c[1]*c[1] - 4.*c[2]*c[0];
+        if disc <= 0. { return 0; }
+        let q = -0.5 * (c[1] + disc.sqrt().copysign(c[1]));
+        let (a, b) = (q / c[2], c[0] / q);
+        let mut count = 0;
+        for t in [a.min(b), a.max(b)] {
+            if t > 0. && t < 1. {
+                out[count] = t;
+                count += 1;
+            }
+        }
+        return count;
+    }
+    let mut derivative = [0.; 4];
+    for i in 1..=degree { derivative[i-1] = c[i] * i as f64; }
+    let mut cuts = [0.; 4];
+    let n = roots(&derivative[..degree], &mut cuts);
+    cuts[n] = 1.;
+    let value = |t: f64| c.iter().rev().fold(0., |v, a| v*t+a);
+    let mut count = 0;
+    let mut left = 0.;
+    for &right in &cuts[..=n] {
+        let first = value(left);
+        let last = value(right);
+        if (first < 0. && last > 0.) || (first > 0. && last < 0.) {
+            let (mut lo, mut hi) = (left, right);
+            // Try Newton inside the bracket. Keep a bounded bisection
+            // fallback for flat derivatives and nearly grazing contacts.
+            let mut t = (lo + hi) * 0.5;
+            for iteration in 0..60 {
+                let error = value(t);
+                if error == 0. { hi = t; break; }
+                if (error < 0.) == (first < 0.) { lo = t; } else { hi = t; }
+                if iteration < 12 {
+                    let slope = derivative[..degree].iter().rev().fold(0., |v, a| v*t+a);
+                    let next = t - error / slope;
+                    if next == t { hi = t; break; }
+                    if next > lo && next < hi {
+                        t = next;
+                        continue;
+                    }
+                }
+                t = (lo + hi) * 0.5;
+            }
+            out[count] = hi;
+            count += 1;
+            // Only the top-level distance polynomial needs a hit time.
+            // Its derivatives must still supply every turning point.
+            if degree == 4 { return count; }
+        }
+        left = right;
+    }
+    count
+}
+
+// Pure vertical travel intersects a sphere at two fixed heights, even
+// when the attachment starts off-axis. Solve for both in constant time.
+fn vertical_crossing(delta: [f64; 3], travel: f64, drop: f64, radius: f64) -> Option<f64> {
+    let height2 = radius * radius - (delta[0] * delta[0] + delta[2] * delta[2]);
+    if height2 <= 0. { return None; }
+    let height = height2.sqrt();
+    let mut first = 1.;
+    for target in [height, -height] {
+        let gap = delta[1] - target;
+        let disc = travel * travel - 4. * drop * gap;
+        if disc <= 0. { continue; }
+        // Use the product of roots for the near hit to avoid cancellation.
+        let q = -0.5 * (travel + disc.sqrt().copysign(travel));
+        for t in [q / drop, gap / q] {
+            if t > 0. && t < first { first = t; }
+        }
+    }
+    (first < 1.).then_some(first)
+}
+
+fn accelerated_stop(delta: [f64;3], velocity: [f64;3], drop: f64, dt: f64,
+    min: f64, max: f64) -> Option<f64> {
+    let travel = scale3(velocity, dt);
+    let distance = len3(delta);
+    let reach = len3(travel) + drop.abs();
+    if distance + reach < max && (min <= 0. || distance - reach > min) { return None; }
+    // |delta + travel*t + Y*drop*t²|² = radius².
+    let hit = |radius: f64| {
+        if travel[0] == 0. && travel[2] == 0. && drop != 0. {
+            return vertical_crossing(delta, travel[1], drop, radius).map(|t| t * dt);
+        }
+        let c = [dot3(delta, delta) - radius*radius, 2.*dot3(delta, travel),
+            dot3(travel, travel) + 2.*delta[1]*drop, 2.*travel[1]*drop, drop*drop];
+        let mut times = [0.; 4];
+        (roots(&c, &mut times) > 0).then_some(times[0] * dt)
+    };
+    // A launch away from an engaged stop can return to that same
+    // boundary. The root at t=0 is excluded by roots().
+    let radial = dot3(delta, travel);
+    let outer = ((distance < max || (distance == max && radial < 0.)) && distance + reach >= max)
+        .then(|| hit(max)).flatten();
+    let inner = (min > 0. && (distance > min || (distance == min && radial > 0.))
+        && distance - reach <= min).then(|| hit(min)).flatten();
+    match (outer, inner) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => outer.or(inner),
+    }
+}
+
+#[test]
+fn diagonal_crossing_uses_first_of_multiple_hits() {
+    // At t=1/4 the point is (3,4,0), moving outward through radius 5.
+    // At t=1 it is back inside, so endpoint tests alone miss both hits.
+    let start = [2.75, 1., 0.];
+    let speed = [1., 16., 0.];
+    let hit = accelerated_stop(start, speed, -16., 1., 0., 5.).unwrap();
+    assert!((hit - 0.25).abs() < 1e-12);
+}
+
+#[test]
+fn vertical_crossing_checks_both_heights_and_skips_tangencies() {
+    // At a horizontal offset of 3 the radius-5 boundary lies at y=±4.
+    for sign in [-1., 1.] {
+        let start = [3., 2. * sign, 0.];
+        let t = vertical_crossing(start, -8. * sign, -8. * sign, 5.).unwrap();
+        assert!((t - 0.5).abs() < 1e-12);
+        assert_eq!(vertical_crossing(start, 8. * sign, -8. * sign, 5.), None);
+    }
+    assert_eq!(vertical_crossing([3., 4., 0.], -2., 4., 5.), Some(0.5));
+}
+
+#[test]
+fn accelerated_stop_separates_grazing_from_short_crossings() {
+    let start = [0., 3., 0.];
+    let speed = [0., 4., 0.];
+    assert_eq!(accelerated_stop(start, speed, -4., 1., 0., 4.), None);
+    let depth = 1e-10;
+    let hit = accelerated_stop(start, speed, -4., 1., 0., 4. - depth).unwrap();
+    assert!((hit - (0.5 - depth.sqrt()/2.)).abs() < 1e-9);
+}
+
+#[test]
+fn accelerated_stop_finds_first_crossing_even_if_the_endpoint_returns() {
+    // y = 3 + 8t(1-t) crosses 4 twice; y = 3 - 8t(1-t) crosses 2 twice.
+    let first = (1. - 0.5_f64.sqrt()) / 2.;
+    for sign in [-1., 1.] {
+        let t = accelerated_stop([0., 3., 0.], [0., 8.*sign, 0.], -8.*sign, 1., 2., 4.);
+        assert!((t.unwrap() - first).abs() < 1e-12);
+    }
+}
+
+// A single chord can cut inside the orbit and miss a narrow obstacle.
+// Bound its sagitta by a fraction of the bob's smallest half extent.
+pub(super) fn sweep_steps(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>,
+    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>,
+) -> usize {
+    let ends = [mc.ep0.body(), mc.ep1.body()];
+    let active = |b: &SimulatedAssembly| b.can_collide || (sensors.is_some() && b.can_touch);
+    if !ends.iter().flatten().any(|&i| active(&bodies[i])) { return 1; }
+    let length = match mc.kind {
+        ConstraintKind::Rod { length, .. } | ConstraintKind::Rope { length, .. } => length,
+        ConstraintKind::Spring { max_length, .. } => max_length,
+        _ => return 1,
+    };
+    if length < 1e-6 { return 1; }
+    let (p, _, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+    if ma + mb <= 0. { return 1; }
+    let delta = sub3(q, p);
+    let gap = length - len3(delta);
+    let mut speed = sub3(u, v);
+    let launch_speed = len3(speed);
+    let mut catch = None;
+    let accel = if ma == 0. { -gravity } else if mb == 0. { gravity } else { 0. };
+    let slack = gap > (length * 1e-5).min(1e-5);
+    let releasing = gap == 0. && dot3(delta, speed) < -1e-6 * length;
+    if accel != 0. && (matches!(mc.kind, ConstraintKind::Spring { .. })
+        || (matches!(mc.kind, ConstraintKind::Rope { .. }) && (slack || releasing))) {
+        let (min, factor) = match mc.kind {
+            ConstraintKind::Spring { min_length, .. } => (min_length, 1.),
+            _ => (0., 0.5),
+        };
+        let kick = accel * dt * factor;
+        catch = accelerated_stop(delta, speed, kick * dt, dt, min, length);
+        if catch.is_none() { return 1; }
+        speed[1] += kick;
+    } else if let ConstraintKind::Spring { min_length, .. } = mc.kind {
+        if min_length > 0. {
+            catch = springs::compression(delta, speed, min_length, dt).map(|(time, _)| time);
+        }
+        if catch.is_none() {
+            let Some((time, _)) = crossing(delta, speed, length, dt) else { return 1 };
+            catch = Some(time);
+        }
+    } else if gap.abs() > (length * 1e-5).min(1e-5) {
+        if gap < 0. || !matches!(mc.kind, ConstraintKind::Rope { .. }) { return 1; }
+        let Some((time, _)) = crossing(delta, speed, length, dt) else { return 1 };
+        catch = Some(time);
+    }
+    let angle = len3(cross3(delta, speed)) * dt / (length * length);
+    let drift = scale3(add3(scale3(v, mb), scale3(u, ma)), dt / (ma + mb));
+    // With two free ends gravity moves the orbit's center, not its
+    // relative angle. Bound both the tangent and the accelerated path,
+    // including upward launches that reverse before the end of the step.
+    let free_pair = ma > 0. && mb > 0.;
+    let mut translation = Aabb3::from_center_extents([0.; 3], [0.; 3]).swept(drift);
+    if free_pair {
+        let factor = if matches!(mc.kind, ConstraintKind::Spring { .. }) { 1. } else { 0.5 };
+        translation = translation.swept([0., -gravity * dt * dt * factor, 0.]);
+    }
+    let mut required = 0;
+    for (end, inverse) in ends.into_iter().zip([ma, mb]) {
+        let Some(i) = end else { continue };
+        let bob = &bodies[i];
+        if !active(bob) { continue; }
+        let radius = length * inverse / (ma + mb);
+        let half = bob.collision_half();
+        let tolerance = 0.25 * half[0].min(half[1]).min(half[2]).max(1e-5);
+        // R(1 - cos(theta/2)) <= R theta²/8.
+        let steps = ((angle * (radius / (8. * tolerance)).sqrt()).ceil() as usize).max(1);
+        if steps <= required || (steps == 1 && catch.is_none()) { continue; }
+        let extent = len3(half) + len3(sub3(bob.center(), bob.pos));
+        let reach = if catch.is_some() {
+            // The acceleration can cancel the launch by the end of the
+            // frame, even when the intermediate sweep reaches a stop.
+            launch_speed.max(len3(speed)) * dt * inverse / (ma + mb)
+        } else { angle.min(2.) * radius } + extent;
+        let mut area = Aabb3::from_center_extents(bob.center(), [reach; 3]);
+        area.min = add3(area.min, translation.min);
+        area.max = add3(area.max, translation.max);
+        // A small anchor inside the orbit should not subdivide the whole
+        // world. Keep candidates on the chord: those need subdivision too
+        // to avoid reporting a collision through the empty interior.
+        let inner = if matches!(mc.kind, ConstraintKind::Rod { .. }) {
+            let turn = if free_pair { angle } else { angle + gravity.abs() * dt * dt / length };
+            radius * (1. - turn * turn / 8.) - extent - TOUCH_MARGIN
+        } else { 0. };
+        let origin = add3(p, scale3(delta, ma / (ma + mb)));
+        let intersects = |bounds: &Aabb3| {
+            if !area.overlaps(bounds, TOUCH_MARGIN) { return false; }
+            if inner <= 0. { return true; }
+            // Bound the farthest corner in the translating orbit frame.
+            let mut far2 = 0.;
+            for k in 0..3 {
+                let lo = bounds.min[k] - origin[k] - translation.max[k];
+                let hi = bounds.max[k] - origin[k] - translation.min[k];
+                far2 += (lo * lo).max(hi * hi);
+            }
+            far2 >= inner * inner
+        };
+        if sweep_candidate(bob, bodies, ends, colliders, sensors, dt, gravity, area, intersects) {
+            required = steps;
+        }
+    }
+    if required > 0 {
+        if let Some(time) = catch { catches.push(time); }
+    }
+    required.max(1)
+}
+
+pub(super) fn sweep_candidate(
+    bob: &SimulatedAssembly, bodies: &[SimulatedAssembly], ends: [Option<usize>; 2],
+    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64, gravity: f64,
+    area: Aabb3, intersects: impl Fn(&Aabb3) -> bool,
+) -> bool {
+    let observe = sensors.is_some() && bob.can_touch;
+    let relevant = |solid, touch| (bob.can_collide && solid) || (observe && touch);
+    let mut passive_hit = false;
+    if let Some(passive) = sensors.filter(|_| observe) {
+        passive.visit(area, |_, bounds| {
+            passive_hit = intersects(&bounds);
+            !passive_hit
+        });
+    }
+    passive_hit || colliders.nearby(area).any(|(_, c)|
+        relevant(c.can_collide, c.can_touch) && intersects(&c.bounds))
+        || bodies.iter().enumerate().any(|(j, other)| {
+            if !relevant(other.can_collide, other.can_touch) || ends.contains(&Some(j)) { return false; }
+            let extent = len3(other.collision_half()) + len3(sub3(other.center(), other.pos));
+            let mut path = Aabb3::from_center_extents(other.center(), [extent; 3])
+                .swept(scale3(other.lin_vel, dt));
+            // Bound both the initial tangent and the full gravity kick.
+            // Combining the two displacements first can hide the apex.
+            if !other.humanoid_flying {
+                let fall = gravity * dt * dt;
+                path.min[1] -= fall.max(0.);
+                path.max[1] -= fall.min(0.);
+            }
+            intersects(&path)
+        })
 }
 
 pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> Option<f64> {
@@ -22,16 +332,126 @@ pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> O
     Some((length-distance-inward)/h)
 }
 
-// RATTLE position impulse in the relative frame of two centered ends.
-// Preserve the tangential half-step velocity. The radial component must
-// put the end of the straight drift on the sphere, not on its tangent.
+pub(super) struct Impact {
+    pub(super) end: [f64; 3],
+    pub(super) speed: [f64; 3],
+    pub(super) change: [f64; 3],
+    pub(super) shift: [f64; 3],
+}
+
+// Solve |delta + speed*t| = length for the outward crossing. The
+// rationalized root avoids cancellation when the rope is almost taut.
+pub(super) fn impact(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
+) -> Option<Impact> {
+    let ConstraintKind::Rope { length, restitution, .. } = mc.kind else { return None };
+    if length <= 0. { return None; }
+    let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    let delta = sub3(q, p);
+    let speed = sub3(u, v);
+    extension(delta, speed, length, restitution, h)
+}
+
+fn crossing(delta: [f64; 3], speed: [f64; 3], length: f64, h: f64) -> Option<(f64, f64)> {
+    let end = add3(delta, scale3(speed, h));
+    let slack = length * length - dot3(delta, delta);
+    if slack < 0. || dot3(end, end) <= length * length { return None; }
+    let a = dot3(speed, speed);
+    let b = dot3(delta, speed);
+    let root = (b*b + a*slack).sqrt();
+    let outward = root / length;
+    let time = if b > 0. { slack / (root + b) } else { (root - b) / a };
+    Some((time, outward))
+}
+
+pub(super) fn extension(
+    delta: [f64; 3], speed: [f64; 3], length: f64, restitution: f64, h: f64,
+) -> Option<Impact> {
+    let (time, outward) = crossing(delta, speed, length, h)?;
+    let end = add3(delta, scale3(speed, h));
+    let mut point = add3(delta, scale3(speed, time));
+    let mut velocity = speed;
+    let mut remaining = (h - time).max(0.);
+    let mut radial = outward;
+    // The inward speed at one end of a chord is the outward speed at
+    // the other. Bound work for nearly elastic, grazing trajectories;
+    // the ordinary position solver handles any outstanding violation.
+    for _ in 0..32 {
+        let normal = scale3(point, length.recip());
+        let inward = if radial > BOUNCE_VELOCITY_THRESHOLD { restitution * radial } else { 0. };
+        velocity = sub3(velocity, scale3(normal, radial + inward));
+        if inward == 0. {
+            // Once radial motion is arrested, travel along the sphere.
+            // Rotating position and velocity together preserves angular
+            // momentum instead of shortening the tangent by projection.
+            let axis = cross3(normal, velocity);
+            let tangent = len3(axis);
+            if tangent > 0. {
+                let turn = axis_angle_matrix(scale3(axis, tangent.recip()), remaining * tangent / length);
+                point = mul_mat_vec(&turn, point);
+                velocity = mul_mat_vec(&turn, velocity);
+            }
+            remaining = 0.;
+            break;
+        }
+        let chord = 2. * length * inward / dot3(velocity, velocity);
+        if chord >= remaining || chord <= 0. { break; }
+        if restitution == 1. {
+            // Equal chords rotate both the hit point and the reflected
+            // velocity by the same angle. Skip whole chords in O(1).
+            let count = (remaining / chord).floor();
+            let axis = cross3(normal, velocity);
+            let tangent = len3(axis);
+            if tangent <= 1e-12 * inward {
+                if count % 2. == 1. {
+                    point = scale3(point, -1.);
+                    velocity = scale3(velocity, -1.);
+                }
+            } else {
+                let turn = axis_angle_matrix(scale3(axis, tangent.recip()),
+                    count * 2. * inward.atan2(tangent));
+                point = mul_mat_vec(&turn, point);
+                velocity = mul_mat_vec(&turn, velocity);
+            }
+            remaining %= chord;
+            break;
+        }
+        point = add3(point, scale3(velocity, chord));
+        remaining -= chord;
+        radial = inward;
+    }
+    let shift = sub3(add3(point, scale3(velocity, remaining)), end);
+    Some(Impact { end, speed, change: sub3(velocity, speed), shift })
+}
+
+impl Impact {
+    pub(super) fn resolve(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+        let (p, _, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
+        let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+        // A collision or speed clamp invalidates the predicted free flight.
+        // In that case leave the stop to the ordinary position solver.
+        if ma + mb <= 0. || len3(sub3(sub3(q, p), self.end)) > 1e-8
+            || len3(sub3(sub3(u, v), self.speed)) > 1e-8 { return; }
+        for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
+            if let Some(i) = ep.body() {
+                let fraction = weight / (ma + mb);
+                bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(self.change, fraction));
+                bodies[i].pos = add3(bodies[i].pos, scale3(self.shift, fraction));
+            }
+        }
+    }
+}
+
+// Drift between gravity half-kicks. Integrate the circular arc in the
+// relative frame, using its chord for the ordinary collision sweep.
 pub(super) fn drift(
     mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], h: f64, gravity: f64,
-) {
+) -> Option<Impact> {
     let (length, rope) = match mc.kind {
         ConstraintKind::Rod { length, limits: None } => (length, false),
         ConstraintKind::Rope { length, winch: None, .. } => (length, true),
-        _ => return,
+        _ => return None,
     };
     let state = |ep: &ConstraintEndpoint| match *ep {
         ConstraintEndpoint::Static { world_pos, .. } => (world_pos, [0.; 3], 0.),
@@ -42,11 +462,11 @@ pub(super) fn drift(
     };
     let (p, v, ma) = state(&mc.ep0);
     let (q, u, mb) = state(&mc.ep1);
-    if ma + mb <= 0. { return; }
+    if ma + mb <= 0. { return None; }
     let delta = sub3(q, p);
     let relative = sub3(u, v);
     let distance = len3(delta);
-    if distance < 1e-6 || (distance - length).abs() > 1e-5 { return; }
+    if length < 1e-6 || (distance - length).abs() > (length * 1e-5).min(1e-5) { return None; }
     let axis = scale3(delta, distance.recip());
     let radial = dot3(relative, axis);
     // Leave an actual outward impact to the restitution solver. A resting
@@ -54,17 +474,37 @@ pub(super) fn drift(
     let relative_g = if ma == 0. { gravity } else if mb == 0. { -gravity } else { 0. };
     if matches!(mc.kind, ConstraintKind::Rope { restitution, .. } if restitution > 0.)
         && radial + axis[1] * relative_g * h * 0.5 > BOUNCE_VELOCITY_THRESHOLD {
-        return;
+        return None;
     }
     let tangent = sub3(relative, scale3(axis, radial));
-    let Some(target) = radial_rate(length,distance,tangent,h) else { return };
-    if rope && radial <= target { return; }
-    let impulse = (target - radial) / (ma + mb);
+    let speed = len3(tangent);
+    // A rope cannot push. An inward launch follows a straight line
+    // until the next outward crossing, even on a long step.
+    if rope && radial + axis[1] * relative_g * h * 0.5 < -1e-6 { return None; }
+    let angle = speed * h / length;
+    let (chord, after) = if angle < 1e-5 {
+        let target = radial_rate(length, distance, tangent, h)?;
+        if rope && radial <= target { return None; }
+        (add3(tangent, scale3(axis, target)), None)
+    } else {
+        if rope && radial < 0. && len3(add3(delta, scale3(relative, h))) <= length {
+            return None;
+        }
+        let (sin, cos) = angle.sin_cos();
+        let chord = add3(scale3(axis, (length*cos - distance)/h), scale3(tangent, sin/angle));
+        let after = sub3(scale3(tangent, cos), scale3(axis, speed*sin));
+        (chord, Some(after))
+    };
+    let impulse = scale3(sub3(chord, relative), (ma + mb).recip());
     for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
         if let Some(i) = ep.body() {
-            bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(axis, weight * impulse));
+            bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(impulse, weight));
         }
     }
+    after.map(|velocity| Impact {
+        end: add3(delta, scale3(chord, h)), speed: chord,
+        change: sub3(velocity, chord), shift: [0.; 3],
+    })
 }
 
 pub(super) fn limits(ctx: &world::WorldRef, id: &str) -> Option<[f64; 2]> {
@@ -79,10 +519,19 @@ pub(super) fn limits(ctx: &world::WorldRef, id: &str) -> Option<[f64; 2]> {
 }
 
 pub(super) fn outside(delta: [f64; 3], a: &[f64; 9], b: &[f64; 9], angles: [f64; 2]) -> bool {
-    let distance = len3(delta);
-    distance > 1e-9
-        && (dot3(col0(a), delta) < distance * (angles[0].cos() - 1e-8)
-            || -dot3(col0(b), delta) < distance * (angles[1].cos() - 1e-8))
+    dot3(delta, delta) > 1e-18
+        && (cone_error(delta, a, angles[0]) > JOINT_REST_ANGLE
+            || cone_error(scale3(delta, -1.), b, angles[1]) > JOINT_REST_ANGLE)
+}
+
+// A cosine tolerance loses resolution near both 0 and 180 degrees.
+// Use the signed angular gap for wake, projection and velocity stops.
+fn cone_error(delta: [f64; 3], frame: &[f64; 9], limit: f64) -> f64 {
+    if limit >= std::f64::consts::PI {
+        return 0.;
+    }
+    let axis = col0(frame);
+    len3(cross3(axis, delta)).atan2(dot3(axis, delta)) - limit
 }
 
 // A fixed end can only pivot the rod itself. At a movable end, rotate
@@ -110,12 +559,10 @@ fn cone_pose(
 }
 
 pub(super) fn cone_turn(delta:[f64;3],r:&[f64;9],limit:f64) -> Option<([f64;3],f64)> {
+    let excess = cone_error(delta, r, limit);
+    if excess <= 0. { return None; }
     let dir = normalize3(delta);
     let axis = col0(&r);
-    let cosine = dot3(axis, dir);
-    if cosine >= limit.cos() {
-        return None;
-    }
     let cross = cross3(axis, dir);
     let len = len3(cross);
     let normal = if len > 1e-10 {
@@ -123,7 +570,6 @@ pub(super) fn cone_turn(delta:[f64;3],r:&[f64;9],limit:f64) -> Option<([f64;3],f
     } else {
         col1(&r)
     };
-    let excess = len.atan2(cosine) - limit;
     Some((normal,excess))
 }
 
@@ -175,12 +621,12 @@ pub(super) fn cone_rate(
     relative: [f64; 3],
     limit: f64,
 ) -> ([f64; 3], f64) {
+    if limit >= std::f64::consts::PI || cone_error(delta, r, limit) < -1e-8 {
+        return ([0.; 3], 0.);
+    }
     let dir = normalize3(delta);
     let axis = col0(r);
     let cosine = dot3(axis, dir);
-    if limit >= std::f64::consts::PI || cosine > limit.cos() + 1e-8 {
-        return ([0.; 3], 0.);
-    }
     let tangent = if limit < 1e-8 {
         normalize3(sub3(relative, scale3(dir, dot3(relative, dir))))
     } else {
@@ -189,13 +635,30 @@ pub(super) fn cone_rate(
     (tangent, dot3(relative, tangent))
 }
 
+#[test]
+fn cone_stops_only_at_the_boundary_near_parallel_and_opposite_axes() {
+    use std::f64::consts::PI;
+    let frame = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+    for limit in [0.00005, PI - 0.00005] {
+        let direction = |angle: f64| [angle.cos(), angle.sin(), 0.];
+        let outward = [-limit.sin(), limit.cos(), 0.];
+        let inside = direction(limit - 0.00002);
+        assert_eq!(cone_rate(inside, &frame, outward, limit).1, 0.);
+        assert!(cone_rate(direction(limit), &frame, outward, limit).1 > 0.99999);
+        let beyond = direction(limit + 0.00002);
+        assert!(outside(beyond, &frame, &frame, [limit, PI]));
+        let (_, turn) = cone_turn(beyond, &frame, limit).unwrap();
+        assert!((turn - 0.00002).abs() < 1e-12);
+    }
+}
+
 pub(super) fn project(
     mc: &MechanicalConstraintSpec,
     bodies: &mut [SimulatedAssembly],
     length: f64,
     limits: Option<[f64; 2]>,
 ) -> bool {
-    if length <= 1e-9 {
+    if length == 0. {
         return physics_socket::pin(mc, bodies);
     }
     let (a, b) = (&mc.ep0, &mc.ep1);
@@ -206,7 +669,7 @@ pub(super) fn project(
     }
     let delta = sub3(q, p);
     let dist = len3(delta);
-    let dir = if dist > 1e-9 {
+    let dir = if dist > 0. {
         scale3(delta, 1. / dist)
     } else {
         col0(&r)
@@ -234,7 +697,8 @@ pub(super) fn project(
     }
     let (p, _, v, ..) = eval_endpoint(a, bodies);
     let (q, _, u, ..) = eval_endpoint(b, bodies);
-    let dir = normalize3(sub3(q, p));
+    let delta = sub3(q, p);
+    let dir = separation_axis(delta, len3(delta), sub3(u, v));
     let speed = dot3(sub3(u, v), dir);
     constrain(a, b, bodies, q, dir, speed);
     changed || speed.abs() > 1e-8

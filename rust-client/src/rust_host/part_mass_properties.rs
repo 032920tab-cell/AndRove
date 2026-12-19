@@ -17,10 +17,19 @@ const KEYS: [&str; 9] = [
 /// Every input but the received Mass itself.
 const SHAPE_INPUTS: u16 = (1 << KEYS.len()) - 2;
 pub(crate) fn is_input(key: &str) -> bool {
-    matches!(key, "shape" | "MaterialVariantSerialized") || KEYS.contains(&key)
+    matches!(key, "shape" | "MaterialVariantSerialized" | "PhysicalConfigData" | "CollisionFidelity") || KEYS.contains(&key)
+}
+
+const HULL_KEYS: [&str;2] = ["PhysicalConfigData","CollisionFidelity"];
+#[derive(Default)]
+struct HullInput {
+    fields: [Option<Json>;2],
+    revisions: [u64;2],
+    local: [bool;2],
 }
 
 pub(crate) struct Observation {
+    hull: Option<Box<HullInput>>,
     class: String,
     world: Option<Weak<RefCell<world::World>>>,
     received: bool,
@@ -49,6 +58,12 @@ impl Observation {
             )
         };
         Ok(Self {
+            hull: is_triangle_mesh(&class).then(|| Box::new(HullInput {
+                fields: HULL_KEYS.map(|key| world::get_property(ctx,id,key).ok()),
+                revisions: HULL_KEYS.map(|key| world::get_property_revision(ctx,id,key).unwrap_or(0)),
+                local: HULL_KEYS.map(|key| world::local_fields(&ctx.borrow(),id)
+                    .is_some_and(|fields| fields.contains_key(key))),
+            })),
             class,
             world: Some(Rc::downgrade(ctx)),
             received,
@@ -77,6 +92,11 @@ impl Observation {
             })
         });
         Self {
+            hull: is_triangle_mesh(&class).then(|| Box::new(HullInput {
+                fields: HULL_KEYS.map(|key| node["properties"].get(key).cloned()),
+                revisions: HULL_KEYS.map(|key| node["property_revisions"][key].as_u64().unwrap_or(0)),
+                ..Default::default()
+            })),
             world: None,
             received,
             local: 0,
@@ -91,6 +111,15 @@ impl Observation {
         }
     }
     pub(crate) fn update(&mut self, fields: &BTreeMap<&str, &Json>, sequence: Option<u64>) {
+        if let Some(hull) = &mut self.hull {
+            for (i,key) in HULL_KEYS.iter().enumerate() {
+                if let Some(value) = fields.get(key) {
+                    hull.fields[i] = Some((**value).clone());
+                    hull.local[i] = sequence.is_none();
+                    if let Some(seq) = sequence { hull.revisions[i] = seq; }
+                }
+            }
+        }
         for (i, key) in KEYS.iter().enumerate() {
             // Schema-typed wire size is projected into Size before the host.
             // An untyped raw field must not change a public mass observation.
@@ -130,10 +159,19 @@ impl Observation {
         let variant = self.values[4].as_ref().and_then(Json::as_str);
         crate::rust_host::material_history::report_current(&ctx, material, variant, sequence)
     }
+    // A collision edit changes inferred mass, but not an explicit volume.
+    // Apply the same rule to a report on any member of a welded assembly.
+    fn hull_report_current(&self, sequence: u64) -> bool {
+        self.hull.as_ref().is_none_or(|h| (!h.local.contains(&true)
+            && h.revisions.iter().all(|&r| r <= sequence))
+            || self.values[1].as_ref().and_then(|s| read_size(s).ok()).and_then(|size|
+                scaled_mesh_geometry(size,self.values[7].as_ref(),self.values[8].as_ref())).is_some())
+    }
     pub(crate) fn read(&self) -> mlua::Result<f64> {
         let current_report = self.received
             && self.local & SHAPE_INPUTS == 0
             && self.revisions[0] >= *self.revisions[1..].iter().max().unwrap()
+            && self.hull_report_current(self.revisions[0])
             && self.material_report_current(self.revisions[0]);
         if current_report {
             if let Some(value) = self.values[0].as_ref().filter(|v| !v.is_null()) {
@@ -158,7 +196,10 @@ impl Observation {
             }
             return Ok(mass as f64);
         }
-        let volume = primitive_volume(size, read_shape(&self.class, self.values[2].as_ref())?);
+        let volume = match self.hull.as_ref().and_then(|h| hull_properties(&h.fields,size)) {
+            Some((v,_,_)) => v,
+            None => primitive_volume(size, read_shape(&self.class, self.values[2].as_ref())?),
+        };
         let mass = volume * self.density()?;
         if !mass.is_finite() || mass <= 0. || mass > f32::MAX as f64 {
             return Err(err("Mass exceeds finite positive range"));
@@ -280,6 +321,7 @@ pub(crate) fn assembly_inputs_current(
         .revisions
         .iter()
         .all(|revision| *revision <= sequence)
+        && observation.hull_report_current(sequence)
         && observation.material_report_current(sequence))
 }
 
@@ -312,6 +354,7 @@ pub(in crate::rust_host) fn volume(ctx: &WorldRef, id: &str, size: [f64; 3]) -> 
             if let Some((_, v)) = mesh_geometry(class, size, get("InitialSize").as_ref(), get("UnscaledVolume").as_ref()) {
                 return f64::from(v);
             }
+            if let Some((v,_,_)) = hull_moments(ctx,id,size) { return v; }
         }
         let value = world::get_property(ctx, id, "Shape").ok();
         return primitive_volume(size, read_shape(class, value.as_ref()).unwrap_or(1));
@@ -338,14 +381,12 @@ fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
         // A TrussPart's physical mass is its box (Roblox: volume x density).
         // Terrain's is its Size box too (checked: 2044x252x2044 x Plastic's 0.7),
         // and so is a TriangleMeshPart's without mesh geometry (`mesh_geometry`).
-        "Seat" | "VehicleSeat" | "TrussPart" | "Terrain" => Ok(1),
+        "VehicleSeat" | "TrussPart" | "Terrain" => Ok(1),
+        // Partial Seat records can omit Shape; keep their existing box fallback.
+        "Seat" if value.is_none() => Ok(1),
         _ if is_triangle_mesh(class) => Ok(1),
-        // Part's subclasses (SpawnLocation, FlagStand, SkateboardPlatform) take its Shape.
-        _ if world::class_chain(class).iter().any(|c| c == "Part") => value
-            .and_then(|v| v.get("$enum"))
-            .filter(|e| e["type"] == "PartType")
-            .and_then(|e| e["value"].as_i64())
-            .filter(|v| (0..=4).contains(v))
+        _ if crate::collision_world::ShapeKind::has_shape(class) => value
+            .and_then(world_aliases::received_part_type)
             .ok_or_else(|| err("mass geometry requires a known PartType")),
         _ => Err(err("mass geometry is unavailable for this part class")),
     }
@@ -362,7 +403,7 @@ pub(super) fn anchored(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
         .as_bool()
         .ok_or_else(|| err("assembly Anchored state is unavailable"))
 }
-fn is_triangle_mesh(class: &str) -> bool {
+pub(super) fn is_triangle_mesh(class: &str) -> bool {
     world::class_chain(class).iter().any(|c| c == "TriangleMeshPart")
 }
 /// A MeshPart's or union's mass geometry. Roblox (checked with real meshes, 6 Dec
@@ -386,6 +427,32 @@ fn mesh_geometry(
     scaled_mesh_geometry(size,initial,unscaled)
 }
 
+/// Convert volume inertia into unit-mass covariance before nonuniform scaling.
+/// I = trace(C) Id - C, so C = trace(I)/2 Id - I. Off-diagonal components
+/// are assumed to be XY, XZ, YZ, matching the local mesh packing convention.
+pub(crate) fn received_mesh_covariance(
+    size: [f64; 3], get: impl Fn(&str) -> Option<Json>,
+) -> Option<[[f64; 3]; 3]> {
+    let diagonal = vector3(&get("UnscaledVolInertiaDiags")?)?;
+    let [xy, xz, yz] = vector3(&get("UnscaledVolInertiaOffDiags")?)?;
+    let volume = get("UnscaledVolume")?;
+    let (scale, _) = scaled_mesh_geometry(size, get("InitialSize").as_ref(), Some(&volume))?;
+    let half_trace = diagonal.iter().sum::<f64>() * 0.5;
+    let [x, y, z] = diagonal.map(|v| half_trace - v);
+    // Reject impossible second moments and singular tensors before inversion.
+    let minor = x*y - xy*xy;
+    let det = minor*z - x*yz*yz - y*xz*xz - 2.*xy*xz*yz;
+    if !(x > 0. && minor > 0. && det > 0. && det.is_finite()) {
+        return None;
+    }
+    let c = [[x,-xy,-xz],[-xy,y,-yz],[-xz,-yz,z]];
+    let volume = volume.as_f64()?;
+    let scaled = std::array::from_fn(|i| std::array::from_fn(|j| {
+        c[i][j] / volume * f64::from(scale[i]) * f64::from(scale[j])
+    }));
+    Some(scaled)
+}
+
 pub(crate) fn scaled_mesh_geometry(
     size: [f64;3], initial: Option<&Json>, unscaled: Option<&Json>,
 ) -> Option<([f32;3],f32)> {
@@ -407,6 +474,36 @@ fn vector3(value: &Json) -> Option<[f64; 3]> {
     }
     Some(out)
 }
+type Moments = (f64,[f64;3],[[f64;3];3]);
+
+// The decoder shares hulls by content and fidelity. A weak key avoids
+// retaining their vertices when its own cache evicts the asset.
+type HullEntry = (std::sync::Weak<crate::physical_config::Hulls>, Option<Moments>);
+thread_local! {
+    static UNIT_MOMENTS: RefCell<std::collections::HashMap<usize,HullEntry>> = RefCell::default();
+}
+
+fn hull_properties(fields: &[Option<Json>;2], size: [f64;3]) -> Option<Moments> {
+    let mode = fields[1].as_ref().and_then(crate::physical_config::fidelity);
+    let hulls = crate::physical_config::collision_hulls(fields[0].as_ref()?,mode)?;
+    let key = std::sync::Arc::as_ptr(&hulls) as usize;
+    let (volume,center,cov) = UNIT_MOMENTS.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some((_,moments)) = entries.get(&key) { return *moments; }
+        if entries.len() >= 512 { entries.clear(); }
+        let moments = FixedGeometry::from_hulls(hulls.scaled_to([1.;3])).solid_moments();
+        entries.insert(key,(std::sync::Arc::downgrade(&hulls),moments));
+        moments
+    })?;
+    Some((volume*size.iter().product::<f64>(),
+        std::array::from_fn(|i|center[i]*size[i]),
+        std::array::from_fn(|i|std::array::from_fn(|j|cov[i][j]*size[i]*size[j]))))
+}
+
+pub(super) fn hull_moments(ctx: &WorldRef, id: &str, size: [f64;3]) -> Option<Moments> {
+    hull_properties(&HULL_KEYS.map(|key| world::get_property(ctx,id,key).ok()),size)
+}
+
 /// A TriangleMeshPart's centre of mass from its mesh geometry, if it has some.
 pub(in crate::rust_host) fn mesh_center(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
     let class = ctx.borrow().nodes.class_name(id)?.to_owned();
@@ -415,8 +512,10 @@ pub(in crate::rust_host) fn mesh_center(ctx: &WorldRef, id: &str) -> Option<[f64
     }
     let get = |key| world::get_property(ctx, id, key).ok();
     let size = read_size(&get("Size")?).ok()?;
-    let (scale, _) = mesh_geometry(&class, size, get("InitialSize").as_ref(), get("UnscaledVolume").as_ref())?;
-    let cofm = get("UnscaledCofm").and_then(|v| vector3(&v)).unwrap_or([0.; 3]);
+    let geometry = mesh_geometry(&class, size, get("InitialSize").as_ref(), get("UnscaledVolume").as_ref());
+    let (Some((scale,_)),Some(cofm)) = (geometry,get("UnscaledCofm").and_then(|v| vector3(&v))) else {
+        return hull_moments(ctx,id,size).map(|m|m.1).or(geometry.map(|_|[0.;3]));
+    };
     Some(std::array::from_fn(|i| {
         let c = cofm[i] as f32 * scale[i];
         if c.is_finite() { c as f64 } else { 0. }

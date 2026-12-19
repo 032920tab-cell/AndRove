@@ -192,17 +192,13 @@ pub(super) fn marker(lua: &Lua) -> Result<Table> {
 impl DeadlineInterrupt {
     pub(super) fn new(lua: &Lua, deadline: Instant, hard_deadline: Instant) -> Result<Self> {
         let _marker = marker(lua)?;
-        let mut callbacks = ptr::null_mut();
-        let mut main_state = ptr::null_mut();
-        // exec_raw enters mlua's protected boundary only once per resume.
-        unsafe {
-            lua.exec_raw::<()>((), |state| {
-                callbacks = ffi::lua_callbacks(state);
-                main_state = ffi::lua_mainthread(state);
-                // The first interrupt point reads the clock.
-                rove_vm_set_interrupt_countdown(state, 0);
-            })?;
-        }
+        // These VM accessors neither allocate nor touch the Lua stack.
+        // A protected call here would consume a caller frame on task.spawn.
+        let (callbacks, main_state) = lua.exec_raw_lua(|raw| unsafe {
+            let state = raw.state();
+            rove_vm_set_interrupt_countdown(state, 0);
+            (ffi::lua_callbacks(state), ffi::lua_mainthread(state))
+        });
         let budget = Box::new(Budget {
             callbacks,
             main_state,

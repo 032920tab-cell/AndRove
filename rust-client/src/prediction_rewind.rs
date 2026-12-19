@@ -84,13 +84,20 @@ pub(super) struct StepInput {
     pub jump: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Predicted {
+    consumed_jump: Option<u64>,
+    motion_state: u8,
+    grip: Option<[f64; 2]>,
+    sliding: bool,
+    reactions: Option<Box<[crate::rust_host::frame_phases::local_physics::ReactionState]>>,
     step: u32,
+    motor_rate: [f64; 3],
+    motor_elapsed: f64,
     body: rove_client_core::physics::BodyState,
     rotation: [f64; 9],
-    /// Horizontal launch contribution, separate from walking input.
-    launch_drift: [f32; 2],
+    /// Ground contact velocity or airborne launch drift, excluding steering.
+    transport: [f32; 2],
 }
 
 #[derive(Debug)]
@@ -124,7 +131,7 @@ struct RecordedInput {
 
 #[derive(Clone, Copy, Debug)]
 struct WalkGoal {
-    xz: [f64; 2],
+    position: [f64; 3],
     last_step: u32,
 }
 
@@ -148,11 +155,130 @@ impl ServerPose {
     }
 }
 
+type Mover = Option<([f64; 3], crate::humanoid_motion::MoverAxes, Option<crate::humanoid_motion::MoverLimit>)>;
+
+fn current_mover(simulator: &LivePhysicsSimulator) -> Mover {
+    simulator.mover_velocity.map(|v| (v, simulator.mover_axes, simulator.mover_max_accel))
+}
+
+fn restore_mover(simulator: &mut LivePhysicsSimulator, mover: Mover) {
+    // A rewind restores the command, not a new velocity write. Leave the
+    // corrected body's unconstrained components and launch drift intact.
+    simulator.mover_velocity = mover.map(|(v, _, _)| v);
+    simulator.mover_axes = mover.map(|(_, axes, _)| axes).unwrap_or_default();
+    simulator.mover_max_accel = mover.and_then(|(_, _, limit)| limit);
+}
+
+// Settings are sampled on simulation boundaries, not when an input packet
+// is stamped. Restoring them must not repeat one-time ChangeState effects.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Controller {
+    facing: super::prediction_facing::Facing,
+    half_size: [f64; 3],
+    leg_height: f64,
+    walk_speed: f64,
+    gravity: f64,
+    max_slope_angle: f64,
+    state_enabled: u32,
+    active_state: Option<u8>,
+    free_motion: bool,
+    flying: bool,
+}
+
+impl Controller {
+    fn read(sim: &LivePhysicsSimulator) -> Self {
+        Self {
+            facing: sim.facing, walk_speed: sim.walk_speed, gravity: sim.stepper.gravity,
+            half_size: sim.state.half_size, leg_height: sim.leg_height,
+            max_slope_angle: sim.max_slope_angle, state_enabled: sim.motion.state_enabled,
+            active_state: sim.active_state, free_motion: sim.free_motion, flying: sim.flying,
+        }
+    }
+
+    fn restore(self, sim: &mut LivePhysicsSimulator) {
+        sim.facing = self.facing;
+        sim.state.half_size = self.half_size;
+        sim.leg_height = self.leg_height;
+        sim.walk_speed = self.walk_speed;
+        sim.stepper.gravity = self.gravity;
+        sim.max_slope_angle = self.max_slope_angle;
+        sim.motion.state_enabled = self.state_enabled;
+        sim.active_state = self.active_state;
+        sim.free_motion = self.free_motion;
+        sim.flying = self.flying;
+    }
+}
+
+// A compact local sample of streamed water, never a reference to the
+// mutable packet cache. Corrected paths are clipped against actual slabs.
+#[derive(Debug)]
+pub(super) struct WaterWindow {
+    revision: u64,
+    center: [f64;3],
+    slabs: Vec<([i32;3],[i32;3],[u8;2])>,
+    cells: Option<Box<[[u8;2];343]>>,
+}
+
+impl WaterWindow {
+    fn capture(grid: &crate::save_game::terrain::Liquid, center: [f64;3]) -> Self {
+        let mut slabs = Vec::new();
+        let low = center.map(|v| ((v-12.) / 4.).floor() as i32);
+        let high = center.map(|v| ((v+12.) / 4.).floor() as i32);
+        // Fragmented shores must not turn history into a second terrain cache.
+        let cells = if grid.visit(low, high, 16, |a,b,h| slabs.push((a,b,h))) {
+            None
+        } else {
+            slabs = Vec::new();
+            Some(Box::new(std::array::from_fn(|n| {
+                let p = [n/49,n/7%7,n%7];
+                grid.cell([0,1,2].map(|i| low[i].saturating_add(p[i] as i32))).unwrap_or_default()
+            })))
+        };
+        Self { revision:grid.revision, center, slabs, cells }
+    }
+
+    pub(super) fn sample(&self, p: [f64;3], half: [f64;3]) -> Option<f64> {
+        if (0..3).any(|i| (p[i]-self.center[i]).abs()+half[i] > 12.) { return None; }
+        let volume = |a,b,h| {
+            let (lo,hi) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
+            (0..3).map(|i| {
+                let extent = hi[i].min(p[i]+half[i]) - lo[i].max(p[i]-half[i]);
+                extent.max(0.) / (2.*half[i])
+            }).product::<f64>()
+        };
+        let mut wet = 0.;
+        if let Some(cells) = &self.cells {
+            let low = self.center.map(|v| ((v-12.) / 4.).floor() as i32);
+            let index = |i:usize,v:f64| ((v/4.).floor() as i32).saturating_sub(low[i]).clamp(0,6) as usize;
+            let [xs,ys,zs] = [0,1,2].map(|i| index(i,p[i]-half[i])..=index(i,p[i]+half[i]));
+            for x in xs { for y in ys.clone() { for z in zs.clone() {
+                let h = cells[x*49+y*7+z];
+                if h[1] <= h[0] { continue; }
+                let cell = [0,1,2].map(|i| low[i].saturating_add([x,y,z][i] as i32));
+                wet += volume(cell,cell,h);
+            }}}
+        } else {
+            for &(a,b,h) in &self.slabs { wet += volume(a,b,h); }
+        }
+        Some(wet.min(1.))
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rewind {
+    // Only the immutable water index, never the entire solid scene.
+    pools: VecDeque<(u32, Option<std::sync::Arc<crate::collision_world::CollisionWorld>>)>,
+    water: VecDeque<(u32, Option<std::sync::Arc<WaterWindow>>)>,
     step: Option<u32>,
     inputs: VecDeque<RecordedInput>,
     history: VecDeque<Predicted>,
+    controllers: VecDeque<(u32, Controller)>,
+    // Keep only changes to the contacted surface, never a whole moving-world
+    // map per tick. Collider indices are valid only within one scene.
+    supports: VecDeque<(u32, Option<super::SupportSample>)>,
+    support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
+    // Sparse change points on simulation steps, independent of input restamping.
+    movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
     /// Ground height and position of the server's last grounded pose.
     floor: Option<(f64, [f64; 2])>,
     /// A matching local collider supplies its own edges, slopes and holes.
@@ -162,6 +288,9 @@ pub(super) struct Rewind {
     /// (step, center, vertical speed) of the last server pose.
     last_server: Option<(u32, [f64; 3], f64)>,
     pub jumping: bool,
+    // A held input may span multiple simulation steps. Retry until takeoff,
+    // then consume that tick once, even if the host keeps Swimming active.
+    consumed_jump: Option<u64>,
     /// The last `advance` simulated a jump in its new steps.
     pub jumped: bool,
     visual_offset: [f64; 3],
@@ -256,7 +385,7 @@ impl Rewind {
 
     pub fn record_walk_goal(&mut self, goal: [f64; 3], last_step: u32) {
         if let Some(entry) = self.inputs.back_mut() {
-            entry.goal = Some(WalkGoal { xz: [goal[0], goal[2]], last_step });
+            entry.goal = Some(WalkGoal { position: goal, last_step });
         }
     }
 
@@ -269,8 +398,10 @@ impl Rewind {
             .then_some(goal.last_step)
     }
 
-    pub fn position_at(&self, step: u32) -> Option<[f64; 3]> {
-        self.history.iter().rev().find(|p| p.step == step).map(|p| p.body.center)
+    pub(super) fn walk_sample_at(&self, step: u32) -> Option<super::WalkSample> {
+        self.history.iter().rev().find(|p| p.step == step).map(|p| super::WalkSample {
+            position: p.body.center, grounded: p.body.grounded, state: p.motion_state,
+        })
     }
 
     /// Keep the mount sample on the input so restamping moves both.
@@ -317,8 +448,56 @@ impl Rewind {
 
     fn snapshot(&self, step: u32, simulator: &LivePhysicsSimulator) -> Predicted {
         Predicted {
+            consumed_jump: self.consumed_jump,
+            motion_state: simulator.motion.state,
+            grip: simulator.motion.grip,
+            sliding: simulator.motion.sliding,
             step, body: simulator.state, rotation: simulator.rotation,
-            launch_drift: simulator.launch_drift.map(|v| v as f32),
+            motor_rate: simulator.motor_rate,
+            motor_elapsed: simulator.motor_elapsed,
+            reactions: (!simulator.reactions.is_empty()).then(|| simulator.reactions.clone().into_boxed_slice()),
+            transport: if simulator.state.grounded { simulator.running_base }
+                else { simulator.launch_drift }.map(|v| v as f32),
+        }
+    }
+
+    fn mover_at(&self, step: u32) -> Mover {
+        self.movers.iter().rev().find(|(at, ..)| ahead(step, *at) >= 0)
+            .and_then(|(_, mover, ..)| *mover)
+    }
+
+    fn clear_history(&mut self) {
+        self.pools.clear();
+        self.water.clear();
+        self.history.clear();
+        self.movers.clear();
+        self.controllers.clear();
+        self.supports.clear();
+        self.support_scene = Default::default();
+    }
+
+    fn seed_history(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
+        // A drive may already be active when the first pose arrives or
+        // history is reset. A release before the next step needs its axes.
+        self.record_mover(step, simulator);
+        self.push_history(self.snapshot(step, simulator));
+    }
+
+    fn record_mover(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
+        let settings = Controller::read(simulator);
+        if self.controllers.back().is_none_or(|(_, previous)| *previous != settings) {
+            self.controllers.push_back((step, settings));
+        }
+        let live = current_mover(simulator);
+        let lift = simulator.vertical_accel;
+        let yaw = simulator.motor_spin;
+        let cost = simulator.motor_cost;
+        let group = &simulator.motor_group;
+        let last = self.movers.back();
+        if last.map(|row| (row.1, row.2, row.3, row.4)).unwrap_or_default() != (live, lift, yaw, cost)
+            || last.and_then(|row| row.5.as_ref()).map(std::sync::Arc::as_ptr)
+                != group.as_ref().map(std::sync::Arc::as_ptr) {
+            self.movers.push_back((step, live, lift, yaw, cost, group.clone()));
         }
     }
 
@@ -329,6 +508,21 @@ impl Rewind {
         }
         // Inputs before the oldest kept step are needed only for that step.
         if let Some(oldest) = self.history.front().map(|p| p.step) {
+            while self.pools.len() > 1 && ahead(oldest,self.pools[1].0) >= 0 {
+                self.pools.pop_front();
+            }
+            while self.water.len() > 1 && ahead(oldest,self.water[1].0) >= 0 {
+                self.water.pop_front();
+            }
+            while self.controllers.len() > 1 && ahead(oldest, self.controllers[1].0) >= 0 {
+                self.controllers.pop_front();
+            }
+            while self.supports.len() > 1 && ahead(oldest, self.supports[1].0) >= 0 {
+                self.supports.pop_front();
+            }
+            while self.movers.len() > 1 && ahead(oldest, self.movers[1].0) >= 0 {
+                self.movers.pop_front();
+            }
             while self.inputs.len() > 1 && ahead(oldest, self.inputs[1].step) >= 0 {
                 self.inputs.pop_front();
             }
@@ -336,20 +530,30 @@ impl Rewind {
     }
 
     /// Simulate one step with its input; true when it jumped.
-    fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32) -> Result<bool, LivePhysicsError> {
+    fn simulate(&mut self, simulator: &mut LivePhysicsSimulator, step: u32,
+        transition: Option<Mover>) -> Result<bool, LivePhysicsError> {
         let entry = self.inputs.iter().rev().find(|entry| ahead(step, entry.step) >= 0);
         let mut input = entry.map(|entry| entry.at(step)).unwrap_or_default();
+        if entry.is_some_and(|e| Some(e.tick) == self.consumed_jump) {
+            input.jump = None;
+        }
         // Recompute steering from the replayed position, not the position at
         // receipt. Limit the last stride without clipping external motion.
-        if let Some([x, z]) = entry.and_then(|entry| entry.goal)
-            .filter(|goal| ahead(step, goal.last_step) <= 0).map(|goal| goal.xz) {
-            let dx = x - simulator.state.center[0];
-            let dz = z - simulator.state.center[2];
+        let goal = entry.and_then(|entry| entry.goal)
+            .filter(|goal| ahead(step, goal.last_step) <= 0).map(|goal| goal.position);
+        if let Some(target) = goal {
             let stride = simulator.walk_speed * simulator.stepper.step_seconds;
-            let scale = dx.hypot(dz).max(stride);
-            input.direction = if scale > 1e-9 { [dx / scale, 0., dz / scale] } else { [0.; 3] };
+            input.direction = crate::movement_math::walk_steering(simulator.state.center, target, stride);
+        }
+        // Live commands have already changed the body. On replay, apply
+        // their one-time effects only at the original transition step.
+        match transition {
+            Some(Some((velocity, axes, limit))) => simulator.set_limited_mover(Some(velocity), axes, limit)?,
+            Some(None) => simulator.release_mover(input.direction)?,
+            None => {}
         }
         let hint = if self.mapped_floor { None } else { self.floor };
+        simulator.sampled_support = None;
         let jumped = if let Some(RecordedInput { step: at, launch: Some(sample), .. }) = entry {
             // Unlike movement, the seat release is a one-step event.
             let release = *at == step && simulator.motion.allows_state(crate::humanoid_motion::JUMPING);
@@ -363,9 +567,19 @@ impl Rewind {
             simulator.step_once(input.direction, None, hint)?;
             release
         } else {
-            simulator.step_once(input.direction, input.jump, hint)?
+            simulator.step_once_to(input.direction, input.jump, hint, goal)?
         };
+        if jumped {
+            self.consumed_jump = entry.map(|e| e.tick);
+        }
         self.apply_block(simulator, &input);
+        if self.support_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces) {
+            self.supports.clear();
+            self.support_scene = std::sync::Arc::downgrade(&simulator.surfaces);
+        }
+        if self.supports.back().and_then(|row| row.1) != simulator.sampled_support {
+            self.supports.push_back((step, simulator.sampled_support));
+        }
         if jumped {
             self.jumping = true;
         }
@@ -492,6 +706,7 @@ impl Rewind {
     fn adopt(&mut self, simulator: &mut LivePhysicsSimulator, pose: &ServerPose, grounded: bool, fallback_rotation: [f64; 9]) {
         simulator.state.center = pose.center;
         simulator.motion.clear_floor_after_pivot();
+        simulator.running_base = [0.; 2];
         simulator.launch_drift = [0.; 2];
         simulator.state.velocity = pose.velocity;
         simulator.state.grounded = grounded;
@@ -546,7 +761,7 @@ impl Rewind {
             let rotation = simulator.rotation;
             self.adopt(simulator, &pose, false, rotation);
             on_teleport(pose.center, simulator);
-            self.history.clear();
+            self.clear_history();
             self.floor = None;
             self.mapped_floor = false;
             self.block = None;
@@ -556,7 +771,7 @@ impl Rewind {
             self.candidates.clear();
             self.hard_resets += 1;
             if let Some(step) = self.step {
-                self.push_history(self.snapshot(step, simulator));
+                self.seed_history(step, simulator);
             }
             self.correct_view(before, simulator.state.center);
             return Ok(());
@@ -600,9 +815,9 @@ impl Rewind {
                 if jumped {
                     on_teleport(pose.center, simulator);
                 }
-                self.history.clear();
+                self.clear_history();
                 self.step = Some(server_step);
-                self.push_history(self.snapshot(server_step, simulator));
+                self.seed_history(server_step, simulator);
                 self.hard_resets += 1;
                 self.correct_view(before, simulator.state.center);
             } else {
@@ -634,7 +849,7 @@ impl Rewind {
                 (best, error) = (i, e);
             }
         }
-        let predicted = self.history[best];
+        let predicted = self.history[best].body;
         // A pose far from the prediction is taken only once CONFIRMATIONS
         // consistent server poses arrive (filtering lone misdecoded outliers
         // while allowing real teleports back to spawn, seen areas, or origin).
@@ -676,8 +891,27 @@ impl Rewind {
                 }
             }
         }
-        let settled = !self.server_grounded(server_step, &pose) && self.on_floor(&pose, simulator.state.half_size[1]);
-        let grounded = settled || self.server_grounded(server_step, &pose);
+        // Infer the foot position and probe support with the shape at the
+        // server step. Even a matched pose can update the remembered floor.
+        let live_controller = Controller::read(simulator);
+        let mut controller_change = self.controllers.partition_point(|(at, _)| ahead(server_step, *at) >= 0);
+        if !confirmed_teleport {
+            if let Some((_, settings)) = self.controllers.get(controller_change.wrapping_sub(1)) {
+                settings.restore(simulator);
+            }
+        }
+        // A swimmer can hold the exact same height without a floor. Neither
+        // that sample nor its predecessor can establish ground by height.
+        let floating = |p: &Predicted| p.motion_state == crate::humanoid_motion::SWIMMING;
+        let was_swimming = !confirmed_teleport && (floating(&self.history[index])
+            || self.last_server.is_some_and(|(step,_,_)| self.history.iter().rev()
+                .find(|p| p.step == step).is_some_and(floating)));
+        let level = self.server_grounded(server_step, &pose);
+        let settled = !was_swimming && !level && self.on_floor(&pose, simulator.state.half_size[1]);
+        let grounded = if was_swimming {
+            self.floor = None;
+            level && Self::has_support(simulator,pose.center,pose.center[1]-simulator.state.half_size[1])
+        } else { settled || level };
         self.observe_block(server_step, &pose, grounded, simulator.walk_speed);
         self.last_server = Some((server_step, pose.center, pose.velocity[1]));
         let mut pose = pose;
@@ -703,24 +937,42 @@ impl Rewind {
         if error.is_finite() {
             self.max_error = self.max_error.max(error);
         }
-        let vertical_mismatch = (pose.velocity[1] - predicted.body.velocity[1]).abs() > VERTICAL_SPEED_TOLERANCE
-            || (grounded && !predicted.body.grounded);
+        let vertical_mismatch = (pose.velocity[1] - predicted.velocity[1]).abs() > VERTICAL_SPEED_TOLERANCE
+            || (grounded && !predicted.grounded);
         // A rider can be stopped before the position error grows. Compare
         // against the labeled step, since nearby steps can have other input.
-        let at_step = self.history[index];
-        let launch_mismatch = at_step.launch_drift != [0.; 2] && [0, 2].into_iter().any(|axis| {
+        let at_step = &self.history[index];
+        let launch_mismatch = !at_step.body.grounded && at_step.transport != [0.; 2] && [0, 2].into_iter().any(|axis| {
             (pose.velocity[axis] - at_step.body.velocity[axis]).abs() > 0.1
         });
-        let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch;
+        // A motor can be turning in place. Compare against the labeled
+        // step (not a nearby position match) and ignore sub-degree noise.
+        // Ordinary walking retains its locally controlled facing.
+        let motor_mismatch = pose.rotation.as_mut().is_some_and(|r| {
+            let Some(row) = self.movers.iter().rev().find(|(at, ..)| ahead(server_step, *at) >= 0)
+                else { return false };
+            if row.3.is_none() || !crate::physics_sender::validate_rotation(*r) { return false; }
+            // A tilt-only motor leaves yaw to the Humanoid. Merge the
+            // labeled heading even when a position error also needs replay.
+            // Teleports explicitly replace the whole pose.
+            if !confirmed_teleport && row.5.as_ref().is_some_and(|g| g.free_yaw) {
+                *r = super::prediction_facing::preserve_yaw(*r, at_step.rotation);
+            }
+            let delta = r.iter().zip(at_step.rotation).map(|(a,b)| (a-b).powi(2)).sum::<f64>();
+            // Squared Frobenius distance between rotations = 8 sin²(angle/2).
+            delta > 8. * (0.5_f64.to_radians().sin()).powi(2)
+        });
+        let correct = error > POSITION_TOLERANCE || vertical_mismatch || launch_mismatch || motor_mismatch;
         let r = |v: [f64; 3]| v.map(|x| (x * 100.0).round() / 100.0);
         self.trace.push_back(serde_json::json!([server_step, current, best as i64 - index as i64, (error * 1000.0).round() / 1000.0,
-            r(pose.center), r(predicted.body.center), (pose.velocity[1] * 10.0).round() / 10.0, grounded,
-            correct, predicted.body.grounded, (predicted.body.velocity[1] * 10.0).round() / 10.0,
+            r(pose.center), r(predicted.center), (pose.velocity[1] * 10.0).round() / 10.0, grounded,
+            correct, predicted.grounded, (predicted.velocity[1] * 10.0).round() / 10.0,
             self.floor.map(|f| (f.0 * 100.0).round() / 100.0)]));
         if self.trace.len() > TRACE_LEN {
             self.trace.pop_front();
         }
         if !correct {
+            live_controller.restore(simulator);
             self.matched += 1;
             return Ok(());
         }
@@ -730,19 +982,43 @@ impl Rewind {
         // At the pose's own step: resetting at the matched step instead
         // would feed the label error back into every later comparison.
         let step_at = server_step;
+        let at_step = at_step.clone();
         self.adopt(simulator, &pose, grounded, at_step.rotation);
+        let live_rate = simulator.motor_rate;
+        let live_elapsed = simulator.motor_elapsed;
+        let live_reactions = simulator.reactions.clone();
+        if !confirmed_teleport {
+            // Replay may start directly on a jump. Its takeoff uses the
+            // state before that input, not the airborne state at receipt.
+            // Keep the floor cleared: the corrected footprint can differ.
+            simulator.motion.state = at_step.motion_state;
+            simulator.motion.grip = at_step.grip;
+            self.consumed_jump = at_step.consumed_jump;
+            simulator.motion.sliding = !grounded && at_step.sliding;
+            simulator.reactions.clear();
+            simulator.reactions.extend_from_slice(at_step.reactions.as_deref().unwrap_or_default());
+        }
+        if !confirmed_teleport { simulator.motor_elapsed = at_step.motor_elapsed; }
+        if !confirmed_teleport { simulator.motor_rate = at_step.motor_rate; }
         // A correction after launch won't replay the release input. Remove
         // the walking contribution from that step (not the current input)
         // so replay adds steering exactly once. Never create launch drift
         // on a normal jump or carry it through a landing or teleport.
-        if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.launch_drift != [0.; 2]
-            && error <= SMOOTH_LIMIT && simulator.mover_velocity.is_none() && !simulator.free_motion
+        if !confirmed_teleport && grounded && at_step.body.grounded && error <= SMOOTH_LIMIT {
+            simulator.running_base = at_step.transport.map(f64::from);
+        }
+        if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.transport != [0.; 2]
+            && error <= SMOOTH_LIMIT && self.mover_at(step_at).is_none_or(|(_, axes, _)| axes.vertical_free())
+            && !simulator.free_motion
         {
             simulator.launch_drift = [0, 2].map(|axis| {
-                let old = f64::from(at_step.launch_drift[axis / 2]);
+                let old = f64::from(at_step.transport[axis / 2]);
+                // A matching zero can be steering against the launch.
+                // Only a change to zero is an authoritative stop.
+                let stopped = pose.velocity[axis] == 0. && at_step.body.velocity[axis] != 0.;
                 let steering = at_step.body.velocity[axis] - old;
                 let drift = pose.velocity[axis] - steering;
-                if pose.velocity[axis] == 0. || !drift.is_finite() || drift.abs() > 1.0e6 {
+                if stopped || !drift.is_finite() || drift.abs() > 1.0e6 {
                     0.
                 } else {
                     drift
@@ -751,16 +1027,118 @@ impl Rewind {
         }
         if confirmed_teleport {
             on_teleport(pose.center, simulator);
-            self.history.clear();
+            self.clear_history();
+            self.record_mover(step_at, simulator);
+            controller_change = self.controllers.len();
         } else {
             self.history.truncate(index);
         }
         self.push_history(self.snapshot(step_at, simulator));
+        let live = current_mover(simulator);
+        let live_lift = simulator.vertical_accel;
+        let live_yaw = simulator.motor_spin;
+        let live_cost = simulator.motor_cost;
+        let live_group = simulator.motor_group.clone();
+        let mut change = self.movers.partition_point(|(at, ..)| ahead(step_at, *at) >= 0);
+        if !confirmed_teleport {
+            restore_mover(simulator, self.mover_at(step_at));
+            let previous = self.movers.get(change.wrapping_sub(1));
+            simulator.vertical_accel = previous.map_or(0., |row| row.2);
+            simulator.motor_spin = previous.and_then(|row| row.3);
+            simulator.motor_cost = previous.and_then(|row| row.4);
+            simulator.motor_group = previous.and_then(|row| row.5.clone());
+        }
+        // Rebuild the affected contact history. A corrected path can land
+        // on a different collider; only reuse samples on the original one.
+        let mut support = None;
+        let mut changes = VecDeque::new();
+        if self.support_scene.as_ptr() == std::sync::Arc::as_ptr(&simulator.surfaces) {
+            let split = self.supports.partition_point(|(at, _)| ahead(step_at, *at) >= 0);
+            changes = self.supports.split_off(split);
+            support = self.supports.back().and_then(|row| row.1);
+        }
+        let mut water_change = self.water.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
+        let mut pool_change = self.pools.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
-            self.simulate(simulator, step)?;
+            if self.pools.get(pool_change).is_some_and(|row| row.0 == step) {
+                pool_change += 1;
+            }
+            if self.water.get(water_change).is_some_and(|row| row.0 == step) {
+                water_change += 1;
+            }
+            if let Some(&(at, settings)) = self.controllers.get(controller_change) {
+                if at == step {
+                    settings.restore(simulator);
+                    controller_change += 1;
+                }
+            }
+            let mut transition = None;
+            if let Some(&(at, mover, lift, yaw, cost, ref group)) = self.movers.get(change) {
+                if at == step {
+                    simulator.vertical_accel = lift;
+                    simulator.motor_spin = yaw;
+                    simulator.motor_cost = cost;
+                    if simulator.motor_group.as_ref().map(std::sync::Arc::as_ptr) != group.as_ref().map(std::sync::Arc::as_ptr) {
+                        simulator.motor_elapsed = 0.;
+                        simulator.reactions.clear();
+                        simulator.motor_group = group.clone();
+                    }
+                    if mover != current_mover(simulator) { transition = Some(mover); }
+                    change += 1;
+                }
+            }
+            if changes.front().is_some_and(|row| row.0 == step) {
+                support = changes.pop_front().unwrap().1;
+            }
+            simulator.replay_support = support;
+            if !confirmed_teleport {
+                // Reconciliation runs before recording this frame's scene.
+                // No entries means all previous steps were dry, even when
+                // a pool arrived in the same frame as the correction.
+                simulator.replay_pool = if self.pools.is_empty() {
+                    Some(None)
+                } else {
+                    self.pools.get(pool_change.wrapping_sub(1)).map(|row| row.1.clone())
+                };
+                simulator.replay_water = Some(self.water.get(water_change.wrapping_sub(1))
+                    .and_then(|row| row.1.clone()));
+            }
+            let result = self.simulate(simulator, step, transition);
+            simulator.replay_pool = None;
+            simulator.replay_water = None;
+            simulator.replay_support = None;
+            if let Err(error) = result {
+                live_controller.restore(simulator);
+                simulator.vertical_accel = live_lift;
+                simulator.motor_spin = live_yaw;
+                simulator.motor_cost = live_cost;
+                simulator.motor_group = live_group;
+                simulator.motor_rate = live_rate;
+                simulator.motor_elapsed = live_elapsed;
+                simulator.reactions = live_reactions;
+                restore_mover(simulator, live);
+                return Err(error);
+            }
             self.replayed_steps += 1;
+        }
+        // A release received after the last simulated step already changed
+        // the live body before reconciliation. Replay overwrote that velocity.
+        // Unlike a persistent target, a release won't reapply on the next step.
+        live_controller.restore(simulator);
+        simulator.vertical_accel = live_lift;
+        simulator.motor_spin = live_yaw;
+        simulator.motor_cost = live_cost;
+        if simulator.motor_group.as_ref().map(std::sync::Arc::as_ptr) != live_group.as_ref().map(std::sync::Arc::as_ptr) {
+            simulator.reactions = live_reactions;
+        }
+        simulator.motor_group = live_group;
+        simulator.motor_elapsed = live_elapsed;
+        if live.is_none() && simulator.mover_velocity.is_some() {
+            simulator.release_mover(self.input_at(current.wrapping_add(1)).direction)?;
+        } else {
+            restore_mover(simulator, live);
         }
         self.correct_view(before, simulator.state.center);
         Ok(())
@@ -811,7 +1189,7 @@ impl Rewind {
                 if !pose.is_valid() {
                     self.rejected_poses += 1;
                     self.step = Some(target);
-                    self.push_history(self.snapshot(target, simulator));
+                    self.seed_history(target, simulator);
                     return Ok(0);
                 }
                 let dx = simulator.state.center[0] - pose.center[0];
@@ -836,7 +1214,7 @@ impl Rewind {
                 }
             }
             self.step = Some(target);
-            self.push_history(self.snapshot(target, simulator));
+            self.seed_history(target, simulator);
             return Ok(0);
         }
         self.ticks_since_isr = self.ticks_since_isr.saturating_add(1);
@@ -847,7 +1225,12 @@ impl Rewind {
             self.check_floor_geometry(simulator, [x, top + simulator.state.half_size[1], z], top);
         }
         if let Some(pose) = server {
-            self.reconcile(simulator, pose, on_teleport)?;
+            let result = self.reconcile(simulator, pose, on_teleport);
+            // Replayed changes belong to the already presented timeline.
+            // Clear them here, before genuine new steps can enter and
+            // leave a movement state within the same catch-up frame.
+            drop(simulator.motion.drain_transitions());
+            result?;
         }
         let mut current = self.step.unwrap();
         let gap = ahead(target, current);
@@ -855,14 +1238,39 @@ impl Rewind {
             let skip = target.wrapping_sub(MAX_CATCH_UP);
             self.skipped_steps += u64::from(skip.wrapping_sub(current));
             current = skip;
-            self.history.clear();
-            self.push_history(self.snapshot(current, simulator));
+            self.clear_history();
+            self.seed_history(current, simulator);
         }
         let mut stepped = 0;
         self.jumped = false;
+        if ahead(target, current) > 0 {
+            self.record_mover(current.wrapping_add(1), simulator);
+            let pool = &simulator.surfaces.water;
+            let prior = self.pools.back().and_then(|(_, old)| old.as_ref());
+            if prior.map(std::sync::Arc::as_ptr) != pool.as_ref().map(std::sync::Arc::as_ptr) {
+                // Allocate no water history for permanently dry scenes.
+                if self.pools.is_empty() {
+                    self.pools.push_back((self.history.front().map_or(current, |p| p.step), None));
+                }
+                self.pools.push_back((current.wrapping_add(1), pool.clone()));
+                // Bound retention even during continuous terrain edits.
+                if self.pools.len() > 8 { self.pools.pop_front(); }
+            }
+        }
         while ahead(target, current) > 0 {
             current = current.wrapping_add(1);
-            self.jumped |= self.simulate(simulator, current)?;
+            let prior = self.water.back().and_then(|row| row.1.as_ref());
+            if let Some(grid) = simulator.streamed_water.as_ref() {
+                let p = simulator.state.center;
+                if prior.is_none_or(|old| old.revision != grid.revision ||
+                    (0..3).any(|i| (p[i]-old.center[i]).abs() > 6.)) {
+                    let window = WaterWindow::capture(grid,p);
+                    self.water.push_back((current,Some(std::sync::Arc::new(window))));
+                }
+            } else if prior.is_some() {
+                self.water.push_back((current,None));
+            }
+            self.jumped |= self.simulate(simulator, current, None)?;
             stepped += 1;
         }
         self.predicted_steps += stepped as u64;
@@ -915,6 +1323,436 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tilt_only_motor_reconciles_roll_without_replacing_local_heading() {
+        for (roll, offset, replay) in [(0_f64,0.,false),(0.005,0.,false),(0.4,0.,true),(0.4,2.,true)] {
+            let mut sim = test_simulator([0.,100.,0.]);
+            sim.motor_spin = Some([0.;3]);
+            sim.motor_group = super::super::motor_group(&serde_json::json!({
+                "yaw_driven":false, "motor_spin":[0.,0.,0.],
+                "motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+                "motor_group":[{"speed":[0.,0.,0.],"gain":1000.,"limits":[0.,0.,60.]}]
+            })).unwrap();
+            let mut rewind = Rewind::default();
+            sim.rotation = [0.,0.,1., 0.,1.,0., -1.,0.,0.];
+            rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+            let (s,c) = roll.sin_cos();
+            let pose = ServerPose { step: Some(100), center:[offset,100.,0.], velocity:[0.;3],
+                rotation:Some([c,-s,0., s,c,0., 0.,0.,1.]) };
+            rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+            rewind.advance(&mut sim,104,Some(pose),0.,|_,_|{}).unwrap();
+            assert_eq!(rewind.replayed_steps,if replay {4} else {0});
+            assert!((sim.rotation[2]-1.).abs()<1e-7);
+            assert!((sim.rotation[3]-if replay {s} else {0.}).abs()<1e-7);
+            assert!((sim.state.center[0]-offset).abs()<1e-7);
+        }
+    }
+
+    #[test]
+    fn tilt_only_motor_preserves_walking_yaw_in_both_prediction_paths() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let intent = serde_json::json!({
+            "yaw_driven":false, "motor_spin":[0.,0.,0.],
+            "motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[{"speed":[0.,0.,3.],"gain":1000.,"limits":[0.,0.,60.]}]
+        });
+        sim.motor_spin = super::super::motor_spin(&intent).unwrap();
+        sim.motor_group = super::super::motor_group(&intent).unwrap();
+        let mut local = sim.clone();
+        let direction = [1.,0.,0.];
+        let walk = super::super::MovementIntent { direction };
+        local.advance(0.,walk).unwrap();
+        let frame = local.advance(0.05,walk).unwrap();
+        assert_eq!(frame.fixed_steps,12);
+        let mut rewind = Rewind::default();
+        rewind.record_input(1,100,StepInput { direction, jump: None });
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        for body in [&sim,&local] {
+            assert!(body.rotation[2] < -0.4,"missing yaw {:?}",body.rotation);
+            assert!(body.rotation[3] > 0.03,"missing tilt {:?}",body.rotation);
+        }
+        let before = sim.rotation;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: None };
+        rewind.advance(&mut sim,112,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,12);
+        assert_eq!(sim.rotation,before);
+    }
+
+    #[test]
+    fn motor_spin_replay_reverses_and_restores_pending_speed() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        sim.motor_spin = Some([0.,6.,0.]);
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert!((sim.rotation[2] - 0.3_f64.sin()).abs()<1e-7);
+        sim.motor_spin = Some([0.,-3.,0.]);
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let turned = sim.rotation;
+        assert!((turned[2] - 0.15_f64.sin()).abs()<1e-7);
+        sim.motor_spin = Some([12.,0.,0.]);
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: Some(start) };
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,24);
+        assert_eq!(sim.rotation,turned);
+        rewind.advance(&mut sim,125,None,0.,|_,_|{}).unwrap();
+        assert!((sim.rotation[7] - 0.05_f64.sin()).abs()<1e-7);
+    }
+
+    #[test]
+    fn yaw_drive_replay_preserves_release_and_pending_lock() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        sim.motor_spin = Some([0.; 3]);
+        rewind.record_input(1,100,StepInput { direction: [1.,0.,0.], jump: None });
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.rotation,start);
+        assert!(sim.state.center[0] > 0.);
+        sim.motor_spin = None;
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let turned = sim.rotation;
+        assert_ne!(turned,start);
+        sim.motor_spin = Some([0.; 3]);
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: Some(start) };
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,24);
+        assert_eq!(sim.rotation,turned);
+        rewind.advance(&mut sim,125,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.rotation,turned);
+    }
+
+    #[test]
+    fn replay_restores_vertical_force_changes_and_pending_release() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        sim.vertical_accel = sim.gravity;
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        rewind.advance(&mut sim, 112, None, 0., |_, _| {}).unwrap();
+        assert_eq!(sim.state.center[1], 100.);
+        sim.vertical_accel += 120.;
+        rewind.advance(&mut sim, 124, None, 0., |_, _| {}).unwrap();
+        assert!((sim.state.velocity[1] - 6.).abs() < 1e-7);
+        let before = sim.state;
+        sim.vertical_accel = 0.;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: None };
+        rewind.advance(&mut sim, 124, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 24);
+        assert_eq!(sim.state.velocity, before.velocity);
+        assert_eq!(sim.state.center[1], before.center[1]);
+        assert_eq!(sim.vertical_accel, 0.);
+        rewind.advance(&mut sim, 125, None, 0., |_, _| {}).unwrap();
+        assert!((sim.state.velocity[1] - (6. - sim.gravity/240.)).abs() < 1e-7);
+    }
+
+    #[test]
+    fn replay_preserves_gain_changes_and_pending_gain_across_wrap() {
+        use crate::humanoid_motion::{MoverAxes, MoverLimit};
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        let set = |s: &mut LivePhysicsSimulator, gain| {
+            let limit = MoverLimit::Axes {
+                basis: [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+                caps: [None,Some(0.),Some(0.)], gains: Some([gain,0.,0.]),
+            };
+            s.set_limited_mover(Some([12.,0.,0.]), MoverAxes::Line([1.,0.,0.]), Some(limit)).unwrap();
+        };
+        set(&mut sim, 6.);
+        let start = u32::MAX - 9;
+        rewind.advance(&mut sim, start, None, 0., |_, _| {}).unwrap();
+        rewind.advance(&mut sim, 0, None, 0., |_, _| {}).unwrap();
+        set(&mut sim, 24.);
+        rewind.advance(&mut sim, 10, None, 0., |_, _| {}).unwrap();
+        let before = sim.state;
+        set(&mut sim, 48.);
+        let pose = ServerPose { step: Some(start), center: [0.,100.,3.], velocity: [0.;3], rotation: None };
+        rewind.advance(&mut sim, 10, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 20);
+        assert_eq!(sim.state.velocity, before.velocity);
+        assert_eq!(sim.state.center[0], before.center[0]);
+        let expected = 12. * (1. - 0.975_f64.powi(10) * 0.9_f64.powi(10));
+        assert!((sim.state.velocity[0] - expected).abs() < 1e-8);
+        rewind.advance(&mut sim, 11, None, 0., |_, _| {}).unwrap();
+        assert!((sim.state.velocity[0] - (expected + 0.2*(12.-expected))).abs() < 1e-8);
+    }
+
+    #[test]
+    fn releasing_a_drive_present_at_spawn_survives_first_correction() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        sim.set_mover_velocity(Some([0.,48.,0.])).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        sim.release_mover([0.;3]).unwrap();
+        rewind.advance(&mut sim, 105, None, 0., |_, _| {}).unwrap();
+        let before = sim.state;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.,48.,0.], rotation: None };
+        rewind.advance(&mut sim, 105, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 5);
+        assert_eq!(sim.state.velocity, before.velocity);
+        assert_eq!(sim.state.center[1], before.center[1]);
+    }
+
+    #[test]
+    fn resized_character_uses_historical_feet_for_matched_and_corrected_poses() {
+        for shift in [0., 3.] {
+            let mut sim = test_simulator([0.,2.,0.]);
+            sim.leg_height = 1.;
+            let mut rewind = Rewind::default();
+            let pose = |step, x| ServerPose {
+                step: Some(step), center: [x,2.,0.], velocity: [0.;3], rotation: None,
+            };
+            rewind.advance(&mut sim,100,Some(pose(100,0.)),0.,|_,_|{}).unwrap();
+            rewind.advance(&mut sim,108,None,0.,|_,_|{}).unwrap();
+            sim.state.half_size = [1.5,3.,1.5];
+            sim.leg_height = 2.;
+            rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+            // A pending third size must not affect either simulated interval.
+            sim.state.half_size = [2.,4.,2.];
+            sim.leg_height = 2.5;
+            let pending = Controller::read(&sim);
+            rewind.advance(&mut sim,112,Some(pose(104,shift)),0.,|_,_|{}).unwrap();
+            assert_eq!(rewind.floor.unwrap().0,0.);
+            assert_eq!(rewind.replayed_steps,if shift == 0. { 0 } else { 8 });
+            assert_eq!(Controller::read(&sim),pending);
+            for p in &rewind.history {
+                assert_eq!(p.body.half_size, if p.step <= 108 { [1.,2.,1.] } else { [1.5,3.,1.5] });
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_fill_does_not_retroactively_float_a_falling_body() {
+        for correction_at_fill in [false, true] {
+            check_snapshot_fill(correction_at_fill);
+        }
+    }
+
+    fn check_snapshot_fill(correction_at_fill: bool) {
+        use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
+        use std::sync::Arc;
+        let mut sim = test_simulator([0.,10.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.pools.capacity(), 0);
+        let dry_height = sim.state.center[1];
+        let mut scene = CollisionWorld::default();
+        let pool = Collider::new(ShapeKind::Block,[0.,10.,0.],sim.rotation,[16.;3],false).unwrap();
+        scene.water = Some(Arc::new(CollisionWorld::new(vec![pool])));
+        sim.set_surfaces(Arc::new(scene));
+        let pose = ServerPose { step:Some(100), center:[2.,10.,0.], velocity:[0.;3], rotation:None };
+        if correction_at_fill {
+            rewind.advance(&mut sim,112,Some(pose),0.,|_,_|{}).unwrap();
+            assert_eq!(rewind.replayed_steps,12);
+            assert_eq!(sim.state.center[1], dry_height);
+            assert_ne!(sim.motion.state, crate::humanoid_motion::SWIMMING);
+            return;
+        }
+        rewind.advance(&mut sim,116,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state.center[1];
+        assert!(expected < 9.9);
+        rewind.advance(&mut sim,116,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,16);
+        assert_eq!(sim.state.center[1],expected);
+        assert_eq!(sim.motion.state,crate::humanoid_motion::SWIMMING);
+    }
+
+    #[test]
+    fn held_swim_jump_replays_before_a_snapshot_pool_drains() {
+        use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
+        use std::sync::Arc;
+        let mut sim = test_simulator([0.,10.,0.]);
+        sim.state.grounded = false;
+        sim.leg_height = 1.;
+        let mut scene = CollisionWorld::default();
+        let pool = Collider::new(ShapeKind::Block, [0.,5.375,0.], sim.rotation,
+            [12.,10.75,12.], false).unwrap();
+        scene.water = Some(Arc::new(CollisionWorld::new(vec![pool])));
+        sim.set_surfaces(Arc::new(scene));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        let before = sim.state;
+        rewind.record_input(1,102,StepInput { direction:[0.;3], jump:Some(50.) });
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        assert!(!rewind.jumped);
+        assert_eq!(sim.state.velocity[1],14.);
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert!(rewind.jumped);
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,116,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        assert!(expected.velocity[1] > 40., "lost takeoff: {expected:?}");
+        let pose = ServerPose { step:Some(101), center:[2.,before.center[1],0.],
+            velocity:before.velocity, rotation:None };
+        rewind.advance(&mut sim,116,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,15);
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert_eq!(sim.state.center[1],expected.center[1]);
+        assert!(!rewind.jumped);
+        assert!(!sim.has_water());
+    }
+
+    #[test]
+    fn swimming_jump_is_consumed_once_across_replay() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        sim.apply_humanoid_state(crate::humanoid_motion::SWIMMING.into());
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        rewind.record_input(1,102,StepInput { direction:[0.;3], jump:Some(50.) });
+        rewind.advance(&mut sim,109,None,0.,|_,_|{}).unwrap();
+        assert!(rewind.jumped);
+        let expected = 50. - 8. * sim.stepper.step_seconds * sim.stepper.gravity;
+        assert!((sim.state.velocity[1] - expected).abs() < 1e-8);
+        for step in [101,105] {
+            let body = rewind.history.iter().find(|p| p.step == step).unwrap().body;
+            let mut center = body.center;
+            center[2] += 2.;
+            let pose = ServerPose { step:Some(step), center, velocity:body.velocity, rotation:None };
+            rewind.advance(&mut sim,109,Some(pose),0.,|_,_|{}).unwrap();
+            assert_eq!(sim.state.center[2],center[2]);
+            assert!(!rewind.jumped);
+            assert!((sim.state.velocity[1] - expected).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn replay_uses_historical_camera_turning_speed_and_gravity() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        rewind.record_input(1,100,StepInput { direction: [1.,0.,0.], jump: None });
+        let start = sim.rotation;
+        sim.facing.camera_heading = Some([1.,0.]);
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,108,None,0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.controllers.len(),1);
+        sim.facing.auto_rotate = false;
+        sim.facing.camera_heading = None;
+        sim.walk_speed = 4.;
+        sim.stepper.gravity = 50.;
+        rewind.advance(&mut sim,120,None,0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.controllers.len(),2);
+        let before = sim.state;
+        let turned = sim.rotation;
+        assert_ne!(turned,start);
+        sim.facing.auto_rotate = true;
+        sim.facing.camera_heading = Some([-1.,0.]);
+        sim.stepper.gravity = 0.;
+        sim.walk_speed = 32.;
+        let pending = Controller::read(&sim);
+        let pose = ServerPose { step: Some(100), center:[0.,100.,3.], velocity:[0.;3], rotation:Some(start) };
+        rewind.advance(&mut sim,120,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,20);
+        assert_eq!(sim.rotation,turned);
+        assert_eq!(sim.state.velocity,before.velocity);
+        assert_eq!(sim.state.center[..2],before.center[..2]);
+        assert_eq!(Controller::read(&sim),pending);
+        rewind.advance(&mut sim,121,None,0.,|_,_|{}).unwrap();
+        assert!(sim.rotation[2]>0.99);
+    }
+
+    #[test]
+    fn mover_changes_expire_with_history_across_step_wrap() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        for i in 0..(HISTORY_STEPS as u32 + 16) {
+            let step = i.wrapping_sub(20);
+            sim.walk_speed = i as f64;
+            sim.set_mover_velocity(Some([i as f64,0.,0.])).unwrap();
+            rewind.record_mover(step, &sim);
+            rewind.push_history(rewind.snapshot(step, &sim));
+        }
+        assert_eq!(rewind.movers.len(), HISTORY_STEPS);
+        assert_eq!(rewind.controllers.len(), HISTORY_STEPS);
+        assert_eq!(rewind.controllers.front().unwrap().1.walk_speed,16.);
+        assert_eq!(rewind.mover_at(u32::MAX).unwrap().0[0], 19.);
+        assert_eq!(rewind.mover_at(0).unwrap().0[0], 20.);
+        rewind.clear_history();
+        assert!(rewind.movers.is_empty());
+        assert!(rewind.controllers.is_empty());
+    }
+
+    #[test]
+    fn correction_does_not_resurrect_a_released_lift_before_its_next_step() {
+        for gap in [0, 1] {
+            let mut sim = test_simulator([0.,100.,0.]);
+            sim.state.grounded = false;
+            let mut rewind = Rewind::default();
+            rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+            sim.set_mover_velocity(Some([0.,48.,0.])).unwrap();
+            rewind.advance(&mut sim, 110, None, 0., |_, _| {}).unwrap();
+            sim.release_mover([0.;3]).unwrap();
+            let pose = ServerPose { step: Some(105), center: [0.,101.,3.],
+                velocity: [0.,48.,0.], rotation: None };
+            rewind.advance(&mut sim, 110 + gap, Some(pose), 0., |_, _| {}).unwrap();
+            assert_eq!(rewind.replayed_steps, 5);
+            assert_eq!(sim.mover_velocity, None);
+            assert!(sim.state.velocity[1] <= 0., "gap={gap}: {:?}", sim.state);
+            rewind.advance(&mut sim, 112, None, 0., |_, _| {}).unwrap();
+            assert!((sim.state.velocity[1] + 2. * 196.2 / 240.).abs() < 1e-8);
+            assert!(matches!(rewind.movers.back(), Some((111, None, 0., None, None, None))));
+        }
+    }
+
+    #[test]
+    fn replay_releases_vertical_drive_at_the_original_step() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        sim.set_mover_velocity(Some([0.,48.,0.])).unwrap();
+        rewind.advance(&mut sim, 110, None, 0., |_, _| {}).unwrap();
+        sim.release_mover([0.;3]).unwrap();
+        rewind.advance(&mut sim, 120, None, 0., |_, _| {}).unwrap();
+        let before = sim.state;
+        assert!(before.velocity[1] < 0.);
+        let pose = ServerPose { step: Some(105), center: [0.,101.,3.],
+            velocity: [0.,48.,0.], rotation: None };
+        rewind.advance(&mut sim, 120, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 15);
+        assert_eq!(sim.mover_velocity, None);
+        assert!((sim.state.center[1] - before.center[1]).abs() < 1e-8);
+        assert_eq!(sim.state.velocity, before.velocity);
+    }
+
+    #[test]
+    fn replay_uses_historical_drives_not_the_next_pending_command() {
+        use crate::humanoid_motion::MoverAxes;
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.movers.capacity(), 0);
+        sim.set_mover_velocity(Some([24.,0.,0.])).unwrap();
+        rewind.advance(&mut sim, 110, None, 0., |_, _| {}).unwrap();
+        sim.set_mover_target(Some([0.,0.,48.]), MoverAxes::Line([0.,0.,1.])).unwrap();
+        rewind.advance(&mut sim, 120, None, 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.movers.len(), 2);
+        let before = sim.state;
+        sim.set_mover_velocity(Some([-60.,0.,0.])).unwrap();
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.],
+            velocity: [0.;3], rotation: None };
+        rewind.advance(&mut sim, 120, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.replayed_steps, 20);
+        assert_eq!(sim.mover_velocity, Some([-60.,0.,0.]));
+        assert_eq!(sim.mover_axes, MoverAxes::Full);
+        assert!((sim.state.center[0] - before.center[0]).abs() < 1e-8);
+        assert!((sim.state.center[2] - before.center[2] - 3.).abs() < 1e-8);
+        assert_eq!(sim.state.velocity, before.velocity);
+        rewind.advance(&mut sim, 121, None, 0., |_, _| {}).unwrap();
+        assert_eq!(sim.state.velocity, [-60.,0.,0.]);
+    }
+
+    #[test]
     fn inputs_follow_their_stamped_steps() {
         let mut rewind = Rewind::default();
         let walk = StepInput { direction: [1.0, 0.0, 0.0], jump: None };
@@ -939,6 +1777,208 @@ mod tests {
         rewind.record_input(4, 116, walk);
         rewind.record_input(4, 116, stop);
         assert_eq!(rewind.input_at(200), stop);
+    }
+
+    #[test]
+    fn local_motor_spin_follows_rotation_only_correction_during_replay() {
+        for limited in [false,true] {
+            let mut sim = test_simulator([0.,100.,0.]);
+            let mut rewind = Rewind::default();
+            sim.motor_spin = Some([6.,0.,0.]);
+            sim.motor_group = super::super::motor_group(&serde_json::json!({
+                "motor_spin":[6.,0.,0.],
+                "motor_cost":limited.then_some([[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]),
+                "motor_group":[{"local_spin":[6.,0.,0.],"torque":limited.then_some(240.),
+                    "initial":[0.,0.,0.],"resolved":[6.,0.,0.]}]
+            })).unwrap();
+            rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+            let pose = ServerPose { step: Some(100), center: sim.state.center,
+                velocity: sim.state.velocity, rotation: Some([0.,0.,1.,0.,1.,0.,-1.,0.,0.]) };
+            rewind.advance(&mut sim,103,None,0.,|_,_|{}).unwrap();
+            let speed = if limited { 3. } else { 6. };
+            assert!((sim.motor_rate[0]-speed).abs()<1e-7);
+            rewind.advance(&mut sim,103,Some(pose),0.,|_,_|{}).unwrap();
+            assert_eq!(rewind.replayed_steps,3);
+            assert!((sim.motor_rate[2]+speed).abs()<1e-7,"{:?}", sim.motor_rate);
+            assert!(sim.motor_rate[0].abs()<1e-7);
+        }
+    }
+
+    #[test]
+    fn relative_motor_spin_turns_with_support_and_replays() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        sim.motor_spin = Some([6.,2.,0.]);
+        sim.motor_group = super::super::motor_group(&serde_json::json!({
+            "motor_spin":[6.,2.,0.],"motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[{"relative":[6.,0.,0.],"support":[0.,2.,0.],"torque":null,
+                "initial":[0.,0.,0.],"resolved":[6.,2.,0.],"reaction":null}]
+        })).unwrap();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        let mut center = sim.state.center;
+        center[2] += 3.;
+        let pose = ServerPose { step: Some(112), center, velocity: sim.state.velocity, rotation: Some(sim.rotation) };
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let angle = 2_f64 * 23. / 240.;
+        let before = sim.motor_rate;
+        assert!((before[0]-6.*angle.cos()).abs()<1e-7,"{before:?}");
+        assert!((before[1]-2.).abs()<1e-7);
+        assert!((before[2]+6.*angle.sin()).abs()<1e-7);
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,12);
+        assert_eq!(sim.motor_rate,before);
+    }
+
+    #[test]
+    fn relative_motor_spin_caps_each_impulse_and_preserves_momentum() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        sim.motor_group = super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,14./3.,0.],"motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[{"relative":[0.,6.,0.],"support":[0.,2.,0.],"torque":24.,
+                "initial":[0.,-2.,0.],"resolved":[0.,14./3.,0.],
+                "reaction":["support",[[2.,0.,0.],[0.,2.,0.],[0.,0.,2.]]]}]
+        })).unwrap();
+        for step in 1..=80 {
+            sim.advance_motor([0.;3],1./240.);
+            let rate=sim.motor_rate[1];
+            assert!((rate-(-2.+step as f64*0.1).min(14./3.)).abs()<1e-7,"{step}: {rate}");
+            assert!((rate+2.*sim.reactions[0].rate[1]-2.).abs()<1e-7);
+        }
+    }
+
+    #[test]
+    fn orientation_prediction_shares_reaction_torque_and_rewinds_both_bodies() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        sim.motor_spin = Some([0.;3]);
+        let row = serde_json::json!({"offset":[0.,0.,0.],"attachment":start,"goal":start,
+            "support":[0.,4.,0.],"kind":5,"look":null,"gain":null,"speed_cap":null,"torque":null,
+            "reaction":["support",[[3.,0.,0.],[0.,3.,0.],[0.,0.,3.]]]});
+        sim.motor_group = super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,0.,0.],"motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[row,row]
+        })).unwrap();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.reactions.len(),1);
+        assert!((sim.motor_rate[1]-3.).abs()<1e-7, "{:?}",sim.motor_rate);
+        assert!((sim.reactions[0].rate[1]-3.).abs()<1e-7);
+        let mut center = sim.state.center;
+        center[2] += 3.;
+        let pose = ServerPose { step: Some(112), center, velocity: sim.state.velocity, rotation: Some(sim.rotation) };
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let before = sim.rotation;
+        let reference = sim.reactions.clone();
+        assert!((before[2]-0.3_f64.sin()).abs()<1e-6,"{before:?}");
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,12);
+        assert_eq!(sim.rotation,before);
+        assert_eq!(sim.reactions,reference);
+    }
+
+    #[test]
+    fn orientation_prediction_tracks_rotating_reference_across_replay() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        sim.motor_spin = Some([0.;3]);
+        sim.motor_group = super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,0.,0.],"motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[{"offset":[0.,0.,0.],"attachment":start,"goal":start,
+                "support":[0.,3.,0.],"kind":5,"look":null,"gain":null,"speed_cap":null,"torque":null}]
+        })).unwrap();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        let mut center = sim.state.center;
+        center[2] += 3.;
+        let pose = ServerPose { step: Some(112), center, velocity: sim.state.velocity, rotation: Some(sim.rotation) };
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        let before = sim.rotation;
+        assert!((before[2]-0.3_f64.sin()).abs()<1e-6,"{before:?}");
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,12);
+        assert_eq!(sim.rotation,before);
+        rewind.advance(&mut sim,132,None,0.,|_,_|{}).unwrap();
+        assert!((sim.rotation[2]-0.4_f64.sin()).abs()<1e-6);
+    }
+
+    #[test]
+    fn legacy_motor_prediction_replays_speed_then_gyro_braking() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        let group = |row: serde_json::Value| super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,0.,0.], "motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[row]
+        })).unwrap();
+        sim.motor_spin = Some([0.; 3]);
+        sim.motor_group = group(serde_json::json!({"speed":[8.,10.,0.],"gain":1000.,"limits":[0.,60.,0.]}));
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-3.).abs()<1e-7,"{:?}",sim.motor_rate);
+        assert_eq!(sim.motor_rate[0],0.);
+        sim.motor_group = group(serde_json::json!({"rotation":start,"gain":800.,"damping":40.,"limits":[0.,null,0.]}));
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        assert!(sim.motor_rate[1]<0.,"{:?}",sim.motor_rate);
+        let before = sim.rotation;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: Some(start) };
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,24);
+        assert_eq!(sim.rotation,before);
+    }
+
+    #[test]
+    fn competing_motor_budgets_survive_replay_and_pending_removal() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        let start = sim.rotation;
+        let group = |second: f64| super::super::motor_group(&serde_json::json!({
+            "motor_spin":[0.,12.,0.], "motor_cost":[[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]],
+            "motor_group":[[[0.,12.,0.],60.],[[0.,second,0.],20.]]
+        })).unwrap();
+        sim.motor_spin = Some([0.,12.,0.]);
+        sim.motor_group = group(12.);
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-4.).abs()<1e-7,"{:?}",sim.motor_rate);
+        sim.motor_group = group(-12.);
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-6.).abs()<1e-7);
+        let before = sim.rotation;
+        sim.motor_group = None;
+        let pose = ServerPose { step: Some(100), center: [0.,100.,3.], velocity: [0.;3], rotation: Some(start) };
+        rewind.advance(&mut sim,124,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,24);
+        assert_eq!(sim.rotation,before);
+        assert!(sim.motor_group.is_none());
+        rewind.advance(&mut sim,125,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motor_rate,[0.,12.,0.]);
+    }
+
+    #[test]
+    fn finite_motor_rewinds_from_mid_ramp_and_brakes_without_overshoot() {
+        let mut sim = test_simulator([0.,100.,0.]);
+        let mut rewind = Rewind::default();
+        sim.motor_spin = Some([0.,12.,0.]);
+        sim.motor_cost = Some([[1.,0.,0.],[0.,1./60.,0.],[0.,0.,1.]]);
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-3.).abs()<1e-8);
+        let mut center = sim.state.center;
+        center[2] += 3.;
+        let pose = ServerPose { step: Some(112), center, velocity: sim.state.velocity, rotation: Some(sim.rotation) };
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        sim.motor_spin = Some([0.;3]);
+        rewind.advance(&mut sim,132,None,0.,|_,_|{}).unwrap();
+        assert!((sim.motor_rate[1]-4.).abs()<1e-8);
+        let before = sim.rotation;
+        rewind.advance(&mut sim,132,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,20);
+        assert_eq!(sim.rotation,before);
+        rewind.advance(&mut sim,152,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motor_rate,[0.;3]);
     }
 
     fn test_simulator(center: [f64; 3]) -> LivePhysicsSimulator {

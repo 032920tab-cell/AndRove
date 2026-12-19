@@ -31,6 +31,68 @@ pub(super) struct System {
     motion: Vec<Motion>,
 }
 
+pub(super) fn loaded_stop(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly],
+) -> Option<(f64, bool)> {
+    let ConstraintKind::Spring { min_length, max_length, .. } = mc.kind else { return None };
+    let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    let delta = sub3(q, p);
+    let upper = dot3(delta, sub3(u, v)) > 0.;
+    let length = if upper { max_length } else { min_length };
+    (length > 0. && len3(delta) == length).then_some((length, upper))
+}
+
+pub(super) fn impact(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
+) -> Option<rod::Impact> {
+    let ConstraintKind::Spring { min_length, max_length, .. } = mc.kind else { return None };
+    let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    let delta = sub3(q, p);
+    let speed = sub3(u, v);
+    if min_length > 0. {
+        if let Some((time, change)) = compression(delta, speed, min_length, h) {
+            let remaining = h - time;
+            let point = add3(delta, scale3(speed, time));
+            let mut hit = rod::Impact {
+                end: add3(delta, scale3(speed, h)), speed, change,
+                shift: scale3(change, remaining),
+            };
+            if let Some(outer) = rod::extension(point, add3(speed, change), max_length, 0., remaining) {
+                hit.shift = add3(hit.shift, outer.shift);
+                hit.change = add3(hit.change, outer.change);
+            }
+            return Some(hit);
+        }
+    }
+    rod::extension(delta, speed, max_length, 0., h)
+}
+
+// A positive minimum excludes a sphere in relative space. Both ends of
+// a step can be outside even when the path passes through the sphere.
+pub(super) fn compression(delta: V, speed: V, min_length: f64, h: f64) -> Option<(f64, V)> {
+    let approach = -dot3(delta, speed);
+    if approach <= 0. { return None; }
+    let radius2 = min_length * min_length;
+    let gap = dot3(delta, delta) - radius2;
+    if gap < 0. || gap > 2. * approach * h { return None; }
+    // Cross product form avoids subtracting nearly equal large terms
+    // on head-on approaches to a very small minimum length.
+    let moment = cross3(delta, speed);
+    let disc = radius2 * dot3(speed, speed) - dot3(moment, moment);
+    if disc <= 0. { return None; }
+    let root = disc.sqrt();
+    let time = gap / (approach + root);
+    if time > h { return None; }
+    // Reconstruct the hit point from its transverse and axial components
+    // so subtracting the full travel cannot erase a tiny radius.
+    let normal = scale3(sub3(cross3(speed, moment), scale3(speed, root)),
+        1. / (dot3(speed, speed) * min_length));
+    let change = scale3(normal, root / min_length);
+    Some((time, change))
+}
+
 impl System {
     pub(super) fn prepare(joints: &[MechanicalConstraintSpec], count: usize) -> Self {
         let active = |mc: &MechanicalConstraintSpec| match mc.kind {
@@ -140,11 +202,8 @@ impl System {
             let (q, _, v, ..) = eval_endpoint(&mc.ep1, bodies);
             let d = sub3(q, p);
             let length = len3(d);
-            let axis = if length > 1e-6 {
-                scale3(d, 1. / length)
-            } else {
-                [0., 1., 0.]
-            };
+            let relative = sub3(v, u);
+            let axis = separation_axis(d, length, relative);
             let compliance = 1. / (damping + h * stiffness);
             *row = Row {
                 index: row.index,
@@ -153,13 +212,14 @@ impl System {
                 compliance,
                 cap: max_force,
                 residual: -(stiffness * compliance * (length - free_length)
-                    + dot3(axis, sub3(v, u))),
+                    + dot3(axis, relative)),
                 ..Row::default()
             };
         }
         // Solve (compliance + h J M^-1 J^T) F = -extension*k/drag - Jv.
         // Restart conjugate gradients whenever a force hits a bound.
         let mut previous = 0.;
+        let mut hit_bound = false;
         for _ in 0..(self.rows.len() * 3).min(32) {
             let norm: f64 = self.rows.iter().map(|r| r.gradient().powi(2)).sum();
             if norm < 1e-24 || !norm.is_finite() {
@@ -194,6 +254,7 @@ impl System {
             if !step.is_finite() {
                 break;
             }
+            hit_bound |= step == bound;
             previous = if step == bound { 0. } else { norm };
             for r in &mut self.rows {
                 // Snap the limiting row exactly to its bound. Rounding just
@@ -207,12 +268,16 @@ impl System {
                 r.residual -= step * r.product;
             }
         }
-        if self.rows.len() > self.primary
+        // Each distinct cap can consume a whole CG iteration. If the
+        // bounded solve stalled, a projected sweep can clamp many rows
+        // at once without scaling the iteration budget with joint count.
+        let unfinished = hit_bound && self.rows.iter().any(|r| r.gradient().abs() > 1e-12);
+        let clipped_swing = self.rows.len() > self.primary
             && self.rows[..self.primary]
                 .iter()
-                .any(|r| r.partner != 0 && r.force.hypot(self.rows[r.partner].force) > r.cap)
-        {
-            self.resolve_swing_limits(joints, bodies, h);
+                .any(|r| r.partner != 0 && r.force.hypot(self.rows[r.partner].force) > r.cap);
+        if unfinished || clipped_swing {
+            self.refine_limits(joints, bodies, h);
         }
         for r in &self.rows {
             let mc = &joints[r.index];
@@ -239,10 +304,10 @@ impl System {
         }
     }
 
-    // A clipped swing changes the point speeds seen by the other springs.
+    // A clipped force or torque changes the speeds seen by other springs.
     // Refine the box solution with projected block Gauss-Seidel. Scratch
     // motion holds only changes since CG; residual tracks compliance changes.
-    fn resolve_swing_limits(
+    fn refine_limits(
         &mut self,
         joints: &[MechanicalConstraintSpec],
         bodies: &[SimulatedAssembly],

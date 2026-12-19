@@ -22,6 +22,7 @@ fn state_key(kind: i64) -> &'static str {
         2 => "Direction2DState",
         3 => "Direction3DState",
         4 => "ViewportPositionState",
+        5 => "CFrameState",
         _ => "BoolState",
     }
 }
@@ -44,6 +45,7 @@ fn empty_state(kind: i64) -> Json {
         2 => json!({"$vector2":[0.,0.]}),
         3 => json!({"$vector3":[0.,0.,0.]}),
         4 => json!({"$vector2":[0.,0.]}),
+        5 => json!({"$cframe":{"position":[0.,0.,0.],"rotation":super::cframe::IDENTITY_ROT}}),
         _ => json!(false),
     }
 }
@@ -62,6 +64,7 @@ fn read_state(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
 fn write_state(ctx: &WorldRef, id: &str, kind: i64, value: Json) -> mlua::Result<Json> {
     let valid = match (kind, &value) {
         (0, Json::Bool(_)) => true,
+        (5, v) => v.get("$cframe").is_some() && super::movement::cframe_from_json_lenient(v).is_ok(),
         (1, v) => v.as_f64().is_some_and(f64::is_finite),
         (2 | 4, v) => v
             .get("$vector2")
@@ -79,6 +82,8 @@ fn write_state(ctx: &WorldRef, id: &str, kind: i64, value: Json) -> mlua::Result
     let mut world = ctx.borrow_mut();
     let node = world.nodes.get_mut(id).ok_or_else(|| error("action unavailable"))?;
     node.local_overrides.insert(state_key(kind).into(), value.clone());
+    world.motion_actions.remove(id);
+    world.pointer_impulses.remove(id);
     Ok(value)
 }
 
@@ -167,21 +172,106 @@ fn context_actions(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> ml
         return Err(error("InputContext receiver required"));
     }
     let mut out = MultiValue::new();
-    for child in world::children(ctx, id) {
-        if world::is_a(ctx, &child, "InputAction") {
+    for child in world::descendants(ctx, id) {
+        if world::is_a(ctx, &child, "InputAction") && world::input_context(ctx,&child).as_deref()==Some(id) {
             out.push_back(world::instance(lua, ctx, &child)?);
         }
     }
     Ok(out)
 }
 
-fn key_name(value: &Json) -> Option<String> {
-    value
-        .get("$enum")
-        .and_then(|e| e.get("name"))
-        .and_then(Json::as_str)
-        .map(str::to_owned)
+pub(super) fn reset_disabled(lua:&Lua,ctx:&WorldRef,id:&str)->mlua::Result<()> {
+    if enabled(ctx,id) {return Ok(());}
+    let actions=if world::is_a(ctx,id,"InputContext") {
+        world::descendants(ctx,id).into_iter().filter(|a| world::is_a(ctx,a,"InputAction")
+            && world::input_context(ctx,a).as_deref()==Some(id)).collect()
+    } else {vec![id.to_owned()]};
+    for action in actions {
+        for binding in bindings(ctx,&action) {
+            ctx.borrow_mut().pressed_triggers.remove(&binding);
+        }
+        let kind=action_type(ctx,&action)?;
+        if read_state(ctx,&action)? != empty_state(kind) {
+            fire(lua,ctx,&action,MultiValue::new())?;
+        }
+    }
+    Ok(())
 }
+
+struct Route {
+    id:String,
+    priority:i64,
+    sink:bool,
+    active:bool,
+}
+
+fn routes(ctx:&WorldRef)->Vec<Route>{
+    let ids=ctx.borrow().nodes.class_ids("InputAction");
+    let mut routes=Vec::with_capacity(ids.len());
+    for id in ids {
+        if !ctx.borrow().nodes.is_live(&id){continue;}
+        let context=world::input_context(ctx,&id);
+        let property=|field|context.as_ref().and_then(|c|world::stored_property(ctx,c,field));
+        let active=ctx.borrow().nodes.live_parent(&id).is_some()
+            && world::stored_property(ctx,&id,"Enabled")!=Some(json!(false))
+            && property("Enabled")!=Some(json!(false));
+        // Luau number writes may store integral priorities as JSON floats.
+        let priority=property("Priority").and_then(|v|v.as_f64()).unwrap_or(1000.) as i64;
+        let sink=property("Sink")==Some(json!(true));
+        routes.push(Route{id,priority,sink,active});
+    }
+    routes.sort_by_key(|r|std::cmp::Reverse(r.priority));
+    routes
+}
+
+fn key(ctx: &WorldRef, id: &str, field: &str) -> Option<&'static str> {
+    let v = world::stored_property(ctx, id, field)?;
+    let item = &v["$enum"];
+    if let Some(n) = item["value"].as_i64().or_else(|| v.as_i64()) {
+        return enums::catalog_name("KeyCode", n);
+    }
+    let name = item["name"].as_str().or_else(|| v.as_str())?;
+    enums::catalog_iter("KeyCode")?
+        .find(|(k, _)| *k == name)
+        .map(|(k, _)| k)
+}
+
+fn scaled<const N: usize>(
+    ctx: &WorldRef,
+    id: &str,
+    mut v: [f64; N],
+    scale: f64,
+    composite: bool,
+) -> Option<[f64; N]> {
+    if composite && world::stored_property(ctx, id, "ClampMagnitudeToOne") != Some(json!(false)) {
+        let norm = v.iter().fold(0_f64, |a, b| a.hypot(*b)).max(1.);
+        for n in &mut v {
+            *n /= norm;
+        }
+    }
+    let (field, tag) = if N == 2 {
+        ("Vector2Scale", "$vector2")
+    } else {
+        ("Vector3Scale", "$vector3")
+    };
+    let factors = world::stored_property(ctx, id, field);
+    for (i, n) in v.iter_mut().enumerate() {
+        *n *= scale
+            * factors
+                .as_ref()
+                .and_then(|f| f[tag][i].as_f64())
+                .unwrap_or(1.);
+        if !(*n as f32).is_finite() {
+            return None;
+        }
+    }
+    Some(v)
+}
+
+#[path = "input_direction.rs"]
+mod direction;
+pub(super) use direction::dispatch;
+
 
 fn action_name(name: &str) -> &str {
     name
@@ -195,6 +285,7 @@ const DIRECTIONS: [(&str, [f64; 2]); 4] = [
     ("Right", [1., 0.]),
 ];
 
+#[cfg(test)]
 /// Drive every enabled InputAction whose bindings cover `key` in `ctx`. Called
 /// from the input bridge for real and synthetic key events, after the key's
 /// own contact was recorded, so `held` reports every key currently down.
@@ -202,79 +293,17 @@ const DIRECTIONS: [(&str, [f64; 2]); 4] = [
 pub fn dispatch_key(
     ctx: &WorldRef,
     key: &str,
-    down: bool,
+    _down: bool,
     repeat: bool,
     held: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, Json)> {
-    let ids = world::ordered_matching_ids(ctx, |class| class == "InputAction");
-    let mut fired = Vec::new();
-    for id in ids {
-        if ctx.borrow().nodes.get(&id).is_none_or(|n| n.destroyed) {
-            continue;
-        }
-        let enabled = world::get_property(ctx, &id, "Enabled")
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            continue;
-        }
-        let key_of = |binding: &str, prop: &str| {
-            world::get_property(ctx, binding, prop)
-                .ok()
-                .and_then(|v| key_name(&v))
-        };
-        let kind = action_type(ctx, &id).unwrap_or(0);
-        let action_bindings = bindings(ctx, &id);
-        if kind == 2 {
-            // A Direction2D action with composite key bindings takes the sum
-            // of its held directions (W+D is (1, 1)).
-            let covers = action_bindings.iter().any(|b| {
-                DIRECTIONS
-                    .iter()
-                    .any(|(prop, _)| key_of(b, prop).is_some_and(|k| k == key))
-            });
-            if !covers {
-                continue;
-            }
-            let mut vector = [0f64; 2];
-            for (prop, unit) in DIRECTIONS {
-                let pressed = action_bindings
-                    .iter()
-                    .any(|b| key_of(b, prop).is_some_and(|k| held(&k)));
-                if pressed {
-                    vector[0] += unit[0];
-                    vector[1] += unit[1];
-                }
-            }
-            let value = json!({"$vector2": vector});
-            let previous = read_state(ctx, &id).ok();
-            if previous.as_ref() == Some(&value) && !repeat {
-                continue;
-            }
-            if write_state(ctx, &id, 2, value.clone()).is_ok() {
-                fired.push((id, value));
-            }
-            continue;
-        }
-        if kind != 0 {
-            continue;
-        }
-        let matched = action_bindings
-            .iter()
-            .any(|b| key_of(b, "KeyCode").is_some_and(|k| k == key));
-        if !matched {
-            continue;
-        }
-        let pressed = read_state(ctx, &id).ok().and_then(|v| v.as_bool()).unwrap_or(false);
-        if pressed == down && !repeat {
-            continue;
-        }
-        let _ = write_state(ctx, &id, 0, json!(down));
-        fired.push((id, json!(down)));
-    }
-    fired
+    dispatch(ctx,key,repeat,&|k|held(k).then_some((1.,1)),&|_| [0.;2])
 }
+
+#[path = "input_motion.rs"]
+pub(super) mod motion;
+#[path = "input_pointer.rs"]
+pub(super) mod pointer;
 
 /// `InputBinding:Fire(state)` forwards the value to the parent InputAction.
 fn binding_fire(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -303,6 +332,7 @@ pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     world::register_method(ctx, "InputContext", "GetInputActions", context_actions);
     world::register_method(ctx, "InputBinding", "Fire", binding_fire);
+    world::register_method(ctx, "InputBinding", "Recalibrate", motion::recalibrate);
     fn action_event(
         lua: &Lua,
         ctx: &WorldRef,

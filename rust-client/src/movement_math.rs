@@ -20,6 +20,15 @@ pub(crate) fn horizontal_input(direction: [f64; 3]) -> [f64; 3] {
     [direction[0] / divisor, 0.0, direction[2] / divisor]
 }
 
+/// Aim from the current fixed-step position. Shorten only the final commanded
+/// stride; contacts and moving floors still contribute their full displacement.
+pub(crate) fn walk_steering(position: [f64; 3], goal: [f64; 3], stride: f64) -> [f64; 3] {
+    let dx = goal[0] - position[0];
+    let dz = goal[2] - position[2];
+    let scale = dx.hypot(dz).max(stride);
+    if scale > 1e-9 { [dx / scale, 0., dz / scale] } else { [0.; 3] }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vec3 {
     x: f64,

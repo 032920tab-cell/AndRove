@@ -255,6 +255,35 @@ fn straight_walk_subdivides_by_waypoint_spacing_and_supports_helper_methods() ->
 }
 
 #[test]
+fn tiny_agents_cannot_cross_thin_walls_between_samples() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v = Vector3.new
+        local function block(size, pos)
+            local p = Instance.new("Part", workspace)
+            p.Anchored, p.Size, p.Position = true, size, pos
+            return p
+        end
+        block(v(32,2,12),v(0,-1,0))
+        local service = game:GetService("PathfindingService")
+        local function route(jump)
+            local path = service:CreatePath({AgentRadius=0.05,AgentCanJump=jump,WaypointSpacing=32})
+            path:ComputeAsync(v(-8,1,0),v(8,1,0))
+            return path
+        end
+        local open = route(false)
+        assert(open.Status==Enum.PathStatus.Success and open:CheckOcclusionAsync(1)==-1)
+        local wall = block(v(.05,16,32),v(.2,8,0))
+        assert(open:CheckOcclusionAsync(1)>0,"missed new wall")
+        assert(route(false).Status==Enum.PathStatus.NoPath,"walked through wall")
+        assert(route(true).Status==Enum.PathStatus.NoPath,"jumped through wall")
+        wall.CanCollide=false
+        assert(open:CheckOcclusionAsync(1)==-1)
+        assert(route(false).Status==Enum.PathStatus.Success)
+    "#).exec()
+}
+
+#[test]
 fn routes_around_tall_wall_and_ignores_non_collidable_parts() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(
@@ -391,6 +420,90 @@ fn jumps_over_low_wall_and_gap_when_allowed_vs_nopath_when_disabled() -> mlua::R
         "#,
     )
     .exec()
+}
+
+#[test]
+fn pathfinding_climbs_regular_rungs_but_not_a_wall_or_broken_ladder() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local function block(size,pos)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,size,pos
+            return p
+        end
+        block(v(24,2,16),v(-8,-1,0))
+        block(v(16,16,16),v(12,8,0))
+        local function route(enabled,expected)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanClimb=enabled, AgentCanJump=false
+            })
+            p:ComputeAsync(v(-8,2,0),v(12,18,0))
+            assert(p.Status==(if expected then Enum.PathStatus.Success else Enum.PathStatus.NoPath),
+                tostring(p.Status).." expected success="..tostring(expected))
+            return p
+        end
+        local wall=block(v(1,16,4),v(2.5,8,0))
+        route(true,false)
+        wall:Destroy()
+        local rungs={}
+        for y=1,15,2 do rungs[y]=block(v(1,1,4),v(2.5,y+.5,0)) end
+        route(false,false)
+        local p=route(true,true)
+        assert(p:CheckOcclusionAsync(1)==-1)
+        rungs[7].CanCollide=false
+        assert(p:CheckOcclusionAsync(1)>1)
+        route(true,false)
+        rungs[7].CanCollide=true
+        assert(p:CheckOcclusionAsync(1)==-1)
+        local cover=block(v(.1,16,4),v(2.05,8,0))
+        assert(p:CheckOcclusionAsync(1)>1,"solid face hid the rung gaps")
+        route(true,false)
+        cover:Destroy()
+        assert(p:CheckOcclusionAsync(1)==-1)
+    "#).exec()
+}
+
+#[test]
+fn stacked_trusses_require_continuous_support_and_clear_headroom() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v = Vector3.new
+        local function part(class,size,pos)
+            local p = Instance.new(class,workspace)
+            p.Anchored,p.Size,p.Position = true,size,pos
+            return p
+        end
+        part("Part",v(16,2,24),v(0,-1,-8))
+        part("Part",v(16,16,16),v(0,8,12))
+        local lower = part("TrussPart",v(2,8,2),v(0,4,3))
+        local upper = part("TrussPart",v(2,8,2),v(0,12,3))
+        local function route(expected)
+            local p = game:GetService("PathfindingService"):CreatePath({
+                AgentCanClimb=true,AgentCanJump=false
+            })
+            p:ComputeAsync(v(0,2,-8),v(0,18,12))
+            assert(p.Status == (if expected then Enum.PathStatus.Success else Enum.PathStatus.NoPath),
+                tostring(p.Status).." expected success="..tostring(expected))
+            return p
+        end
+        local p = route(true)
+        assert(p:CheckOcclusionAsync(1)==-1)
+        upper.Position = v(20,12,3)
+        assert(p:CheckOcclusionAsync(1)>1)
+        route(false)
+        upper.Position = v(0,13,3)
+        assert(p:CheckOcclusionAsync(1)>1,"bridged missing ladder section")
+        route(false)
+        upper.Position = v(0,12,3)
+        assert(p:CheckOcclusionAsync(1)==-1)
+        local beam = part("Part",v(24,1,12),v(0,10,-4))
+        assert(p:CheckOcclusionAsync(1)>1,"climbed through beam")
+        route(false)
+        beam:Destroy()
+        assert(p:CheckOcclusionAsync(1)==-1)
+        route(true)
+    "#).exec()
 }
 
 #[test]
@@ -539,6 +652,39 @@ fn dropped_paths_are_pruned_below_the_old_threshold() -> mlua::Result<()> {
     )
     .exec()?;
     Ok(())
+}
+
+#[test]
+fn path_clones_have_independent_routes_and_keep_agent_costs() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=v(80,1,24)
+        floor.Position=v(0,-.5,0)
+        local p=game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false,Costs={Ice=math.huge},WaypointSpacing=math.huge
+        })
+        p:ComputeAsync(v(-20,2,0),v(20,2,0))
+        assert(p.Status==Enum.PathStatus.Success)
+        local copy=p:Clone()
+        assert(copy~=p)
+        assert(copy.Status==p.Status and #copy:GetWaypoints()==#p:GetWaypoints())
+        copy:ComputeAsync(v(-10,2,0),v(10,2,0))
+        assert(copy.Status==Enum.PathStatus.Success)
+        assert(#copy:GetWaypoints()==2)
+        assert(copy:GetWaypoints()[1].Position.X==-10)
+        assert(p:GetWaypoints()[1].Position.X==-20)
+        local folder=Instance.new("Folder")
+        copy.Parent=folder
+        local nested=folder:Clone():FindFirstChildOfClass("Path")
+        folder:Destroy()
+        floor.Material=Enum.Material.Ice
+        nested:ComputeAsync(v(-10,2,0),v(10,2,0))
+        assert(nested.Status==Enum.PathStatus.NoPath)
+        assert(p.Status==Enum.PathStatus.Success)
+    "#).exec()
 }
 
 #[test]
@@ -843,6 +989,65 @@ fn pathfinding_links_choose_affordable_routes_and_preserve_transfers() -> mlua::
         "#,
     )
     .exec()
+}
+
+#[test]
+fn lift_marker_under_a_ceiling_stays_on_the_lower_deck() -> mlua::Result<()> {
+    let (lua, world, sched) = setup();
+    let refresh = || -> mlua::Result<()> {
+        for _ in 0..3 {
+            super::pathfinding::refresh(&lua, &world, 0.12)?;
+            let report = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        }
+        Ok(())
+    };
+    lua.load(r#"
+        local v = Vector3.new
+        local function deck(y,marker)
+            local part = Instance.new("Part",workspace)
+            part.Anchored,part.Size,part.Position = true,v(20,1,20),v(0,y-.5,0)
+            local a = Instance.new("Attachment",part)
+            a.Position = v(0,.5+marker,0)
+            return a
+        end
+        low = deck(0,4.9)
+        deck(7,0)
+        high = deck(24,0)
+        lift = Instance.new("PathfindingLink",workspace)
+        lift.Attachment0,lift.Attachment1,lift.Label = low,high,"Lift"
+        lift.IsBidirectional = false
+        function route(y)
+            local p = game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false, Costs={Ice=math.huge}
+            })
+            p:ComputeAsync(v(0,y+2,0),v(0,26,0))
+            return p
+        end
+        path = route(0)
+        assert(path.Status==Enum.PathStatus.Success,tostring(path.Status))
+        local w = path:GetWaypoints()
+        assert(#w==2 and w[1].Position.Y==0 and w[1].Label=="Lift")
+        assert(w[1].Action==Enum.PathWaypointAction.Custom and w[2].Position.Y==24)
+        events = {}
+        path.Blocked:Connect(function(i) table.insert(events,"+"..i) end)
+        path.Unblocked:Connect(function(i) table.insert(events,"-"..i) end)
+    "#).exec()?;
+    refresh()?;
+    lua.load("lift.Attachment0=nil").exec()?;
+    refresh()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2",table.concat(events))
+        assert(path:CheckOcclusionAsync(1)==2)
+        lift.Attachment0=low
+    "#).exec()?;
+    refresh()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2-2",table.concat(events))
+        assert(path:CheckOcclusionAsync(1)==-1)
+        low.Parent.Material=Enum.Material.Ice
+        assert(route(7).Status==Enum.PathStatus.NoPath,"lift moved up through ceiling")
+    "#).exec()
 }
 
 #[test]
@@ -1192,6 +1397,55 @@ fn pathfinding_reads_received_links_and_local_edits_without_expanding_the_map() 
 }
 
 #[test]
+fn isolated_discount_does_not_exhaust_long_walk_search() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(640,2,320),v(240,-1,0)
+        local island=Instance.new("Part",workspace)
+        island.Anchored,island.Size,island.Position=true,v(8,2,8),v(-30,15,60)
+        island.Material=Enum.Material.Ice
+        local path=game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=.01,Shuttle=.1}
+        })
+        for _,x in {-30,240,510} do
+            island.Position=v(x,15,60)
+            for _,reverse in {false,true} do
+                local a,b=Vector3.zero,v(480,0,0)
+                if reverse then a,b=b,a end
+                path:ComputeAsync(a,b)
+                assert(path.Status==Enum.PathStatus.Success,tostring(path.Status).." at "..x.." from "..tostring(a))
+                assert(#path:GetWaypoints()==2)
+            end
+        end
+        local second=island:Clone()
+        second.Position=v(-30,15,-60)
+        second.Parent=workspace
+        for _,x in {0,480} do
+            path:ComputeAsync(v(x,0,0),v(480-x,0,0))
+            assert(path.Status==Enum.PathStatus.Success,"separate discounts hid the full-price gap")
+            assert(#path:GetWaypoints()==2)
+        end
+        -- A fare above the island's price is still cheaper than walking.
+        -- Its pickup lies behind the agent, outside the island's bounds.
+        local function stop(x)
+            local a=Instance.new("Attachment",floor)
+            a.Position=v(x-240,1,0)
+            return a
+        end
+        local link=Instance.new("PathfindingLink",workspace)
+        link.Attachment0,link.Attachment1,link.Label=stop(-10),stop(490),"Shuttle"
+        link.IsBidirectional=true
+        for _,x in {0,480} do
+            path:ComputeAsync(v(x,0,0),v(480-x,0,0))
+            local points=path:GetWaypoints()
+            assert(#points==4 and points[2].Label=="Shuttle","missed discounted transfer")
+        end
+    "#).exec()
+}
+
+#[test]
 fn pathfinding_discounted_dead_end_does_not_exhaust_the_search_budget() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"
@@ -1456,6 +1710,51 @@ fn dense_snapshot_floor_keeps_material_seams_and_air_gaps() -> mlua::Result<()> 
 }
 
 #[test]
+fn terrain_mesh_routes_follow_world_pose_gaps_and_material() -> mlua::Result<()> {
+    for (material, gap, scaled) in [(1792,false,false), (896,false,true), (896,true,true), (2048,false,true)] {
+        let triangles = if gap { json!([[0,1,2],[0,2,3],[4,5,6],[4,6,7]]) }
+            else { json!([[0,1,6],[0,6,7]]) };
+        let snapshot = json!({
+            "version":1,"sequence":1,"services":{"Workspace":"ws"},
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game","parent":null},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"land","class_name":"Terrain","name":"Terrain","parent":"ws",
+                 "server_owned":true,"properties":{
+                    "CFrame":{"$cframe":{"position":[100,10,0],"rotation":[0,0,1,0,1,0,-1,0,0]}},
+                    "Size":{"$vector3":[80,1,24]},
+                    "CollisionGeometry":{
+                        "kind":"triangle_mesh","local_scaled":scaled,"material":material,
+                        "vertices":if scaled { json!([[-0.5,0,-0.5],[-0.5,0,0.5],[-0.1,0,0.5],[-0.1,0,-0.5],
+                            [0.1,0,-0.5],[0.1,0,0.5],[0.5,0,0.5],[0.5,0,-0.5]]) }
+                            else { json!([[88,10,40],[112,10,40],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[112,10,-40],[88,10,-40]]) },
+                        "triangles":triangles
+                    }
+                 }}
+            ]
+        });
+        let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+        let lua = Lua::new();
+        install_bindings(&lua,&world)?;
+        lua.globals().set("canCross", !gap && material != 1792)?;
+        lua.globals().set("dry", material != 2048)?;
+        lua.load(r#"
+            for _,cost in {1,math.huge} do
+                local p = game:GetService("PathfindingService"):CreatePath({
+                    AgentCanJump=false, Costs={Water=cost}
+                })
+                p:ComputeAsync(Vector3.new(100,12,26),Vector3.new(100,12,-26))
+                local ok = canCross and (dry or cost == 1)
+                assert(p.Status == (if ok then Enum.PathStatus.Success else Enum.PathStatus.NoPath),
+                    tostring(p.Status).." expected success="..tostring(ok))
+                for _,wp in p:GetWaypoints() do assert(math.abs(wp.Position.Y-10)<.01) end
+            end
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result<()> {
     // Build a snapshot containing Terrain with a real voxel_grid floor
     let mut occ = Vec::new();
@@ -1540,6 +1839,228 @@ fn reports_honest_failure_statuses_and_supports_terrain_voxels() -> mlua::Result
 
 /// Endpoint snapping and characters, each case checked against a Roblox
 /// server with the same parts (Dec 2026; ~/luraph-agents/wsdfix-work/pf*.lua).
+#[test]
+fn smoothing_preserves_cheaper_routes_between_same_material_endpoints() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local function slab(z,width,material)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,v(48,1,width),v(0,-.5,z)
+            p.Material=material
+        end
+        slab(0,6,Enum.Material.Ice)
+        slab(9,12,Enum.Material.Plastic)
+        local function route(ice,plastic)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=ice,Plastic=plastic}
+            })
+            p:ComputeAsync(v(-16,1,0),v(16,1,0))
+            assert(p.Status==Enum.PathStatus.Success and p:CheckOcclusionAsync(1)==-1)
+            local z=0
+            for _,wp in p:GetWaypoints() do z=math.max(z,wp.Position.Z) end
+            return z
+        end
+        assert(route(1,1)==0,"equal prices should allow a straight path")
+        assert(route(20,1)>3,"smoothing erased a detour off expensive ice")
+        assert(route(1,.05)>3,"search missed a discounted lane")
+        assert(route(.05,.05)==0,"uniform discounts should allow a straight path")
+    "#).exec()
+}
+
+#[test]
+fn thin_expensive_floor_affects_search_and_smoothing_without_blocking() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(48,1,32),v(0,-.5,0)
+        local strip=Instance.new("Part",workspace)
+        strip.Anchored,strip.Size,strip.Position=true,v(.06,1,8),v(.37,-.5,0)
+        strip.Material=Enum.Material.Ice
+        local function route(cost)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=cost}
+            })
+            p:ComputeAsync(v(-16,1,0),v(16,1,0))
+            assert(p.Status==Enum.PathStatus.Success and p:CheckOcclusionAsync(1)==-1)
+            local z=0
+            for _,wp in p:GetWaypoints() do z=math.max(z,math.abs(wp.Position.Z)) end
+            return z
+        end
+        assert(route(1000)>=4,"ignored narrow expensive floor")
+        assert(route(1)==0,"neutral floor added a detour")
+        strip.Size=v(.06,1,40)
+        assert(route(1000)==0,"finite cost made a necessary crossing impassable")
+    "#).exec()
+}
+
+#[test]
+fn thin_material_barrier_blocks_existing_and_new_walk_segments() -> mlua::Result<()> {
+    let (lua, world, sched) = setup();
+    let step = || -> mlua::Result<()> {
+        for _ in 0..3 {
+            super::pathfinding::refresh(&lua, &world, 0.12)?;
+            let r = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+        }
+        Ok(())
+    };
+    lua.load(r#"
+        local v = Vector3.new
+        local base = Instance.new("Part",workspace)
+        base.Anchored,base.Size,base.Position = true,v(80,1,24),v(0,-.5,0)
+        strip = Instance.new("Part",workspace)
+        strip.Anchored,strip.Size = true,v(.06,1,40)
+        strip.Position = v(.37,-.5,0)
+        function route()
+            local p = game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false, WaypointSpacing=math.huge, Costs={Ice=math.huge}
+            })
+            p:ComputeAsync(v(-20,2,0),v(20,2,0))
+            return p
+        end
+        p,events = route(),{}
+        assert(#p:GetWaypoints()==2)
+        p.Blocked:Connect(function(i) table.insert(events,"+"..i) end)
+        p.Unblocked:Connect(function(i) table.insert(events,"-"..i) end)
+    "#).exec()?;
+    step()?;
+    lua.load("strip.Material=Enum.Material.Ice").exec()?;
+    step()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2","expected blockage: "..table.concat(events))
+        assert(p:CheckOcclusionAsync(1)==2)
+        assert(route().Status==Enum.PathStatus.NoPath)
+        strip.Material=Enum.Material.Plastic
+    "#).exec()?;
+    step()?;
+    lua.load(r#"
+        assert(table.concat(events)=="+2-2",table.concat(events))
+        assert(p:CheckOcclusionAsync(1)==-1)
+        assert(route().Status==Enum.PathStatus.Success)
+        strip.CFrame = CFrame.new(.37,-.5,0)*CFrame.Angles(0,.31,0)
+        strip.Material = Enum.Material.Ice
+        assert(p:CheckOcclusionAsync(1)==2)
+        assert(route().Status==Enum.PathStatus.NoPath)
+        strip.Position = Vector3.new(.37,-4,0)
+        assert(p:CheckOcclusionAsync(1)==-1)
+        assert(route().Status==Enum.PathStatus.Success)
+    "#).exec()
+}
+
+#[test]
+fn forbidden_mesh_strip_checks_both_triangle_windings() -> mlua::Result<()> {
+    let (lua, _world, _sched) = navigation_snapshot(false,vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}),
+        json!({
+        "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":896,
+            "vertices":[[0.34,0,-20],[0.4,0,-20],[0.4,0,20],[0.34,0,20]],
+            "triangles":[[0,1,2],[3,2,0]]}}
+    })]);
+    lua.load(r#"
+        local v=Vector3.new
+        local base=Instance.new("Part",workspace)
+        base.Anchored,base.Size,base.Position = true,v(80,1,24),v(0,-.5,0)
+        local p = game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false,WaypointSpacing=math.huge,Costs={Ice=math.huge}
+        })
+        p:ComputeAsync(v(-20,2,0),v(20,2,0))
+        assert(#p:GetWaypoints()==2)
+        workspace.Terrain:SetMaterialSlot(8,Enum.Material.Ice,"",Color3.new())
+        assert(p:CheckOcclusionAsync(1)==2)
+        p:ComputeAsync(v(20,2,0),v(-20,2,0))
+        assert(p.Status==Enum.PathStatus.NoPath)
+    "#).exec()
+}
+
+#[test]
+fn stacked_routes_keep_upper_storeys_above_duplicate_surfaces() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v = Vector3.new
+        local function floor(y)
+            local p = Instance.new("Part",workspace)
+            p.Anchored = true
+            p.Size = v(80,1,24)
+            p.Position = v(0,y-.5,0)
+        end
+        local function cross(y)
+            local p = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+            p:ComputeAsync(v(-20,y+2,0),v(20,y+2,0))
+            assert(p.Status==Enum.PathStatus.Success,"floor "..y.." "..tostring(p.Status))
+            for _,wp in p:GetWaypoints() do
+                assert(math.abs(wp.Position.Y-y)<.02,tostring(wp.Position))
+            end
+            assert(p:CheckOcclusionAsync(1)==-1)
+        end
+        for level=0,7 do floor(8*level) end
+        cross(56)
+        cross(32)
+        cross(0)
+        for i=1,32 do floor(0) end
+        cross(56)
+        cross(8)
+    "#).exec()
+}
+
+#[test]
+fn stacked_endpoints_do_not_snap_through_a_forbidden_floor() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v,m = Vector3.new,Enum.Material
+        local function floor(top)
+            local p = Instance.new("Part",workspace)
+            p.Anchored = true
+            p.Size = v(80,1,24)
+            p.Position = v(0,top-.5,0)
+            return p
+        end
+        local base,deck = floor(0),floor(7)
+        local function route(y,expected)
+            local path = game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false, Costs={Grass=math.huge,Danger=math.huge}
+            })
+            path:ComputeAsync(v(-20,y,0),v(20,y,0))
+            if not expected then
+                assert(path.Status == Enum.PathStatus.NoPath, tostring(path.Status))
+                return
+            end
+            assert(path.Status == Enum.PathStatus.Success, tostring(path.Status))
+            for _,wp in path:GetWaypoints() do
+                assert(math.abs(wp.Position.Y-expected)<.02, tostring(wp.Position))
+            end
+        end
+        route(7,7)
+        route(2,0)
+        route(6,0)
+        deck.Material = m.Grass
+        route(9,nil)
+        route(2,0)
+        deck.Material = m.Plastic
+        local zone = floor(10)
+        zone.CanCollide = false
+        local mod = Instance.new("PathfindingModifier",zone)
+        mod.Label = "Danger"
+        route(9,nil)
+        route(2,0)
+        -- Only one endpoint is forbidden. Neither direction may silently
+        -- move that endpoint to the lower storey or outside the zone.
+        zone.Size = v(8,1,8)
+        zone.Position = v(20,9.5,0)
+        for _,x in {-20,20} do
+            local p = game:GetService("PathfindingService"):CreatePath({Costs={Danger=math.huge}})
+            p:ComputeAsync(v(x,9,0),v(-x,9,0))
+            assert(p.Status == Enum.PathStatus.NoPath, tostring(p.Status))
+            assert(#p:GetWaypoints() == 0)
+        end
+        zone:Destroy()
+        route(9,7)
+    "#).exec()
+}
+
 #[test]
 fn endpoints_snap_to_walkable_ground_and_characters_never_block_like_roblox() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();

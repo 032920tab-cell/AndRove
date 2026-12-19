@@ -65,18 +65,18 @@ fn positive(row: &Json, field: &str) -> Option<i64> {
 }
 
 pub(in crate::rust_host) fn validate_target(row: &Json, kind: &str, id: i64) -> mlua::Result<&'static str> {
-    let target = match kind {
-        "Asset" => "AssetId",
-        "Product" => "ProductId",
-        "GamePass" => "GamePassId",
-        "Bundle" => "BundleId",
-        "Subscription" => "SubscriptionId",
+    let (target, alias) = match kind {
+        "Asset" => ("AssetId", "assetId"),
+        "Product" => ("ProductId", "productId"),
+        "GamePass" => ("GamePassId", "gamePassId"),
+        "Bundle" => ("BundleId", "bundleId"),
+        "Subscription" => ("SubscriptionId", "subscriptionId"),
         _ => return Err(invalid()),
     };
     if id <= 0
         || id > 9_007_199_254_740_991
-        || row.get("InfoType").is_some_and(|v| v != kind)
-        || [target, "TargetId"].iter().any(|&field| {
+        || page_field(row, "InfoType", "infoType").is_some_and(|v| v != kind)
+        || [target, alias, "TargetId", "targetId"].iter().any(|&field| {
             row.get(field)
                 .is_some_and(|_| positive(row, field) != Some(id))
         })
@@ -86,15 +86,29 @@ pub(in crate::rust_host) fn validate_target(row: &Json, kind: &str, id: i64) -> 
     Ok(target)
 }
 
+// A present null or conflicting spelling suppresses fallback for this field.
+pub(in crate::rust_host) fn page_field<'a>(row: &'a Json, key: &str, alias: &str) -> Option<&'a Json> {
+    match (row.get(key), row.get(alias)) {
+        (Some(a), Some(b)) if a != b => Some(&Json::Null),
+        (a, b) => a.or(b),
+    }
+}
+
+pub(in crate::rust_host) fn field<'a>(row: &'a Json, key: &str, alias: &str) -> &'a Json {
+    page_field(row, key, alias).unwrap_or(&Json::Null)
+}
+
 fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
     let target = validate_target(row, kind, id)?;
     let out = lua.create_table()?;
-    let name = row.get("Name").unwrap_or(&row["DisplayName"]);
+    let name = page_field(row, "Name", "name").unwrap_or(&row["DisplayName"]);
     out.raw_set("Name", name.as_str().ok_or_else(invalid)?)?;
     out.raw_set(target, id)?;
     out.raw_set("TargetId", id)?;
+    if let Some(description) = page_field(row, "Description", "description").and_then(Json::as_str) {
+        out.raw_set("Description", description)?;
+    }
     for key in [
-        "Description",
         "ProductType",
         "Created",
         "Updated",
@@ -123,8 +137,16 @@ fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table
         "PriceDiscountPercentage",
         "UniverseId",
     ] {
-        if let Some(value) = row[key]
-            .as_i64()
+        let field = match key {
+            "ProductId" => page_field(row, key, "productId"),
+            "AssetTypeId" => page_field(row, key, "assetTypeId"),
+            "UniverseId" => page_field(row, key, "universeId"),
+            "DeveloperProductId" => page_field(row, key, "developerProductId"),
+            "IconImageAssetId" => page_field(row, key, "iconImageAssetId"),
+            "PriceInRobux" => page_field(row, key, "priceInRobux"),
+            _ => row.get(key),
+        };
+        if let Some(value) = field.and_then(Json::as_i64)
             .filter(|v| (0..=9_007_199_254_740_991).contains(v))
         {
             out.raw_set(key, value)?;
@@ -144,16 +166,18 @@ fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table
             out.raw_set(key, value)?;
         }
     }
-    if let Some(creator) = row.get("Creator").filter(|v| v.is_object()) {
+    if let Some(creator) = page_field(row, "Creator", "creator").filter(|v| v.is_object()) {
         let author = lua.create_table()?;
-        for key in ["Id", "CreatorTargetId"] {
-            if let Some(value) = positive(creator, key) {
+        for (key, alias) in [("Id", "id"), ("CreatorTargetId", "creatorTargetId")] {
+            if let Some(value) = field(creator, key, alias).as_i64()
+                .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+            {
                 author.raw_set(key, value)?;
             }
         }
-        author.raw_set("Name", creator["Name"].as_str())?;
-        author.raw_set("CreatorType", creator["CreatorType"].as_str())?;
-        author.raw_set("HasVerifiedBadge", creator["HasVerifiedBadge"].as_bool())?;
+        author.raw_set("Name", field(creator, "Name", "name").as_str())?;
+        author.raw_set("CreatorType", field(creator, "CreatorType", "creatorType").as_str())?;
+        author.raw_set("HasVerifiedBadge", field(creator, "HasVerifiedBadge", "hasVerifiedBadge").as_bool())?;
         out.raw_set("Creator", author)?;
     }
     Ok(out)
@@ -192,19 +216,18 @@ pub(in crate::rust_host) fn place_creator(
     if place <= 0 { return None; }
     let universe = scoped_user::experience(ctx);
     metadata(lua, ctx, "Asset", place, |row| {
-        validate_target(row, "Asset", place).ok()?;
-        if row["AssetTypeId"] != 9 || !matches_universe(row, universe)
-            || row.get("PlaceId").is_some_and(|id| id.as_i64() != Some(place))
-        {
+        if field(row, "AssetTypeId", "assetTypeId") != 9 || !valid_experience_row(row, "Asset", place, universe) {
             return None;
         }
-        let creator = &row["Creator"];
-        let kind = match creator["CreatorType"].as_str()? {
+        let creator = field(row, "Creator", "creator");
+        let kind = match field(creator, "CreatorType", "creatorType").as_str()? {
             "Group" => "Group",
             "User" => "User",
             _ => return None,
         };
-        Some((positive(creator, "CreatorTargetId")?, kind))
+        let id = field(creator, "CreatorTargetId", "creatorTargetId").as_i64()
+            .filter(|n| (1..=9_007_199_254_740_991).contains(n))?;
+        Some((id, kind))
     })?
 }
 
@@ -332,7 +355,7 @@ pub(super) fn valid_experience_row(row: &Json, kind: &str, id: i64, game: i64) -
     validate_target(row, kind, id).is_ok()
         && matches_universe(row, game)
         && (kind != "Asset" || (
-            ["PlaceId", "placeId", "assetId", "targetId"].iter()
+            ["PlaceId", "placeId"].iter()
                 .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id)))
             && ["AssetTypeId", "assetTypeId"].iter()
                 .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(9)))
@@ -370,12 +393,14 @@ pub(super) fn lookup(
         let mut found = None;
         let mut matched = false;
         client_data::visit_list(lua, ctx, game, "gamePlaces", |row| {
-            if row["PlaceId"].as_i64() != Some(id) && row.as_i64() != Some(id) {
+            if row["PlaceId"].as_i64() != Some(id) && row["placeId"].as_i64() != Some(id)
+                && row.as_i64() != Some(id)
+            {
                 return Ok(true);
             }
             matched = true;
             if !valid_experience_row(row, kind, id, game)
-                || !row["Name"].as_str().is_some_and(|s| !s.is_empty())
+                || !page_field(row, "Name", "name").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
             {
                 return Ok(true);
             }
@@ -393,9 +418,9 @@ pub(super) fn lookup(
         let game = scoped_user::experience(ctx);
         let mut found = None;
         if client_data::visit_list(lua, ctx, game, "developerProducts", |row| {
-            if positive(row, "ProductId") == Some(id)
+            if page_field(row, "ProductId", "productId").and_then(Json::as_i64) == Some(id)
                 && valid_experience_row(row, kind, id, game)
-                && row["Name"].as_str().is_some_and(|name| !name.is_empty())
+                && page_field(row, "Name", "name").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
             {
                 found = Some(public_info(lua, row, kind, id)?);
             }

@@ -5,7 +5,78 @@ const Module=require('node:module');
 const esbuild=require('../../ui/node_modules/esbuild');
 const root=path.resolve(__dirname,'../../ui');
 function load(source){const result=esbuild.buildSync({entryPoints:[path.join(root,source)],bundle:true,platform:'node',format:'cjs',write:false,logLevel:'silent'});const module=new Module(path.join(root,'renderer-test.cjs'));module.filename=path.join(root,'renderer-test.cjs');module.paths=Module._nodeModulePaths(root);module._compile(result.outputFiles[0].text,module.filename);return module.exports;}
-const {createWorldRenderer}=load('world-renderer-factory.js');
+const {createWorldRenderer,shadowCounter}=load('world-renderer-factory.js');
+test('shadow pass counters split scene work and reset when shadows stop',()=>{
+    const render={calls:1,triangles:10};
+    const original=function(calls,triangles){
+        assert.equal(this.enabled,true);
+        render.calls+=calls;
+        render.triangles+=triangles;
+        return calls;
+    };
+    const shadowMap={enabled:true,render:original};
+    const counter=shadowCounter({roveBackend:'webgl',shadowMap,info:{render}});
+    assert.equal(shadowMap.render(3,120),3);
+    render.calls+=6;
+    render.triangles+=200;
+    assert.deepEqual(counter.counts(),{drawCalls:7,triangles:210,shadowDrawCalls:3,shadowTriangles:120});
+    render.calls=0;render.triangles=0;
+    shadowMap.render(0,0);
+    render.calls=2;render.triangles=45;
+    assert.deepEqual(counter.counts(),{drawCalls:2,triangles:45,shadowDrawCalls:0,shadowTriangles:0});
+    counter.dispose();
+    assert.equal(shadowMap.render,original);
+    assert.equal(shadowCounter({roveBackend:'software'}),null);
+});
+const {gpuTimer}=load('world-gpu-timer.js');
+
+test('GPU timing never waits for a result, bounds queries, and discards disjoint samples',()=>{
+    let active=null, ready=false, disjoint=false, created=0, deleted=0, ns=2250000;
+    const gl={
+        getExtension:()=>({TIME_ELAPSED_EXT:1,GPU_DISJOINT_EXT:2}),
+        QUERY_RESULT_AVAILABLE:3, QUERY_RESULT:4, CURRENT_QUERY:5,
+        isContextLost:()=>false, getQuery:()=>active,
+        createQuery:()=>++created, deleteQuery:()=>deleted++,
+        beginQuery:(_,query)=>{active=query;}, endQuery:()=>{active=null;},
+        getParameter:()=>disjoint,
+        getQueryParameter:(_,key)=>{
+            if(key===3)return ready;
+            assert.equal(ready,true);
+            return ns;
+        }
+    };
+    const timer=gpuTimer({roveBackend:'webgl',getContext:()=>gl});
+    timer.begin(0);timer.end();
+    assert.equal(timer.read(),undefined);
+    timer.begin(250);timer.end();
+    assert.equal(created,1);
+    ready=true;
+    assert.equal(timer.read(),2.25);
+    timer.begin(300);
+    assert.equal(created,1);
+    timer.begin(500);timer.end();disjoint=true;
+    assert.equal(timer.read(),undefined);
+    disjoint=false;ns=1e9+1;
+    timer.begin(750);timer.end();
+    assert.equal(timer.read(),undefined);
+    timer.begin(1000);timer.dispose();
+    assert.equal(active,null);
+    assert.equal(created,4);
+    assert.equal(deleted,4);
+    timer.begin(1250);
+    assert.equal(created,4);
+});
+
+test('GPU timing is optional and yields to another active query',()=>{
+    assert.equal(gpuTimer({roveBackend:'software'}),null);
+    assert.equal(gpuTimer({roveBackend:'webgl',getContext:()=>({getExtension:()=>null})}),null);
+    let attempts=0;
+    const gl={getExtension:()=>({}),isContextLost:()=>false,getQuery:()=>({}),createQuery:()=>attempts++};
+    const timer=gpuTimer({roveBackend:'webgl',getContext:()=>gl});
+    timer.begin(0);timer.end();
+    assert.equal(attempts,0);
+    assert.equal(timer.read(),undefined);
+});
 const {clipTriangle,rasterTriangle,sampleTexture,packedColor,SoftwareWorldRenderer,channel}=load('software-world-renderer.js');
 const THREE=load('node_modules/three/build/three.cjs');
 const {partShape,partOpacity,makeMaterial,decalMaterial,materialName,primitiveGeometries,PoseTrack,transformOf}=load('world-appearance.js');
@@ -71,9 +142,36 @@ test('software rendering bounds triangle work on large scenes',()=>{
     const renderer=new SoftwareWorldRenderer({canvas:new Canvas()});renderer.setSize(32,32);
     const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(60,1,.1,100);
     camera.position.set(0,0,5);camera.lookAt(0,0,0);
-    const mesh=new THREE.InstancedMesh(new THREE.SphereGeometry(.5,16,12),new THREE.MeshStandardMaterial(),200);
+    const mesh=new THREE.InstancedMesh(new THREE.SphereGeometry(.5,16,12),new THREE.MeshStandardMaterial(),201);
+    mesh.frustumCulled=false;
     for(let i=0;i<200;i++)mesh.setMatrixAt(i,new THREE.Matrix4().makeTranslation(1000,0,0));scene.add(mesh);
+    mesh.setMatrixAt(200,new THREE.Matrix4());
+    renderer.render(scene,camera);
+    assert.equal(renderer.truncated,false);
+    assert.equal(renderer.info.render.calls,1);
+    assert.equal(renderer.info.render.triangles,mesh.geometry.index.count/3);
+    for(let i=0;i<200;i++)mesh.setMatrixAt(i,new THREE.Matrix4());
     renderer.render(scene,camera);assert.equal(renderer.truncated,true);
+    assert.equal(renderer.info.render.triangles,50000);
+    renderer.dispose();mesh.geometry.dispose();mesh.material.dispose();
+});
+
+test('software visibility follows parent, layers, material and changing geometry',()=>{
+    const renderer=new SoftwareWorldRenderer({canvas:new Canvas()});renderer.setSize(32,32);
+    const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(60,1,.1,100);
+    camera.position.z=5;
+    const group=new THREE.Group(),mesh=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+    scene.add(group);group.add(mesh);
+    const calls=()=>{renderer.render(scene,camera);return renderer.info.render.calls;};
+    assert.equal(calls(),1);
+    group.visible=false;assert.equal(calls(),0);group.visible=true;
+    mesh.layers.set(1);assert.equal(calls(),0);mesh.layers.set(0);
+    mesh.material.visible=false;assert.equal(calls(),0);mesh.material.visible=true;
+    mesh.geometry.translate(100,0,0);assert.equal(calls(),0);
+    mesh.geometry.translate(-100,0,0);assert.equal(calls(),1);
+    mesh.position.z=10;assert.equal(calls(),0);
+    mesh.position.z=0;mesh.scale.set(-100,1,1);
+    assert.equal(calls(),1);assert.ok(renderer.info.render.triangles>0);
     renderer.dispose();mesh.geometry.dispose();mesh.material.dispose();
 });
 

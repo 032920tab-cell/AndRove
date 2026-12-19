@@ -1006,6 +1006,69 @@ fn arrival_provider_seeds_only_the_current_world_once() {
 }
 
 #[test]
+fn player_presence_follows_local_loading_until_server_supplies_a_value() {
+    let mut initial = snapshot();
+    initial["initial_replication_complete"] = json!(false);
+    initial["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"other","name":"Other","class_name":"Player","parent":"players","properties":{"Presence":1}
+    }));
+    let mut vm = Runtime::new(initial,32).unwrap();
+    run(&mut vm,r#"
+        p=game.Players.LocalPlayer
+        assert(p.Presence==Enum.PlayerPresence.Loading, "local loading")
+        assert(game.Players.Other.Presence==Enum.PlayerPresence.Connected, "remote "..tostring(game.Players.Other.Presence))
+        local original = getthreadidentity()
+        setthreadidentity(2)
+        local writable = pcall(function() p.Presence=Enum.PlayerPresence.Connected end)
+        setthreadidentity(original)
+        assert(not writable, "presence writable by a game script")
+        changes={}
+        p:GetPropertyChangedSignal("Presence"):Connect(function()
+            table.insert(changes,p.Presence.Name)
+        end)
+    "#);
+    for (sequence, player, actions) in [
+        (1,json!("player"),json!([])), (2,Value::Null,json!([])), (3,json!("player"),json!([])),
+        (4,json!("player"),json!([{"kind":"set","sequence":4,"id":"player","property":"Presence","value":0}])),
+        (5,Value::Null,json!([])), (6,json!("player"),json!([]))
+    ] {
+        call(&mut vm,json!({"op":"update","timeout_ms":500,"delta":{
+            "version":1,"delta":true,"sequence":sequence,"actions":actions,
+            "local_player":player,"initial_replication_complete":true
+        }}));
+        call(&mut vm,json!({"op":"poll","timeout_ms":100}));
+    }
+    assert_eq!(run(&mut vm,"return table.concat(changes,','),p.Presence.Name"),
+        json!(["Connected,Loading,Connected,Loading","Loading"]));
+}
+
+#[test]
+fn arrival_waits_for_local_player_after_world_replication() {
+    let mut initial = snapshot();
+    initial["local_player"] = Value::Null;
+    initial["client_api"]["teleportArrival"] = json!({"data":{"level":7}});
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        arrivals = 0
+        local players = game:GetService("Players")
+        assert(players.LocalPlayer == nil)
+        game:GetService("TeleportService").LocalPlayerArrivedFromTeleport:Connect(function(_, data)
+            arrivals += 1
+            arrivedWithPlayer = players.LocalPlayer == players.Tester and data.level == 7
+        end)
+    "#);
+    call(&mut vm, json!({"op":"poll","timeout_ms":100}));
+    assert_eq!(run(&mut vm,"return arrivals"), json!([0.0]));
+    for (sequence, player) in [(1,json!("player")), (2,Value::Null), (3,json!("player"))] {
+        call(&mut vm, json!({"op":"update","timeout_ms":500,"delta":{
+            "version":1,"delta":true,"sequence":sequence,"actions":[],"local_player":player
+        }}));
+        call(&mut vm, json!({"op":"poll","timeout_ms":100}));
+        assert_eq!(run(&mut vm,"return arrivals, arrivedWithPlayer"), json!([1.0,true]));
+    }
+}
+
+#[test]
 fn arrival_waits_for_load_and_never_replays_or_fires_on_normal_join() {
     for teleported in [false, true] {
         let mut initial = snapshot();
@@ -1341,6 +1404,78 @@ fn experience_chunks_share_universe_checks_with_product_lookup() {
 }
 
 #[test]
+fn marketplace_direct_lookup_reads_wire_experience_rows() {
+    let mut source = snapshot();
+    source["client_api"] = json!({
+        "developerProducts":{"12":[
+            {"productId":31,"name":"Coins","description":"Pack","priceInRobux":0,
+             "iconImageAssetId":7,"developerProductId":93,"secret":true},
+            {"productId":32,"Name":"Coins","name":"Different"},
+            {"productId":33,"name":"Foreign","universeId":13},
+            {"productId":34,"name":"Gift","priceInRobux":7,"PriceInRobux":9}
+        ]},
+        "gamePlaces":{"12":[
+            {"placeId":51,"name":"Lobby","description":"Welcome"},
+            {"placeId":52,"PlaceId":53,"name":"Conflict"},
+            {"placeId":54,"assetTypeId":8,"name":"Not a place"}
+        ]}
+    });
+    let mut vm = Runtime::new(source, 32).unwrap();
+    run(&mut vm, r#"
+        local m=game:GetService("MarketplaceService")
+        local kind=Enum.InfoType.Product
+        local p=m:GetProductInfo(31,kind)
+        assert(p.Name=="Coins" and p.Description=="Pack" and p.PriceInRobux==0)
+        assert(p.ProductId==31 and p.DeveloperProductId==93 and p.IconImageAssetId==7 and p.secret==nil)
+        assert(not pcall(m.GetProductInfo,m,32,kind) and not pcall(m.GetProductInfo,m,33,kind))
+        assert(m:GetProductInfoAsync(34,kind).PriceInRobux==nil)
+        local place=m:GetProductInfoAsync(51)
+        assert(place.Name=="Lobby" and place.Description=="Welcome" and place.AssetId==51)
+        assert(place.AssetTypeId==9 and place.UniverseId==12)
+        for id=52,54 do assert(not pcall(m.GetProductInfo,m,id)) end
+    "#);
+}
+
+#[test]
+fn experience_pages_fill_only_absent_fields_from_matching_metadata() {
+    let mut source = snapshot();
+    source["client_api"] = json!({
+        "developerProducts":{"12":[
+            {"ProductId":31,"Name":"Current","PriceInRobux":0,"IconImageAssetId":null},
+            {"ProductId":32,"Description":"Inline","PriceInRobux":7},
+            {"ProductId":33,"Name":"Local"},
+            {"ProductId":34,"Name":"Other","productId":35},
+            {"ProductId":35,"Name":"Visible"}
+        ]},
+        "gamePlaces":{"12":[{"placeId":51,"name":"Lobby"},52,{"PlaceId":53,"placeId":54,"Name":"Wrong"}]},
+        "productInfo":{
+            "Product":{
+                "31":{"Name":"Old","PriceInRobux":15,"IconImageAssetId":3,"Description":"Details","Extra":true},
+                "32":{"Name":"Coins","PriceInRobux":8,"Description":"Old"},
+                "33":{"Name":"Foreign","UniverseId":99,"PriceInRobux":2},
+                "35":{"Name":"Wrong","targetId":36,"PriceInRobux":5}
+            },
+            "Asset":{"52":{"assetTypeId":9,"name":"Park","universeId":12}}
+        }
+    });
+    let mut vm = Runtime::new(source,32).unwrap();
+    run(&mut vm,r#"
+        local rows=game:GetService("MarketplaceService"):GetDeveloperProductsAsync():GetCurrentPage()
+        assert(rows[1].Description=="Details" and rows[1].Name=="Current")
+        assert(rows[1].PriceInRobux==0 and rows[1].IconImageAssetId==nil and rows[1].Extra==nil)
+        assert(rows[2].Name=="Coins" and rows[2].PriceInRobux==7 and rows[2].Description=="Inline")
+        assert(rows[3].Name=="Local" and rows[3].PriceInRobux==nil)
+        assert(#rows==4 and rows[4].Name=="Visible" and rows[4].PriceInRobux==nil)
+        local places=game:GetService("AssetService"):GetGamePlacesAsync():GetCurrentPage()
+        assert(#places==2 and places[1].Name=="Lobby" and places[2].Name=="Park")
+        local m=game:GetService("MarketplaceService")
+        local park=m:GetProductInfoAsync(52)
+        assert(park.Name=="Park" and park.AssetTypeId==9 and park.UniverseId==12)
+        assert(not pcall(m.GetProductInfo,m,35,Enum.InfoType.Product))
+    "#);
+}
+
+#[test]
 fn experience_pages_resolve_typed_ids_and_reject_foreign_records() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
@@ -1528,6 +1663,37 @@ fn catalog_details_validate_snapshot_and_provider_records_consistently() {
     vm.patch_client_data(json!({"items":null,"bundles":null})).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(data)))).unwrap();
     run(&mut vm,check);
+}
+
+#[test]
+fn wire_creator_and_asset_metadata_agree_across_services() {
+    let mut data = snapshot();
+    data["nodes"][0]["properties"]["PlaceId"] = json!(71);
+    data["client_api"] = json!({"productInfo":{"Asset":{
+        "71":{"assetTypeId":9,"assetId":71,"name":"Lobby","universeId":12,
+              "creator":{"id":8,"creatorTargetId":33,"creatorType":"Group","name":"Studio",
+                         "hasVerifiedBadge":false,"private":true}},
+        "72":{"name":"Hat","assetTypeId":8,"productId":41,"priceInRobux":0,"description":"Blue"},
+        "73":{"Name":"Conflict","AssetId":73,"assetId":74},
+        "74":{"Name":"Wrong kind","infoType":"Bundle"},
+        "75":{"Name":"Wrong target","targetId":76}
+    }}});
+    let mut vm = Runtime::new(data, 32).unwrap();
+    run(&mut vm, r#"
+        assert(game.CreatorId==33 and game.CreatorType==Enum.CreatorType.Group)
+        local m=game:GetService("MarketplaceService")
+        local c=m:GetProductInfo(71).Creator
+        assert(c.Id==8 and c.CreatorTargetId==33 and c.CreatorType=="Group")
+        assert(c.Name=="Studio" and c.HasVerifiedBadge==false and c.private==nil)
+        local a=game:GetService("AvatarEditorService")
+        local ty=Enum.AvatarItemType.Asset
+        local p=a:GetItemDetailsAsync(71,ty)
+        assert(p.CreatorTargetId==33 and p.CreatorType=="Group" and p.CreatorName=="Studio")
+        assert(p.CreatorHasVerifiedBadge==false and p.Creator==nil)
+        local rows=a:GetBatchItemDetailsAsync({72,73,74,75},ty)
+        assert(#rows==1 and rows[1].AssetType=="Hat" and rows[1].Description=="Blue")
+        assert(rows[1].Price==0 and rows[1].ProductId==41 and m:GetProductInfo(72).ProductId==41)
+    "#);
 }
 
 #[test]
@@ -1826,6 +1992,33 @@ fn catalog_search_filters_sorts_and_freezes_host_results() {
 }
 
 #[test]
+fn sound_input_selection_rechecks_host_records_and_is_world_local() {
+    let mut vm = Runtime::new(snapshot(),32).unwrap();
+    vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({
+        "inputDevices":{"Test input":{"left":true,"right":false}}
+    }))))).unwrap();
+    run(&mut vm,r#"
+        audio=game:GetService("SoundService")
+        audio:SetInputDevice("Test input","left")
+        assert(not pcall(audio.SetInputDevice,audio,"Test input","right"))
+        local source,pin=audio:GetInputDevice()
+        assert(source=="Test input" and pin=="left")
+        local original=getthreadidentity()
+        setthreadidentity(2)
+        local readable=pcall(function() return audio:GetInputDevice() end)
+        setthreadidentity(original)
+        assert(not readable)
+    "#);
+    let mut other = Runtime::new(snapshot(),32).unwrap();
+    let read = r#"return game:GetService("SoundService"):GetInputDevice()"#;
+    assert_eq!(run(&mut other,read),json!(["",""]));
+    vm.patch_client_data(json!({"inputDevices":{"Test input":{"left":false}}})).unwrap();
+    assert_eq!(run(&mut vm,read),json!(["",""]));
+    vm.patch_client_data(json!({"inputDevices":null})).unwrap();
+    assert_eq!(run(&mut vm,read),json!(["",""]));
+}
+
+#[test]
 fn audio_flat_aliases_preserve_search_filters_and_reject_mixed_identities() {
     let mut initial=snapshot();
     initial["client_api"]["audioCatalog"]=json!([
@@ -1922,12 +2115,24 @@ fn decal_layers_use_host_pixels_and_preserve_maps_on_failure() {
         local t=a:CreateTextureAsync({NormalMap=blue})
         assert(bytes(t.NormalMapContent)==string.char(0,0,255,128))
         a:ComposeDecalAsync(d,{base,{ColorMap=blue,MetalnessMap=Content.fromAssetId(12)}})
-        assert(bytes(d.ColorMapContent)==string.char(127,0,128,255))
-        assert(bytes(d.MetalnessMapContent)==string.char(127,128,0,255))
-        local before=d.ColorMapContent
+        assert(d.ColorMapContent==Content.none and d.MetalnessMapContent==Content.none)
+        local block=Instance.new("Part",workspace)
+        block.Anchored=true
+        d.Parent=block
         assert(not pcall(a.ComposeDecalAsync,a,d,{base,{ColorMap=blue,NormalMap=Content.fromAssetId(99)}}))
-        assert(d.ColorMapContent==before)
+        assert(d.ColorMapContent==Content.none and d.MetalnessMapContent==Content.none)
     "#);
+    // Composed maps belong to the renderer, not public EditableImage handles.
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::io::Read;
+    let reply = vm.call(json!({"op":"render","parts":true})).unwrap();
+    successful(&reply).unwrap();
+    let frame = &reply["frame"];
+    let key = frame["parts"][0]["decals"][0]["localTexture"].as_str().unwrap();
+    let png = STANDARD.decode(frame["localImages"][key].as_str().unwrap()).unwrap();
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&png[41..]).read_to_end(&mut raw).unwrap();
+    assert_eq!(&raw[1..], &[127,0,128,255]);
 }
 
 #[test]
@@ -2295,6 +2500,44 @@ fn free_store_checks_all_price_and_identity_aliases_before_paging() {
         assert(#d==2 and d[1].AssetId==10 and d[1].Name=="Oak")
         assert(d[2].AssetId==11 and d[2].Name=="Leaf" and d[2].CreatorName=="Artist")
     "#);
+}
+
+#[test]
+fn store_references_resolve_local_assets_without_assuming_type_or_price() {
+    let mut data = snapshot();
+    data["client_api"] = json!({
+        "freeModels":[1,2,3,4,5,6,7],"freeDecals":[1,2,3,4,5,6,7],"audioCatalog":[1,7],
+        "items":{
+            "1":{"id":1,"name":"Tree","assetTypeId":10,"price":0,"private":true},
+            "2":{"Id":2,"Name":"Leaf","AssetTypeId":13,"Price":0},
+            "3":{"Id":3,"Name":"Paid","AssetTypeId":10,"Price":5},
+            "4":{"Id":4,"Name":"Unknown","AssetTypeId":10},
+            "5":{"Id":6,"Name":"Wrong","AssetTypeId":10,"Price":0},
+            "6":{"Id":6,"Name":"Bundle","ItemType":"Bundle","AssetTypeId":10,"Price":0},
+            "7":{"Id":7,"Name":"Rain","AssetTypeId":3,"Duration":6}
+        }
+    });
+    let mut vm = Runtime::new(data, 32).unwrap();
+    run(&mut vm, r#"
+        local ins=game:GetService("InsertService")
+        local models=ins:GetFreeModelsAsync("",0)[1].Results
+        assert(#models==1 and models[1].AssetId==1 and models[1].private==nil)
+        local decals=ins:GetFreeDecalsAsync("",0)[1].Results
+        assert(#decals==1 and decals[1].Name=="Leaf")
+        local a=game:GetService("AssetService")
+        local rows=a:SearchAudioAsync(Instance.new("AudioSearchParams")):GetCurrentPage()
+        assert(#rows==1 and rows[1].Title=="Rain" and rows[1].Duration==6)
+    "#);
+    vm.patch_client_data(json!({"productInfo":{"Asset":{
+        "7":{"assetId":7,"name":"Storm","assetTypeId":3,"durationSeconds":9}
+    }}})).unwrap();
+    run(&mut vm, r#"
+        local rows=game.AssetService:GetAudioMetadataAsync({7,1})
+        assert(rows[1].Title=="Storm" and rows[1].Duration==9 and not rows[2].Title)
+        assert(#game.InsertService:GetFreeModelsAsync("",0)[1].Results==0)
+    "#);
+    vm.patch_client_data(json!({"audioMetadata":{}})).unwrap();
+    run(&mut vm, "assert(not game.AssetService:GetAudioMetadataAsync({7})[1].Title)");
 }
 
 #[test]
@@ -3195,6 +3438,30 @@ fn fullscreen_changes_reach_event_only_listeners_and_follow_host_state() {
 }
 
 #[test]
+fn master_volume_follows_host_until_overridden() {
+    let mut vm = Runtime::new(snapshot(), 32).unwrap();
+    run(&mut vm,r#"
+        gs=UserSettings().GameSettings
+        assert(gs.MasterVolume==1)
+        changes=0
+        gs:GetPropertyChangedSignal("MasterVolume"):Connect(function() changes+=1 end)
+    "#);
+    for volume in [0.25, 0.25, 2.0, 0.5] {
+        vm.patch_client_data(json!({"clientSettings":{"MasterVolume":volume}})).unwrap();
+    }
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs.MasterVolume==.5 and changes==3,tostring(gs.MasterVolume)..":"..changes)
+        gs.MasterVolume=.5
+    "#);
+    vm.patch_client_data(json!({"clientSettings":{"MasterVolume":0}})).unwrap();
+    run_to_completion(&mut vm,r#"
+        task.wait()
+        assert(gs.MasterVolume==.5 and changes==3)
+    "#);
+}
+
+#[test]
 fn camera_and_graphics_preferences_follow_effective_host_changes() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     run(&mut vm,r#"
@@ -3310,6 +3577,29 @@ fn thumbnail_variants_and_readiness_follow_host_updates() {
     run(&mut vm,r#"
         local uri,ready=game.Players:GetUserThumbnailAsync(4,Enum.ThumbnailType.AvatarBust,Enum.ThumbnailSize.Size180x180)
         assert(ready and uri=="rbxassetid://39")
+    "#);
+}
+
+#[test]
+fn friend_pages_validate_inline_profiles_and_preserve_first_position() {
+    let mut initial = snapshot();
+    initial["client_api"]["friendPages"] = json!({"4":[
+        7, {"id":8,"username":"Blue","display_name":"Sky","Private":true},
+        {"Id":7,"Username":"Gold","name":"Gold"},
+        {"Id":9,"Username":"Wrong","username":"Other"},
+        {"Id":10,"Username":"Red","DisplayName":"A","displayName":"B"},
+        {"Id":11,"name":"a".repeat(65)},
+        {"Id":12,"name":"Green","displayName":"a".repeat(257)}
+    ]});
+    initial["client_api"]["userInfo"] = json!({"9":{"Username":"Resolved"}});
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local page=game.Players:GetFriendsAsync(4):GetCurrentPage()
+        assert(#page==3,tostring(#page))
+        assert(page[1].Id==7 and page[1].Username=="Gold")
+        assert(page[2].Id==8 and page[2].Username=="Blue")
+        assert(page[2].DisplayName=="Sky" and page[2].Private==nil)
+        assert(page[3].Id==9 and page[3].Username=="Resolved")
     "#);
 }
 
@@ -3482,6 +3772,34 @@ fn offline_player_directory_uses_current_roster_and_profile_precedence() {
         p.Visitor:Destroy()
         assert(not pcall(p.GetUserIdFromNameAsync,p,"Visitor"))
         assert(not pcall(p.GetNameFromUserIdAsync,p,42))
+    "#);
+}
+
+#[test]
+fn offline_player_directory_rejects_ambiguous_ids_in_both_directions() {
+    let mut initial = snapshot();
+    // A profile outside Luau's safe integer range must not shadow Blue.
+    initial["client_api"]["userInfo"] = json!({"9007199254740992":{"Username":"Blue"}});
+    for (id, uid) in [("Blue", 7_i64), ("Red", 7), ("Large", 1 << 53)] {
+        initial["nodes"].as_array_mut().unwrap().push(json!({
+            "class_name":"Player","id":id,"name":id,"parent":"players",
+            "properties":{"UserId":uid}
+        }));
+    }
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local p=game.Players
+        assert(not pcall(p.GetNameFromUserIdAsync,p,7))
+        for _,name in {"Blue","Red","Large"} do
+            assert(not pcall(p.GetUserIdFromNameAsync,p,name),name)
+        end
+        local service=game:GetService("UserService")
+        assert(#service:GetUserInfosByUserIdsAsync({7,2^53})==0)
+        p.Red:Destroy()
+        assert(p:GetUserIdFromNameAsync("blue")==7)
+        assert(p:GetNameFromUserIdAsync(7)=="Blue")
+        local users=service:GetUserInfosByUserIdsAsync({7,2^53})
+        assert(#users==1 and users[1].Username=="Blue")
     "#);
 }
 

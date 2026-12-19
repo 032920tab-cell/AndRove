@@ -14,6 +14,132 @@ fn identity() -> CFrameValue {
 }
 
 #[test]
+fn floor_grid_clips_material_storage_and_looks_inside_support_edges() {
+    let mut data = json!({"kind":"voxel_grid","dimensions":[8,3,6],
+        "origin":[-8,-3,-6],"cell_size":[2,1,2],
+        "occupancy":vec![true;144],"materials":vec![256;144]});
+    let window = Some(([1.,-1.5,1.],1.1));
+    let read = |data: &serde_json::Value| super::FloorGrid::read(data,0..2,window);
+    assert!(read(&data).is_none());
+    data["materials"] = json!(vec![848;144]);
+    let slot = |x:usize,y:usize,z:usize| (x*3+y)*6+z;
+    data["materials"][slot(0,0,0)] = json!(896); // outside window
+    data["materials"][slot(5,1,3)] = json!(2048);
+    data["occupancy"][slot(4,1,4)] = json!(false);
+    data["materials"][slot(4,1,4)] = json!(512);
+    assert_eq!(read(&data).unwrap().codes.len(),1);
+    data["materials"][slot(4,1,3)] = json!(1280);
+    let grid = read(&data).unwrap();
+    assert_eq!(grid.shape,[3,3,3]);
+    assert_eq!(grid.codes.len(),27);
+    let lo = [-2.,-2.,0.];
+    let hi = [2.,-1.,2.];
+    assert_eq!(grid.at([2.,-1.,1.],lo,hi),1280);
+    assert_eq!(grid.at([1.,-1.,2.],lo,hi),1280);
+    assert_eq!(grid.at([-1.,-1.,1.],lo,hi),848);
+}
+
+#[test]
+fn part_shape_follows_received_spelling_changes() {
+    let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+        {"id":"p","class_name":"Part","name":"P","properties":{"Shape":1}}
+    ]}), None).unwrap();
+    for (seq, key, shape) in [(1,"shape",0), (2,"Shape",2), (3,"shape",3)] {
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"p","property":key,"value":shape}
+        ]}), None).unwrap();
+        assert_eq!(super::read_part_shape_fast(&w, "p", super::PartClass::Part, super::ShapeMode::Strict), Some(shape));
+        let v = super::world::get_property_from_world(&w, "p", "Shape").unwrap();
+        assert_eq!(v.as_i64().or_else(|| v["$enum"]["value"].as_i64()), Some(shape));
+    }
+    let ctx = Rc::new(RefCell::new(w));
+    assert_eq!(super::world::get_property_revision(&ctx, "p", "Shape"), Some(3));
+    let lua = mlua::Lua::new();
+    let copy = super::world::clone_instance_tree(&lua, &ctx, "p", false).unwrap();
+    let id = super::world::instance_id(&copy).unwrap();
+    assert_eq!(super::simulation_shape(&ctx.borrow(), &id), 3);
+    super::world::set_engine_property(&ctx, "p", "Shape", json!(1), None).unwrap();
+    assert_eq!(super::simulation_shape(&ctx.borrow(), "p"), 1);
+    assert_eq!(super::simulation_shape(&ctx.borrow(), &id), 3);
+}
+
+#[test]
+fn collision_rules_follow_received_format_switches() {
+    let w=World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{"CollisionGroupData":""}},
+        {"id":"p","class_name":"Part","name":"P","parent":"ws","properties":{"CollisionGroup":"Ghost"}},
+        {"id":"q","class_name":"Part","name":"Q","parent":"ws","properties":{"CollisionGroup":"Default"}}
+    ]}),None).unwrap();
+    assert_eq!(super::query_groups(&w,"ws").unwrap().rows.len(),1);
+    let ctx=Rc::new(RefCell::new(w));
+    for (seq,key,value,blocked) in [
+        (1,"CollisionGroups","Default^0^1\\Ghost^1^2",true),
+        (2,"CollisionGroupData","",false),
+        (3,"CollisionGroups","Default^0^1\\Ghost^1^2",true),
+    ] {
+        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"ws","property":key,"value":value}
+        ]}),None).unwrap();
+        let w=ctx.borrow();
+        assert_eq!(super::query_groups(&w,"ws").unwrap().rows.len(),if blocked {2} else {1});
+        assert_eq!(super::group_table_in_world(&w,"p").unwrap().collidable("Ghost","Default"),!blocked);
+        assert_eq!(super::PhysicsGroups::read(&ctx,"ws").is_some_and(|g| g.excludes("p","q")),blocked);
+    }
+}
+
+#[test]
+fn projected_group_names_preserve_borrowed_utf8_and_reject_missing_ids() {
+    use std::borrow::Cow;
+    assert_eq!(super::projected_group_name(Cow::Borrowed("")), None);
+    assert_eq!(super::projected_group_name(Cow::Borrowed("é")), None);
+    assert!(matches!(super::projected_group_name(Cow::Borrowed("\u{1}Équipe")), Some(Cow::Borrowed("Équipe"))));
+    assert_eq!(super::projected_group_name(Cow::Owned("\u{1}Ghost".into())).as_deref(), Some("Ghost"));
+}
+
+#[test]
+fn projected_collision_group_queries_handle_default_and_named_records() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace"},
+        {"id":"p","class_name":"Part","name":"P","parent":"ws","properties":{"CollisionGroupReplicate":"\0"}},
+        {"id":"q","class_name":"Part","name":"Q","parent":"ws","properties":{"CollisionGroupReplicate":"\u{1}Équipe"}}
+    ]})).unwrap();
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+    let w = World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap();
+    for (id, expected) in [("p","Default"), ("q","Équipe")] {
+        assert!(w.nodes.projected(id).is_some());
+        assert_eq!(super::read_collision_group_cow(&w,id,"Part"), expected);
+        assert!(!w.nodes.is_materialized(id));
+    }
+}
+
+#[test]
+fn collision_group_queries_follow_latest_received_spelling() {
+    let mut w=World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace","properties":{}},
+        {"id":"p","class_name":"Part","name":"P","parent":"ws","properties":{"CollisionGroup":"Default"}}
+    ]}),None).unwrap();
+    let check=|w:&World,name:&str| {
+        assert_eq!(super::world::get_property_from_world(w,"p","CollisionGroup").unwrap(),json!(name));
+        assert_eq!(super::read_collision_group_cow(w,"p","Part"),name);
+        if name!="Default" { assert!(!super::part_has_default_group_fast(w,"p")); }
+    };
+    check(&w,"Default");
+    for (seq,key,value,name) in [(1,"CollisionGroupReplicate","\u{1}Ghost","Ghost"),
+        (2,"CollisionGroup","Players","Players"),(3,"CollisionGroupReplicate","\0","Default")] {
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"p","property":key,"value":value}
+        ]}),None).unwrap();
+        check(&w,name);
+    }
+    let ctx=Rc::new(RefCell::new(w));
+    assert_eq!(super::world::get_property_revision(&ctx,"p","CollisionGroup"),Some(3));
+}
+
+#[test]
 fn raycast_result_exposes_the_engine_type_name() {
     let lua = mlua::Lua::new();
     let hit = lua
@@ -23,7 +149,7 @@ fn raycast_result_exposes_the_engine_type_name() {
             position: [0.0, 0.0, 1.0],
             normal: [0.0, 0.0, -1.0],
             distance: 4.0,
-            material: json!(256),
+            material: 256,
         })
         .unwrap();
     lua.globals().set("hit", hit).unwrap();
@@ -609,6 +735,25 @@ fn spatial_test_world(extra_nodes: Vec<serde_json::Value>) -> (mlua::Lua, WorldR
 }
 
 #[test]
+fn box_queries_reject_unresolved_property_rotations() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    for selector in [1, 3, 99] {
+        let raw = json!({"$cframe":{"position":[0,0,0],"rotation":selector}});
+        let frame = crate::rust_host::values::from_json(&lua, &raw)?;
+        lua.globals().set("pose", frame)?;
+        lua.globals().set("valid", selector == 3)?;
+        lua.load(r#"
+            assert(pose.Position == Vector3.zero)
+            local cast = pcall(function() workspace:Blockcast(pose, Vector3.one, Vector3.yAxis) end)
+            local overlap = pcall(function() workspace:GetPartBoundsInBox(pose, Vector3.one) end)
+            assert(cast == valid, "Blockcast")
+            assert(overlap == valid, "GetPartBoundsInBox")
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn borrowed_ray_parent_matches_full_membership_and_work() -> mlua::Result<()> {
     let mut extra = Vec::new();
     for (id, class, parent) in [
@@ -700,6 +845,15 @@ fn query_groups_follow_edits_and_do_not_shadow_other_roots() -> mlua::Result<()>
     assert_eq!(get("other")?.rows[0].mask, 4);
     change(json!({"invalid":true}))?;
     assert!(get("ws").is_err());
+    let mut full = String::from("Default^0^-1");
+    for id in 1..32 {
+        full.push_str(&format!("\\Group{id}^{id}^-1"));
+    }
+    change(json!(full))?;
+    assert_eq!(get("ws")?.rows.len(), 32);
+    assert!(get("ws")?.collidable("Default", "Group31"));
+    change(json!(format!("{full}\\Extra^0^1")))?;
+    assert!(get("ws").err().unwrap().to_string().contains("invalid collision group count"));
     change(json!("Default^0^2"))?;
     assert_eq!(get("ws")?.rows[0].mask, 2);
     change(json!(format!("Default^0^1\\{}^1^2", "x".repeat(4097))))?;
@@ -908,6 +1062,297 @@ fn blockcast_sweeps_oriented_boxes_against_primitives_meshes_and_terrain() -> ml
         .eval()?;
     assert!(ok);
     Ok(())
+}
+
+#[test]
+fn triangle_validation_distinguishes_small_faces_from_collapsed_edges() {
+    let face = json!([0, 1, 2]);
+    for s in [1e-9, 1., 1e9] {
+        let scale = [s; 3];
+        for end in [[0.; 3], [2., 4., 6.], [1., 2., 3.]] {
+            let vertices = [[0.; 3], [1., 2., 3.], end];
+            assert!(super::part_queries::checked_triangle(&vertices, &face, scale).is_err());
+        }
+        let vertices = [[0.; 3], [1., 2., 3.], [2., 4., 6.001]];
+        assert!(super::part_queries::checked_triangle(&vertices, &face, scale).is_ok());
+    }
+}
+
+#[test]
+fn primitive_rays_and_camera_agree_at_oblique_endpoints() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local p = Instance.new("Part", workspace)
+        local cam = Instance.new("Camera", workspace)
+        local v = Vector3.new
+        p.Anchored = true
+        for _,shape in {Enum.PartType.Block, Enum.PartType.Wedge, Enum.PartType.CornerWedge,
+                        Enum.PartType.Ball, Enum.PartType.Cylinder} do
+            p.Shape = shape
+            p.Size = v(2,2,2)
+            local sign = if shape == Enum.PartType.CornerWedge then -1 else 1
+            for i=1,96 do
+                local target = v(if sign < 0 and i%2 == 0 then .5 else 0,0,sign)
+                local delta = v(i%13+1,i%17+1,(i+12)*sign)
+                local origin = target+delta
+                local hit = workspace:Raycast(origin,-delta)
+                assert(hit and hit.Instance == p, tostring(shape).." endpoint "..i)
+                assert((hit.Position-target).Magnitude < .00001)
+                assert(hit.Normal:Dot(delta) > 0)
+                if sign > 0 or i%2 == 0 then assert(hit.Normal:Dot(target) > .999) end
+                local short = -delta * .999999
+                assert(workspace:Raycast(origin,short) == nil)
+                cam.CFrame = CFrame.new(origin)
+                assert(cam:GetPartsObscuringTarget({target},{})[1] == p, tostring(shape).." camera "..i)
+                assert(#cam:GetPartsObscuringTarget({origin+short},{}) == 0)
+            end
+        end
+    "#).exec()
+}
+
+#[test]
+fn mesh_numeric_material_hits_are_canonical_and_keep_cast_time_values() -> mlua::Result<()> {
+    let (vertices, faces) = mesh_box([0.;3], 1., 0, false);
+    let mut panel = mesh_part("panel", "panel", &vertices, &faces);
+    panel["properties"]["CollisionGeometry"]["material"] = json!(1280);
+    for fidelity in [0, 1, 2, 3] {
+        panel["properties"]["CollisionFidelity"] = json!({"$enum":{"type":"CollisionFidelity","value":fidelity}});
+        let (lua, _) = spatial_test_world(vec![panel.clone()]);
+        lua.load(r#"
+        local origin, delta = Vector3.new(0,0,6), Vector3.new(0,0,-12)
+        local function check(material)
+            local ray = workspace:Raycast(origin,delta)
+            local sphere = workspace:Spherecast(origin,.5,delta)
+            local _,_,_,legacy = workspace:FindPartOnRay(Ray.new(origin,delta))
+            assert(typeof(ray.Material) == "EnumItem", typeof(ray.Material))
+            assert(rawequal(ray.Material,material), tostring(workspace.panel.CollisionFidelity).." "..tostring(ray.Material))
+            assert(rawequal(sphere.Material,material))
+            assert(rawequal(legacy,material))
+            return ray, sphere
+        end
+        local ray, sphere = check(Enum.Material.Grass)
+        workspace.panel.Material = Enum.Material.Wood
+        check(Enum.Material.Wood)
+        workspace.panel:Destroy()
+        assert(ray.Material == Enum.Material.Grass and sphere.Material == Enum.Material.Grass)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mesh_rays_keep_exact_endpoint_hits_but_not_short_segments() -> mlua::Result<()> {
+    let (vertices, faces) = mesh_box([0.,0.,-1.], 1., 0, false);
+    for triangles in [&faces[2..4], &faces[..]] {
+        let (lua, _) = spatial_test_world(vec![mesh_part("panel", "panel", &vertices, triangles)]);
+        lua.load(r#"
+            local cam = Instance.new("Camera", workspace)
+            local target = Vector3.new(.25,-.125,0)
+            for i=1,128 do
+                local delta = Vector3.new(i%13+1,i%17+1,i)
+                local origin = target + delta
+                local hit = workspace:Raycast(origin, -delta)
+                assert(hit and hit.Instance == workspace.panel, "endpoint "..i)
+                assert((hit.Position-target).Magnitude < .00001)
+                local short = -delta * .999999
+                assert(workspace:Raycast(origin, short) == nil, "short "..i)
+                cam.CFrame = CFrame.new(origin)
+                assert(cam:GetPartsObscuringTarget({target},{})[1] == workspace.panel, "camera "..i)
+                assert(#cam:GetPartsObscuringTarget({origin+short},{}) == 0)
+            end
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn raycast_and_camera_do_not_fall_through_shared_triangle_edges() -> mlua::Result<()> {
+    let vertices = [[-1.,-1.,0.], [1.,-1.,0.], [1.,1.,0.], [-1.,1.,0.]];
+    for faces in [[[0,1,2], [0,2,3]], [[2,1,0], [0,2,3]]] {
+        let (lua, _) = spatial_test_world(vec![mesh_part("panel", "panel", &vertices, &faces)]);
+        lua.load(r#"
+            local cam = Instance.new("Camera", workspace)
+            local v = Vector3.new
+            local origins = {v(1,2,30), v(7,3,11), v(-3,9,-2), v(10,10,1)}
+            for i=1,128 do origins[#origins+1] = v(i%13+1,i%17+1,i) end
+            for _,o in origins do
+                for _,k in {0,.5,-.25,.875} do
+                    local center = v(k,k,0)
+                    local hit = workspace:Raycast(center+o, -2*o)
+                    assert(hit and hit.Instance == workspace.panel, tostring(o).." seam "..k)
+                    assert((hit.Position-center).Magnitude < .00001)
+                    assert(hit.Normal:Dot(o) > 0)
+                    cam.CFrame = CFrame.new(center+o)
+                    cam.Focus = CFrame.new(center-o)
+                    assert(cam:GetPartsObscuringTarget({center-o}, {})[1] == workspace.panel)
+                    assert(math.abs(cam:GetLargestCutoffDistance({}) - o.Magnitude) < .00001)
+                end
+            end
+            assert(workspace:Raycast(v(1.00001,0,1),v(0,0,-2)) == nil)
+            assert(workspace:Raycast(v(-2,0,0),v(4,0,0)) == nil)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn raycast_and_camera_keep_small_mesh_faces_after_resize() -> mlua::Result<()> {
+    let vertices = [[-0.0001,-0.0001,0.], [0.0001,-0.0001,0.], [0.,0.0001,0.]];
+    for normalized in [true, false] {
+        let mut panel = mesh_part("panel", "panel", &vertices, &[[0,1,2]]);
+        panel["properties"]["CollisionGeometry"]["local_scaled"] = json!(normalized);
+        panel["properties"]["Size"] = json!({"$vector3":[1,1,1]});
+        let (lua, _) = spatial_test_world(vec![panel]);
+        lua.load(r#"
+            local panel = workspace.panel
+            local cam = Instance.new("Camera", workspace)
+            local v = Vector3.new
+            for _,s in {1, .001, 3} do
+                panel.Size = v(s,s,s)
+                for _,side in {-1,1} do
+                    local origin = v(0,0,side)
+                    local hit = workspace:Raycast(origin, -2*origin)
+                    assert(hit and hit.Instance == panel, "missing face "..s)
+                    assert(math.abs(hit.Distance - 1) < .00001)
+                    assert(hit.Position.Magnitude < .00001 and hit.Normal:Dot(origin) > .999)
+                    cam.CFrame = CFrame.new(origin)
+                    cam.Focus = CFrame.new(-origin)
+                    assert(cam:GetPartsObscuringTarget({-origin}, {})[1] == panel)
+                    assert(math.abs(cam:GetLargestCutoffDistance({}) - 1) < .00001)
+                    assert(workspace:Raycast(origin + v(.0002*s,0,0), -2*origin) == nil)
+                end
+            end
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shapecast_mesh_overrides_use_requested_size_without_mutating_source() -> mlua::Result<()> {
+    let (mut vertices, mut faces) = mesh_box([0.; 3], 0.5, 0, false);
+    // A small detail is valid at receipt scale but has area below the
+    // triangle threshold at the temporary, pre-override part size.
+    let i = vertices.len();
+    vertices.extend([[0.,0.,0.], [0.0001,0.,0.], [0.,0.0001,0.]]);
+    faces.push([i,i+1,i+2]);
+    for normalized in [true, false] {
+        let mut probe = mesh_part("probe", "probe", &vertices, &faces);
+        probe["properties"]["CollisionGeometry"]["local_scaled"] = json!(normalized);
+        probe["properties"]["Size"] = json!({"$vector3":[1,1,1]});
+        let (lua, _) = spatial_test_world(vec![probe]);
+        lua.load(r#"
+        local v, cf = Vector3.new, CFrame.new
+        local probe = workspace.probe
+        local wall = Instance.new("Part", workspace)
+        wall.Anchored = true
+        wall.Size = v(2,10,10)
+        wall.CFrame = cf(9,0,0)
+        probe.CFrame = cf(4,0,0)
+        local start = cf(0,0,0)*CFrame.Angles(0,math.pi/2,0)
+        for _,original in {probe.Size,v(4,4,4),v(.001,.001,.001)} do
+            if original ~= probe.Size then probe.Size = original end
+            local saved = probe.Size
+            for _,size in {v(2,4,6), v(0,4,6), v(0,0,6), v(0,0,0)} do
+                local hit = workspace:Shapecast(probe,v(12,0,0),nil,start,size)
+                assert(hit and hit.Instance == wall, tostring(size))
+                assert(math.abs(hit.Distance-(8-size.Z/2)) < .001, tostring(hit.Distance))
+                assert(probe.Position == v(4,0,0) and probe.Size == saved)
+            end
+        end
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shapecast_handles_empty_terrain_before_and_after_edits() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{}
+    })]);
+    lua.load(r#"
+        local v, cf = Vector3.new, CFrame.new
+        local terrain = workspace.Terrain
+        local probe = Instance.new("Part", workspace)
+        probe.Anchored = true
+        probe.Size = v(2,2,2)
+        probe.CFrame = cf(2,12,2)
+        local d = v(0,-20,0)
+        local params = RaycastParams.new()
+        params.Margin = .5
+        local function cast() return workspace:Shapecast(probe, d, params) end
+        assert(cast() == nil)
+        local floor = Instance.new("Part", workspace)
+        floor.Anchored = true
+        floor.Size = v(8,2,8)
+        floor.CFrame = cf(2,-3,2)
+        assert(cast().Instance == floor)
+        terrain:FillBlock(cf(2,2,2), v(4,4,4), Enum.Material.Rock)
+        for _,g in {1, 0, -.5, -1} do
+            params.SizeGradient = g
+            local hit = cast()
+            assert(hit.Instance == terrain and hit.Material == Enum.Material.Rock)
+            assert(math.abs(hit.Distance - 6.5/(1 + g/20)) < .001, tostring(hit.Distance))
+            local block = workspace:Blockcast(probe.CFrame, probe.Size, d, params)
+            assert(math.abs(block.Distance - hit.Distance) < .001)
+        end
+        terrain:Clear()
+        assert(cast().Instance == floor)
+        floor:Destroy()
+        assert(cast() == nil)
+    "#).exec()
+}
+
+#[test]
+fn raycast_margin_sweeps_a_sphere_and_preserves_filtering() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v = Vector3.new
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        p.Size = v(2,2,2)
+        p.Position = v(6,0,0)
+        local o, d = v(0,1.6,0), v(10,0,0)
+        local params = RaycastParams.new()
+        assert(workspace:Raycast(o,d,params) == nil)
+        params.Margin = 1
+        local hit = workspace:Raycast(o,d,params)
+        local ref = workspace:Spherecast(o,1,d)
+        assert(hit.Instance == p and math.abs(hit.Distance - 4.2) < .001)
+        assert((hit.Position-ref.Position).Magnitude < .001)
+        assert((hit.Normal-ref.Normal).Magnitude < .001)
+        params.SizeGradient = 1
+        assert(math.abs(workspace:Raycast(o,d,params).Distance - hit.Distance) < .001)
+        assert(params.Margin == 1 and params.SizeGradient == 1)
+        params.FilterDescendantsInstances = {p}
+        assert(workspace:Raycast(o,d,params) == nil)
+        params.FilterDescendantsInstances = {}
+        assert(workspace:Raycast(p.Position,d,params) == nil)
+        assert(workspace:Raycast(o,v(0,0,0),params) == nil)
+        params.Margin = 257
+        assert(not pcall(function() workspace:Raycast(o,d,params) end))
+    "#).exec()
+}
+
+#[test]
+fn spherecast_gradient_scales_combined_radius_and_margin() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v = Vector3.new
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        p.Size = v(2,8,8)
+        p.Position = v(8,0,0)
+        local params = RaycastParams.new()
+        params.Margin = 1
+        for _,g in {1, 0, -.5, -1} do
+            params.SizeGradient = g
+            local h = workspace:Spherecast(v(0,0,0),1,v(10,0,0),params)
+            assert(math.abs(h.Distance - 5/(1+.2*g)) < .001, tostring(h.Distance))
+            assert(math.abs(h.Position.X-7)<.001)
+        end
+        params.SizeGradient = 1
+        assert(not pcall(function() workspace:Spherecast(v(0,0,0),127.5,v(10,0,0),params) end))
+    "#).exec()
 }
 
 #[test]
@@ -1245,6 +1690,59 @@ fn are_parts_touching_others_handles_flush_contacts_tolerance_and_part_list() ->
 }
 
 #[test]
+fn unknown_group_queries_do_not_use_the_default_mask_or_register_names() -> mlua::Result<()> {
+    let (lua, ctx) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local phys = game:GetService("PhysicsService")
+        local model = Instance.new("WorldModel")
+        model.UseWorkspaceCollisionGroups = true
+        for _, api in {workspace, model, phys} do
+            assert(not api:CollisionGroupsAreCollidable("Ghost", "Default"))
+            assert(api:CollisionGroupsAreCollidable("Ghost", "Missing"))
+            assert(api:CollisionGroupsAreCollidable("Missing", "Ghost"))
+            assert(api:CollisionGroupsAreCollidable("Missing", "Other"))
+            assert(not api:IsCollisionGroupRegistered("Missing"))
+        end
+        assert(not pcall(function() phys:CollisionGroupSetCollidable("Ghost","Missing",false) end))
+    "#).exec()?;
+    let before = ctx.borrow().nodes.epoch();
+    lua.load(r#"
+        local phys = game:GetService("PhysicsService")
+        phys:RenameCollisionGroup("Missing","Ghost")
+        assert(not phys:IsCollisionGroupRegistered("Missing"))
+        assert(#phys:GetRegisteredCollisionGroups() == 2)
+    "#).exec()?;
+    assert_eq!(ctx.borrow().nodes.epoch(), before);
+    Ok(())
+}
+
+#[test]
+fn world_model_switches_group_source_without_losing_local_matrix() -> mlua::Result<()> {
+    let (lua, ctx) = spatial_test_world(vec![json!({
+        "id":"model","class_name":"WorldModel","name":"View","parent":"ws",
+        "properties":{"CollisionGroups":"Default^0^3\\Ghost^1^3"}
+    })]);
+    lua.load(r#"
+        model = workspace.View
+        target = Instance.new("Part", model)
+        target.CollisionGroup = "Ghost"
+        target.Position = Vector3.zero
+        function check(expected)
+            local hit = model:Raycast(-Vector3.xAxis * 8, Vector3.xAxis * 16)
+            assert((hit ~= nil) == expected)
+            assert(#model:GetPartBoundsInRadius(Vector3.zero, 5) == (expected and 1 or 0))
+            assert(model:CollisionGroupsAreCollidable("Ghost","Default") == expected)
+        end
+        check(true)
+        model.UseWorkspaceCollisionGroups = true
+        check(false)
+    "#).exec()?;
+    super::world::set_engine_property(&ctx, "ws", "CollisionGroups", json!("Default^0^3\\Ghost^1^3"), None)?;
+    super::world::set_engine_property(&ctx, "model", "CollisionGroups", json!("Default^0^1\\Ghost^1^2"), None)?;
+    lua.load("check(true); model.UseWorkspaceCollisionGroups = false; check(false)").exec()
+}
+
+#[test]
 fn world_model_spatial_queries_are_isolated_across_all_world_root_methods() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let ok: bool = lua
@@ -1325,9 +1823,15 @@ fn world_model_spatial_queries_are_isolated_across_all_world_root_methods() -> m
             local regionHits = wm:FindPartsInRegion3(Region3.new(Vector3.new(-5, -5, -5), Vector3.new(15, 5, 5)))
             assert(#regionHits == 2)
 
-            -- WorldModel inherits Workspace collision groups so Ghost parts work inside WorldModel
+            -- Empty WorldModels start with their own Default group.
             wmTarget.CollisionGroup = "Ghost"
             wmTarget.CFrame = CFrame.new(8, 0, 0)
+            assert(not wm.UseWorkspaceCollisionGroups)
+            assert(not wm:IsCollisionGroupRegistered("Ghost"))
+            assert(#wm:GetRegisteredCollisionGroups() == 1)
+            assert(wm:Spherecast(Vector3.zero, 0.5, Vector3.new(20, 0, 0), exclSource).Instance == wmTarget)
+            wm.UseWorkspaceCollisionGroups = true
+            assert(wm:IsCollisionGroupRegistered("Ghost"))
             assert(wm:Spherecast(Vector3.zero, 0.5, Vector3.new(20, 0, 0), exclSource) == nil)
             exclSource.CollisionGroup = "Ghost"
             local ghostHit = wm:Spherecast(Vector3.zero, 0.5, Vector3.new(20, 0, 0), exclSource)
@@ -2312,6 +2816,158 @@ fn raycast_sweeps_and_part_bounds_queries_hit_sparse_terrain_and_respect_ignore_
 }
 
 #[test]
+fn cached_bounds_queries_follow_moves_limits_and_deletion() -> mlua::Result<()> {
+    let (lua, ctx) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v = Vector3.new
+        local function part(x)
+            local p=Instance.new("Part", workspace)
+            p.Anchored=true
+            p.Size=v(2,2,2)
+            p.Position=v(x,0,0)
+            return p
+        end
+        for i=1,540 do part(500+i*10) end
+        a,b=part(0),part(200)
+        local params=OverlapParams.new()
+        local region=Region3.new(v(-5,-5,-5),v(5,5,5))
+        function checkBounds(expected, limit)
+            params.MaxParts=limit or 0
+            local box=workspace:GetPartBoundsInBox(CFrame.new(),v(10,10,10),params)
+            local sphere=workspace:GetPartBoundsInRadius(Vector3.zero,5,params)
+            local hits=workspace:FindPartsInRegion3(region,nil,limit or 10)
+            assert(#box==#expected and #sphere==#expected and #hits==#expected)
+            for i,p in ipairs(expected) do
+                assert(box[i]==p and sphere[i]==p and hits[i]==p)
+            end
+            assert(workspace:IsRegion3Empty(region)==(#expected==0))
+        end
+        checkBounds({a})
+    "#).exec()?;
+    {
+        let w = ctx.borrow();
+        let cache = w.ray_cache.borrow();
+        let window = cache.window.as_ref().unwrap();
+        assert!(window.populated);
+        assert_eq!(window.rows.len(), 1);
+    }
+    lua.load(r#"
+        b.Position=Vector3.new(3,0,0)
+        checkBounds({a,b})
+        checkBounds({a},1)
+        a:Destroy()
+        checkBounds({b})
+        b.Position=Vector3.new(200,0,0)
+        checkBounds({})
+    "#).exec()
+}
+
+#[test]
+fn nearby_shape_casts_skip_distant_rows_and_follow_moves() -> mlua::Result<()> {
+    let parts = (0..640).map(|i| {
+        let name = format!("block{i}");
+        json!({"id":name,"class_name":"Part","name":name,"parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[i*100,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "Size":{"$vector3":[4,4,4]},"CollisionGroup":"Default","CanQuery":true,
+            "CanCollide":true,"Anchored":true,"Material":{"$enum":{"type":"Material","value":256}}
+        }})
+    }).collect();
+    let (lua, ctx) = spatial_test_world(parts);
+    lua.load(r#"
+        local v=Vector3.new
+        function check(expected)
+            local hit=workspace:Blockcast(CFrame.new(0,10,0),Vector3.one,v(0,-20,0))
+            assert(hit and hit.Instance==expected)
+        end
+        check(workspace.block0)
+        check(workspace.block0)
+    "#).exec()?;
+    super::STRICT_VISITS.with(|v| v.set(0));
+    lua.load("for i=1,32 do check(workspace.block0) end").exec()?;
+    assert_eq!(super::STRICT_VISITS.with(|v| v.get()), 32);
+    lua.load(r#"
+        workspace.block639.CFrame=CFrame.new(0,6,0)
+        check(workspace.block639)
+        check(workspace.block639)
+        workspace.block639:Destroy()
+        check(workspace.block0)
+        check(workspace.block0)
+        probe=Instance.new("Part",workspace)
+        probe.Anchored=true
+        probe.Position=Vector3.zero
+        function overlap()
+            local hits=workspace:GetPartsInPart(probe)
+            assert(#hits==1 and hits[1]==workspace.block0)
+            assert(workspace:ArePartsTouchingOthers({probe}))
+        end
+        overlap()
+        overlap()
+    "#).exec()?;
+    super::STRICT_VISITS.with(|v| v.set(0));
+    lua.load("for i=1,16 do overlap() end").exec()?;
+    assert_eq!(super::STRICT_VISITS.with(|v| v.get()), 32);
+
+    // A distant malformed part is irrelevant to rays but requires the
+    // strict path to fall back, even when a ray warmed the same region.
+    let world = ctx.borrow();
+    let bounds = super::WorldAabb { low: [-5.; 3], high: [5.; 3] };
+    {
+        let mut cache = world.ray_cache.borrow_mut();
+        cache.window = None;
+        cache.parts.iter_mut().find(|p| &*p.id == "block638").unwrap().strict_shape = -1;
+    }
+    assert!(!super::RayCache::select_window(&world, bounds, false));
+    for strict in [false, true] {
+        assert!(super::RayCache::select_window(&world, bounds, strict));
+        let cache = world.ray_cache.borrow();
+        assert_eq!(cache.candidates(true).any(|p| &*p.id == "block638"), strict);
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_shape_queries_follow_part_churn_and_keep_tie_order() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v=Vector3.new
+        for i=1,512 do Instance.new("Folder",workspace) end
+        local function part(x)
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            p.Size=v(2,2,2)
+            p.Position=v(x,10,0)
+            return p
+        end
+        local spare=part(-10)
+        local a,b=part(8),part(8)
+        local function cast()
+            return workspace:Blockcast(CFrame.new(0,10,0),Vector3.one,v(12,0,0))
+        end
+        local winner=cast().Instance
+        assert(winner==a or winner==b)
+        spare:Destroy()
+        assert(cast().Instance==winner,"row swap changed tie")
+        local query=part(8)
+        local before=workspace:GetPartsInPart(query)
+        assert(#before==2 and before[1]==winner)
+        assert(workspace:ArePartsTouchingOthers({query}))
+        a.Parent=nil
+        b.Position=v(20,10,0)
+        assert(not cast() or cast().Instance==query)
+        assert(#workspace:GetPartsInPart(query)==0)
+        assert(not workspace:ArePartsTouchingOthers({query}))
+        query:Destroy()
+        assert(not cast())
+        a.Parent=workspace
+        assert(cast().Instance==a)
+        local closer=part(4)
+        assert(cast().Instance==closer)
+        closer:Destroy()
+        assert(cast().Instance==a)
+    "#).exec()
+}
+
+#[test]
 fn raycast_cache_follows_moved_destroyed_and_new_parts() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let ok: bool = lua
@@ -2828,6 +3484,307 @@ fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Re
 }
 
 #[test]
+fn terrain_mesh_bounds_queries_include_solids_and_respect_gaps() -> mlua::Result<()> {
+    // Leave the center clear even when IsRegion3Empty expands to the 4-stud grid.
+    let (mut vertices, mut faces) = mesh_box([-7.,0.,0.], 1., 0, false);
+    let (right, more) = mesh_box([7.,0.,0.], 1., vertices.len(), false);
+    vertices.extend(right);
+    faces.extend(more);
+    for material in [896, 2048, 1792] {
+        let mut terrain = mesh_part("terrain", "Terrain", &vertices, &faces);
+        terrain["class_name"] = json!("Terrain");
+        terrain["properties"]["CollisionGeometry"]["material"] = json!(material);
+        let (lua, _) = spatial_test_world(vec![terrain]);
+        lua.globals().set("solid", material == 896)?;
+        lua.load(r#"
+            local t,v = workspace.Terrain,Vector3.new
+            local function check(x, expected)
+                local p = v(x,0,0)
+                local half = v(.25,.25,.25)
+                local region = Region3.new(p-half,p+half)
+                local function has(parts)
+                    assert(#parts == (expected and 1 or 0) and parts[1] == (expected and t or nil), x)
+                end
+                has(workspace:GetPartBoundsInRadius(p,.25))
+                has(workspace:GetPartBoundsInBox(CFrame.new(p)*CFrame.Angles(.3,.2,.1),half*2))
+                has(workspace:FindPartsInRegion3(region))
+                assert(workspace:IsRegion3Empty(region) == not expected)
+            end
+            check(-7,solid)
+            check(0,false)
+            check(8.1,solid)
+            check(13,false)
+            local params = OverlapParams.new()
+            params.FilterDescendantsInstances = {t}
+            assert(#workspace:GetPartBoundsInRadius(v(7,0,0),.25,params) == 0)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn terrain_mesh_slot_changes_reach_casts_and_path_costs() -> mlua::Result<()> {
+    for material in [json!(896), json!({"$enum":{"type":"Material","value":896,"name":"Rock"}})] {
+        let (lua, _) = spatial_test_world(vec![json!({
+            "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+            "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"triangle_mesh","vertices":[[-32,0,-12],[-32,0,12],[32,0,12],[32,0,-12]],
+                "triangles":[[0,1,2],[0,2,3]],"material":material
+            }}
+        })]);
+        lua.load(r#"
+            local t,m,v = workspace.Terrain,Enum.Material,Vector3.new
+            local function check(expected)
+                local p,d = v(1,5,0),v(0,-10,0)
+                local ray = workspace:Raycast(p,d)
+                local sphere = workspace:Spherecast(p,.5,d)
+                local _,_,_,legacy = workspace:FindPartOnRay(Ray.new(p,d))
+                assert(ray.Material == expected, tostring(ray.Material))
+                assert(sphere.Material == expected, tostring(sphere.Material))
+                assert(legacy == expected, tostring(legacy))
+                local path = game:GetService("PathfindingService"):CreatePath({
+                    AgentCanJump=false, Costs={Ice=math.huge}
+                })
+                path:ComputeAsync(v(-20,2,0),v(20,2,0))
+                assert(path.Status == (if expected == m.Ice then Enum.PathStatus.NoPath else Enum.PathStatus.Success),
+                    tostring(path.Status))
+                return ray,sphere
+            end
+            local rock = check(m.Rock)
+            t:SetMaterialSlot(8,m.Ice,"",Color3.new())
+            local ice,cast = check(m.Ice)
+            t:ResetMaterialSlot(8)
+            check(m.Rock)
+            assert(rock.Material == m.Rock and ice.Material == m.Ice and cast.Material == m.Ice)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn terrain_air_mesh_does_not_block_rays_or_sweeps() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"triangle_mesh","vertices":[[-8,-8,0],[12,-8,0],[2,12,0]],
+            "triangles":[[0,1,2]],"material":1792
+        }}
+    })]);
+    lua.load(r#"
+        local p, d = Vector3.new(2,2,-6), Vector3.new(0,0,16)
+        assert(workspace:Raycast(p,d) == nil)
+        assert(workspace:Spherecast(p,0.5,d) == nil)
+    "#).exec()
+}
+
+#[test]
+fn terrain_water_mesh_filters_preserve_solid_edits_behind_it() -> mlua::Result<()> {
+    for material in [json!({"$enum":{"type":"Material","value":2048}}), json!(2048)] {
+        let (lua, _) = spatial_test_world(vec![json!({
+            "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+            "properties":{"CollisionGeometry":{
+                "kind":"triangle_mesh","vertices":[[-8,-8,0],[12,-8,0],[2,12,0]],
+                "triangles":[[0,1,2]],"material":material
+            }}
+        })]);
+        lua.load(r#"
+            local cam = Instance.new("Camera", workspace)
+            cam.CFrame = CFrame.new(2,2,-6)
+            cam.Focus = CFrame.new(2,2,10)
+            local origin, target = cam.CFrame.Position, cam.Focus.Position
+            local params = RaycastParams.new()
+            local function cast() return workspace:Raycast(origin, target-origin, params) end
+            assert(cast().Material == Enum.Material.Water, "water material")
+            params.IgnoreWater = true
+            assert(cast() == nil, "ignored water")
+            assert(workspace:Spherecast(origin,0.5,target-origin,params) == nil)
+            assert(cam:GetLargestCutoffDistance({}) == 0)
+            local wall = Instance.new("Part", workspace)
+            wall.Anchored = true
+            wall.Size = Vector3.new(2,2,1)
+            wall.CFrame = CFrame.new(2,2,8)
+            assert(cam:GetPartsObscuringTarget({target,target}, {})[1] == wall)
+            workspace.Terrain:FillBlock(CFrame.new(2,2,6), Vector3.new(4,4,4), Enum.Material.Rock)
+            local hit = cast()
+            assert(hit.Material == Enum.Material.Rock and hit.Distance == 10)
+            assert(workspace:Spherecast(origin,0.5,target-origin,params).Material == Enum.Material.Rock)
+            assert(#cam:GetPartsObscuringTarget({target,target}, {}) == 0)
+            params.IgnoreWater = false
+            assert(cast().Material == Enum.Material.Water)
+        "#).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn camera_dense_terrain_keeps_nearest_surface_for_each_ray() -> mlua::Result<()> {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    // Store the farther sheet first: only the near sheet hides the wall.
+    for z in [4., 0.] {
+        for i in 0..=1024 {
+            let x = -8. + i as f64 / 64.;
+            let j = vertices.len();
+            // Y is longest but every triangle spans its entire range.
+            vertices.extend([[x,-16.,z], [x,16.,z]]);
+            if i > 0 {
+                faces.extend([[j-2,j-1,j], [j,j-1,j+1]]);
+            }
+        }
+    }
+    let mut terrain = mesh_part("terrain", "Terrain", &vertices, &faces);
+    terrain["class_name"] = json!("Terrain");
+    let (lua, _) = spatial_test_world(vec![terrain]);
+    lua.load(r#"
+        local cam = Instance.new("Camera", workspace)
+        cam.CFrame = CFrame.new(0,0,-6)
+        local wall = Instance.new("Part", workspace)
+        wall.Anchored = true
+        wall.Size = Vector3.new(16,2,1)
+        wall.CFrame = CFrame.new(0,0,2)
+        local targets = {}
+        for i=1,320 do targets[i] = Vector3.new(i/20-8,0,6) end
+        assert(#cam:GetPartsObscuringTarget(targets, {}) == 0)
+        assert(cam:GetPartsObscuringTarget(targets, {workspace.Terrain})[1] == wall)
+        wall.CFrame = CFrame.new(0,0,-1)
+        local center = {Vector3.new(1,0.5,6), Vector3.new(2,0.5,6)}
+        assert(cam:GetPartsObscuringTarget(center, {})[1] == wall)
+        workspace.Terrain:FillBlock(CFrame.new(2,2,-2), Vector3.new(4,4,4), Enum.Material.Rock)
+        assert(#cam:GetPartsObscuringTarget(center, {}) == 0, "nearer sparse cell")
+    "#).exec()
+}
+
+#[test]
+fn camera_obscuring_clips_each_target_at_solid_terrain() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+            "dimensions":[1,1,1],"occupancy":[true],"materials":[896]
+        }}
+    })]);
+    lua.load(r#"
+        local cam = Instance.new("Camera", workspace)
+        cam.CFrame = CFrame.new(2,2,-8)
+        local t, v = workspace.Terrain, Vector3.new
+        local function wall(x,z)
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.Size = v(2,2,2)
+            p.CFrame = CFrame.new(x,2,z)
+            return p
+        end
+        local front, back, side = wall(2,-4), wall(2,8), wall(18,8)
+        local a,b = v(2,2,12), v(22,2,12)
+        local hits = cam:GetPartsObscuringTarget({a,b,a}, {})
+        assert(table.find(hits, front) and table.find(hits, side))
+        assert(not table.find(hits, back), "behind terrain")
+        hits = cam:GetPartsObscuringTarget({a}, {t})
+        assert(#hits == 2 and table.find(hits, back))
+        t:FillBlock(CFrame.new(2,2,2), v(4,4,4), Enum.Material.Air)
+        assert(#cam:GetPartsObscuringTarget({a}, {}) == 2)
+        t:FillBlock(CFrame.new(2,2,2), v(4,4,4), Enum.Material.Rock)
+        assert(not table.find(cam:GetPartsObscuringTarget({a}, {}), back))
+    "#).exec()
+}
+
+#[test]
+fn camera_cutoff_tracks_solid_terrain_edits_water_and_nearer_parts() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[4,4,4],
+            "dimensions":[1,1,1],"occupancy":[true],"materials":[896]
+        }}
+    })]);
+    lua.load(r#"
+        local cam = Instance.new("Camera", workspace)
+        cam.Focus = CFrame.new(2,2,-8)
+        cam.CFrame = CFrame.new(2,2,12)
+        local t, m = workspace.Terrain, Enum.Material
+        local function check(expected, ignore)
+            local d = cam:GetLargestCutoffDistance(ignore or {})
+            assert(math.abs(d-expected)<.001, "expected "..expected.." got "..d)
+        end
+        check(12)
+        check(0, {t})
+        t:FillBlock(CFrame.new(2,2,-2), Vector3.new(4,4,4), m.Water)
+        check(12)
+        t:FillBlock(CFrame.new(2,2,2), Vector3.new(4,4,4), m.Air)
+        check(0)
+        t:FillBlock(CFrame.new(2,2,6), Vector3.new(4,4,4), m.Rock)
+        check(8)
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        p.Size = Vector3.new(2,2,2)
+        p.CFrame = CFrame.new(2,2,0)
+        check(13)
+        check(8, {p})
+        check(0, {workspace})
+    "#).exec()
+}
+
+#[test]
+fn camera_round_parts_match_physical_raycast_radii() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local cam = Instance.new("Camera", workspace)
+        local part = Instance.new("Part", workspace)
+        part.Anchored = true
+        for _, shape in {Enum.PartType.Ball, Enum.PartType.Cylinder} do
+            part.Shape = shape
+            part.Size = Vector3.new(8, 6, 2)
+            for _, cf in {CFrame.new(), CFrame.new(30,0,0)*CFrame.Angles(.3,.2,.8)} do
+                part.CFrame = cf
+                local function check(x, y, expected)
+                    cam.CFrame = cf*CFrame.new(x,y,6)
+                    cam.Focus = cf*CFrame.new(x,y,-6)
+                    local origin = cam.Focus.Position
+                    local ray = workspace:Raycast(origin, cam.CFrame.Position-origin)
+                    local hits = cam:GetPartsObscuringTarget({origin}, {})
+                    local cutoff = cam:GetLargestCutoffDistance({})
+                    assert(math.abs((ray and 12-ray.Distance or 0)-expected)<.001, "ray")
+                    assert(#hits == (ray and 1 or 0) and hits[1] == (ray and part), "obstruction")
+                    assert(math.abs(cutoff-expected)<.001, "cutoff "..cutoff)
+                end
+                check(0, 2, 0)
+                check(0, .6, 6.8)
+                check(3, 0, shape == Enum.PartType.Cylinder and 7 or 0)
+            end
+        end
+    "#).exec()
+}
+
+#[test]
+fn camera_many_rays_through_dense_opening_keep_late_obstruction() -> mlua::Result<()> {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for start in [-2.,0.5] {
+        for i in 0..=1024 {
+            let x = start + 1.5*i as f64/1024.;
+            let j = vertices.len();
+            vertices.extend([[x,-1.,0.],[x,1.,0.]]);
+            if i>0 { faces.extend([[j-2,j-1,j],[j,j-1,j+1]]); }
+        }
+    }
+    let part = mesh_part("panel","panel",&vertices,&faces);
+    let (lua,_) = spatial_test_world(vec![part]);
+    lua.load(r#"
+        local cam=Instance.new("Camera",workspace)
+        for _,cf in {CFrame.new(),CFrame.new(1234,-500,240)*CFrame.Angles(0,math.pi/4,0)} do
+            workspace.panel.CFrame=cf
+            cam.CFrame=cf*CFrame.new(0,0,6)
+            local targets={}
+            for i=1,320 do targets[i]=cf:PointToWorldSpace(Vector3.new(i/500,0,-6)) end
+            assert(#cam:GetPartsObscuringTarget(targets,{})==0)
+            targets[321]=cf:PointToWorldSpace(Vector3.new(-3,0,-6))
+            local hits=cam:GetPartsObscuringTarget(targets,{})
+            assert(#hits==1 and hits[1]==workspace.panel)
+        end
+    "#).exec()
+}
+
+#[test]
 fn camera_obstruction_tracks_mesh_openings_and_ignores() -> mlua::Result<()> {
     let (mut v,mut f)=mesh_box([-1.5,0.,0.],0.5,0,false);
     let (right,faces)=mesh_box([1.5,0.,0.],0.5,v.len(),false);
@@ -3035,6 +3992,133 @@ fn apply_mesh_transfers_geometry_and_mass_without_changing_target_pose() -> mlua
         local hit = workspace:Raycast(Vector3.new(53,10,0),Vector3.new(0,-20,0))
         assert(hit and hit.Instance == dst and math.abs(hit.Distance - 6)<0.001, "reset to box")
     "#).exec()
+}
+
+#[test]
+fn long_split_mesh_seam_keeps_solid_containment() -> mlua::Result<()> {
+    // One tetrahedron face has a long row of subdivisions opposite
+    // a single shared edge. Vertex order is irrelevant to ray parity.
+    let mut vertices = vec![[0.,0.,0.], [2.,0.,0.], [0.,2.,0.], [0.,0.,2.]];
+    let mut faces = vec![[0,1,3],[0,2,3],[1,2,3]];
+    let mut prev = 0;
+    for i in 1..=2048 {
+        let next = if i == 2048 { 1 } else {
+            vertices.push([i as f64 / 1024., 0., 0.]);
+            vertices.len()-1
+        };
+        faces.push([prev,next,2]);
+        prev = next;
+    }
+    let triangles: Vec<_> = faces.iter().map(|f| f.map(|i| vertices[i])).collect();
+    assert!(super::mesh_is_closed(&triangles));
+    let (lua, _) = spatial_test_world(vec![mesh_part("tetra", "Tetra", &vertices, &faces)]);
+    lua.load(r#"
+        local p=Instance.new("Part",workspace)
+        p.Anchored=true
+        p.Size=Vector3.one*.1
+        p.Position=Vector3.one*.25
+        assert(table.find(workspace:GetPartsInPart(p),workspace.Tetra),"lost interior")
+        p:Destroy()
+        assert(workspace:Raycast(Vector3.one*.25,Vector3.new(0,-2,0))==nil,"exit face")
+        local shape=workspace.Tetra
+        local cf=CFrame.new(30000,40000,-20000)*CFrame.Angles(.4,.6,.2)
+        shape.CFrame=cf
+        shape.Size=Vector3.new(8,4,4)
+        local inside=cf*Vector3.new(.5,.25,.25)
+        local down=-cf.UpVector*2
+        assert(not workspace:Raycast(inside,down),"exit after moving and resizing")
+        local hit=workspace:Raycast(inside+down,-down)
+        assert(hit and hit.Instance==shape and math.abs(hit.Distance-1.75)<.01,"entry distance")
+        assert(hit.Normal:Dot(-cf.UpVector)>.999,"entry normal")
+        local box=Instance.new("Part",workspace)
+        box.Anchored=true
+        box.Size=Vector3.one*.1
+        box.Position=inside
+        assert(table.find(workspace:GetPartsInPart(box),shape),"moved interior")
+    "#).exec()
+}
+
+#[test]
+fn split_edge_mesh_closure_does_not_fill_cracks_or_missing_faces() {
+    let a = [0.,0.,0.];
+    let b = [2.,0.,0.];
+    let c = [0.,2.,0.];
+    let d = [0.,0.,2.];
+    let mid = [1.,0.,0.];
+    let mut tris = [[a,mid,c],[mid,b,c],[a,b,d],[a,c,d],[b,c,d]];
+    assert!(super::mesh_is_closed(&tris));
+    assert!(!super::mesh_is_closed(&tris[..4]));
+    tris[0][1][1] = 1e-6;
+    tris[1][0][1] = 1e-6;
+    assert!(!super::mesh_is_closed(&tris));
+}
+
+#[test]
+fn corner_rays_respect_native_terrain_and_excavation() -> mlua::Result<()> {
+    let (lua, ctx) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-4,0,0],"cell_size":[4,2,4],
+            "dimensions":[1,2,1],"occupancy":[false,true],"materials":[896,896]
+        }}
+    })]);
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(20,1,20)
+        floor.Position=Vector3.new(0,-1,0)
+        probe=Instance.new("Part",workspace)
+        probe.Position=Vector3.new(20,0,0)
+    "#).exec()?;
+    let part = super::world::instance_id(&lua.globals().get::<mlua::Value>("probe")?).unwrap();
+    let filter = super::sensor_filter(&ctx, "ws", &part)?;
+    let check = |y, corner| {
+        let mut ray = super::sensor_rays(&ctx, "ws", &filter, 6., None)?;
+        ray([-2.,y,2.], [0.,-1.,0.], corner)
+    };
+    assert!(check(3., false)?.is_some());
+    assert!(check(3., true)?.is_none());
+    assert!(check(1., true)?.is_some());
+    lua.load("workspace.Terrain:FillBlock(CFrame.new(-2,2,2),Vector3.new(4,4,4),Enum.Material.Air)").exec()?;
+    assert!(check(3., true)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn corner_rays_stop_inside_mesh_solids_but_not_cavities() -> mlua::Result<()> {
+    for fidelity in [0, 1] {
+        let (mut vertices, mut faces) = mesh_box([0.;3], 2., 0, false);
+        let (inner, inner_faces) = mesh_box([0.;3], 1., 8, true);
+        vertices.extend(inner);
+        faces.extend(inner_faces);
+        let mut mesh = mesh_part("shell", "Shell", &vertices, &faces);
+        mesh["properties"]["CollisionFidelity"] = json!(fidelity);
+        let (lua, ctx) = spatial_test_world(vec![mesh]);
+        lua.load(r#"
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored=true
+            floor.Size=Vector3.new(20,1,20)
+            floor.Position=Vector3.new(0,-4,0)
+            local root=Instance.new("Part",workspace)
+            root.Name="Probe"
+            root.Position=Vector3.new(20,0,0)
+            probe=root
+        "#).exec()?;
+        let part = super::world::instance_id(&lua.globals().get::<mlua::Value>("probe")?).unwrap();
+        let filter = super::sensor_filter(&ctx, "ws", &part)?;
+        let mut ray = super::sensor_rays(&ctx, "ws", &filter, 6., None)?;
+        let down = [0., -1., 0.];
+        assert!(ray([1.5,0.,0.], down, false)?.is_some());
+        assert!(ray([1.5,0.,0.], down, true)?.is_none(), "inside {fidelity}");
+        assert!(ray([1.5,0.,0.], down, false)?.is_some());
+        let cavity = ray([0.;3], down, true)?;
+        if fidelity == 1 {
+            assert!(cavity.is_none());
+        } else {
+            assert_eq!(cavity.unwrap().id, "shell");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -3429,6 +4513,77 @@ fn crossroads_mesh_snapshot(complete: bool) -> serde_json::Value {
 }
 
 #[test]
+fn welded_mesh_revisions_invalidate_the_other_members_mass_report() {
+    let frame = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    for (mode, field, report, expected, x) in [
+        (0,"PhysicalConfigData",2,56.,256./56.),
+        (2,"CollisionFidelity",2,104.,576./104.),
+        (0,"PhysicalConfigData",3,72.,9.),
+    ] {
+        let snapshot=json!({"version":1,"sequence":3,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"root","class_name":"Part","name":"root","parent":"ws","server_owned":true,
+             "property_revisions":{"AssemblyMass":report,"AssemblyCenterOfMass":report},
+             "properties":{"CFrame":frame(0),"Mass":8.,"Anchored":false,"Massless":false,
+                "Shape":{"$enum":{"type":"PartType","value":1}},"Size":{"$vector3":[2,2,2]},
+                "AssemblyMass":72.,"AssemblyCenterOfMass":{"$vector3":[9,0,0]}}},
+            {"id":"m","class_name":"MeshPart","name":"m","parent":"ws","server_owned":true,
+             "property_revisions":{(field):3,"Mass":2},
+             "properties":{"CFrame":frame(6),"Size":{"$vector3":[6,2,4]},"Mass":64.,
+                "Anchored":false,"Massless":false,"CollisionFidelity":mode,
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(3)},
+                "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}},
+            {"id":"w","class_name":"WeldConstraint","name":"w","parent":"ws","server_owned":true,
+             "properties":{"Part0":{"$ref":"root"},"Part1":{"$ref":"m"},"Enabled":true}}
+        ]});
+        let ctx: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+        let mass = super::mass_assembly_value(&ctx,"root","AssemblyMass").unwrap();
+        assert_eq!(mass,json!(expected),"{field}, report {report}");
+        let center = super::assembly_center_for_motion(&ctx,"root").unwrap();
+        assert!((center[0]-x).abs()<1e-7,"{field}: {center:?}");
+    }
+}
+
+#[test]
+fn local_mesh_uses_closed_hulls_when_mass_geometry_is_missing() {
+    use super::part_mass_properties as mass;
+    let config = crate::physical_config::tests::platform_hex(3);
+    for (mode,expected) in [(0,48.),(2,96.)] {
+        let snapshot=json!({"version":1,"sequence":3,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"m","class_name":"MeshPart","name":"m","parent":"ws","server_owned":true,
+             "properties":{"Size":{"$vector3":[6,2,4]},"CollisionFidelity":mode,
+                "PhysicalConfigData":{"$bytes_hex":config},
+                "CustomPhysicalProperties":{"$physical_properties":[2,0,0,1,1]}}}
+        ]});
+        let ctx: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+        let measured=mass::read(&ctx,"m").unwrap();
+        assert!((measured-expected).abs()<1e-7,"mode {mode}: {measured}");
+        assert!((mass::volume(&ctx,"m",[6.,2.,4.])*2.-expected).abs()<1e-7);
+        let center=super::mass_local_center(&ctx,"m").unwrap();
+        if mode==2 {
+            assert_eq!(center,[0.;3]);
+        } else {
+            assert!((center[0]+2./3.).abs()<1e-7);
+            let tensor=super::assembly_inertia::unit_mesh(&ctx,"m",[6.,2.,4.]).unwrap();
+            assert!((tensor[0][1]-8./27.).abs()<1e-7);
+            let mut observation=mass::Observation::capture(&ctx,"m").unwrap();
+            let mut edit=|key: &'static str, value: serde_json::Value, seq, expected: f64| {
+                observation.update(&std::collections::BTreeMap::from([(key,&value)]),Some(seq));
+                assert!((observation.read().unwrap()-expected).abs()<1e-7,"{key}");
+            };
+            edit("Size",json!({"$vector3":[12,2,4]}),4,96.);
+            edit("Mass",json!(91.),5,91.);
+            edit("CollisionFidelity",json!(2),6,192.);
+            edit("CollisionFidelity",json!(0),7,96.);
+            edit("PhysicalConfigData",json!({"$bytes_hex":crate::physical_config::tests::platform_hex(1)}),8,128.);
+        }
+    }
+}
+
+#[test]
 fn mesh_parts_and_unions_weigh_their_replicated_mesh_volume_like_roblox() {
     use super::part_mass_properties;
     for complete in [false, true] {
@@ -3647,9 +4802,16 @@ fn cached_strict_cull_gives_fast_cull_parts_answer_before_and_after_changes() {
                     let expected = show(fast_cull_part(
                         world, id, class_name, part_class, query, ShapeMode::Strict, false, false, true, group,
                     ));
-                    let cached = show(cache.strict_cull(world, id, class_name, part_class, query, group));
+                    let cached = show(cache.find(id).map_or(super::FastCull::Culled, |i|
+                        RayCache::strict_cull(&cache.parts[i], query, group)));
                     assert_eq!(cached, expected, "{id} {:?}-{:?} group={group}", query.low, query.high);
                     candidates += usize::from(expected.len() > 8);
+                    let expected_bounds = show(fast_cull_part(
+                        world, id, class_name, part_class, query, ShapeMode::Ignore, true, true, false, group,
+                    ));
+                    let cached_bounds = show(cache.find(id).map_or(FastCull::Culled, |i|
+                        RayCache::bounds_cull(world, &cache.parts[i], query, group, false)));
+                    assert_eq!(cached_bounds, expected_bounds, "bounds {id} {:?}-{:?} group={group}", query.low, query.high);
                 }
             }
         }

@@ -60,6 +60,7 @@ struct Param {
 
 #[derive(Debug, Clone, Copy)]
 enum ObjectCast {
+    PlaybackInstance,
     Instance,
     Asset,
     Capture,
@@ -133,6 +134,8 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
             && chain.iter().any(|c| c == "LogService"),
     );
     let objects = match (class, name) {
+        ("CollectionService", "AddTag" | "RemoveTag" | "GetTags")
+        | ("Debris", "AddItem") => ObjectCast::PlaybackInstance,
         ("CaptureService", "UploadCaptureAsync" | "StartUploadCaptureAsync") => ObjectCast::Capture,
         ("AssetService", "CreateAssetAsync" | "CreateAssetVersionAsync")
         | ("WrapTarget", "CreateTextureInCageSpaceAsync" | "CreateTextureInTargetSpaceAsync") => ObjectCast::Asset,
@@ -242,6 +245,8 @@ impl Spec {
                 }
                 Kind::Object | Kind::AssetObject => match value {
                     Value::Nil => {}
+                    Value::UserData(ud) if matches!(self.objects, ObjectCast::PlaybackInstance)
+                        && super::playback::is_playback_instance(ud) => {}
                     Value::UserData(ud) if param.kind == Kind::AssetObject && super::editable::is_editable(ud) => {}
                     other if super::world::instance_id(other).is_some() => {}
                     other if cast_source_name(lua, other) == "null" => values[index] = Value::Nil,

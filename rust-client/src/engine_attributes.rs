@@ -89,14 +89,8 @@ impl AttributeStore {
     /// Apply local SetAttribute semantics only after every validation succeeds.
     /// `None` represents Lua nil and removes a key only on a known snapshot.
     pub fn set(&mut self, name: &str, value: Option<Value>) -> Result<bool, AttributeError> {
-        validate_received_name(name)?;
-        if let Some(ref value) = value {
-            validate_value(value)?;
-        }
         let present = self.values.contains_key(name);
-        if !present && (value.is_some() || !self.known) && self.values.len() >= MAX_ATTRIBUTES {
-            return Err(AttributeError::TooMany);
-        }
+        validate_local_write(name, value.as_ref(), present, self.known, self.values.len())?;
         let changed = match (&value, self.values.get(name)) {
             (None, Some(old)) => !old.is_null(),
             (None, None) => !self.known,
@@ -221,6 +215,19 @@ fn number_eq(left: &serde_json::Number, right: &serde_json::Number) -> bool {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
+}
+
+pub(crate) fn validate_local_write(
+    name: &str, value: Option<&Value>, present: bool, known: bool, len: usize,
+) -> Result<(), AttributeError> {
+    validate_received_name(name)?;
+    if let Some(value) = value {
+        validate_value(value)?;
+    }
+    if !present && (value.is_some() || !known) && len >= MAX_ATTRIBUTES {
+        return Err(AttributeError::TooMany);
+    }
+    Ok(())
 }
 
 pub fn validate_received_name(name: &str) -> Result<(), AttributeError> {

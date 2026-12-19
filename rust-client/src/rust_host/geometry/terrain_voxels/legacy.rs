@@ -76,7 +76,7 @@ fn read(ctx: &WorldRef, id: &str, args: &MultiValue) -> mlua::Result<Voxel> {
     let cell = coordinates(args)?;
     let w = ctx.borrow();
     Ok(with_grid(ctx, id, |grid| {
-        snapshot::lookup(grid, snapshot::Snapshot::read(&w, id).as_ref(), cell)
+        water::reader(ctx, &w, id, grid)(cell)
             .unwrap_or_else(|| Voxel::new(MATERIAL_AIR, 0))
     }))
 }

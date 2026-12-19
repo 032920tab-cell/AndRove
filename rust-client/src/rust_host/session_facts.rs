@@ -68,6 +68,14 @@ fn friend_id(row: &Json, owner: i64) -> Option<i64> {
 const UNIVERSE: &[&str] = &["UniverseId", "universeId", "universe_id"];
 const PRESENCE: &[&str] = &["PresenceType", "userPresenceType", "kind"];
 
+fn presence_names(row: &Json) -> (Option<&str>, Option<&str>) {
+    let user = field(row, &["UserName", "Username", "username", "name"])
+        .and_then(Json::as_str).filter(|s| !s.is_empty() && s.len() <= 64);
+    let display = field(row, &["DisplayName", "displayName", "display_name"])
+        .and_then(Json::as_str).filter(|s| !s.is_empty() && s.len() <= 256);
+    (user, display)
+}
+
 fn friend_history(lua: &Lua, ctx: &WorldRef, owner: &str) -> Result<Value> {
     let Some(data) =
         crate::rust_host::client_data::keyed_record(lua, ctx, "friendsWhoPlayed", owner)
@@ -145,7 +153,8 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
             }
         }
         if seen.insert(id) {
-            selected.push((id, row));
+            let (user, display) = presence_names(row);
+            selected.push((id, row, user, display));
         }
     }
     let roster = {
@@ -154,38 +163,25 @@ fn presence(lua: &Lua, ctx: &WorldRef, owner: &str, limit: usize, here: bool) ->
             .then(|| w.services.get("Players").cloned())
             .flatten()
     };
-    let name = |row: &Json| {
-        row["UserName"]
-            .as_str()
-            .or_else(|| row["Username"].as_str())
-            .is_some_and(|s| !s.is_empty())
-    };
     let profiles = client_data::profiles(
         lua,
         ctx,
         selected
             .iter()
-            .filter(|(_, row)| !name(row))
-            .map(|(id, _)| *id),
+            .filter(|(_, _, user, display)| user.is_none() || display.is_none())
+            .map(|(id, ..)| *id),
         roster.as_deref(),
     );
-    for (id, row) in selected {
+    for (id, row, user, display) in selected {
         let item = lua.create_table()?;
         item.raw_set("VisitorId", id)?;
         item.raw_set("IsOnline", true)?;
         let profile = profiles.get(&id);
-        let username = row["UserName"]
-            .as_str()
-            .or_else(|| row["Username"].as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| profile.map(|p| p.username.as_str()));
+        let username = user.or_else(|| profile.map(|p| p.username.as_str()));
         item.raw_set("UserName", username)?;
         item.raw_set(
             "DisplayName",
-            row["DisplayName"]
-                .as_str()
-                .or_else(|| profile.map(|p| p.display.as_str()))
-                .or(username),
+            display.or_else(|| profile.map(|p| p.display.as_str())).or(username),
         )?;
         for names in [
             UNIVERSE,
@@ -385,10 +381,82 @@ pub(super) fn reader(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
                     topic == "friendsInUniverse",
                 );
             }
-            if topic == "media.revision" {
-                return Ok(Value::Integer(
-                    ctx.borrow().snapshot.client_api_revision() as i64
-                ));
+            if topic == "animatedImages.revision" {
+                if let Some(id) = a.as_deref() {
+                    return Ok(Value::Integer(ctx.borrow().snapshot.animated_image_revision(id) as i64));
+                }
+                let kind = crate::rust_host::world::world_snapshot_meta::AssetKind::AnimatedImage;
+                return Ok(Value::Integer(ctx.borrow().snapshot.asset_revision(kind) as i64));
+            }
+            if topic == "video.revision" || topic == "speech.revision" {
+                let w = ctx.borrow();
+                let key = a.as_deref().unwrap_or_default();
+                let revision = if topic == "video.revision" {
+                    w.snapshot.video_revision(key)
+                } else {
+                    w.snapshot.voice_revision(key)
+                };
+                return Ok(Value::Integer(revision as i64));
+            }
+            if topic == "video.sampler" {
+                let Some(uri) = a.filter(|s| !s.is_empty() && s.len() <= 512) else {
+                    return Ok(Value::Nil);
+                };
+                let w = ctx.borrow();
+                let Some(clip) = w.snapshot["client_api"]["video"].get(&uri) else {
+                    return Ok(Value::Nil);
+                };
+                let Some(frames) = clip["Frames"].as_array() else { return Ok(Value::Nil) };
+                let revision = w.snapshot.video_revision(&uri);
+                let weak = std::rc::Rc::downgrade(&ctx);
+                let metadata = lua.create_table()?;
+                for field in ["Width", "Height", "TimeLength"] {
+                    metadata.raw_set(field, clip[field].as_f64())?;
+                }
+                // Store only the time index in Lua. No world or frame data
+                // is retained by the sampler's deferred frame reader.
+                let times = lua.create_table_with_capacity(frames.len(), 0)?;
+                let mut last = 0.;
+                for (i, frame) in frames.iter().enumerate() {
+                    let time = frame["Time"].as_f64().filter(|t| *t >= last)
+                        .ok_or_else(|| mlua::Error::runtime("Invalid video frame time"))?;
+                    times.raw_set(i + 1, time)?;
+                    last = time;
+                }
+                metadata.raw_set("Times", times)?;
+                metadata.raw_set("FrameAt", lua.create_function(move |lua, index: usize| {
+                    let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+                    let w = ctx.borrow();
+                    if w.snapshot.video_revision(&uri) != revision {
+                        return Err(mlua::Error::runtime("Video changed; create a new sampler"));
+                    }
+                    let clip = &w.snapshot["client_api"]["video"][&uri];
+                    let frame = clip["Frames"]
+                        .get(index.wrapping_sub(1)).ok_or_else(|| mlua::Error::runtime("Invalid frame"))?;
+                    if let Some(image) = frame.get("Image").filter(|v| !v.is_null()) {
+                        return values::from_json(lua, image);
+                    }
+                    let Some(hex) = frame["Pixels"]["$buffer_hex"].as_str() else { return Ok(Value::Nil) };
+                    crate::rust_host::editable::video_frame(lua, &ctx, clip, hex)
+                })?)?;
+                return Ok(Value::Table(metadata));
+            }
+            if topic == "video.info" {
+                // Timeline reads must not clone and decode the entire frame array.
+                let Some(uri) = a.as_deref().filter(|s| s.len() <= 512) else {
+                    return Ok(Value::Nil);
+                };
+                let metadata = |clip: &serde_json::Value| json!({
+                    "Width":clip["Width"], "Height":clip["Height"], "TimeLength":clip["TimeLength"]
+                });
+                let supplied = ctx.borrow().snapshot["client_api"]["video"].get(uri).map(metadata);
+                let info = supplied.or_else(|| {
+                    super::super::client_data::lookup(lua, "video", Some(uri), None).as_ref().map(metadata)
+                });
+                return match info {
+                    Some(row) => values::from_json(lua, &row),
+                    None => Ok(Value::Nil),
+                };
             }
             if topic == "subscription" {
                 let (Some(user), Some(plan)) = (a.as_deref(), b.as_deref()) else { return Ok(Value::Nil) };

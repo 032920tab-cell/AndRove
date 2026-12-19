@@ -7,6 +7,53 @@ use std::collections::BTreeMap;
 const SIGNAL: &str = "$CollisionSummaries";
 const MAX_PATCHES: usize = 16_384;
 
+#[cfg(test)]
+#[test]
+fn last_collision_patch_reaches_both_subscribers() {
+    use crate::rust_host::scheduler;
+    let (lua, ctx, sched) = super::tests::setup_world(Vec::new());
+    lua.load(r#"
+        a = Instance.new("Part",workspace)
+        b = Instance.new("Part",workspace)
+        c = Instance.new("Part",workspace)
+        a:BindToCollisionSummaries(function(rows) left = rows end)
+        b:BindToCollisionSummaries(function(rows) right = rows end)
+    "#).exec().unwrap();
+    let id = |key: &str| world::instance_id(&lua.globals().get::<Value>(key).unwrap()).unwrap();
+    let (a,b,c) = (id("a"),id("b"),id("c"));
+    let mut frame = Frame::new(&lua, &ctx, &id("workspace")).unwrap();
+    let still = Motion { center: [0.;3], linear: [0.;3], angular: [0.;3] };
+    let moving = Motion { linear: [1.,0.,0.], ..still };
+    let face = Face { point: [0.;3], normal: [1.,0.,0.], area: 1., length: 0. };
+    // Distinct hits use the entire budget, even at the same instant.
+    for i in 1..MAX_PATCHES {
+        frame.pair(&a, &c, still, still, Face { point: [i as f64,0.,0.], ..face });
+    }
+    frame.pair(&a, &b, still, moving, face);
+    assert_eq!(frame.mark(), MAX_PATCHES);
+    frame.rollback(0);
+    // A rejected sweep must not suppress the next hit. Reversed duplicate
+    // support samples must not crowd a later impact out of the frame.
+    let reverse = Face { normal: [-1., -0., 0.], ..face };
+    for _ in 0..MAX_PATCHES {
+        frame.pair(&a, &c, still, still, face);
+        frame.pair(&c, &a, still, still, reverse);
+    }
+    assert_eq!(frame.mark(), 1);
+    frame.time = 0.01;
+    frame.pair(&a, &c, still, still, face);
+    frame.pair(&a, &b, still, moving, face);
+    frame.flush(&lua).unwrap();
+    let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(50));
+    assert!(report.errors.is_empty());
+    lua.load(r#"
+        assert(#left == 3 and left[3].Part1 == b and left[1].Time < left[2].Time)
+        assert(right and #right == 1 and right[1].Part1 == a, "lost reciprocal patch")
+        assert(right[1].Normal == -left[3].Normal)
+        assert(right[1].RelativeVelocity == -left[3].RelativeVelocity)
+    "#).exec().unwrap();
+}
+
 pub(super) fn bind(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -28,11 +75,13 @@ pub(super) fn bind(
     if ctx.borrow().nodes.server_owned(part) == Some(false)
         && read_bool(ctx, part, "Anchored") == Some(false)
         && !world::is_a(ctx, part, "Terrain")
+        && ctx.borrow().services.get("Workspace")
+            .is_some_and(|ws| in_world_root(&ctx.borrow(), part, ws))
     {
         let state = ensure_state(lua);
         let mut state = state.borrow_mut();
         state.ensure_world(ctx);
-        if !state.sleeping.contains_key(part) {
+        if !state.sleeping_part(part) {
             state.active_roots.insert(part.to_owned());
             state.paused_activity = false;
         }
@@ -41,12 +90,12 @@ pub(super) fn bind(
 }
 
 fn in_workspace(ctx: &world::WorldRef, part: &str) -> bool {
-    joint_graph::world_root(ctx, part).is_some_and(|id| world::is_a(ctx, &id, "Workspace"))
+    ctx.borrow().services.get("Workspace").is_some_and(|ws| world::is_inside(ctx, part, ws))
 }
 
 struct Patch {
-    part: String,
-    other: String,
+    part: Arc<str>,
+    other: Arc<str>,
     time: f64,
     point: [f64; 3],
     normal: [f64; 3],
@@ -54,10 +103,21 @@ struct Patch {
     area: f64,
 }
 
+impl Patch {
+    fn hash(&self, hashes: &foldhash::fast::RandomState) -> u64 {
+        use std::hash::BuildHasher;
+        // Equality treats both signs of zero alike, including flipped normals.
+        let bits = |v: f64| if v == 0. { 0 } else { v.to_bits() };
+        hashes.hash_one((&self.part, &self.other, bits(self.time), self.point.map(bits), self.normal.map(bits)))
+    }
+}
+
 pub(super) struct Frame {
     ctx: world::WorldRef,
     watched: HashSet<String>,
     patches: Vec<Patch>,
+    index: hashbrown::HashTable<usize>,
+    hashes: foldhash::fast::RandomState,
     pub(super) time: f64,
     pub(super) substep: f64,
 }
@@ -172,14 +232,22 @@ impl Face {
 
 impl Frame {
     pub(super) fn new(lua: &Lua, ctx: &world::WorldRef, root: &str) -> Option<Box<Self>> {
-        let watched = signals::observed_ids(lua, ctx, &[SIGNAL]).remove(SIGNAL)?;
-        if !world::is_a(ctx, root, "Workspace") {
+        let mut watched = signals::observed_ids(lua, ctx, &[SIGNAL]).remove(SIGNAL)?;
+        if !world::is_a(ctx, root, "Workspace") && !in_workspace(ctx, root) {
+            return None;
+        }
+        // Subscriptions follow Workspace ancestry, but contact sets and
+        // timestamps belong only to the nearest simulated WorldRoot.
+        watched.retain(|id| in_world_root(&ctx.borrow(), id, root));
+        if watched.is_empty() {
             return None;
         }
         Some(Box::new(Self {
             ctx: ctx.clone(),
             watched,
             patches: Vec::new(),
+            index: hashbrown::HashTable::new(),
+            hashes: Default::default(),
             time: 0.,
             substep: 0.,
         }))
@@ -188,63 +256,101 @@ impl Frame {
         self.patches.len()
     }
     pub(super) fn rollback(&mut self, mark: usize) {
+        if !self.index.is_empty() {
+            for i in mark..self.patches.len() {
+                let hash = self.patches[i].hash(&self.hashes);
+                if let Ok(entry) = self.index.find_entry(hash, |&slot| slot == i) {
+                    entry.remove();
+                }
+            }
+        }
         self.patches.truncate(mark);
     }
-    fn push(&mut self, a: &str, b: &str, face: Face, relative: [f64; 3]) {
-        if self.patches.len() >= MAX_PATCHES {
+    pub(super) fn pair(&mut self, a: &str, b: &str, ma: Motion, mb: Motion, face: Face) {
+        if self.patches.len() >= MAX_PATCHES || (!self.watched.contains(a) && !self.watched.contains(b)) {
             return;
         }
-        self.patches.push(Patch {
-            part: a.to_owned(),
-            other: b.to_owned(),
+        // Reserve one slot per physical patch, independent of subscriber count.
+        let w = self.ctx.borrow();
+        let (Some(part), Some(other)) = (w.nodes.shared_id(a), w.nodes.shared_id(b)) else { return };
+        let mut patch = Patch {
+            part,
+            other,
             time: self.time,
             point: face.point,
             normal: face.normal,
-            relative,
+            relative: sub3(mb.at(face.point), ma.at(face.point)),
             area: face.area,
-        });
-    }
-    pub(super) fn pair(&mut self, a: &str, b: &str, ma: Motion, mb: Motion, face: Face) {
-        if !self.watched.contains(a) && !self.watched.contains(b) {
-            return;
+        };
+        // Use a consistent orientation even if the support probe and the
+        // sweep discover the same contact from opposite sides.
+        if a > b {
+            std::mem::swap(&mut patch.part, &mut patch.other);
+            patch.normal = scale3(patch.normal, -1.);
+            patch.relative = scale3(patch.relative, -1.);
         }
-        let relative = sub3(mb.at(face.point), ma.at(face.point));
-        if self.watched.contains(a) {
-            self.push(a, b, face, relative);
+        let same = |p: &Patch| p.time == patch.time && p.point == patch.point
+            && p.normal == patch.normal && p.part == patch.part && p.other == patch.other;
+        // Small frames need no extra allocation. Larger ones index only
+        // slots, never a second copy of the contact geometry.
+        let patches = &self.patches;
+        if patches.len() < 8 && self.index.is_empty() {
+            if patches.iter().any(same) { return; }
+        } else {
+            let hash_at = |&i: &usize| patches[i].hash(&self.hashes);
+            if self.index.is_empty() {
+                for i in 0..patches.len() {
+                    self.index.insert_unique(hash_at(&i), i, hash_at);
+                }
+            }
+            let hash = patch.hash(&self.hashes);
+            if self.index.find(hash, |&i| same(&patches[i])).is_some() { return; }
+            self.index.insert_unique(hash, patches.len(), hash_at);
         }
-        if self.watched.contains(b) {
-            self.push(
-                b,
-                a,
-                Face {
-                    normal: scale3(face.normal, -1.),
-                    ..face
-                },
-                scale3(relative, -1.),
-            );
-        }
+        self.patches.push(patch);
     }
     // Controller sweeps discover the hit after integration. Move the patch
     // and both velocity origins back to the same instant before reporting.
     pub(super) fn swept_pair(
         &mut self, a: &SimulatedAssembly, b: &SimulatedAssembly, aid: &str, bid: &str,
-        fraction: f64, mut face: Face, surface_velocity: Option<[f64; 3]>,
+        fraction: f64, mut face: Face, surface_velocity: Option<[f64; 3]>, shared_fall: bool,
     ) {
         if !self.watched.contains(aid) && !self.watched.contains(bid) { return; }
         let end = self.time;
         let remaining = 1. - fraction;
-        let da = scale3(sub3(a.step_start, a.pos), remaining);
-        let db = scale3(sub3(b.step_start, b.pos), remaining);
-        face.point = add3(face.point, da);
+        let rewind = |body: &SimulatedAssembly| {
+            let mut offset = scale3(sub3(body.step_start, body.pos), remaining);
+            let mut motion = Motion::of(body);
+            if let Some(walk) = body.walk.as_ref().filter(|w| w.arc_bend != 0. && self.substep > 0.) {
+                offset[1] -= walk.arc_bend * fraction * remaining;
+                motion.linear[1] -= 2. * walk.arc_bend * remaining / self.substep;
+            }
+            motion.translated(offset)
+        };
+        let mut ma = rewind(a);
+        let mut mb = rewind(b);
+        if shared_fall && self.substep > 0. {
+            let (walker, other) = if a.walk.is_some() { (a, &mut mb) } else { (b, &mut ma) };
+            let bend = walker.walk.as_ref().map_or(0., |walk| walk.arc_bend);
+            face.point[1] -= bend * fraction * remaining;
+            let rigid = if a.walk.is_some() { b } else { a };
+            let travel = rigid.pos[1] - rigid.step_start[1];
+            other.center[1] += ((rigid.lin_vel[1] * self.substep - bend) - travel) * fraction;
+            other.center[1] -= bend * fraction * remaining;
+            other.linear[1] -= 2. * bend * remaining / self.substep;
+        }
+        // Face points are expressed relative to A's straight sweep, even
+        // when its actual center follows an arc.
+        face.point = add3(face.point, scale3(sub3(a.step_start, a.pos), remaining));
         self.time = end - self.substep * remaining;
         // A spinning weld's root traces an arc around the mass center.
         // Rewinding its endpoint translation cannot recover the velocity
         // at the struck member. Use the solver's sample when available.
         let other = match surface_velocity {
             Some(linear) => Motion { center: face.point, linear, angular: [0.; 3] },
-            None => Motion::of(b).translated(db),
+            None => mb,
         };
-        self.pair(aid, bid, Motion::of(a).translated(da), other, face);
+        self.pair(aid, bid, ma, other, face);
         self.time = end;
     }
     pub(super) fn fixed(&mut self, a: &str, ma: Motion, b: &StaticCollider, face: Face) {
@@ -256,22 +362,18 @@ impl Frame {
     }
     pub(super) fn flush(mut self, lua: &Lua) -> mlua::Result<()> {
         // Independent flights may visit the same support in body order.
-        // Keep simultaneous rows stable, then deduplicate only at that instant.
+        // Keep simultaneous rows stable. No more rollbacks after this point.
+        drop(self.index);
         self.patches.sort_by(|a, b| a.time.total_cmp(&b.time));
-        let mut by_part = BTreeMap::<String, Vec<Patch>>::new();
-        for mut p in self.patches {
-            let key = std::mem::take(&mut p.part);
-            let group = by_part.entry(key).or_default();
-            // A walking foot may see the same face in both probe and support.
-            if group
-                .iter()
-                .rev()
-                .take_while(|r| r.time == p.time)
-                .any(|r| r.other == p.other && r.normal == p.normal && r.point == p.point)
-            {
-                continue;
+        let mut by_part = BTreeMap::<&str, Vec<(&Patch, &str, f64)>>::new();
+        for p in &self.patches {
+            for (part, other, sign) in [
+                (p.part.as_ref(), p.other.as_ref(), 1.),
+                (p.other.as_ref(), p.part.as_ref(), -1.),
+            ] {
+                if !self.watched.contains(part) { continue; }
+                by_part.entry(part).or_default().push((p, other, sign));
             }
-            group.push(p);
         }
         let vec = |v: [f64; 3]| Vector::new(v[0] as f32, v[1] as f32, v[2] as f32);
         for (id, items) in by_part {
@@ -283,17 +385,17 @@ impl Frame {
             let part = world::instance(lua, &self.ctx, &id)?;
             let batch = lua.create_table_with_capacity(items.len(), 0)?;
             let mut i = 0;
-            for p in items {
-                if !self.ctx.borrow().nodes.is_live(&p.other) {
+            for (p, other, sign) in items {
+                if !self.ctx.borrow().nodes.is_live(other) {
                     continue;
                 }
                 let row = lua.create_table_with_capacity(0, 7)?;
                 row.raw_set("Time", p.time)?;
                 row.raw_set("Part0", part.clone())?;
-                row.raw_set("Part1", world::instance(lua, &self.ctx, &p.other)?)?;
+                row.raw_set("Part1", world::instance(lua, &self.ctx, other)?)?;
                 row.raw_set("Point", vec(p.point))?;
-                row.raw_set("Normal", vec(p.normal))?;
-                row.raw_set("RelativeVelocity", vec(p.relative))?;
+                row.raw_set("Normal", vec(scale3(p.normal, sign)))?;
+                row.raw_set("RelativeVelocity", vec(scale3(p.relative, sign)))?;
                 row.raw_set("Area", p.area)?;
                 i += 1;
                 batch.raw_set(i, row)?;

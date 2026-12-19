@@ -27,21 +27,15 @@ pub(super) fn checked_triangle(vertices: &[V3], face: &Json, scale: V3) -> mlua:
             .ok_or_else(|| err("collision triangle index out of range"))? as usize;
     }
     let [a, b, c] = indices.map(|i| [0, 1, 2].map(|j| vertices[i][j] * scale[j]));
-    if length3(cross(sub3(b, a), sub3(c, a))) <= 1e-12 {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let area = length3(cross(ab, ac));
+    // Uniform resizing changes area quadratically but not the angle
+    // between edges. Reject collapsed edges and collinear vertices.
+    if !area.is_finite() || area <= 16. * f64::EPSILON * length3(ab) * length3(ac) {
         return Err(err("decoded mesh has a degenerate triangle"));
     }
     Ok(indices)
-}
-
-fn contact_material(world: &world::World, id: &str) -> mlua::Result<Json> {
-    let material = world::local_fields(world, id)
-        .and_then(|fields| fields.get("Material")).cloned()
-        .or_else(|| world::get_property_from_world(world, id, "CollisionGeometry")
-            .ok()?.get("material").cloned())
-        .or_else(|| world::get_property_from_world(world, id, "Material").ok())
-        .ok_or_else(|| err("hit material is unavailable"))?;
-    material_value(&material)?;
-    Ok(material)
 }
 
 fn charge(work: &mut usize, n: usize) -> mlua::Result<()> {
@@ -104,6 +98,58 @@ struct Bounds {
     high: V3,
 }
 impl Bounds {
+    // A zero-distance simplex has no reliable normal. An interval boundary
+    // can still certify a supporting plane. Ignore that pair only when the
+    // motion bound rules out approach for the entire remaining sweep.
+    fn stays_separated(self, other: Self, travel: Option<&dyn Fn(f64,V3)->f64>,
+        moving: Piece<'_>, fixed: Piece<'_>, rotation: [f64;9]) -> bool {
+        let Some(budget) = travel else { return false };
+        for i in 0..3 {
+            let mut axis = [0.;3];
+            axis[i] = if self.low[i] >= other.high[i] && self.high[i] > other.low[i] {
+                1.
+            } else if self.high[i] <= other.low[i] && self.low[i] < other.high[i] {
+                -1.
+            } else {
+                continue;
+            };
+            if budget(0.,axis) == f64::INFINITY { return true; }
+        }
+        // On ramps the world intervals overlap. Try the posed body's
+        // axes (also available for faceless hulls) and triangle/shape
+        // normals, verifying each against the actual pair of supports.
+        let (a,na) = piece_normals(moving);
+        let (b,nb) = piece_normals(fixed);
+        let pose_axes = (0..3).filter(|_| matches!(moving, Piece::Hull(_)))
+            .map(|i| [rotation[i],rotation[i+3],rotation[i+6]]);
+        for n in a[..na].iter().chain(&b[..nb]).copied().chain(pose_axes) {
+            for axis in [n,scale3(n,-1.)] {
+                if budget(0.,axis) != f64::INFINITY { continue; }
+                let low = moving.support(scale3(axis,-1.));
+                let delta = sub3(low,fixed.support(axis));
+                // Separately authored mesh poses round to float coordinates.
+                // Allow a bounded projected rounding error at a sliding seam,
+                // never for a pair moving into the support.
+                let tolerance = if matches!((moving,fixed),(Piece::Triangle(_),Piece::Triangle(_))) {
+                    let magnitude = dot3(axis.map(f64::abs),low.map(f64::abs));
+                    // In a relative frame the origin may be near zero even
+                    // though both world poses were rounded before subtraction.
+                    (magnitude*f32::EPSILON as f64).clamp(STALL_CONTACT_EPS,2e-5)
+                } else if matches!((moving,fixed),(Piece::Primitive(_),Piece::Triangle(_))) {
+                    STALL_CONTACT_EPS
+                } else { 1e-12 };
+                if dot3(axis,delta) < -tolerance { continue; }
+                // Coplanar sheets support either sign. Only skip them when
+                // neither side can close, as with a box sliding on a floor.
+                let opposite = sub3(moving.support(axis),fixed.support(scale3(axis,-1.)));
+                if dot3(axis,opposite) > tolerance || budget(0.,scale3(axis,-1.)) == f64::INFINITY {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn from_support(support: impl Fn(V3) -> V3) -> Self {
         let mut result = Self {
             low: [0.; 3],
@@ -377,8 +423,8 @@ impl Body {
                 .filter(|v| !v.is_empty() && v.len() <= 65_536)
                 .ok_or_else(|| err("decoded collision mesh vertex count is invalid"))?;
             charge(work, raw.len())?;
-            let points = mesh_local_points(
-                ctx, id, raw, data["local_scaled"] == true, &frame, original_size,
+            let (points, scale) = mesh_source_points(
+                ctx, id, raw, data["local_scaled"] == true, &frame, original_size, actual_size,
             )?;
             let mut body = Self::mesh(points, &data, actual_frame.position, work)?;
             let Geometry::Mesh(mesh) = &mut body.geometry else {
@@ -387,7 +433,7 @@ impl Body {
             for p in &mut mesh.vertices {
                 let mut local = *p;
                 for i in 0..3 {
-                    local[i] *= actual_size[i] / original_size[i];
+                    local[i] *= scale[i];
                 }
                 *p = add3(
                     actual_frame.position,
@@ -486,6 +532,15 @@ impl Body {
             other => other,
         }
     }
+    fn terrain_mesh(ctx: &WorldRef, id: &str, data: &Json, work: &mut usize) -> mlua::Result<Self> {
+        let raw = data.get("vertices").and_then(Json::as_array)
+            .filter(|v| !v.is_empty() && v.len() <= 65_536)
+            .ok_or_else(|| err("Terrain vertex count is invalid"))?;
+        charge(work, raw.len())?;
+        let vertices = mesh_world_points(ctx, id, raw, data["local_scaled"] == true)?;
+        Self::mesh(vertices, data, [0.; 3], work)
+    }
+
     fn mesh(vertices: Vec<V3>, data: &Json, center: V3, work: &mut usize) -> mlua::Result<Self> {
         let raw = data
             .get("triangles")
@@ -509,7 +564,7 @@ impl Body {
             }
             faces.push(indices);
         }
-        let closed = edges.values().all(|n| *n == 2);
+        let closed = closed_edges(&edges);
         // Unreferenced vertices do not occupy space or establish containment.
         let mut remap = vec![0; vertices.len()];
         let mut next_index = 0;
@@ -586,9 +641,9 @@ impl Body {
                 let axes = [[1., 0.371, 0.529], [0.193, 1., 0.617], [0.419, 0.283, 1.]];
                 for (i, axis) in axes.into_iter().enumerate() {
                     hits.clear();
-                    let candidates = index.ray_faces(self.bounds, p, axis, m.faces.len());
-                    charge(work, candidates.len())?;
+                    let candidates = index.ray_faces(self.bounds, p, axis, m.faces.len(), work)?;
                     for id in candidates {
+                        charge(work, 1)?;
                         let face = &m.faces[id];
                         if let Some((t, _)) = ray_triangle(
                             p,
@@ -702,92 +757,214 @@ fn mesh_inside_target(mesh: &Mesh, target: &Body, work: &mut usize, index: &Piec
 
 // Query-local interval index. Prefix maxima keep long pieces that start
 // before the query but extend into it. Small pairs use the original scan.
+// Keep two conservative secondary-axis endpoints in the same eight bytes
+// previously occupied by a usize face id.
+#[derive(Clone, Copy)]
+struct FaceSpan {
+    id: u32,
+    low: u16,
+    high: u16,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SpanScale {
+    axis: usize,
+    origin: f64,
+    scale: f64,
+}
+
+impl SpanScale {
+    fn bin(self, value: f64) -> u16 {
+        ((value - self.origin) * self.scale) as u16
+    }
+}
+
 #[derive(Default)]
 struct PieceIndex {
     axis: usize,
-    spans: Vec<(f64, f64, usize)>,
+    secondary: SpanScale,
+    spans: Vec<(f64, f64, FaceSpan)>,
+    split: usize,
     hits: Vec<usize>,
 }
 
 impl PieceIndex {
     fn new(a: &Body, b: &Body, work: &mut usize) -> mlua::Result<Self> {
+        Self::for_queries(a.piece_count(), b, work)
+    }
+
+    fn for_queries(queries: usize, b: &Body, work: &mut usize) -> mlua::Result<Self> {
         let n = b.piece_count();
         let mut index = Self::default();
-        if n < 32 || a.piece_count() < 32 || a.piece_count().saturating_mul(n) <= 16384 {
+        if n < 32 || queries < 32 || queries.saturating_mul(n) <= 16384 {
             return Ok(index);
         }
-        let widths = sub3(b.bounds.high, b.bounds.low);
-        let axis = (0..3).max_by(|&i, &j| widths[i].total_cmp(&widths[j])).unwrap();
         let levels = n.ilog2() as usize + 1;
-        let cost = (a.piece_count() + n) * levels;
+        let sample = n.min(64);
+        let cost = (queries + n) * levels + sample;
         if cost > WORK_LIMIT.saturating_sub(*work) {
             return Ok(index);
         }
         charge(work, cost)?;
+        // A strip can span the longest axis on every face. Prefer an axis
+        // with many distinct face positions and narrow projected spans.
+        // Counting occupied bins also discounts stacks of coplanar faces.
+        let widths = sub3(b.bounds.high, b.bounds.low);
+        let mut bins = [0u64; 3];
+        let mut coverage = [0.; 3];
+        for row in 0..sample {
+            // Vary the offset within each stratum to avoid sampling just
+            // the first column of a row-major grid.
+            let start = row * n / sample;
+            let len = (row + 1) * n / sample - start;
+            let bounds = b.piece(start + (row * 37) % len).bounds();
+            for i in 0..3 {
+                if widths[i] <= CONTACT_EPS { continue; }
+                let mid = (bounds.low[i] + bounds.high[i]) * 0.5;
+                let bin = ((mid - b.bounds.low[i]) * 64. / widths[i]) as usize;
+                bins[i] |= 1u64 << bin.min(63);
+                coverage[i] += (bounds.high[i] - bounds.low[i]) / widths[i];
+            }
+        }
+        let score = |i: usize| bins[i].count_ones() as f64 * (sample as f64 - coverage[i]).max(0.);
+        let axis = (0..3).max_by(|&i, &j| {
+            score(i).total_cmp(&score(j)).then_with(|| widths[i].total_cmp(&widths[j]))
+        }).unwrap();
         index.axis = axis;
+        let other = (0..3).filter(|&i| i != axis)
+            .max_by(|&i, &j| score(i).total_cmp(&score(j))).unwrap();
+        let secondary = SpanScale {
+            axis: other,
+            origin: b.bounds.low[other],
+            scale: u16::MAX as f64 / widths[other].max(CONTACT_EPS),
+        };
+        index.secondary = secondary;
         index.spans = (0..n).map(|i| {
             let bounds = b.piece(i).bounds();
-            (bounds.low[axis], bounds.high[axis], i)
+            (bounds.low[axis], bounds.high[axis], FaceSpan {
+                id: i as u32,
+                low: secondary.bin(bounds.low[other]),
+                high: secondary.bin(bounds.high[other]),
+            })
         }).collect();
-        index.spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let mut high = f64::NEG_INFINITY;
-        for span in &mut index.spans {
-            high = high.max(span.1);
-            span.1 = high;
+        // A single floor spanning the mesh would raise every subsequent
+        // prefix maximum. Partition in place before sorting the two runs.
+        let cutoff = widths[axis] / (n as f64).sqrt();
+        for i in 0..n {
+            let (lo, hi, _) = index.spans[i];
+            if hi - lo <= cutoff {
+                index.spans.swap(i, index.split);
+                index.split += 1;
+            }
+        }
+        let (short, long) = index.spans.split_at_mut(index.split);
+        for run in [short, long] {
+            run.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut high = f64::NEG_INFINITY;
+            for span in run {
+                high = high.max(span.1);
+                span.1 = high;
+            }
         }
         Ok(index)
     }
 
-    // Parity rays sort their hits by distance, so face order is irrelevant.
-    // Clip the positive ray to the mesh box before looking up its axis span.
-    fn ray_faces(&self, bounds: Bounds, p: V3, d: V3, count: usize)
-        -> impl ExactSizeIterator<Item = usize> + '_
+    #[allow(clippy::too_many_arguments)]
+    fn candidates<'a>(spans: &'a [(f64, f64, FaceSpan)], split: usize, axis: usize,
+        secondary: SpanScale, bounds: Bounds, margin: f64, count: usize, work: &mut usize)
+        -> mlua::Result<impl Iterator<Item = usize> + 'a + use<'a>>
     {
-        let range = if self.spans.is_empty() {
-            0..count
-        } else {
-            debug_assert!(d.iter().all(|v| *v > 0.));
-            let exit = (0..3).map(|i| (bounds.high[i] + CONTACT_EPS - p[i]) / d[i])
-                .fold(f64::INFINITY, f64::min).max(0.);
-            let low = p[self.axis];
-            let high = low + d[self.axis] * exit;
-            let start = self.spans.partition_point(|s| s.1 + CONTACT_EPS < low);
-            let end = self.spans.partition_point(|s| s.0 <= high + CONTACT_EPS);
-            start..end
+        let low = bounds.low[axis];
+        let high = bounds.high[axis];
+        let range = |run: &[(f64, f64, FaceSpan)]| {
+            let start = run.partition_point(|s| s.1 + margin < low);
+            let end = run.partition_point(|s| s.0 <= high + margin);
+            (start, end.saturating_sub(start))
         };
-        range.map(|i| self.spans.get(i).map_or(i, |s| s.2))
+        let (short, long) = spans.split_at(split);
+        let (a, na) = range(short);
+        let (b, nb) = range(long);
+        let len = if spans.is_empty() { count } else { na + nb };
+        // Bound the packed comparisons even if every face misses. The
+        // unindexed path does no filtering and callers charge each hit.
+        if !spans.is_empty() {
+            charge(work, len.div_ceil(16))?;
+        }
+        let lo = secondary.bin(bounds.low[secondary.axis] - margin).saturating_sub(1);
+        let hi = secondary.bin(bounds.high[secondary.axis] + margin).saturating_add(1);
+        Ok((0..len).filter_map(move |i| {
+            if spans.is_empty() { return Some(i); }
+            let face = if i < na { short[a + i].2 } else { long[b + i - na].2 };
+            (face.high >= lo && face.low <= hi).then_some(face.id as usize)
+        }))
     }
 
-    fn query(&mut self, bounds: Bounds, margin: f64, count: usize) -> impl Iterator<Item = usize> + '_ {
+    // Parity rays sort their hits by distance, so face order is irrelevant.
+    // Clip the positive ray to the mesh box before looking up its axis span.
+    fn ray_faces<'a>(&'a self, bounds: Bounds, p: V3, d: V3, count: usize, work: &mut usize)
+        -> mlua::Result<impl Iterator<Item = usize> + 'a + use<'a>>
+    {
+        debug_assert!(d.iter().all(|v| *v > 0.));
+        let exit = (0..3).map(|i| (bounds.high[i] + CONTACT_EPS - p[i]) / d[i])
+            .fold(f64::INFINITY, f64::min).max(0.);
+        let bounds = Bounds { low: p, high: add3(p, scale3(d, exit)) };
+        Self::candidates(&self.spans, self.split, self.axis, self.secondary, bounds, CONTACT_EPS, count, work)
+    }
+
+    fn query<'a>(&'a mut self, bounds: Bounds, margin: f64, count: usize, work: &mut usize)
+        -> mlua::Result<impl Iterator<Item = usize> + 'a + use<'a>> {
         self.hits.clear();
         let mut len = count;
         if !self.spans.is_empty() {
             let axis = self.axis;
-            let start = self.spans.partition_point(|s| s.1 + margin < bounds.low[axis]);
-            let end = self.spans.partition_point(|s| s.0 <= bounds.high[axis] + margin);
-            let size = end.saturating_sub(start);
-            if size == 0 {
-                len = 0;
-            } else if size <= count / 2 && size <= 4096 {
+            let candidates = Self::candidates(
+                &self.spans, self.split, axis, self.secondary, bounds, margin, count, work,
+            )?;
+            let cap = (count / 2).min(4096);
+            self.hits.extend(candidates.take(cap + 1));
+            if self.hits.len() <= cap {
                 // Preserve original face order for equal-distance hits.
-                self.hits.extend(self.spans[start..end].iter().map(|s| s.2));
                 self.hits.sort_unstable();
-                len = size;
+                len = self.hits.len();
+            } else {
+                self.hits.clear();
             }
         }
-        (0..len).map(|i| self.hits.get(i).copied().unwrap_or(i))
+        Ok((0..len).map(|i| self.hits.get(i).copied().unwrap_or(i)))
     }
 }
 
+pub(super) fn terrain_mesh_overlap(
+    ctx: &WorldRef, id: &str, data: &Json, frame: CFrameValue, half: V3, shape: i64,
+) -> mlua::Result<bool> {
+    if skip_terrain_mesh(data, true) { return Ok(false); }
+    let mut work = 0;
+    let terrain = Body::terrain_mesh(ctx, id, data, &mut work)?;
+    let query = Body::primitive(frame, half, shape);
+    overlap(&query, &terrain, 0., &mut work)
+}
+
 fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result<bool> {
+    overlap_indexed(a, b, tolerance, work, None)
+}
+
+fn overlap_indexed(a: &Body, b: &Body, tolerance: f64, work: &mut usize,
+    cached: Option<&PieceIndex>) -> mlua::Result<bool> {
     if !a.bounds.overlaps(b.bounds, tolerance + CONTACT_EPS) {
         return Ok(false);
     }
-    let mut index = PieceIndex::new(a, b, work)?;
+    let built;
+    let index = if let Some(index) = cached { index } else {
+        built = PieceIndex::new(a, b, work)?;
+        &built
+    };
     for i in 0..a.piece_count() {
         let ap = a.piece(i);
         let ab = ap.bounds();
-        for j in index.query(ab, tolerance + CONTACT_EPS, b.piece_count()) {
+        // Boolean contacts need no distance tie-break, so stream candidates
+        // directly from the immutable index without a sorted scratch vector.
+        for j in PieceIndex::candidates(&index.spans, index.split, index.axis, index.secondary,
+            ab, tolerance + CONTACT_EPS, b.piece_count(), work)? {
             charge(work, 1)?;
             let bp = b.piece(j);
             if !ab.overlaps(bp.bounds(), tolerance + CONTACT_EPS) {
@@ -804,9 +981,11 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
         if !matches!(&target.geometry, Geometry::Mesh(m) if m.closed) {
             continue;
         }
-        if reverse {
-            index = PieceIndex::new(source, target, work)?;
-        }
+        let reversed;
+        let index = if reverse {
+            reversed = PieceIndex::new(source, target, work)?;
+            &reversed
+        } else { index };
         match &source.geometry {
             Geometry::Primitive(_) => {
                 if target.contains(source.center, work)? {
@@ -814,14 +993,14 @@ fn overlap(a: &Body, b: &Body, tolerance: f64, work: &mut usize) -> mlua::Result
                 }
             }
             Geometry::Mesh(m) => {
-                if mesh_inside_target(m, target, work, &index)? {
+                if mesh_inside_target(m, target, work, index)? {
                     return Ok(true);
                 }
             }
             Geometry::Hulls(hulls) => {
                 for p in hulls.iter().filter_map(|h| h.first()) {
                     charge(work, 1)?;
-                    if target.contains_indexed(*p, work, &index)? {
+                    if target.contains_indexed(*p, work, index)? {
                         return Ok(true);
                     }
                 }
@@ -944,6 +1123,194 @@ fn sweep_pair(
     Err(err("shape sweep did not converge"))
 }
 
+// Split a convex volume along an edit boundary. Keep face loops while
+// cutting so newly exposed caps can themselves be split by later cells.
+type WaterSolid = Vec<Vec<V3>>;
+
+fn split_water(solid: WaterSolid, axis: usize, level: f64, work: &mut usize)
+    -> mlua::Result<[WaterSolid;2]> {
+    let mut normal=[0.;3];
+    normal[axis]=1.;
+    split_water_plane(solid,normal,level,axis,work)
+}
+
+fn split_water_plane(solid: WaterSolid, normal: V3, level: f64, axis: usize, work: &mut usize)
+    -> mlua::Result<[WaterSolid;2]> {
+    let mut sides = [Vec::new(),Vec::new()];
+    let mut rim = Vec::new();
+    for face in solid {
+        charge(work,face.len())?;
+        let mut parts = [Vec::new(),Vec::new()];
+        let mut prev = *face.last().unwrap();
+        for point in face {
+            let a = dot3(prev,normal)-level;
+            let b = dot3(point,normal)-level;
+            if (a<0. && b>0.) || (a>0. && b<0.) {
+                let mut p = add3(prev,scale3(sub3(point,prev),a/(a-b)));
+                p[axis]+=(level-dot3(p,normal))/normal[axis];
+                rim.push(p);
+                for part in &mut parts { part.push(p); }
+            }
+            if b==0. { rim.push(point); }
+            if b<=0. { parts[0].push(point); }
+            if b>=0. { parts[1].push(point); }
+            prev=point;
+        }
+        for (side,part) in sides.iter_mut().zip(parts) {
+            if part.len()>=3 { side.push(part); }
+        }
+    }
+    if rim.len()>=3 {
+        let center=scale3(rim.iter().copied().fold([0.;3],add3),1./rim.len() as f64);
+        let (u,v)=((axis+1)%3,(axis+2)%3);
+        let angle=|p: &V3| (p[v]-center[v]).atan2(p[u]-center[u]);
+        rim.sort_unstable_by(|a,b| angle(a).total_cmp(&angle(b)));
+        rim.dedup();
+        if rim.len()>=3 {
+            sides[0].push(rim.clone());
+            sides[1].push(rim);
+        }
+    }
+    Ok(sides)
+}
+
+// Within the sweep envelope a closed mesh has constant membership between
+// its face planes. Split there, then classify one interior point per piece.
+// Unlike a single hull this preserves reentrant shores and enclosed air.
+fn local_water_solids(target: &Body, mesh: &Mesh, query: Bounds, work: &mut usize)
+    -> mlua::Result<Vec<WaterSolid>> {
+    let low: V3=std::array::from_fn(|i| target.bounds.low[i].max(query.low[i]-0.001));
+    let high: V3=std::array::from_fn(|i| target.bounds.high[i].min(query.high[i]+0.001));
+    if (0..3).any(|i| low[i]>=high[i]) { return Ok(Vec::new()); }
+    let bounds=Bounds { low, high };
+    let corner=|mask: usize| std::array::from_fn(|i| if mask & (1<<i)==0 { low[i] } else { high[i] });
+    let solid=[[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]]
+        .map(|face| face.map(corner).to_vec()).to_vec();
+    let mut pieces=vec![solid];
+    charge(work,mesh.faces.len())?;
+    for face in mesh.faces.iter() {
+        let tri=face.map(|i| mesh.vertices[i]);
+        let face_bounds=vertex_bounds(&tri);
+        if !bounds.overlaps(face_bounds,CONTACT_EPS) { continue; }
+        let [p,q,r]=tri;
+        let a=sub3(q,p);
+        let b=sub3(r,p);
+        let n=cross(a,b);
+        let length=length3(n);
+        if length==0. { continue; }
+        let normal=scale3(n,1./length);
+        let axis=(0..3).max_by(|&i,&j| normal[i].abs().total_cmp(&normal[j].abs())).unwrap();
+        let level=dot3(normal,p);
+        let count=pieces.len();
+        for i in 0..count {
+            let piece=&mut pieces[i];
+            charge(work,piece.iter().map(Vec::len).sum())?;
+            if !vertex_bounds(piece.iter().flatten()).overlaps(face_bounds,CONTACT_EPS) { continue; }
+            let mut above=false;
+            let mut below=false;
+            for &v in piece.iter().flatten() {
+                let d=dot3(normal,v)-level;
+                above |= d>CONTACT_EPS;
+                below |= d< -CONTACT_EPS;
+            }
+            if above && below {
+                let [left,right]=split_water_plane(std::mem::take(piece),normal,level,axis,work)?;
+                *piece=left;
+                pieces.push(right);
+            }
+        }
+    }
+    let index=PieceIndex::for_queries(pieces.len()*3,target,work)?;
+    let mut wet=Vec::new();
+    for piece in pieces {
+        let mut sum=[0.;3];
+        let mut count=0.;
+        for &v in piece.iter().flatten() {
+            sum=add3(sum,v);
+            count+=1.;
+        }
+        if count>0. && target.contains_indexed(scale3(sum,1./count),work,&index)? {
+            wet.push(piece);
+        }
+    }
+    Ok(wet)
+}
+
+fn water_solids(target: &Body,mesh: &Mesh,query: Bounds,work: &mut usize) -> mlua::Result<Vec<WaterSolid>> {
+    // Hull support is valid only if every triangle is a supporting plane.
+    // Never bridge a concavity or fill a disconnected pool.
+    if mesh.faces.len().saturating_mul(mesh.vertices.len()) > WORK_LIMIT/2 {
+        return local_water_solids(target,mesh,query,work);
+    }
+    let mut solid = Vec::new();
+    for face in mesh.faces.iter() {
+        charge(work,mesh.vertices.len())?;
+        let [p,q,r]=face.map(|i| mesh.vertices[i]);
+        let a=sub3(q,p);
+        let b=sub3(r,p);
+        let n=cross(a,b);
+        let eps=length3(n)*CONTACT_EPS;
+        let (mut above,mut below)=(false,false);
+        for &v in &mesh.vertices {
+            let d=dot3(n,sub3(v,p));
+            above |= d>eps;
+            below |= d< -eps;
+            if above && below { return local_water_solids(target,mesh,query,work); }
+        }
+        solid.push(vec![p,q,r]);
+    }
+    Ok(vec![solid])
+}
+
+fn subtract_water_cells(target: &mut Body,cells: &[[i32;3]],query: Bounds,work: &mut usize) -> mlua::Result<bool> {
+    if cells.is_empty() { return Ok(true); }
+    let Geometry::Mesh(mesh) = &target.geometry else { return Ok(true) };
+    let mut pieces=water_solids(target,mesh,query,work)?;
+    for &cell in cells {
+        let lo=cell.map(|c| f64::from(c)*terrain_voxels::CELL_SIZE);
+        let hi=lo.map(|x| x+terrain_voxels::CELL_SIZE);
+        let mut next=Vec::new();
+        'piece: for mut piece in pieces {
+            charge(work,piece.iter().map(Vec::len).sum())?;
+            let bounds=vertex_bounds(piece.iter().flatten());
+            if (0..3).any(|i| bounds.high[i]<=lo[i] || bounds.low[i]>=hi[i]) {
+                next.push(piece);
+                continue;
+            }
+            // Keep the exterior at each plane; only the remaining interior
+            // can be removed by this cell.
+            for axis in 0..3 {
+                charge(work,piece.iter().map(Vec::len).sum())?;
+                let bounds=vertex_bounds(piece.iter().flatten());
+                if bounds.high[axis]<=lo[axis] || bounds.low[axis]>=hi[axis] {
+                    next.push(piece);
+                    continue 'piece;
+                }
+                if bounds.low[axis]<lo[axis] {
+                    let [outside,inside]=split_water(piece,axis,lo[axis],work)?;
+                    next.push(outside);
+                    piece=inside;
+                }
+                if bounds.high[axis]>hi[axis] {
+                    let [inside,outside]=split_water(piece,axis,hi[axis],work)?;
+                    next.push(outside);
+                    piece=inside;
+                }
+            }
+        }
+        pieces=next;
+    }
+    if pieces.is_empty() { return Ok(false); }
+    target.geometry=Geometry::Hulls(pieces.into_iter().map(|piece| {
+        let mut vertices: Vec<_>=piece.into_iter().flatten().collect();
+        vertices.sort_unstable_by(|a,b| a[0].total_cmp(&b[0])
+            .then_with(|| a[1].total_cmp(&b[1])).then_with(|| a[2].total_cmp(&b[2])));
+        vertices.dedup();
+        vertices
+    }).collect());
+    Ok(true)
+}
+
 fn sweep(
     a: &Body,
     b: &Body,
@@ -996,7 +1363,7 @@ fn sweep_pieces(
             motion.gradient,
             motion.margin,
         );
-        for j in index.query(swept, CONTACT_EPS, b.piece_count()) {
+        for j in index.query(swept, CONTACT_EPS, b.piece_count(), work)? {
             charge(work, 1)?;
             let bp = b.piece(j);
             if !swept.overlaps(bp.bounds(), CONTACT_EPS) {
@@ -1054,6 +1421,138 @@ fn geometry_indexed_containment_matches_full_rays_on_each_axis() {
 }
 
 #[test]
+fn geometry_piece_index_prunes_long_strips_along_each_axis() {
+    for axis in 0..3 {
+        let long = (axis + 1) % 3;
+        let hulls = (0..512).map(|i| {
+            let mut low = [0.; 3];
+            low[axis] = i as f64;
+            let mut high = add3(low, [1.; 3]);
+            high[long] = 4096.;
+            vec![low, high]
+        }).collect();
+        let body = FixedGeometry::from_hulls(hulls).0;
+        let mut index = PieceIndex::new(&body, &body, &mut 0).unwrap();
+        for i in [0, 255, 511] {
+            let bounds = body.piece(i).bounds();
+            let candidates: Vec<_> = index.query(bounds, CONTACT_EPS, body.piece_count(), &mut 0).unwrap().collect();
+            assert_eq!(candidates, (i.saturating_sub(1)..=(i+1).min(511)).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn geometry_secondary_rejections_still_consume_scan_budget() {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for x in 0..64 {
+        for y in 0..64 {
+            let base = vertices.len();
+            let (x, y) = (x as f64, y as f64);
+            vertices.extend([[x,y,0.], [x+0.5,y,0.], [x,y+0.5,0.]]);
+            faces.push([base, base+1, base+2]);
+        }
+    }
+    let body = Body::mesh(vertices, &serde_json::json!({"triangles":faces}), [0.;3], &mut 0).unwrap();
+    let index = PieceIndex::for_queries(128, &body, &mut 0).unwrap();
+    let Geometry::Mesh(mesh) = &body.geometry else { unreachable!() };
+    let mut origin = [12.25,12.25,-1.];
+    origin[index.secondary.axis] = 12.75;
+    let trace = |work: &mut usize| FixedGeometry::camera_faces(
+        mesh, body.bounds, &index, origin, [0.,0.,1.], 2., false, work,
+    );
+    let mut work = 0;
+    assert_eq!(trace(&mut work).unwrap(), None);
+    assert!(work > 0 && work < 64, "secondary scan cost {work}");
+    assert!(trace(&mut {WORK_LIMIT}).is_err());
+}
+
+#[test]
+fn terrain_faces_index_matches_scan_with_contact_margin() {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for i in 0..512 {
+        let n = vertices.len();
+        let x = (i % 32) as f64;
+        let z = (i / 32) as f64;
+        vertices.extend([[x,0.,z], [x+0.75,0.,z], [x,1.,z+0.75]]);
+        faces.push([n,n+1,n+2]);
+    }
+    let mut mesh = FixedGeometry::test_triangles(vertices, faces);
+    let query = |mesh: &FixedGeometry| {
+        let mut ids = Vec::new();
+        mesh.walk_faces([4.8,0.,5.8], [6.,1.,7.], 0.06, |[a,_,_]| {
+            ids.push((a[0] as usize, a[2] as usize));
+        });
+        ids.sort_unstable();
+        ids
+    };
+    let size = mesh.bytes();
+    mesh.index_triangles(size);
+    assert_eq!(mesh.bytes(), size);
+    let expected = query(&mesh);
+    assert_eq!(expected.len(), 9);
+    let probe = PosedPrimitive { position:[31.1,0.1,15.1], rotation:IDENTITY_ROT,
+        size:[0.3;3], shape:1 };
+    let mut scan_work = 0;
+    assert_eq!(mesh.within_motion(&probe, 0.001, &mut scan_work), Some(true));
+    mesh.index_triangles(size*2);
+    assert!(mesh.bytes() > size && mesh.bytes() <= size*2);
+    assert_eq!(query(&mesh), expected);
+    let mut indexed_work = 0;
+    assert_eq!(mesh.within_motion(&probe, 0.001, &mut indexed_work), Some(true));
+    assert!(indexed_work < scan_work / 2, "{indexed_work} vs {scan_work}");
+}
+
+#[test]
+fn geometry_piece_index_prunes_tile_rows_and_preserves_edge_contacts() {
+    for vertical in 0..3 {
+        let mut hulls = Vec::new();
+        for i in 0..4096 {
+            let mut p = [-10000.; 3];
+            p[(vertical+1)%3] += (i/64) as f64 * 2.;
+            p[(vertical+2)%3] += (i%64) as f64 * 2.;
+            hulls.push(vec![p, add3(p, [1.;3])]);
+        }
+        let body = FixedGeometry::from_hulls(hulls).0;
+        let n = body.piece_count();
+        let mut index = PieceIndex::new(&body, &body, &mut 0).unwrap();
+        for id in [0, 63, 1350, 4095] {
+            let bounds = body.piece(id).bounds();
+            let actual: Vec<_> = index.query(bounds, CONTACT_EPS, n, &mut 0).unwrap().collect();
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0], id);
+            let expected: Vec<_> = (0..n).filter(|&i| bounds.overlaps(body.piece(i).bounds(), 1.)).collect();
+            assert_eq!(index.query(bounds, 1., n, &mut 0).unwrap().collect::<Vec<_>>(), expected);
+            let mut d = [0.1; 3];
+            d[vertical] = 1.;
+            assert_eq!(index.ray_faces(body.bounds, bounds.low, d, n, &mut 0).unwrap().collect::<Vec<_>>(), [id]);
+        }
+    }
+}
+
+#[test]
+fn geometry_piece_index_isolates_spanning_floor_from_small_tiles() {
+    let mut hulls: Vec<_> = (0..2048).rev()
+        .map(|i| vec![[i as f64, 0., 0.], [i as f64 + 0.5, 1., 1.]])
+        .collect();
+    hulls.insert(87, vec![[-1., -1., 0.], [2048., 0., 1.]]);
+    let body = FixedGeometry::from_hulls(hulls).0;
+    let n = body.piece_count();
+    let mut index = PieceIndex::new(&body, &body, &mut 0).unwrap();
+    for x in [0., 1500., 2047.] {
+        let area = Bounds { low: [x, 0., 0.], high: [x+0.25, 1., 1.] };
+        let expected: Vec<_> = (0..n).filter(|&i| area.overlaps(body.piece(i).bounds(), 0.)).collect();
+        let actual: Vec<_> = index.query(area, 0., n, &mut 0).unwrap().collect();
+        assert_eq!(actual.len(), 2);
+        assert_eq!(actual, expected);
+        let mut ray: Vec<_> = index.ray_faces(body.bounds, area.low, [0.1,1.,1.], n, &mut 0).unwrap().collect();
+        ray.sort_unstable();
+        assert_eq!(ray, expected);
+    }
+}
+
+#[test]
 fn geometry_piece_index_keeps_long_spans_margin_and_original_order() {
     let mut hulls: Vec<_> = (0..160).rev()
         .map(|i| vec![[i as f64, 0., 0.], [i as f64 + 0.5, 1., 1.]])
@@ -1066,7 +1565,7 @@ fn geometry_piece_index_keeps_long_spans_margin_and_original_order() {
         let bounds = Bounds { low: [x, 0., 0.], high: [x + 1., 1., 1.] };
         let matches = |&i: &usize| bounds.overlaps(body.piece(i).bounds(), 0.5);
         let expected: Vec<_> = (0..body.piece_count()).filter(matches).collect();
-        let actual: Vec<_> = index.query(bounds, 0.5, body.piece_count()).filter(matches).collect();
+        let actual: Vec<_> = index.query(bounds, 0.5, body.piece_count(), &mut 0).unwrap().filter(matches).collect();
         assert_eq!(actual, expected);
     }
 }
@@ -1093,6 +1592,273 @@ fn geometry_overlap_checks_each_disconnected_surface_for_containment() {
 }
 
 #[test]
+fn indexed_nearby_hulls_keep_both_sides_and_clearance_margin() {
+    let stack = |offset: f64| FixedGeometry::from_hulls((0..256).map(|i| {
+        let x = 20.*i as f64 + if i == 127 { offset } else { offset*3. };
+        (0..8).map(|j| [
+            x + if j & 1 == 0 { -0.5 } else { 0.5 },
+            if j & 2 == 0 { -0.5 } else { 0.5 },
+            if j & 4 == 0 { -0.5 } else { 0.5 },
+        ]).collect()
+    }).collect());
+    let (a,b) = (stack(0.),stack(3.000001));
+    let mut work = 0;
+    let (left,right) = a.nearby_hulls(&b,2.000002,&mut work).unwrap();
+    let (left,right) = (left.unwrap(),right.unwrap());
+    assert_eq!((left.0.piece_count(),right.0.piece_count()),(1,1));
+    assert_eq!(left.0.bounds.low[0],2539.5);
+    assert!((right.0.bounds.low[0]-2542.500001).abs()<1e-8);
+    assert!(work < 256*256, "indexed search cost {work}");
+}
+
+#[test]
+fn remote_hulls_do_not_hide_a_crossed_edge_or_allow_a_blocked_exit() {
+    let bar = |i: usize| {
+        let (s,c) = (i as f64 * 0.07).sin_cos();
+        (0..8).map(|j| {
+            let x = if j & 1 == 0 { -4. } else { 4. };
+            let y = if j & 2 == 0 { -0.5 } else { 0.5 };
+            [x*c-y*s, x*s+y*c, 20.*i as f64 + if j & 4 == 0 { -0.5 } else { 0.5 }]
+        }).collect::<Vec<_>>()
+    };
+    let moving = FixedGeometry::from_hulls(vec![bar(0)]).at_pose(&PosedPrimitive {
+        position:[0.,-0.72,0.96], rotation:[0.,0.8,0.6,0.8,-0.36,0.48,0.6,0.48,-0.64],
+        shape:1, size:[8.,1.,1.],
+    });
+    let target = FixedGeometry::from_hulls((0..96).map(bar).rev().collect());
+    for (a,b,sign) in [(&moving,&target,1.),(&target,&moving,-1.)] {
+        let (_,n,depth) = a.hull_exit(b).expect("remote hulls exhausted the search");
+        assert!((depth-0.2).abs()<1e-6,"{depth}");
+        assert!(length3(sub3(n,scale3([0.,-0.6,0.8],sign))) < 1e-6);
+    }
+    // The second cube starts clear but blocks the shortest (+X) exit.
+    let cube = |x: f64, y: f64, r: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -r } else { r },
+        y + if i & 2 == 0 { -r } else { r },
+        if i & 4 == 0 { -r } else { r },
+    ]).collect::<Vec<_>>();
+    let part = FixedGeometry::from_hulls(vec![cube(0.85,0.3,0.4)]);
+    let mut pieces: Vec<_> = (1..96).map(bar).collect();
+    pieces.extend([cube(0.,0.,1.),cube(2.5,0.,1.)]);
+    let blocked = FixedGeometry::from_hulls(pieces);
+    let (_,n,depth) = part.hull_exit(&blocked).unwrap();
+    assert!(length3(sub3(n,[0.,1.,0.]))<1e-6 && (depth-1.1).abs()<1e-6);
+
+    // Interleaved stacks share almost the same overall bounds, but the
+    // only near pair is at the base. Keep the initially clear blocker too.
+    let mut stack: Vec<_> = (1..96).map(|i| {
+        bar(i).into_iter().map(|v| add3(v,[0.,0.,10.])).collect()
+    }).collect();
+    stack.push(cube(0.85,0.3,0.4));
+    let stacked = FixedGeometry::from_hulls(stack);
+    for (a,b,sign) in [(&stacked,&blocked,1.),(&blocked,&stacked,-1.)] {
+        let (_,n,depth) = a.hull_exit(b).expect("interleaved stacks lost contact");
+        assert!(length3(sub3(n,[0.,sign,0.]))<1e-6 && (depth-1.1).abs()<1e-6);
+    }
+}
+
+#[test]
+fn compound_correction_does_not_sweep_a_free_member_through_a_wall() {
+    let block = |x: f64, y: f64, z: f64, r: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -r } else { r },
+        y + if i & 2 == 0 { -r } else { r },
+        z + if i & 4 == 0 { -r } else { r },
+    ]).collect::<Vec<_>>();
+    let moving = FixedGeometry::from_hulls(vec![
+        block(1.,0.5,0.,1.), block(1.,0.5,10.,0.2),
+    ]);
+    for (wall_x,wall_y,axis,expected) in [
+        (3.,0.5,1,4.5), (3.,1.5,0,4.),
+        (1.3,0.5,1,4.5), // flush: slide along the wall, not through it
+        (0.7,0.5,0,4.), // separating from a flush wall
+        (3.,0.8,0,4.), // grazing the top during the correction
+    ] {
+        let target = FixedGeometry::from_hulls(vec![
+            block(0.,0.,0.,4.), block(wall_x,wall_y,10.,0.1),
+        ]);
+        for (a,b,sign) in [(&moving,&target,1.),(&target,&moving,-1.)] {
+            let (_,n,depth) = a.hull_exit(b).expect("missing unblocked exit");
+            assert!((n[axis]-sign).abs()<1e-6, "wall=({wall_x},{wall_y}): {n:?}");
+            assert!((depth-expected).abs()<1e-6, "{depth}");
+        }
+    }
+}
+
+#[test]
+fn thin_beams_distinguish_flush_contact_from_penetration() {
+    let prism = |center: V3, half: V3| (0..8).map(|i| {
+        std::array::from_fn(|j| center[j] + if i & (1<<j) == 0 { -half[j] } else { half[j] })
+    }).collect::<Vec<V3>>();
+    let moving = FixedGeometry::from_hulls(vec![
+        prism([1.,0.5,0.],[1.;3]), prism([1.,0.5,100.],[0.025,0.2,60.]),
+    ]);
+    for (x,y,axis) in [(1.05,0.5,1),(0.95,0.5,0),(3.,0.9,0),(3.,0.8999,1)] {
+        let target = FixedGeometry::from_hulls(vec![
+            prism([0.;3],[4.;3]), prism([x,y,100.],[0.025,0.2,60.]),
+        ]);
+        for rotation in [IDENTITY_ROT,[0.8,0.,-0.6,0.,1.,0.,0.6,0.,0.8]] {
+            let pose = PosedPrimitive { position:[200.,-72.,-300.], rotation, size:[1.;3], shape:1 };
+            let (left,right) = (moving.at_pose(&pose),target.at_pose(&pose));
+            for (a,b,sign) in [(&left,&right,1.),(&right,&left,-1.)] {
+                let (_,normal,_) = a.hull_exit(b).expect("missing thin beam correction");
+                let expected = [rotation[axis],rotation[axis+3],rotation[axis+6]];
+                assert!(length3(sub3(normal,scale3(expected,sign)))<1e-6,"({x},{y}): {normal:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn deep_compound_exit_rechecks_blockers_beyond_initial_margin() {
+    let cube = |x: f64, y: f64, z: f64, r: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -r } else { r },
+        y + if i & 2 == 0 { -r } else { r },
+        z + if i & 4 == 0 { -r } else { r },
+    ]).collect::<Vec<_>>();
+    for scale in [1.,10.] {
+        let moving = FixedGeometry::from_hulls(vec![cube(scale,0.5*scale,0.,scale)]);
+        let mut pieces: Vec<_> = (1..128).map(|i| cube(0.,0.,20.*i as f64*scale,scale)).collect();
+        pieces.push(cube(0.,0.,0.,4.*scale));
+        // The nearest face is +X. Its exit is blocked by a piece whose
+        // initial clearance is 3 studs or more, outside the first pass.
+        pieces.push(cube(6.*scale,0.,0.,scale));
+        let target = FixedGeometry::from_hulls(pieces);
+        for (a,b,sign) in [(&moving,&target,1.),(&target,&moving,-1.)] {
+            let (_,normal,depth) = a.hull_exit(b).expect("deep compound lost contact");
+            assert!(length3(sub3(normal,[0.,sign,0.])) < 1e-6, "{normal:?}");
+            assert!((depth-4.5*scale).abs() < 1e-6, "{depth}");
+        }
+    }
+}
+
+#[test]
+fn triangulated_boxes_skip_redundant_edge_axes() {
+    let cube = FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect()]);
+    let shifted = cube.at_pose(&PosedPrimitive {
+        position:[1.7,0.1,0.2],rotation:IDENTITY_ROT,size:[2.;3],shape:1,
+    });
+    let mut work = 0;
+    let (_,normal,depth) = shifted.hull_exit_candidate(&cube,&mut work).unwrap();
+    assert!((depth-0.3).abs()<1e-6 && normal[0]>0.999999);
+    assert_eq!(work,16);
+    let Geometry::Hulls(parts) = &cube.0.geometry else { unreachable!() };
+    let mut clipped = parts[0].clone();
+    clipped[7] = clipped[0];
+    let incomplete = FixedGeometry::from_hulls(vec![clipped]);
+    let mut work = 0;
+    let _ = shifted.hull_exit_candidate(&incomplete,&mut work);
+    assert!(work > 16);
+}
+
+#[test]
+fn sparse_compound_surfaces_fit_the_clipping_budget() {
+    for axis in 0..3 {
+        let mesh = FixedGeometry::from_hulls((0..600).map(|i| {
+            (0..8).map(|j| {
+                let mut p = std::array::from_fn(|k| if j & (1 << k) == 0 { -1. } else { 1. });
+                p[axis] += 4. * i as f64;
+                p
+            }).collect()
+        }).collect());
+        assert_eq!(mesh.water_faces().map(|f| f.len()), Some(7200), "axis {axis}");
+    }
+}
+
+#[test]
+fn clipped_compound_cache_covers_new_triangles() {
+    let mesh = FixedGeometry::from_hulls([0,1].map(|axis| {
+        (0..8).map(|j| std::array::from_fn(|k| {
+            let half = if k == axis { 4. } else { 1. };
+            if j & (1 << k) == 0 { -half } else { half }
+        })).collect()
+    }).into());
+    let reserved = mesh.cache_reservation();
+    let faces = mesh.water_faces().unwrap();
+    assert!(faces.len() > 24);
+    assert!(reserved >= mesh.bytes() + std::mem::size_of_val(faces));
+    assert_eq!(reserved, mesh.cache_reservation());
+}
+
+#[test]
+fn compound_edge_search_stops_at_shared_work_limit() {
+    let bars = FixedGeometry::from_hulls((0..32).map(|i| {
+        let (s,c) = (i as f64 * 0.07).sin_cos();
+        (0..8).map(|j| {
+            let x = if j & 1 == 0 { -2. } else { 2. };
+            let y = if j & 2 == 0 { -0.5 } else { 0.5 };
+            [x*c-y*s, x*s+y*c, 3.*i as f64 + if j & 4 == 0 { -0.5 } else { 0.5 }]
+        }).collect()
+    }).collect());
+    let reserved = bars.cache_reservation();
+    assert!(bars.water_faces().is_some());
+    assert!(reserved >= bars.bytes() + std::mem::size_of_val(bars.water_faces().unwrap()));
+    assert_eq!(reserved, bars.cache_reservation());
+    let mut work = 0;
+    assert!(bars.exit_along_edges(&bars,f64::INFINITY,&mut work).is_none());
+    assert!(work > WORK_LIMIT);
+}
+
+#[test]
+fn embedded_ball_uses_nearest_hull_plane_and_respects_other_pieces() {
+    let cube = |x: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect::<Vec<_>>();
+    let ball = PosedPrimitive {
+        position: [0.8,0.1,0.], rotation: IDENTITY_ROT, size: [0.6;3], shape: 0,
+    };
+    let single = FixedGeometry::from_hulls(vec![cube(0.)]);
+    let (normal, depth) = single.ball_contact(&ball).unwrap();
+    assert!(length3(sub3(normal,[1.,0.,0.])) < 1e-8);
+    assert!((depth - 0.5).abs() < 1e-8);
+    let compound = FixedGeometry::from_hulls(vec![cube(0.),cube(2.)]);
+    let (normal, depth) = compound.ball_contact(&ball).unwrap();
+    assert!(length3(sub3(normal,[0.,1.,0.])) < 1e-8);
+    assert!((depth - 1.2).abs() < 1e-8);
+
+    let rotate = |[x,y,z]: V3| [0.6*x - 0.8*y, 0.8*x + 0.6*y, z];
+    let tilted = FixedGeometry::from_hulls(vec![cube(0.).into_iter().map(rotate).collect()]);
+    for x in [0.8, 1., 1.1] {
+        let pose = PosedPrimitive { position: rotate([x,0.1,0.]), ..ball };
+        let (normal, depth) = tilted.ball_contact(&pose).unwrap();
+        assert!(length3(sub3(normal,[0.6,0.8,0.])) < 1e-7);
+        assert!((depth - (1.3-x)).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn embedded_primitives_use_oriented_extent_and_skip_blocked_faces() {
+    let cube = |x: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect::<Vec<_>>();
+    let single = FixedGeometry::from_hulls(vec![cube(0.)]);
+    let compound = FixedGeometry::from_hulls(vec![cube(0.),cube(2.)]);
+    for shape in 1..=4 {
+        let part = PosedPrimitive {
+            position: [0.85,0.35,0.], rotation: [0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+            size: [0.4,0.6,0.6], shape,
+        };
+        for (target, axis, expected) in [(&single,0,0.45), (&compound,1,0.85)] {
+            let (point,n,depth) = target.primitive_contact(&part).expect("missing hull contact");
+            assert!((n[axis]-1.).abs()<1e-7, "shape {shape}: {n:?}");
+            assert!((point[axis]-1.).abs()<1e-7);
+            assert!((depth-expected).abs()<1e-7, "shape {shape}: {depth}");
+            for (extra, overlaps) in [(-1e-4,true),(1e-4,false)] {
+                let position = add3(part.position,scale3(n,depth+extra));
+                assert_eq!(target.overlaps(&PosedPrimitive { position,..part }), Some(overlaps));
+            }
+        }
+    }
+}
+
+#[test]
 fn owned_compound_mesh_translation_merges_simultaneous_piece_hits() {
     let feet = |half: f64| FixedGeometry::from_hulls([-8.,8.].map(|x| {
         (0..8).map(|i| [x + if i&1==0 {-half} else {half},
@@ -1112,13 +1878,25 @@ fn owned_compound_mesh_translation_merges_simultaneous_piece_hits() {
 
 /// Immutable world-space geometry for a single fixed part. The stepper
 /// loads these only after a broad-phase hit and drops them on part edits.
-pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<[[V3;3]]>>>);
+pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<[[V3;3]]>>>, Option<Box<PieceIndex>>);
 impl std::fmt::Debug for FixedGeometry {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
         f.debug_struct("FixedGeometry").field("pieces",&self.0.piece_count()).finish()
     }
 }
 impl FixedGeometry {
+    pub(in crate::rust_host) fn visit_collision_vertices(&self, mut visit: impl FnMut(V3)) {
+        match &self.0.geometry {
+            Geometry::Mesh(mesh) => {
+                for face in mesh.faces.iter() {
+                    for &i in face { visit(mesh.vertices[i]); }
+                }
+            }
+            Geometry::Hulls(hulls) => hulls.iter().flatten().copied().for_each(visit),
+            Geometry::Primitive(_) => {}
+        }
+    }
+
     // A translating convex pair has one closed contact interval. Cast from
     // both ends, then union the intervals across all convex piece pairs.
     pub(in crate::rust_host) fn translation_runs(
@@ -1171,7 +1949,7 @@ impl FixedGeometry {
             let moving = a.piece(i);
             let swept = moving.bounds().swept_to(part.position,direction,length,length,0.,0.);
             if large && !swept.overlaps(fixed.bounds, CONTACT_EPS) { continue; }
-            for j in index.query(swept, CONTACT_EPS, fixed.piece_count()) {
+            for j in index.query(swept, CONTACT_EPS, fixed.piece_count(), &mut work).ok()? {
                 if large { charge(&mut work, 1).ok()?; }
                 let piece = fixed.piece(j);
                 if !swept.overlaps(piece.bounds(),CONTACT_EPS) { continue; }
@@ -1238,14 +2016,71 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn water_faces(&self) -> Option<&[[V3;3]]> {
         self.1.get_or_init(|| {
             let Geometry::Hulls(pieces) = &self.0.geometry else { return None };
-            crate::rust_host::editable::water_faces(pieces)
+            let mut work = 0;
+            let mut index = PieceIndex::new(&self.0, &self.0, &mut work).ok()?;
+            crate::rust_host::editable::water_faces(pieces, |low, high, margin, ids| {
+                ids.clear();
+                ids.extend(index.query(Bounds { low, high }, margin, pieces.len(), &mut work).ok()?);
+                Some(())
+            })
         }).as_deref()
+    }
+    pub(crate) fn solid_moments(&self) -> Option<(f64,V3,[V3;3])> {
+        // Signed tetrahedra from the origin to each exterior face. The
+        // common factor of six cancels in the normalized moments.
+        let mut volume = 0.;
+        let mut first = [0.;3];
+        let mut magnitude = [0.;3];
+        let mut second = [[0.;3];3];
+        for &[a,b,c] in self.water_faces()? {
+            let weight = dot3(a,cross(b,c));
+            let sum = add3(add3(a,b),c);
+            volume += weight;
+            for i in 0..3 {
+                let moment = weight*sum[i];
+                first[i] += moment;
+                magnitude[i] += moment.abs();
+                for j in i..3 {
+                    second[i][j] += weight*(sum[i]*sum[j]+a[i]*a[j]+b[i]*b[j]+c[i]*c[j]);
+                }
+            }
+        }
+        if !volume.is_finite() || volume == 0. { return None; }
+        // Symmetric hulls must not acquire a lever arm from roundoff in
+        // cancelling tetrahedra. Scale the tolerance by the actual terms
+        // so a small but resolved asymmetric offset still produces torque.
+        let center: V3 = std::array::from_fn(|i| {
+            if first[i].abs() <= 8.*f64::EPSILON*magnitude[i] { 0. }
+            else { first[i]/(4.*volume) }
+        });
+        if !center.iter().all(|v| v.is_finite()) { return None; }
+        let covariance = std::array::from_fn(|i| std::array::from_fn(|j|
+            second[i.min(j)][i.max(j)]/(20.*volume)-center[i]*center[j]));
+        Some((volume.abs()/6.,center,covariance))
+    }
+
+    // Fluid-only consumers do not need to retain the source hull vertices.
+    pub(in crate::rust_host) fn into_fluid_faces(self) -> Option<Box<[[V3;3]]>> {
+        self.water_faces()?;
+        self.1.into_inner().flatten()
     }
     pub(in crate::rust_host) fn query_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
+        Self::query_mesh_at(ctx,id,None,work)
+    }
+
+    // Camera rays already have a local origin and direction. Keep the
+    // mesh in that frame so its index doesn't widen as the part rotates.
+    pub(in crate::rust_host) fn camera_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
+        -> mlua::Result<Option<Self>> {
+        Self::query_mesh_at(ctx,id,Some(CFrameValue::new([0.;3],IDENTITY_ROT)),work)
+    }
+
+    fn query_mesh_at(ctx: &WorldRef, id: &str, pose: Option<CFrameValue>, work: &mut usize)
+        -> mlua::Result<Option<Self>> {
         if !moving_mesh(&ctx.borrow(), id) { return Ok(None); }
-        let body = Body::load(ctx, id, None, None, work)?;
-        Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default())))
+        let body = Body::load(ctx, id, pose, None, work)?;
+        Ok((!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default(), None)))
     }
 
     pub(in crate::rust_host) fn closed_shell(&self) -> bool {
@@ -1266,7 +2101,7 @@ impl FixedGeometry {
         })
     }
 
-    pub(in crate::rust_host) fn hull_column(&self, index: usize, x:f64, z:f64) -> Option<(f64,f64)> {
+    pub(in crate::rust_host) fn hull_column(&self, index: usize, x:f64, z:f64) -> Option<(f64,f64,f64)> {
         let piece = self.0.piece(index);
         let bounds = self.0.bounds;
         let extent = bounds.high[1] - bounds.low[1] + 2.;
@@ -1275,9 +2110,10 @@ impl FixedGeometry {
             let point = Body::primitive(CFrameValue::new(center,IDENTITY_ROT),[0.;3],0);
             let motion = Motion { center, direction:[0.,sign,0.], length:extent, gradient:0., margin:0. };
             let hit = sweep_pair(point.piece(0),piece,motion,extent,&mut 0).ok()??;
-            Some(y + sign*hit.distance)
+            Some((y + sign*hit.distance, hit.normal[1].abs()))
         };
-        Some((cast(bounds.low[1]-1.,1.)?,cast(bounds.high[1]+1.,-1.)?))
+        let (top, up) = cast(bounds.high[1]+1.,-1.)?;
+        Some((cast(bounds.low[1]-1.,1.)?.0, top, up))
     }
 
     pub(in crate::rust_host) fn clearance_blocked(&self, index:Option<usize>, x:f64,z:f64,
@@ -1290,6 +2126,88 @@ impl FixedGeometry {
                 .map_or(true, |d| d <= CONTACT_EPS),
             None => overlap(&agent,&self.0,0.,&mut 0).unwrap_or(true),
         }
+    }
+
+    // Reuse a query-local face index for many camera segments. Only
+    // build it after the first miss, since any hit ends this part's scan.
+    pub(in crate::rust_host) fn camera_occluder(&self, count: usize)
+        -> impl FnMut(V3,V3,f64,&mut usize) -> mlua::Result<bool> + '_ {
+        let mut index = PieceIndex::default();
+        let mut attempted = false;
+        move |origin,direction,limit,work| {
+            let Geometry::Mesh(mesh) = &self.0.geometry else {
+                return Ok(self.camera_distance(origin,direction,limit,work)?.is_some());
+            };
+            if Self::camera_faces(mesh, self.0.bounds, &index, origin, direction, limit, true, work)?.is_some() {
+                return Ok(true);
+            }
+            if !attempted && count >= 32 {
+                attempted = true;
+                index = PieceIndex::for_queries(count,&self.0,work)?;
+            }
+            Ok(false)
+        }
+    }
+
+    pub(super) fn terrain_rays(ctx: &WorldRef, id: &str, data: &Json, origin: V3,
+        count: usize, work: &mut usize)
+        -> mlua::Result<impl Fn(V3, f64, &mut usize) -> mlua::Result<Option<f64>> + use<>> {
+        let raw = data["vertices"].as_array().filter(|a| !a.is_empty() && a.len() <= 65536)
+            .ok_or_else(|| err("decoded collision mesh size is invalid"))?;
+        let triangles = data["triangles"].as_array().filter(|a| !a.is_empty() && a.len() <= 131072)
+            .ok_or_else(|| err("decoded collision mesh size is invalid"))?;
+        charge(work, raw.len() + triangles.len())?;
+        let (vertices, pose) = mesh_query_points(ctx, id, raw, data["local_scaled"] == true)?;
+        let origin = pose.as_ref().map_or(origin, |cf| mul_t(cf.rotation, sub3(origin, cf.position)));
+        let faces = triangles.iter().map(|face| checked_triangle(&vertices, face, [1.;3]))
+            .collect::<mlua::Result<Vec<_>>>()?;
+        // Double-sided surface rays don't require a closed-shell edge map.
+        let bounds = vertex_bounds(&vertices);
+        let mesh = Mesh { vertices, faces: std::sync::Arc::new(faces), closed: false };
+        let body = Body { center: [0.;3], bounds, geometry: Geometry::Mesh(mesh) };
+        let index = PieceIndex::for_queries(count, &body, work)?;
+        let Geometry::Mesh(mesh) = body.geometry else { unreachable!() };
+        Ok(move |direction: V3, limit, work: &mut usize| {
+            let d = pose.as_ref().map_or(direction, |cf| mul_t(cf.rotation, direction));
+            Self::camera_faces(&mesh, bounds, &index, origin, d, limit, false, work)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn camera_faces(mesh: &Mesh, bounds: Bounds, index: &PieceIndex, origin: V3,
+        direction: V3, limit: f64, any_hit: bool, work: &mut usize) -> mlua::Result<Option<f64>> {
+        let (mut near,mut far) = (0.0_f64,limit);
+        for i in 0..3 {
+            let low = bounds.low[i]-CONTACT_EPS-origin[i];
+            let high = bounds.high[i]+CONTACT_EPS-origin[i];
+            if direction[i] == 0. {
+                if low > 0. || high < 0. { return Ok(None); }
+                continue;
+            }
+            let a = low/direction[i];
+            let b = high/direction[i];
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far { return Ok(None); }
+        }
+        let start = add3(origin,scale3(direction,near));
+        let end = add3(origin,scale3(direction,far));
+        // Only distance matters, so equal-distance ties need no sorting.
+        let mut best = None;
+        let segment = Bounds {
+            low: std::array::from_fn(|i| start[i].min(end[i])),
+            high: std::array::from_fn(|i| start[i].max(end[i])),
+        };
+        for id in PieceIndex::candidates(&index.spans, index.split, index.axis, index.secondary,
+            segment, CONTACT_EPS, mesh.faces.len(), work)? {
+            charge(work,1)?;
+            let [a,b,c] = mesh.faces[id].map(|i|mesh.vertices[i]);
+            if let Some((t, _)) = ray_triangle(origin,direction,a,b,c,best.unwrap_or(limit)) {
+                if any_hit { return Ok(Some(t)); }
+                best = Some(t);
+            }
+        }
+        Ok(best)
     }
 
     pub(in crate::rust_host) fn camera_distance(&self, origin: V3, direction: V3,
@@ -1316,9 +2234,16 @@ impl FixedGeometry {
     }
 
     pub(super) fn ray_hull(ctx: &WorldRef, id: &str, origin: V3, direction: V3,
-        limit: f64, work: &mut usize) -> mlua::Result<Option<(f64,V3)>> {
-        if limit <= 0. { return Ok(None); }
+        limit: f64, work: &mut usize, blocked_origin: Option<&mut bool>) -> mlua::Result<Option<(f64,V3)>> {
+        if limit <= 0. && blocked_origin.is_none() { return Ok(None); }
         let body = Body::load(ctx,id,None,None,work)?;
+        if let Some(blocked) = blocked_origin {
+            if body.contains(origin, work)? {
+                *blocked = true;
+                return Ok(None);
+            }
+        }
+        if limit <= 0. { return Ok(None); }
         if let Geometry::Primitive(p) = &body.geometry {
             return Ok(ray_box(origin, direction, &p.frame, p.half, limit)
                 .filter(|(_, n)| !leaves_part(*n, direction)));
@@ -1327,13 +2252,27 @@ impl FixedGeometry {
         let motion = Motion { center:origin, direction, length:limit, gradient:0., margin:0. };
         Ok(sweep(&point,&body,motion,limit,work)?.map(|h|(h.distance,h.normal)))
     }
+    pub(in crate::rust_host) fn contact_piece_count(&self) -> usize {
+        self.0.piece_count()
+    }
+
+    pub(in crate::rust_host) fn compound_hulls(&self) -> bool {
+        matches!(&self.0.geometry, Geometry::Hulls(parts) if parts.len() > 1)
+    }
+
+    #[cfg(test)]
+    pub(in crate::rust_host) fn test_triangles(vertices: Vec<V3>, faces: Vec<[usize;3]>) -> Self {
+        let data = serde_json::json!({"triangles":faces});
+        Self(Body::mesh(vertices,&data,[0.;3],&mut 0).unwrap(),Default::default(), None)
+    }
+
     pub(crate) fn from_hulls(hulls: Vec<Vec<V3>>) -> Self {
         let bounds=vertex_bounds(hulls.iter().flatten());
         Self(Body {
             center: [0.; 3],
             bounds,
             geometry: Geometry::Hulls(hulls),
-        }, Default::default())
+        }, Default::default(), None)
     }
     pub(in crate::rust_host) fn supports_point(&self,p:V3,tolerance:f64)->bool {
         self.nearest_delta(p,&mut 0).is_ok_and(|(_,d)|d<=tolerance)
@@ -1341,16 +2280,89 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn local(ctx: &WorldRef, id: &str) -> Option<Self> {
         let frame = CFrameValue::new([0.;3], [1.,0.,0.,0.,1.,0.,0.,0.,1.]);
         let body = Body::load(ctx, id, Some(frame), None, &mut 0).ok()?;
-        (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default()))
+        (!matches!(body.geometry, Geometry::Primitive(_))).then_some(Self(body, Default::default(), None))
+    }
+
+    pub(super) fn from_received_points(points: Vec<V3>, data: &Json) -> Option<Self> {
+        let body = Body::mesh(points, data, [0.;3], &mut 0).ok()?;
+        Some(Self(body, Default::default(), None))
+    }
+
+    pub(in crate::rust_host) fn from_terrain(ctx: &WorldRef, id: &str, data: &Json) -> Option<Self> {
+        let body = Body::terrain_mesh(ctx, id, data, &mut 0).ok()?;
+        Some(Self(body, Default::default(), None))
+    }
+
+    // Build once for repeated controller sweeps, only when the scene can
+    // retain both the mesh and its index. Never evict geometry for an index.
+    pub(in crate::rust_host) fn index_triangles(&mut self, budget: usize) {
+        if !matches!(self.0.geometry, Geometry::Mesh(_)) { return; }
+        let extra = std::mem::size_of::<PieceIndex>()
+            + self.0.piece_count() * std::mem::size_of::<(f64,f64,FaceSpan)>();
+        if self.bytes() + extra > budget { return; }
+        if let Ok(index) = PieceIndex::for_queries(128, &self.0, &mut 0) {
+            if !index.spans.is_empty() { self.2 = Some(Box::new(index)); }
+        }
+    }
+
+    // Return false only when no usable surface could be decoded. A valid
+    // mesh with zero nearby faces is an opening, not a fallback box.
+    pub(crate) fn walk_faces(&self, low: V3, high: V3, margin: f64,
+        mut emit: impl FnMut([V3;3])) -> bool {
+        let bounds = Bounds { low, high };
+        if !matches!(self.0.geometry, Geometry::Mesh(_)) {
+            let Some(faces) = self.water_faces().filter(|f| !f.is_empty()) else { return false; };
+            for face in faces {
+                if vertex_bounds(face).overlaps(bounds, margin) { emit(*face); }
+            }
+            return true;
+        }
+        let mut visit = |i| {
+            let piece = self.0.piece(i);
+            if piece.bounds().overlaps(bounds, margin) {
+                if let Piece::Triangle(face) = piece { emit(face); }
+            }
+        };
+        let count = self.0.piece_count();
+        if let Some(index) = &self.2 {
+            if let Ok(ids) = PieceIndex::candidates(&index.spans, index.split, index.axis,
+                index.secondary, bounds, margin, count, &mut 0) {
+                ids.for_each(visit);
+                return true;
+            }
+        }
+        (0..count).for_each(&mut visit);
+        true
     }
 
     pub(in crate::rust_host) fn load(ctx:&WorldRef,id:&str)->Option<Self>{
+        if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
+            let world = ctx.borrow();
+            let data = terrain_geometry(&world, id).ok()?;
+            if data["kind"] != "triangle_mesh" || skip_terrain_mesh(&data, true) { return None; }
+            return Self::from_terrain(ctx, id, &data);
+        }
         let target=Body::load(ctx,id,None,None,&mut 0).ok()?;
         if matches!(target.geometry,Geometry::Primitive(_)){return None}
-        Some(Self(target, Default::default()))
+        Some(Self(target, Default::default(), None))
     }
+    // Charge the same amount on cache insertion and removal. A single hull
+    // can remain lazy, but clipping multiple hulls can create new vertices
+    // and invalidate the original 2V - 4 bound.
+    pub(in crate::rust_host) fn cache_reservation(&self) -> usize {
+        let Geometry::Hulls(pieces) = &self.0.geometry else { return self.bytes(); };
+        let faces = match pieces.as_slice() {
+            [] => 0,
+            [p] => (2 * p.len()).saturating_sub(4).min(16384),
+            _ => self.water_faces().map_or(0, |f| f.len()),
+        };
+        self.bytes() + faces * std::mem::size_of::<[V3;3]>()
+    }
+
     pub(in crate::rust_host) fn bytes(&self)->usize {
-        std::mem::size_of::<Self>()+match &self.0.geometry {
+        let index = self.2.as_ref().map_or(0, |i| std::mem::size_of::<PieceIndex>()
+            + i.spans.capacity() * std::mem::size_of::<(f64,f64,FaceSpan)>());
+        std::mem::size_of::<Self>()+index+match &self.0.geometry {
             Geometry::Primitive(_)=>0,
             Geometry::Hulls(h)=>h.capacity()*std::mem::size_of::<Vec<V3>>()+
                 h.iter().map(|v|v.capacity()*std::mem::size_of::<V3>()).sum::<usize>(),
@@ -1385,11 +2397,12 @@ impl FixedGeometry {
             }
             Geometry::Primitive(_) => unreachable!("mesh geometry required"),
         };
-        Self(Body { geometry, bounds, center: transform(self.0.center) }, Default::default())
+        Self(Body { geometry, bounds, center: transform(self.0.center) }, Default::default(), None)
     }
 
     pub(in crate::rust_host) fn mesh_gap(
-        &self, other: &Self, reach: f64, work: &mut usize,
+        &self, other: &Self, rotation: [f64;9], reach: f64, work: &mut usize,
+        travel: Option<&dyn Fn(f64,V3)->f64>,
     ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
         let mut best = None;
         let mut margin = reach;
@@ -1398,20 +2411,23 @@ impl FixedGeometry {
             let moving = other.0.piece(i);
             let bounds = moving.bounds();
             if !bounds.overlaps(self.0.bounds, margin) { continue; }
-            for j in index.query(bounds, margin, self.0.piece_count()) {
+            for j in index.query(bounds, margin, self.0.piece_count(), work)? {
                 charge(work, 1)?;
                 let piece = self.0.piece(j);
-                if !bounds.overlaps(piece.bounds(), margin) { continue; }
+                let fixed = piece.bounds();
+                if !bounds.overlaps(fixed, margin) { continue; }
                 let support = |axis| {
                     let target = piece.support(scale3(axis, -1.));
                     CastVertex { delta: sub3(moving.support(axis), target), target }
                 };
                 let closest = cast_distance(support, work)?;
+                if closest.distance <= 1e-7 && bounds.stays_separated(fixed, travel, moving, piece, rotation) { continue; }
                 if closest.distance <= CONTACT_EPS {
                     return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
                 }
                 let n = scale3(closest.delta, 1. / closest.distance);
                 let gap = dot3(n, support(scale3(n, -1.)).delta).max(0.);
+                let gap = travel.map_or(gap,|budget| budget(gap,n));
                 if gap <= margin {
                     margin = gap;
                     best = Some((gap, closest.distance, closest.target, n));
@@ -1422,11 +2438,294 @@ impl FixedGeometry {
     }
 
     pub(in crate::rust_host) fn mesh_within(&self, other:&Self, margin:f64, work:&mut usize) -> Option<bool> {
-        overlap(&self.0,&other.0,margin,work).ok()
+        overlap_indexed(&self.0,&other.0,margin,work,other.2.as_deref()).ok()
     }
 
     pub(in crate::rust_host) fn intersects_mesh(&self, other: &Self) -> Option<bool> {
         overlap(&self.0,&other.0,0.,&mut 0).ok()
+    }
+
+    // Whole-body bounds don't prune interleaved compounds. Mark both
+    // sides of each nearby pair in one pass, retaining original order.
+    fn nearby_hulls(&self, target: &Self, margin: f64, work: &mut usize)
+        -> Option<(Option<Self>,Option<Self>)>
+    {
+        let Geometry::Hulls(left) = &self.0.geometry else { return None };
+        let Geometry::Hulls(right) = &target.0.geometry else { return None };
+        if left.len().max(right.len()) < 8 { return None; }
+        let mut index = PieceIndex::new(&self.0,&target.0,work).ok()?;
+        let mut keep_left = vec![false;left.len()];
+        let mut keep_right = vec![false;right.len()];
+        let mut bounds = Vec::with_capacity(right.len());
+        for hull in right {
+            charge(work,hull.len()).ok()?;
+            bounds.push(vertex_bounds(hull));
+        }
+        let (mut nl,mut nr) = (0,0);
+        for (i,hull) in left.iter().enumerate() {
+            charge(work,hull.len()).ok()?;
+            let area = vertex_bounds(hull);
+            if !area.overlaps(target.0.bounds,margin) { continue; }
+            for j in index.query(area,margin,right.len(), work).ok()? {
+                charge(work,1).ok()?;
+                if !area.overlaps(bounds[j],margin) { continue; }
+                nl += usize::from(!keep_left[i]);
+                nr += usize::from(!keep_right[j]);
+                keep_left[i] = true;
+                keep_right[j] = true;
+                if nl > left.len()/2 && nr > right.len()/2 { return None; }
+            }
+        }
+        let subset = |pieces: &[Vec<V3>], keep: Vec<bool>, count: usize| {
+            (count > 0 && count <= pieces.len()/2).then(|| Self::from_hulls(
+                pieces.iter().zip(keep).filter_map(|(h,k)| k.then(|| h.clone())).collect()
+            ))
+        };
+        Some((subset(left,keep_left,nl),subset(right,keep_right,nr)))
+    }
+
+    // Find a separating translation along a target hull face. Test both
+    // sides of the proposed contact against the entire compound: a face
+    // may be an internal seam, or its plane may extend across an empty gap.
+    pub(in crate::rust_host) fn hull_exit(&self, target: &Self) -> Option<(V3,V3,f64)> {
+        if !matches!((&self.0.geometry, &target.0.geometry),
+            (Geometry::Hulls(_), Geometry::Hulls(_))) { return None; }
+        let mut work = 0;
+        if !overlap(&self.0,&target.0,0.,&mut work).ok()? { return None; }
+        // A reduced pair can suggest a deep exit but only certifies it
+        // within the margin used to select pieces. Widen to include any
+        // new blockers, including clearance probes, before accepting it.
+        let mut reach: f64 = 2.;
+        for _ in 0..4 {
+            let Some((left,right)) = self.nearby_hulls(target,reach + 2e-6,&mut work)
+                else { break };
+            let a = left.as_ref().unwrap_or(self);
+            let b = right.as_ref().unwrap_or(target);
+            let Some(hit) = a.hull_exit_candidate(b, &mut work)
+                else { break };
+            if hit.2 <= reach {
+                return (hit.2 > 1e-7).then_some(hit);
+            }
+            reach = hit.2.max(reach * 2.);
+        }
+        self.hull_exit_candidate(target, &mut work)
+            .filter(|(_,_,depth)| *depth > 1e-7)
+    }
+
+    pub(in crate::rust_host) fn box_hull(&self) -> Option<PosedPrimitive> {
+        // A single convex hull containing every corner of its AABB
+        // fills that box exactly. Never assume this for a compound,
+        // a tilted box or an incomplete set of corners.
+        let is_box = |body: &Body| {
+            let Geometry::Hulls(parts) = &body.geometry else { return false };
+            if parts.len() != 1 || parts[0].len() != 8 { return false; }
+            let mut corners = 0u8;
+            for p in &parts[0] {
+                let mut index = 0;
+                for i in 0..3 {
+                    if p[i] == body.bounds.high[i] { index |= 1 << i; }
+                    else if p[i] != body.bounds.low[i] { return false; }
+                }
+                corners |= 1 << index;
+            }
+            corners == u8::MAX
+        };
+        let bounds = self.0.bounds;
+        is_box(&self.0).then(|| PosedPrimitive {
+            position: scale3(add3(bounds.low,bounds.high),0.5),
+            size: sub3(bounds.high,bounds.low),
+            rotation: IDENTITY_ROT,
+            shape: 1,
+        })
+    }
+
+    fn hull_exit_candidate(&self, target: &Self, work: &mut usize)
+        -> Option<(V3,V3,f64)>
+    {
+        if self.box_hull().is_some() && target.box_hull().is_some() {
+            charge(work,16).ok()?;
+            let (a,b) = (self.0.bounds,target.0.bounds);
+            let mut depth = f64::INFINITY;
+            let mut normal = [0.;3];
+            let mut point = std::array::from_fn(|i|
+                (a.low[i].max(b.low[i]) + a.high[i].min(b.high[i])) * 0.5);
+            for i in 0..3 {
+                for (d,sign) in [(b.high[i]-a.low[i],1.),(a.high[i]-b.low[i],-1.)] {
+                    if d < depth {
+                        depth = d;
+                        normal = [0.;3];
+                        normal[i] = sign;
+                    }
+                }
+            }
+            for i in 0..3 {
+                if normal[i] > 0. { point[i] = b.high[i]; }
+                if normal[i] < 0. { point[i] = b.low[i]; }
+            }
+            return Some((point,normal,depth));
+        }
+        let direct = self.exit_along_faces(target, f64::INFINITY, work);
+        let limit = direct.map_or(f64::INFINITY, |(_,_,depth)| depth);
+        // The moving hull may carry the shorter separating axis. Reversing
+        // the translation also moves the witness back onto the fixed hull.
+        let reverse = target.exit_along_faces(self, limit, work)
+            .map(|(point,n,depth)| (sub3(point,scale3(n,depth)), scale3(n,-1.), depth));
+        let face = reverse.or(direct);
+        let limit = face.map_or(f64::INFINITY, |(_,_,depth)| depth);
+        if limit <= 1e-7 { return face; }
+        self.exit_along_edges(target, limit, work).or(face)
+    }
+
+    fn exit_along_edges(&self, target: &Self, limit: f64, work: &mut usize)
+        -> Option<(V3,V3,f64)>
+    {
+        // Opposite directions represent the same edge. Keep the list
+        // bounded by the shared query budget, including deduplication.
+        let directions = |faces: &[[V3;3]], work: &mut usize| -> Option<Vec<V3>> {
+            // A true convex edge belongs to two non-coplanar faces.
+            // Directions seen only within parallel faces are diagonals.
+            let mut dirs: Vec<(V3,V3,bool)> = Vec::new();
+            for &[a,b,c] in faces {
+                let normal = cross(sub3(b,a),sub3(c,a));
+                let len = length3(normal);
+                if len <= 1e-12 { continue; }
+                let normal = scale3(normal,1./len);
+                for edge in [sub3(b,a),sub3(c,b),sub3(a,c)] {
+                    charge(work,dirs.len()+1).ok()?;
+                    let len = length3(edge);
+                    if len <= 1e-12 { continue; }
+                    let unit = scale3(edge,1./len);
+                    if let Some((_,first,real)) = dirs.iter_mut()
+                        .find(|(d,_,_)| length3(cross(*d,unit)) < 1e-10)
+                    {
+                        *real |= length3(cross(*first,normal)) > 1e-10;
+                    } else {
+                        dirs.push((unit,normal,false));
+                    }
+                }
+            }
+            Some(dirs.into_iter().filter_map(|(axis,_,real)| real.then_some(axis)).collect())
+        };
+        let left = directions(self.water_faces()?,work)?;
+        let right = directions(target.water_faces()?,work)?;
+        let Geometry::Hulls(fixed) = &target.0.geometry else { return None };
+        let vertices: usize = fixed.iter().map(Vec::len).sum();
+        let axes = left.iter().flat_map(|&a| right.iter().map(move |&b| cross(a,b)))
+            .filter_map(|axis| {
+                let len = length3(axis);
+                (len > 1e-10).then(|| scale3(axis,1./len))
+            }).flat_map(|n| [n,scale3(n,-1.)]);
+        // Each target piece provides its own support plane. An edge
+        // direction from a triangle diagonal still has to pass the
+        // geometric contact and clearance checks below.
+        let planes = axes.flat_map(|n| fixed.iter().map(move |h|
+            (Piece::Hull(h).support(n), n)));
+        charge(work,left.len().saturating_mul(right.len())
+            .saturating_mul(vertices.saturating_mul(2))).ok()?;
+        self.exit_along_planes(target,limit,work,planes)
+    }
+
+    fn exit_along_faces(&self, target: &Self, limit: f64, work: &mut usize)
+        -> Option<(V3,V3,f64)>
+    {
+        let faces = target.water_faces()?;
+        charge(work, faces.len()).ok()?;
+        let planes = faces.iter().filter_map(|&[a,b,c]| {
+            let axis = cross(sub3(b,a),sub3(c,a));
+            let len = length3(axis);
+            (len > 1e-12).then(|| (a,scale3(axis,1./len)))
+        });
+        self.exit_along_planes(target,limit,work,planes)
+    }
+
+    fn exit_along_planes(&self, target: &Self, mut limit: f64, work: &mut usize,
+        planes: impl Iterator<Item=(V3,V3)>) -> Option<(V3,V3,f64)>
+    {
+        let Geometry::Hulls(moving) = &self.0.geometry else { return None };
+        let Geometry::Hulls(fixed) = &target.0.geometry else { return None };
+        let mut best = None;
+        for (a,n) in planes {
+            for hull in moving {
+                charge(work,hull.len()).ok()?;
+                let low = Piece::Hull(hull).support(scale3(n,-1.));
+                let depth = dot3(n,sub3(a,low));
+                if depth < -CONTACT_EPS || depth >= limit { continue; }
+                let mut contact = None;
+                let mut blocked = false;
+                'pairs: for src in moving {
+                    let bounds = vertex_bounds(src);
+                    let shift = scale3(n,depth);
+                    let moved = Bounds { low:add3(bounds.low,shift), high:add3(bounds.high,shift) };
+                    let path = bounds.swept_to([0.;3],n,depth,depth,0.,0.);
+                    for dst in fixed {
+                        charge(work,src.len()+dst.len()).ok()?;
+                        let obstacle = vertex_bounds(dst);
+                        if !path.overlaps(obstacle,1e-6) { continue; }
+                        // The swept volume of a translated convex hull is
+                        // the convex hull of its start and end positions.
+                        // Inset its support toward an interior point so
+                        // flush and grazing faces aren't treated as embedded.
+                        if depth > 1e-6 && (moving.len() > 1 || fixed.len() > 1) {
+                            let center = scale3(src.iter().copied().fold([0.;3],add3),
+                                1. / src.len() as f64);
+                            // A relative inset preserves a resolvable gap on
+                            // narrow faces even when the long axis is tilted.
+                            let inset = 1e-6;
+                            let penetrates = |swept: bool, work: &mut usize| {
+                                cast_distance(|axis| {
+                                    let p = Piece::Hull(src).support(axis);
+                                    let mut point = add3(p,scale3(sub3(center,p),inset));
+                                    if swept && dot3(shift,axis) > 0. {
+                                        point = add3(point,shift);
+                                    }
+                                    let target = Piece::Hull(dst).support(scale3(axis,-1.));
+                                    CastVertex { delta:sub3(point,target),target }
+                                },work).ok().map(|hit| hit.distance <= CONTACT_EPS)
+                            };
+                            if !bounds.overlaps(obstacle,CONTACT_EPS) || !penetrates(false,work)? {
+                                if penetrates(true,work)? {
+                                    blocked = true;
+                                    break 'pairs;
+                                }
+                                continue;
+                            }
+                        }
+                        if !moved.overlaps(obstacle,1e-6) { continue; }
+                        let witness = |offset: f64, work: &mut usize| {
+                            let delta = scale3(n,depth+offset);
+                            cast_distance(|axis| {
+                                let target = Piece::Hull(dst).support(scale3(axis,-1.));
+                                let p = add3(Piece::Hull(src).support(axis),delta);
+                                CastVertex { delta:sub3(p,target), target }
+                            },work).ok()
+                        };
+                        if witness(1e-6,work)?.distance <= CONTACT_EPS {
+                            blocked = true;
+                            break 'pairs;
+                        }
+                        if contact.is_none()
+                            && dot3(n,sub3(Piece::Hull(dst).support(n),a)).abs() <= CONTACT_EPS
+                        {
+                            let hit = witness(-1e-6,work)?;
+                            // A remote piece reached only after translating
+                            // cannot justify ejecting through an empty gap.
+                            if hit.distance <= CONTACT_EPS
+                                && dot3(n,sub3(hit.target,a)).abs() < 2e-6
+                                && witness(-depth,work)?.distance <= CONTACT_EPS
+                            {
+                                contact = Some(add3(hit.target,scale3(n,dot3(n,sub3(a,hit.target)))));
+                            }
+                        }
+                    }
+                }
+                if let Some(point) = contact.filter(|_| !blocked) {
+                    if depth <= 1e-7 { return Some((point,n,0.)); }
+                    best = Some((point,n,depth));
+                    limit = depth;
+                }
+            }
+        }
+        best
     }
 
     pub(in crate::rust_host) fn sweep_mesh(&self, target:&Self, delta:V3)
@@ -1441,16 +2740,27 @@ impl FixedGeometry {
             .map(|hit| (hit.distance,hit.point,hit.normal)))
     }
 
+    pub(in crate::rust_host) fn translated_bounds(&self, shift: V3) -> (V3,V3) {
+        let b = self.0.bounds;
+        (add3(b.low,shift),add3(b.high,shift))
+    }
+
     pub(in crate::rust_host) fn contact_triangles(
-        &self, point: V3, normal: V3,
+        &self, point: V3, normal: V3, region: (V3,V3),
     ) -> impl Iterator<Item = [V3; 3]> + '_ {
-        self.face_triangles(Some(point), normal)
+        self.faces_in_region(Some(point),normal,Some(Bounds { low:region.0,high:region.1 }))
     }
 
     // With no specified contact plane, use each convex piece's own
     // supporting plane. This preserves recessed faces on compound parts.
     pub(super) fn face_triangles(
         &self, plane: Option<V3>, normal: V3,
+    ) -> impl Iterator<Item = [V3; 3]> + '_ {
+        self.faces_in_region(plane,normal,None)
+    }
+
+    fn faces_in_region(
+        &self, plane: Option<V3>, normal: V3, region: Option<Bounds>,
     ) -> impl Iterator<Item = [V3; 3]> + '_ {
         // PhysicalConfigData supplies unordered convex vertices. Reconstruct
         // only the exposed face of each piece at this contact, never the
@@ -1469,6 +2779,7 @@ impl FixedGeometry {
             if index == self.0.piece_count() { return None; }
             let piece = self.0.piece(index);
             index += 1;
+            if region.is_some_and(|b| !b.overlaps(piece.bounds(),4e-6)) { continue; }
             let vertices = match piece {
                 Piece::Triangle(t) => return Some(t),
                 Piece::Primitive(_) => return None,
@@ -1520,15 +2831,70 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn ball_contact(&self, ball: &PosedPrimitive) -> Option<(V3, f64)> {
         let body = Self::source(ball);
         let (center, radius) = sphere_core(body.piece(0))?;
-        let (normal, signed) = self.surface_from(center, &mut 0)?;
-        Some((normal, radius - signed))
+        let mut work = 0;
+        let (delta, signed) = self.nearest_delta(center, &mut work).ok()?;
+        if signed.abs() > CONTACT_EPS {
+            return Some((scale3(delta, 1. / signed), radius - signed));
+        }
+        self.embedded_contact(ball, &body, &mut work).map(|(_, n, depth)| (n, depth))
+    }
+
+    fn embedded_contact(&self, part: &PosedPrimitive, body: &Body, work: &mut usize)
+        -> Option<(V3, V3, f64)>
+    {
+        let center = part.position;
+        let piece = body.piece(0);
+        let sphere = sphere_core(piece);
+        // Support distance is zero throughout a solid hull. Recover an
+        // outward face, using the same cached triangulation as buoyancy.
+        let faces = self.water_faces()?;
+        charge(work, faces.len()).ok()?;
+        let mut best = None;
+        let mut limit = f64::INFINITY;
+        for &[a,b,c] in faces {
+            let axis = cross(sub3(b,a), sub3(c,a));
+            let len = length3(axis);
+            if len <= 1e-12 { continue; }
+            let n = scale3(axis, 1. / len);
+            let gap = dot3(n, sub3(a, center));
+            if gap < -CONTACT_EPS || gap >= limit { continue; }
+            let extent = sphere.map_or_else(|| {
+                dot3(n, sub3(center, piece.support(scale3(n,-1.))))
+            }, |(_, radius)| radius);
+            let depth = gap.max(0.) + extent;
+            if depth >= limit { continue; }
+            // The perpendicular foot must lie on the actual triangle,
+            // not its plane extended across a gap between pieces.
+            if [(a,b),(b,c),(c,a)].into_iter().any(|(p,q)| {
+                let edge = sub3(q,p);
+                dot3(n, cross(edge, sub3(center,p))) < -CONTACT_EPS * length3(edge)
+            }) { continue; }
+            // Reject interior seams and gaps too narrow for this orientation.
+            if let Some((_, radius)) = sphere {
+                let corrected = add3(center, scale3(n, depth));
+                let (_, clearance) = self.nearest_delta(corrected, work).ok()?;
+                if clearance + CONTACT_EPS < radius { continue; }
+            } else {
+                // An asymmetric support vertex can miss the finite face.
+                // Require a real transition from overlapping to separated.
+                let shifted = |distance| Self::source(&PosedPrimitive {
+                    position: add3(center, scale3(n, distance)), ..*part
+                });
+                if overlap(&shifted(depth + 1e-6), &self.0, 0., work).ok()?
+                    || !overlap(&shifted((depth - 1e-6).max(0.)), &self.0, 0., work).ok()?
+                { continue; }
+            }
+            best = Some((add3(center,scale3(n,gap)), n, depth));
+            limit = depth;
+        }
+        best
     }
 
     pub(super) fn closest_point(ctx: &WorldRef, id: &str, center: V3) -> mlua::Result<Option<V3>> {
         let mut work = 0;
         let body = Body::load(ctx,id,None,None,&mut work)?;
         if matches!(body.geometry, Geometry::Primitive(_)) { return Ok(None); }
-        let (delta, signed) = Self(body, Default::default()).nearest_delta(center,&mut work)?;
+        let (delta, signed) = Self(body, Default::default(), None).nearest_delta(center,&mut work)?;
         Ok(Some(if signed <= CONTACT_EPS { center } else { sub3(center,delta) }))
     }
 
@@ -1567,7 +2933,11 @@ impl FixedGeometry {
         let body = Self::source(part);
         let mut work = 0;
         if !overlap(&body, &self.0, 0., &mut work).ok()? { return None; }
-        let (n, signed) = self.surface_from(part.position, &mut work)?;
+        let (delta, signed) = self.nearest_delta(part.position, &mut work).ok()?;
+        if signed.abs() <= CONTACT_EPS {
+            return self.embedded_contact(part, &body, &mut work);
+        }
+        let n = scale3(delta, 1. / signed);
         let support = body.piece(0).support(scale3(n, -1.));
         let depth = dot3(sub3(part.position, support), n) - signed;
         if depth <= 1e-7 { return None; }
@@ -1596,6 +2966,7 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn motion_gap(
         &self, part: &PosedPrimitive, reach: f64, work: &mut usize,
         spin: Option<(V3, V3, V3, f64, (f64, f64))>,
+        travel: Option<&dyn Fn(f64,V3)->f64>,
     ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
         let body = Self::source(part);
         let moving = body.piece(0);
@@ -1604,7 +2975,8 @@ impl FixedGeometry {
         for index in 0..self.0.piece_count() {
             charge(work, 1)?;
             let piece = self.0.piece(index);
-            if !body.bounds.overlaps(piece.bounds(), margin) {
+            let fixed = piece.bounds();
+            if !body.bounds.overlaps(fixed, margin) {
                 continue;
             }
             let support = |axis| {
@@ -1612,11 +2984,15 @@ impl FixedGeometry {
                 CastVertex { delta: sub3(moving.support(axis), target), target }
             };
             let closest = cast_distance(support, work)?;
+            if closest.distance <= 1e-7 && body.bounds.stays_separated(fixed, travel, moving, piece, part.rotation) { continue; }
             if closest.distance <= CONTACT_EPS {
                 return Ok(Some((0., closest.distance, closest.target, [0.; 3])));
             }
             let mut normal = scale3(closest.delta, 1. / closest.distance);
             let mut gap = dot3(normal, support(scale3(normal, -1.)).delta).max(0.);
+            // At close range preserve the rotating-plane witness, including
+            // the exact face used to resolve an impact across adjacent tiles.
+            // Its refined gap is already speed * time; never project it again.
             if let Some((pivot, linear, omega, speed, (w, alpha))) =
                 spin.filter(|_| gap < margin && gap < 0.05)
             {
@@ -1645,7 +3021,13 @@ impl FixedGeometry {
                         (bounds.high[i]-pivot[i]).abs().max((bounds.low[i]-pivot[i]).abs())));
                     let duration = margin / speed;
                     let v = length3(linear);
-                    let acceleration = (w*w + alpha) * (radius + v*duration) + 2.*w*v;
+                    // With constant angular velocity, |omega x normal| is
+                    // invariant and the normal's second derivative is bounded
+                    // by w times that rate. Spin about the normal contributes
+                    // no approach at all. A tumbling axis still needs full w.
+                    let normal_speed = if alpha == 0. { length3(rate) } else { w };
+                    let acceleration = (w*normal_speed + alpha) * (radius + v*duration)
+                        + 2.*normal_speed*v;
                     let face = moving.support(scale3(normal, -1.));
                     let translation = dot3(normal, linear);
                     let mut dt = duration;
@@ -1663,6 +3045,8 @@ impl FixedGeometry {
                         dt *= 0.5;
                     }
                 }
+            } else if let Some(budget) = travel {
+                gap = budget(gap, normal);
             }
             if gap <= margin {
                 margin = gap;
@@ -1675,7 +3059,7 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn within_motion(
         &self, part: &PosedPrimitive, margin: f64, work: &mut usize,
     ) -> Option<bool> {
-        overlap(&Self::source(part), &self.0, margin, work).ok()
+        overlap_indexed(&Self::source(part), &self.0, margin, work, self.2.as_deref()).ok()
     }
     /// Unlike Shapecast, a physics sweep must report an initial surface
     /// contact. The caller distinguishes a resting hit from grazing.
@@ -1756,24 +3140,21 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
             RayCache::refresh(&world);
+            let windowed = !force_fallback_for_group && RayCache::select_window(&world, query_aabb, true);
             let cache = world.ray_cache.borrow();
 
-            for candidate in world.nodes.ids() {
-                if candidate == root || candidate == id || !world.nodes.is_live(candidate) {
-                    continue;
-                }
-                let Some(class_name) = world.nodes.class_name(candidate) else {
-                    continue;
-                };
-                let part_class = part_class_info(class_name);
-                if matches!(part_class, PartClass::NotPart | PartClass::Terrain) {
+            for row in cache.candidates(windowed) {
+                let candidate: &str = &row.id;
+                if candidate == root || candidate == id || row.part_class() == PartClass::Terrain {
                     continue;
                 }
                 let cull = if force_fallback_for_group {
                     FastCull::Fallback
                 } else {
-                    cache.strict_cull(&world, candidate, class_name, part_class, query_aabb, check_default_group)
+                    RayCache::strict_cull(row, query_aabb, check_default_group)
                 };
+                if matches!(cull, FastCull::Culled) { continue; }
+                let Some(class_name) = world.nodes.class_name(candidate) else { continue };
                 match cull {
                     FastCull::Culled => continue,
                     FastCull::Candidate(pose) => {
@@ -1949,19 +3330,14 @@ fn are_parts_touching_others(
     }
     let mut root_work = 0usize;
     RayCache::refresh(&world);
+    let windowed = RayCache::select_window(&world, union_aabb, true);
     let cache = world.ray_cache.borrow();
-    for candidate in world.nodes.ids() {
-        if candidate == root || part_set.contains(candidate) || !world.nodes.is_live(candidate) {
+    for row in cache.candidates(windowed) {
+        let candidate: &str = &row.id;
+        if candidate == root || row.part_class() == PartClass::Terrain || part_set.contains(candidate) {
             continue;
         }
-        let Some(class_name) = world.nodes.class_name(candidate) else {
-            continue;
-        };
-        let part_class = part_class_info(class_name);
-        if matches!(part_class, PartClass::NotPart | PartClass::Terrain) {
-            continue;
-        }
-        let cull = cache.strict_cull(&world, candidate, class_name, part_class, union_aabb, false);
+        let cull = RayCache::strict_cull(row, union_aabb, false);
         let (cand_size, cand_unshrunk) = match cull {
             FastCull::Culled => continue,
             FastCull::Candidate(pose) => {
@@ -2209,7 +3585,6 @@ fn sweep_world(
     direction: V3,
     length: f64,
     filter: &Filter,
-    require_terrain_geometry: bool,
     mut work: usize,
 ) -> mlua::Result<MultiValue> {
     if length == 0. {
@@ -2223,7 +3598,7 @@ fn sweep_world(
         center: source.center,
     };
 
-    let best_owned: Option<(ConvexHit, String, Json)> = {
+    let best_owned: Option<(ConvexHit, String, i64)> = {
         let world = ctx.borrow();
         if world.nodes.len() > MAX_CANDIDATES {
             return Err(err("ray query geometry work limit exceeded"));
@@ -2254,11 +3629,12 @@ fn sweep_world(
 
             let mut membership = HashMap::new();
             let mut root_work = 0usize;
-            let mut best: Option<(ConvexHit, &str, Json)> = None;
+            let mut best: Option<(ConvexHit, &str, Option<i64>)> = None;
             RayCache::refresh(&world);
+            let windowed = !force_fallback_for_group && RayCache::select_window(&world, swept_aabb, true);
             let cache = world.ray_cache.borrow();
             let better =
-                |distance: f64, id: &str, best: &Option<(ConvexHit, &str, Json)>| -> bool {
+                |distance: f64, id: &str, best: &Option<(ConvexHit, &str, Option<i64>)>| -> bool {
                     match best {
                         None => true,
                         Some((h, best_id, _)) => {
@@ -2268,26 +3644,19 @@ fn sweep_world(
                     }
                 };
 
-            for candidate in world.nodes.ids() {
-                if candidate == root
-                    || exclude_id == Some(candidate)
-                    || !world.nodes.is_live(candidate)
-                {
+            for row in cache.candidates(windowed) {
+                let candidate: &str = &row.id;
+                if candidate == root || exclude_id == Some(candidate) {
                     continue;
                 }
-                let Some(class_name) = world.nodes.class_name(candidate) else {
-                    continue;
-                };
-                let part_class = part_class_info(class_name);
-                if part_class == PartClass::NotPart {
-                    continue;
-                }
-
                 let cull = if force_fallback_for_group {
                     FastCull::Fallback
                 } else {
-                    cache.strict_cull(&world, candidate, class_name, part_class, swept_aabb, check_default_group)
+                    RayCache::strict_cull(row, swept_aabb, check_default_group)
                 };
+                if matches!(cull, FastCull::Culled) { continue; }
+                let Some(class_name) = world.nodes.class_name(candidate) else { continue };
+                let part_class = row.part_class();
 
                 match cull {
                     FastCull::Culled => continue,
@@ -2301,7 +3670,6 @@ fn sweep_world(
                         let target = Body::from_part_pose(pose);
                         if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)? {
                             if better(hit.distance, candidate, &best) {
-                                let material = contact_material(&world, candidate)?;
                                 cur_limit = hit.distance;
                                 swept_aabb = source
                                     .bounds
@@ -2314,7 +3682,7 @@ fn sweep_world(
                                         motion.margin,
                                     )
                                     .to_aabb(CONTACT_EPS);
-                                best = Some((hit, candidate, material));
+                                best = Some((hit, candidate, None));
                             }
                         }
                     }
@@ -2349,8 +3717,7 @@ fn sweep_world(
                                     if better(hit.distance, candidate, &best)
                                         && exposed(&hit, center, half, mat_val == terrain_voxels::MATERIAL_WATER)
                                     {
-                                        let mat =
-                                            json!({"$enum":{"type":"Material","value":mat_val}});
+                                        let mat = Some(i64::from(mat_val));
                                         cur_limit = hit.distance;
                                         swept_aabb = source
                                             .bounds
@@ -2367,19 +3734,10 @@ fn sweep_world(
                                     }
                                 }
                             }
-                            let data = match terrain_geometry(&world, candidate) {
-                                Ok(data) => data,
-                                Err(_)
-                                    if !require_terrain_geometry
-                                        || terrain_voxels::terrain_has_sparse_voxels(
-                                            ctx, candidate,
-                                        ) =>
-                                {
-                                    continue
-                                }
-                                Err(_) => {
-                                    return Err(err("Terrain collision geometry is unavailable"))
-                                }
+                            // Empty and locally edited Terrain may have no received
+                            // snapshot. Sparse cells were already tested above.
+                            let Ok(data) = terrain_geometry(&world, candidate) else {
+                                continue;
                             };
                             match data.get("kind").and_then(Json::as_str) {
                                 Some("voxel_grid") => {
@@ -2423,7 +3781,7 @@ fn sweep_world(
                                                 let mat = material.ok_or_else(|| {
                                                     err("Terrain hit material is unavailable")
                                                 })?;
-                                                let mat = json!({"$enum":{"type":"Material","value":slots.snapshot_code(mat)}});
+                                                let mat = Some(slots.snapshot_code(mat));
                                                 cur_limit = hit.distance;
                                                 swept_aabb = source
                                                     .bounds
@@ -2442,27 +3800,19 @@ fn sweep_world(
                                     }
                                 }
                                 Some("triangle_mesh") => {
-                                    let material = data
-                                        .get("material")
-                                        .cloned()
-                                        .ok_or_else(|| {
-                                            err("Terrain hit material is unavailable")
-                                        })?;
-                                    if cf.ignore_water && material_value(&material)? == 2048 {
+                                    if skip_terrain_mesh(&data, cf.ignore_water) {
                                         continue;
                                     }
-                                    let raw = data
-                                        .get("vertices")
-                                        .and_then(Json::as_array)
-                                        .filter(|v| !v.is_empty() && v.len() <= 65_536)
-                                        .ok_or_else(|| err("Terrain vertex count is invalid"))?;
-                                    charge(&mut work, raw.len())?;
-                                    let target = Body::mesh(
-                                        mesh_world_points(ctx, candidate, raw, false)?,
-                                        &data,
-                                        [0.; 3],
-                                        &mut work,
-                                    )?;
+                                    let mut target = Body::terrain_mesh(ctx, candidate, &data, &mut work)?;
+                                    if data.get("material").and_then(|v| material_value(v).ok()) == Some(2048)
+                                        && (data.get("__DrainedWaterCells").is_some() || terrain_has_sparse_voxels(ctx,candidate))
+                                    {
+                                        if let Some(shell) = terrain_voxels::water::edited_shell(ctx,candidate) {
+                                            let edits = shell.sweep_edits(ctx,candidate,swept_aabb.low,swept_aabb.high);
+                                            let query=Bounds { low:swept_aabb.low, high:swept_aabb.high };
+                                            if !subtract_water_cells(&mut target,&edits,query,&mut work)? { continue; }
+                                        }
+                                    }
                                     if let Some(hit) =
                                         sweep(source, &target, motion, cur_limit, &mut work)?
                                     {
@@ -2479,7 +3829,8 @@ fn sweep_world(
                                                     motion.margin,
                                                 )
                                                 .to_aabb(CONTACT_EPS);
-                                            best = Some((hit, candidate, material));
+                                            let material = terrain_mesh_material(&world, candidate, &data)?;
+                                            best = Some((hit, candidate, Some(material)));
                                         }
                                     }
                                 }
@@ -2494,7 +3845,6 @@ fn sweep_world(
                             if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)?
                             {
                                 if better(hit.distance, candidate, &best) {
-                                    let material = contact_material(&world, candidate)?;
                                     cur_limit = hit.distance;
                                     swept_aabb = source
                                         .bounds
@@ -2507,14 +3857,23 @@ fn sweep_world(
                                             motion.margin,
                                         )
                                         .to_aabb(CONTACT_EPS);
-                                    best = Some((hit, candidate, material));
+                                    best = Some((hit, candidate, None));
                                 }
                             }
                         }
                     }
                 }
             }
-            best.map(|(hit, id, mat)| (hit, id.to_owned(), mat))
+            // Only terrain needs a per-cell material during the scan.
+            if let Some((hit, id, mat)) = best {
+                let material = match mat {
+                    Some(code) => code,
+                    None => part_hit_material(&world, id)?,
+                };
+                Some((hit, id.to_owned(), material))
+            } else {
+                None
+            }
         }
     };
 
@@ -2526,9 +3885,6 @@ fn sweep_world(
         {
             return Err(err("sweep hit position exceeds finite Vector3 range"));
         }
-        // Decoded receipts may encode a material as its numeric wire value.
-        // The script-facing result still exposes Enum.Material, not a number.
-        let material = json!({"$enum":{"type":"Material","value":material_value(&material)?}});
         Value::UserData(lua.create_userdata(Hit {
             world: Rc::downgrade(ctx),
             id,
@@ -2595,7 +3951,6 @@ fn shapecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
         direction,
         length,
         &filter,
-        true,
         work,
     )
 }
@@ -2653,7 +4008,6 @@ fn blockcast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
         direction,
         length,
         &filter,
-        false,
         0,
     )
 }
@@ -2695,13 +4049,22 @@ fn spherecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::
     if !finite3(&direction) {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     }
+    let (mut filter, _, _) = params(ctx, arg3.as_ref(), false)?;
+    // Spherecast scales the whole inflated radius, unlike block and part
+    // sweeps where the margin stays constant throughout the cast.
+    let radius = radius + std::mem::take(&mut filter.margin);
+    sweep_sphere(lua, ctx, root, position, radius, direction, filter)
+}
+
+pub(super) fn sweep_sphere(
+    lua: &Lua, ctx: &WorldRef, root: &str, position: V3, radius: f64, direction: V3, filter: Filter,
+) -> mlua::Result<MultiValue> {
     let length = length3(direction);
     if length > MAX_SWEEP {
         return Err(err(format!("Attempt to shapecast with distance {length:.6}. The maximum distance is 1024.")));
     }
-    let (filter, _, _) = params(ctx, arg3.as_ref(), false)?;
     let diameter = 2. * radius;
-    if diameter * (1. + filter.size_gradient).max(1.) + 2. * filter.margin > MAX_SIDE {
+    if diameter * (1. + filter.size_gradient).max(1.) > MAX_SIDE {
         return Err(err(
             "expanded Spherecast size must fit 0..512 studs per axis",
         ));
@@ -2717,7 +4080,6 @@ fn spherecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::
         direction,
         length,
         &filter,
-        false,
         0,
     )
 }

@@ -2,6 +2,15 @@
 use serde_json::{json, Value};
 use super::world::class_is_a_pub as is_a;
 
+// Receipts can precede numeric enum conversion. A tagged value of a
+// different enum type must not compare equal just because its number matches.
+pub(super) fn received_part_type(value: &Value) -> Option<i64> {
+    if !value.is_i64() && !value.get("$enum").is_some_and(|e| e["type"] == "PartType") {
+        return None;
+    }
+    crate::collision_world::ShapeKind::part_type(value)
+}
+
 fn stored_enum(value: &Value, ty: &str) -> Result<Option<Value>, String> {
     if value.get("$enum").is_some_and(|item| item["type"] != ty) {
         return Err(format!("expected {ty}"));
@@ -17,15 +26,15 @@ fn has_mesh_size(class: &str) -> bool {
 }
 
 // Keep decoding, override clearing and signal routing on the same names.
-macro_rules! numeric_aliases {
-    ($(($class:literal, $stored:literal, $public:literal)),+ $(,)?) => {
-        fn numeric_public(class: &str, key: &str) -> Option<&'static str> {
+macro_rules! property_aliases {
+    ($forward:ident, $reverse:ident, $(($class:literal, $stored:literal, $public:literal)),+ $(,)?) => {
+        pub(super) fn $forward(class: &str, key: &str) -> Option<&'static str> {
             match (class, key) {
                 $(($class, $stored) => Some($public),)+
                 _ => None,
             }
         }
-        fn numeric_wire(class: &str, key: &str) -> Option<&'static str> {
+        pub(super) fn $reverse(class: &str, key: &str) -> Option<&'static str> {
             match (class, key) {
                 $(($class, $public) => Some($stored),)+
                 _ => None,
@@ -34,7 +43,23 @@ macro_rules! numeric_aliases {
     };
 }
 
-numeric_aliases! {
+property_aliases! {
+    mover_public, mover_wire,
+    ("BodyForce", "force", "Force"),
+    ("BodyThrust", "force", "Force"),
+    ("BodyThrust", "location", "Location"),
+    ("BodyGyro", "cframe", "CFrame"),
+    ("BodyGyro", "maxTorque", "MaxTorque"),
+    ("BodyAngularVelocity", "maxTorque", "MaxTorque"),
+    ("BodyAngularVelocity", "angularvelocity", "AngularVelocity"),
+    ("BodyPosition", "maxForce", "MaxForce"),
+    ("BodyPosition", "position", "Position"),
+    ("BodyVelocity", "maxForce", "MaxForce"),
+    ("BodyVelocity", "velocity", "Velocity"),
+}
+
+property_aliases! {
+    numeric_public, numeric_wire,
     ("IntConstrainedValue", "value", "Value"),
     ("DoubleConstrainedValue", "value", "Value"),
     ("Fire", "heat_xml", "Heat"),
@@ -58,6 +83,7 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
             .map(|name| Some(json!(name)))
             .ok_or_else(|| "received MaterialVariantSerialized must be a string".into()),
         ("Humanoid", "MoveDirectionInternal") => Ok(Some(value.clone())),
+        _ if mover_public(class, key).is_some() => Ok(Some(value.clone())),
         ("IntConstrainedValue", "value") => value.as_i64()
             .map(|n| Some(json!(n)))
             .ok_or_else(|| "received IntConstrainedValue.value must be an int64".into()),
@@ -257,7 +283,7 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
         "Color3uint8" => "Color",
         "CollisionGroupReplicate" => "CollisionGroup",
         "MaterialVariantSerialized" => "MaterialVariant",
-        _ => return numeric_public(class, wire_key),
+        _ => return numeric_public(class, wire_key).or_else(|| mover_public(class, wire_key)),
     };
     is_part(class).then_some(key)
 }
@@ -310,7 +336,7 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
         "Color" => "Color3uint8",
         "CollisionGroup" => "CollisionGroupReplicate",
         "MaterialVariant" => "MaterialVariantSerialized",
-        _ => return numeric_wire(class, public_key),
+        _ => return numeric_wire(class, public_key).or_else(|| mover_wire(class, public_key)),
     };
     is_part(class).then_some(key)
 }

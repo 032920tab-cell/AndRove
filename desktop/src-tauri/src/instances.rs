@@ -35,6 +35,8 @@ const NET_UNSUPPORTED: &str = "This client's Rove worker has no network tools; u
 const NET_ACTIONS: [&str; 6] = ["stats", "log", "spy", "set", "clear", "control"];
 const REJOIN_WINDOW_MS: u64 = 10 * 60 * 1000;
 const REJOIN_LIMIT: usize = 3;
+// A descendant may retain the pipe after the worker exits.
+const REPORT_DRAIN_MS: u64 = 1500;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LaunchOptions {
@@ -72,6 +74,24 @@ pub struct LaunchSpec {
 pub use crate::logbook::LogLine;
 use crate::logbook::{self, ClientFeed, History, SearchPage, SearchQuery, SessionBudget};
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LoadStall {
+    Connection,
+    World,
+    Runtime,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct LoadProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stall: Option<LoadStall>,
+    schema_received: bool,
+    world_packets_committed: u64,
+    world_packets_rejected: u64,
+    world_nodes: u64,
+}
+
 #[derive(Serialize)]
 pub struct InstanceView {
     pub id: u32,
@@ -86,6 +106,9 @@ pub struct InstanceView {
     pub private: bool,
     pub game_name: Option<String>,
     pub phase: String,
+    pub load_stage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_progress: Option<LoadProgress>,
     pub status: String,
     pub luau_ready: bool,
     pub rss: u64,
@@ -97,6 +120,8 @@ pub struct InstanceView {
     pub connected_at: Option<u64>,
     pub ended_at: Option<u64>,
     pub end_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_http_status: Option<u16>,
     pub failed: bool,
     pub rejoin_at: Option<u64>,
     pub generation: u32,
@@ -114,7 +139,11 @@ struct Instance {
     place_id: Option<u64>,
     job_id: Option<String>,
     phase: String,
+    load_stage: Option<&'static str>,
+    load_progress: Option<LoadProgress>,
     luau_ready: bool,
+    readiness: JoinReadiness,
+    allocation_seq: Option<u64>,
     rss: u64,
     peak: u64,
     cpu: f32,
@@ -124,8 +153,11 @@ struct Instance {
     connected_at: Option<u64>,
     ended_at: Option<u64>,
     end_reason: Option<String>,
+    connect_http_status: Option<u16>,
     failed: bool,
     report_seen: bool,
+    stdout_drained: bool,
+    exit_seen_at: Option<u64>,
     stopping: Option<u64>,
     pid: Option<u32>,
     child: Option<Child>,
@@ -143,12 +175,45 @@ struct Instance {
     /// The game kicked this client (Player:Kick, close code 267). Rejoining
     /// would only be kicked again, so auto-rejoin stops.
     kicked: bool,
+    connect_retry: ConnectRetry,
     /// The worker answered a UI preview request with "Unknown console
     /// request" (a build from before UI preview): fail those fast.
     ui_unsupported: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectRetry {
+    Default,
+    KeepServer,
+    Stop,
+}
+
 impl Instance {
+    fn reset_connection(&mut self) {
+        self.job_id = None;
+        self.phase.clear();
+        self.load_stage = None;
+        self.load_progress = None;
+        self.luau_ready = false;
+        self.readiness = JoinReadiness::default();
+        self.rtt_ms = None;
+        self.active_jobs = 0;
+    }
+
+    // Telemetry and assignment notices arrive on separate queues. A
+    // destination can reuse the same job ID or have no job ID at all.
+    fn accept_allocation(&mut self, data: &Value) -> bool {
+        let seq = data["allocation_seq"].as_u64();
+        if seq < self.allocation_seq {
+            return false;
+        }
+        if seq > self.allocation_seq {
+            self.reset_connection();
+            self.allocation_seq = seq;
+        }
+        true
+    }
+
     fn status(&self) -> &'static str {
         if self.rejoin_at.is_some() {
             return "rejoining";
@@ -164,6 +229,7 @@ impl Instance {
             "authenticating" => "signing in",
             "allocating" => "joining",
             "connecting" => "connecting",
+            "teleporting" => "teleporting",
             "connected" => {
                 if self.luau_ready { "in game" } else { "loading" }
             }
@@ -188,6 +254,8 @@ impl Instance {
             private: self.spec.private_link.is_some(),
             game_name: self.spec.game_name.clone(),
             phase: self.phase.clone(),
+            load_stage: self.load_stage,
+            load_progress: self.load_stage.and(self.load_progress),
             status: self.status().into(),
             luau_ready: self.luau_ready,
             rss: self.rss,
@@ -199,6 +267,7 @@ impl Instance {
             connected_at: self.connected_at,
             ended_at: self.ended_at,
             end_reason: self.end_reason.clone(),
+            connect_http_status: self.connect_http_status,
             failed: self.failed,
             rejoin_at: self.rejoin_at,
             generation: self.generation,
@@ -208,7 +277,7 @@ impl Instance {
     }
 
     fn alive(&self) -> bool {
-        self.child.is_some()
+        self.child.is_some() && self.ended_at.is_none() && self.exit_seen_at.is_none()
     }
 }
 
@@ -229,7 +298,7 @@ pub enum UiRequest {
     /// `/api/runtime/render` with `{after?}`: the newest GUI frame, or
     /// `{unchanged:true}` when it is still sample `after`. `parts: false`
     /// leaves out the 3D parts for GUI-only tools.
-    Render { after: Option<u64>, parts: bool },
+    Render { after: Option<u64>, parts: bool, metrics: Option<Value> },
     /// `/api/runtime/capture`: rendered PNG bytes or a renderer failure.
     Capture(Value),
     /// `/api/runtime/gui`: a click, pointer, text or wheel action.
@@ -266,11 +335,12 @@ impl UiRequest {
 
     fn check(&self) -> Result<(), String> {
         let (value, limit, what) = match self {
-            Self::Render { after, .. } => {
-                return match after {
-                    Some(n) if *n == 0 || *n >= 1u64 << 53 => Err("Invalid render sample".into()),
-                    _ => Ok(()),
-                };
+            Self::Render { after, metrics, .. } => {
+                if after.is_some_and(|n| n == 0 || n >= 1u64 << 53) {
+                    return Err("Invalid render sample".into());
+                }
+                let Some(v) = metrics else { return Ok(()) };
+                (v, 1024, "render metrics")
             }
             Self::Gui(v) => (v, 16 * 1024, "GUI action"),
             Self::Capture(v) => (v, 16 * 1024 * 1024 + 4096, "screenshot capture"),
@@ -289,8 +359,11 @@ impl UiRequest {
     fn frame(self, id: u64) -> Value {
         let kind = self.kind();
         match self {
-            Self::Render { after, parts } => {
+            Self::Render { after, parts, metrics } => {
                 let mut frame = json!({"op": kind, "id": id});
+                if let Some(metrics) = metrics {
+                    frame["metrics"] = metrics;
+                }
                 if let Some(after) = after {
                     frame["after"] = json!(after);
                 }
@@ -510,7 +583,11 @@ impl Manager {
                 place_id: None,
                 job_id: None,
                 phase: String::new(),
+                load_stage: None,
+                load_progress: None,
                 luau_ready: false,
+                readiness: JoinReadiness::default(),
+                allocation_seq: None,
                 rss: 0,
                 peak: 0,
                 cpu: 0.0,
@@ -520,8 +597,11 @@ impl Manager {
                 connected_at: None,
                 ended_at: None,
                 end_reason: None,
+                connect_http_status: None,
                 failed: false,
                 report_seen: false,
+                stdout_drained: true,
+                exit_seen_at: None,
                 stopping: None,
                 pid: None,
                 child: None,
@@ -536,6 +616,7 @@ impl Manager {
                 generation: 0,
                 rejoins: Vec::new(),
                 kicked: false,
+                connect_retry: ConnectRetry::Default,
                 ui_unsupported: false,
             });
             id
@@ -659,13 +740,17 @@ impl Manager {
         let stderr = child.stderr.take();
         inst.child = Some(child);
         inst.handoff = handoff;
-        inst.phase.clear();
-        inst.luau_ready = false;
+        inst.reset_connection();
+        inst.allocation_seq = None;
         inst.ended_at = None;
         inst.end_reason = None;
+        inst.connect_http_status = None;
         inst.failed = false;
         inst.report_seen = false;
+        inst.stdout_drained = stdout.is_none();
+        inst.exit_seen_at = None;
         inst.kicked = false;
+        inst.connect_retry = ConnectRetry::Default;
         inst.ui_unsupported = false;
         inst.stopping = None;
         inst.rejoin_at = None;
@@ -715,6 +800,10 @@ impl Manager {
                         }
                     }
                 }
+                let mut inner = manager.inner.lock().unwrap();
+                if let Some(inst) = inner.instances.iter_mut().find(|i| i.id == id && i.generation == generation) {
+                    inst.stdout_drained = true;
+                }
             });
         }
         if let Some(stderr) = stderr {
@@ -751,6 +840,14 @@ impl Manager {
             return;
         };
         let kind = frame["kind"].as_str().unwrap_or("").to_owned();
+        // A final report ends this generation even if worker teardown
+        // is still in progress. Never revive it with buffered telemetry.
+        if inner.instances[index].report_seen
+            || inner.instances[index].ended_at.is_some()
+            || (kind == "telemetry" && inner.instances[index].exit_seen_at.is_some())
+        {
+            return;
+        }
         match kind.as_str() {
             // A script's setclipboard, for the app to copy (rove-web clients).
             "clipboard" => {
@@ -763,6 +860,14 @@ impl Manager {
                 let became_ready;
                 {
                     let inst = &mut inner.instances[index];
+                    if !inst.accept_allocation(data) {
+                        return;
+                    }
+                    if inst.allocation_seq.is_none() && (data["phase"] == "teleporting"
+                        || matches!((inst.job_id.as_deref(), data["job_id"].as_str()),
+                            (Some(old), Some(new)) if old != new)) {
+                        inst.reset_connection();
+                    }
                     if let Some(phase) = data["phase"].as_str() {
                         if phase == "connected" && inst.connected_at.is_none() {
                             inst.connected_at = Some(util::now_ms());
@@ -770,8 +875,18 @@ impl Manager {
                         inst.phase = phase.to_owned();
                     }
                     let ready = data["luau_ready"].as_bool().unwrap_or(false);
+                    inst.readiness.observe(data);
                     became_ready = ready && !inst.luau_ready;
                     inst.luau_ready = ready;
+                    inst.load_stage = if inst.phase == "connected" && !ready {
+                        ["globals", "world", "local_player", "runtime"].into_iter()
+                            .find(|stage| data["load_stage"] == *stage)
+                    } else {
+                        None
+                    };
+                    inst.load_progress = inst.load_stage.and_then(|_| {
+                        LoadProgress::deserialize(&data["load_progress"]).ok()
+                    });
                     if let Some(rss) = data["rss_bytes"].as_u64() {
                         inst.rss = rss;
                     }
@@ -793,7 +908,7 @@ impl Manager {
                     if let Some(place) = data["place_id"].as_u64() {
                         inst.place_id = Some(place);
                     }
-                    if let Some(job) = data["job_id"].as_str() {
+                    if let Some(job) = data["job_id"].as_str().filter(|_| inst.phase != "teleporting") {
                         inst.job_id = Some(job.to_owned());
                     }
                 }
@@ -803,13 +918,26 @@ impl Manager {
             }
             "joined" => {
                 let inst = &mut inner.instances[index];
+                if !inst.accept_allocation(&frame) {
+                    return;
+                }
+                // A fast teleport may skip the teleporting sample entirely.
+                // Conversely, a new server's first telemetry can beat its
+                // queued assignment event. Do not erase that fresh state.
+                let already_connected = inst.phase == "connected"
+                    && (inst.allocation_seq.is_some() || (inst.job_id.is_some()
+                        && inst.job_id.as_deref() == frame["job_id"].as_str()));
+                if !already_connected {
+                    inst.reset_connection();
+                    inst.phase = "connecting".into();
+                }
                 inst.place_id = frame["place_id"].as_u64().or(inst.place_id);
                 inst.job_id = frame["job_id"].as_str().map(str::to_owned).or(inst.job_id.take());
                 inst.user_id = frame["user_id"].as_u64();
                 inst.user_name = frame["user_name"].as_str().map(str::to_owned).or(inst.user_name.take());
                 inst.display_name = frame["display_name"].as_str().map(str::to_owned);
                 let text = format!(
-                    "Joined {} as {}{}",
+                    "Server assigned for {} as {}{}",
                     inst.spec.game_name.clone().unwrap_or_else(|| format!("place {}", inst.place_id.unwrap_or(0))),
                     inst.display_name.clone().unwrap_or_default(),
                     inst.job_id.as_ref().map(|j| format!(" · server {}", &j[..j.len().min(8)])).unwrap_or_default()
@@ -871,6 +999,12 @@ impl Manager {
                 inner.log(id, "error", message);
             }
             "finished" => {
+                let mut frame = frame;
+                if !inner.instances[index].spec.sandbox {
+                    if let Some(report) = frame.get_mut("report") {
+                        check_legacy_join(report, &inner.instances[index].readiness);
+                    }
+                }
                 let report = &frame["report"];
                 // Keep the last report per client on disk for diagnosing disconnects
                 // (reports/<client #>.json). Overwritten each session; never sent anywhere.
@@ -930,11 +1064,34 @@ impl Manager {
                 };
                 let reason = if stopped || report["kick_message"].is_string() || reason.contains(" · ") { reason } else { format!("{reason}{closed_by}") };
                 let kicked = game_kick(report);
+                inner.ui_waiters.retain(|_, w| w.instance != id);
                 let inst = &mut inner.instances[index];
                 inst.report_seen = true;
+                inst.load_stage = None;
+                inst.load_progress = None;
+                inst.ended_at.get_or_insert_with(util::now_ms);
+                inst.luau_ready = false;
+                inst.stdin = None;
                 inst.kicked = kicked;
                 inst.failed = !ok || kicked;
                 inst.end_reason = Some(reason.clone());
+                inst.connect_http_status = rejected_connect_status(report);
+                inst.connect_retry = if report["ok"] == false && report["game_authentication_attempted"] == false {
+                    match report["connect_retryable"].as_bool() {
+                        Some(false) => ConnectRetry::Stop,
+                        Some(true) if report["server_full"] != true && inst.connect_http_status != Some(404) =>
+                            ConnectRetry::KeepServer,
+                        _ => ConnectRetry::Default,
+                    }
+                } else { ConnectRetry::Default };
+                // A fresh worker would reset the hop/session budget and
+                // turn a bounded teleport chain into another lobby join.
+                // Older workers sent the reason but no explicit retry policy.
+                // Stop this generation without changing the user's launch options.
+                if matches!(report["teleport_reason"].as_str(), Some("hop_limit" | "session_time_used"
+                    | "account_check" | "rate_limited" | "rejected" | "pending")) {
+                    inst.connect_retry = ConnectRetry::Stop;
+                }
                 if stopped && inst.stopping.is_none() {
                     inst.stopping = Some(util::now_ms());
                 }
@@ -1085,12 +1242,13 @@ impl Manager {
         let mut leaving = Vec::new();
         for inst in inner.instances.iter_mut().filter(|i| ids.contains(&i.id)) {
             inst.rejoin_at = None;
-            if inst.alive() && inst.stopping.is_none() {
+            // Leave also cancels a future rejoin while the exit report drains.
+            if inst.child.is_some() && inst.stopping.is_none() {
                 inst.stopping = Some(now);
                 if let Some(stdin) = inst.stdin.as_mut() {
                     let _ = send(stdin, &json!({"op":"leave"}));
+                    leaving.push(inst.id);
                 }
-                leaving.push(inst.id);
             }
         }
         for id in leaving {
@@ -1108,7 +1266,7 @@ impl Manager {
         let mut inner = self.inner.lock().unwrap();
         inner
             .instances
-            .retain(|i| !(ids.contains(&i.id) && !i.alive() && i.rejoin_at.is_none()));
+            .retain(|i| !(ids.contains(&i.id) && i.child.is_none() && i.rejoin_at.is_none()));
     }
 
     pub fn kill_all(&self) {
@@ -1346,9 +1504,24 @@ impl Manager {
                 for (index, inst) in inner.instances.iter_mut().enumerate() {
                     if let Some(child) = inst.child.as_mut() {
                         match child.try_wait() {
-                            Ok(Some(status)) => exited.push((index, Some(status))),
+                            Ok(Some(status)) => {
+                                // try_wait caches the status. Give the stdout thread
+                                // time to dispatch a buffered stop/kick before we
+                                // classify the exit or schedule another session.
+                                let at = *inst.exit_seen_at.get_or_insert(now);
+                                inst.stdin = None;
+                                inst.luau_ready = false;
+                                if inst.report_seen || inst.stdout_drained
+                                    || now.saturating_sub(at) >= REPORT_DRAIN_MS
+                                {
+                                    exited.push((index, Some(status)));
+                                }
+                            }
                             Ok(None) => {
-                                if inst.stopping.is_some_and(|at| now.saturating_sub(at) > 6000) {
+                                // A finished worker can hang joining its threads.
+                                // Keep its process handle until reaped; don't mark
+                                // this as a user stop (that would change rejoin).
+                                if inst.stopping.or(inst.ended_at).is_some_and(|at| now.saturating_sub(at) > 6000) {
                                     let _ = child.kill();
                                 }
                             }
@@ -1401,7 +1574,7 @@ impl Manager {
                         }
                     }
                 }
-                let any_alive = inner.instances.iter().any(|i| i.alive() || i.rejoin_at.is_some());
+                let any_alive = inner.instances.iter().any(|i| i.child.is_some() || i.rejoin_at.is_some());
                 let logs = inner.flush_logs(now);
                 // Client cards refresh twice a second, not on every batch of log lines.
                 let views = if now.saturating_sub(last_emit) >= 500 {
@@ -1441,11 +1614,13 @@ impl Manager {
         let (schedule, note) = {
             let inst = &mut inner.instances[index];
             inst.child = None;
+            inst.load_stage = None;
+            inst.load_progress = None;
             inst.stdin = None;
             inst.pid = None;
             inst.luau_ready = false;
             inst.cpu = 0.0;
-            inst.ended_at = Some(now);
+            inst.ended_at.get_or_insert(now);
             if let Some(path) = inst.handoff.take() {
                 let _ = std::fs::remove_file(path);
             }
@@ -1459,6 +1634,8 @@ impl Manager {
             }
             let planned = inst.stopping.is_some()
                 || inst.kicked
+                || inst.connect_retry == ConnectRetry::Stop
+                || matches!(inst.connect_http_status, Some(401 | 403 | 429))
                 || inst.spec.sandbox
                 || (!inst.failed
                     && !inst.spec.options.endless
@@ -1473,7 +1650,9 @@ impl Manager {
                     inst.rejoin_at = Some(now + delay);
                     // A chosen server that refused the join (full, shut down,
                     // restricted) will refuse again: let Roblox pick one.
-                    let any_server = inst.connected_at.is_none() && inst.spec.job_id.take().is_some();
+                    let any_server = inst.connected_at.is_none()
+                        && inst.connect_retry != ConnectRetry::KeepServer
+                        && inst.spec.job_id.take().is_some();
                     (true, format!(
                         "Rejoining{} in {} s (attempt {} of {})",
                         if any_server { " any server" } else { "" },
@@ -1493,6 +1672,61 @@ impl Manager {
         if !note.is_empty() {
             inner.log(id, if schedule { "notice" } else { "error" }, note);
         }
+    }
+}
+
+// Teardown can emit a final connected sample with Luau already shut down.
+// Keep positive evidence for this allocation and require sustained negative
+// evidence before interpreting a legacy session with no world counters.
+#[derive(Default)]
+struct JoinReadiness {
+    seen: bool,
+    first_wait: Option<f64>,
+    sustained_wait: bool,
+}
+
+impl JoinReadiness {
+    fn observe(&mut self, data: &Value) {
+        if data["phase"] != "connected" {
+            return;
+        }
+        if data["luau_ready"] == true {
+            self.seen = true;
+        } else if data["luau_ready"] == false && !self.seen {
+            if let Some(at) = data["connected_seconds"].as_f64() {
+                let start = *self.first_wait.get_or_insert(at);
+                self.sustained_wait |= at - start >= 10.;
+            }
+        }
+    }
+}
+
+// A missing character alone isn't evidence: games can disable spawn.
+fn check_legacy_join(report: &mut Value, readiness: &JoinReadiness) {
+    let empty = report["world_nodes"].as_u64() == Some(0);
+    let waiting = report["world_nodes"].is_null() && readiness.sustained_wait;
+    if report["ok"] == true && report["stage"] == "receive_duration_complete"
+        && report["stopped_by_user"] != true && report["join_ready_seen"] != true
+        && !readiness.seen && (empty || waiting) && report["player_spawned"] == false
+        && report["error"].is_null() && report["transport_error"].is_null()
+    {
+        report["ok"] = json!(false);
+        report["stage"] = json!("join_incomplete");
+        report["error"] = json!(if empty {
+            "Connected, but the session ended without loading any world objects."
+        } else {
+            "Connected, but the worker never reported Luau ready before the session ended."
+        });
+    }
+}
+
+fn rejected_connect_status(report: &Value) -> Option<u16> {
+    if report["stage"] != "connection_rejected" || report["ok"] != false {
+        return None;
+    }
+    match report["connect_http_status"].as_u64()? {
+        status @ (100..=199 | 201..=599) => Some(status as u16),
+        _ => None,
     }
 }
 
@@ -1524,7 +1758,40 @@ fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn render_metrics_are_optional_bounded_and_forwarded() {
+        let request = |metrics| super::UiRequest::Render { after: Some(7), parts: true, metrics };
+        let metrics = serde_json::json!({"backend":"webgl","gpuFrameMs":1.25,"drawCalls":5});
+        let valid = request(Some(metrics.clone()));
+        valid.check().unwrap();
+        assert_eq!(valid.frame(2), serde_json::json!({"op":"ui_render","id":2,"after":7,"metrics":metrics}));
+        assert!(request(None).frame(3).get("metrics").is_none());
+        assert!(request(Some(serde_json::json!([]))).check().is_err());
+        assert!(request(Some(serde_json::json!({"backend":"x".repeat(1024)}))).check().is_err());
+    }
+
     use super::*;
+
+    #[test]
+    fn legacy_duration_without_a_world_is_not_a_join() {
+        let trace = json!({"ok":true,"stage":"receive_duration_complete","connected_seconds":25,
+            "application_messages_received":1607,"world_nodes":0,"player_spawned":false});
+        let mut report = trace.clone();
+        check_legacy_join(&mut report, &JoinReadiness::default());
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["stage"], "join_incomplete");
+        for (key, value) in [
+            ("world_nodes", json!(1)), ("world_nodes", Value::Null), ("join_ready_seen", json!(true)),
+            ("stopped_by_user", json!(true)), ("stage", json!("teleport_requested")),
+            ("error", json!("existing failure")), ("player_spawned", json!(true)),
+        ] {
+            let mut other = trace.clone();
+            other[key] = value;
+            let original = other.clone();
+            check_legacy_join(&mut other, &JoinReadiness::default());
+            assert_eq!(other, original);
+        }
+    }
 
     #[test]
     fn api_result_lines_leave_the_console() {
@@ -1540,6 +1807,76 @@ mod tests {
         assert_eq!(marks, vec!["@@rove-api@@ j1 ok number:1".to_owned()], "the same line twice is one result");
         // Only at the start of a line.
         assert!(take_api_marks(&json!({"output": "say @@rove-api@@ x"})).1.is_empty());
+    }
+
+    #[test]
+    fn connect_status_requires_a_rejected_session() {
+        for status in [json!(200), json!(600), json!("403"), Value::Null] {
+            assert_eq!(rejected_connect_status(&json!({
+                "ok":false,"stage":"connection_rejected","connect_http_status":status
+            })), None);
+        }
+        assert_eq!(rejected_connect_status(&json!({"ok":false,"stage":"world","connect_http_status":403})), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_failure_obeys_worker_retry_policy_without_changing_user_settings() {
+        for (retry, full) in [(false,false), (true,false), (true,true)] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            {
+                let mut inner = manager.inner.lock().unwrap();
+                inner.instances[0].spec.sandbox = false;
+                inner.instances[0].spec.options.auto_rejoin = true;
+                inner.instances[0].spec.job_id = Some("chosen-server".into());
+            }
+            manager.on_frame(id, generation, json!({"kind":"joined","allocation_seq":0}));
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":false,"connect_retryable":retry,"game_authentication_attempted":false,"server_full":full,
+                "error":"Game connection failed before replication."
+            }}));
+            wait("worker exit", || manager.inner.lock().unwrap().instances[0].child.is_none());
+            let view = manager.views().remove(0);
+            assert!(manager.inner.lock().unwrap().instances[0].spec.options.auto_rejoin);
+            assert_eq!(manager.inner.lock().unwrap().instances[0].spec.job_id.is_some(), !full);
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(view.rejoin_at.is_some(), retry);
+            assert!(view.failed && !view.luau_ready);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_connection_ends_loading_and_limits_retries_for_this_generation() {
+        for (status, retry) in [(401,false),(403,false),(429,false),(404,true),(503,true)] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            {
+                let mut inner = manager.inner.lock().unwrap();
+                inner.instances[0].spec.sandbox = false;
+                inner.instances[0].spec.options.auto_rejoin = true;
+            }
+            manager.on_frame(id, generation, json!({"kind":"joined","allocation_seq":0}));
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":false,"stage":"connection_rejected","connect_http_status":status,
+                "error":"Game connection rejected before replication."
+            }}));
+            manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
+                "phase":"connected","load_stage":"world","luau_ready":false
+            }}));
+            wait("worker exit", || manager.inner.lock().unwrap().instances[0].child.is_none());
+            let view = manager.views().remove(0);
+            assert!(manager.inner.lock().unwrap().instances[0].spec.options.auto_rejoin);
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(view.connect_http_status, Some(status));
+            assert!(view.failed && view.ended_at.is_some() && !view.luau_ready);
+            assert!(view.load_stage.is_none() && view.load_progress.is_none());
+            assert_eq!(view.rejoin_at.is_some(), retry);
+            assert_eq!(view.status, if retry { "rejoining" } else { "error" });
+        }
     }
 
     #[test]
@@ -1562,6 +1899,325 @@ mod tests {
         ] {
             assert!(!game_kick(&report), "{report}");
         }
+    }
+
+    #[cfg(unix)]
+    fn test_worker(body: &str) -> (Arc<Manager>, PathBuf, u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rove-stuck-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("worker");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
+        let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: true, place_id: None, job_id: None,
+            private_link: None, game_name: None, options };
+        let id = manager.spawn(spec, None).unwrap();
+        (manager, dir, id)
+    }
+
+    #[cfg(unix)]
+    fn finished_worker(teardown: &str) -> (Arc<Manager>, PathBuf, u32) {
+        let frames = r#"echo '{"kind":"telemetry","data":{"phase":"connected","luau_ready":false}}'
+echo '{"kind":"finished","report":{"ok":false,"error":"world load failed"}}'
+"#;
+        test_worker(&format!("{frames}{teardown}"))
+    }
+
+    #[cfg(unix)]
+    fn buffered_exit(expire: bool, leave: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+        let dir = std::env::temp_dir().join(format!("rove-drain-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("worker");
+        std::fs::write(&script, r#"#!/bin/sh
+echo '{"kind":"clipboard","text":"test"}'
+IFS= read -r line
+echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Pause stdout dispatch outside the manager lock until the ticker
+        // has observed process exit, leaving the final frame buffered.
+        let (tx, rx) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let manager = Manager::new(Arc::new(move |event, _| {
+            if event == "rove://clipboard" {
+                tx.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }), script, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: true, endless: false };
+        let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: true, place_id: None, job_id: None,
+            private_link: None, game_name: None, options };
+        manager.spawn(spec, None).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let inst = &mut inner.instances[0];
+            inst.spec.sandbox = false;
+            writeln!(inst.stdin.as_mut().unwrap(), "exit").unwrap();
+        }
+        wait("process exit", || manager.inner.lock().unwrap().instances[0].exit_seen_at.is_some());
+        let early = manager.views().remove(0);
+        if leave {
+            manager.stop(&[early.id]);
+        }
+        if expire {
+            manager.inner.lock().unwrap().instances[0].exit_seen_at = Some(util::now_ms() - REPORT_DRAIN_MS);
+            wait("exit fallback", || manager.views()[0].ended_at.is_some());
+        }
+        release.send(()).unwrap();
+        wait("stdout drain", || {
+            let inner = manager.inner.lock().unwrap();
+            inner.instances[0].stdout_drained && inner.instances[0].child.is_none()
+        });
+        let view = manager.views().remove(0);
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!early.failed && early.rejoin_at.is_none());
+        if expire && !leave {
+            assert!(view.failed && view.rejoin_at.is_some());
+            assert_eq!(view.end_reason.as_deref(), Some("The client exited (code 0)"));
+        } else {
+            assert!(!view.failed && view.rejoin_at.is_none());
+            assert_eq!(view.end_reason.as_deref(), Some("Left the game"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_drains_buffered_stop_before_rejoin_decision() {
+        buffered_exit(false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_bounds_drain_and_ignores_stale_report() {
+        buffered_exit(true, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_leave_during_drain_prevents_rejoin() {
+        buffered_exit(true, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_worker_readiness_is_per_allocation_and_survives_teardown() {
+        for (ready, teleport, failed) in [(true, false, false), (true, true, true), (false, false, true)] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            manager.inner.lock().unwrap().instances[0].spec.sandbox = false;
+            let sample = |time, ready| manager.on_frame(id, generation, json!({
+                "kind":"telemetry","data":{"phase":"connected","connected_seconds":time,"luau_ready":ready}
+            }));
+            sample(0., false);
+            sample(1.02, ready);
+            if teleport {
+                manager.on_frame(id, generation, json!({"kind":"joined","place_id":2}));
+                sample(0., false);
+            }
+            sample(24.98, false);
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":true,"stage":"receive_duration_complete","player_spawned":false,"connected_seconds":25
+            }}));
+            assert_eq!(manager.views()[0].failed, failed, "ready={ready}, teleport={teleport}");
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teleport_limits_do_not_restart_the_lobby() {
+        for (reason, ok, retry) in [
+            ("session_time_used", true, false),
+            ("hop_limit", false, false),
+            ("account_check", false, false),
+            ("rate_limited", false, false),
+            ("rejected", false, false),
+            ("pending", false, false),
+            ("temporarily_unavailable", false, true),
+            ("request_failed", false, true),
+        ] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            {
+                let mut inner = manager.inner.lock().unwrap();
+                inner.instances[0].spec.sandbox = false;
+                inner.instances[0].spec.options.auto_rejoin = true;
+            }
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":ok,"stage":if ok {"session_time_used"} else {"teleport_failed"},
+                "teleport_reason":reason
+            }}));
+            wait("worker exit", || manager.inner.lock().unwrap().instances[0].child.is_none());
+            let view = manager.views().remove(0);
+            assert!(manager.inner.lock().unwrap().instances[0].spec.options.auto_rejoin);
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(view.rejoin_at.is_some(), retry, "{reason}");
+            assert_eq!(view.failed, !ok);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teleport_sequence_orders_reused_and_missing_job_ids() {
+        let (manager, dir, id) = test_worker("IFS= read -r line");
+        let generation = manager.views()[0].generation;
+        let sample = |seq, job: Option<&str>, ready| manager.on_frame(id, generation, json!({
+            "kind":"telemetry","data":{"phase":"connected","job_id":job,
+                "allocation_seq":seq,"luau_ready":ready,"rtt_ms":32}
+        }));
+        let assign = |seq, job: Option<&str>| manager.on_frame(id, generation, json!({
+            "kind":"joined","allocation_seq":seq,"job_id":job
+        }));
+        sample(0, Some("same"), true);
+        assign(1, Some("same"));
+        sample(0, Some("same"), true);
+        let view = &manager.views()[0];
+        assert!(!view.luau_ready && view.rtt_ms.is_none());
+        assert_eq!(view.phase, "connecting");
+        sample(2, None, true);
+        assign(1, Some("same"));
+        assign(2, None);
+        let view = &manager.views()[0];
+        assert!(view.luau_ready && view.job_id.is_none());
+        assert_eq!(view.phase, "connected");
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teleport_assignment_drops_old_progress_but_preserves_new_server_samples() {
+        let (manager, dir, id) = test_worker("IFS= read -r line");
+        let generation = manager.views()[0].generation;
+        let sample = |job, ready| manager.on_frame(id, generation, json!({
+            "kind":"telemetry","data":{"phase":"connected","job_id":job,
+                "load_stage":"world","luau_ready":ready,"active_jobs":4,
+                "rtt_ms":22,"load_progress":{"schema_received":true,"world_nodes":3,
+                "world_packets_committed":1,"world_packets_rejected":0}}
+        }));
+        let assign = |job| manager.on_frame(id, generation, json!({
+            "kind":"joined","job_id":job,"teleported":true
+        }));
+        sample("first", false);
+        assign("second");
+        let view = &manager.views()[0];
+        assert_eq!(view.phase, "connecting");
+        assert!(view.load_stage.is_none() && view.load_progress.is_none());
+        assert_eq!(view.active_jobs, 0);
+        assert!(view.rtt_ms.is_none());
+        sample("second", true);
+        assign("third");
+        assert!(!manager.views()[0].luau_ready);
+        sample("fourth", true);
+        assign("fourth");
+        assert!(manager.views()[0].luau_ready);
+        assert_eq!(manager.views()[0].phase, "connected");
+        sample("fifth", false);
+        assign("fifth");
+        assert!(!manager.inner.lock().unwrap().instances[0].readiness.seen);
+        assert_eq!(manager.views()[0].load_stage, Some("world"));
+        assert!(manager.views()[0].load_progress.is_some());
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_stage_reaches_client_views_and_clears_on_transition() {
+        let (manager, dir, id) = test_worker("IFS= read -r line");
+        let generation = manager.views()[0].generation;
+        for (phase, stage, ready, expected) in [
+            ("connected", "globals", false, Some("globals")),
+            ("connected", "world", false, Some("world")),
+            ("connected", "local_player", false, Some("local_player")),
+            ("connected", "runtime", false, Some("runtime")),
+            ("connected", "runtime", true, None),
+            ("teleporting", "world", false, None),
+            ("connected", "unknown", false, None),
+        ] {
+            manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
+                "phase":phase,"load_stage":stage,"luau_ready":ready,
+                "load_progress":{"schema_received":true,"world_nodes":47,
+                    "world_packets_committed":9,"world_packets_rejected":2,"unknown":123}
+            }}));
+            assert_eq!(manager.views()[0].load_stage, expected);
+            let view = json!(&manager.views()[0]);
+            if expected.is_some() {
+                assert_eq!(view["load_progress"], json!({"schema_received":true,"world_nodes":47,
+                    "world_packets_committed":9,"world_packets_rejected":2}));
+            } else {
+                assert!(view.get("load_progress").is_none());
+            }
+        }
+        for progress in [Value::Null, json!({"world_nodes":-1})] {
+            manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
+                "phase":"connected","load_stage":"world","load_progress":progress
+            }}));
+            assert!(manager.views()[0].load_progress.is_none());
+        }
+        for stall in [json!("world"), json!("connection"), json!("runtime"), Value::Null] {
+            manager.on_frame(id, generation, json!({"kind":"telemetry","data":{
+                "phase":"connected","load_stage":"world","luau_ready":false,
+                "load_progress":{"schema_received":true,"world_nodes":47,"stall":stall,
+                    "world_packets_committed":9,"world_packets_rejected":2}
+            }}));
+            let view = json!(&manager.views()[0]);
+            assert_eq!(view["load_progress"]["stall"], stall);
+            assert_eq!(view["load_progress"]["world_nodes"], 47);
+        }
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_is_terminal_even_when_teardown_hangs() {
+        let (manager, dir, id) = finished_worker("exec sleep 30");
+        wait("failure report", || manager.views()[0].failed);
+        let view = manager.views().remove(0);
+        assert_eq!(view.status, "error");
+        assert!(view.ended_at.is_some());
+        manager.clear(&[id]);
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let inst = &mut inner.instances[0];
+            assert!(!inst.alive() && inst.child.is_some());
+            inst.ended_at = Some(util::now_ms() - 7000);
+        }
+        wait("worker reap", || manager.inner.lock().unwrap().instances[0].child.is_none());
+        assert_eq!(manager.views()[0].end_reason.as_deref(), Some("world load failed"));
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_worker_releases_input_and_cannot_restore_loading() {
+        let (manager, dir, _) = finished_worker(r#"echo '{"kind":"telemetry","data":{"phase":"connected","luau_ready":true}}'
+while IFS= read -r line; do :; done"#);
+        wait("failure report", || manager.views()[0].failed);
+        let start = std::time::Instant::now();
+        while manager.inner.lock().unwrap().instances[0].child.is_some() && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let exited = manager.inner.lock().unwrap().instances[0].child.is_none();
+        let view = manager.views().remove(0);
+        manager.kill_all();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(view.status, "error");
+        assert!(exited, "worker still waiting for EOF");
+        assert!(!view.luau_ready);
+        assert!(view.ended_at.is_some());
+        assert_eq!(view.end_reason.as_deref(), Some("world load failed"));
     }
 
     fn worker() -> Option<PathBuf> {
@@ -1634,25 +2290,25 @@ done
         runtime.block_on(async {
             use UiRequest::*;
             // Unknown client, bad requests: refused before anything is sent.
-            assert_eq!(manager.ui_request(999, Render { after: None, parts: false }).await.unwrap_err(), "That client is gone");
-            assert!(manager.ui_request(id, Render { after: Some(0), parts: false }).await.is_err());
+            assert_eq!(manager.ui_request(999, Render { after: None, parts: false, metrics: None }).await.unwrap_err(), "That client is gone");
+            assert!(manager.ui_request(id, Render { after: Some(0), parts: false, metrics: None }).await.is_err());
             assert!(manager.ui_request(id, Gui(json!("click"))).await.is_err());
             let big = json!({"kind":"text","id":"x","text":"a".repeat(20_000)});
             assert!(manager.ui_request(id, Gui(big)).await.unwrap_err().contains("too large"));
             // Four renders in flight, answered in reverse: each gets its own.
-            let replies = futures::future::join_all((0..4).map(|_| manager.ui_request(id, Render { after: None, parts: false }))).await;
+            let replies = futures::future::join_all((0..4).map(|_| manager.ui_request(id, Render { after: None, parts: false, metrics: None }))).await;
             let samples: Vec<u64> = replies.iter().map(|r| r.as_ref().unwrap()["sample"].as_u64().unwrap()).collect();
             let mut sorted = samples.clone();
             sorted.sort_unstable();
             sorted.dedup();
             assert_eq!(sorted.len(), 4, "{samples:?}");
             // parts:true is passed through.
-            assert_eq!(manager.ui_request(id, Render { after: None, parts: true }).await.unwrap()["parts"], true);
+            assert_eq!(manager.ui_request(id, Render { after: None, parts: true, metrics: None }).await.unwrap()["parts"], true);
             // A worker error comes back as Err with its message.
             let gui = manager.ui_request(id, Gui(json!({"kind":"click","id":"x"}))).await;
             assert_eq!(gui.unwrap_err(), "GUI target is not attached");
             // No reply: a timeout, and the waiter is cleaned up.
-            let slow = manager.ui_request(id, Render { after: Some(5), parts: false }).await;
+            let slow = manager.ui_request(id, Render { after: Some(5), parts: false, metrics: None }).await;
             assert_eq!(slow.unwrap_err(), "The client didn't answer in time");
             assert!(manager.inner.lock().unwrap().ui_waiters.is_empty());
             // An old worker: refused once, then failed fast.
@@ -1664,7 +2320,7 @@ done
             let gone = manager.ui_request(id, Display(json!({"size":[800,600]}))).await;
             assert_eq!(gone.unwrap_err(), "The client exited");
             assert_eq!(
-                manager.ui_request(id, Render { after: None, parts: false }).await.unwrap_err(),
+                manager.ui_request(id, Render { after: None, parts: false, metrics: None }).await.unwrap_err(),
                 "That client isn't running"
             );
         });

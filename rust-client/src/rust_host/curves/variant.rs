@@ -374,9 +374,8 @@ pub(super) fn insert_key(
         mismatch(lua, ctx)?;
         return insertion_result(lua, false, -1);
     }
-    let mut next = keys.clone();
-    let (added, index) = insert_sorted(&mut next, key, |k| k.time as f64)?;
-    commit(lua, ctx, id, Data::Variant(next))?;
+    let (next, added, index) = insert_sorted(keys, key, |k| k.time as f64, Data::Variant)?;
+    commit(lua, ctx, id, next)?;
     insertion_result(lua, added, index as i64 + 1)
 }
 

@@ -113,15 +113,12 @@ end
 -- Control points live here, keyed by instance id: Roblox keeps them off the
 -- property list, reachable only through these methods.
 local paths = {}
+M.paths = paths
 local MAX_POINTS = 100 -- Path2D:GetMaxControlPoints()
 
+local empty = table.freeze({})
 local function points(id)
-    local list = paths[id]
-    if not list then
-        list = {}
-        paths[id] = list
-    end
-    return list
+    return paths[id] or empty
 end
 
 local function checkPoint(point)
@@ -149,9 +146,6 @@ local function drawingParent(path)
     return parent
 end
 
-function M.Path2DGetControlPoints(id)
-    return table.clone(points(id))
-end
 function M.Path2DSetControlPoints(id, list)
     if type(list) ~= "table" then
         error("Unable to cast " .. typeof(list) .. " to Array", 0)
@@ -163,7 +157,7 @@ function M.Path2DSetControlPoints(id, list)
         end
         copy[i] = checkPoint(point)
     end
-    paths[id] = copy
+    paths[id] = if #copy > 0 then copy else nil
     if #list > MAX_POINTS then
         error(string.format("Path2D:SetControlPoints() only supports %d control points.", MAX_POINTS), 0)
     end
@@ -180,11 +174,16 @@ function M.Path2DInsertControlPoint(path, id, index, point)
     end
     checkPoint(point)
     drawingParent(path)
+    if list == empty then
+        list = {}
+        paths[id] = list
+    end
     table.insert(list, index, point)
 end
 function M.Path2DRemoveControlPoint(id, index)
     local list = points(id)
     table.remove(list, checkIndex("RemoveControlPoint", index, #list))
+    if #list == 0 then paths[id] = nil end
 end
 function M.Path2DUpdateControlPoint(path, id, index, point)
     local list = points(id)
@@ -192,9 +191,6 @@ function M.Path2DUpdateControlPoint(path, id, index, point)
     checkPoint(point)
     drawingParent(path)
     list[index] = point
-end
-function M.Path2DGetMaxControlPoints()
-    return MAX_POINTS
 end
 
 -- Geometry. Points resolve against the parent's absolute rectangle
@@ -569,19 +565,105 @@ macro_rules! path_method {
         }
     };
 }
-path_method!(path_get_control_points, "Path2DGetControlPoints", false);
+#[cfg(test)]
+#[test]
+fn path2d_tree_clones_keep_independent_lists_and_release_them() -> mlua::Result<()> {
+    let (lua, _ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        frame = Instance.new("Frame")
+        original = Instance.new("Path2D", frame)
+        point = Path2DControlPoint.new(UDim2.fromOffset(2,4))
+        original:InsertControlPoint(1, point)
+        original:InsertControlPoint(2, Path2DControlPoint.new(UDim2.fromOffset(5,8)))
+        copy = frame:Clone()
+        assert(#copy.Path2D:GetControlPoints() == 2)
+        assert(copy.Path2D:GetLength() == 5)
+        original:RemoveControlPoint(2)
+        assert(copy.Path2D:GetLength() == 5)
+        copy.Path2D:UpdateControlPoint(1, Path2DControlPoint.new(UDim2.fromOffset(9,9)))
+        assert(original:GetControlPoint(1).Position == point.Position)
+        frame:Destroy()
+        assert(#copy.Path2D:GetControlPoints() == 2)
+    "#).exec()?;
+    let paths = path_lists(&lua)?.unwrap();
+    let count = || paths.clone().pairs::<String, Table>().count();
+    assert_eq!(count(), 1);
+    lua.load("copy.Path2D:SetControlPoints({})").exec()?;
+    assert_eq!(count(), 0);
+    lua.load("copy.Path2D:InsertControlPoint(1, point); copy.Path2D:RemoveControlPoint(1)").exec()?;
+    assert_eq!(count(), 0);
+    lua.load("copy.Path2D:SetControlPoints({point}); copy:Destroy()").exec()?;
+    assert_eq!(count(), 0);
+    Ok(())
+}
+
+fn path_lists(lua: &Lua) -> mlua::Result<Option<Table>> {
+    lua.named_registry_value::<Option<Table>>(COMPAT_KEY)?
+        .map(|module| module.raw_get("paths")).transpose()
+}
+
+fn copy_points(lua: &Lua, list: Table) -> mlua::Result<Table> {
+    let len = list.raw_len();
+    let copy = lua.create_table_with_capacity(len, 0)?;
+    for i in 1..=len {
+        copy.raw_set(i, list.raw_get::<Value>(i)?)?;
+    }
+    Ok(copy)
+}
+
+pub(super) fn clone_paths(lua: &Lua, pairs: &[(&str, &str)]) -> mlua::Result<()> {
+    if pairs.is_empty() { return Ok(()); }
+    let Some(paths) = path_lists(lua)? else { return Ok(()) };
+    for &(source, target) in pairs {
+        if let Some(list) = paths.raw_get_existing_str::<Option<Table>>(source.as_bytes())? {
+            paths.raw_set(target, copy_points(lua, list)?)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn forget_path(lua: &Lua, id: &str) -> mlua::Result<()> {
+    if let Some(paths) = path_lists(lua)? {
+        if paths.raw_get_existing_str::<Option<Table>>(id.as_bytes())?.is_some() {
+            paths.raw_set(id, Value::Nil)?;
+        }
+    }
+    Ok(())
+}
+
+fn path_get_control_points(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    let list = match path_lists(lua)? {
+        Some(paths) => paths.raw_get_existing_str::<Option<Table>>(id.as_bytes())?,
+        None => None,
+    };
+    let copy = match list {
+        Some(list) => copy_points(lua, list)?,
+        None => lua.create_table()?,
+    };
+    Ok(MultiValue::from_vec(vec![Value::Table(copy)]))
+}
+
+fn path_get_max_control_points(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_vec(vec![Value::Integer(100)]))
+}
+
+fn path_get_length(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let parent = ctx.borrow().nodes.live_parent(id);
+    if !parent.is_some_and(|p| world::is_a(ctx, &p, "GuiBase2d")) {
+        return Err(mlua::Error::RuntimeError("Attempting to use Path2D with invalid parent".into()));
+    }
+    call_path(lua, ctx, id, "Path2DGetLength", true, args)
+}
 path_method!(path_set_control_points, "Path2DSetControlPoints", false);
 path_method!(path_get_control_point, "Path2DGetControlPoint", false);
 path_method!(path_insert_control_point, "Path2DInsertControlPoint", true);
 path_method!(path_remove_control_point, "Path2DRemoveControlPoint", false);
 path_method!(path_update_control_point, "Path2DUpdateControlPoint", true);
-path_method!(path_get_max_control_points, "Path2DGetMaxControlPoints", false);
 path_method!(path_get_segment_count, "Path2DGetSegmentCount", true);
 path_method!(path_get_position_on_curve, "Path2DGetPositionOnCurve", true);
 path_method!(path_get_position_on_curve_arc, "Path2DGetPositionOnCurveArcLength", true);
 path_method!(path_get_tangent_on_curve, "Path2DGetTangentOnCurve", true);
 path_method!(path_get_tangent_on_curve_arc, "Path2DGetTangentOnCurveArcLength", true);
-path_method!(path_get_length, "Path2DGetLength", true);
 path_method!(path_get_bounding_rect, "Path2DGetBoundingRect", true);
 
 macro_rules! compat_method {
@@ -754,12 +836,22 @@ fn client_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Resul
 /// Client-side defaults used when a property has not been supplied.
 pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
     Some(match (class, key) {
+        ("NavigationPathFollower", "AutoGenerateNavigation") => Json::Bool(true),
+        ("NavigationPathFollower", "Status") =>
+            json!({"$enum":{"type":"NavigationPathFollowerStatus","name":"Ready","value":0}}),
         ("WrapLayer", "RotateScaleDeformationMap" | "ScaleOnlyDeformationMap") =>
             json!({"$content":{"source_type":0}}),
         ("Selection", "SelectionThickness") => json!(0.02_f32 as f64),
         // No Studio insert location, per-player override, or custom replication
         // rate in an unconfigured world. Explicit properties take precedence.
         ("Workspace", "InsertPoint") => json!({"$vector3":[0,0,0]}),
+        ("Workspace", "ExplorerIconContent") => json!({"$content":{"source_type":0}}),
+        ("Workspace", "AuthorityMode") =>
+            json!({"$enum":{"type":"AuthorityMode","name":"Automatic","value":1}}),
+        ("Workspace", "NextGenerationPhysicsSolver") =>
+            json!({"$enum":{"type":"RolloutState","name":"Default","value":0}}),
+        ("Workspace", "PredictiveStreamingMode" | "StreamOutBehavior") =>
+            json!({"$enum":{"type":key,"name":"Default","value":0}}),
         ("Workspace", "ReplicationFrequency" | "ReplicationThroughput") =>
             json!({"$enum":{"type":"ReplicationMode","name":"Automatic","value":0}}),
         ("Player", "FrustumStreaming") =>

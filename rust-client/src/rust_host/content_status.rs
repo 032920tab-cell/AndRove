@@ -1,6 +1,15 @@
 //! Report observed loader state. A lookup must never enqueue a download.
 use super::*;
 use crate::rust_host::{enums, signals};
+use world::world_snapshot_meta::AssetKind;
+
+pub(super) struct Cached {
+    pub(super) status: Status,
+    // A failed generic preload does not mean the audio decoder rejected this URI.
+    pub(super) sound_decode_failed: bool,
+    pub(super) kind: AssetKind,
+    pub(super) revision: u64,
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum Status {
@@ -12,7 +21,7 @@ pub(super) enum Status {
 }
 
 impl Status {
-    fn value(self, lua: &Lua) -> mlua::Result<Value> {
+    pub(super) fn value(self, lua: &Lua) -> mlua::Result<Value> {
         let name = match self {
             Self::None => "None",
             Self::Loading => "Loading",
@@ -28,7 +37,28 @@ impl Status {
     }
 }
 
-fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
+pub(super) fn revision(ctx: &WorldRef, kind: AssetKind, uri: &str) -> u64 {
+    let w = ctx.borrow();
+    if matches!(kind, AssetKind::Video) {
+        return w.snapshot.video_revision(uri);
+    }
+    if matches!(kind, AssetKind::AnimatedImage) {
+        if let Some(id) = crate::rust_host::engine_methods::asset_uri_id(uri) {
+            return w.snapshot.animated_image_revision(&id.to_string());
+        }
+    }
+    w.snapshot.asset_revision(kind)
+}
+
+pub(super) fn fetch_revision(lua: &Lua, ctx: &WorldRef, kind: AssetKind, uri: &str) -> u64 {
+    if uri.starts_with("rbxasset://workspace/") {
+        crate::rust_host::source_helpers::workspace_revision(lua, uri)
+    } else {
+        revision(ctx, kind, uri)
+    }
+}
+
+fn state(lua: &Lua, store: &Store, ctx: &WorldRef, reference: &str) -> Status {
     if reference.is_empty() {
         return Status::None;
     }
@@ -44,32 +74,28 @@ fn state(store: &Store, ctx: &WorldRef, reference: &str) -> Status {
     if store.animation_requested.contains(reference) {
         return Status::Loading;
     }
-    if let Some(status) = store.mixer.as_ref().and_then(|m|m.status(reference)) {
+    if let Some(status) = store.mixer.as_ref().and_then(|m|m.status(lua, reference)) {
         return status;
     }
     if reference.starts_with("rbxasset://workspace/") {
+        let rev = crate::rust_host::source_helpers::workspace_revision(lua, reference);
+        let cached = store.preloaded.get(reference).filter(|e| e.revision == rev)
+            .map_or(Status::None, |e| e.status);
+        if cached == Status::Success { return cached; }
         let key = world_key(ctx);
-        let mut result = Status::None;
-        for sound in &store.sounds {
-            if sound.world_key != key || sound.asset != reference {
-                continue;
-            }
-            if sound.loaded {
-                return Status::Success;
-            } else if sound.pending.is_some() {
-                result = Status::Loading;
-            } else if sound.decode_failed && result == Status::None {
-                result = Status::Failure;
-            }
-        }
-        return result;
+        if store.sounds.iter().any(|s| s.world_key == key && s.asset == reference
+            && s.pending.as_ref().is_some_and(|job| job.borrow().revision == rev))
+        { return Status::Loading; }
+        return cached;
     }
-    Status::None
+    store.preloaded.get(reference)
+        .filter(|entry| revision(ctx, entry.kind, reference) == entry.revision)
+        .map_or(Status::None, |entry| entry.status)
 }
 
 pub(super) fn get(lua: &Lua, ctx: &WorldRef, reference: &str) -> Status {
     lua.app_data_ref::<Store>()
-        .map_or(Status::None, |store| state(&store, ctx, reference))
+        .map_or(Status::None, |store| state(lua, &store, ctx, reference))
 }
 
 fn key(reference: &str) -> String {
@@ -94,11 +120,6 @@ pub(crate) fn queue_size(
         return Ok(Some(Value::Integer(0)));
     };
     let mut pending = HashSet::new();
-    for uri in &store.animation_requested {
-        if state(&store, ctx, uri) == Status::Loading {
-            pending.insert(uri.as_str());
-        }
-    }
     if let Some(mixer) = &store.mixer {
         pending.extend(mixer.pending_uris());
     }
@@ -108,7 +129,8 @@ pub(crate) fn queue_size(
             pending.insert(sound.asset.as_str());
         }
     }
-    Ok(Some(Value::Integer(pending.len() as _)))
+    let audio_only = pending.iter().filter(|uri| !store.animation_requested.contains(**uri)).count();
+    Ok(Some(Value::Integer((store.animation_requested.len() + audio_only) as _)))
 }
 
 pub(crate) fn query(
@@ -117,6 +139,10 @@ pub(crate) fn query(
     _: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
+    #[cfg(test)]
+    if let Some(store) = lua.app_data_ref::<Store>() {
+        store.status_queries.set(store.status_queries.get() + 1);
+    }
     let status = get(lua, ctx, &reference(&args)?);
     Ok(MultiValue::from_vec(vec![status.value(lua)?]))
 }
@@ -133,36 +159,43 @@ pub(crate) fn changed(
 
 // Multiple Sound instances can share an asset. A failure is terminal only
 // after the last pending decode; success is published on the first decode.
-pub(super) fn decoded(lua: &Lua, ctx: &WorldRef, assets: Vec<(String, bool)>) -> mlua::Result<()> {
-    for (i, (reference, _)) in assets.iter().enumerate() {
-        if assets[..i].iter().any(|(id, _)| id == reference) {
-            continue;
+pub(super) fn cache_decoded(
+    lua: &Lua, store: &mut Store, ctx: &WorldRef, assets: Vec<(String, bool)>,
+) -> Vec<(String, Status)> {
+    if assets.is_empty() { return Vec::new(); }
+    let wk = world_key(ctx);
+    let pending: HashSet<_> = store.sounds.iter()
+        .filter(|s| s.world_key == wk && s.pending.as_ref().is_some_and(|job|
+            job.borrow().revision == crate::rust_host::source_helpers::workspace_revision(lua, &s.asset)))
+        .map(|s| s.asset.as_str()).collect();
+    let mut results = HashMap::new();
+    let mut order = Vec::new();
+    for (uri, ok) in assets {
+        if let Some(success) = results.get_mut(&uri) {
+            *success |= ok;
+        } else {
+            order.push(uri.clone());
+            results.insert(uri, ok);
         }
-        let status = get(lua, ctx, reference);
-        if status == Status::Success {
-            let added = assets[i..]
-                .iter()
-                .filter(|(id, ok)| *ok && id == reference)
-                .count();
-            let total = lua.app_data_ref::<Store>().map_or(0, |s| {
-                s.sounds
-                    .iter()
-                    .filter(|sound| {
-                        sound.world_key == world_key(ctx)
-                            && sound.loaded
-                            && sound.asset == *reference
-                    })
-                    .count()
-            });
-            if added == 0 || total != added {
-                continue;
-            }
-        } else if status != Status::Failure {
-            continue;
-        }
-        publish(lua, ctx, reference, status)?;
     }
-    Ok(())
+    let kind = AssetKind::Independent;
+    let mut notices = Vec::new();
+    for uri in order {
+        let success = results[&uri];
+        if !success && pending.contains(uri.as_str()) { continue; }
+        let revision = fetch_revision(lua, ctx, kind, &uri);
+        if store.preloaded.get(uri.as_str()).is_some_and(|entry| {
+            entry.status == Status::Success && entry.revision == revision
+        }) {
+            continue;
+        }
+        let status = if success { Status::Success } else { Status::Failure };
+        content_preload::cache_result(&mut store.preloaded, &mut store.preload_order, &uri, Cached {
+            status, kind, revision, sound_decode_failed: !success,
+        });
+        notices.push((uri, status));
+    }
+    notices
 }
 
 // Call after dropping Store borrows: a listener may query the status again.

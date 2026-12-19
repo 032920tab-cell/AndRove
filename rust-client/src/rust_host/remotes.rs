@@ -1071,16 +1071,29 @@ fn effect_len(ctx: &WorldRef, key: &str) -> usize {
         .and_then(Json::as_array)
         .map_or(0, Vec::len)
 }
+// Count append-only prefixes once. Writers that replace or remove rows
+// invalidate the prefix; ordinary appends from other producers need no hook.
+#[derive(Default, Clone, Debug)]
+pub(super) struct QueueBytes {
+    pub(super) events: (usize, usize),
+    calls: (usize, usize),
+}
+
 fn effect_bytes(ctx: &WorldRef, key: &str) -> usize {
-    ctx.borrow()
-        .effects
-        .get(key)
-        .and_then(Json::as_array)
-        .map_or(0, |rows| {
-            rows.iter()
-                .map(json_encoded_len)
-                .fold(0usize, usize::saturating_add)
-        })
+    let mut w = ctx.borrow_mut();
+    let w = &mut *w;
+    let counter = match key {
+        "remote_server_events" => &mut w.remote_bytes.events,
+        "remote_server_calls" => &mut w.remote_bytes.calls,
+        _ => unreachable!(),
+    };
+    let rows = w.effects.get(key).and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
+    if rows.len() < counter.0 { *counter = (0, 0); }
+    for row in &rows[counter.0..] {
+        counter.1 = counter.1.saturating_add(json_encoded_len(row));
+    }
+    counter.0 = rows.len();
+    counter.1
 }
 /// A save-game session's log of the remote calls this client sent.
 fn log_outgoing(ctx: &WorldRef, method: &str, id: &str, arguments: &Json) {
@@ -1126,12 +1139,8 @@ fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
         event["script"] = json!(super::closures::raw_vm_debug::calling_script_id(lua));
     }
     let size = json_encoded_len(&event);
-    // The whole queue is measured for the first rows and then every 32nd
-    // call, so a long burst stays linear; the byte cap is approximate by at
-    // most 31 rows.
     if size > MAX_ROW_BYTES
-        || ((queued < MAX_QUEUE_ROWS || queued % 32 == 0)
-            && effect_bytes(ctx, "remote_server_events").saturating_add(size) > MAX_EVENT_QUEUE_BYTES)
+        || effect_bytes(ctx, "remote_server_events").saturating_add(size) > MAX_EVENT_QUEUE_BYTES
     {
         return Err(error("RemoteEvent byte queue limit exceeded"));
     }
@@ -1139,6 +1148,9 @@ fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
         log_outgoing(ctx, "FireServer", id, &event["arguments"]);
     }
     world::emit(ctx, "remote_server_events", event);
+    let mut w = ctx.borrow_mut();
+    w.remote_bytes.events.0 += 1;
+    w.remote_bytes.events.1 += size;
     Ok(MultiValue::new())
 }
 fn invoke_server(
@@ -1631,6 +1643,7 @@ pub(super) fn prune_inactive_callers(lua: &Lua, ctx: &WorldRef) -> mlua::Result<
         return Ok(0);
     }
     let mut world = ctx.borrow_mut();
+    world.remote_bytes.calls = (0, 0);
     if let Some(Json::Array(calls)) = world.effects.get_mut("remote_server_calls") {
         calls.retain(|call| {
             call.get("request_id")
@@ -1961,6 +1974,7 @@ pub fn complete_server_results(
 /// responsibility.
 pub fn drain_outbound(ctx: &WorldRef) -> Json {
     let mut world = ctx.borrow_mut();
+    world.remote_bytes = Default::default();
     let events = world
         .effects
         .remove("remote_server_events")
@@ -2006,10 +2020,9 @@ pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usi
         if scheduler::is_waiting(lua, thread) {
             scheduler::resume(lua, thread.clone(), args)?;
         }
-        if let Some(rows) = ctx
-            .borrow_mut()
-            .effects
-            .get_mut("remote_server_calls")
+        let mut w = ctx.borrow_mut();
+        w.remote_bytes.calls = (0, 0);
+        if let Some(rows) = w.effects.get_mut("remote_server_calls")
             .and_then(Json::as_array_mut)
         {
             rows.retain(|row| row.get("request_id").and_then(Json::as_u64) != Some(*request));

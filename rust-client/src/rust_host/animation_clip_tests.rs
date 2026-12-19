@@ -72,7 +72,10 @@ fn invalid_frames_paths_enums_and_duplicate_keys_are_rejected() {
     assert!(Clip::compile(&clip).is_ok());
     let mut clip = input();
     clip["keyframes"][1]["time"] = json!(0.);
-    assert!(Clip::compile(&clip).is_ok());
+    let compiled = Clip::compile(&clip).unwrap();
+    let poses = compiled.poses();
+    assert_eq!(poses.channels[0].key_count(), 1);
+    assert_eq!(poses.channels[0].sample(0.).unwrap().0.position, [4., 0., 0.]);
 }
 #[test]
 fn cubic_v2_and_legacy_directions_are_distinct() {
@@ -83,6 +86,42 @@ fn cubic_v2_and_legacy_directions_are_distinct() {
             assert_eq!(pose_ease(style, direction, 0.), 0.);
             assert_eq!(pose_ease(style, direction, 1.), 1.);
         }
+    }
+}
+
+#[test]
+fn constant_facial_columns_and_sparse_signed_zero_survive_cold_storage() {
+    let frames: Vec<_> = (0..1000).map(|i| {
+        let mut rows = vec![json!({
+            "path":["Head","FaceControls","JawDrop"], "value":0.25,
+            "weight":0.75, "easing_style":2, "easing_direction":1
+        })];
+        if i % 2 == 0 {
+            rows.push(json!({
+                "path":["Head","FaceControls","Smile"],
+                "value": if i % 4 == 0 { 0.0 } else { -0.0 }
+            }));
+        }
+        json!({"time":i, "number_poses":rows})
+    }).collect();
+    let clip = Clip::compile(&json!({"keyframes":frames})).unwrap();
+    for pass in 0..2 {
+        if pass == 1 {
+            assert!(clip.sweep(100., 30.));
+        }
+        let poses = clip.poses();
+        let dense = &poses.numbers[0].keys;
+        assert!(matches!(dense.frames, Frames::Run { start: 0, len: 1000 }));
+        assert_eq!(dense.values.len(), 1);
+        assert_eq!(dense.weights.as_ref().unwrap().len(), 1);
+        assert_eq!(dense.easing.as_ref().unwrap().len(), 1);
+        let last = dense.get(999).unwrap();
+        assert_eq!((last.value, last.weight, last.style, last.direction), (0.25, 0.75, 2, 1));
+        let sparse = &poses.numbers[1];
+        assert!(matches!(sparse.keys.frames, Frames::Short(_)));
+        assert!(sparse.key_at(997.).is_none());
+        assert_eq!(sparse.key_at(996.).unwrap().value.to_bits(), 0f64.to_bits());
+        assert_eq!(sparse.key_at(998.).unwrap().value.to_bits(), (-0f64).to_bits());
     }
 }
 
@@ -104,7 +143,31 @@ fn number_channels_interpolate_clamp_and_validate() {
     // A second key at the same time replaces the first, as in Roblox.
     let mut duplicate = value.clone();
     duplicate["keyframes"][1]["time"] = json!(0.);
-    assert!(Clip::compile(&duplicate).is_ok());
+    duplicate["keyframes"].as_array_mut().unwrap().push(json!({
+        "time":2., "number_poses":[
+            {"path":["Head","FaceControls","Smile"],"value":0.5},
+            {"path":["Head","FaceControls","JawDrop"],"value":0.75},
+            {"path":["Head","FaceControls","Blink"],"value":0.25}
+        ]
+    }));
+    let compiled = Clip::compile(&duplicate).unwrap();
+    for i in 0..2 {
+        assert_eq!(compiled.keyframes()[i].preview_number_count().unwrap(), 1);
+        assert_eq!(compiled.keyframe_json(i).unwrap()["number_poses"], duplicate["keyframes"][i]["number_poses"]);
+    }
+    assert!(compiled.keyframes()[2].numbers.is_some());
+    assert_eq!(compiled.keyframes()[2].preview_number_count().unwrap(), 3);
+    let repeated = duplicate["keyframes"][2]["number_poses"][0].clone();
+    duplicate["keyframes"][2]["number_poses"].as_array_mut().unwrap().push(repeated);
+    let repeated = Clip::compile(&duplicate).unwrap();
+    assert!(repeated.keyframes()[2].preview_number_count().is_err());
+    assert!(compiled.keyframes()[2].field("number_poses").is_none());
+    let third = compiled.keyframe_json(2).unwrap();
+    for i in 0..3 {
+        for field in ["path", "value"] {
+            assert_eq!(third["number_poses"][i][field], duplicate["keyframes"][2]["number_poses"][i][field]);
+        }
+    }
     let mut invalid = value;
     invalid["keyframes"][0]["number_poses"][0]["path"] = json!(["Root", "FaceControls", "JawDrop"]);
     assert!(Clip::compile(&invalid).is_err());
@@ -184,7 +247,9 @@ fn packed_rows_compile_like_plain_json() {
     same(&clip(vec![
         frame(0., vec![pose(&["Root", "Arm"], 1., json!({}))], vec![number("JawDrop", 0.2, json!(2))]),
         frame(0., vec![pose(&["Root", "Arm"], 2., json!({}))], vec![number("JawDrop", 0.4, json!(1))]),
-        frame(1., vec![pose(&["Root", "Arm"], 3., json!({}))], vec![]),
+        frame(1., vec![pose(&["Root", "Arm"], 3., json!({}))], vec![
+            number("Smile", 0.8, json!(0)), number("JawDrop", 0.5, json!(2)), number("Blink", 0.1, json!(1)),
+        ]),
     ]));
     // Rejected the same way.
     same(&clip(vec![frame(0., vec![pose(&["Root", "Arm"], 1., json!({"easing_style":9}))], vec![])]));

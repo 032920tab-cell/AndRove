@@ -808,12 +808,99 @@ fn run_as_game_script(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) 
     panic!("task did not finish");
 }
 
+#[test]
+fn signal_and_enum_methods_use_the_call_receiver_and_preserve_identity_rules() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        local a,b = Instance.new("Folder"), Instance.new("Folder")
+        local signal = a.Changed
+        for _,key in {"Connect","connect","Once","ConnectParallel"} do
+            assert(signal[key] ~= signal[key] and debug.info(signal[key],"n")==key, key)
+        end
+        local conn = signal.Connect(b.Changed, function() end)
+        assert(conn.Connected and conn.Disconnect ~= conn.Disconnect)
+        local other = signal:Once(function() end)
+        conn.Disconnect(other)
+        assert(conn.Connected and not other.Connected)
+        conn:disconnect()
+        assert(not conn.Connected)
+        local key = Enum.KeyCode.A
+        -- Enum members are cached per item; signal methods are not.
+        assert(key.IsA == key.IsA, "unstable IsA")
+        assert(debug.info(key.IsA,"n")=="IsA", "IsA name: "..debug.info(key.IsA,"n"))
+        assert(key.IsA(Enum.Material.Ice,"Material") and not key:IsA("Material"))
+    "#);
+}
+
+#[test]
+fn path2d_reads_copy_live_points_at_the_coroutine_limit() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        local path = Instance.new("Path2D")
+        local function read()
+            return path:GetControlPoints(), path:GetMaxControlPoints()
+        end
+        local function deep(n)
+            local f = read
+            for _ = 1, n do f = coroutine.wrap(f) end
+            local ok, points, limit = pcall(f)
+            assert(ok and limit == 100, tostring(points))
+            return points
+        end
+        assert(#deep(197) == 0)
+        local p = Path2DControlPoint.new(UDim2.fromOffset(7, 8))
+        path:SetControlPoints({p,p})
+        for n = 196, 198 do
+            local points = deep(n)
+            assert(#points == 2 and points[1].Position == p.Position)
+            table.clear(points)
+            assert(#path:GetControlPoints() == 2)
+            local function length() return path:GetLength() end
+            for _ = 1, n do length = coroutine.wrap(length) end
+            local ok, message = pcall(length)
+            assert(not ok and message == "Attempting to use Path2D with invalid parent", tostring(message))
+        end
+        path:RemoveControlPoint(1)
+        assert(#deep(198) == 1)
+    "#);
+}
+
+#[test]
+fn vector_methods_do_not_consume_extra_coroutine_frames() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        local v = Vector3.new(1, 2, 3)
+        for n = 195, 198 do
+            local f = function() return v:Dot(v), v:Cross(v), v:Abs() end
+            for _ = 1, n do f = coroutine.wrap(f) end
+            local ok, dot, cross, abs = pcall(f)
+            assert(ok and dot == 14 and cross == Vector3.zero and abs == v, tostring(dot))
+        end
+    "#);
+}
+
+#[test]
+fn coroutine_wrap_overflow_is_catchable_and_does_not_poison_the_next_resume() {
+    let (lua, _ctx, sched) = setup();
+    run_as_game_script(&lua, &sched, r#"
+        local function chain(n)
+            local f = function() return 7 end
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        for _ = 1, 3 do
+            local ok, msg = chain(199)
+            assert(not ok and msg == "C stack overflow", tostring(msg))
+            local resumed, result = chain(198)
+            assert(resumed and result == 7, tostring(result))
+        end
+    "#);
+}
+
 // Checked on a Roblox server: a coroutine.wrap call costs one C-call level
 // and the one at the limit fails with "C stack overflow", each level adding
-// its position to the message. Luraph counts exactly this (and calls
-// game:GetService on the last levels). After getfenv(), which Luraph calls
-// first, pcall costs a level too: 198 nested wraps under a pcall call
-// through and 199 don't (199 and 200 before getfenv).
+// its position to the message. After getfenv(), pcall costs a level too:
+// 198 nested wraps under a pcall call through and 199 don't.
 #[test]
 fn nested_coroutine_wrap_overflows_the_c_stack_at_200() {
     let (lua, _ctx, sched) = setup();
@@ -910,7 +997,8 @@ fn host_functions_cost_no_c_call_depth_at_the_limit() {
             function() return item:IsA("KeyCode") end,
         }
         for index, f in counted do
-            assert(at(196, f), index)
+            local initial, detail = at(196, f)
+            assert(initial, `{index}: {detail}`)
             local ok, e = at(197, f)
             assert(not ok and string.find(e, "C stack overflow", 1, true), `{index}: {e}`)
             assert(at(198, f), index)

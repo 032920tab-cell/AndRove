@@ -399,6 +399,7 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
     });
     let start = Instant::now();
     let mut peak = 0;
+    let mut loading = LoadNotice::default();
     let mut ram_budget = headless_luau::memory_budget::GrowingMemoryBudget::default();
     loop {
         let clips = headless_luau::session_control::take_clipboard()
@@ -417,6 +418,18 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         peak = peak.max(rss.unwrap_or(0));
         let mut sample = control.telemetry();
         sample["elapsed_seconds"] = json!(start.elapsed().as_secs_f64());
+        // Poll before announcing progress: a finished session must not leave
+        // telemetry-only consumers displaying a live loading stage.
+        let outcome = match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => Some(Err("Session worker disconnected".into())),
+            Err(TryRecvError::Empty) => None,
+        };
+        if let Some(result) = &outcome {
+            finish_sample(&mut sample, result.as_ref().is_ok_and(|report| report["ok"] == true));
+        } else if let Some(message) = loading.annotate(&mut sample) {
+            control.emit(json!({"kind":"notice","message":message}));
+        }
         sample["rss_bytes"] = json!(rss);
         sample["peak_sampled_rss_bytes"] = json!(peak);
         sample["ram_budget_bytes"] = json!(ram_budget.limit_bytes());
@@ -428,8 +441,8 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
             cancellation.cancel();
             return Err("Terminal closed".into());
         }
-        match rx.try_recv() {
-            Ok(result) => {
+        match outcome {
+            Some(result) => {
                 for event in control.drain_events() {
                     let _ = send_stdout(&event);
                 }
@@ -446,8 +459,7 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                 let _ = session.join();
                 return Ok(());
             }
-            Err(TryRecvError::Disconnected) => return Err("Session worker disconnected".into()),
-            Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(250)),
+            None => thread::sleep(Duration::from_millis(250)),
         }
     }
 }
@@ -505,6 +517,27 @@ fn join(
 }
 
 #[cfg(feature = "embedded-worker")]
+fn before_connection(stage: &str, error: impl ToString, retry: bool) -> Value {
+    json!({"ok":false, "stage":stage, "error":error.to_string(), "connect_retryable":retry,
+        "game_authentication_attempted":false, "player_spawned":false, "join_ready_seen":false})
+}
+
+#[cfg(feature = "embedded-worker")]
+fn allocation_rejected(http_status: u16, status: Option<i64>, message: Option<String>) -> Value {
+    let full = http_status == 200 && status == Some(6);
+    let reason = match (message, status) {
+        (Some(message), _) => format!("Roblox rejected this join: {message}"),
+        (None, _) if full => "That server is full".into(),
+        (None, Some(status)) => format!("Roblox rejected this join (status {status})"),
+        (None, None) => format!("Roblox rejected this join (HTTP {http_status})"),
+    };
+    let mut report = before_connection("allocation_rejected", reason,
+        full || matches!(http_status, 408 | 500..=599));
+    report["server_full"] = json!(full);
+    report
+}
+
+#[cfg(feature = "embedded-worker")]
 fn join_session(
     request: JoinRequest,
     options: Options,
@@ -514,12 +547,18 @@ fn join_session(
     let saving = options.save_game.is_some();
     control.update(json!({"phase":"authenticating"}));
     control.emit(json!({"kind":"notice","message":"Checking the saved Roblox session…"}));
-    let mut account = match options.credential_file {
+    let account = match options.credential_file {
         Some(path) => AccountSession::from_private_file(path),
         None => AccountSession::from_default_project(),
-    }
-    .map_err(|e| e.to_string())?;
-    let identity = account.validate().map_err(|e| e.to_string())?;
+    };
+    let mut account = match account {
+        Ok(account) => account,
+        Err(e) => return Ok(before_connection("account_unavailable", e, false)),
+    };
+    let identity = match account.validate() {
+        Ok(identity) => identity,
+        Err(e) => return Ok(before_connection("account_check_failed", &e, e.retryable_lookup())),
+    };
     let user_id = identity.user_id();
     control.update(json!({"account":identity.name(), "phase":"allocating"}));
     if cancel.is_cancelled() {
@@ -530,17 +569,17 @@ fn join_session(
         None | Some("" | "0" | "off" | "false") => None,
         Some(text) => Some(headless_luau::purchases::PurchasePolicy::parse(text)?),
     };
-    let (target, invite) = match request {
-        JoinRequest::Place(place_id) => (
+    let lookup = match request {
+        JoinRequest::Place(place_id) =>
             join_coordinator::lookup_target(&mut account, Some(place_id), options.job_id.as_deref(), user_id)
-                .map_err(|e| e.to_string())?,
-            None,
-        ),
-        JoinRequest::PrivateLink(link) => {
-            let (target, invite) = join_coordinator::resolve_private_share_link(&mut account, &link)
-                .map_err(|e| e.to_string())?;
-            (target, Some(invite))
-        }
+                .map(|target| (target, None)),
+        JoinRequest::PrivateLink(link) =>
+            join_coordinator::resolve_private_share_link(&mut account, &link)
+                .map(|(target, invite)| (target, Some(invite))),
+    };
+    let (target, invite) = match lookup {
+        Ok(pair) => pair,
+        Err(e) => return Ok(before_connection("target_lookup_failed", &e, e.retryable_lookup())),
     };
     let outcome = join_coordinator::request_until_ready(&mut account, &target, invite.as_ref(), user_id, cancel, |progress| {
         let message = match progress.status {
@@ -550,29 +589,37 @@ fn join_session(
             _ => format!("Join attempt {} · {:?} · HTTP {}", progress.attempt, progress.state, progress.http_status),
         };
         control.emit(json!({"kind":"notice","message":message}));
-    }).map_err(|e| e.to_string())?;
+    });
+    // A lost response here may follow an accepted join POST. Do not
+    // automatically submit a second join with a fresh attempt ID.
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => return Ok(before_connection("allocation_failed", e, false)),
+    };
     match outcome {
         JoinOutcome::Ready { allocation, .. } => {
             if cancel.is_cancelled() { return Ok(json!({"ok":true,"stopped_by_user":true})); }
             // Which server this session was actually given (for "same server" launches).
             control.emit(json!({"kind":"joined","place_id":allocation.place_id,"job_id":allocation.game_id,
                 "user_id":allocation.user_id,"user_name":allocation.user_name,"display_name":allocation.display_name,
-                "private":invite.is_some()}));
-            control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id}));
+                "private":invite.is_some(),"allocation_seq":0}));
+            control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id,"allocation_seq":0}));
             if saving {
                 crate::save_game::joined(&allocation, &account, control, cancel);
             }
-            let started = std::time::Instant::now();
+            let budget = join_coordinator::TeleportBudget::new(options.seconds);
+            let mut left = options.seconds;
             let mut allocation = allocation;
             let mut teleports = Vec::new();
+            let settings = headless_luau::live_runtime::TeleportSettings::default();
             let report = loop {
                 let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.fork().map_err(|e| e.to_string())?.with_asset_place(allocation.place_id)));
                 if let Some(ui) = control.ui() {
                     ui.set_image_backend(assets.clone());
                 }
-                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_session_assets(user_id, assets);
-                let left = options.seconds.saturating_sub(started.elapsed().as_secs()).max(1);
-                let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, cancel.clone());
+                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?
+                    .with_teleport_settings(settings.clone()).with_session_assets(user_id, assets);
+                let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
                 headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
                 let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics);
                 headless_luau::purchases::clear();
@@ -581,29 +628,36 @@ fn join_session(
                 // The game server teleported this client (a lobby sending its
                 // players into a round's reserved server): join the
                 // destination, as Roblox does, while the session time lasts.
-                let Some(request) = headless_luau::session_control::take_teleport() else { break report };
+                let Some((request, cached)) = headless_luau::session_control::take_session_teleport(&report) else { break report };
                 // A save stays with the server it saved.
-                if saving || teleports.len() >= 4 || cancel.is_cancelled() || started.elapsed().as_secs() + 10 > options.seconds {
+                if saving {
                     break report;
                 }
-                control.emit(json!({"kind":"notice","message":format!("The game is teleporting you to place {}…", request.place_id)}));
-                control.update(json!({"phase":"teleporting","place_id":request.place_id}));
-                let outcome = match headless_luau::session_control::take_teleport_outcome() {
-                    Some(outcome) => outcome?,
-                    None => join_coordinator::request_teleport_until_ready(&mut account, &request, user_id, cancel).map_err(|e| e.to_string())?,
-                };
+                let allocation_seq = teleports.len() as u64 + 1;
+                let outcome = budget.resolve(teleports.len(), cancel, |token| {
+                    control.emit(json!({"kind":"notice","message":format!("The game is teleporting you to place {}…", request.place_id)}));
+                    control.begin_teleport(request.place_id, allocation_seq);
+                    cached.unwrap_or_else(|| join_coordinator::request_teleport_until_ready(
+                        &mut account, &request, user_id, token).map_err(|e| e.to_string()))
+                });
                 match outcome {
-                    JoinOutcome::Ready { allocation: next, .. } => {
+                    Ok((next, _, remaining)) => {
+                        left = remaining;
                         teleports.push(json!({"from_place":allocation.place_id,"to_place":next.place_id,"job_id":next.game_id}));
                         control.emit(json!({"kind":"joined","place_id":next.place_id,"job_id":next.game_id,
                             "user_id":next.user_id,"user_name":next.user_name,"display_name":next.display_name,
-                            "private":true,"teleported":true}));
+                            "private":true,"teleported":true,"allocation_seq":allocation_seq}));
                         control.update(json!({"phase":"connecting","place_id":next.place_id,"job_id":next.game_id}));
                         allocation = next;
                     }
-                    other => {
-                        control.emit(json!({"kind":"notice","message":format!("The teleport did not go through: {}", format!("{other:?}").chars().take(200).collect::<String>())}));
-                        break report;
+                    Err(mut destination) => {
+                        teleports.push(json!({"from_place":allocation.place_id,"to_place":request.place_id,
+                            "followed":false,"previous_session_ok":report["ok"]}));
+                        destination["teleports"] = json!(teleports);
+                        if purchases.is_some() {
+                            destination["purchases"] = headless_luau::purchases::status();
+                        }
+                        return Ok(destination);
                     }
                 }
             };
@@ -613,10 +667,8 @@ fn join_session(
             }
             // Why the Luau engine stopped, when it did: the session's own error
             // only says that updates could no longer be delivered to it.
-            let engine = &report["engine_runtime"];
-            if let Some(error) = engine["error"].as_str().or(engine["ingest_error"].as_str()) {
-                public["engine_runtime_error"] = json!(error.chars().take(600).collect::<String>());
-            }
+            public["engine_runtime_error"] = runtime_error(&report["engine_runtime"]);
+            add_join_outcome(&report, &mut public);
             public["script_catalog"] = report["engine_runtime"]["script_catalog"].clone();
             public["delivery_stage_timings"] = report["engine_runtime"]["delivery_stage_timings"].clone();
             for key in ["frame_stage_timings", "actor_stage_timings"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
@@ -629,7 +681,6 @@ fn join_session(
             // Which scripts and Luau lines used the VM's time (diagnostics, refreshed once a second).
             for key in ["script_cpu_ms", "lua_hot_lines"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
             public["script_runtime"] = report["engine_runtime"]["runtime"]["diagnostics"]["script_runtime"].clone();
-            public["engine_runtime_error"] = report["engine_runtime"]["error"].clone();
             if !teleports.is_empty() {
                 public["teleports"] = json!(teleports);
             }
@@ -639,21 +690,538 @@ fn join_session(
             Ok(public)
         }
         JoinOutcome::Cancelled { .. } => Ok(json!({"ok":true,"stopped_by_user":true})),
-        JoinOutcome::Challenge { http_status, .. } => Err(format!("Roblox requires an account check (HTTP {http_status}); complete it in Roblox before retrying")),
-        JoinOutcome::Rejected { http_status, status, message, .. } => Err(match (message, status) {
-            (Some(message), _) => format!("Roblox rejected this join: {message}"),
-            (None, Some(6)) => "That server is full".into(),
-            (None, Some(status)) => format!("Roblox rejected this join (status {status})"),
-            (None, None) => format!("Roblox rejected this join (HTTP {http_status})"),
-        }),
-        JoinOutcome::PendingExhausted { status: 22, .. } => Err("Still queued for that server after 3 minutes; try another server".into()),
-        JoinOutcome::PendingExhausted { .. } => Err("Roblox kept the join pending; try again shortly".into()),
+        JoinOutcome::Challenge { http_status, .. } => Ok(before_connection("account_challenge",
+            format!("Roblox requires an account check (HTTP {http_status}); complete it in Roblox before retrying"), false)),
+        JoinOutcome::Rejected { http_status, status, message, .. } => {
+            Ok(allocation_rejected(http_status, status, message))
+        }
+        JoinOutcome::PendingExhausted { status: 22, .. } => Ok(before_connection("queue_expired",
+            "Still queued for that server after 3 minutes; try another server", false)),
+        JoinOutcome::PendingExhausted { .. } => Ok(before_connection("allocation_expired",
+            "Roblox kept the join pending; try again shortly", false)),
     }
+}
+
+pub(crate) fn finish_sample(sample: &mut Value, ok: bool) {
+    sample["phase"] = json!(if ok { "ended" } else { "error" });
+    sample["luau_ready"] = json!(false);
+    if let Some(fields) = sample.as_object_mut() {
+        for key in ["load_stage", "load_progress", "active_jobs", "pending_tasks", "vm_requests"] {
+            fields.remove(key);
+        }
+    }
+}
+
+#[cfg(any(feature = "embedded-worker", test))]
+fn add_join_outcome(report: &Value, public: &mut Value) {
+    if report["ok"] == false && report["game_authentication_attempted"] == false {
+        if let Some(retry) = report["connect_retryable"].as_bool() {
+            public["connect_retryable"] = json!(retry);
+            public["join_ready_seen"] = json!(false);
+            public["game_authentication_attempted"] = json!(false);
+        }
+    }
+    if report["stage"] == "connection_rejected" {
+        if let Some(status @ 100..=599) = report["connect_http_status"].as_u64() {
+            public["connect_http_status"] = json!(status);
+            public["join_ready_seen"] = json!(false);
+        }
+        return;
+    }
+    // Retain the replication boundary, even on an early VM exit. Only
+    // forward flags and counters, never payloads or raw decode messages.
+    for key in ["schema_received", "globals_received", "initial_world_tag_received"] {
+        if let Some(value) = report[key].as_bool() {
+            public[key] = json!(value);
+        }
+    }
+    for key in ["world_packets_committed", "world_packets_rejected"] {
+        if let Some(value) = report[key].as_u64() {
+            public[key] = json!(value);
+        }
+    }
+    let notice = &report["server_disconnect_notification"];
+    if notice.is_object() {
+        // Do not forward the optional opaque payload, only display fields.
+        public["server_disconnect_notification"] = json!({
+            "kind": notice["kind"].as_str(),
+            "reason_code": notice["reason_code"].as_i64(),
+            "reason": notice["reason"].as_str().map(|s| s.chars().take(600).collect::<String>()),
+        });
+    }
+    if let Some(message) = report["kick_message"].as_str() {
+        public["kick_message"] = json!(message.chars().take(600).collect::<String>());
+    }
+    let vm = &report["engine_runtime"];
+    let ready = vm["dashboard_ready_seen"].as_bool();
+    if let Some(seen) = ready {
+        public["join_ready_seen"] = json!(seen);
+    }
+    if ready == Some(true) || report["ok"] != true || report["stopped_by_user"] == true
+        || report["stage"] != "receive_duration_complete" || report["error"].is_string()
+    {
+        return;
+    }
+    // An interactive worker needs positive evidence of readiness. Missing
+    // telemetry cannot prove which loading milestone the engine reached.
+    let (stage, message) = if ready.is_none() {
+        ("runtime", "Session ended without a readiness report from the game runtime.")
+    } else if report["schema_received"] == false && report["globals_received"] != true {
+        ("schema", "Session ended before the world schema was installed.")
+    } else if report["globals_received"] != true && report["world_packets_rejected"].as_u64().unwrap_or(0) > 0 {
+        ("globals", "World packets were rejected before the initial world was loaded.")
+    } else if report["globals_received"] != true {
+        ("globals", "Session ended before the first world data arrived.")
+    } else if report["initial_world_tag_received"] != true {
+        ("world", "Session ended before initial world replication finished.")
+    } else if vm["local_player_bound"] != true {
+        ("local_player", "World received, but the local player was not bound before the session ended.")
+    } else {
+        ("runtime", "World and player received, but Luau did not become ready before the session ended.")
+    };
+    public["ok"] = json!(false);
+    public["stage"] = json!("join_incomplete");
+    public["load_stage"] = json!(stage);
+    public["error"] = json!(message);
+}
+
+#[cfg(any(feature = "embedded-worker", test))]
+#[derive(Default)]
+struct LoadNotice {
+    allocation_seq: Option<u64>,
+    last: Option<&'static str>,
+    elapsed: f64,
+    was_ready: bool,
+    last_heartbeat: Option<f64>,
+    stale_reported: bool,
+    world_commit: Option<(u64, f64)>,
+    world_stalled: bool,
+    runtime_progress: Option<(Option<u64>, f64)>,
+    runtime_stalled: bool,
+    wait_phase: Option<&'static str>,
+    wait_since: f64,
+}
+
+#[cfg(any(feature = "embedded-worker", test))]
+impl LoadNotice {
+    fn annotate(&mut self, sample: &mut Value) -> Option<&'static str> {
+        let message = self.observe(sample);
+        if sample["phase"] == "connected" && !self.was_ready && sample["load_progress"].is_object() {
+            let progress = &mut sample["load_progress"];
+            if self.stale_reported {
+                progress["stall"] = json!("connection");
+            } else if self.world_stalled {
+                progress["stall"] = json!("world");
+            } else if self.runtime_stalled {
+                progress["stall"] = json!("runtime");
+            }
+        }
+        message
+    }
+
+    fn observe(&mut self, sample: &Value) -> Option<&'static str> {
+        let allocation_seq = sample["allocation_seq"].as_u64();
+        let wall = sample["elapsed_seconds"].as_f64();
+        if sample["phase"] != "connected" {
+            let (phase, message) = match sample["phase"].as_str() {
+                Some("authenticating") => ("authenticating", "Still waiting for sign-in to finish."),
+                Some("allocating") => ("allocating", "Still waiting for a game server assignment."),
+                Some("connecting") => ("connecting", "Server assigned. Waiting for the connection to open."),
+                Some("teleporting") => ("teleporting", "Waiting for the next game server."),
+                _ => {
+                    *self = Self::default();
+                    return None;
+                }
+            };
+            let now = wall?;
+            if self.wait_phase != Some(phase) || self.allocation_seq != allocation_seq || now < self.wait_since {
+                *self = Self { wait_phase: Some(phase), wait_since: now, allocation_seq, ..Self::default() };
+            }
+            if now - self.wait_since >= 10. && self.last.is_none() {
+                self.last = Some(message);
+                return Some(message);
+            }
+            return None;
+        }
+        let seconds = sample["connected_seconds"].as_f64()?;
+        // Short teleports can skip the intermediate phase between samples.
+        if self.wait_phase.is_some() || seconds < self.elapsed || self.allocation_seq != allocation_seq {
+            *self = Self::default();
+        }
+        self.allocation_seq = allocation_seq;
+        // The network loop supplies connected_seconds. A blocked loop cannot
+        // advance its own timeout, so measure silence in the worker instead.
+        if self.elapsed != seconds || self.last_heartbeat.is_none() {
+            self.last_heartbeat = wall;
+            self.stale_reported = false;
+        }
+        self.elapsed = seconds;
+        self.was_ready |= sample["luau_ready"] == true;
+        if self.was_ready {
+            return None;
+        }
+        let progress = &sample["load_progress"];
+        // A live connection clock does not imply that world data is loading.
+        // Rejected packets and repeated telemetry are not forward progress.
+        let commits = progress["world_packets_committed"].as_u64();
+        let mut resumed = false;
+        if let (true, Some(count), Some(now)) = (
+            sample["load_stage"] == "world" && progress["initial_world_tag_received"] == false,
+            commits, wall,
+        ) {
+            if self.world_commit.is_none_or(|(previous, since)| previous != count || now < since) {
+                resumed = self.world_stalled && self.world_commit
+                    .is_some_and(|(previous, since)| count > previous && now >= since);
+                self.world_commit = Some((count, now));
+                self.world_stalled = false;
+            }
+        } else {
+            self.world_commit = None;
+            self.world_stalled = false;
+        }
+        // The network loop can keep receiving packets while the VM is
+        // starting. Count only VM activity here, including its first poll.
+        if let (true, Some(now)) = (sample["load_stage"] == "runtime", wall) {
+            let calls = sample["vm_requests"].as_u64();
+            if self.runtime_progress.is_none_or(|(previous, since)| previous != calls || now < since) {
+                self.runtime_progress = Some((calls, now));
+                self.runtime_stalled = false;
+            }
+        } else {
+            self.runtime_progress = None;
+            self.runtime_stalled = false;
+        }
+        if matches!((wall, self.last_heartbeat), (Some(now), Some(last)) if now - last >= 10.) {
+            return (!std::mem::replace(&mut self.stale_reported, true))
+                .then_some("No connection update for 10 seconds. The displayed loading stage may be stale.");
+        }
+        if seconds < 10. {
+            return None;
+        }
+        if matches!((wall, self.runtime_progress), (Some(now), Some((_, since))) if now - since >= 10.) {
+            return (!std::mem::replace(&mut self.runtime_stalled, true))
+                .then_some("World and player received. No Luau startup progress for 10 seconds.");
+        }
+        let rejected = progress["world_packets_rejected"].as_u64().unwrap_or(0) > 0;
+        if matches!((wall, self.world_commit), (Some(now), Some((_, since))) if now - since >= 10.) {
+            if !self.world_stalled {
+                self.world_stalled = true;
+                return Some(if rejected {
+                    "No world packets accepted for 10 seconds. Some packets were rejected during loading."
+                } else {
+                    "No world packets accepted for 10 seconds. Still waiting for initial replication to finish."
+                });
+            }
+            return None;
+        }
+        let message = match sample["load_stage"].as_str()? {
+            "globals" if progress["schema_received"] == false =>
+                "Connected. Waiting for the world schema.",
+            "globals" if rejected && progress["globals_received"] == false =>
+                "Connected. World packets were rejected before the first world data loaded.",
+            "globals" => "Connected. Waiting for the first world data.",
+            "world" if rejected && progress["initial_world_tag_received"] == false =>
+                "Still replicating. Some world packets were rejected before loading finished.",
+            "world" => "Connected. Waiting for initial world replication to finish.",
+            "local_player" => "World received. Waiting for the local player.",
+            "runtime" => "World and local player received. Waiting for Luau to start.",
+            _ => return None,
+        };
+        let changed = self.last.replace(message) != Some(message);
+        if resumed {
+            return Some("World packets are being accepted again. Initial replication is still loading.");
+        }
+        changed.then_some(message)
+    }
+}
+
+#[cfg(any(feature = "embedded-worker", test))]
+fn runtime_error(engine: &Value) -> Value {
+    ["error", "ingest_error"].into_iter()
+        .find_map(|key| engine[key].as_str().filter(|s| !s.trim().is_empty()))
+        .map(|text| Value::String(text.chars().take(600).collect()))
+        .unwrap_or(Value::Null)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "embedded-worker")]
+    #[test]
+    fn http_denial_overrides_server_full_status() {
+        for (http, retry, full) in [(200,true,true), (403,false,false),
+            (429,false,false), (503,true,false)] {
+            let report = allocation_rejected(http, Some(6), None);
+            assert_eq!(report["connect_retryable"], retry);
+            assert_eq!(report["server_full"], full);
+            assert_eq!(report["join_ready_seen"], false);
+        }
+    }
+    #[test]
+    fn finished_sample_clears_loading_but_keeps_allocation_and_timing() {
+        for (ok, phase) in [(false, "error"), (true, "ended")] {
+            let mut sample = json!({"phase":"connected","load_stage":"world","luau_ready":true,
+                "load_progress":{"stall":"world"},"active_jobs":1,"pending_tasks":4,"vm_requests":5,
+                "allocation_seq":2,"connected_seconds":12});
+            finish_sample(&mut sample, ok);
+            assert_eq!(sample, json!({"phase":phase,"luau_ready":false,
+                "allocation_seq":2,"connected_seconds":12}));
+        }
+    }
+    #[test]
+    fn early_connection_failure_preserves_retry_and_drops_private_data() {
+        for retry in [true, false] {
+            let mut public = json!({});
+            add_join_outcome(&json!({"ok":false,"game_authentication_attempted":false,
+                "stage":"connection_interrupted","connect_retryable":retry,"raw":"private"}), &mut public);
+            assert_eq!(public, json!({"connect_retryable":retry,"join_ready_seen":false,
+                "game_authentication_attempted":false}));
+        }
+    }
+
+    #[test]
+    fn rejected_connection_forwards_only_a_numeric_status() {
+        for status in [json!(403), json!(503), json!(700), json!("private")] {
+            let report = json!({"stage":"connection_rejected","connect_http_status":status});
+            let mut public = json!({});
+            add_join_outcome(&report, &mut public);
+            if matches!(status.as_u64(), Some(403 | 503)) {
+                assert_eq!(public, json!({"connect_http_status":status,"join_ready_seen":false}));
+            } else {
+                assert_eq!(public, json!({}));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_join_distinguishes_missing_schema_from_rejected_world_data() {
+        let mut report = json!({"ok":true,"stage":"receive_duration_complete",
+            "engine_runtime":{"dashboard_ready_seen":false},"schema_received":false,
+            "globals_received":false,"world_packets_committed":0,"world_packets_rejected":3,
+            "world_packet_reject_reasons":{"raw":3}});
+        for (schema, stage) in [(false, "schema"), (true, "globals")] {
+            report["schema_received"] = json!(schema);
+            let mut public = json!({});
+            add_join_outcome(&report, &mut public);
+            assert_eq!(public["load_stage"], stage);
+            assert_eq!(public["schema_received"], schema);
+            assert_eq!(public["world_packets_committed"], 0);
+            assert_eq!(public["world_packets_rejected"], 3);
+            assert!(public.get("world_packet_reject_reasons").is_none());
+        }
+    }
+
+    #[test]
+    fn missing_runtime_readiness_cannot_confirm_an_interactive_join() {
+        for engine in [Value::Null, json!({}), json!({"dashboard_ready_seen":"true"})] {
+            let report = json!({"ok":true,"stage":"receive_duration_complete",
+                "engine_runtime":engine,"globals_received":true,"initial_world_tag_received":true});
+            let mut public = report.clone();
+            add_join_outcome(&report, &mut public);
+            assert_eq!(public["ok"], false);
+            assert_eq!(public["stage"], "join_incomplete");
+            assert_eq!(public["load_stage"], "runtime");
+            assert!(public.get("join_ready_seen").is_none());
+        }
+    }
+
+    #[test]
+    fn duration_alone_does_not_prove_a_join() {
+        let mut report = json!({"ok":true,"stage":"receive_duration_complete",
+            "engine_runtime":{"dashboard_ready_seen":false}});
+        for (stage, globals, world, player) in [
+            ("globals",false,false,false), ("world",true,false,true),
+            ("local_player",true,true,false), ("runtime",true,true,true)
+        ] {
+            report["globals_received"] = json!(globals);
+            report["initial_world_tag_received"] = json!(world);
+            report["engine_runtime"]["local_player_bound"] = json!(player);
+            let mut public = report.clone();
+            add_join_outcome(&report, &mut public);
+            assert_eq!(public["ok"], false);
+            assert_eq!(public["load_stage"], stage);
+            assert_eq!(public["stage"], "join_incomplete");
+            assert!(public["error"].is_string());
+        }
+        for (stage, ready) in [("teleport_requested",false), ("user_left",false), ("receive_duration_complete",true)] {
+            report["stage"] = json!(stage);
+            report["engine_runtime"]["dashboard_ready_seen"] = json!(ready);
+            let mut public = report.clone();
+            add_join_outcome(&report, &mut public);
+            assert_eq!(public["ok"], true);
+            assert_eq!(public["join_ready_seen"], ready);
+            assert_eq!(public["stage"], stage);
+        }
+    }
+
+    #[test]
+    fn preserves_failure_and_only_forwards_bounded_disconnect_fields() {
+        let report = json!({"ok":false,"error":"connection closed",
+            "engine_runtime":{"dashboard_ready_seen":false},
+            "server_disconnect_notification":{"kind":"server_kick","reason_code":267,
+                "reason":"é".repeat(700),"extra":"private"}});
+        let mut public = json!({"ok":false,"error":"connection closed"});
+        add_join_outcome(&report, &mut public);
+        let notice = &public["server_disconnect_notification"];
+        assert_eq!(notice["kind"], "server_kick");
+        assert_eq!(notice["reason_code"], 267);
+        assert_eq!(notice["reason"], "é".repeat(600));
+        assert!(notice.get("extra").is_none());
+        assert_eq!(public["error"], "connection closed");
+    }
+
+    #[test]
+    fn worker_clock_detects_stalled_loading_without_repeating_or_crossing_allocations() {
+        let mut loading = LoadNotice::default();
+        let sample = |wall, connected, seq, ready| json!({
+            "phase":"connected", "elapsed_seconds":wall, "connected_seconds":connected,
+            "allocation_seq":seq, "luau_ready":ready, "load_stage":"world"
+        });
+        assert!(loading.observe(&sample(5, 1, 0, false)).is_none());
+        assert!(loading.observe(&sample(14, 1, 0, false)).is_none());
+        assert!(loading.observe(&sample(15, 1, 0, false)).unwrap().contains("stale"));
+        assert!(loading.observe(&sample(30, 1, 0, false)).is_none());
+        assert!(loading.observe(&sample(31, 2, 0, false)).is_none());
+        assert!(loading.observe(&sample(41, 2, 1, false)).is_none());
+        assert!(loading.observe(&sample(51, 2, 1, false)).unwrap().contains("stale"));
+        assert!(loading.observe(&sample(52, 3, 1, true)).is_none());
+        assert!(loading.observe(&sample(72, 3, 1, true)).is_none());
+    }
+
+    #[test]
+    fn worker_marks_each_stalled_sample_and_clears_on_recovery() {
+        let mut loading = LoadNotice::default();
+        let mut sample = |wall, connected, count| {
+            let mut data = json!({"phase":"connected","elapsed_seconds":wall,
+                "connected_seconds":connected,"load_stage":"world","luau_ready":false,
+                "load_progress":{"world_packets_committed":count,"initial_world_tag_received":false}});
+            loading.annotate(&mut data);
+            data["load_progress"]["stall"].clone()
+        };
+        assert_eq!(sample(1, 1, 2), Value::Null);
+        assert_eq!(sample(11, 11, 2), "world");
+        assert_eq!(sample(12, 12, 2), "world");
+        assert_eq!(sample(22, 12, 2), "connection");
+        assert_eq!(sample(23, 23, 3), Value::Null);
+    }
+
+    #[test]
+    fn runtime_wait_tracks_vm_progress_independently_of_network_traffic() {
+        let mut loading = LoadNotice::default();
+        let mut sample = |wall, connected, calls: Option<u64>, seq, ready| {
+            let mut data = json!({"phase":"connected","elapsed_seconds":wall,
+                "connected_seconds":connected,"load_stage":"runtime","luau_ready":ready,
+                "allocation_seq":seq,"vm_requests":calls,"load_progress":{"world_packets_committed":wall}});
+            let notice = loading.annotate(&mut data);
+            (data["load_progress"]["stall"].clone(), notice)
+        };
+        assert_eq!(sample(20, 20, None, 1, false).0, Value::Null);
+        assert_eq!(sample(29, 29, None, 1, false).0, Value::Null);
+        let (stall, message) = sample(30, 30, None, 1, false);
+        assert_eq!(stall, "runtime");
+        assert!(message.unwrap().contains("Luau startup"));
+        assert_eq!(sample(31, 31, None, 1, false), (json!("runtime"), None));
+        assert_eq!(sample(32, 32, Some(1), 1, false).0, Value::Null);
+        assert_eq!(sample(41, 41, Some(2), 1, false).0, Value::Null);
+        assert_eq!(sample(51, 41, Some(2), 1, false).0, "connection");
+        assert_eq!(sample(52, 52, Some(2), 1, false).0, "runtime");
+        assert_eq!(sample(53, 53, Some(2), 2, false).0, Value::Null);
+        assert_eq!(sample(63, 63, Some(2), 2, false).0, "runtime");
+        assert_eq!(sample(64, 64, Some(2), 2, true).0, Value::Null);
+    }
+
+    #[test]
+    fn active_connection_reports_stalled_world_until_commits_resume() {
+        let mut loading = LoadNotice::default();
+        let sample = |t, count, rejected, seq| json!({
+            "phase":"connected", "elapsed_seconds":t, "connected_seconds":t,
+            "allocation_seq":seq, "load_stage":"world", "luau_ready":false,
+            "load_progress":{"initial_world_tag_received":false,
+                "world_packets_committed":count,"world_packets_rejected":rejected}
+        });
+        assert!(loading.observe(&sample(1, 2, 0, 0)).is_none());
+        assert!(loading.observe(&sample(10, 3, 0, 0)).unwrap().contains("Waiting"));
+        assert!(loading.observe(&sample(19, 3, 0, 0)).is_none());
+        assert!(loading.observe(&sample(20, 3, 1, 0)).unwrap().contains("No world packets"));
+        assert!(loading.observe(&sample(30, 3, 2, 0)).is_none());
+        assert!(loading.observe(&sample(31, 4, 2, 0)).unwrap().contains("accepted again"));
+        assert!(loading.observe(&sample(32, 4, 2, 0)).is_none());
+        assert!(loading.observe(&sample(41, 4, 2, 0)).unwrap().contains("No world packets"));
+        assert!(!loading.observe(&sample(51, 4, 0, 1)).unwrap().contains("No world packets"));
+        let mut tagged = sample(61, 4, 0, 1);
+        tagged["load_stage"] = json!("local_player");
+        tagged["load_progress"]["initial_world_tag_received"] = json!(true);
+        assert!(loading.observe(&tagged).unwrap().contains("local player"));
+    }
+
+    #[test]
+    fn preconnection_notices_use_time_in_each_phase() {
+        let mut loading = LoadNotice::default();
+        let mut wall = 0;
+        for phase in ["authenticating", "allocating", "connecting", "teleporting", "connecting"] {
+            let sample = |seconds| json!({"phase":phase, "elapsed_seconds":seconds});
+            assert!(loading.observe(&sample(wall)).is_none());
+            assert!(loading.observe(&sample(wall + 9)).is_none());
+            assert!(loading.observe(&sample(wall + 10)).is_some());
+            assert!(loading.observe(&sample(wall + 20)).is_none());
+            wall += 21;
+        }
+    }
+
+    #[test]
+    fn slow_load_reports_missing_schema_and_rejections_once() {
+        let mut loading = LoadNotice::default();
+        let mut sample = json!({"phase":"connected","connected_seconds":12,"luau_ready":false,
+            "load_stage":"globals","load_progress":{"schema_received":false,
+            "globals_received":false,"world_packets_rejected":1}});
+        assert!(loading.observe(&sample).unwrap().contains("schema"));
+        sample["load_progress"]["schema_received"] = json!(true);
+        assert!(loading.observe(&sample).unwrap().contains("rejected"));
+        sample["load_progress"]["world_packets_rejected"] = json!(2);
+        assert!(loading.observe(&sample).is_none());
+        sample["load_stage"] = json!("world");
+        sample["load_progress"]["initial_world_tag_received"] = json!(false);
+        assert!(loading.observe(&sample).unwrap().contains("rejected"));
+        assert!(loading.observe(&sample).is_none());
+    }
+
+    #[test]
+    fn slow_load_notices_reset_even_if_teleport_skips_clock_rollback() {
+        let mut loading = LoadNotice::default();
+        let mut sample = json!({"phase":"connected","connected_seconds":11,"allocation_seq":0,
+            "load_stage":"ready","luau_ready":true});
+        assert!(loading.observe(&sample).is_none());
+        sample["allocation_seq"] = json!(1);
+        sample["load_stage"] = json!("world");
+        sample["luau_ready"] = json!(false);
+        assert!(loading.observe(&sample).is_some());
+        assert!(loading.observe(&sample).is_none());
+    }
+
+    #[test]
+    fn slow_load_notices_follow_stage_changes_and_reset_on_teleport() {
+        let mut loading = LoadNotice::default();
+        let sample = |s, stage, ready| json!({"phase":"connected","connected_seconds":s,
+            "load_stage":stage,"luau_ready":ready});
+        assert!(loading.observe(&sample(9,"world",false)).is_none());
+        for stage in ["globals","world","local_player","runtime"] {
+            assert!(loading.observe(&sample(10,stage,false)).is_some());
+            assert!(loading.observe(&sample(10,stage,false)).is_none());
+        }
+        assert!(loading.observe(&sample(11,"ready",true)).is_none());
+        assert!(loading.observe(&sample(13,"runtime",false)).is_none());
+        assert!(loading.observe(&sample(1,"world",false)).is_none());
+        assert!(loading.observe(&sample(10,"world",false)).is_some());
+    }
+
+    #[test]
+    fn worker_retains_bounded_vm_and_ingest_errors() {
+        assert_eq!(runtime_error(&json!({"error":null,"ingest_error":"delta rejected"})), "delta rejected");
+        assert_eq!(runtime_error(&json!({"error":"VM stopped","ingest_error":"second"})), "VM stopped");
+        assert_eq!(runtime_error(&json!({"error":" ","ingest_error":"é".repeat(701)})), "é".repeat(600));
+        assert!(runtime_error(&Value::Null).is_null());
+    }
+
     #[test]
     fn protocol_handles_eof_bad_json_and_long_frames() {
         assert!(read_frame(&mut &b""[..]).unwrap().is_none());

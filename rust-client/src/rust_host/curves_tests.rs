@@ -113,6 +113,99 @@ fn float_sampling_uses_time_scaled_tangents_and_exact_boundaries() {
 }
 
 #[test]
+fn received_subtree_deletion_releases_curve_storage_only_after_commit() {
+    let (lua, root, _) = setup();
+    lua.load(r#"
+        local folder=Instance.new("Folder",workspace)
+        folder.Name="CurveRemovalTarget"
+        for i=1,32 do
+            local curve=Instance.new("FloatCurve",folder)
+            curve:InsertKey(FloatCurveKey.new(0,i))
+        end
+        local keep=Instance.new("MarkerCurve",workspace)
+        keep.Name="Keep"
+        keep:InsertMarkerAtTime(0,"survives")
+    "#).exec().unwrap();
+    let peer = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let mut w = root.borrow_mut();
+    let id = w.nodes.matching_class_ids(|c| c=="Folder")
+        .find(|id| w.nodes.get(id).unwrap().name=="CurveRemovalTarget").unwrap().to_owned();
+    let seq = w.sequence + 1;
+    let remove = json!({"kind":"remove","id":id,"sequence":seq});
+    let bad = json!({"version":1,"delta":true,"sequence":seq+1,"actions":[
+        remove,{"kind":"invalid","sequence":seq+1}]});
+    assert!(w.apply_delta(&bad,None).is_err());
+    assert_eq!(w.curve_state.entries.len(),33);
+    assert!(Arc::ptr_eq(&w.curve_state.entries,&peer.borrow().curve_state.entries));
+    let valid = json!({"version":1,"delta":true,"sequence":seq,"actions":[remove]});
+    w.apply_delta(&valid,None).unwrap();
+    assert_eq!(w.curve_state.entries.len(),1);
+    assert!(w.curve_state.entries.capacity() <= 4, "retained {} slots", w.curve_state.entries.capacity());
+    let (id, entry) = w.curve_state.entries.iter().next().unwrap();
+    assert_eq!(w.curve_state.bytes,id.len()+entry.data.bytes());
+    assert_eq!(peer.borrow().curve_state.entries.len(),33);
+    peer.borrow_mut().sync_actor_fork(&w);
+    assert!(Arc::ptr_eq(&w.curve_state.entries,&peer.borrow().curve_state.entries));
+    drop(w);
+    lua.load("assert(workspace.Keep:GetMarkerAtIndex(1).Value=='survives')").exec().unwrap();
+}
+
+#[test]
+fn curve_edits_keep_only_surviving_key_storage() {
+    let (lua, root, _) = setup();
+    lua.load(r#"
+        c=Instance.new("FloatCurve",workspace)
+        local keys={}
+        for i=1,1024 do keys[i]=FloatCurveKey.new(i,i) end
+        c:SetKeys(keys)
+        copy=c:Clone()
+        assert(c:RemoveKeyAtIndex(2,1022)==1022)
+        assert(c.Length==2 and c:GetKeyAtIndex(2).Time==1024)
+        assert(copy.Length==1024 and copy:GetKeyAtIndex(2).Time==2)
+    "#).exec().unwrap();
+    let check = |len| {
+        let w = root.borrow();
+        let keys = w.curve_state.entries.values().find_map(|entry| match &*entry.data {
+            Data::Float(keys) if keys.len() == len => Some(keys),
+            _ => None,
+        }).unwrap();
+        assert_eq!(keys.capacity(),len);
+    };
+    check(2);
+    lua.load("c:InsertKey(FloatCurveKey.new(4,4)); assert(c:GetKeyAtIndex(2).Time==4)").exec().unwrap();
+    check(3);
+    lua.load("c:RemoveKeyAtIndex(1,3)").exec().unwrap();
+    check(0);
+    lua.load("c:SetKeys(table.create(1024,FloatCurveKey.new(5,6)))").exec().unwrap();
+    check(1);
+}
+
+#[test]
+fn local_curve_subtree_deletion_reclaims_capacity_with_or_without_peers() {
+    for shared in [false, true] {
+        let (lua, root, _) = setup();
+        lua.load(r#"
+            tracks=Instance.new("Folder",workspace)
+            for i=1,256 do
+                local c=Instance.new("MarkerCurve",tracks)
+                c:InsertMarkerAtTime(0,"idle")
+            end
+        "#).exec().unwrap();
+        let peer = shared.then(|| root.borrow().fork_for_actor("worker"));
+        let capacity = root.borrow().curve_state.entries.capacity();
+        assert!(capacity >= 256);
+        lua.load("tracks:Destroy()").exec().unwrap();
+        let w = root.borrow();
+        assert_eq!(w.curve_state.bytes, 0);
+        assert_eq!(w.curve_state.entries.capacity(), 0);
+        if let Some(peer) = peer {
+            assert_eq!(peer.curve_state.entries.len(), 256);
+            assert_eq!(peer.curve_state.entries.capacity(), capacity);
+        }
+    }
+}
+
+#[test]
 fn curve_maps_are_shared_between_idle_peers_and_independent_after_a_write() {
     let (lua, root, _) = setup();
     lua.load(

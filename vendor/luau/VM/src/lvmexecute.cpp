@@ -164,6 +164,7 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
 // rust-runtime-sys vm_closures.cpp). LOP_NAMECALL treats a __namecall closure
 // running this function as absent and dispatches through __index.
 extern "C" lua_CFunction rove_default_namecall = nullptr;
+extern "C" bool rove_is_builtin_index(lua_CFunction fn);
 
 // Rove: the C function a hookfunction'd C closure runs (set by rust-runtime-sys
 // vm_closures.cpp), and the call that swaps a hooked method for its original.
@@ -1092,7 +1093,22 @@ reentry:
                             L->namecall = tsvalue(kv);
                         // slow-path: handles non-table __index
                         setobj2s(L, ra + 1, rb);
+                        // Built-in Instance and vector method lookup is internal to
+                        // NAMECALL, even before the default metatable is cached.
+                        // Allow for both index dispatch and protected method
+                        // creation on a cache miss. Preserve the yield boundary.
+                        const bool nativeLookup = L->nCcalls >= LUAI_MAXCCALLS - 2 && L->baseCcalls >= 2 &&
+                            tmi && ttisfunction(tmi) && clvalue(tmi)->isC &&
+                            rove_is_builtin_index(clvalue(tmi)->c.f);
+                        if (nativeLookup) {
+                            L->nCcalls -= 2;
+                            L->baseCcalls -= 2;
+                        }
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));
+                        if (nativeLookup) {
+                            L->baseCcalls += 2;
+                            L->nCcalls += 2;
+                        }
                         // recompute ra since stack might have been reallocated
                         ra = VM_REG(LUAU_INSN_A(insn));
                         if (ttisnil(ra))

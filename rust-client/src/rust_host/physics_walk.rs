@@ -76,6 +76,60 @@ pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly, 
     .at(point);
 }
 
+// Split on the longest edge so the altitude lands inside the edge.
+// Each half is a wedge in local YZ, with its right angle at (-Y,+Z).
+// A tiny thickness keeps opposing clip planes stable at shared edges.
+pub(crate) fn triangle([mut a, mut b, mut c]: [[f64; 3]; 3], mut emit: impl FnMut(Collider)) {
+    let sq = |p, q| { let d = sub3(p, q); dot3(d, d) };
+    if sq(a,c) > sq(a,b) { std::mem::swap(&mut b, &mut c); }
+    if sq(b,c) > sq(a,b) { std::mem::swap(&mut a, &mut c); }
+    let edge = sub3(b, a);
+    let length = len3(edge);
+    if length <= 1e-9 { return; }
+    let axis = scale3(edge, length.recip());
+    let split = dot3(sub3(c,a), axis).clamp(0., length);
+    let altitude = sub3(sub3(c,a), scale3(axis, split));
+    let height = len3(altitude);
+    if height <= 1e-9 { return; }
+    let y = scale3(altitude, height.recip());
+    for (end, run, z) in [(a, split, axis), (b, length - split, scale3(axis,-1.))] {
+        if run <= 1e-9 { continue; }
+        let x = cross3(y,z);
+        let rot = [x[0],y[0],z[0], x[1],y[1],z[1], x[2],y[2],z[2]];
+        emit(Collider::from_half(ShapeKind::Wedge, scale3(add3(c,end),0.5), rot,
+            [1e-8, height*0.5, run*0.5], false));
+    }
+}
+
+#[test]
+fn terrain_triangle_keeps_slopes_and_clips_outside_edges() {
+    let face = [[0.,0.,0.], [4.,2.,0.], [0.,0.,4.]];
+    for order in [face, [face[2],face[1],face[0]]] {
+        let mut pieces = Vec::new();
+        triangle(order, |c| pieces.push(c));
+        assert_eq!(pieces.len(), 2);
+        for (x,z) in [(1.,1.), (2.,0.5), (0.5,2.)] {
+            let (t,n) = pieces.iter().find_map(|c| c.raycast([x,5.,z], [0.,-1.,0.], 10.)).unwrap();
+            assert!((t - (5.-x*0.5)).abs() < 1e-6);
+            assert!(n[1] > 0.89 && n[0] < -0.44);
+        }
+        assert!(pieces.iter().all(|c| c.raycast([3.,5.,3.], [0.,-1.,0.], 10.).is_none()));
+    }
+}
+
+fn visit_shapes(ctx: &world::WorldRef, cols: Colliders<'_>, col: &StaticCollider,
+    area: Aabb3, mut emit: impl FnMut(Collider)) {
+    if col.shape & precise::MESH != 0 {
+        if let Some(mesh) = cols.scene.mesh(ctx, col) {
+            if mesh.walk_faces(area.min, area.max, TOUCH_MARGIN, |face| triangle(face, &mut emit)) {
+                return;
+            }
+        }
+        if ctx.borrow().nodes.class_name(&col.id) == Some("Terrain") { return; }
+    }
+    if let Some(c) = shape(ctx, col) { emit(c); }
+}
+
 fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
     let id = &part.id;
     let w = ctx.borrow();
@@ -90,7 +144,7 @@ fn shape(ctx: &world::WorldRef, part: &StaticCollider) -> Option<Collider> {
             false,
         );
     }
-    let part_type = if class == "Part" {
+    let part_type = if ShapeKind::has_shape(class) {
         read_enum_val(ctx, id, "Shape")
     } else {
         None
@@ -137,11 +191,13 @@ pub(super) fn head_clearance(
             || (rider.character_id.is_some() && rider.character_id == col.character_ancestor)
             || assembly_ignores_part(rider, &col.id, ignore)
         { continue; }
-        if let Some((hit, normal)) = shape(ctx, col).and_then(|c| c.sphere_impact(center, dir, radius, distance)) {
-            distance = hit;
-            nearest = Some((col, normal));
-            if hit <= 1e-7 { break; }
-        }
+        visit_shapes(ctx, cols, col, area, |c| {
+            if let Some((hit, normal)) = c.sphere_impact(center, dir, radius, distance) {
+                distance = hit;
+                nearest = Some((col, normal));
+            }
+        });
+        if distance <= 1e-7 { break; }
     }
     if let Some((col, normal)) = nearest {
         round::remember_support(rider, &col.id);
@@ -215,7 +271,11 @@ impl ControllerContact {
         let character = scan.characters.get(model.as_str()).copied();
         if cols.nearby(area).any(|(_, col)| col.id == self.surface && col.can_touch && col.can_collide
             && col.character_ancestor != character && col.bounds.overlaps(&area, 0.)
-            && shape(ctx, col).is_some_and(touching))
+            && {
+                let mut found = false;
+                visit_shapes(ctx, cols, col, area, |c| found = found || touching(c));
+                found
+            })
         { return true; }
         ctx.borrow().nodes.class_name(surface) == Some("Terrain")
             && joint_graph::world_root(ctx, surface).as_deref() == Some(&*scan.root)
@@ -301,11 +361,14 @@ pub(super) fn controller_contacts(
         {
             continue;
         }
-        let Some(c) = shape(ctx, col) else { continue };
-        if at_head && head_contact(c, center, probe) && record(&col.id, false) { break; }
-        if at_feet && rider.walk.as_ref().is_some_and(|w|
-            touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params))
-            && record(&col.id, true) { break; }
+        let (mut ceiling, mut floor) = (false, false);
+        visit_shapes(ctx, cols, col, area, |c| {
+            ceiling = ceiling || (at_head && head_contact(c, center, probe));
+            floor = floor || (at_feet && rider.walk.as_ref().is_some_and(|w|
+                touches_feet(c, rider.pos, half, rider.foot_clearance, &w.params)));
+        });
+        if ceiling && record(&col.id, false) { break; }
+        if floor && record(&col.id, true) { break; }
     }
 }
 
@@ -348,6 +411,13 @@ impl Nearby<'_> {
             {
                 continue;
             }
+            if col.shape & precise::MESH != 0 {
+                visit_shapes(ctx, cols, col, area, |c| {
+                    shapes.push(c);
+                    self.indices.push(index);
+                });
+                continue;
+            }
             let cached = self.last.as_ref().filter(|(old, _)| *old == index);
             if let Some(collider) = cached.map(|(_, c)| *c).or_else(|| shape(ctx, col)) {
                 self.last = Some((index, collider));
@@ -367,13 +437,28 @@ impl Nearby<'_> {
         leg: f64,
         character: Option<CharacterId>,
         params: &Params,
+        grip: Option<[f64; 2]>,
         ignore: impl Fn(&str) -> bool,
-    ) -> Option<[f64; 3]> {
+    ) -> (Option<[f64; 3]>, bool) {
+        let dims = Dimensions { root_half, leg };
         let mut area = Aabb3::from_center_extents(pos, root_half);
         area.min[1] -= leg + motion::LAND_TOLERANCE;
+        if let Some([x,z]) = grip {
+            // Include the same chest-to-ladder reach as the climbing scan
+            // without widening ordinary floor queries.
+            let reach = motion::body_radius(&dims) + 0.75;
+            area.max[1] += motion::HEAD_ABOVE_ROOT;
+            for (axis, d) in [(0,x), (2,z)] {
+                let end = pos[axis] + d * reach;
+                area.min[axis] = area.min[axis].min(end);
+                area.max[axis] = area.max[axis].max(end);
+            }
+        }
         self.fill(ctx, cols, area, character, ignore);
-        let dims = Dimensions { root_half, leg };
-        motion::probe_floor(
+        let holding = grip.is_some_and(|[x,z]| motion::ladder_ahead(
+            &self.world, pos, &dims, [x,0.,z], &mut self.scratch,
+        ).is_some());
+        let floor = motion::probe_floor(
             &self.world,
             pos,
             &dims,
@@ -386,8 +471,9 @@ impl Nearby<'_> {
         .map(|floor| {
             let index = self.indices[floor.collider as usize];
             let motion = surface_motion(&mut self.velocity, ctx, cols, index);
-            motion.at([pos[0], floor.height, pos[2]])
-        })
+            motion.at(floor.support_point(pos, root_half))
+        });
+        (floor, holding)
     }
 }
 
@@ -425,10 +511,14 @@ pub(super) struct Walk {
     pub(super) swim_y: f64,
     pub(super) destination: Option<[f64; 3]>,
     pub(super) goal_swimming: bool,
+    pub(super) climbing_goal: bool,
+    pub(super) goal_feet: f64,
     pub(super) redirected: bool,
     pub(super) outcome: Option<bool>,
     pub(super) moving_point: Option<[f64; 3]>,
     pub(super) coasting: bool,
+    pub(super) arc_bend: f64,
+    pub(super) vertical_accel: f64,
 }
 
 /// Sample once before applying control. Use borrowed values for local rigs;
@@ -440,7 +530,7 @@ pub(super) struct Settings {
     pub stopped: bool,
     pub jump: bool,
     pub rotate: bool,
-    pub climbing: bool,
+    pub enabled_states: u32,
 }
 
 impl Settings {
@@ -464,18 +554,42 @@ impl Settings {
             .unwrap_or(DEFAULT_WALK_SPEED)
             .clamp(0., 10_000.);
         let angle = number("MaxSlopeAngle").unwrap_or(motion::DEFAULT_MAX_SLOPE_ANGLE);
+        // Snapshot the same local flags used by GetStateEnabled. Filtering
+        // emitted signals alone still lets a disabled gait affect substeps.
+        let mut enabled_states = u32::MAX;
+        if let Some(humanoid) = w.nodes.peek(hid) {
+            for (state, key) in [
+                (motion::JUMPING, "__HumanoidStateEnabled_3"),
+                (motion::SWIMMING, "__HumanoidStateEnabled_4"),
+                (motion::FREEFALL, "__HumanoidStateEnabled_5"),
+                (motion::LANDED, "__HumanoidStateEnabled_7"),
+                (motion::RUNNING, "__HumanoidStateEnabled_8"),
+                (motion::CLIMBING, "__HumanoidStateEnabled_12"),
+            ] {
+                if humanoid.local_overrides.get(key).and_then(Json::as_bool) == Some(false) {
+                    enabled_states &= !(1 << state);
+                }
+            }
+        }
         Self {
             params: Params::new(speed, gravity, angle),
             enabled: state != 16 && number("Health").unwrap_or(100.) > 0.,
             stopped: flag("Sit") == Some(true) || flag("PlatformStand") == Some(true),
             jump: flag("Jump") == Some(true),
             rotate: flag("AutoRotate") != Some(false),
-            climbing: read_humanoid_state_enabled(ctx, hid, 12),
+            enabled_states,
         }
     }
 }
 
 impl Walk {
+    // A braking motor curves the path downward too, but its acceleration
+    // does not cancel against gravity on a freely falling obstacle.
+    pub(super) fn gravity_arc(&self) -> bool {
+        self.arc_bend < 0. && self.vertical_accel == 0.
+            && (self.input.mover_max_accel.is_none() || self.input.mover_axes.vertical_free())
+    }
+
     pub(super) fn new(
         params: Params,
         vel: [f64; 2],
@@ -496,6 +610,8 @@ impl Walk {
             may_walk: true,
             forced: None,
             mover_velocity: None,
+            mover_axes: motion::MoverAxes::Full,
+            mover_max_accel: None,
             no_gravity: false,
             keep_velocity: false,
             facing: [0., -1.],
@@ -515,10 +631,14 @@ impl Walk {
             swim_y: 0.,
             destination: None,
             goal_swimming: false,
+            climbing_goal: false,
+            goal_feet: 0.,
             redirected: false,
             outcome: None,
             moving_point: None,
             coasting: false,
+            arc_bend: 0.,
+            vertical_accel: 0.,
         }
     }
 
@@ -526,7 +646,7 @@ impl Walk {
     /// pool in one explicit step. The normal capsule still clips motion
     /// against floors, walls and ceilings; water isn't a solid floor.
     pub(super) fn water(&mut self, fraction: f64, position: [f64; 3], dt: f64) {
-        let swimming = physics_water::deep_enough(self.motion.state as i32, fraction);
+        let swimming = physics_water::deep_enough(self.motion.water_state(), fraction);
         self.input.forced = swimming.then_some(motion::SWIMMING);
         if let Some(target) = self.destination.filter(|_| self.goal_swimming != swimming) {
             self.goal_swimming = swimming;
@@ -547,8 +667,8 @@ impl Walk {
         self.base = [0.; 3];
     }
 
-    /// Re-aim at a moving part using its most recent solved pose. The
-    /// command is limited by this substep, not the whole outer frame.
+    /// Re-aim using the most recent solved pose. The command is
+    /// limited by this substep, not the whole outer frame.
     pub(super) fn steer(&mut self, mut delta: [f64; 3], dt: f64) -> [f64; 3] {
         let swimming = self.input.forced == Some(motion::SWIMMING);
         if !swimming {
@@ -567,22 +687,46 @@ impl Walk {
         [direction[0], 0., direction[2]]
     }
 
-    pub(super) fn check_moving_goal(&mut self, from: [f64; 3], to: [f64; 3], arc: &[(f64, [f64; 3])]) {
+    pub(super) fn check_moving_goal(
+        &mut self, from: [f64; 3], to: [f64; 3], arc: &[(f64, [f64; 3])], split: bool,
+    ) {
+        // Preserve planar flybys for impact-driven changes of direction,
+        // not for ordinary subdivisions of a rotating offset.
+        let flyby = split && arc.iter().any(|(_, [x, _, z])| x.abs() > 1e-6 || z.abs() > 1e-6);
         let mut last = from;
         for &(t, bend) in arc {
             let point = add3(add3(from, scale3(sub3(to, from), t)), bend);
-            self.check_goal(last, point);
+            self.check_goal(last, point, flyby);
             if self.outcome.is_some() {
                 return;
             }
             last = point;
         }
-        self.check_goal(last, to);
+        self.check_goal(last, to, flyby);
     }
 
     // Test closest approach in target-relative space. Wait for the
     // crossing so short strides can still reach their exact endpoint.
-    pub(super) fn check_goal(&mut self, mut from: [f64; 3], mut to: [f64; 3]) {
+    fn check_goal(&mut self, mut from: [f64; 3], mut to: [f64; 3], flyby: bool) {
+        let vertical = [from[1],to[1]];
+        let check_height = !flyby && self.motion.state != motion::SWIMMING;
+        if check_height && self.moving_point.is_some() && from[1] != to[1] {
+            // A vertical sweep can enter and leave the reachable band
+            // without a horizontal closest approach. Test its boundaries.
+            let feet = if self.motion.grounded { self.goal_feet } else { 0. };
+            if self.motion.grounded || !self.climbing_goal {
+                for height in [-feet - MOVE_TO_ARRIVAL_RADIUS, MOVE_TO_ARRIVAL_RADIUS] {
+                    let t = (height - from[1]) / (to[1] - from[1]);
+                    if (0. ..=1.).contains(&t) {
+                        let [x, _, z] = add3(from, scale3(sub3(to, from), t));
+                        if x.hypot(z) <= MOVE_TO_ARRIVAL_RADIUS {
+                            self.finish_goal(true);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         if self.motion.state != motion::SWIMMING {
             from[1] = 0.;
             to[1] = 0.;
@@ -590,7 +734,22 @@ impl Walk {
         let delta = sub3(from, to);
         let along = dot3(from, delta);
         let length_sq = dot3(delta, delta);
+        // A reversal can fall on a sampled bend or exactly between two
+        // solver steps. Once separating, the shared start is closest.
+        // Don't stop short while still approaching the intended point.
+        if along <= 0. && self.moving_point.is_some()
+            && dot3(from, from) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS
+            && (self.motion.state == motion::SWIMMING ||
+                !walk_goal_pending(vertical[0], self.goal_feet, self.climbing_goal, self.motion.grounded))
+        {
+            self.finish_goal(true);
+            return;
+        }
         if along > 0. && along <= length_sq {
+            let height = vertical[0] + (vertical[1]-vertical[0])*(along/length_sq);
+            if check_height && walk_goal_pending(height, self.goal_feet, self.climbing_goal, self.motion.grounded) {
+                return;
+            }
             let miss = sub3(from, scale3(delta, along / length_sq));
             if dot3(miss, miss) <= MOVE_TO_ARRIVAL_RADIUS * MOVE_TO_ARRIVAL_RADIUS {
                 self.finish_goal(true);
@@ -609,7 +768,11 @@ impl Walk {
     }
 
     pub(super) fn resting_in_water(&self) -> bool {
-        self.input.forced == Some(motion::SWIMMING) && self.input.mover_velocity == Some([0.; 3])
+        self.swimming() && self.input.mover_velocity == Some([0.; 3])
+    }
+
+    pub(super) fn swimming(&self) -> bool {
+        self.input.forced == Some(motion::SWIMMING)
     }
 }
 
@@ -629,7 +792,73 @@ impl Nearby<'_> {
             root_half: asm.collision_half(),
             leg: asm.foot_clearance,
         };
-        let walk = asm.walk.as_ref().unwrap();
+        // A short horizontal approach can precede a long fall or ascent.
+        // Spreading it across the whole frame delays takeoff and reduces
+        // the forward input that controls climbing speed. Re-aim before
+        // computing swept bounds so they cover the faster approach.
+        let walk = asm.walk.as_mut().unwrap();
+        // The constraint solver already spent the force budget and recorded
+        // the load. Reconstruct its velocity change for the capsule sweep,
+        // without applying the same impulse a second time.
+        let mut drive = None;
+        for mover in &asm.movers {
+            let next = match mover {
+                MoverSpec::LinearVelocity(d) => {
+                    let Some(next) = d.walker_drive(&asm.rot, asm.mass) else { continue };
+                    next
+                }
+                MoverSpec::BodyVelocity { velocity, max_force, p } => {
+                    let Some(axes) = motion::MoverAxes::world_axes(max_force.map(|f| f > 0.)) else { continue };
+                    // Low proportional gains apply a partial impulse over
+                    // the whole step, not a short ramp to the solved speed.
+                    let caps = std::array::from_fn(|i| {
+                        let mut cap = max_force[i].max(0.) / asm.mass;
+                        if p * h < asm.mass {
+                            let free = if i == 1 { asm.freefall_y + walk.vertical_accel * h } else { walk.motion.velocity[i] };
+                            cap = cap.min((velocity[i] - free).abs() * p / asm.mass);
+                        }
+                        cap.is_finite().then_some(cap)
+                    });
+                    ((axes.apply([0.; 3], *velocity), axes), Some(motion::MoverLimit::Axes {
+                        gains: None,
+                        basis: [[1.,0.,0.], [0.,1.,0.], [0.,0.,1.]], caps,
+                    }))
+                }
+                _ => continue,
+            };
+            let combined = crate::rust_host::movement::compose_drive(drive, next);
+            drive = Some(combined);
+            if combined.0.1 == motion::MoverAxes::Full { break; }
+        }
+        // Centered world forces change vertical acceleration without
+        // constraining walking. Integrate to the force solver's endpoint
+        // over the full interval, even when several forces oppose each other.
+        let force_only = drive.is_none() && walk.vertical_accel != 0.;
+        if force_only {
+            drive = Some(((asm.lin_vel, motion::MoverAxes::Line([0., 1., 0.])),
+                Some(motion::MoverLimit::Magnitude(walk.vertical_accel.abs()))));
+        }
+        // Angular drives still run the external force pass. Restore the
+        // pre-gravity velocity for the capsule without inventing a linear
+        // target that would suppress swimming or distort the sweep.
+        if drive.is_none() && !asm.movers.is_empty() {
+            asm.lin_vel = walk.motion.velocity;
+        }
+        let mut swim_stroke = walk.input.mover_velocity;
+        let solved_velocity = asm.lin_vel;
+        if let Some(((_, axes), limit)) = drive {
+            walk.input.mover_velocity = Some(asm.lin_vel);
+            walk.input.mover_axes = axes;
+            asm.lin_vel = walk.motion.velocity;
+            walk.input.mover_max_accel = limit;
+        }
+        if let Some(target) = walk.destination.filter(|_| !walk.goal_swimming) {
+            let delta = sub3(target, asm.pos);
+            if walk.climbing_goal || walk_goal_pending(delta[1], walk.goal_feet, false, asm.grounded) {
+                walk.steer(delta, h);
+                walk.redirected = true;
+            }
+        }
         let speed = walk.params.walk_speed;
         let r = dims.root_half[0].max(dims.root_half[2]).max(0.25) + 1.0;
         // A diagonal wall can be crossed even when neither coordinate
@@ -647,7 +876,7 @@ impl Nearby<'_> {
         let reach = |transport: f64| r + h * (speed + transport).min(max_speed);
         // A fast stroke can end on dry land. Include the faster dry
         // movement and possible floor transport after crossing the bank.
-        let stroke = walk.input.mover_velocity;
+        let stroke = walk.input.mover_velocity.filter(|_| drive.is_none());
         let radius = motion::body_radius(&dims);
         // A fixed goal can turn a level walk into a dive (or vice versa)
         // during the inner steps. Cover both directions in the query.
@@ -665,6 +894,12 @@ impl Nearby<'_> {
         let mut area =
             Aabb3::from_center_extents(asm.pos, [horizontal, dims.root_half[1], horizontal])
                 .swept(scale3(travel, h));
+        if drive.is_some() {
+            if let Some(target) = walk.input.mover_velocity {
+                let extents = [horizontal, dims.root_half[1], horizontal];
+                area.include(Aabb3::from_center_extents(add3(asm.pos, scale3(target, h)), extents));
+            }
+        }
         area.min[1] -= dims.leg + motion::GROUND_SNAP + walk.params.gravity * h * h;
         // On entry a downward stroke may exceed the current fall speed.
         // The sweep already includes travel down to the old velocity.
@@ -774,6 +1009,8 @@ impl Nearby<'_> {
         // Reuse the swept candidate set and bound work for extreme input.
         let horizontal_speed = match stroke {
             Some(v) if swimming_only => horizontal_sq(v).sqrt(),
+            _ if drive.is_some() => dry_speed + transport +
+                horizontal_sq(asm.lin_vel).max(horizontal_sq(walk.input.mover_velocity.unwrap_or_default())).sqrt(),
             _ => dry_speed + transport,
         };
         let stride = h * horizontal_speed.max(vertical);
@@ -795,19 +1032,59 @@ impl Nearby<'_> {
                 let bounds = Aabb3::from_center_extents(walk.motion.position, asm.half_size);
                 let wet = geometry::terrain_voxels::water::sample(ctx, id, bounds.min, bounds.max, false);
                 walk.water(wet.fraction, walk.motion.position, h / steps as f64);
+                swim_stroke = walk.input.mover_velocity;
                 if walk.input.mover_velocity.is_some() {
                     loose = false;
                 }
             }
+            // Terrain sampling rewrites the stroke when entering or
+            // leaving water. Keep the constraint independent of that
+            // input, and swim only along its unconstrained directions.
+            let mut driven;
+            let mut params = walk.params;
+            let input = if let Some(((_, axes), limit)) = drive {
+                driven = walk.input;
+                driven.mover_velocity = Some(solved_velocity);
+                driven.mover_axes = axes;
+                driven.mover_max_accel = limit;
+                if driven.forced == Some(motion::SWIMMING) {
+                    let stroke = swim_stroke.unwrap_or_default();
+                    walk.motion.velocity = axes.apply(stroke, walk.motion.velocity);
+                    driven.no_gravity = true;
+                    driven.keep_velocity = true;
+                }
+                if walk.vertical_accel != 0. {
+                    // Apply the external force before the servo spends its
+                    // own budget, even if the drive controls another axis.
+                    params.gravity = if driven.no_gravity { 0. } else { params.gravity }
+                        - walk.vertical_accel;
+                    driven.no_gravity = false;
+                }
+                if force_only {
+                    driven.mover_velocity = None;
+                    driven.mover_max_accel = None;
+                }
+                &driven
+            } else { &walk.input };
             let m = &mut walk.motion;
             let previous = m.state;
+            let was_grounded = m.grounded;
+            // Keep takeoff velocity separate from the next support sample.
+            // The foot cast needs it even if we land during this substep.
+            let airborne = !was_grounded && !loose;
+            if airborne {
+                params.launch_drift = [walk.base[0], walk.base[2]];
+            }
             let [px, py, pz] = m.position;
             let mut rotating = None;
+            // Support can end during this step. Capture the previous base
+            // before the floor callback can replace it with another surface.
+            let mut drift = [walk.base[0], walk.base[2]];
             let landing = m.step_with_contacts(
                 &self.world,
                 &dims,
-                &walk.params,
-                &walk.input,
+                &params,
+                input,
                 h / steps as f64,
                 &mut self.scratch,
                 climb,
@@ -822,32 +1099,40 @@ impl Nearby<'_> {
                         loose = false;
                         let index = indices[floor.collider as usize];
                         let motion = surface_motion(&mut self.velocity, ctx, cols, index);
-                        walk.base = motion.at([px, floor.height, pz]);
+                        walk.base = motion.at(floor.support_point([px, py, pz], dims.root_half));
                         // Pitch and roll change vertical contact velocity as
                         // the rider moves, even when the path has no yaw.
                         if motion.angular != [0.; 3] {
-                            rotating = Some((motion, floor.height));
+                            rotating = Some((motion, floor));
                         }
                         return (walk.base, motion.angular[1], [0.; 2]);
                     }
                     if loose { (walk.base, turn.yaw, turn.drift) }
+                    // Free walking already includes the inherited velocity.
+                    // A line drive still needs the absolute steering base.
+                    else if airborne && input.mover_velocity.is_none() { ([0.; 3], 0., [0.; 2]) }
                     else { (walk.base, 0., [0.; 2]) }
                 },
                 |index, hit| {
+                    if let Some(hit) = &hit { hit.clip_launch(&mut drift); }
                     let fraction = hit.as_ref().map_or(1., |c| c.fraction);
                     let remaining = (steps as f64 - step as f64 - fraction) * (h / steps as f64);
                     touch(index, hit, remaining);
                 },
             );
+            if !loose && !m.grounded {
+                walk.base[0] = drift[0];
+                walk.base[2] = drift[1];
+            }
             if let (Some(floor), Some(hit)) = (m.floor, landing) {
                 let remaining = (steps as f64 - step as f64 - hit.fraction) * (h / steps as f64);
                 touch(floor.collider, Some(hit), remaining);
                 last_landing = Some(floor.collider);
             }
-            if let Some((surface, height)) = rotating {
+            if let Some((surface, floor)) = rotating {
                 // Use the actual destination after wall clipping for running
                 // feedback, relative velocity and subsequent takeoff.
-                walk.base = surface.at([m.position[0], height, m.position[2]]);
+                walk.base = surface.at(floor.support_point(m.position, dims.root_half));
             } else if loose && turn.yaw != 0. {
                 let dt = h / steps as f64;
                 walk.base[0] += turn.yaw * (m.position[2] - pz - turn.drift[1] * dt);
@@ -863,12 +1148,32 @@ impl Nearby<'_> {
                     _ => {}
                 }
             }
+            walk.climbing_goal |= m.state == motion::CLIMBING;
             if let Some(target) = walk.destination {
-                let end = m.position;
-                walk.check_goal(sub3(target, [px, py, pz]), sub3(target, end));
+                let remaining = sub3(target, m.position);
+                // A fall can finish with no horizontal crossing at all.
+                // Latch arrival before the next substep transports the
+                // rider off the destination on a moving floor.
+                if !was_grounded && m.grounded && m.state != motion::SWIMMING
+                    && remaining[0].hypot(remaining[2]) <= MOVE_TO_ARRIVAL_RADIUS
+                    && !walk_goal_pending(remaining[1], walk.goal_feet, walk.climbing_goal, true)
+                {
+                    walk.finish_goal(true);
+                } else {
+                    walk.check_goal(sub3(target, [px, py, pz]), remaining, false);
+                }
             }
         }
         let m = &walk.motion;
+        // Only an uninterrupted ballistic step can be rewound as one arc.
+        // A roof, stroke, speed cap or landing may have changed the path.
+        let lift = walk.input.mover_max_accel.is_some() || walk.vertical_accel != 0.;
+        let bend = if lift { 0.5 * (m.velocity[1] - asm.lin_vel[1]) * h }
+            else { -0.5 * walk.params.gravity * h * h };
+        walk.arc_bend = if !m.grounded
+            && (m.position[1] - start[1] - (asm.lin_vel[1] * h + bend)).abs() < 1e-8
+            && (lift || (m.velocity[1] - asm.lin_vel[1] + walk.params.gravity * h).abs() < 1e-8)
+        { bend } else { 0. };
         if m.state == motion::CLIMBING {
             walk.base = [0.; 3];
         }
@@ -914,7 +1219,13 @@ pub(super) fn publish_floor(
     assemblies: &[SimulatedAssembly],
     last: &mut Option<(usize, i32)>,
 ) -> mlua::Result<()> {
-    let material_of = |id| {
+    let material_of = |id: &str| {
+        let w = ctx.borrow();
+        if geometry::fixed_mesh(&w, id) {
+            if let Some(code) = geometry::part_hit_material(&w, id).ok().and_then(|n| i32::try_from(n).ok()) {
+                return code;
+            }
+        }
         read_enum_val(ctx, id, "Material")
             .and_then(|v| i32::try_from(v).ok())
             .unwrap_or(PLASTIC)
@@ -942,7 +1253,7 @@ pub(super) fn publish_floor(
     publish_material(lua, ctx, hid, next)
 }
 
-pub(super) fn publish_material(lua: &Lua, ctx: &world::WorldRef, hid: &str, next: i32) -> mlua::Result<()> {
+pub(crate) fn publish_material(lua: &Lua, ctx: &world::WorldRef, hid: &str, next: i32) -> mlua::Result<()> {
     let current = {
         let w = ctx.borrow();
         let Some(node) = w.nodes.peek(hid) else {
@@ -951,7 +1262,7 @@ pub(super) fn publish_material(lua: &Lua, ctx: &world::WorldRef, hid: &str, next
         node.local_overrides
             .get("FloorMaterial")
             .or_else(|| node.properties.get("FloorMaterial"))
-            .and_then(|v| v.get("$enum")?.get("value")?.as_i64())
+            .and_then(|v| v["$enum"]["value"].as_i64().or_else(|| v.as_i64()))
             .or_else(|| {
                 node.projected
                     .as_ref()

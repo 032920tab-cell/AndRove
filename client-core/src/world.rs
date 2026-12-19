@@ -2185,6 +2185,9 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "Mass"
             | "InitialSize"
             | "UnscaledVolume"
+            | "UnscaledCofm"
+            | "PhysicalConfigData"
+            | "CollisionFidelity"
             | "Size"
             | "size"
             | "Shape"
@@ -2192,6 +2195,13 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "Material"
             | "MaterialVariant"
             | "MaterialVariantSerialized"
+            | "MaxFrictionTorque"
+            | "MaxFrictionTorqueXml"
+            | "CollisionGroup"
+            | "CollisionGroupReplicate"
+            | "CollisionGroupId"
+            | "CollisionGroupData"
+            | "CollisionGroups"
             | "BaseMaterial"
             | "CustomPhysicalProperties"
             | "CurrentPhysicalProperties"
@@ -2259,7 +2269,21 @@ fn apply_set_to_record<'a>(
     let mut revision_keys = Vec::new();
     for key in fields.keys() {
         let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
-        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override) {
+        let weld_endpoint = changed.class_name.as_ref() == "WeldConstraint"
+            && matches!(key.as_str(), "Part0" | "Part1" | "Part0Internal" | "Part1Internal");
+        // BodyMovers can switch between modern and legacy spellings without
+        // deleting the old field. Avoid tracking unrelated classes' properties.
+        let mover_alias = matches!((changed.class_name.as_ref(), key.as_str()),
+            ("BodyForce" | "BodyThrust", "Force" | "force")
+            | ("BodyThrust", "Location" | "location")
+            | ("BodyGyro", "cframe")
+            | ("BodyGyro" | "BodyAngularVelocity", "MaxTorque" | "maxTorque")
+            | ("BodyAngularVelocity", "AngularVelocity" | "angularvelocity")
+            | ("BodyPosition" | "BodyVelocity", "MaxForce" | "maxForce")
+            | ("BodyPosition", "position")
+            | ("BodyVelocity", "velocity")
+        );
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override || weld_endpoint || mover_alias) {
             revision_keys.push(key);
         }
     }
@@ -2772,6 +2796,16 @@ impl ReadOnlyNode {
         self.0.properties.contains_key(key)
     }
 
+    /// Deltas can switch spellings without removing the old field. Prefer the
+    /// primary key on ties, and select before decoding so null stays explicit.
+    pub fn latest_key<'a>(&self, primary: &'a str, alternate: &'a str) -> &'a str {
+        if !self.has_property(alternate) { return primary; }
+        if !self.has_property(primary) { return alternate; }
+        let revision = |key| self.metadata_u64("property_revisions", key)
+            .unwrap_or_else(|| self.created_sequence().unwrap_or(0));
+        if revision(alternate) > revision(primary) { alternate } else { primary }
+    }
+
     /// Decode a boolean property directly from packed binary storage with zero
     /// `serde_json::Value` or `Map` allocations on packed nodes.
     pub fn property_bool(&self, key: &str) -> Option<bool> {
@@ -2821,6 +2855,11 @@ impl ReadOnlyNode {
     /// directly from packed binary storage into `(position, optional_3x3_matrix)`.
     pub fn property_cframe(&self, key: &str) -> Option<([f64; 3], Option<[f64; 9]>)> {
         self.0.properties.get_cframe(key)
+    }
+
+    /// Resolve compact axes and quaternions without expanding the received property map.
+    pub fn property_cframe_with_axes(&self, key: &str) -> Option<([f64; 3], Option<[f64; 9]>)> {
+        self.0.properties.read_frame(key, true)
     }
 
     /// Read an unsigned 64-bit integer from an object-valued metadata section

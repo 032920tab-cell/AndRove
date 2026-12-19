@@ -26,23 +26,12 @@ fn enum_number(ctx: &WorldRef, id: &str, key: &str, default: i64) -> mlua::Resul
         }
     }
 }
-fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
-    // One ordered pass avoids rescanning the entire world for every pose.
-    let mut children = HashMap::<String, Vec<String>>::new();
-    {
-        let world = ctx.borrow();
-        for id in world::ordered_ids(ctx) {
-            if let Some(node) = world.nodes.get(&id).filter(|n| !n.destroyed) {
-                if let Some(parent) = &node.parent {
-                    children.entry(parent.clone()).or_default().push(id.clone());
-                }
-            }
-        }
-    }
+fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
+    // Use the shared child index so unrelated projected instances stay lazy.
     let mut frames = Vec::new();
     let mut rigs = Vec::new();
     let mut count = 1;
-    for key in children.get(id).into_iter().flatten() {
+    for key in &world::children(ctx, id) {
         if world::is_a(ctx, key, "AnimationRigData") {
             let mut fields = serde_json::Map::new();
             for field in [
@@ -67,7 +56,13 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                     fields.insert(field.into(), json!({"bytes_hex":hex}));
                 }
             }
-            rigs.push(json!({"name":name(ctx,key)?,"fields":fields,"interpreted":false}));
+            let mut rig = json!({"name":name(ctx,key)?,"fields":fields,"interpreted":false});
+            if let Some(rows) = crate::rust_host::engine_methods::snapshot_rig(lua, key)? {
+                count += rows.as_array().map_or(0, Vec::len);
+                if count > 65_536 { return Err(err("local animation preview size limit exceeded")); }
+                rig["authored_joints"] = rows;
+            }
+            rigs.push(rig);
             count += 1;
             continue;
         }
@@ -83,17 +78,21 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
         let mut poses = Vec::new();
         let mut numbers = Vec::new();
         let mut markers = Vec::new();
-        let mut pending = children
-            .get(key)
+        let mut pending = world::children(ctx, key)
             .into_iter()
-            .flatten()
             .rev()
-            .map(|id| (id.clone(), Vec::<String>::new()))
+            .map(|id| (id, Vec::<String>::new()))
             .collect::<Vec<_>>();
         while let Some((node, mut path)) = pending.pop() {
             count += 1;
             if count > 65_536 || path.len() >= 64 {
                 return Err(err("local animation preview size limit exceeded"));
+            }
+            if !world::is_a(ctx, &node, "PoseBase")
+                && !world::is_a(ctx, &node, "Folder")
+                && !(path.is_empty() && world::is_a(ctx, &node, "KeyframeMarker"))
+            {
+                continue;
             }
             let node_name = name(ctx, &node)?;
             if world::is_a(ctx, &node, "KeyframeMarker") && path.is_empty() {
@@ -126,11 +125,12 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 && path.len() >= 3
                 && path[path.len() - 2] == "FaceControls"
             {
-                if children.get(&node).is_some_and(|c| !c.is_empty()) {
+                if world::children(ctx, &node).iter().any(|id| world::is_a(ctx, id, "PoseBase")) {
                     return Err(err("number pose children are unsupported"));
                 }
                 numbers.push(json!({"path":path,"value":world::get_property(ctx,&node,"Value")?,"weight":world::get_property(ctx,&node,"Weight")?,
                     "easing_style":enum_number(ctx,&node,"EasingStyle",0)?,"easing_direction":enum_number(ctx,&node,"EasingDirection",0)?}));
+                continue;
             } else if !(world::is_a(ctx, &node, "Folder")
                 && node_name == "FaceControls"
                 && path.len() >= 2
@@ -141,12 +141,10 @@ fn sequence(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 continue;
             }
             pending.extend(
-                children
-                    .get(&node)
+                world::children(ctx, &node)
                     .into_iter()
-                    .flatten()
                     .rev()
-                    .map(|id| (id.clone(), path.clone())),
+                    .map(|id| (id, path.clone())),
             );
             if pending.len() + count > 65_536 {
                 return Err(err("local animation preview size limit exceeded"));
@@ -198,20 +196,48 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
             }
         }
     }
+    // Input properties can have their own value wires. Append them after
+    // the pose links so the snapshot's target indices are in creation order.
+    let parent_count = children.len()+outputs.len();
+    let mut nested = Vec::new();
+    for (i,(_,input)) in wires.iter().enumerate() {
+        for child in world::children(ctx,input) {
+            nested.push((parent_count+i,child));
+        }
+    }
+    wires.extend(nested);
     let mut links = Vec::new();
     for (target, input) in wires {
-            if !world::is_a(ctx, &input, "ObjectValue") || !world::children(ctx, &input).is_empty() {
+            if !world::is_a(ctx, &input, "ObjectValue") ||
+                (target >= parent_count && !world::children(ctx, &input).is_empty()) {
                 return Err(err("unsupported animation graph connection"));
             }
             let value = world::get_property(ctx, &input, "Value")?;
+            let wire_name = name(ctx, &input)?;
+            let mut attributes = ctx.borrow().nodes.get(&input).filter(|n| n.attributes_known)
+                .ok_or_else(|| err("animation link attributes are unavailable"))?.attributes.to_map();
             let source = if value.is_null() { None } else {
                 let key = value.as_str().or_else(|| value.get("$ref")?.as_str())
                     .ok_or_else(|| err("invalid pose connection"))?;
-                Some(*indices.get(key).ok_or_else(|| err("pose connection outside graph"))?)
+                if target < children.len() && wire_name == "Mask" && world::is_a(ctx,&children[target],"AnimationNodeDefinition")
+                    && world::get_property(ctx,&children[target],"NodeType")?["$enum"]["value"].as_i64()
+                        .and_then(|v| crate::rust_host::enums::catalog_name("AnimationNodeType",v)) == Some("MaskNode") {
+                    // Shared masks are data, not graph edges. Capture numeric
+                    // weights only, within the normal serialized graph budget.
+                    attributes = ctx.borrow().nodes.get(key)
+                        .filter(|n| !n.destroyed && n.attributes_known)
+                        .ok_or_else(|| err("animation mask attributes unavailable"))?
+                        .attributes.to_map();
+                    attributes.retain(|_,v| v.is_number());
+                    None
+                } else {
+                    Some(*indices.get(key).ok_or_else(|| err("pose connection outside graph"))?)
+                }
             };
-            let attributes = ctx.borrow().nodes.get(&input).filter(|n| n.attributes_known)
-                .ok_or_else(|| err("animation link attributes are unavailable"))?.attributes.to_map();
-            let link = animation_parameters::PoseLink { target, source, name: name(ctx,&input)?, attributes };
+            if target >= parent_count && !source.is_some_and(|i| i>=children.len()) {
+                return Err(err("animation input property requires a value output"));
+            }
+            let link = animation_parameters::PoseLink { target, source, name: wire_name, attributes };
             remaining = remaining.checked_sub(serde_json::to_vec(&link).map_err(mlua::Error::external)?.len())
                 .ok_or_else(|| err("animation graph exceeds local preview limits"))?;
             links.push(link);
@@ -271,12 +297,13 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
     let mut store = ensure_store(lua);
     let inserted = !store.local_graphs.contains_key(&reference);
     if inserted {
-        if store.animation_requested.len() >= 4096
+        if (!store.knows_animation(&reference) && store.animation_count() >= MAX_ANIMATION_REFERENCES)
             || bytes.len() > ANIMATION_CLIP_BUDGET.saturating_sub(store.animation_clip_bytes)
         {
             return Err(err("animation graph cache limit exceeded"));
         }
-        store.animation_requested.insert(reference.clone());
+        store.animation_requested.remove(&reference);
+        store.animation_errors.remove(&reference);
         store.animation_clip_bytes += bytes.len();
         store.local_graphs.insert(reference.clone(), Rc::new(graph));
     }
@@ -301,29 +328,39 @@ fn register(lua: &Lua, ctx: &WorldRef, provider: &str, args: MultiValue, active:
             world::instance_belongs_to(arg, ctx) && world::is_a(ctx, id, "KeyframeSequence")
         })
         .ok_or_else(|| err("animation registration expects a KeyframeSequence in this world"))?;
-    let clip = sequence(ctx, &id)?;
+    let clip = sequence(lua, ctx, &id)?;
     let bytes = serde_json::to_vec(&clip).map_err(mlua::Error::external)?;
     let reference = format!(
         "{}://rove-{:x}",
         if active { "active" } else { "hash" },
         Sha256::digest(&bytes)
     );
-    {
+    let (inserted, previous_error) = {
         let mut store = ensure_store(lua);
         if store.animation_clips.contains_key(&reference) {
             return Ok(MultiValue::from_vec(vec![Value::String(
                 lua.create_string(&reference)?,
             )]));
         }
-        if store.animation_requested.len() >= 4096 {
+        if !store.knows_animation(&reference) && store.animation_count() >= MAX_ANIMATION_REFERENCES {
             return Err(err("animation asset request limit exceeded"));
         }
-        store.animation_requested.insert(reference.clone());
-    }
+        (store.animation_requested.insert(reference.clone()), store.animation_errors.remove(&reference))
+    };
     if let Err(error) =
         complete_animation_requests(lua, &json!([{"reference":reference,"clip":clip}]))
     {
-        ensure_store(lua).animation_requested.remove(&reference);
+        let mut store = ensure_store(lua);
+        // A failed validation must not cancel another fetch. A signal error
+        // after commit, on the other hand, must not undo a valid clip.
+        if !store.animation_clips.contains_key(&reference) {
+            if inserted {
+                store.animation_requested.remove(&reference);
+            }
+            if let Some(reason) = previous_error {
+                store.animation_errors.insert(reference, reason);
+            }
+        }
         return Err(error);
     }
     Ok(MultiValue::from_vec(vec![Value::String(

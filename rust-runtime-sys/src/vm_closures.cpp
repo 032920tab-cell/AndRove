@@ -707,9 +707,7 @@ thread_local int rove_preempt_held = 0;
 
 // Resume co with narg values from L's top. Returns the number of results moved
 // to L, or CoError (message on L), CoBreak or CoPreempted. can_yield says
-// whether L itself may yield here; the caller decides it before changing
-// L->nCcalls (coroutine.wrap's function zeroes it, which would make every
-// call look yieldable).
+// whether L itself may yield here, including inside a metamethod.
 int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
     if (co->status != LUA_YIELD) {
         const int status = lua_costatus(L, co);
@@ -756,7 +754,12 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
                     lua_pushthread(co);
                     lua_xmove(co, L, 1);                    // L: marker, seconds, adopt, co
                     lua_pushvalue(L, -3);                   // seconds
+                    // Like the resume hooks, adopting a wait is internal
+                    // bookkeeping, not an additional script call.
+                    const unsigned short depth = L->nCcalls;
+                    if (depth) --L->nCcalls;
                     lua_call(L, 2, 0);
+                    L->nCcalls = depth;
                     lua_pop(L, 2);
                     return 0;
                 }
@@ -838,32 +841,16 @@ int rove_auxwrap(lua_State* L) {
     run_co_hooks(L, kCoResumeHooks, -1);
     lua_pop(L, 1);
     const int narg = lua_gettop(L);
-    // A wrapped resume gives co a fresh C-call budget like the scheduler's
-    // own resumes do (rove_resume_scheduled zeroes from->nCcalls): nested
-    // coroutine.wrap chains each start their child at zero depth instead of
-    // inheriting the whole chain, matching native wrap behavior where a
-    // 198-deep chain still calls through. Whether this thread can pass a
-    // preemption up is decided first, from its real depth: called from a
-    // metamethod or another C call it cannot yield, and yielding anyway
-    // returned into the metamethod's caller as if the call had finished.
-    const bool can_yield = lua_isyieldable(L) != 0;
-    const unsigned short saved = L->nCcalls;
-    L->nCcalls = 0;
-    const int result = co_wrap_finish(L, co_resume(L, co, narg, can_yield));
-    L->nCcalls = saved;
-    return result;
+    // A synchronous wrap shares its caller's native stack. Only scheduled
+    // tasks start a fresh budget; resetting it here permits unbounded recursion.
+    return co_wrap_finish(L, co_resume(L, co, narg, lua_isyieldable(L) != 0));
 }
 
 int rove_auxwrap_cont(lua_State* L, int) {
     lua_State* co = lua_tothread(L, lua_upvalueindex(1));
     if (co->status == LUA_BREAK) return lua_break(L);
     lua_settop(L, 0);
-    const bool can_yield = lua_isyieldable(L) != 0;
-    const unsigned short saved = L->nCcalls;
-    L->nCcalls = 0;
-    const int result = co_wrap_finish(L, co_resume(L, co, 0, can_yield));
-    L->nCcalls = saved;
-    return result;
+    return co_wrap_finish(L, co_resume(L, co, 0, lua_isyieldable(L) != 0));
 }
 
 int rove_cowrap(lua_State* L) {
@@ -1489,6 +1476,17 @@ static int vector_index(lua_State* L) {
     lua_settop(L, 2);
     size_t len = 0;
     const char* key = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &len) : nullptr;
+    if (key && lua_isvector(L, 1) && len >= 3 && len <= 7 && lua_istable(L, lua_upvalueindex(2))) {
+        // Resolve the method directly in the VM. Calling a Rust lookup
+        // followed by a protected Lua clone would add two native frames.
+        lua_pushvalue(L, 2);
+        lua_rawget(L, lua_upvalueindex(2));
+        if (lua_iscfunction(L, -1)) {
+            lua_replace(L, 1);
+            return rove_vm_clone_cfunction(L);
+        }
+        lua_pop(L, 1);
+    }
     // v:X() is no method call on Roblox: the host reports it.
     if (key != nullptr && lua_isvector(L, 1) && !rove_vm_index_by_namecall(L, key, len)) {
         const float* v = lua_tovector(L, 1);
@@ -1518,7 +1516,7 @@ extern "C" void rove_vm_wrap_vector3_new(lua_State* L) {
     lua_pushcclosurek(L, vector3_new, "new", 1, nullptr);
 }
 extern "C" void rove_vm_wrap_vector_index(lua_State* L) {
-    lua_pushcclosurek(L, vector_index, nullptr, 1, nullptr);
+    lua_pushcclosurek(L, vector_index, nullptr, 2, nullptr);
 }
 
 // GetChildren/GetDescendants in one call: with the instance handle cache and a
@@ -1598,6 +1596,10 @@ extern "C" int rove_vm_rawset_array_slot(lua_State* L) {
     setobj2t(L, &h->array[i - 1], L->top - 1);
     luaC_barriert(L, h, L->top - 1);
     return 1;
+}
+
+extern "C" bool rove_is_builtin_index(lua_CFunction fn) {
+    return fn == instance_index || fn == vector_index;
 }
 
 // Replaces the function on top (an Instance metatable's generated __index)

@@ -24,6 +24,7 @@ use super::super::{geometry::{self, FixedGeometry, PosedPrimitive}, joint_graph,
 use super::local_physics;
 use mlua::{Lua, MultiValue};
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Above this threshold, cull direct listeners with cached world bounds.
@@ -39,6 +40,7 @@ type ContactPairs = BTreeSet<(Arc<str>, Arc<str>)>;
 struct ActiveContacts {
     world: u64,
     pairs: ContactPairs,
+    departed: Vec<(Arc<str>, Arc<str>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -149,8 +151,41 @@ impl ContactShape {
     }
 }
 
+// One terrain per workspace. Keep the decoded surface independent of the
+// moving limbs, but invalidate on edits, replacement or a lost journal.
+struct TouchTerrain {
+    world: u64,
+    id: String,
+    cursor: (u64,u64),
+    mesh: Rc<FixedGeometry>,
+}
+
+fn terrain_surface(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Option<Rc<FixedGeometry>> {
+    let w = ctx.borrow();
+    if let Some(mut entry) = lua.app_data_mut::<TouchTerrain>() {
+        let mut changed = false;
+        if entry.world == w.uid && entry.id == id
+            && w.nodes.physics_changes_with_pose_since(entry.cursor, |part,_| changed |= part == id)
+            && !changed {
+            entry.cursor = w.nodes.sync_cursor();
+            return Some(entry.mesh.clone());
+        }
+    }
+    lua.remove_app_data::<TouchTerrain>();
+    const BUDGET: usize = 2 * 1024 * 1024;
+    let mut mesh = FixedGeometry::load(ctx, id)?;
+    mesh.index_triangles(BUDGET);
+    let mesh = Rc::new(mesh);
+    if mesh.bytes() <= BUDGET {
+        lua.set_app_data(TouchTerrain {
+            world: w.uid, id: id.to_owned(), cursor: w.nodes.sync_cursor(), mesh: mesh.clone(),
+        });
+    }
+    Some(mesh)
+}
+
 fn on_terrain(ctx: &world::WorldRef, terrain: &str, id: &str, bounds: &Box3,
-    cached: &mut Option<ContactShape>) -> bool {
+    cached: &mut Option<ContactShape>, mesh: Option<&FixedGeometry>) -> bool {
     let low = std::array::from_fn(|i| bounds.center[i] - bounds.extents[i] - CONTACT_MARGIN);
     let high = std::array::from_fn(|i| bounds.center[i] + bounds.extents[i] + CONTACT_MARGIN);
     geometry::terrain_voxels::touches_solid(ctx, terrain, low, high, |min,max| {
@@ -162,6 +197,13 @@ fn on_terrain(ctx: &world::WorldRef, terrain: &str, id: &str, bounds: &Box3,
         };
         cell.overlaps(bounds) && cached.get_or_insert_with(|| ContactShape::load(ctx,id))
             .touches(bounds, &ContactShape::Block, &cell)
+    }) || mesh.is_some_and(|surface| {
+        let (min, max) = surface.translated_bounds([0.;3]);
+        if (0..3).any(|i| high[i] < min[i] || low[i] > max[i]) { return false; }
+        match cached.get_or_insert_with(|| ContactShape::load(ctx,id)) {
+            ContactShape::Mesh(body) => body.mesh_within(surface, CONTACT_MARGIN, &mut 0),
+            shape => surface.within_motion(&shape.posed(bounds), CONTACT_MARGIN, &mut 0),
+        }.unwrap_or(false)
     })
 }
 
@@ -185,8 +227,25 @@ fn in_workspace(ctx: &world::WorldRef, id: &str, workspace: &str) -> bool {
     false
 }
 
-fn store(lua: &Lua, world: u64, pairs: ContactPairs) {
-    lua.set_app_data(ActiveContacts { world, pairs });
+// Keep a single departure per sampled pair even if both endpoints
+// toggle repeatedly before the next character step.
+pub(crate) fn disable_touches(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    retain_contacts(lua, ctx.borrow().uid, |part| part != id);
+}
+
+pub(super) fn has_contacts(lua: &Lua, uid: u64) -> bool {
+    lua.app_data_ref::<ActiveContacts>().is_some_and(|active| active.world == uid && !active.pairs.is_empty())
+}
+
+pub(super) fn retain_contacts(lua: &Lua, uid: u64, member: impl Fn(&str) -> bool) {
+    let Some(mut active) = lua.app_data_mut::<ActiveContacts>() else { return };
+    if active.world != uid { return; }
+    let ActiveContacts { pairs, departed, .. } = &mut *active;
+    pairs.retain(|(a, b)| {
+        if member(a) && member(b) { return true; }
+        departed.push((a.clone(), b.clone()));
+        false
+    });
 }
 
 /// A poll is not a subscription. Sample just this endpoint without
@@ -304,10 +363,9 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         return Ok(());
     }
     let world_key = ctx.borrow().uid;
-    let previous = lua
+    let ActiveContacts { pairs: previous, departed, .. } = lua
         .remove_app_data::<ActiveContacts>()
         .filter(|active| active.world == world_key)
-        .map(|active| active.pairs)
         .unwrap_or_default();
     // No new or ending contacts can be delivered without observers or
     // prior pairs. Resolving the character walks its hierarchy and reads
@@ -320,7 +378,10 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     let Some(current) = sample(lua, ctx, &listeners) else { return Ok(()) };
     let began: Vec<_> = current.difference(&previous).cloned().collect();
     let ended: Vec<_> = previous.difference(&current).cloned().collect();
-    store(lua, world_key, current);
+    lua.set_app_data(ActiveContacts { world: world_key, pairs: current, departed: Vec::new() });
+    for (listener, part) in departed {
+        fire_pair(lua, ctx, &listener, &part, "TouchEnded")?;
+    }
     for (listener, part) in began {
         fire_pair(lua, ctx, &listener, &part, "Touched")?;
     }
@@ -490,9 +551,10 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
             if ctx.borrow().nodes.class_name(listener) == Some("Terrain") {
                 if !in_workspace(ctx,listener,&workspace)
                     || local_physics::read_bool(ctx,listener,"CanTouch") == Some(false) { continue; }
+                let mesh = terrain_surface(lua,ctx,listener);
                 for (id, bounds, cached) in &mut parts {
                     if passive && !listeners.contains(id.as_ref()) { continue; }
-                    if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached) {
+                    if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached,mesh.as_deref()) {
                         current.record(ctx,listener,id);
                     }
                 }

@@ -50,7 +50,7 @@ pub(in crate::rust_host) fn speech_clip(
         return Ok(Value::Nil);
     };
     let w = ctx.borrow();
-    let revision = w.snapshot.client_api_revision();
+    let revision = w.snapshot.speech_revision();
     if let Some(pcm) = lua
         .app_data_ref::<Clips>()
         .filter(|cache| cache.revision == revision)

@@ -1065,6 +1065,7 @@ struct ReceivedWorld {
     reader: ReaderId,
     acknowledged: u64,
     initial_tag: bool,
+    world_and_player_seen: bool,
     markers: MarkerQueue,
     pings: PingCounts,
     validated_pings: Vec<PingItem>,
@@ -1209,6 +1210,7 @@ impl ReceivedWorld {
             reader,
             acknowledged: 0,
             initial_tag: false,
+            world_and_player_seen: false,
             markers: MarkerQueue::new(),
             pings: PingCounts::default(),
             validated_pings: Vec::new(),
@@ -1318,6 +1320,16 @@ impl ReceivedWorld {
     #[allow(dead_code)]
     fn ingest_received(&mut self, message: &Incoming) -> Result<Vec<Vec<u8>>, &'static str> {
         self.ingest_received_payload(&message.payload)
+    }
+    fn publish_load_progress(&self, dashboard: &crate::dashboard::DashboardControl) {
+        dashboard.update(json!({"load_progress": {
+            "schema_received": self.core.schema_installed(),
+            "globals_received": self.core.scope().is_some(),
+            "initial_world_tag_received": self.initial_tag,
+            "world_packets_committed": self.core.committed_packets(),
+            "world_packets_rejected": self.core.rejected_packets(),
+            "world_nodes": self.core.world_view().map_or(0, |view| view.node_count()),
+        }}));
     }
     fn ingest_received_payload(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
         // Receive timestamps describe separate network queues, not the order
@@ -1895,9 +1907,13 @@ impl ReceivedWorld {
             .or_default()
             .observe(stage);
         let stage = Instant::now();
-        if self.engine.is_some() {
-            let local_player = self.local_player()?;
-            if let Err(error) = self.engine.as_mut().unwrap().observe(
+        // Track the overlap, not two independent milestones: a player
+        // removed before tag 13 never joined the completed world. Reuse
+        // the VM's lookup and stop looking up receive-only joins once seen.
+        if let Some(engine) = self.engine.as_mut() {
+            let local_player = local_player_id(&view, &self.player_ids, self.user_id, self.announced_players.as_ref())?;
+            self.world_and_player_seen |= self.initial_tag && local_player.is_some();
+            if let Err(error) = engine.observe(
                 &self.core,
                 previous,
                 &entry.value,
@@ -1910,6 +1926,10 @@ impl ReceivedWorld {
                 self.engine_error = Some(error);
             }
             self.flush_remote_physics_poses();
+        } else if self.initial_tag && !self.world_and_player_seen {
+            self.world_and_player_seen = local_player_id(
+                &view, &self.player_ids, self.user_id, self.announced_players.as_ref(),
+            )?.is_some();
         }
         self.stage_timings
             .entry("vm_enqueue")
@@ -2156,7 +2176,8 @@ impl ReceivedWorld {
             .unwrap_or(false);
         let stage = Instant::now();
         self.prediction.terrain_voxels_received = self.received_cluster_packets > 0;
-        let frame = match self.prediction.advance(
+        let frame = match self.prediction.advance_with_water(
+            self.owned_parts.water_grid(),
             &view,
             &self.rpc_class_parents,
             &player,
@@ -2334,7 +2355,7 @@ impl ReceivedWorld {
                     // A touch the server wouldn't accept from this client is
                     // dropped (and counted), never a reason to end the session.
                     let local_owner = *local_owner.get_or_insert_with(|| {
-                        local_player_id(&view, &self.player_ids, self.user_id).ok().flatten().and_then(|player| {
+                        local_player_id(&view, &self.player_ids, self.user_id, self.announced_players.as_ref()).ok().flatten().and_then(|player| {
                             local_network_owner(
                                 &view,
                                 &player,
@@ -2955,6 +2976,7 @@ impl ReceivedWorld {
             "remote_rpc_pending":self.rpc.as_ref().map_or(0,RpcSession::pending_len),
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
+        report["world_and_player_seen"] = json!(self.world_and_player_seen);
         report["streaming"] = self.streaming.report();
         report["character_contacts_dropped"] = json!(self.character_contacts_dropped);
         // The own root as received: which part, its owner and pose fields.
@@ -3039,7 +3061,7 @@ impl ReceivedWorld {
         let Some(world) = self.core.world_view() else {
             return Ok(None);
         };
-        local_player_id(&world, &self.player_ids, self.user_id)
+        local_player_id(&world, &self.player_ids, self.user_id, self.announced_players.as_ref())
     }
     fn finish_engine(&mut self) -> Option<Value> {
         self.engine.take().map(|engine| {
@@ -3414,6 +3436,7 @@ fn local_player_id<'a>(
     world: &rove_client_core::world::WorldView,
     player_ids: impl IntoIterator<Item = &'a String>,
     user_id: u64,
+    announced: Option<&rove_client_core::rpc::AnnouncedPlayers>,
 ) -> Result<Option<String>, &'static str> {
     let mut matches = player_ids.into_iter().filter(|id| {
         world.class_name(id) == Some("Player")
@@ -3423,7 +3446,15 @@ fn local_player_id<'a>(
     if matches.next().is_some() {
         return Err("ambiguous-session-player");
     }
-    Ok(result)
+    // UserId and Parent can arrive in separate receipts. Keep the
+    // candidate indexed but defer VM readiness and RPC initialization
+    // until it belongs to Players. Check ambiguity before filtering;
+    // an already-bound RPC session still validates every receipt.
+    Ok(result.filter(|id| {
+        world.parent(id).is_some_and(|parent| {
+            rove_client_core::rpc::AnnouncedPlayers::accepts_parent(announced, world, parent)
+        })
+    }))
 }
 
 fn local_network_owner(
@@ -3827,6 +3858,8 @@ fn worker(
         }
     };
     world.milestones.mark("worker_started");
+    let mut loading = engine.as_ref().and_then(LiveRuntime::loading_control);
+    let mut next_progress = Instant::now();
     world.engine = engine;
     world.physics_enabled = physics_enabled;
     let mut next_physics = Instant::now();
@@ -3839,6 +3872,34 @@ fn worker(
     // the physics cadence for as long as the VM takes to drain.
     let mut held: Option<Incoming> = None;
     loop {
+        // A busy receiver may never reach the idle branch. Once the VM
+        // exits, don't let later packet errors hide its failure. Only
+        // inspect the existing backlog; new traffic cannot extend shutdown.
+        if !stop.load(Ordering::Acquire) && world.engine.as_ref().is_some_and(LiveRuntime::owner_stopped) {
+            let error = "engine-update-owner-stopped";
+            failure = Some(error);
+            let _ = outgoing.send(Effect::Failed(error));
+            let queued = incoming.len();
+            for message in held.take().into_iter().chain((0..queued).map_while(|_| incoming.try_recv().ok())) {
+                discarded += 1;
+                if world.disconnect_notification.is_none() {
+                    if let Some(payload) = disconnect_frame(&message) {
+                        world.observe_disconnect_packet(payload);
+                    }
+                }
+            }
+            break;
+        }
+        // Sample independently of successful commits: a rejected first
+        // world packet must be visible even when no VM delta can be sent.
+        if let Some(control) = &loading {
+            if control.ready() {
+                loading = None;
+            } else if Instant::now() >= next_progress {
+                world.publish_load_progress(control);
+                next_progress = Instant::now() + Duration::from_millis(500);
+            }
+        }
         if physics_enabled && !stop.load(Ordering::Acquire) && Instant::now() >= next_physics {
             let physics_started = Instant::now();
             // A fixed cadence (not "now + interval"), so the rate holds despite the idle
@@ -4397,6 +4458,17 @@ fn disconnect_frame(message: &Incoming) -> Option<&[u8]> {
     .then_some(&message.payload[..])
 }
 
+// At shutdown, stop producers before draining the remaining buffered frames.
+// Otherwise a busy reader can keep replenishing the queue past the deadline.
+fn drain_final_frames(rx: &mut mpsc::Receiver<Incoming>, reason: &mut Option<Incoming>) {
+    rx.close();
+    while let Ok(message) = rx.try_recv() {
+        if reason.is_none() && disconnect_frame(&message).is_some() {
+            *reason = Some(message);
+        }
+    }
+}
+
 /// Reserve memory before pulling a datagram. This future can wait for budget
 /// inside select without stalling clock/reply branches or growing an extra queue.
 async fn receive_budgeted_datagram(
@@ -4510,6 +4582,28 @@ fn start_receivers(
     tasks
 }
 
+fn handshake_failure(cause: TransportError, elapsed: std::time::Duration) -> Value {
+    use TransportError::*;
+    let (stage, retry) = match cause {
+        SessionStatus(status) => ("connection_rejected", matches!(status, 404 | 408 | 500..=599)),
+        SessionRejected => ("connection_rejected", false),
+        HandshakeTimeout | HandshakePeerClosed => ("connection_interrupted", true),
+        InvalidCertificatePins | InvalidCertificateTime | InvalidCertificatePolicy => ("connection_certificate", false),
+        _ => ("connection_failed", false),
+    };
+    let mut report = json!({
+        "ok":false, "stage":stage, "connect_retryable":retry,
+        "elapsed_seconds":elapsed.as_secs_f64(), "join_ready_seen":false,
+        "game_authentication_attempted":false, "player_spawned":false,
+        "error":format!("Game connection failed before replication: {cause}.")
+    });
+    if let SessionStatus(status) = cause {
+        report["connect_http_status"] = json!(status);
+        report["error"] = json!(format!("Game connection rejected (HTTP {status}) before replication."));
+    }
+    report
+}
+
 fn receive_failure_metadata(application: u8, channel: u32, error: &TransportError) -> Value {
     let (kind, code) = match error {
         TransportError::StreamReset { code } => ("peer_stream_reset", Some(*code)),
@@ -4614,13 +4708,6 @@ pub fn run_with_options(
             .unwrap_or_default();
         keys.sort();
         eprintln!("JOIN_KEYS {}", serde_json::json!(keys));
-        if let Some(obj) = issued.game_join_fields.as_object() {
-            for key in &keys {
-                let value = &obj[*key];
-                let text = value.to_string();
-                eprintln!("JOIN_FIELD {key} len={} {}", text.len(), text);
-            }
-        }
     }
     // A teleport left over from an earlier session in this process is stale.
     let _ = crate::session_control::take_teleport();
@@ -4664,9 +4751,13 @@ pub fn run_with_options(
         let started=Instant::now();
         let delivery=Arc::new(rove_client_core::transport::delivery::DatagramDelivery::default());
         let mut isr_clock=crate::isr_clock::IsrClock::default();
-        let (endpoint,connection,socket)=tokio::time::timeout(Duration::from_secs(20),
+        let handshake=tokio::time::timeout(Duration::from_secs(20),
             rove_client_core::transport::connect_webtransport_with_delivery(&allocation,Some(delivery.clone()))).await
-            .map_err(|_| "connection-timeout")?.map_err(|_| "connection-failed")?;
+            .unwrap_or(Err(TransportError::HandshakeTimeout));
+        let (endpoint,connection,socket) = match handshake {
+            Ok(connected) => connected,
+            Err(cause) => return Ok(handshake_failure(cause, started.elapsed())),
+        };
         let caps=connection.capability_negotiation().ok_or("capability-negotiation-missing")?;
         if caps.negotiated() & BYTECODE_RANGE_CAPABILITY == 0 {
             connection.close(0u32.into(),b"bytecode range unsupported");
@@ -4678,6 +4769,7 @@ pub fn run_with_options(
     let engine = config
         .map(|mut config| {
             config.pinned_session_code = true;
+            config.bind_teleport_scope(issued.user_id, session_place.map_or(0, |(_, universe)| universe));
             let mut engine = LiveRuntime::new_with_integrity(
                 config,
                 issued.game_id.clone().ok_or("issued-job-id-missing")?,
@@ -4694,6 +4786,7 @@ pub fn run_with_options(
         })
         .transpose()?;
         let runtime_rtt = engine.as_ref().map(LiveRuntime::session_rtt);
+        let teleport_tx = engine.as_ref().map(|runtime| runtime.teleport_failures.clone());
         let negotiated=caps.negotiated();
         let server_capabilities=caps.server_advertised();
         let accepted_at=Instant::now();
@@ -4738,7 +4831,6 @@ pub fn run_with_options(
         let mut last_received=accepted_at; let mut duration_reached=false;
         let mut user_left=false;
         let mut teleporting=false;
-        let mut teleport_seen: Option<Instant>=None;
         let mut teleport_failures: Vec<String>=Vec::new();
         let mut kicked: Option<String>=None;
         // A remote call Roblox's replicator refuses to write ends the session
@@ -4829,15 +4921,21 @@ pub fn run_with_options(
                             // Stay in this server while the destination's join is
                             // being requested, as a Roblox client does (bounded),
                             // and keep playing here when it is refused.
-                            let since=*teleport_seen.get_or_insert_with(Instant::now);
-                            match crate::session_control::teleport_step() {
+                            // Reserve before taking a refusal; never block the network tick
+                            // or discard a failure while the VM is catching up.
+                            let permit = teleport_tx.as_ref().map(|tx| tx.try_reserve());
+                            let full = cfg!(feature = "rust-host")
+                                && matches!(permit, Some(Err(mpsc::error::TrySendError::Full(_))));
+                            match crate::session_control::teleport_step_with_capacity(!full) {
                                 crate::session_control::TeleportStep::Leave => { teleporting=true; return Ok(()); }
-                                crate::session_control::TeleportStep::Stay(why) => {
-                                    teleport_seen=None;
-                                    if teleport_failures.len()<8 { teleport_failures.push(why); }
-                                }
-                                crate::session_control::TeleportStep::Wait if since.elapsed()>Duration::from_secs(60) => {
-                                    teleporting=true; return Ok(());
+                                crate::session_control::TeleportStep::Stay(failure) => {
+                                    if let Some(control) = &dashboard {
+                                        control.emit(json!({"kind":"notice","message":failure.message}));
+                                    }
+                                    if teleport_failures.len()<8 { teleport_failures.push(failure.message.clone()); }
+                                    if let Some(Ok(permit)) = permit {
+                                        permit.send(failure);
+                                    }
                                 }
                                 crate::session_control::TeleportStep::Wait => {}
                             }
@@ -5266,18 +5364,21 @@ pub fn run_with_options(
         let mut late_disconnect=pending_world.take().filter(|m| disconnect_frame(m).is_some());
         drop(network_tx);
         let server_ended=session_result.is_err() || close.is_some() || application_close.is_some();
-        let _=tokio::time::timeout(if server_ended {LATE_FRAME_WAIT+Duration::from_millis(100)} else {Duration::ZERO},async {
-            while let Some(message)=network_rx.recv().await {
-                if late_disconnect.is_none() && disconnect_frame(&message).is_some() {late_disconnect=Some(message);}
-            }
-        }).await;
-        while let Ok(message)=network_rx.try_recv() {
-            if late_disconnect.is_none() && disconnect_frame(&message).is_some() {late_disconnect=Some(message);}
+        if server_ended && late_disconnect.is_none() {
+            let _=tokio::time::timeout(LATE_FRAME_WAIT+Duration::from_millis(100),async {
+                while let Some(message)=network_rx.recv().await {
+                    if disconnect_frame(&message).is_some() {
+                        late_disconnect=Some(message);
+                        break;
+                    }
+                }
+            }).await;
         }
         crate::memory_diagnostics::heap("transport_before_stop");
         stop.store(true,Ordering::Release);
         connection.close(0u32.into(),b"rust session complete"); endpoint.close(0u32.into(),b"rust session complete");
         readers.abort_all(); while readers.join_next().await.is_some() {}
+        drain_final_frames(&mut network_rx, &mut late_disconnect);
         drop(network_rx); drop(world_tx);
         let mut report=owner.await.map_err(|_| "world-owner-join-failed")?;
         if report["server_disconnect_notification"].is_null() {
@@ -5407,6 +5508,21 @@ fn parse_application_close(payload: &[u8], application: u8) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_handshakes_preserve_boundary_and_retry_policy() {
+        use TransportError::*;
+        for (cause, retry) in [(SessionStatus(403), false), (SessionStatus(503), true),
+            (HandshakeTimeout, true), (HandshakePeerClosed, true), (SessionRejected, false),
+            (InvalidCertificatePins, false), (InvalidServerCapabilities, false)] {
+            let report = handshake_failure(cause, std::time::Duration::from_secs(1));
+            assert_eq!(report["connect_retryable"], retry);
+            for flag in ["ok","player_spawned","game_authentication_attempted","join_ready_seen"] {
+                assert_eq!(report[flag], false);
+            }
+            assert!(report["error"].as_str().unwrap().contains("before replication"));
+        }
+    }
     #[test]
     fn physics_traffic_measures_only_physics_payloads() {
         let mut meter = PhysicsTraffic::default();
@@ -5885,6 +6001,86 @@ mod tests {
         assert_eq!(summary["destroy_instance_batches_received"], 1);
         assert_eq!(summary["destroyed_instances_received"], 2);
         assert!(world.pending_focus.is_some());
+    }
+
+    #[test]
+    fn idle_worker_detects_vm_failure_without_another_world_packet() {
+        failed_vm_worker(false);
+    }
+
+    #[test]
+    fn final_drain_closes_input_and_retains_only_first_disconnect() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let budget = Arc::new(Semaphore::new(4));
+        let frame = |kind| Incoming {
+            application: 4, channel: 1, payload: vec![kind], received_clock_word: 0,
+            _budget: budget.clone().try_acquire_owned().unwrap(),
+        };
+        for kind in [129, 152, 21, 129] {
+            tx.try_send(frame(kind)).unwrap();
+        }
+        let mut reason = None;
+        drain_final_frames(&mut rx, &mut reason);
+        assert!(tx.is_closed());
+        assert!(rx.is_empty());
+        assert_eq!(budget.available_permits(), 3);
+        assert_eq!(reason.unwrap().payload, [152]);
+        assert_eq!(budget.available_permits(), 4);
+    }
+
+    #[test]
+    fn busy_worker_reports_vm_failure_and_preserves_queued_disconnect() {
+        failed_vm_worker(true);
+    }
+
+    fn failed_vm_worker(backlog: bool) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let trust = PublicTrust::from_files(
+            &root.join("inputs/bytecode-signature-v1-public.bin"),
+            &root.join("inputs/bytecode-signature-v1-public.json"),
+        ).unwrap();
+        let mut issued = crate::allocation::test_issued_allocation();
+        issued.game_id = Some("00000000-0000-0000-0000-000000000001".into());
+        let auth = ProgramAuth::for_allocation(&issued, trust).unwrap();
+        let engine = LiveRuntime::new(crate::live_runtime::RuntimeConfig::owned_fixture(""), "idle".into()).unwrap();
+        engine.submit_invalid_delta();
+        let (tx, rx) = mpsc::channel(8);
+        if backlog {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !engine.owner_stopped() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(engine.owner_stopped());
+            let budget = Arc::new(Semaphore::new(2));
+            // The invalid message must not mask the VM failure, and the
+            // disconnect queued behind it must still reach the report.
+            for payload in [vec![], vec![152, 3, 0, 0, 0, b'b', b'y', b'e']] {
+                tx.try_send(Incoming {
+                    application: 4, channel: 1, payload, received_clock_word: 1,
+                    _budget: budget.clone().try_acquire_owned().unwrap(),
+                }).unwrap();
+            }
+        }
+        let (effect_tx, mut effects) = mpsc::unbounded_channel();
+        let task = std::thread::spawn(move || worker(
+            auth, issued.user_id, rx, effect_tx, Arc::new(AtomicBool::new(false)),
+            Some(engine), PropertyAcknowledgments::new(), false,
+            Arc::new(Mutex::new(PhysicsOutput::default())),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !task.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped = task.is_finished();
+        drop(tx);
+        let report = task.join().unwrap();
+        assert!(stopped, "worker waited for more packets after VM exit");
+        assert!(matches!(effects.try_recv(), Ok(Effect::Failed("engine-update-owner-stopped"))));
+        assert_eq!(report["engine_runtime"]["error"], "VM delta sequence missing");
+        if backlog {
+            assert_eq!(report["server_disconnect_notification"]["reason"], "bye");
+            assert_eq!(report["packets_discarded_after_stop"], 2);
+        }
     }
 
     #[test]
@@ -7321,6 +7517,158 @@ mod runtime_tests {
         );
         let report = world.finish_engine().unwrap();
         assert_eq!(report["ok"], true, "{report}");
+    }
+
+    #[test]
+    fn dashboard_load_progress_counts_rejections_before_first_commit() {
+        let dashboard = crate::dashboard::DashboardControl::new();
+        let mut world = engine_world();
+        world.skip_decode_errors = true;
+        world.ingest(&[129]).unwrap();
+        world.publish_load_progress(&dashboard);
+        let before = dashboard.telemetry();
+        let p = &before["load_progress"];
+        assert_eq!(p["schema_received"], true);
+        assert_eq!(p["globals_received"], false);
+        assert_eq!(p["world_packets_rejected"], 1);
+        assert_eq!(p["world_packets_committed"], 0);
+        world.ingest(&fixture_globals()).unwrap();
+        world.publish_load_progress(&dashboard);
+        let after = dashboard.telemetry();
+        let p = &after["load_progress"];
+        assert_eq!(p["globals_received"], true);
+        assert_eq!(p["world_packets_committed"], 1);
+        assert_eq!(p["world_nodes"], 2);
+        assert_eq!(p["initial_world_tag_received"], false);
+    }
+
+    #[test]
+    fn late_user_id_waits_for_the_announced_players_service() {
+        let mut world = engine_world();
+        world.ingest(&fixture_globals()).unwrap();
+        assert!(world.announced_players.is_some());
+        world.ingest(&[131, 16, 13, 0, 0, 0, 0]).unwrap();
+        world.ingest(&fixture_create(4, 1, &[], 1)).unwrap();
+        world.ingest(&fixture_create(3, 2, &0f64.to_le_bytes(), 4)).unwrap();
+        let mut user_id = vec![131, 3, 1, 3, 0, 0, 0, 0, 0, 0];
+        user_id.extend(42f64.to_le_bytes());
+        user_id.push(0);
+        world.ingest(&user_id).unwrap();
+        assert_eq!(world.local_player().unwrap(), None);
+        assert!(!world.world_and_player_seen);
+        assert!(world.rpc.is_none());
+        world.ingest(&[131, 3, 1, 3, 0, 0, 0, 2, 0, 0, 1, 2, 0, 0, 0, 0]).unwrap();
+        assert_eq!(world.local_player().unwrap().as_deref(), Some("1:3"));
+        assert!(world.world_and_player_seen);
+        assert!(world.rpc.is_some());
+    }
+
+    #[test]
+    fn player_outside_players_cannot_satisfy_join_or_hide_duplicate_identity() {
+        let mut world = engine_world();
+        world.ingest(&fixture_globals()).unwrap();
+        world.ingest(&[131, 16, 13, 0, 0, 0, 0]).unwrap();
+        world.ingest(&fixture_create(3, 2, &42f64.to_le_bytes(), 1)).unwrap();
+        assert_eq!(world.local_player().unwrap(), None);
+        assert!(world.rpc.is_none());
+        assert!(!world.world_and_player_seen);
+        let duplicate = fixture_create(4, 2, &42f64.to_le_bytes(), 2);
+        assert_eq!(world.ingest(&duplicate).unwrap_err(), "ambiguous-session-player");
+        assert!(world.rpc.is_none());
+        assert!(!world.world_and_player_seen);
+    }
+
+    #[test]
+    fn delayed_player_parent_defers_join_until_players_binding() {
+        for interactive in [false, true] {
+            let mut world = engine_world();
+            let dashboard = crate::dashboard::DashboardControl::new();
+            if interactive {
+                let config = RuntimeConfig::interactive(32, dashboard.clone()).unwrap();
+                world.engine = Some(LiveRuntime::new(config, "fixture".into()).unwrap());
+            }
+            world.ingest(&fixture_globals()).unwrap();
+            world.ingest(&[131, 16, 13, 0, 0, 0, 0]).unwrap();
+            let mut player = fixture_create(3, 2, &42f64.to_le_bytes(), 2);
+            // Replace the last parent GUID and terminator with nil and terminator.
+            player.truncate(player.len() - 6);
+            player.extend([0, 0]);
+            world.ingest(&player).unwrap();
+            assert_eq!(world.local_player().unwrap(), None);
+            assert!(world.rpc.is_none());
+            assert!(!world.world_and_player_seen);
+            if interactive {
+                assert_eq!(dashboard.telemetry()["load_stage"], "local_player");
+                assert!(!dashboard.ready());
+            }
+            // Parent arrives separately, without another UserId or load tag.
+            world.ingest(&[131, 3, 1, 3, 0, 0, 0, 2, 0, 0, 1, 2, 0, 0, 0, 0]).unwrap();
+            assert_eq!(world.local_player().unwrap().as_deref(), Some("1:3"));
+            assert!(world.rpc.is_some());
+            assert!(world.world_and_player_seen);
+            if interactive {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !dashboard.ready() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(dashboard.ready());
+                let report = world.finish_engine().unwrap();
+                assert_eq!(report["ok"], true, "{report}");
+                assert_eq!(report["local_player_bound"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn receive_only_join_requires_world_and_player_to_overlap() {
+        for player_first in [false, true] {
+            let mut world = engine_world();
+            assert!(world.engine.is_none());
+            world.ingest(&fixture_globals()).unwrap();
+            let player = fixture_create(3, 2, &42f64.to_le_bytes(), 2);
+            let tag = [131, 16, 13, 0, 0, 0, 0];
+            let remove = [131, 1, 1, 3, 0, 0, 0, 0];
+            world.ingest(if player_first { &player } else { &tag }).unwrap();
+            assert_eq!(world.summary()["world_and_player_seen"], false);
+            world.ingest(if player_first { &tag } else { &player }).unwrap();
+            assert_eq!(world.summary()["world_and_player_seen"], true);
+            // Losing the issued player remains a terminal RPC identity
+            // failure, but must not erase evidence of the earlier join.
+            assert_eq!(world.ingest(&remove).unwrap_err(), "remote-request-rejected");
+            assert_eq!(world.local_player().unwrap(), None);
+            assert_eq!(world.summary()["world_and_player_seen"], true);
+        }
+    }
+
+    #[test]
+    fn dashboard_tracks_both_world_and_player_arrival_orders() {
+        let dashboard = crate::dashboard::DashboardControl::new();
+        for player_first in [false, true] {
+            let mut world = engine_world();
+            let config = RuntimeConfig::interactive(32, dashboard.clone()).unwrap();
+            world.engine = Some(LiveRuntime::new(config, "fixture".into()).unwrap());
+            assert_eq!(dashboard.telemetry()["load_stage"], "globals");
+            world.ingest(&fixture_globals()).unwrap();
+            assert_eq!(dashboard.telemetry()["load_stage"], "world");
+            let player = fixture_create(3, 2, &42f64.to_le_bytes(), 2);
+            let tag = [131, 16, 13, 0, 0, 0, 0];
+            world.ingest(if player_first { &player } else { &tag }).unwrap();
+            assert_eq!(dashboard.telemetry()["load_stage"], if player_first { "world" } else { "local_player" });
+            assert!(!dashboard.ready());
+            world.ingest(if player_first { &tag } else { &player }).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !dashboard.ready() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(dashboard.ready());
+            assert_eq!(dashboard.telemetry()["load_stage"], "ready");
+            let report = world.finish_engine().unwrap();
+            assert_eq!(report["ok"], true);
+            assert_eq!(report["dashboard_ready_seen"], true);
+            assert_eq!(report["local_player_bound"], true);
+            assert_eq!(report["initial_replication_complete"], true);
+            assert!(!dashboard.ready());
+        }
     }
 
     #[test]

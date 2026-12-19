@@ -59,7 +59,7 @@ impl State {
 }
 fn equal(a: Option<&Json>, b: Option<&Json>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => world::attribute_value_eq(a, b),
+        (Some(a), Some(b)) => super::property_events::property_equal("Value", a, b),
         (None, None) => true,
         _ => false,
     }
@@ -75,36 +75,119 @@ pub(super) fn relevant(action: &Json) -> bool {
 /// Prepare before validation; publish only after the transaction commits.
 /// Actor journals use top-level name/value, received updates attribute_update.
 pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
+    prepare_received(ctx, actions, previous, &Default::default())
+}
+
+pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
+    hierarchy: &super::hierarchy_events::Receipt) -> Receipt {
     let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
     if !actions.iter().any(|a| fresh(a) && relevant(a)) {
         return receipt;
     }
     let world = ctx.borrow();
-    let touched: std::collections::HashSet<_> = actions
-        .iter()
-        .filter(|a| fresh(a) && relevant(a))
-        .filter_map(|a| a["id"].as_str())
-        .collect();
-    let mut states = HashMap::<String, State>::new();
+    // A replacement snapshot must also compare keys absent from the new
+    // map. For ordinary deltas only the named keys can generate events.
+    let mut touched = HashMap::<&str, Option<BTreeSet<&str>>>::new();
+    for action in actions.iter().filter(|a| fresh(a) && relevant(a)) {
+        let Some(id) = action["id"].as_str() else { continue };
+        let keys = touched.entry(id).or_insert_with(|| Some(BTreeSet::new()));
+        if action["kind"] != "attribute" {
+            *keys = None;
+        } else if let Some(keys) = keys {
+            if let Some(name) = action.get("attribute_update").unwrap_or(action)["name"].as_str() {
+                keys.insert(name);
+            }
+        }
+    }
+    let mut states = HashMap::<&str, State>::new();
+    let queue_early = previous.is_some() && world.tolerate_unknown_sets;
+    let mut pending = HashMap::<&str, HashMap<&str, &Json>>::new();
+    let mut snapshots = HashMap::<&str, &Json>::new();
+    let mut consumed = std::collections::HashSet::new();
     for (index, action) in actions.iter().enumerate().filter(|(_, a)| fresh(a)) {
+        if queue_early && matches!(action["kind"].as_str(), Some("remove" | "destroy")) {
+            for id in action["id"].as_str().into_iter()
+                .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                .chain(hierarchy.removed(index))
+                .filter(|id| touched.contains_key(id))
+            {
+                pending.remove(id);
+                snapshots.remove(id);
+                states.remove(id);
+                consumed.insert(id);
+            }
+            continue;
+        }
         if action["kind"] == "create" {
             if let Some(id) = action["node"]["id"]
                 .as_str()
-                .filter(|id| touched.contains(id))
+                .filter(|id| touched.contains_key(id))
             {
-                states.insert(
-                    id.to_owned(),
-                    State {
-                        values: action["node"]["attributes"]
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default(),
-                        known: action["node"]["attributes_known"]
-                            .as_bool()
-                            .unwrap_or(false),
-                    },
-                );
+                let flag = action["node"]["attributes_known"].as_bool();
+                let mut known = flag.unwrap_or(false);
+                let names = touched[id].as_ref();
+                let mut values = Map::new();
+                if let Some(attrs) = action["node"]["attributes"].as_object() {
+                    if let Some(names) = names {
+                        for &name in names {
+                            if let Some(value) = attrs.get(name) {
+                                values.insert(name.to_owned(), value.clone());
+                            }
+                        }
+                    } else {
+                        values = attrs.clone();
+                    }
+                }
+                if queue_early {
+                    let first = consumed.insert(id);
+                    let snapshot = snapshots.remove(id);
+                    let mut updates = pending.remove(id).unwrap_or_default();
+                    if !known {
+                        let saved = first && snapshot.is_none();
+                        let snapshot = snapshot.or_else(|| saved.then(|| world.queued_attribute_map(id)).flatten());
+                        if saved {
+                            if let Some(names) = names {
+                                for &name in names {
+                                    if let Some(update) = world.queued_attribute(id, name) {
+                                        updates.entry(name).or_insert(update);
+                                    }
+                                }
+                            } else {
+                                for (name, update) in world.queued_attributes(id) {
+                                    updates.entry(name).or_insert(update);
+                                }
+                            }
+                        }
+                        if let Some(names) = names {
+                            // Only these keys can fire, but an unavailable edit to
+                            // any other key can make the entire baseline partial.
+                            let attrs = action["node"]["attributes"].as_object();
+                            known = flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true));
+                            if known {
+                                let unavailable = |key: &str, edit: &Json| edit["known"] != true
+                                    && !attrs.is_some_and(|map| map.contains_key(key));
+                                known = !updates.iter().any(|(key, edit)| unavailable(key, edit))
+                                    && !(saved && world.queued_attributes(id).any(|(key, edit)|
+                                        !updates.contains_key(key) && unavailable(key, edit)));
+                            }
+                            for &key in names {
+                                if values.contains_key(key) { continue; }
+                                let value = match updates.get(key) {
+                                    Some(edit) if edit["known"] == true => edit.get("value"),
+                                    Some(_) => None,
+                                    None => snapshot.and_then(|s| s["attributes"].get(key)),
+                                };
+                                if let Some(value) = value {
+                                    values.insert(key.to_owned(), value.clone());
+                                }
+                            }
+                        } else {
+                            known = world::merge_early_attributes(&mut values, flag, snapshot, updates.into_iter());
+                        }
+                    }
+                }
+                states.insert(id, State { values, known });
             }
             continue;
         }
@@ -115,16 +198,29 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
             continue;
         };
         if !states.contains_key(id) {
-            let Some(node) = world.nodes.get(id) else {
+            let Some(known) = world.nodes.attributes_known(id).filter(|_| !queue_early ||
+                (!consumed.contains(id) && world.nodes.is_live(id))) else {
+                if queue_early && action["kind"] == "attribute" {
+                    let update = &action["attribute_update"];
+                    if let Some(name) = update["name"].as_str() {
+                        pending.entry(id).or_default().insert(name, update);
+                    }
+                } else if queue_early {
+                    if let Some(snapshot) = action.get("attribute_snapshot") {
+                        pending.remove(id);
+                        snapshots.insert(id, snapshot);
+                    }
+                }
                 continue;
             };
-            states.insert(
-                id.to_owned(),
-                State {
-                    values: node.attributes.to_map(),
-                    known: node.attributes_known,
-                },
-            );
+            let values = if let Some(names) = touched.get(id).and_then(Option::as_ref) {
+                names.iter().filter_map(|&name| {
+                    world.nodes.attribute(id, name).map(|v| (name.to_owned(), v))
+                }).collect()
+            } else {
+                world.nodes.with_node(id, |node| node.attributes.to_map()).unwrap_or_default()
+            };
+            states.insert(id, State { values, known });
         }
         let state = states.get_mut(id).unwrap();
         let mut names = Vec::new();
@@ -181,7 +277,23 @@ mod tests {
     use serde_json::json;
     use std::{cell::RefCell, rc::Rc};
     #[test]
-    fn attribute_planning_only_materializes_the_touched_attribute_record() {
+    fn snapshots_and_deltas_compare_public_attribute_values() {
+        let mut state = State { values: Map::new(), known: true };
+        assert!(state.update("pose", Some(&json!({"$cframe":{"position":[1,0,0],"rotation_id":2}}))));
+        assert!(state.update("v", Some(&json!({"$vector3":[1.00000001,0,0]}))));
+        assert!(state.update("n", Some(&json!(1.00000001))));
+        let snapshot = json!({
+            "pose":{"$cframe":{"position":[1,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "v":{"$vector3":[1,0,0]}, "n":1
+        });
+        assert_eq!(state.replace(snapshot.as_object().unwrap().clone(), true), ["n"]);
+        assert!(!state.update("pose", Some(&json!({"$cframe":{"position":[1,0,0],"rotation":2}}))));
+        assert!(state.update("pose", Some(&Json::Null)));
+        assert!(!state.update("pose", Some(&Json::Null)));
+    }
+
+    #[test]
+    fn attribute_planning_keeps_single_key_updates_lazy() {
         let mut nodes = vec![
             json!({"id":"game","class_name":"DataModel","name":"game"}),
             json!({"id":"folder","class_name":"Folder","name":"folder"}),
@@ -233,6 +345,168 @@ mod tests {
             attributes.0[&0],
             vec![("p0".to_owned(), "Score".to_owned())]
         );
-        assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
+        assert_eq!(ctx.borrow().nodes.materialized_count(), before);
+    }
+
+    #[test]
+    fn later_value_overrides_an_unavailable_key_before_creation() {
+        for via_create in [false, true] {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+                {"kind":"set","sequence":1,"id":"late","attribute_snapshot":{"attributes_known":true,"attributes":{"A":1}}},
+                {"kind":"attribute","sequence":2,"id":"late","attribute_update":{"name":"A","known":false}}
+            ]}), None).unwrap();
+            let mut rows = vec![];
+            if !via_create {
+                rows.push(json!({"kind":"attribute","sequence":3,"id":"late","attribute_update":{"name":"A","known":true,"value":2}}));
+            }
+            let attrs = if via_create { json!({"A":2}) } else { json!({}) };
+            rows.push(json!({"kind":"create","sequence":4,"node":{"id":"late","class_name":"Folder","attributes":attrs}}));
+            rows.push(json!({"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"B","known":true,"value":null}}));
+            let ctx = Rc::new(RefCell::new(world));
+            assert!(prepare(&ctx, &rows, Some(2)).0.is_empty());
+            ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":rows}), None).unwrap();
+            assert_eq!(ctx.borrow().nodes.attributes_known("late"), Some(true));
+            assert_eq!(ctx.borrow().nodes.attribute("late", "A"), Some(json!(2)));
+        }
+    }
+
+    #[test]
+    fn unrelated_unknown_edit_changes_missing_key_observability_across_batches() {
+        let actions = json!([
+            {"kind":"set","sequence":1,"id":"late","attribute_snapshot":{"attributes_known":true,"attributes":{"A":1}}},
+            {"kind":"attribute","sequence":2,"id":"late","attribute_update":{"name":"A","known":false}},
+            {"kind":"create","sequence":3,"node":{"id":"late","class_name":"Folder"}},
+            {"kind":"attribute","sequence":4,"id":"late","attribute_update":{"name":"B","known":true,"value":null}},
+            {"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"B","known":true,"value":null}}
+        ]);
+        let rows = actions.as_array().unwrap();
+        for split in 0..=3 {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            if split > 0 {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&rows[..split]}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(world));
+            let receipt = prepare(&ctx, rows, Some(split as u64));
+            assert_eq!(receipt.0, HashMap::from([(3, vec![("late".into(), "B".into())])]), "split {split}");
+        }
+    }
+
+    #[test]
+    fn early_attribute_map_survives_rollback_but_not_removal() {
+        let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+        world.tolerate_unknown_sets = true;
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"kind":"set","sequence":1,"id":"late","attribute_snapshot":{"attributes_known":true,"attributes":{"A":42}}}
+        ]}), None).unwrap();
+        assert!(world.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"create","sequence":2,"node":{"id":"late","class_name":"Folder"}},
+            {"kind":"invalid","sequence":3}
+        ]}), None).is_err());
+        assert_eq!(world.queued_attribute_map("late").unwrap()["attributes"]["A"], 42);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"remove","sequence":2,"ids":["late"]},
+            {"kind":"create","sequence":3,"node":{"id":"late","class_name":"Folder"}}
+        ]}), None).unwrap();
+        assert!(world.queued_attribute_map("late").is_none());
+        assert_eq!(world.nodes.attributes_known("late"), Some(false));
+        assert!(world.nodes.attribute("late", "A").is_none());
+    }
+
+    #[test]
+    fn early_snapshot_replaces_prior_keys_and_precedes_later_edits() {
+        for split in [0, 1, 2, 3] {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            let actions = json!([
+                {"kind":"attribute","sequence":1,"id":"late","attribute_update":{"name":"Old","known":true,"value":1}},
+                {"kind":"set_property","sequence":2,"id":"late","attribute_snapshot":{"attributes_known":true,
+                    "attributes":{"Score":7,"Label":"initial","Override":1}}},
+                {"kind":"attribute","sequence":3,"id":"late","attribute_update":{"name":"Score","known":true,"value":8}},
+                {"kind":"create","sequence":4,"node":{"id":"late","class_name":"Folder","attributes":{"Override":2}}},
+                {"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"Label","known":true,"value":"initial"}},
+                {"kind":"attribute","sequence":6,"id":"late","attribute_update":{"name":"Old","known":true,"value":null}},
+                {"kind":"attribute","sequence":7,"id":"late","attribute_update":{"name":"Score","known":true,"value":9}}
+            ]);
+            let rows = actions.as_array().unwrap();
+            if split > 0 {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&rows[..split]}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(world));
+            let receipt = prepare(&ctx, rows, Some(split as u64));
+            assert_eq!(receipt.0, HashMap::from([(6, vec![("late".into(), "Score".into())])]));
+            ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":&rows[..4]}), None).unwrap();
+            let w = ctx.borrow();
+            assert_eq!(w.nodes.attributes_known("late"), Some(true));
+            assert_eq!(w.nodes.with_node("late", |n| n.attributes.to_map()).unwrap(),
+                json!({"Score":8,"Label":"initial","Override":2}).as_object().unwrap().clone());
+        }
+    }
+
+    #[test]
+    fn early_attribute_values_are_the_baseline_not_changes() {
+        for split in [false, true] {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            let updates = json!([
+                {"kind":"attribute","sequence":1,"id":"late","attribute_update":{"name":"Score","known":true,"value":7}},
+                {"kind":"attribute","sequence":2,"id":"late","attribute_update":{"name":"Label","known":true,"value":"old"}}
+            ]);
+            if split {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":updates}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(world));
+            let mut actions = updates.as_array().unwrap().clone();
+            actions.extend([
+                json!({"kind":"create","sequence":3,"node":{"id":"late","class_name":"Folder"}}),
+                json!({"kind":"attribute","sequence":4,"id":"late","attribute_update":{"name":"Score","known":true,"value":7}}),
+                json!({"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"Score","known":true,"value":8}}),
+                json!({"kind":"set","sequence":6,"id":"late","attribute_snapshot":{"attributes_known":true,"attributes":{"Score":8}}}),
+            ]);
+            let previous = Some(if split { 2 } else { 0 });
+            let single = prepare(&ctx, &actions[..5], previous);
+            assert_eq!(single.0, HashMap::from([(4, vec![("late".into(), "Score".into())])]));
+            let receipt = prepare(&ctx, &actions, previous);
+            assert_eq!(receipt.0, HashMap::from([
+                (4, vec![("late".into(), "Score".into())]),
+                (5, vec![("late".into(), "Label".into())]),
+            ]));
+        }
+    }
+
+    #[test]
+    fn replacement_after_single_key_update_reports_untouched_removals_in_order() {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({
+            "version":1,"sequence":0,"nodes":[{"id":"p","name":"P","class_name":"Folder",
+                "attributes_known":true,"attributes":{"Z":1,"A":2,"Score":3}}]
+        }), None).unwrap()));
+        let actions = [
+            json!({"kind":"attribute","id":"p","sequence":1,
+                "attribute_update":{"name":"Score","known":true,"value":4}}),
+            json!({"kind":"set","id":"p","sequence":2,
+                "attribute_snapshot":{"attributes_known":true,"attributes":{"Score":4}}}),
+            json!({"kind":"attribute","id":"p","sequence":3,
+                "attribute_update":{"name":"Score","known":true,"value":4}}),
+        ];
+        let receipt = prepare(&ctx, &actions, Some(0));
+        assert_eq!(receipt.0[&0], [("p".into(), "Score".into())]);
+        assert_eq!(receipt.0[&1], [("p".into(), "A".into()), ("p".into(), "Z".into())]);
+        assert!(!receipt.0.contains_key(&2));
+    }
+
+    #[test]
+    fn known_attribute_clears_free_capacity_and_unknown_clears_keep_nil() {
+        let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+            {"id":"p","name":"P","class_name":"Folder","attributes_known":true,"attributes":{"x":1}},
+            {"id":"q","name":"Q","class_name":"Folder","attributes_known":false,"attributes":{"x":1}}
+        ]}), None).unwrap();
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"attribute","sequence":1,"id":"p","attribute_update":{"name":"x","known":true,"value":null}},
+            {"kind":"attribute","sequence":2,"id":"q","attribute_update":{"name":"x","known":true,"value":null}}
+        ]}), None).unwrap();
+        assert!(w.nodes["p"].attributes.is_empty());
+        assert_eq!(w.nodes["q"].attributes.get("x"), Some(&Json::Null));
     }
 }

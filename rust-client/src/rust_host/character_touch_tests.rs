@@ -182,6 +182,82 @@ fn a_disabled_connection_is_skipped_and_runs_again_once_enabled() {
 }
 
 #[test]
+fn character_contacts_follow_local_and_received_world_transfers() {
+    let (lua, ctx, sched) = setup(true);
+    lua.load(r#"
+        sensor, events = workspace.Sensor, {}
+        folder = Instance.new("Folder",workspace)
+        preview = Instance.new("WorldModel",workspace)
+        sensor.Parent = folder
+        local root = workspace.Tester.HumanoidRootPart
+        sensor.CFrame = root.CFrame
+        sensor.Touched:Connect(function(p)
+            if p == root then table.insert(events, "+") end
+        end)
+        sensor.TouchEnded:Connect(function(p)
+            if p == root then table.insert(events, "-") end
+        end)
+    "#).exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    lua.load("folder.Parent = Instance.new('Folder',workspace); folder.Parent = workspace").exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<String>(&lua, "return table.concat(events)"), "+");
+    lua.load("folder.Parent = preview; folder.Parent = workspace").exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<String>(&lua, "return table.concat(events)"), "+-+");
+    let id = |name: &str| world::instance_id(&lua.globals().get::<mlua::Value>(name).unwrap()).unwrap();
+    for (node, back, expected) in [("folder","workspace","+-+-+"), ("sensor","folder","+-+-+-+")] {
+        let start = ctx.borrow().sequence;
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":start+2,"actions":[
+                {"kind":"set","id":id(node),"sequence":start+1,"fields":{"Parent":id("preview")}},
+                {"kind":"set","id":id(node),"sequence":start+2,"fields":{"Parent":id(back)}}
+            ]
+        }), None).unwrap();
+        pump(&lua, &ctx, &sched, 2);
+        assert_eq!(eval::<String>(&lua, "return table.concat(events)"), expected);
+    }
+}
+
+#[test]
+fn character_touch_restarts_only_interrupted_pairs_between_frames() {
+    let (lua, ctx, sched) = setup(true);
+    lua.load(r#"
+        root, sensor, events = workspace.Tester.HumanoidRootPart, workspace.Sensor, {}
+        sensor.CFrame = root.CFrame
+        local stable = sensor:Clone()
+        stable.Parent = workspace
+        root.Touched:Connect(function(p)
+            if p == sensor then table.insert(events, "+") end
+        end)
+        root.TouchEnded:Connect(function(p)
+            if p == sensor then table.insert(events, "-") end
+            if p == stable then table.insert(events, "unexpected") end
+        end)
+    "#).exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    lua.load(r#"
+        assert(table.concat(events) == "+")
+        for i = 1,2 do
+            sensor.CanTouch = false
+            assert(not table.find(root:GetTouchingParts(), sensor))
+            sensor.CanTouch = true
+        end
+    "#).exec().unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<String>(&lua, "return table.concat(events)"), "+-+");
+    let start = ctx.borrow().sequence;
+    world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":start+2,"actions":[
+            {"kind":"set","id":"sensor","sequence":start+1,"fields":{"CanTouch":false}},
+            {"kind":"set","id":"sensor","sequence":start+2,"fields":{"CanTouch":true}}
+        ]
+    }), None).unwrap();
+    pump(&lua, &ctx, &sched, 2);
+    assert_eq!(eval::<String>(&lua, "return table.concat(events)"), "+-+-+");
+}
+
+#[test]
 fn parts_outside_workspace_and_no_touch_parts_never_touch() {
     let (lua, ctx, sched) = setup(true);
     lua.load(
@@ -189,9 +265,15 @@ fn parts_outside_workspace_and_no_touch_parts_never_touch() {
         hits = 0
         game.Store.Stored.Touched:Connect(function() hits += 1 end)
         local sensor = workspace.Sensor
+        local root = workspace.Tester.HumanoidRootPart
+        root.Touched:Connect(function(part)
+            if part == sensor then hits += 1 end
+        end)
+        local connection = sensor.Touched:Connect(function() hits += 1 end)
         sensor.CanTouch = false
-        sensor.Touched:Connect(function() hits += 1 end)
-        sensor.CFrame = workspace.Tester.HumanoidRootPart.CFrame
+        assert(not connection.Connected)
+        assert(not pcall(function() sensor.Touched:Connect(function() end) end))
+        sensor.CFrame = root.CFrame
     "#,
     )
     .exec()
@@ -582,6 +664,40 @@ fn terrain_only_listener_tracks_live_character_without_limb_listeners() {
     pump(&lua,&ctx,&sched,2);
     assert_eq!(eval::<String>(&lua,"return table.concat(events,',')"),
         "+Head,+HumanoidRootPart,+Torso,-Head,-HumanoidRootPart,-Torso");
+}
+
+#[test]
+fn character_mesh_terrain_contacts_track_seams_gaps_and_replacements() {
+    let platform = |material| json!({
+        "kind":"triangle_mesh","material":material,
+        "vertices":[[-4,2,-4],[-4,2,4],[4,2,4],[4,2,-4],
+                    [12,2,-4],[12,2,4],[20,2,4],[20,2,-4]],
+        "triangles":[[0,1,2],[0,2,3],[4,5,6],[4,6,7]]
+    });
+    let (lua,ctx,sched) = setup_with(true,vec![json!({
+        "id":"ground","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CanTouch":true,"CollisionGeometry":platform(896)}
+    })]);
+    lua.load(r#"
+        ground, root, events = workspace.Terrain, workspace.Tester.HumanoidRootPart, {}
+        root.Touched:Connect(function(p) if p == ground then table.insert(events,"+") end end)
+        root.TouchEnded:Connect(function(p) if p == ground then table.insert(events,"-") end end)
+        function check(expected)
+            assert((table.find(root:GetTouchingParts(),ground) ~= nil) == expected)
+            assert((table.find(ground:GetTouchingParts(),root) ~= nil) == expected)
+        end
+    "#).exec().unwrap();
+    for (x, touching) in [(0,true),(3,true),(8,false),(16,true)] {
+        lua.load(format!("root.CFrame=CFrame.new({x},3,0)")).exec().unwrap();
+        pump(&lua,&ctx,&sched,2);
+        lua.load(format!("check({touching})")).exec().unwrap();
+    }
+    for material in [2048,1792,896] {
+        world::set_engine_property(&ctx,"ground","CollisionGeometry",platform(material),None).unwrap();
+        pump(&lua,&ctx,&sched,2);
+        lua.load(format!("check({})",material == 896)).exec().unwrap();
+    }
+    assert_eq!(eval::<String>(&lua,"return table.concat(events)"),"+-+-+");
 }
 
 #[test]

@@ -5,12 +5,60 @@ local function key(o)
     if o:IsA("VideoPlayer") then return o.VideoContent.Uri end
     return o.VoiceId.."\0"..o.Text.."\0"..o.Speed.."\0"..o.Pitch
 end
-local function video(uri)
+local function video(uri,infoOnly)
     if not uri then return nil end
     local localMedia=state(game).videos
     if localMedia and localMedia[uri] then return localMedia[uri] end
     if #uri>512 then return nil end
-    return read("video",uri)
+    return read(if infoOnly then "video.info" else "video",uri)
+end
+local function videoInfo(uri)
+    if type(uri)~="string" or uri=="" then return end
+    local clip=video(uri,true)
+    if type(clip)~="table" or type(clip.TimeLength)~="number"
+        or not (clip.TimeLength>0 and clip.TimeLength<math.huge) then return end
+    local w,h=clip.Width,clip.Height
+    if type(w)~="number" or type(h)~="number" or w%1~=0 or h%1~=0
+        or w<=0 or h<=0 or w>65535 or h>65535 then return end
+    return clip.TimeLength,Vector2.new(w,h)
+end
+function M.videoAvailable(uri)
+    return videoInfo(uri)~=nil
+end
+function M.syncFrame(o)
+    local cache=state(o)
+    local uri=o.Video
+    local revision=read("video.revision",uri)
+    local recording=state(game).videos
+    local captured=recording and recording[uri]~=nil or false
+    if cache.key~=uri or cache.revision~=revision or cache.captured~=captured then
+        cache.captured=captured
+        local length,size=videoInfo(uri)
+        local replaced=cache.key~=nil and cache.key~=uri
+        local loaded=length and (replaced or not cache.length)
+        cache.key,cache.revision,cache.length=uri,revision,length
+        if replaced or not length then
+            running(o,false)
+            cache.active=false
+            if replaced then set(o,"TimePosition",0) end
+        end
+        set(o,"Resolution",size or Vector2.zero)
+        set(o,"TimeLength",length or 0)
+        set(o,"IsLoaded",length~=nil)
+        if loaded then fire(o,"Loaded",uri) end
+    end
+    if not cache.length then return false end
+    if o.Playing and not cache.active then
+        running(o,true)
+        cache.active=true
+        if o.TimePosition>=cache.length then set(o,"TimePosition",0) end
+        fire(o,"Played",uri)
+    elseif not o.Playing and cache.active then
+        running(o,false)
+        cache.active=false
+        fire(o,"Paused",uri)
+    end
+    return true
 end
 local function speech(o)
     if #o.Text==0 or #o.Text>512 or #o.VoiceId>512 then return nil end
@@ -23,18 +71,24 @@ end
 function M.LoadAsync(o)
     local cache=state(o)
     local k=key(o)
-    local revision=read("media.revision")
+    local visual=o:IsA("VideoPlayer")
+    local revision=if visual then read("video.revision",k) else read("speech.revision",o.VoiceId)
     if cache.clip and k==cache.key and cache.revision==revision then return status.Success end
     if cache.clip then M.Unload(o) end
-    local visual=o:IsA("VideoPlayer")
-    local clip=if visual then video(k) else speech(o)
-    if not clip then return status.Failure end
-    local length=duration(clip)
-    if not visual then length/=math.clamp(o.Speed,0.5,2) end
-    if not (length>0 and length<math.huge) then return status.Failure end
+    local clip,length
     if visual then
-        if not clip.Width or not clip.Height then return status.Failure end
-        set(o,"Resolution",Vector2.new(clip.Width,clip.Height))
+        -- Playback only needs the timeline. Leave pixels with the host
+        -- until a sampler explicitly requests them.
+        local size
+        length,size=videoInfo(k)
+        if not length then return status.Failure end
+        clip=true
+        set(o,"Resolution",size)
+    else
+        clip=speech(o)
+        if not clip then return status.Failure end
+        length=duration(clip)/math.clamp(o.Speed,0.5,2)
+        if not (length>0 and length<math.huge) then return status.Failure end
     end
     cache.clip,cache.key,cache.revision=clip,k,revision
     set(o,"TimeLength",length)
@@ -111,6 +165,23 @@ end
 
 function M.tick(o,dt)
     local cache=state(o)
+    if o:IsA("VideoFrame") then
+        if not M.syncFrame(o) or not cache.active then return end
+        local t=math.max(0,o.TimePosition)+dt
+        if t<cache.length then
+            set(o,"TimePosition",t)
+        elseif o.Looped then
+            set(o,"TimePosition",t%cache.length)
+            fire(o,"DidLoop",cache.key)
+        else
+            cache.active=false
+            running(o,false)
+            set(o,"TimePosition",cache.length)
+            set(o,"Playing",false)
+            fire(o,"Ended",cache.key)
+        end
+        return
+    end
     local h=cache.haptic
     if h then
         h.position+=dt
@@ -165,18 +236,21 @@ local function frameContent(clip,frame)
 end
 function M.CreateVideoSamplerAsync(_,content,options)
     assert(typeof(content)=="Content","Expected video content")
-    local clip=assert(video(content.Uri),"Video unavailable")
+    local uri=content.Uri
+    local recordings=state(game).videos
+    local clip=(recordings and recordings[uri]) or read("video.sampler",uri) or assert(video(uri),"Video unavailable")
     local length=duration(clip)
-    local frames=clip.Frames
+    local frames=clip.Times or clip.Frames
     assert(frames and #frames>0 and length>0,"No video frames available")
     local function sample(t)
         if not (t>=0 and t<=length) then return nil end
         local a,b=1,#frames
         while a<b do
             local mid=math.floor((a+b+1)/2)
-            if frames[mid].Time<=t then a=mid else b=mid-1 end
+            local at=if clip.Times then frames[mid] else frames[mid].Time
+            if at<=t then a=mid else b=mid-1 end
         end
-        return frames[a]
+        return a
     end
     local data={ClassName="VideoSampler",VideoContent=content,TimeLength=length}
     local sampler
@@ -186,12 +260,15 @@ function M.CreateVideoSamplerAsync(_,content,options)
         local results,cache={},{}
         for i,t in ipairs(times) do
             assert(type(t)=="number","Expected numeric timestamps")
-            local frame=sample(t)
-            if frame then
-                local image=cache[frame] or frameContent(clip,frame)
+            local index=sample(t)
+            if index then
+                local image=cache[index]
+                if image==nil then
+                    image=if clip.FrameAt then clip.FrameAt(index) else frameContent(clip,frames[index])
+                    cache[index]=image or false
+                end
                 if image then
-                    cache[frame]=image
-                    results[i]={Time=frame.Time,Image=image}
+                    results[i]={Time=if clip.Times then frames[index] else frames[index].Time,Image=image}
                 end
             end
         end
@@ -200,14 +277,28 @@ function M.CreateVideoSamplerAsync(_,content,options)
     sampler=object(data)
     return sampler
 end
+local function availableInput(device,pin)
+    if typeof(device)=="Instance" then
+        return owned(device) and not device:IsA("AudioDeviceInput")
+            and table.find(device:GetOutputPins(),pin)~=nil
+    end
+    return type(device)=="string" and (device=="" or read("inputDevices",device,pin)==true)
+end
 function M.SetInputDevice(service,device,pin)
     local cache=state(service)
-    if typeof(device)=="Instance" then
-        assert(owned(device) and table.find(device:GetOutputPins(),pin),"Expected a local audio output pin")
-        assert(not device:IsA("AudioDeviceInput"),"Physical inputs are unavailable")
-    else
-        assert(type(device)=="string" and (device=="" or read("inputDevices",device,pin)==true),"Audio input device unavailable")
-    end
+    assert(type(pin)=="string" and availableInput(device,pin),"Audio input device unavailable")
     cache.inputDevice={device,pin}
+end
+function M.GetInputDevice(service)
+    local cache=state(service)
+    local selected=cache.inputDevice
+    if selected then
+        -- A destroyed local source fails the live-instance check. A host
+        -- device can also disappear between selection and readback.
+        local ok,available=pcall(availableInput,selected[1],selected[2])
+        if ok and available then return selected[1],selected[2] end
+        cache.inputDevice=nil
+    end
+    return "",""
 end
 return M

@@ -6,10 +6,11 @@ pub(crate) struct Observation<'a> {
     id: &'a str,
     speed: Option<f64>,
     old_speed: Option<f64>,
+    floor_material: Option<i32>,
     state: Option<i32>,
     old_state: Option<i32>,
     /// State changes not yet applied, oldest first, ending in `state`.
-    path: Vec<i32>,
+    path: Vec<(i32, Option<f64>)>,
     path_cursor: Option<u64>,
     motion: Option<(&'a str, Json)>,
     move_input: Option<([f64; 3], u64)>,
@@ -26,7 +27,7 @@ pub(crate) fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Pr
         return Err(err("physics feedback must be an object"));
     }
     let Some(id) = feedback.get("humanoid_id").and_then(Json::as_str) else {
-        if ["running_speed", "state", "motion", "move_to_finished", "move_input", "move_sequence"]
+        if ["running_speed", "floor_material", "state", "motion", "move_to_finished", "move_input", "move_sequence"]
             .iter()
             .any(|key| feedback.get(key).is_some())
         {
@@ -43,6 +44,10 @@ pub(crate) fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Pr
                 .ok_or_else(|| err("physics feedback running_speed must be finite and nonnegative"))
         })
         .transpose()?;
+    let floor_material = feedback.get("floor_material").map(|raw| {
+        raw.as_i64().filter(|&code| super::super::enums::catalog_name("Material", code).is_some())
+            .map(|code| code as i32).ok_or_else(|| err("invalid physics floor material"))
+    }).transpose()?;
     let raw_state = feedback
         .get("state")
         .map(|value| {
@@ -72,7 +77,12 @@ pub(crate) fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Pr
                 .ok_or_else(|| err("physics state transitions must be ordered"))?;
             let value = humanoid_state::decode(&row[1])?;
             previous = sequence;
-            raw_transitions.push((sequence, value));
+            let speed = row.get(2).map(|v| {
+                v.as_f64().filter(|s| s.is_finite() && s.abs() <= 2e6
+                    && (value == 12 || (value == 4 && *s >= 0.)))
+                    .ok_or_else(|| err("invalid physics gait speed"))
+            }).transpose()?;
+            raw_transitions.push((sequence, value, speed));
         }
     }
     let raw_motion = feedback
@@ -200,17 +210,17 @@ pub(crate) fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Pr
         let cursor = ctx.borrow().nodes.get(id)
             .and_then(|n| n.local_overrides.get("__HumanoidStateSequence"))
             .and_then(Json::as_u64).unwrap_or(0);
-        for (sequence, value) in raw_transitions {
+        for (sequence, value, speed) in raw_transitions {
             let value = if stale_seated && value == 13 { 8 } else { value };
             if sequence > cursor {
                 jumped |= value == 3;
-                path.push(if jumped { value } else { seat(value) });
+                path.push((if jumped { value } else { seat(value) }, speed));
                 path_cursor = Some(sequence);
             }
         }
         let last = if jumped { raw_state.unwrap_or(last) } else { last };
-        if path.last() != Some(&last) {
-            path.push(last);
+        if path.last().map(|row| row.0) != Some(last) {
+            path.push((last, None));
         }
     }
     let state = if jumped { raw_state } else { state };
@@ -231,6 +241,7 @@ pub(crate) fn prepare<'a>(ctx: &WorldRef, feedback: &'a Json) -> mlua::Result<Pr
         id,
         speed,
         old_speed,
+        floor_material,
         state,
         old_state,
         path,
@@ -265,6 +276,9 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
             )?;
         }
     }
+    if let Some(material) = o.floor_material {
+        crate::rust_host::frame_phases::local_physics::publish_material(lua, ctx, o.id, material)?;
+    }
     if let Some((input, sequence)) = o.move_input { humanoid_move_observation::apply(lua, ctx, o.id, input, sequence)?; }
     // Roblox order: the state change (StateChanged, FreeFalling(false) ...)
     // first, then Running, so the Animate script ends on idle/walk after a
@@ -273,14 +287,27 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
     let mut previous = o.old_state;
     let mut took_off = false;
     let mut entered_running = false;
-    let path: &[i32] = if o.path.is_empty() { o.state.as_slice() } else { &o.path };
-    for &state in path {
+    let mut entered_gait = false;
+    let current = o.state.map(|state| (state, None));
+    let path = if o.path.is_empty() { current.as_slice() } else { &o.path };
+    for (index, &(state, speed)) in path.iter().enumerate() {
         if previous != Some(state) {
             took_off |= state == 3;
+            entered_gait = matches!(state, 4 | 12);
             entered_running = state == 8 && previous.is_some_and(|old| old != 13);
         }
         world::set_engine_property(ctx, o.id, "__HumanoidStateFeedback", json!(state), None)?;
         humanoid_state::emit(lua, ctx, o.id, previous, state)?;
+        // A coalesced frame may have left the water or ladder before
+        // delivery. Only the final state can use the current root motion.
+        if previous != Some(state) && matches!(state, 4 | 12)
+            && (index + 1 < path.len() || o.motion.is_none())
+        {
+            if let Some(speed) = speed {
+                let event = if state == 4 { "Swimming" } else { "Climbing" };
+                signals::fire(lua, ctx, o.id, event, MultiValue::from_vec(vec![Value::Number(speed)]))?;
+            }
+        }
         previous = Some(state);
     }
     // The jump consumes Jump: Roblox clears it when the humanoid takes off (a
@@ -296,6 +323,23 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
     if took_off {
         crate::rust_host::movement::end_sit(lua, ctx, o.id)?;
     }
+    // Use the validated root motion, not horizontal running speed. Compare
+    // against the last emitted value so small changes can accumulate.
+    let gait = o.state.or(o.old_state);
+    if let (Some(state @ (4 | 12)), Some((_, motion))) = (gait, &o.motion) {
+        let [x, y, z] = [0, 1, 2].map(|i| motion["$vector3"][i].as_f64().unwrap());
+        let (event, key, speed) = if state == 4 {
+            ("Swimming", "__HumanoidSwimmingFeedback", x.hypot(z).hypot(y))
+        } else {
+            ("Climbing", "__HumanoidClimbingFeedback", y)
+        };
+        let last = ctx.borrow().nodes.get(o.id)
+            .and_then(|n| n.local_overrides.get(key)).and_then(Json::as_f64);
+        if entered_gait || last.is_none_or(|old| (old - speed).abs() > 1e-3) {
+            world::set_engine_property(ctx, o.id, key, json!(speed), None)?;
+            signals::fire(lua, ctx, o.id, event, MultiValue::from_vec(vec![Value::Number(speed)]))?;
+        }
+    }
     // Running fires when the speed changes and, like Roblox, whenever the
     // humanoid enters the Running state (landing at speed 0 after a jump),
     // which is what returns the Animate script from its fall pose.
@@ -305,7 +349,7 @@ fn commit(lua: &Lua, ctx: &WorldRef, o: &Observation<'_>) -> mlua::Result<()> {
     // pose back to idle).
     let running_speed = o.speed.filter(|v| Some(*v) != o.old_speed).or_else(|| {
         entered_running.then(|| o.speed.or(o.old_speed).unwrap_or(0.0))
-    }).filter(|_| o.state != Some(13));
+    }).filter(|_| !matches!(gait, Some(4 | 12 | 13)));
     if let Some(speed) = running_speed {
         signals::fire(
             lua,

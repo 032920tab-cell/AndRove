@@ -12,6 +12,7 @@ pub(super) struct Builder {
     number: usize,
     marker: usize,
     paths: HashMap<Vec<String>, String>,
+    face_folders: HashMap<Vec<String>, String>,
 }
 
 fn object(value: Json) -> serde_json::Map<String, Json> {
@@ -52,13 +53,6 @@ fn path(value: &Json) -> mlua::Result<Vec<String>> {
         })
         .collect()
 }
-fn optional_array<'a>(value: &'a Json, key: &str) -> mlua::Result<&'a [Json]> {
-    match value.get(key) {
-        None => Ok(&[]),
-        Some(Json::Array(rows)) => Ok(rows),
-        _ => Err(err(format!("invalid animation {key}"))),
-    }
-}
 
 impl Builder {
     pub fn new(clip: Rc<animation_clip::Clip>) -> mlua::Result<Self> {
@@ -71,31 +65,18 @@ impl Builder {
         finite(&clip["authored_hip_height"], 1.35)?;
         // Validate auxiliary data before creating anything. Body poses were
         // validated while compiling the shared clip for playback.
+        let mut count = 0;
         for rig in clip.rig_data()? {
             rig_properties(rig)?;
+            if let Some(rows) = rig.get("authored_joints") {
+                count += crate::rust_host::engine_methods::validate_rig(rows)?;
+                if count > 65_536 { return Err(err("animation rig joint limit exceeded")); }
+            }
         }
-        let mut count = 0;
-        for frame in (0..clip.keyframes().len()).filter_map(|index| clip.keyframe_json(index)) {
-            let frame = &frame;
-            let mut seen = HashSet::new();
-            for number in optional_array(frame, "number_poses")? {
-                count += 1;
-                let p = path(&number["path"])?;
-                if count > 65_536
-                    || p.len() < 3
-                    || p[p.len() - 2] != "FaceControls"
-                    || p[p.len() - 3] != "Head"
-                    || !seen.insert(p)
-                {
-                    return Err(err("unsupported or duplicate number pose path"));
-                }
-                finite(&number["value"], 0.)?;
-                let weight = finite(&number["weight"], 1.)?;
-                if !(0. ..=1.).contains(&weight) {
-                    return Err(err("invalid number pose weight"));
-                }
-                easing(&number["easing_style"], 5)?;
-                easing(&number["easing_direction"], 2)?;
+        for frame in clip.keyframes() {
+            count += frame.preview_number_count()?;
+            if count > 65_536 {
+                return Err(err("animation number pose limit exceeded"));
             }
         }
         Ok(Self {
@@ -109,6 +90,7 @@ impl Builder {
             number: 0,
             marker: 0,
             paths: HashMap::new(),
+            face_folders: HashMap::new(),
         })
     }
 
@@ -166,7 +148,7 @@ impl Builder {
         }
         let rigs = clip.rig_data()?;
         if let Some(rig) = rigs.get(self.rig) {
-            self.create(
+            let id = self.create(
                 lua,
                 ctx,
                 "AnimationRigData",
@@ -174,28 +156,31 @@ impl Builder {
                 Some(&root),
                 Json::Object(rig_properties(rig)?),
             )?;
+            if let Some(rows) = rig.get("authored_joints") {
+                crate::rust_host::engine_methods::restore_rig(lua, &id, rows)?;
+            }
             self.rig += 1;
             return Ok(false);
         }
         loop {
-            let Some(frame) = clip.keyframe_json(self.frame_index) else {
+            let Some(frame) = clip.keyframes().get(self.frame_index) else {
                 return Ok(true);
             };
-            let frame = &frame;
             let Some(frame_id) = self.frame.clone() else {
                 self.frame = Some(self.create(
                     lua,
                     ctx,
                     "Keyframe",
-                    frame["name"].as_str().unwrap(),
+                    frame.name.as_deref().ok_or_else(|| err("invalid keyframe name"))?,
                     Some(&root),
-                    json!({"Time":frame["time"]}),
+                    json!({"Time":frame.time}),
                 )?);
                 return Ok(false);
             };
             let poses = clip.poses();
             while let Some(channel) = poses.channels.get(self.channel) {
-                let Some(key) = channel.key_at_frame(self.frame_index) else {
+                let Some(key) = channel.key_at_frame(self.frame_index)
+                    .or_else(|| clip.displaced_key(self.channel, self.frame_index)) else {
                     self.channel += 1;
                     continue;
                 };
@@ -210,16 +195,18 @@ impl Builder {
                 self.channel += 1;
                 return Ok(false);
             }
-            if let Some(number) = optional_array(frame, "number_poses")?.get(self.number) {
+            if let Some(number) = frame.number_row(&poses.numbers, self.number) {
                 let path = path(&number["path"])?;
                 let folder_path = &path[..path.len() - 1];
-                let Some(folder) = self.paths.get(folder_path).cloned() else {
+                // A body joint may also be named FaceControls. It cannot
+                // substitute for the sibling folder holding facial values.
+                let Some(folder) = self.face_folders.get(folder_path).cloned() else {
                     let Some(parent) = self.pose_parent(lua, ctx, &frame_id, &path[..path.len() - 2])? else {
                         return Ok(false);
                     };
                     let id =
                         self.create(lua, ctx, "Folder", "FaceControls", Some(&parent), json!({}))?;
-                    self.paths.insert(folder_path.to_vec(), id);
+                    self.face_folders.insert(folder_path.to_vec(), id);
                     return Ok(false);
                 };
                 self.create(lua, ctx, "NumberPose", path.last().unwrap(), Some(&folder),
@@ -229,7 +216,7 @@ impl Builder {
                 self.number += 1;
                 return Ok(false);
             }
-            if let Some(marker) = frame["markers"].as_array().unwrap().get(self.marker) {
+            if let Some(marker) = frame.markers().get(self.marker) {
                 self.create(
                     lua,
                     ctx,
@@ -247,6 +234,7 @@ impl Builder {
             self.number = 0;
             self.marker = 0;
             self.paths.clear();
+            self.face_folders.clear();
         }
     }
 

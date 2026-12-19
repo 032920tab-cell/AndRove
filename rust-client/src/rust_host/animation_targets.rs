@@ -36,31 +36,94 @@ fn resolve<'a>(ctx: &WorldRef, rig: &'a Rig, id: &str, kind: Kind) -> Option<&'a
     None
 }
 
+pub(super) type Branches = HashMap<Rc<str>, Vec<Rc<str>>>;
+
+pub(super) fn branches(
+    ctx: &WorldRef,
+    bindings: &HashMap<String, HashMap<String, Vec<Rc<str>>>>,
+    faces: &HashMap<String, Vec<Rc<str>>>,
+    endpoints: Vec<(Rc<str>, String, String)>,
+) -> Option<Box<Branches>> {
+    let repeated: HashSet<&str> = bindings.values().flat_map(|m| m.values())
+        .filter(|ids| ids.len() > 1).flatten().map(|id| id.as_ref()).collect();
+    let repeated_faces = faces.values().filter(|ids| ids.len() > 1).flatten();
+    if repeated.is_empty() && faces.values().all(|ids| ids.len() <= 1) { return None; }
+    // Follow actual joint endpoints, not Instance parents: motors may be
+    // stored anywhere in the model. Stop at ambiguous incoming links.
+    let mut incoming = HashMap::new();
+    for (_, a, b) in &endpoints {
+        incoming.entry(b.as_str()).and_modify(|prev| {
+            if *prev != Some(a.as_str()) { *prev = None; }
+        }).or_insert(Some(a.as_str()));
+    }
+    let w = ctx.borrow();
+    let mut names = HashMap::<&str,Rc<str>>::new();
+    let mut branches = HashMap::new();
+    let joints = endpoints.iter().filter(|(id,_,_)| repeated.contains(id.as_ref()))
+        .map(|(id,a,_)| (id, a.as_str()));
+    let heads = repeated_faces.filter_map(|id| {
+        let node = w.nodes.get(id)?;
+        Some((id, node.parent.as_deref()?.to_owned()))
+    }).collect::<Vec<_>>();
+    for (id, a) in joints.chain(heads.iter().map(|(id,head)| (*id,head.as_str()))) {
+        let mut parents = Vec::new();
+        let mut current = a;
+        let mut seen = HashSet::new();
+        // Clip paths are bounded at 64 components including the pair.
+        while parents.len() < 62 {
+            let Some(&Some(parent)) = incoming.get(current) else { break };
+            if !seen.insert(current) || seen.contains(parent) { break; }
+            let Some(name) = w.nodes.header_name(parent) else { break };
+            parents.push(names.entry(parent).or_insert_with(|| Rc::from(name.as_ref())).clone());
+            current = parent;
+        }
+        branches.insert(id.clone(), parents);
+    }
+    Some(Box::new(branches))
+}
+
 pub(super) fn joints<'a>(
     ctx: &WorldRef,
     rig: &'a Rig,
-    t: &TrackState,
-    path: &[String],
-) -> Option<&'a [Rc<str>]> {
+    t: Option<&TrackState>,
+    path: &'a [String],
+) -> Option<impl Iterator<Item=&'a Rc<str>>> {
     let [.., parent, name] = path else {
         return None;
     };
-    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name)) {
-        return resolve(ctx, rig, id, Kind::Joint).map(std::slice::from_ref);
-    }
-    Some(rig.bindings.get(parent)?.get(name)?.as_slice())
+    let candidates = if let Some(id) = t.and_then(|t| t.targets.as_ref()).and_then(|m| m.get(name)) {
+        std::slice::from_ref(resolve(ctx, rig, id, Kind::Joint)?)
+    } else {
+        rig.bindings.get(parent)?.get(name)?.as_slice()
+    };
+    Some(matching(rig, candidates, &path[..path.len()-2]))
+}
+
+pub(super) fn matching<'a, S: AsRef<str>>(
+    rig: &'a Rig, candidates: &'a [Rc<str>], prefix: &'a [S],
+) -> impl Iterator<Item=&'a Rc<str>> {
+    let score = move |id: &Rc<str>| {
+        rig.branches.as_ref().and_then(|b| b.get(id)).map_or(0, |ancestors| {
+            ancestors.iter().zip(prefix.iter().rev())
+                .take_while(|(a,b)| a.as_ref() == b.as_ref()).count()
+        })
+    };
+    let best = if candidates.len() > 1 && !prefix.is_empty() {
+        candidates.iter().map(score).max().unwrap_or(0)
+    } else { 0 };
+    candidates.iter().filter(move |id| best == 0 || score(id) == best)
 }
 
 pub(super) fn faces<'a>(
     ctx: &WorldRef,
     rig: &'a Rig,
-    t: &TrackState,
+    t: Option<&TrackState>,
     path: &[Rc<str>],
 ) -> Option<&'a [Rc<str>]> {
     let [.., parent, name, _] = path else {
         return None;
     };
-    if let Some(id) = t.targets.as_ref().and_then(|m| m.get(name.as_ref())) {
+    if let Some(id) = t.and_then(|t| t.targets.as_ref()).and_then(|m| m.get(name.as_ref())) {
         return resolve(ctx, rig, id, Kind::Face).map(std::slice::from_ref);
     }
     Some(rig.face_controls.get(parent.as_ref())?.as_slice())
@@ -124,15 +187,17 @@ fn current(lua: &Lua, t: &TrackState, name: &str) -> mlua::Result<Option<Rc<str>
             .channels
             .iter()
             .filter(|c| c.path.last().is_some_and(|n| n == name))
-            .filter_map(|c| joints(&t.world, &rig, t, &c.path))
+            .filter_map(|c| joints(&t.world, &rig, Some(t), &c.path)).flatten()
             .chain(
                 poses
                     .numbers
                     .iter()
                     .filter(|c| matches!(&*c.path,[..,_,n,_] if n.as_ref()==name))
-                    .filter_map(|c| faces(&t.world, &rig, t, &c.path)),
-            )
-            .flatten();
+                    .flat_map(|c| {
+                        let ids = faces(&t.world, &rig, Some(t), &c.path).unwrap_or_default();
+                        matching(&rig, ids, &c.path[..c.path.len()-3])
+                    }),
+            );
         for id in matches {
             if result.as_ref().is_some_and(|first| first != id) { return Ok(None); }
             result.get_or_insert_with(|| id.clone());

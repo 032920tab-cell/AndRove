@@ -8,6 +8,7 @@ mod links;
 #[path = "pathfinding_monitor.rs"]
 mod monitor;
 pub(super) use monitor::refresh;
+pub(super) use monitor::Monitor as NavigationMonitor;
 #[path = "pathfinding_terrain.rs"]
 mod terrain;
 
@@ -23,7 +24,7 @@ use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -35,11 +36,8 @@ const MAX_WAYPOINTS: usize = 4_096;
 const MAX_COST_ENTRIES: usize = 256;
 const MAX_LABEL_BYTES: usize = 128;
 const MAX_LIVE_PATHS: usize = 512;
-/// Registered Paths of a world above which CreatePath drops the ones no
-/// script holds any more. Each is checked with one handle-cache lookup, so
-/// this can be low: with the earlier 128 (and a walk over every handle of the
-/// world), up to 127 dropped Paths stayed for good whenever a collection
-/// happened to finish before the 128th was made.
+/// Start probing weak handles at this population and repeat at least
+/// every 32 creations, even without an observed collection.
 const PRUNE_THRESHOLD_PATHS: usize = 32;
 
 const STEP_CLIMB: f64 = 2.5;
@@ -50,7 +48,9 @@ const MAX_STEP_UP: f64 = 1.05;
 const MAX_JUMP_HEIGHT: f64 = 7.2;
 const MAX_SAFE_DROP: f64 = 48.0;
 const BUCKET_SIZE: f64 = 8.0;
-const MAX_LAYERS_PER_CELL: usize = 4;
+// A column has at most one top per obstacle. Reserve distinct keys for
+// synthetic goals and off-grid link stops outside that range.
+const GOAL_LAYER: u16 = u16::MAX - 1;
 
 const ACTION_WALK: i32 = 0;
 const ACTION_JUMP: i32 = 1;
@@ -107,12 +107,19 @@ impl PathStatusKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AgentParameters {
     radius: f64,
-    height: f64,
+    pub(super) height: f64,
+    max_step: f64,
+    min_surface_up: f64,
+    configuration: Option<Rc<str>>,
+    coverage: Option<Rc<Vec<GeneratorRegion>>>,
+    materials: Option<Rc<MaterialFilter>>,
     can_jump: bool,
     can_climb: bool,
+    navigation_links: bool,
+    traversal_types: Option<Rc<BTreeSet<String>>>,
     waypoint_spacing: f64,
     costs: HashMap<String, f64>,
 }
@@ -122,15 +129,96 @@ impl Default for AgentParameters {
         Self {
             radius: 2.0,
             height: 5.0,
+            max_step: MAX_STEP_UP,
+            min_surface_up: 0.,
+            configuration: None,
+            coverage: None,
+            materials: None,
             can_jump: true,
             can_climb: false,
+            navigation_links: false,
+            traversal_types: None,
             waypoint_spacing: 4.0,
             costs: HashMap::new(),
         }
     }
 }
 
-#[derive(Clone, Debug)]
+impl AgentParameters {
+    pub(super) fn navigation_default() -> Self {
+        Self { navigation_links: true, ..Self::default() }
+    }
+
+    pub(super) fn off_route(&self, ctx: &WorldRef, monitor: &mut NavigationMonitor,
+        position: [f64; 3], points: &[NavigationWaypoint]) -> bool {
+        let xz = |p: [f64; 3]| [p[0], p[2]];
+        let p = xz(position);
+        // Allow small steering corrections. Test the nearest upcoming
+        // segment first, so ordinary updates only examine one segment.
+        let limit = (self.radius * 3.).max(6.).powi(2);
+        let mut near_column = false;
+        for (i, point) in points.iter().enumerate() {
+            let a = point.position;
+            let b = points.get(i+1).map_or(a, |next| next.position);
+            if dist_sq_point_segment_2d(p, xz(a), xz(b)) > limit { continue; }
+            near_column = true;
+            // Vertical links, stairs and sloped segments cover a range of
+            // heights. Normal steering never needs a separate floor query.
+            if position[1] >= a[1].min(b[1]) - STEP_CLIMB
+                && position[1] <= a[1].max(b[1]) + STEP_CLIMB {
+                return false;
+            }
+        }
+        if !near_column { return !points.is_empty(); }
+
+        // A vertical separation alone may just be a jump. Unlike endpoint
+        // snapping, require a supporting surface directly under the feet.
+        let [x, y, z] = position;
+        if monitor.clear_air.is_some_and(|area| {
+            (0..3).all(|i| position[i] >= area.low[i] && position[i] <= area.high[i])
+        }) {
+            return false;
+        }
+        let bounds = Bounds {
+            low: [x - self.radius, y - MAX_STEP_UP, z - self.radius],
+            high: [x + self.radius, y + self.height, z + self.radius],
+        };
+        #[cfg(test)]
+        LANDING_PROBES.with(|count| count.set(count.get() + 1));
+        NavWorld::build(ctx, self, bounds).is_some_and(|nav| {
+            // Cache only a proven empty volume, never a negative search
+            // caused by agent height, costs or clearance. The point probe
+            // needs a solid directly under the feet, regardless of radius.
+            let mut air = Bounds {
+                low: [x - 1., y - 12., z - 1.],
+                high: [x + 1., y + 12., z + 1.],
+            };
+            for solid in &nav.solids {
+                let b = solid.bounds;
+                if b.high[0] < air.low[0] - 1e-4 || b.low[0] > air.high[0] + 1e-4
+                    || b.high[2] < air.low[2] - 1e-4 || b.low[2] > air.high[2] + 1e-4 {
+                    continue;
+                }
+                if b.high[1] < y - MAX_STEP_UP {
+                    air.low[1] = air.low[1].max(b.high[1] + MAX_STEP_UP + 1e-4);
+                } else if b.low[1] > y + 0.08 {
+                    air.high[1] = air.high[1].min(b.low[1] - 0.08 - 1e-4);
+                } else {
+                    return nav.supporting_storey(position, MAX_STEP_UP, 0.08, self, &mut Vec::new()).is_some();
+                }
+            }
+            monitor.clear_air = Some(air);
+            false
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static LANDING_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct ComputedWaypoint {
     position: [f64; 3],
     action: i32,
@@ -139,15 +227,30 @@ struct ComputedWaypoint {
 
 struct PathRecord {
     world: Weak<RefCell<World>>,
-    params: AgentParameters,
+    params: Rc<AgentParameters>,
     status: PathStatusKind,
-    waypoints: Vec<ComputedWaypoint>,
+    // Clones share immutable geometry. Recomputing replaces the entire
+    // route while occlusion state and subscriptions stay per instance.
+    waypoints: Rc<[ComputedWaypoint]>,
     occluded: Vec<monitor::Block>,
     checked: u64,
 }
 
 #[derive(Default)]
 struct PathRegistryState {
+    queries: Vec<RouteQuery>,
+    query_epoch: u64,
+    query_cursor: Option<(world::SyncCursor, world::HeaderMark)>,
+    query_rigs: Option<Box<monitor::RigFilter>>,
+    #[cfg(test)]
+    query_rig_builds: usize,
+    #[cfg(test)]
+    searches: usize,
+    prune_marker: Option<(usize, u64, Table)>,
+    #[cfg(test)]
+    handle_probes: usize,
+    #[cfg(test)]
+    registry_visits: usize,
     next_id: u64,
     paths: HashMap<(usize, String), PathRecord>,
     monitor: monitor::Monitor,
@@ -155,32 +258,54 @@ struct PathRegistryState {
 
 type PathRegistry = Rc<RefCell<PathRegistryState>>;
 
-// Count per-route buffers, not shared registry slots or temporary search grids.
+impl PathRegistryState {
+    fn prune_queries(&mut self) {
+        self.queries.retain(|q| self.paths.contains_key(&q.key));
+        if self.queries.is_empty() {
+            self.query_cursor = None;
+            self.query_rigs = None;
+        }
+    }
+}
+
+// Count retained route and monitor buffers, not temporary search grids.
 pub(super) fn storage_bytes(lua: &Lua, ctx: &WorldRef) -> usize {
     use std::mem::size_of;
     let Some(reg) = lua.app_data_ref::<PathRegistry>() else { return 0 };
     let Ok(state) = reg.try_borrow() else { return 0 };
-    state.paths.iter().filter(|((owner, _), route)| {
+    let mut seen_params = HashSet::new();
+    let mut seen_routes = HashSet::new();
+    let rigs = state.query_rigs.as_ref().filter(|_| state.queries.last()
+        .is_some_and(|q| q.key.0 == world_key(ctx))).map_or(0, |r| r.storage_bytes());
+    rigs + state.monitor.storage_bytes(world_key(ctx)) + state.paths.iter().filter(|((owner, _), route)| {
         *owner == world_key(ctx) && std::ptr::eq(route.world.as_ptr(), Rc::as_ptr(ctx))
     }).map(|(_, route)| {
-        let costs = &route.params.costs;
-        costs.capacity() * size_of::<(String, f64)>()
-            + costs.keys().map(String::capacity).sum::<usize>()
-            + route.waypoints.capacity() * size_of::<ComputedWaypoint>()
-            + route.waypoints.iter().map(|p| p.label.capacity()).sum::<usize>()
-            + route.occluded.capacity() * size_of::<monitor::Block>()
-    }).sum()
+        let mut bytes = route.occluded.capacity() * size_of::<monitor::Block>();
+        if Rc::strong_count(&route.params) == 1 || seen_params.insert(Rc::as_ptr(&route.params)) {
+            let costs = &route.params.costs;
+            bytes += costs.capacity() * size_of::<(String, f64)>()
+                + costs.keys().map(String::capacity).sum::<usize>();
+        }
+        if Rc::strong_count(&route.waypoints) == 1 || seen_routes.insert(route.waypoints.as_ptr()) {
+            bytes += route.waypoints.len() * size_of::<ComputedWaypoint>()
+                + route.waypoints.iter().map(|p| p.label.capacity()).sum::<usize>();
+        }
+        bytes
+    }).sum::<usize>()
 }
 
 pub(super) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {
     let Some(reg) = lua.app_data_ref::<PathRegistry>() else { return };
     let mut state = reg.borrow_mut();
     state.paths.remove(&(world_key(ctx), id.to_owned()));
+    state.prune_queries();
     if state.paths.is_empty() {
+        state.queries = Vec::new();
+        state.prune_marker = None;
         state.monitor = monitor::Monitor::default();
-        if state.paths.capacity() > 16 {
-            state.paths.shrink_to_fit();
-        }
+    }
+    if state.paths.capacity() > state.paths.len().saturating_mul(4).max(16) {
+        state.paths.shrink_to_fit();
     }
 }
 
@@ -268,68 +393,400 @@ fn parse_agent_parameters(value: Option<Value>) -> mlua::Result<AgentParameters>
     match table.get::<Value>("Costs")? {
         Value::Nil => {}
         Value::Table(costs_table) => {
-            let mut costs = HashMap::new();
-            for pair in costs_table.pairs::<Value, Value>() {
-                let (k, v) = pair?;
-                if costs.len() >= MAX_COST_ENTRIES {
-                    return Err(err("Costs table exceeds maximum entry limit"));
-                }
-                let Value::String(key_str) = k else {
-                    return Err(err("Costs keys must be strings"));
-                };
-                let key_text = key_str
-                    .to_str()
-                    .map_err(|_| err("Costs keys must be valid UTF-8"))?
-                    .to_owned();
-                if key_text.is_empty() || key_text.len() > MAX_LABEL_BYTES {
-                    return Err(err("Costs key length must be 1..=128 bytes"));
-                }
-                let cost = match v {
-                    Value::Number(n) if !n.is_nan() && n > 0.0 => n,
-                    Value::Integer(n) if n > 0 => n as f64,
-                    _ => return Err(err("Costs values must be positive numbers or math.huge")),
-                };
-                costs.insert(key_text, cost);
-            }
-            costs.shrink_to_fit();
-            params.costs = costs;
+            params.costs = parse_navigation_costs(&costs_table)?;
         }
         _ => return Err(err("Costs must be a table")),
     }
     Ok(params)
 }
 
-fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()> {
+#[test]
+fn object_value_keeps_computed_path_alive_until_last_reference_is_removed() -> mlua::Result<()> {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        service=game:GetService("PathfindingService")
+        workspace.Terrain:FillBlock(CFrame.new(0,-2,0),Vector3.new(64,4,16),Enum.Material.Grass)
+        local path=service:CreatePath()
+        path:ComputeAsync(Vector3.new(-20,1,0),Vector3.new(20,1,0))
+        assert(path.Status==Enum.PathStatus.Success)
+        count=#path:GetWaypoints()
+        first=Instance.new("ObjectValue",workspace)
+        first.Value=path
+        second=first:Clone()
+        function churn()
+            for i=1,64 do service:CreatePath() end
+        end
+    "#).exec()?;
+    let collect = || -> mlua::Result<()> {
+        lua.gc_collect()?;
+        lua.gc_collect()?;
+        lua.load("churn()").exec()
+    };
+    collect()?;
+    lua.load(r#"
+        assert(first.Value and first.Value==second.Value,"lost referenced path")
+        assert(#first.Value:GetWaypoints()==count)
+        first.Value=nil
+    "#).exec()?;
+    collect()?;
+    lua.load(r#"
+        assert(second.Value and second.Value.Status==Enum.PathStatus.Success)
+        assert(second.Value:CheckOcclusionAsync(1)==-1)
+        second.Value=service:CreatePath()
+    "#).exec()?;
+    let replacement = registry(&lua)?.borrow().next_id;
+    collect()?;
+    assert!(!ctx.borrow().nodes.is_live("__path_1"));
+    lua.load("assert(second.Value.Status==Enum.PathStatus.NoPath); second:Destroy()").exec()?;
+    collect()?;
+    assert!(!ctx.borrow().nodes.is_live(&format!("__path_{replacement}")));
+    Ok(())
+}
+
+#[test]
+fn alternating_routes_reuse_searches_without_reusing_recomputed_sources() -> mlua::Result<()> {
+    let (lua,ctx,_sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(256,1,20)
+        floor.Position=Vector3.new(0,-.5,0)
+        service=game:GetService("PathfindingService")
+        function compute(p,x)
+            p:ComputeAsync(Vector3.new(x,1,0),Vector3.new(-x,1,0))
+            local w=p:GetWaypoints()
+            assert(w[1].Position.X==x and w[#w].Position.X==-x)
+        end
+        routes={}
+        for i=1,32 do
+            routes[i]=service:CreatePath()
+            compute(routes[i],i%2==0 and 100 or -100)
+        end
+    "#).exec()?;
+    let reg=registry(&lua)?;
+    assert_eq!(reg.borrow().searches,2);
+    assert_eq!(reg.borrow().queries.len(),2);
+    let before=storage_bytes(&lua,&ctx);
+    lua.load(r#"
+        compute(routes[31],-20)
+        compute(routes[32],20)
+        compute(routes[1],-100)
+        compute(routes[2],100)
+        assert(routes[31]:GetWaypoints()[1].Position.X==-20)
+        for i=3,14 do compute(routes[i],i*2) end
+    "#).exec()?;
+    assert_eq!(reg.borrow().queries.len(),MAX_RECENT_QUERIES);
+    let searches = reg.borrow().searches;
+    lua.load("compute(routes[15],28); compute(routes[16],6)").exec()?;
+    assert_eq!(reg.borrow().searches,searches+1,"newest route should hit, oldest should miss");
+    lua.load(r#"
+        floor:Destroy()
+        for i=1,2 do
+            local x=i==1 and 28 or 6
+            routes[i]:ComputeAsync(Vector3.new(x,1,0),Vector3.new(-x,1,0))
+            assert(routes[i].Status==Enum.PathStatus.NoPath)
+        end
+    "#).exec()?;
+    assert!(storage_bytes(&lua,&ctx)>before);
+    let state = reg.borrow();
+    assert_eq!(state.queries.len(),2);
+    assert!(state.queries.iter().all(|q|
+        state.paths[&q.key].status == PathStatusKind::NoPath));
+    Ok(())
+}
+
+#[test]
+fn blocked_route_retries_notice_opening_and_closing_a_passage() -> mlua::Result<()> {
+    let (lua,_ctx,_sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(128,1,20)
+        floor.Position=Vector3.new(0,-.5,0)
+        wall=Instance.new("Part",workspace)
+        wall.Anchored=true
+        wall.Size=Vector3.new(6,32,40)
+        wall.Position=Vector3.new(0,14,0)
+        local service=game:GetService("PathfindingService")
+        paths={}
+        function retry(open)
+            for i=1,8 do
+                local p=paths[i] or service:CreatePath()
+                paths[i]=p
+                p:ComputeAsync(Vector3.new(-40,1,0),Vector3.new(40,1,0))
+                assert(p.Status==(open and Enum.PathStatus.Success or Enum.PathStatus.NoPath))
+                assert((#p:GetWaypoints()>0)==open)
+            end
+        end
+        retry(false)
+    "#).exec()?;
+    let reg=registry(&lua)?;
+    assert_eq!(reg.borrow().searches,1);
+    lua.load("wall.Position=Vector3.new(0,14,60); retry(true)").exec()?;
+    assert_eq!(reg.borrow().searches,2);
+    lua.load("wall.Position=Vector3.new(0,14,0); retry(false)").exec()?;
+    assert_eq!(reg.borrow().searches,3);
+    Ok(())
+}
+
+#[test]
+fn independently_computed_routes_share_only_unchanged_queries() -> mlua::Result<()> {
+    let (lua,ctx,_sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(256,1,20)
+        floor.Position=Vector3.new(0,-.5,0)
+        service=game:GetService("PathfindingService")
+        function route(cost)
+            local p=service:CreatePath({Costs={Ice=cost,Mud=3},WaypointSpacing=2})
+            p:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+            return p
+        end
+        rig=Instance.new("Model",workspace)
+        Instance.new("Humanoid",rig)
+        limb=Instance.new("Part",rig)
+        limb.Anchored=true
+        limb.Size=Vector3.new(4,20,30)
+        paths={route(math.huge)}
+        assert(#paths[1]:GetWaypoints()>=90)
+    "#).exec()?;
+    let one = storage_bytes(&lua,&ctx);
+    lua.load("for i=2,33 do paths[i]=route(math.huge) end").exec()?;
+    assert_eq!(storage_bytes(&lua,&ctx),one);
+    assert_eq!(registry(&lua)?.borrow().searches,1);
+    lua.load(r#"
+        for i=1,16 do
+            floor.Color=Color3.fromRGB(i,0,0)
+            floor.Transparency=i/20
+            paths[1]:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+            assert(paths[1].Status==Enum.PathStatus.Success)
+        end
+    "#).exec()?;
+    assert_eq!(registry(&lua)?.borrow().searches,1,"cosmetic changes forced new searches");
+    lua.load(r#"
+        for i=1,16 do
+            limb.Position=Vector3.new(i,5,0)
+            paths[1]:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+            assert(paths[1].Status==Enum.PathStatus.Success)
+        end
+    "#).exec()?;
+    assert_eq!(registry(&lua)?.borrow().searches,1,"rig motion forced new searches");
+    assert_eq!(registry(&lua)?.borrow().query_rig_builds,1,"rebuilt rigs every frame");
+    assert!(storage_bytes(&lua,&ctx)>one);
+    lua.load("paths[1]:Destroy(); paths[1]=paths[33]; paths[33]=nil").exec()?;
+    assert!(registry(&lua)?.borrow().query_rigs.is_none());
+    assert_eq!(storage_bytes(&lua,&ctx),one);
+    lua.load(r#"
+        local socket=Instance.new("Attachment",limb)
+        local link=Instance.new("PathfindingLink",workspace)
+        link.Attachment0=socket
+        link.Attachment1=Instance.new("Attachment",floor)
+        assert(route(math.huge).Status==Enum.PathStatus.Success)
+        limb.Position=Vector3.new(17,5,0)
+        assert(route(math.huge).Status==Enum.PathStatus.Success)
+        socket.Position=Vector3.xAxis
+        assert(route(math.huge).Status==Enum.PathStatus.Success)
+        link:Destroy()
+    "#).exec()?;
+    assert_eq!(registry(&lua)?.borrow().searches,4,"moving link reused an old search");
+    lua.load(r#"
+        limb.Parent=workspace
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath)
+        limb.Parent=rig
+        assert(route(math.huge).Status==Enum.PathStatus.Success)
+        floor.Material=Enum.Material.Ice
+        floor.Transparency=0
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath)
+        assert(route(1).Status==Enum.PathStatus.Success)
+        assert(route(math.huge).Status==Enum.PathStatus.NoPath)
+        assert(paths[1].Status==Enum.PathStatus.Success)
+        paths[1]:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+        assert(paths[1].Status==Enum.PathStatus.NoPath)
+        assert(paths[2].Status==Enum.PathStatus.Success)
+        local a,b=Vector3.new(-20,1,0),Vector3.new(20,1,0)
+        local smooth=service:FindPathAsync(a,b)
+        assert(smooth.Status==Enum.PathStatus.Success)
+        local short=service:ComputeSmoothPathAsync(a,b,10)
+        assert(short.Status==Enum.PathStatus.ClosestOutOfRange)
+        local reverse=service:FindPathAsync(b,a)
+        assert(reverse:GetWaypoints()[1].Position.X==20)
+        assert(service:FindPathAsync(a,b):GetWaypoints()[1].Position.X==-20)
+    "#).exec()
+}
+
+#[test]
+fn cloned_route_buffers_are_shared_until_recomputed() -> mlua::Result<()> {
+    let (lua,ctx,_sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(256,1,20)
+        floor.Position=Vector3.new(0,-.5,0)
+        p=game:GetService("PathfindingService"):CreatePath({
+            Costs={Ice=math.huge,Mud=3},WaypointSpacing=2
+        })
+        p:ComputeAsync(Vector3.new(-100,1,0),Vector3.new(100,1,0))
+        n=#p:GetWaypoints()
+        assert(n>=90,tostring(n))
+    "#).exec()?;
+    let one = storage_bytes(&lua,&ctx);
+    assert!(one>0);
+    lua.load("copies={}; for i=1,32 do copies[i]=p:Clone() end").exec()?;
+    let many = storage_bytes(&lua,&ctx);
+    assert_eq!(many,one,"clones duplicated navigation buffers");
+    {
+        let reg = registry(&lua)?;
+        let state = reg.borrow();
+        let original = state.paths.values().next().unwrap();
+        assert_eq!(Rc::strong_count(&original.waypoints),33);
+        assert_eq!(Rc::strong_count(&original.params),33);
+    }
+    lua.load(r#"
+        p:Destroy()
+        copies[1]:ComputeAsync(Vector3.new(-5,1,0),Vector3.new(5,1,0))
+        assert(#copies[1]:GetWaypoints()<n and #copies[2]:GetWaypoints()==n)
+    "#).exec()?;
+    assert!(storage_bytes(&lua,&ctx)>one);
+    lua.load("copies[1]:Destroy()").exec()?;
+    assert_eq!(storage_bytes(&lua,&ctx),one);
+    lua.load("for i=2,32 do copies[i]:Destroy() end").exec()?;
+    assert_eq!(storage_bytes(&lua,&ctx),0);
+    Ok(())
+}
+
+#[test]
+fn cloned_paths_survive_object_references_and_obey_subtree_limits() -> mlua::Result<()> {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        service=game:GetService("PathfindingService")
+        holder=Instance.new("ObjectValue",workspace)
+        holder.Value=service:CreatePath():Clone()
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        kept={}
+        for i=1,510 do kept[i]=service:CreatePath() end
+        assert(holder.Value and #holder.Value:GetWaypoints()==0)
+        folder=Instance.new("Folder")
+        kept[1].Parent=folder
+        kept[2].Parent=folder
+        local ok,reason=pcall(function() folder:Clone() end)
+        assert(not ok and string.find(reason,"Path instance limit exceeded"))
+    "#).exec()?;
+    assert_eq!(registry(&lua)?.borrow().paths.len(),511);
+    assert_eq!(ctx.borrow().nodes.class_ids("Path").len(),511);
+    lua.load(r#"
+        kept[3]:Destroy()
+        local copy=folder:Clone()
+        assert(#copy:GetChildren()==2)
+        assert(not pcall(function() service:CreatePath() end))
+    "#).exec()?;
+    Ok(())
+}
+
+#[test]
+fn held_path_bursts_bound_handle_probes_and_recover_after_gc() -> mlua::Result<()> {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.gc_stop();
+    lua.load(r#"
+        service=game:GetService("PathfindingService")
+        kept={}
+        for i=1,256 do kept[i]=service:CreatePath() end
+    "#).exec()?;
+    let reg = registry(&lua)?;
+    let probes = reg.borrow().handle_probes;
+    assert_eq!(probes,(32..256).step_by(32).sum::<usize>());
+    assert_eq!(reg.borrow().registry_visits, probes);
+    // A collection between periodic sweeps must reclaim dropped handles
+    // promptly, without waiting for another 32 creations or the path limit.
+    lua.load("kept[257]=service:CreatePath(); kept[258]=service:CreatePath(); kept[258]=nil").exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load("kept[258]=service:CreatePath()").exec()?;
+    assert_eq!(reg.borrow().paths.len(),258);
+    lua.load(r#"
+        for i=259,512 do kept[i]=service:CreatePath() end
+        assert(not pcall(function() service:CreatePath() end))
+        for i=2,512 do kept[i]=nil end
+    "#).exec()?;
+    lua.gc_restart();
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load("kept[2]=service:CreatePath(); assert(kept[1].Status==Enum.PathStatus.NoPath)").exec()?;
+    assert_eq!(reg.borrow().paths.len(),2);
+    assert_eq!(ctx.borrow().nodes.class_ids("Path").len(),2);
+    Ok(())
+}
+
+pub(super) fn protect_object_references(world: &World, class: &str, removable: &mut Vec<String>) {
+    if removable.is_empty() { return; }
+    let mut protected = HashSet::new();
+    for holder in world.nodes.class_ids_unordered(&["ObjectValue"]) {
+        if !world.nodes.is_live(&holder) { continue; }
+        let Some(value) = read_prop_non_materializing(world, &holder, "ObjectValue", "Value")
+            else { continue };
+        let Some(id) = value.as_str().or_else(|| value.get("$ref")?.as_str())
+            else { continue };
+        if world.nodes.live_class_name(id) == Some(class) { protected.insert(id.to_owned()); }
+    }
+    if !protected.is_empty() {
+        removable.retain(|id| !protected.contains(id));
+    }
+}
+
+fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry, incoming: usize) -> mlua::Result<()> {
+    if incoming > MAX_LIVE_PATHS { return Err(err("Path instance limit exceeded")); }
     let wkey = world_key(ctx);
+    // The registry length bounds every world's count. Only pay for an
+    // exact count when sweeping or when a world might be at its limit.
+    let marker = {
+        let state = reg.borrow();
+        if state.paths.len() < PRUNE_THRESHOLD_PATHS && state.paths.len()+incoming <= MAX_LIVE_PATHS {
+            return Ok(());
+        }
+        if let Some((owner,last,table)) = &state.prune_marker {
+            if *owner == wkey && state.paths.len()+incoming <= MAX_LIVE_PATHS
+                && state.next_id.saturating_sub(*last) < PRUNE_THRESHOLD_PATHS as u64
+                && !table.raw_get::<Value>(1)?.is_nil()
+            {
+                return Ok(());
+            }
+            table.clone()
+        } else {
+            let table = lua.create_table()?;
+            let meta = lua.create_table()?;
+            meta.set("__mode","v")?;
+            table.set_metatable(Some(meta))?;
+            table
+        }
+    };
+    marker.raw_set(1,lua.create_table()?)?;
+    let mut candidate_ids = Vec::new();
     {
         let mut state = reg.borrow_mut();
         let world_borrow = ctx.borrow();
+        #[cfg(test)]
+        { state.registry_visits += state.paths.len(); }
         state.paths.retain(|(owner, id), record| {
-            let Some(world_rc) = record.world.upgrade() else {
+            if record.world.strong_count() == 0 {
                 return false;
-            };
-            if *owner != wkey || !Rc::ptr_eq(&world_rc, ctx) {
+            }
+            if *owner != wkey {
                 return true;
             }
-            world_borrow.nodes.is_live(id)
+            let live = world_borrow.nodes.is_live(id);
+            if live { candidate_ids.push(id.clone()); }
+            live
         });
     }
 
-    let world_count = reg
-        .borrow()
-        .paths
-        .keys()
-        .filter(|(owner, _)| *owner == wkey)
-        .count();
-    if world_count >= PRUNE_THRESHOLD_PATHS {
-        let candidate_ids: Vec<String> = reg
-            .borrow()
-            .paths
-            .keys()
-            .filter(|(owner, _)| *owner == wkey)
-            .map(|(_, id)| id.clone())
-            .collect();
+    let mut world_count = candidate_ids.len();
+    if world_count >= PRUNE_THRESHOLD_PATHS || world_count+incoming > MAX_LIVE_PATHS {
         let mut removable = Vec::new();
+        #[cfg(test)]
+        { reg.borrow_mut().handle_probes += candidate_ids.len(); }
         let cache = world::instance_cache_table(lua, ctx)?;
         for id in candidate_ids {
             let cached = cache.raw_get_existing_str::<Value>(id.as_bytes())?;
@@ -348,7 +805,11 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
                 removable.push(id);
             }
         }
+        // ObjectValue holds an instance ID, not a Lua handle. Check the
+        // indexed holders once per sweep, only if we might delete a path.
+        protect_object_references(&ctx.borrow(), "Path", &mut removable);
         if !removable.is_empty() {
+            world_count -= removable.len();
             let mut state = reg.borrow_mut();
             let mut world_borrow = ctx.borrow_mut();
             for id in &removable {
@@ -360,6 +821,36 @@ fn prune_paths(lua: &Lua, ctx: &WorldRef, reg: &PathRegistry) -> mlua::Result<()
             }
         }
     }
+    let mut state = reg.borrow_mut();
+    state.prune_queries();
+    state.prune_marker = Some((wkey,state.next_id,marker));
+    if world_count+incoming > MAX_LIVE_PATHS {
+        return Err(err("Path instance limit exceeded"));
+    }
+    Ok(())
+}
+
+// Install the entire subtree's path state after clone validation, before
+// publishing any nodes. Never share subscriptions or previous block events.
+pub(super) fn clone_paths(lua: &Lua, ctx: &WorldRef, copies: &[(&str,&str)]) -> mlua::Result<()> {
+    if copies.is_empty() { return Ok(()); }
+    let reg = registry(lua)?;
+    prune_paths(lua,ctx,&reg,copies.len())?;
+    let owner = world_key(ctx);
+    let mut state = reg.borrow_mut();
+    for &(source,destination) in copies {
+        let original = state.paths.get(&(owner,source.to_owned()));
+        let copy = PathRecord {
+            world: Rc::downgrade(ctx),
+            params: original.map(|r| r.params.clone()).unwrap_or_default(),
+            status: original.map_or(PathStatusKind::NoPath,|r| r.status),
+            waypoints: original.map(|r| r.waypoints.clone()).unwrap_or_default(),
+            occluded: Vec::new(),
+            checked: 0,
+        };
+        state.paths.insert((owner,destination.to_owned()),copy);
+    }
+    state.next_id = state.next_id.saturating_add(copies.len() as u64);
     Ok(())
 }
 
@@ -369,17 +860,8 @@ fn create_path_instance(
     params: AgentParameters,
 ) -> mlua::Result<(String, Value)> {
     let reg = registry(lua)?;
-    prune_paths(lua, ctx, &reg)?;
+    prune_paths(lua, ctx, &reg, 1)?;
     let wkey = world_key(ctx);
-    let live_for_world = reg
-        .borrow()
-        .paths
-        .keys()
-        .filter(|(owner, _)| *owner == wkey)
-        .count();
-    if live_for_world >= MAX_LIVE_PATHS {
-        return Err(err("Path instance limit exceeded"));
-    }
 
     let id = {
         let mut state = reg.borrow_mut();
@@ -414,16 +896,23 @@ fn create_path_instance(
     };
     {
         let mut world = ctx.borrow_mut();
+        let before = world.nodes.nonvisual_epoch();
         world.nodes.insert(id.clone(), node);
         world.record_order(&id);
+        // A fresh, unparented Path has no navigation geometry. Do not
+        // advance across any other edit, including callbacks or pruning.
+        let mut state = reg.borrow_mut();
+        if state.query_epoch == before {
+            state.query_epoch = world.nodes.nonvisual_epoch();
+        }
     }
     reg.borrow_mut().paths.insert(
         (wkey, id.clone()),
         PathRecord {
             world: Rc::downgrade(ctx),
-            params,
+            params: Rc::new(params),
             status: PathStatusKind::NoPath,
-            waypoints: Vec::new(),
+            waypoints: Rc::default(),
             occluded: Vec::new(),
             checked: 0,
         },
@@ -432,30 +921,88 @@ fn create_path_instance(
     Ok((id, inst))
 }
 
-fn update_path_status(
+const MAX_RECENT_QUERIES: usize = 8;
+struct RouteQuery {
+    key: (usize,String),
+    start: [f64;3],
+    finish: [f64;3],
+    max_distance: f64,
+    smooth: bool,
+}
+
+fn compute_route(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
-    status: PathStatusKind,
-    waypoints: Vec<ComputedWaypoint>,
+    start: [f64;3],
+    finish: [f64;3],
+    max_distance: f64,
+    smooth: bool,
 ) -> mlua::Result<()> {
     let reg = registry(lua)?;
     let wkey = world_key(ctx);
+    let key = (wkey,id.to_owned());
+    let (params,shared) = {
+        let mut state = reg.borrow_mut();
+        let world = ctx.borrow();
+        if !state.queries.is_empty() && state.query_epoch != world.nodes.nonvisual_epoch()
+            && !state.query_cursor.is_some_and(|(cursor, header)|
+                monitor::only_character_changes(&world, cursor, header, &mut state))
+        {
+            state.queries.clear();
+            state.query_rigs = None;
+        }
+        let params = state.paths.get(&key)
+            .ok_or_else(|| err("Path state is unavailable"))?.params.clone();
+        let shared = state.queries.iter().enumerate().rev().find_map(|(index,q)| {
+            if q.key.0 != wkey || q.start != start || q.finish != finish
+                || q.max_distance != max_distance || q.smooth != smooth { return None; }
+            let r = state.paths.get(&q.key)?;
+            (r.params == params).then(|| (index,r.status,r.waypoints.clone(),r.params.clone()))
+        });
+        // Promote hits by replacing the source with the new path below.
+        // Recomputing a source must also retire its old query on a miss.
+        if let Some((index,..)) = &shared { state.queries.remove(*index); }
+        state.queries.retain(|q| q.key != key);
+        let shared = shared.map(|(_,status,points,params)| (status,points,params));
+        (params,shared)
+    };
+    let (status,waypoints,params) = shared.unwrap_or_else(|| {
+        #[cfg(test)]
+        { reg.borrow_mut().searches += 1; }
+        let (status,points) = run_compute(ctx,&params,start,finish,max_distance,smooth);
+        (status,points.into(),params)
+    });
     let changed = {
         let mut state = reg.borrow_mut();
-        let Some(record) = state.paths.get_mut(&(wkey, id.to_owned())) else {
+        let Some(record) = state.paths.get_mut(&key) else {
             return Err(err("Path state is unavailable"));
         };
         let prev = record.status;
         record.status = status;
+        record.params = params;
         record.waypoints = waypoints;
-        record.waypoints.shrink_to_fit();
         record.occluded.clear();
         record.checked = 0;
         prev != status
     };
     if let Some(node) = ctx.borrow_mut().nodes.get_mut(id) {
         node.properties.insert("Status".into(), status.to_json());
+    }
+    {
+        let mut state = reg.borrow_mut();
+        let world = ctx.borrow();
+        state.query_epoch = world.nodes.nonvisual_epoch();
+        // Exhausting a blocked search can cost more than finding a path.
+        // Reuse it under the same world checks, but don't evict a search
+        // for a cheap distance rejection. Fresh Path defaults aren't queries.
+        if matches!(status, PathStatusKind::Success | PathStatusKind::NoPath) {
+            if state.queries.len() == MAX_RECENT_QUERIES { state.queries.remove(0); }
+            state.queries.push(RouteQuery { key,start,finish,max_distance,smooth });
+        }
+        state.query_cursor = (!state.queries.is_empty())
+            .then(|| (world.nodes.sync_cursor(), world.nodes.header_mark()));
+        if state.queries.is_empty() { state.query_rigs = None; }
     }
     if changed {
         world::emit_property_changed(lua, ctx, id, "Status")?;
@@ -474,6 +1021,34 @@ struct Bounds {
 }
 
 impl Bounds {
+    fn with_snap_margin(mut self, params: &AgentParameters, start: [f64; 3], finish: [f64; 3]) -> Self {
+        let reach = SNAP_EXTENT + params.radius;
+        for axis in [0, 2] {
+            self.low[axis] = self.low[axis].min(start[axis].min(finish[axis]) - reach);
+            self.high[axis] = self.high[axis].max(start[axis].max(finish[axis]) + reach);
+        }
+        self.low[1] = self.low[1].min(start[1].min(finish[1]) - SNAP_EXTENT);
+        self.high[1] = self.high[1].max(start[1].max(finish[1]) + SNAP_EXTENT);
+        self
+    }
+
+    fn navigation_region(self, params: &AgentParameters) -> Self {
+        let pad = params.radius + 2.;
+        Self {
+            low: [self.low[0]-pad,self.low[1]-16.,self.low[2]-pad],
+            high: [self.high[0]+pad,self.high[1]+params.height+16.,self.high[2]+pad],
+        }
+    }
+
+    fn with_clearance(mut self, radius: f64, scale: f32) -> Self {
+        let extra = radius * (f64::from(scale) - 1.).max(0.);
+        for axis in [0, 2] {
+            self.low[axis] -= extra;
+            self.high[axis] += extra;
+        }
+        self
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
         (0..3).all(|i| self.low[i] <= other.high[i] && other.low[i] <= self.high[i])
     }
@@ -512,6 +1087,7 @@ enum ShapeGeometry {
 }
 
 struct SolidObstacle {
+    clearance_scale: f32,
     bounds: Bounds,
     geom: ShapeGeometry,
     cost_mult: f64,
@@ -520,15 +1096,26 @@ struct SolidObstacle {
 }
 
 struct ModifierZone {
+    clearance_scale: f32,
     bounds: Bounds,
     geom: ShapeGeometry,
     cost_mult: f64,
     label: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, PartialEq)]
+enum ModifierMode {
+    Legacy,
+    PassThrough,
+    Obstacle,
+    Ignored,
+    Excluded,
+}
+
+#[derive(Clone)]
 struct ModifierInfo {
-    pass_through: bool,
+    clearance_scale: f32,
+    mode: ModifierMode,
     label: String,
 }
 
@@ -697,6 +1284,7 @@ fn mul_rot_t(r: &[f64; 9], v: [f64; 3]) -> [f64; 3] {
 }
 
 fn build_shape_geometry(frame: CFrameValue, half: [f64; 3], shape: i64) -> (Bounds, ShapeGeometry) {
+    let half = super::geometry::collision_half(half, shape);
     // Fast exact path for unrotated or pure Y-rotated blocks (r[4] == +1).
     let y_aligned = shape == 1
         && (frame.rotation[4] - 1.0).abs() < 1e-6
@@ -819,9 +1407,98 @@ fn build_shape_geometry(frame: CFrameValue, half: [f64; 3], shape: i64) -> (Boun
     )
 }
 
+#[cfg(test)]
+mod curved_clearance_tests {
+    use super::*;
+
+    fn curved(position: [f64; 3], half: [f64; 3], shape: i64) -> ShapeGeometry {
+        let frame = CFrameValue::new(position, [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
+        build_shape_geometry(frame, half, shape).1
+    }
+
+    #[test]
+    fn thin_curves_grazing_the_agent_between_sample_heights_block_travel() {
+        for obstacle in [
+            curved([0., 0.5, 1.099], [0.1; 3], 0),
+            curved([0., 0.5, 1.099], [2., 0.1, 0.1], 2),
+        ] {
+            assert!(obstacle.intersects_cylinder(0., 0., 1., 0., 6.));
+            assert!(!obstacle.intersects_cylinder(0., 0., 0.98, 0., 6.));
+            assert!(!obstacle.intersects_cylinder(0., 0., 1., 0.61, 6.));
+        }
+    }
+
+    #[test]
+    fn near_vertical_cylinder_clips_the_column_at_the_side_and_cap() {
+        let (s, c) = 0.0000005_f64.sin_cos();
+        let frame = CFrameValue::new([0., 100., 0.], [s, -c, 0., c, s, 0., 0., 0., 1.]);
+        let cylinder = build_shape_geometry(frame, [1000., 1., 1.], 2).1;
+        // At local X=500, local Y=-1, the vertical line enters the side.
+        let x = 500. * s + c;
+        let (lo, hi) = cylinder.vertical_span_at(x, 0.).unwrap();
+        assert!((lo - (100. + 500. * c - s)).abs() < 1e-6);
+        assert!((hi - (100. + (1000. - x * s) / c)).abs() < 1e-6);
+        assert!(cylinder.vertical_span_at(1.001, 0.).is_none());
+    }
+
+    #[test]
+    fn curved_support_normals_change_from_crown_to_rim() {
+        for shape in [0, 2] {
+            let floor = curved([0.; 3], [5.; 3], shape);
+            for (z, expected) in [(0., 1.), (3., 0.8), (5., 0.)] {
+                let (lo, hi, up) = floor.column::<true>(0., z).unwrap();
+                assert!((up - expected).abs() < 1e-9);
+                assert_eq!(floor.vertical_span_at(0., z), Some((lo, hi)));
+            }
+        }
+    }
+
+    #[test]
+    fn triangle_support_slope_is_independent_of_winding() {
+        let mut pts = [[0.; 3], [2., 2., 0.], [0., 4., 2.]];
+        for _ in 0..2 {
+            let floor = ShapeGeometry::Triangle { pts };
+            let (_, height, up) = floor.column::<true>(0.5, 0.5).unwrap();
+            assert_eq!(height, 1.5);
+            assert!((up - 1. / 6_f64.sqrt()).abs() < 1e-9);
+            pts.swap(1, 2);
+        }
+    }
+
+    #[test]
+    fn small_curved_floors_keep_their_height_at_large_elevations() {
+        for shape in [0, 2] {
+            let y = 10_000_000.;
+            let obstacle = curved([0., y, 0.], [0.125; 3], shape);
+            let (lo, hi) = obstacle.vertical_span_at(0., 0.075).unwrap();
+            assert!((lo - (y - 0.1)).abs() < 1e-8);
+            assert!((hi - (y + 0.1)).abs() < 1e-8);
+            assert!(obstacle.vertical_span_at(0., 0.13).is_none());
+        }
+    }
+
+    #[test]
+    fn nonuniform_curves_use_physics_radii_for_floors_and_clearance() {
+        for obstacle in [
+            curved([0.; 3], [1., 3., 4.], 0),
+            curved([0.; 3], [2., 1., 4.], 2),
+        ] {
+            assert_eq!(obstacle.vertical_span_at(0., 0.), Some((-1., 1.)));
+            assert_eq!(obstacle.vertical_span_at(0., 2.), None);
+            assert!(!obstacle.intersects_cylinder(0., 2., 0.5, -1., 1.));
+        }
+    }
+}
+
 impl ShapeGeometry {
     /// Exact vertical interval `[y_bottom, y_top]` where `(x, *, z)` lies inside this shape.
     fn vertical_span_at(&self, x: f64, z: f64) -> Option<(f64, f64)> {
+        self.column::<false>(x,z).map(|(lo,hi,_)| (lo,hi))
+    }
+
+    // The upper clipping plane supplies the support normal. Skip normal
+    // calculations for ordinary span queries and unrestricted agents.
+    fn column<const SLOPE: bool>(&self, x: f64, z: f64) -> Option<(f64, f64, f64)> {
         match self {
             Self::Interior(_) | Self::MeshZone(_) => None,
             Self::Hull { mesh, index } => mesh.hull_column(*index,x,z),
@@ -835,7 +1512,7 @@ impl ShapeGeometry {
                 let lx = rot_xz[0] * dx + rot_xz[2] * dz;
                 let lz = rot_xz[1] * dx + rot_xz[3] * dz;
                 if lx.abs() <= half[0] + 1e-7 && lz.abs() <= half[2] + 1e-7 {
-                    Some((center[1] - half[1], center[1] + half[1]))
+                    Some((center[1] - half[1], center[1] + half[1], 1.))
                 } else {
                     None
                 }
@@ -855,6 +1532,7 @@ impl ShapeGeometry {
                 let d = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
                 let mut y_lo = f64::NEG_INFINITY;
                 let mut y_hi = f64::INFINITY;
+                let mut up = 1.;
                 let mut clip_plane = |n: [f64; 3], e: f64| -> bool {
                     let den = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
                     let gap = e - (n[0] * o[0] + n[1] * o[1] + n[2] * o[2]);
@@ -863,6 +1541,9 @@ impl ShapeGeometry {
                     }
                     let y = gap / den;
                     if den > 0.0 {
+                        if SLOPE && y < y_hi {
+                            up = den / (n[0]*n[0] + n[1]*n[1] + n[2]*n[2]).sqrt();
+                        }
                         y_hi = y_hi.min(y);
                     } else {
                         y_lo = y_lo.max(y);
@@ -888,64 +1569,60 @@ impl ShapeGeometry {
                     return None;
                 }
                 if y_lo.is_finite() && y_hi.is_finite() {
-                    Some((y_lo.min(y_hi), y_hi.max(y_lo)))
+                    Some((y_lo.min(y_hi), y_hi.max(y_lo), up))
                 } else {
                     None
                 }
             }
             Self::Curved { frame, half, shape } => {
-                let o = mul_rot_t(
-                    &frame.rotation,
-                    [
-                        x - frame.position[0],
-                        -frame.position[1],
-                        z - frame.position[2],
-                    ],
-                );
-                let d = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
-                let first = if *shape == 2 { 1 } else { 0 };
-                let mut a = 0.0;
-                let mut b = 0.0;
-                let mut c = -1.0;
-                for i in first..3 {
-                    let p = o[i] / half[i];
-                    let v = d[i] / half[i];
-                    a += v * v;
-                    b += 2.0 * p * v;
-                    c += p * p;
-                }
-                let (mut y_lo, mut y_hi) = if a > 1e-12 {
-                    let disc = b * b - 4.0 * a * c;
-                    if disc < 0.0 {
+                // Solve relative to the obstacle's center: world elevation
+                // must not dominate the squared radius of a small floor.
+                let [px, py, pz] = frame.position;
+                let (dx, dz) = (x - px, z - pz);
+                if *shape == 0 {
+                    let span_sq = half[0] * half[0] - (dx * dx + dz * dz);
+                    if span_sq < 0. {
                         return None;
                     }
-                    let root = disc.sqrt();
-                    ((-b - root) / (2.0 * a), (-b + root) / (2.0 * a))
-                } else if c <= 0.0 {
-                    (f64::NEG_INFINITY, f64::INFINITY)
-                } else {
+                    let span = span_sq.sqrt();
+                    return Some((py - span, py + span, if SLOPE { span / half[0] } else { 1. }));
+                }
+
+                // Clip the vertical line against the cylinder's end caps
+                // and circular cross section in local coordinates.
+                let o = mul_rot_t(&frame.rotation, [dx, 0., dz]);
+                let d = [frame.rotation[3], frame.rotation[4], frame.rotation[5]];
+                let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+                if d[0] != 0. {
+                    let a = (-half[0] - o[0]) / d[0];
+                    let b = (half[0] - o[0]) / d[0];
+                    lo = a.min(b);
+                    hi = a.max(b);
+                } else if o[0].abs() > half[0] {
                     return None;
-                };
-                if *shape == 2 {
-                    if d[0].abs() < 1e-12 {
-                        if o[0].abs() > half[0] {
-                            return None;
-                        }
-                    } else {
-                        let mut t0 = (-half[0] - o[0]) / d[0];
-                        let mut t1 = (half[0] - o[0]) / d[0];
-                        if t0 > t1 {
-                            std::mem::swap(&mut t0, &mut t1);
-                        }
-                        y_lo = y_lo.max(t0);
-                        y_hi = y_hi.min(t1);
+                }
+                let speed_sq = d[1] * d[1] + d[2] * d[2];
+                let mut up = d[0].abs();
+                let radius_sq = half[1] * half[1];
+                if speed_sq > 0. {
+                    // The perpendicular distance avoids subtracting two
+                    // large squared lengths on long, thin cylinders.
+                    let cross = o[1] * d[2] - o[2] * d[1];
+                    let chord_sq = radius_sq - cross * cross / speed_sq;
+                    if chord_sq < 0. {
+                        return None;
                     }
+                    let mid = -(o[1] * d[1] + o[2] * d[2]) / speed_sq;
+                    let span = (chord_sq / speed_sq).sqrt();
+                    lo = lo.max(mid - span);
+                    if SLOPE && mid + span < hi {
+                        up = span * speed_sq / half[1];
+                    }
+                    hi = hi.min(mid + span);
+                } else if o[1] * o[1] + o[2] * o[2] > radius_sq {
+                    return None;
                 }
-                if y_lo <= y_hi && y_lo.is_finite() && y_hi.is_finite() {
-                    Some((y_lo, y_hi))
-                } else {
-                    None
-                }
+                (lo <= hi && lo.is_finite() && hi.is_finite()).then_some((py + lo, py + hi, up))
             }
             Self::Triangle { pts } => {
                 // Vertical ray through (x, z) hitting triangle pts.
@@ -965,7 +1642,14 @@ impl ShapeGeometry {
                 let v = (v0x * pz - v0z * px) / det;
                 if u >= -1e-6 && v >= -1e-6 && u + v <= 1.0 + 1e-6 {
                     let y = pts[0][1] + u * (pts[1][1] - pts[0][1]) + v * (pts[2][1] - pts[0][1]);
-                    Some((y - 0.15, y))
+                    let up = if SLOPE {
+                        let dy0 = pts[1][1] - pts[0][1];
+                        let dy1 = pts[2][1] - pts[0][1];
+                        let nx = dy0 * v1z - v0z * dy1;
+                        let nz = v0x * dy1 - dy0 * v1x;
+                        det.abs() / (nx*nx + det*det + nz*nz).sqrt()
+                    } else { 1. };
+                    Some((y - 0.15, y, up))
                 } else {
                     None
                 }
@@ -1032,52 +1716,30 @@ impl ShapeGeometry {
                 polygon_disk_intersects(&mut pts[..count], [cx, cz], radius)
             }
             Self::Curved { frame, half, shape } => {
-                // Sample vertical segment `[y_lo, y_hi]` at 5 points + exact y-closest projection.
-                let samples = 6usize;
-                for s in 0..=samples {
-                    let y = y_lo + (y_hi - y_lo) * (s as f64 / samples as f64);
-                    let lp = mul_rot_t(
-                        &frame.rotation,
-                        [
-                            cx - frame.position[0],
-                            y - frame.position[1],
-                            cz - frame.position[2],
-                        ],
-                    );
-                    let closest_local = if *shape == 0 {
-                        // Sphere / ellipsoid surface approximation via scaled radial projection.
-                        let nx = lp[0] / half[0];
-                        let ny = lp[1] / half[1];
-                        let nz = lp[2] / half[2];
-                        let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                        if len <= 1.0 {
-                            lp
-                        } else {
-                            [lp[0] / len, lp[1] / len, lp[2] / len]
-                        }
-                    } else {
-                        let clamped_x = lp[0].clamp(-half[0], half[0]);
-                        let ny = lp[1] / half[1];
-                        let nz = lp[2] / half[2];
-                        let len = ny.hypot(nz);
-                        if len <= 1.0 {
-                            [clamped_x, lp[1], lp[2]]
-                        } else {
-                            [clamped_x, lp[1] / len, lp[2] / len]
-                        }
-                    };
-                    let rw = mul_rot(&frame.rotation, closest_local);
-                    let wx = frame.position[0] + rw[0];
-                    let wy = frame.position[1] + rw[1];
-                    let wz = frame.position[2] + rw[2];
-                    if wy >= y_lo - 0.15
-                        && wy <= y_hi + 0.15
-                        && (wx - cx).powi(2) + (wz - cz).powi(2) <= radius * radius
-                    {
-                        return true;
-                    }
+                let radius = radius.max(0.);
+                if *shape == 0 {
+                    // Distance from the ball center to the finite agent cylinder.
+                    let [x, y, z] = frame.position;
+                    let radial = ((x - cx).hypot(z - cz) - radius).max(0.);
+                    let vertical = y - y.clamp(y_lo, y_hi);
+                    return radial * radial + vertical * vertical <= half[0] * half[0];
                 }
-                false
+                use super::geometry::{primitives_overlap, PosedPrimitive};
+                let obstacle = PosedPrimitive {
+                    position: frame.position,
+                    rotation: frame.rotation,
+                    size: half.map(|h| h * 2.),
+                    shape: *shape,
+                };
+                // Cylinder length runs along local X. Rotate it onto world Y.
+                let diameter = (2. * radius).max(1e-9);
+                let agent = PosedPrimitive {
+                    position: [cx, (y_lo + y_hi) * 0.5, cz],
+                    rotation: [0., -1., 0., 1., 0., 0., 0., 0., 1.],
+                    size: [(y_hi - y_lo).max(1e-9), diameter, diameter],
+                    shape: 2,
+                };
+                primitives_overlap(&obstacle, &agent).unwrap_or(true)
             }
             Self::Triangle { pts } => {
                 let mut clipped = [[0.0; 2]; 12];
@@ -1220,6 +1882,13 @@ fn in_workspace_root(
     answer
 }
 
+fn character_roots(world: &World, workspace_id: &str) -> HashSet<String> {
+    world.nodes.class_ids_unordered(&["Humanoid"]).iter()
+        .filter_map(|id| world.nodes.live_parent(id))
+        .filter(|parent| parent != workspace_id)
+        .collect()
+}
+
 /// Whether `id` is a descendant of any of `roots` (memoized per ancestor).
 fn under_any(
     world: &World,
@@ -1249,6 +1918,24 @@ fn under_any(
         memo.insert(item, answer);
     }
     answer
+}
+
+#[derive(Debug, PartialEq)]
+struct MaterialFilter {
+    source: String,
+    names: BTreeSet<&'static str>,
+}
+
+impl AgentParameters {
+    fn surface_cost(&self, label: &str, material: Option<&str>) -> f64 {
+        if let Some(filter) = &self.materials {
+            if !material.is_some_and(|name| filter.names.contains(name)) {
+                // Keep the geometry solid, including unsupported walls and ceilings.
+                return f64::INFINITY;
+            }
+        }
+        resolve_cost(&self.costs, label, material)
+    }
 }
 
 fn resolve_cost(costs: &HashMap<String, f64>, label: &str, material: Option<&str>) -> f64 {
@@ -1292,13 +1979,111 @@ fn bounded_label(value: Option<Json>) -> String {
 }
 
 struct NavWorld {
+    forbidden_floors: bool,
+    expensive_floors: bool,
     links: Vec<links::Link>,
     solids: Vec<SolidObstacle>,
     zones: Vec<ModifierZone>,
     bucket_origin: [f64; 2],
     bucket_dims: [usize; 2],
     solid_buckets: Vec<Vec<u16>>,
+    reduced_clearance: Vec<f32>,
     zone_buckets: Vec<Vec<u16>>,
+}
+
+// Keep the same minimum footprint when standing in a zone and when
+// crossing it between waypoints, including during flight.
+const MIN_ZONE_RADIUS: f64 = 0.25;
+
+fn zone_radius(radius: f64, scale: f32) -> f64 {
+    (radius * 0.5 * f64::from(scale)).max(MIN_ZONE_RADIUS)
+}
+
+#[test]
+fn overlapping_floor_costs_charge_only_the_highest_rate_per_interval() {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        for _,x in {-.25,-.25,.25} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(1,1,4),Vector3.new(x,-.5,0)
+            p.Material=if x<0 then Enum.Material.Ice else Enum.Material.Mud
+        end
+    "#).exec().unwrap();
+    let mut params = AgentParameters::navigation_default();
+    params.costs.insert("Ice".into(), 3.);
+    params.costs.insert("Mud".into(), 5.);
+    let nav = NavWorld::build(&ctx, &params, Bounds { low: [-4.; 3], high: [4.; 3] }).unwrap();
+    // Half a stud clear, half at 3x and one at 5x, in either direction.
+    for x in [-1., 1.] {
+        assert_eq!(nav.walk_cost([x,0.,0.], [-x,0.,0.], 1.), 3.5);
+        assert_eq!(nav.walk_cost([x,4.,0.], [-x,4.,0.], 1.), 1.);
+    }
+}
+
+#[test]
+fn narrow_excluded_zones_block_walks_and_flights_until_ignored() {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,Vector3.new(32,2,12),Vector3.new(0,-1,0)
+        local zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide=true,false
+        zone.Size,zone.Position=Vector3.new(.05,20,32),Vector3.new(.45,9,0)
+        modifier=Instance.new("NavigationModifier",zone)
+        modifier.Mode=Enum.NavigationModifierMode.Excluded
+        modifier.ClearanceScale=.01
+    "#).exec().unwrap();
+    let params = AgentParameters::navigation_default();
+    let start = [-8., 0., 0.];
+    let finish = [8., 0., 0.];
+    let nav = NavWorld::build(&ctx, &params, Bounds { low: [-20.; 3], high: [20.; 3] }).unwrap();
+    assert!(!check_walk_step(&nav, &params, start, finish), "walk crossed exclusion");
+    assert!(!check_jump_arc(&nav, &params, [-3.,0.,0.], [3.,0.,0.]), "flight crossed exclusion");
+    assert_eq!(navigation_compute(&ctx, &params, start, finish).0, "NoPath");
+    lua.load("modifier.Mode=Enum.NavigationModifierMode.Ignored").exec().unwrap();
+    assert_eq!(navigation_compute(&ctx, &params, start, finish).0, "Success");
+}
+
+#[test]
+fn reduced_navigation_clearance_does_not_open_a_solid_wall() {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,Vector3.new(32,2,12),Vector3.new(0,-1,0)
+        wall=Instance.new("Part",workspace)
+        wall.Anchored,wall.Size,wall.Position=true,Vector3.new(.05,20,32),Vector3.new(.35,9,0)
+        Instance.new("NavigationModifier",wall).ClearanceScale=.025
+    "#).exec().unwrap();
+    let params = AgentParameters::navigation_default();
+    let start = [-8., 0., 0.];
+    let finish = [8., 0., 0.];
+    let nav = NavWorld::build(&ctx, &params, Bounds { low: [-20.; 3], high: [20.; 3] }).unwrap();
+    assert!(!check_walk_step(&nav, &params, start, finish));
+    assert!(!check_jump_arc(&nav, &params, [-3.,0.,0.], [3.,0.,0.]));
+    assert_eq!(navigation_compute(&ctx, &params, start, finish).0, "NoPath");
+    lua.load("wall.Position=Vector3.new(0,9,24)").exec().unwrap();
+    assert_eq!(navigation_compute(&ctx, &params, start, finish).0, "Success");
+}
+
+#[test]
+fn navigation_large_clearance_only_expands_relevant_obstacles() {
+    let (lua, ctx, _sched) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        for i = 1, 2 do
+            local wall = Instance.new("Part", workspace)
+            wall.Anchored, wall.Size = true, Vector3.new(1,20,10)
+            wall.Position = Vector3.new(i*40,0,0)
+            if i == 1 then
+                Instance.new("NavigationModifier", wall).ClearanceScale = 64
+            end
+        end
+    "#).exec().unwrap();
+    let params = AgentParameters::navigation_default();
+    let bounds = Bounds { low: [-4.; 3], high: [4.; 3] };
+    let nav = NavWorld::build(&ctx, &params, bounds).unwrap();
+    assert_eq!(nav.solids.len(), 1);
+    assert_eq!(nav.bucket_dims, [2, 2]);
+    assert!(!nav.cylinder_air_clear(0., 0., params.radius, 0., 4.));
 }
 
 impl NavWorld {
@@ -1323,30 +2108,41 @@ impl NavWorld {
         let mut part_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut model_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut link_ids = Vec::new();
-        let modifiers = world.nodes.class_ids_any(&["PathfindingModifier", "PathfindingLink"]);
+        let modifiers = world.nodes.class_ids_any(if params.navigation_links {
+            &["PathfindingModifier", "PathfindingLink", "NavigationLink", "NavigationModifier"]
+        } else { &["PathfindingModifier", "PathfindingLink"] });
         for mod_id in modifiers.iter().map(String::as_str) {
             if !in_workspace_root(&world, mod_id, &workspace_id, &mut ws_memo) {
                 continue;
             }
-            if world.nodes.class_name(mod_id) == Some("PathfindingLink") {
+            if matches!(world.nodes.class_name(mod_id), Some("PathfindingLink" | "NavigationLink")) {
                 link_ids.push(mod_id);
                 continue;
             }
-            let pass_through = read_prop_non_materializing(
-                &world,
-                mod_id,
-                "PathfindingModifier",
-                "PassThrough",
-            )
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-            let label = bounded_label(read_prop_non_materializing(
-                &world, mod_id, "PathfindingModifier", "Label",
-            ));
-            let info = ModifierInfo {
-                pass_through,
-                label,
+            let Some(class) = world.nodes.class_name(mod_id) else { continue };
+            let prop = |key| read_prop_non_materializing(&world, mod_id, class, key);
+            let mode = if class == "NavigationModifier" {
+                let value = prop("Mode").unwrap_or_default();
+                let code = value["$enum"]["value"].as_i64().or_else(|| value.as_i64());
+                let name = value["$enum"]["name"].as_str().or_else(|| value.as_str());
+                match (code, name) {
+                    (Some(1), _) | (_, Some("Ignored")) => ModifierMode::Ignored,
+                    (Some(2), _) | (_, Some("Excluded")) => ModifierMode::Excluded,
+                    _ => ModifierMode::Obstacle,
+                }
+            } else if prop("PassThrough").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ModifierMode::PassThrough
+            } else {
+                ModifierMode::Legacy
             };
+            // Treat the schema's zero default as inherited clearance. Bound
+            // the resulting radius by the same limit as an explicit agent.
+            let clearance_scale = if class == "NavigationModifier" {
+                prop("ClearanceScale").and_then(|v| v.as_f64())
+                    .filter(|s| s.is_finite() && *s > 0.)
+                    .map_or(1., |s| s.min(128. / params.radius) as f32)
+            } else { 1. };
+            let info = ModifierInfo { mode, clearance_scale, label: bounded_label(prop("Label")) };
             if let Some(parent_id) = world.nodes.live_parent(mod_id) {
                 if let Some(p_cls) = world.nodes.class_name(&parent_id) {
                     let is_bp = *is_basepart_cache
@@ -1365,18 +2161,13 @@ impl NavWorld {
             }
         }
 
-        let expanded_bounds = Bounds {
-            low: [
-                query_bounds.low[0] - params.radius - 2.0,
-                query_bounds.low[1] - 16.0,
-                query_bounds.low[2] - params.radius - 2.0,
-            ],
-            high: [
-                query_bounds.high[0] + params.radius + 2.0,
-                query_bounds.high[1] + params.height + 16.0,
-                query_bounds.high[2] + params.radius + 2.0,
-            ],
-        };
+        let expanded_bounds = query_bounds.navigation_region(params);
+        let max_scale = part_modifiers.values().chain(model_modifiers.values())
+            .filter(|m| m.mode != ModifierMode::Ignored)
+            .fold(1_f32, |s, m| s.max(m.clearance_scale));
+        // Only the broad phase needs the largest clearance. Keep the grid,
+        // terrain extraction and unmodified parts inside the local region.
+        let candidates = expanded_bounds.with_clearance(params.radius, max_scale);
 
         let mut solids = Vec::new();
         let mut zones = Vec::new();
@@ -1386,20 +2177,13 @@ impl NavWorld {
         // server: a path starting at a rig's HumanoidRootPart starts on the
         // floor under it, and a wall inside a Humanoid model doesn't block).
         // So an agent's own character never blocks its path.
-        let character_roots: HashSet<String> = world
-            .nodes
-            .class_ids("Humanoid")
-            .iter()
-            .filter(|id| world.nodes.is_live(id))
-            .filter_map(|id| world.nodes.live_parent(id))
-            .filter(|parent| *parent != workspace_id)
-            .collect();
+        let character_roots = character_roots(&world, &workspace_id);
         let mut character_memo: HashMap<String, bool> = HashMap::new();
 
         let rows = super::geometry::RayCache::navigation_rows(&world);
         let mut mesh_work = 0;
         let mut pending_meshes = Vec::new();
-        for id in rows.navigation_candidates(expanded_bounds.low, expanded_bounds.high) {
+        for id in rows.navigation_candidates(candidates.low, candidates.high) {
             if !world.nodes.is_live(id) {
                 continue;
             }
@@ -1410,11 +2194,11 @@ impl NavWorld {
                 if !in_workspace_root(&world, id, &workspace_id, &mut ws_memo) {
                     continue;
                 }
-                terrain::collect(ctx, id, &params.costs, expanded_bounds, &mut solids)?;
+                terrain::collect(ctx, id, params, expanded_bounds, &mut solids)?;
                 Self::collect_terrain(
-                    &world,
+                    ctx,
                     id,
-                    &params.costs,
+                    params,
                     &expanded_bounds,
                     &mut solids,
                 )?;
@@ -1459,7 +2243,10 @@ impl NavWorld {
             let can_collide = read_prop_non_materializing(&world, id, cls, "CanCollide")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let pass_through = modifier.as_ref().is_some_and(|m| m.pass_through);
+            let mode = modifier.as_ref().map_or(ModifierMode::Legacy, |m| m.mode);
+            if mode == ModifierMode::Ignored { continue; }
+            let clearance_scale = modifier.as_ref().map_or(1., |m| m.clearance_scale);
+            let expanded_bounds = expanded_bounds.with_clearance(params.radius, clearance_scale);
             if !can_collide && modifier.is_none() {
                 continue;
             }
@@ -1497,15 +2284,26 @@ impl NavWorld {
                 continue;
             }
 
-            let mat_name = read_prop_non_materializing(&world, id, cls, "Material")
-                .and_then(|v| material_name_from_json(&v));
+            let mesh = super::geometry::fixed_mesh(&world, id);
+            let mat_name = mesh.then(|| super::geometry::part_hit_material(&world, id).ok())
+                .flatten().and_then(|code| material_names().get(&code).cloned())
+                .or_else(|| read_prop_non_materializing(&world, id, cls, "Material")
+                    .and_then(|v| material_name_from_json(&v)));
             let label = modifier
                 .as_ref()
                 .map(|m| m.label.clone())
                 .unwrap_or_default();
-            let cost_mult = resolve_cost(&params.costs, &label, mat_name.as_deref());
+            let cost_mult = if mode == ModifierMode::Excluded {
+                f64::INFINITY
+            } else if mode == ModifierMode::PassThrough || (mode == ModifierMode::Legacy && !can_collide) {
+                resolve_cost(&params.costs, &label, mat_name.as_deref())
+            } else {
+                params.surface_cost(&label, mat_name.as_deref())
+            };
 
-            if pass_through || !can_collide {
+            if matches!(mode, ModifierMode::PassThrough | ModifierMode::Excluded)
+                || (mode == ModifierMode::Legacy && !can_collide)
+            {
                 if !label.is_empty() || cost_mult != 1.0 {
                     if zones.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                     // One modifier per part, independent of triangle count.
@@ -1515,6 +2313,7 @@ impl NavWorld {
                             .unwrap_or(geom)
                     } else { geom };
                     zones.push(ModifierZone {
+                        clearance_scale,
                         bounds,
                         geom,
                         cost_mult,
@@ -1523,10 +2322,11 @@ impl NavWorld {
                 }
             } else {
                 if solids.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
-                if super::geometry::fixed_mesh(&world, id) {
+                if mesh {
                     pending_meshes.push((solids.len(), id));
                 }
                 solids.push(SolidObstacle {
+                    clearance_scale,
                     bounds,
                     geom,
                     cost_mult,
@@ -1543,8 +2343,10 @@ impl NavWorld {
             let Ok(Some(mesh)) = super::geometry::FixedGeometry::query_mesh(ctx, id, &mut mesh_work)
                 else { continue };
             let mesh = std::rc::Rc::new(mesh);
+            let expanded_bounds = expanded_bounds.with_clearance(params.radius, solids[slot].clearance_scale);
             let base = solids.len();
             let mut first = mesh.closed_shell().then(|| SolidObstacle {
+                clearance_scale: solids[slot].clearance_scale,
                 bounds: solids[slot].bounds, geom: ShapeGeometry::Interior(mesh.clone()),
                 cost_mult: 1., label: String::new(), is_truss: false,
             });
@@ -1561,6 +2363,7 @@ impl NavWorld {
                     None => ShapeGeometry::Hull { mesh: mesh.clone(), index },
                 };
                 let piece = SolidObstacle {
+                    clearance_scale: solids[slot].clearance_scale,
                     bounds, geom, cost_mult: solids[slot].cost_mult,
                     label: solids[slot].label.clone(), is_truss: false,
                 };
@@ -1581,10 +2384,12 @@ impl NavWorld {
         let nx = (((expanded_bounds.high[0] - origin_x) / BUCKET_SIZE).ceil() as usize).clamp(1, 256);
         let nz = (((expanded_bounds.high[2] - origin_z) / BUCKET_SIZE).ceil() as usize).clamp(1, 256);
         let mut solid_buckets = vec![Vec::new(); nx * nz];
+        let mut reduced_clearance = Vec::new();
         let mut zone_buckets = vec![Vec::new(); nx * nz];
 
-        let pad = params.radius + 0.5;
+        let pad = params.radius + if params.can_climb { 0.75 } else { 0.5 };
         for (idx, obs) in solids.iter().enumerate() {
+            let pad = pad.max(params.radius * f64::from(obs.clearance_scale));
             let Ok(idx16) = u16::try_from(idx) else { break };
             let bx0 = (((obs.bounds.low[0] - pad - origin_x) / BUCKET_SIZE).floor().max(0.0) as usize)
                 .min(nx - 1);
@@ -1594,13 +2399,21 @@ impl NavWorld {
                 .min(nz - 1);
             let bz1 = (((obs.bounds.high[2] + pad - origin_z) / BUCKET_SIZE).floor().max(0.0) as usize)
                 .min(nz - 1);
+            if obs.clearance_scale < 1. && reduced_clearance.is_empty() {
+                reduced_clearance.resize(nx * nz, 1_f32);
+            }
             for bx in bx0..=bx1 {
                 for bz in bz0..=bz1 {
-                    solid_buckets[bx * nz + bz].push(idx16);
+                    let index = bx * nz + bz;
+                    solid_buckets[index].push(idx16);
+                    if obs.clearance_scale < 1. {
+                        reduced_clearance[index] = reduced_clearance[index].min(obs.clearance_scale);
+                    }
                 }
             }
         }
         for (idx, zone) in zones.iter().enumerate() {
+            let pad = pad.max(params.radius * f64::from(zone.clearance_scale));
             let Ok(idx16) = u16::try_from(idx) else { break };
             let bx0 = (((zone.bounds.low[0] - pad - origin_x) / BUCKET_SIZE).floor().max(0.0) as usize)
                 .min(nx - 1);
@@ -1610,20 +2423,36 @@ impl NavWorld {
                 .min(nz - 1);
             let bz1 = (((zone.bounds.high[2] + pad - origin_z) / BUCKET_SIZE).floor().max(0.0) as usize)
                 .min(nz - 1);
+            // Forbidden zones probe at half the solid radius. Store an
+            // equivalent scale for the shared stride calculation. Finite
+            // costs do not obstruct flight and need no additional probes.
+            let narrow = zone.cost_mult.is_infinite() && zone.clearance_scale < 1.;
+            let scale = (zone.clearance_scale * 0.5)
+                .max(((MIN_ZONE_RADIUS + 0.02) / params.radius) as f32);
+            if narrow && reduced_clearance.is_empty() {
+                reduced_clearance.resize(nx * nz, 1_f32);
+            }
             for bx in bx0..=bx1 {
                 for bz in bz0..=bz1 {
-                    zone_buckets[bx * nz + bz].push(idx16);
+                    let index = bx * nz + bz;
+                    zone_buckets[index].push(idx16);
+                    if narrow {
+                        reduced_clearance[index] = reduced_clearance[index].min(scale);
+                    }
                 }
             }
         }
 
         let mut nav = Self {
+            forbidden_floors: solids.iter().any(|s| s.cost_mult.is_infinite()),
+            expensive_floors: solids.iter().any(|s| s.cost_mult.is_finite() && s.cost_mult > 1.),
             links: Vec::new(),
             solids,
             zones,
             bucket_origin: [origin_x, origin_z],
             bucket_dims: [nx, nz],
             solid_buckets,
+            reduced_clearance,
             zone_buckets,
         };
         nav.links = links::project(&nav, params, anchors);
@@ -1631,13 +2460,14 @@ impl NavWorld {
     }
 
     fn collect_terrain(
-        world: &World,
+        ctx: &WorldRef,
         id: &str,
-        costs: &HashMap<String, f64>,
+        params: &AgentParameters,
         expanded_bounds: &Bounds,
         solids: &mut Vec<SolidObstacle>,
     ) -> Option<()> {
-        let Some(data) = read_prop_non_materializing(world, id, "Terrain", "CollisionGeometry")
+        let world = ctx.borrow();
+        let Ok(data) = super::geometry::terrain_geometry(&world, id)
         else {
             return Some(());
         };
@@ -1687,13 +2517,13 @@ impl NavWorld {
                     return Some(());
                 };
                 let materials = data.get("materials").and_then(Json::as_array);
-                let slots = super::geometry::terrain_materials::QuerySlots::read(world, id);
+                let slots = super::geometry::terrain_materials::QuerySlots::read(&world, id);
                 let cost = |value: &Json| {
                     let code = value["$enum"]["value"].as_i64().or_else(|| value.as_i64());
                     let name = code.and_then(|n| material_names().get(&slots.snapshot_code(n)))
                         .map(String::as_str).or_else(|| value["$enum"]["name"].as_str());
                     if name == Some("Air") { return None; }
-                    Some(resolve_cost(costs, "", name))
+                    Some(params.surface_cost("", name))
                 };
                 let common_cost = cost(&data["material"]);
 
@@ -1731,6 +2561,12 @@ impl NavWorld {
                 )?;
             }
             Some("triangle_mesh") => {
+                // Water remains navigable subject to the agent's material cost.
+                if super::geometry::skip_terrain_mesh(&data, false) { return Some(()); }
+                let mat_name = super::geometry::terrain_mesh_material(&world, id, &data)
+                    .ok().and_then(|code| material_names().get(&code).map(String::as_str))
+                    .or_else(|| data["material"]["$enum"]["name"].as_str());
+                if mat_name == Some("Air") { return Some(()); }
                 let Some(verts_json) = data
                     .get("vertices")
                     .and_then(Json::as_array)
@@ -1746,21 +2582,11 @@ impl NavWorld {
                 else {
                     return Some(());
                 };
-                let mut verts = Vec::with_capacity(verts_json.len());
-                for v in verts_json {
-                    let Some(a) = v.as_array().filter(|a| a.len() == 3) else {
-                        return Some(());
-                    };
-                    let (Some(x), Some(y), Some(z)) =
-                        (a[0].as_f64(), a[1].as_f64(), a[2].as_f64())
-                    else {
-                        return Some(());
-                    };
-                    verts.push([x, y, z]);
-                }
-                let mat_name = data.get("material").and_then(material_name_from_json);
-                let cost_mult = resolve_cost(costs, "", mat_name.as_deref());
                 if faces_json.len() > MAX_TERRAIN_TRIANGLES { return None; }
+                let Ok(verts) = super::geometry::mesh_world_points(
+                    ctx, id, verts_json, data["local_scaled"] == true,
+                ) else { return Some(()); };
+                let cost_mult = params.surface_cost("", mat_name);
                 for face in faces_json {
                     let Some(f) = face.as_array().filter(|f| f.len() == 3) else {
                         continue;
@@ -1788,6 +2614,7 @@ impl NavWorld {
                     if bounds.overlaps(expanded_bounds) {
                         if solids.len() >= MAX_OBSTACLES_IN_QUERY { return None; }
                         solids.push(SolidObstacle {
+                            clearance_scale: 1.,
                             bounds,
                             geom: ShapeGeometry::Triangle { pts },
                             cost_mult,
@@ -1832,6 +2659,15 @@ impl NavWorld {
     /// then only the floor under the center and the center's own column
     /// count.
     fn evaluate_standing_with(
+        &self, x: f64, floor_y: f64, z: f64, params: &AgentParameters, radius_clear: bool,
+    ) -> Option<(f64, String)> {
+        self.standing_cost(x, floor_y, z, params, radius_clear)
+            .filter(|(cost, _)| cost.is_finite())
+    }
+
+    // Keep inaccessible surfaces distinct from empty space. Endpoint
+    // selection needs the actual supporting storey before applying costs.
+    fn standing_cost(
         &self,
         x: f64,
         floor_y: f64,
@@ -1859,15 +2695,17 @@ impl NavWorld {
                     if mesh.interior([x, floor_y+0.08, z]) { return None; }
                     continue;
                 }
-                if let Some((y_bot, y_top)) = obs.geom.vertical_span_at(x, z) {
+                let column = if params.min_surface_up > 0. {
+                    obs.geom.column::<true>(x, z)
+                } else {
+                    obs.geom.column::<false>(x, z)
+                };
+                if let Some((y_bot, y_top, up)) = column {
                     // Reject if center `(x, z)` is embedded inside this solid above `floor_y + 0.08`.
                     if y_top > floor_y + 0.08 && y_bot < head_y - 0.02 {
                         return None;
                     }
-                    if (y_top - floor_y).abs() <= 0.12 {
-                        if obs.cost_mult.is_infinite() {
-                            return None;
-                        }
+                    if (y_top - floor_y).abs() <= 0.12 && up + 1e-7 >= params.min_surface_up {
                         if best_floor_cost
                             .as_ref()
                             .is_none_or(|(c, _)| obs.cost_mult > *c)
@@ -1883,12 +2721,13 @@ impl NavWorld {
                 continue;
             }
             let upper_lo = floor_y + step_band + 0.02;
+            let radius = (params.radius * f64::from(obs.clearance_scale) - 0.02).max(0.);
             if upper_lo < head_y
                 && obs.bounds.high[1] >= upper_lo
                 && obs.bounds.low[1] <= head_y
                 && obs
                     .geom
-                    .intersects_cylinder(x, z, params.radius - 0.02, upper_lo, head_y - 0.02)
+                    .intersects_cylinder(x, z, radius, upper_lo, head_y - 0.02)
             {
                 return None;
             }
@@ -1899,7 +2738,7 @@ impl NavWorld {
                 && obs.geom.intersects_cylinder(
                     x,
                     z,
-                    params.radius - 0.02,
+                    radius,
                     floor_y + 0.08,
                     head_y - 0.02,
                 )
@@ -1920,12 +2759,12 @@ impl NavWorld {
             if zone.geom.intersects_cylinder(
                 x,
                 z,
-                (params.radius * 0.5).max(0.25),
+                zone_radius(params.radius, zone.clearance_scale),
                 floor_y - 0.05,
                 head_y,
             ) {
                 if zone.cost_mult.is_infinite() {
-                    return None;
+                    return Some((f64::INFINITY, label));
                 }
                 cost_mult *= zone.cost_mult;
                 if !zone.label.is_empty() {
@@ -1949,13 +2788,13 @@ impl NavWorld {
         let Some(bidx) = self.bucket_index(x, z) else {
             return false;
         };
-        let r = (radius - 0.02).max(0.05);
         for &obs_idx in &self.solid_buckets[bidx] {
             let obs = &self.solids[obs_idx as usize];
             if obs.bounds.high[1] < y_lo || obs.bounds.low[1] > y_hi {
                 continue;
             }
-            if obs.geom.intersects_cylinder(x, z, r, y_lo, y_hi) {
+            let clearance = (radius * f64::from(obs.clearance_scale) - 0.02).max(0.05);
+            if obs.geom.intersects_cylinder(x, z, clearance, y_lo, y_hi) {
                 return false;
             }
         }
@@ -1967,35 +2806,217 @@ impl NavWorld {
             {
                 continue;
             }
-            if zone.geom.intersects_cylinder(x, z, r * 0.5, y_lo, y_hi) {
+            if zone.geom.intersects_cylinder(x, z, zone_radius(radius, zone.clearance_scale), y_lo, y_hi) {
                 return false;
             }
         }
         true
     }
 
-    fn touches_truss(&self, x: f64, z: f64, radius: f64, y_lo: f64, y_hi: f64) -> Option<Bounds> {
-        let bidx = self.bucket_index(x, z)?;
-        for &obs_idx in &self.solid_buckets[bidx] {
-            let obs = &self.solids[obs_idx as usize];
-            if obs.is_truss
-                && obs.bounds.high[1] >= y_lo
-                && obs.bounds.low[1] <= y_hi
-                && obs.geom.intersects_cylinder(x, z, radius + 0.75, y_lo, y_hi)
-            {
-                return Some(obs.bounds);
+    // A costly surface can fit entirely between two floor samples.
+    // Buckets are padded by at least half a stud, so the midpoint bucket
+    // covers each complete subsegment (at most one stud long).
+    fn floor_crossings(&self, from: [f64;3], to: [f64;3], samples: usize,
+        relevant: impl Fn(f64) -> bool, mut visit: impl FnMut(f64, f64, f64) -> bool) -> bool {
+        let delta = [0,1,2].map(|i| (to[i]-from[i]) / samples as f64);
+        for i in 0..samples {
+            let mid = [0,1,2].map(|k| from[k] + (i as f64 + 0.5)*delta[k]);
+            let Some(bucket) = self.bucket_index(mid[0],mid[2]) else { continue };
+            for &idx in &self.solid_buckets[bucket] {
+                let obs = &self.solids[idx as usize];
+                if !relevant(obs.cost_mult) { continue; }
+                let (mut lo,mut hi) = (-0.5_f64,0.5_f64);
+                // Clip the parameter interval against a + b*t >= 0.
+                let mut clip = |a:f64,b:f64| {
+                    if b > 0. { lo = lo.max(-a/b); }
+                    else if b < 0. { hi = hi.min(-a/b); }
+                    else if a < 0. { return false; }
+                    lo <= hi
+                };
+                let (height, slope) = match &obs.geom {
+                    ShapeGeometry::AxisAlignedYBox {center,rot_xz:r,half} => {
+                        let axis = |x:f64,z:f64,h:f64| (
+                            x*(mid[0]-center[0])+z*(mid[2]-center[2]), x*delta[0]+z*delta[2],h);
+                        if ![axis(r[0],r[2],half[0]),axis(r[1],r[3],half[2])].into_iter()
+                            .all(|(a,b,h)| clip(h+a,b) && clip(h-a,-b)) { continue; }
+                        (center[1]+half[1],0.)
+                    }
+                    ShapeGeometry::Triangle { pts:[a,b,c] } => {
+                        let u = [0,1,2].map(|k| b[k]-a[k]);
+                        let v = [0,1,2].map(|k| c[k]-a[k]);
+                        let det = u[0]*v[2]-u[2]*v[0];
+                        if det.abs() < 1e-9 { continue; }
+                        let coords = |x:f64,z:f64| ((x*v[2]-z*v[0])/det,(z*u[0]-x*u[2])/det);
+                        let (s,t) = coords(mid[0]-a[0],mid[2]-a[2]);
+                        let (ds,dt) = coords(delta[0],delta[2]);
+                        if !clip(s,ds) || !clip(t,dt) || !clip(1.-s-t,-ds-dt) { continue; }
+                        (a[1]+s*u[1]+t*v[1],ds*u[1]+dt*v[1])
+                    }
+                    _ => continue,
+                };
+                let gap = mid[1]-height;
+                let rate = delta[1]-slope;
+                if clip(0.12+gap,rate) && clip(0.12-gap,-rate) {
+                    let t = |v| (i as f64 + 0.5 + v) / samples as f64;
+                    if visit(obs.cost_mult, t(lo), t(hi)) { return true; }
+                }
             }
         }
-        None
+        false
     }
 
-    /// Gather up to `MAX_LAYERS_PER_CELL` distinct walkable floor layers at `(x, z)`, sorted ascending by Y.
+    fn crosses_forbidden_floor(&self, from: [f64;3], to: [f64;3], samples: usize) -> bool {
+        self.forbidden_floors && self.floor_crossings(from, to, samples,
+            f64::is_infinite, |_, _, _| true)
+    }
+
+    fn walk_cost(&self, from: [f64;3], to: [f64;3], destination: f32) -> f32 {
+        let base = f64::from(destination);
+        let n = (to[0]-from[0]).hypot(to[2]-from[2]).ceil().max(1.) as usize;
+        // Integrate the most expensive overlapping surface, not the sum of
+        // coincident floors. Keep the usual single crossing allocation-free.
+        let mut first = None;
+        let mut events = Vec::new();
+        self.floor_crossings(from, to, n, |c| c.is_finite() && c > base.max(1.), |cost, a, b| {
+            if b > a {
+                if first.is_none() {
+                    first = Some((cost, a, b));
+                } else {
+                    events.push((a, cost, true));
+                    events.push((b, cost, false));
+                }
+            }
+            false
+        });
+        let Some((cost, a, b)) = first else { return destination };
+        if events.is_empty() { return (base + (cost-base)*(b-a)) as f32; }
+        events.extend([(a, cost, true), (b, cost, false)]);
+        events.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut active = std::collections::BTreeMap::<u64, usize>::new();
+        let mut result = base;
+        let mut last = 0.;
+        for (t, cost, enter) in events {
+            if let Some((&bits, _)) = active.last_key_value() {
+                result += (t-last) * (f64::from_bits(bits)-base);
+            }
+            last = t;
+            let key = cost.to_bits();
+            if enter {
+                *active.entry(key).or_default() += 1;
+            } else if let Some(count) = active.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 { active.remove(&key); }
+            }
+        }
+        result as f32
+    }
+
+    // Match the controller's forward ladder probe. Only count rungs on
+    // the approach side, never unrelated surfaces behind the agent.
+    fn rung_ladder_reaches(&self, from: [f64;3], to: [f64;3], radius: f64) -> bool {
+        use crate::humanoid_motion::{LADDER_MAX_GAP, LADDER_MIN_GAP};
+        let Some(bucket) = self.bucket_index(from[0],from[2]) else { return false };
+        let dx = to[0]-from[0];
+        let dz = to[2]-from[2];
+        let length = dx.hypot(dz);
+        if length < 1e-6 { return false; }
+        let mut spans = Vec::new();
+        for &id in &self.solid_buckets[bucket] {
+            let obs = &self.solids[id as usize];
+            let lo = obs.bounds.low[1];
+            let hi = obs.bounds.high[1];
+            if obs.is_truss || hi <= from[1]+0.08 || lo >= to[1] {
+                continue;
+            }
+            let ShapeGeometry::AxisAlignedYBox {center, rot_xz:r, half} = &obs.geom else { continue };
+            let x = from[0]-center[0];
+            let z = from[2]-center[2];
+            let mut near = 0.0_f64;
+            let mut far = radius+0.75;
+            for (a,b,h) in [(r[0],r[2],half[0]),(r[1],r[3],half[2])] {
+                let origin = a*x+b*z;
+                let dir = (a*dx+b*dz)/length;
+                if dir.abs() < 1e-9 {
+                    if origin.abs() > h { far = -1.; break; }
+                } else {
+                    let t0 = (-h-origin)/dir;
+                    let t1 = (h-origin)/dir;
+                    near = near.max(t0.min(t1));
+                    far = far.min(t0.max(t1));
+                }
+            }
+            if near <= far {
+                if !obs.cost_mult.is_finite() { return false; }
+                // A continuous backing surface fills the gaps in the
+                // controller's ray profile; it isn't a ladder.
+                if hi-lo > STEP_CLIMB { return false; }
+                spans.push((lo,hi));
+            }
+        }
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut reach = from[1];
+        let mut seen_gap = false;
+        for (lo,hi) in spans {
+            let gap = lo-reach;
+            if gap > LADDER_MAX_GAP + 1e-9 { break; }
+            if reach > from[1] && gap > LADDER_MIN_GAP { seen_gap = true; }
+            reach = reach.max(hi);
+            if seen_gap && reach >= to[1]-1.5 { return true; }
+        }
+        false
+    }
+
+    fn truss_reaches(&self, x: f64, z: f64, radius: f64, bottom: f64, top: f64) -> bool {
+        let Some(bidx) = self.bucket_index(x, z) else { return false };
+        let mut spans = Vec::new();
+        for &obs_idx in &self.solid_buckets[bidx] {
+            let obs = &self.solids[obs_idx as usize];
+            let lo = obs.bounds.low[1];
+            let hi = obs.bounds.high[1];
+            if !obs.is_truss || !obs.cost_mult.is_finite() || hi < bottom || lo > top {
+                continue;
+            }
+            // A tilted truss may pass near the agent only at one end.
+            // Clip its vertical extent to the portion within reach.
+            let near = |a,b| obs.geom.intersects_cylinder(x,z,radius+0.75,a,b);
+            if !near(lo,hi) { continue; }
+            let (lo,hi) = if matches!(obs.geom, ShapeGeometry::AxisAlignedYBox { .. }) {
+                (lo,hi)
+            } else {
+                let edge = |lower| {
+                    let (mut a,mut b) = (lo,hi);
+                    for _ in 0..24 {
+                        let m = (a+b)*0.5;
+                        let move_left = if lower { near(lo,m) } else { !near(m,hi) };
+                        if move_left { b=m; } else { a=m; }
+                    }
+                    if lower { b } else { a }
+                };
+                (edge(true),edge(false))
+            };
+            if lo <= bottom+2. && hi >= top-1.5 { return true; }
+            spans.push((lo,hi));
+        }
+        // Sort only segmented climbs. Mount and dismount tolerances must
+        // not be reused at each joint to bridge missing ladder sections.
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut reach = bottom + 2.;
+        for (lo,hi) in spans {
+            if lo > reach + 0.05 { break; }
+            reach = reach.max(hi);
+            if hi >= top-1.5 { return true; }
+        }
+        false
+    }
+
+    /// Gather distinct walkable floors, sorted ascending by Y.
     fn layers_at(&self, x: f64, z: f64, params: &AgentParameters) -> ColumnLayers {
         let Some(bidx) = self.bucket_index(x, z) else {
             return ColumnLayers::default();
         };
         let mut candidate_ys = [0.0; 24];
         let mut cand_len = 0usize;
+        let mut overflow = Vec::new();
         for &obs_idx in &self.solid_buckets[bidx] {
             let obs = &self.solids[obs_idx as usize];
             if x < obs.bounds.low[0] - 1e-4
@@ -2009,13 +3030,22 @@ impl NavWorld {
                 if cand_len < candidate_ys.len() {
                     candidate_ys[cand_len] = y_top;
                     cand_len += 1;
+                } else {
+                    if overflow.is_empty() { overflow.extend_from_slice(&candidate_ys); }
+                    overflow.push(y_top);
                 }
             }
         }
         if cand_len == 0 {
             return ColumnLayers::default();
         }
-        candidate_ys[..cand_len].sort_unstable_by(|a, b| a.total_cmp(b));
+        let candidate_ys = if overflow.is_empty() {
+            &mut candidate_ys[..cand_len]
+        } else {
+            overflow.as_mut_slice()
+        };
+        let cand_len = candidate_ys.len();
+        candidate_ys.sort_unstable_by(|a, b| a.total_cmp(b));
         let mut out = ColumnLayers::default();
         // Deduplicate close surfaces (preferring the highest surface within 0.4 studs).
         let mut i = 0;
@@ -2026,14 +3056,7 @@ impl NavWorld {
                 y = candidate_ys[i];
             }
             if let Some((cost, label)) = self.evaluate_standing(x, y, z, params) {
-                if (out.len as usize) < MAX_LAYERS_PER_CELL {
-                    out.items[out.len as usize] = FloorLayer {
-                        y: y as f32,
-                        cost: cost as f32,
-                        label,
-                    };
-                    out.len += 1;
-                }
+                out.push(FloorLayer { y: y as f32, cost: cost as f32, label });
             }
             i += 1;
         }
@@ -2055,7 +3078,8 @@ impl NavWorld {
     }
 
     /// `standing_surfaces_at`; with `radius_clear` false, the surfaces the
-    /// agent's center can stand on however close a wall is.
+    /// agent's center can stand on however close a wall is. This endpoint
+    /// probe also retains infinite costs so a forbidden floor isn't skipped.
     #[allow(clippy::too_many_arguments)]
     fn standing_surfaces_at_with(
         &self,
@@ -2096,11 +3120,30 @@ impl NavWorld {
                 i += 1;
                 y = tops[i];
             }
-            if let Some((cost, label)) = self.evaluate_standing_with(x, y, z, params, radius_clear) {
+            let standing = if radius_clear {
+                self.evaluate_standing(x, y, z, params)
+            } else {
+                self.standing_cost(x, y, z, params, false)
+            };
+            if let Some((cost, label)) = standing {
                 out.push((y, cost, label));
             }
             i += 1;
         }
+    }
+
+    // Identify the supporting storey before checking radius and costs.
+    // Prefer a floor below a marker to the top of a nearby ceiling, but
+    // still allow markers embedded in the floor itself.
+    fn supporting_storey(
+        &self, p: [f64; 3], below: f64, above: f64, params: &AgentParameters,
+        surfaces: &mut Vec<(f64, f64, String)>,
+    ) -> Option<(f64, f64, String)> {
+        self.standing_surfaces_at_with(p[0], p[2], p[1]-below, p[1]+above, params, false, surfaces);
+        surfaces.drain(..).min_by(|a, b| {
+            (a.0 > p[1] + 0.08).cmp(&(b.0 > p[1] + 0.08))
+                .then_with(|| (p[1] - a.0).abs().total_cmp(&(p[1] - b.0).abs()))
+        })
     }
 
     /// Resolve a query endpoint (`start` or `finish`) onto the nearest walkable
@@ -2129,7 +3172,21 @@ impl NavWorld {
         let mut surfaces = Vec::new();
         let mut best: Option<(f64, [f64; 3], f64, String)> = None;
 
-        // The endpoint's own column.
+        let column_floor = self.supporting_storey(
+            p, SNAP_VERTICAL_ALLOWANCE, SNAP_VERTICAL_ALLOWANCE, params, &mut surfaces,
+        );
+        if let Some((floor, cost, label)) = column_floor {
+            if !cost.is_finite() { return None; }
+            if self.evaluate_standing(p[0], floor, p[2], params).is_some() {
+                return Some(([p[0], floor, p[2]], cost, label, None));
+            }
+            if let Some((pos, cost, label)) = self.nearest_standing_on_floor(p, floor, params) {
+                return Some((pos, cost, label, Some([p[0], floor, p[2]])));
+            }
+        }
+
+        // No close, usable floor in this column. Compare distant surfaces
+        // against nearby spots in the surrounding rings.
         self.standing_surfaces_at(p[0], p[2], y_lo, y_hi, params, &mut surfaces);
         for (y, cost, label) in surfaces.drain(..) {
             let score = ((p[1] - y).abs() - SNAP_VERTICAL_ALLOWANCE).max(0.0).powi(2);
@@ -2139,20 +3196,6 @@ impl NavWorld {
         }
         if best.as_ref().is_some_and(|b| b.0 == 0.0) {
             return best.map(|(_, pos, cost, label)| (pos, cost, label, None));
-        }
-
-        // A floor in the column, near enough, that the agent's center stands
-        // on but whose spot is too close to a wall for its radius.
-        self.standing_surfaces_at_with(p[0], p[2], y_lo, y_hi, params, false, &mut surfaces);
-        let column_floor = surfaces
-            .drain(..)
-            .map(|(y, ..)| y)
-            .filter(|y| (p[1] - y).abs() <= SNAP_VERTICAL_ALLOWANCE)
-            .min_by(|a, b| (p[1] - a).abs().total_cmp(&(p[1] - b).abs()));
-        if let Some(floor) = column_floor {
-            if let Some((pos, cost, label)) = self.nearest_standing_on_floor(p, floor, params) {
-                return Some((pos, cost, label, Some([p[0], floor, p[2]])));
-            }
         }
 
         // Then square rings around it, finely near the endpoint and coarser
@@ -2239,10 +3282,37 @@ struct FloorLayer {
     label: String,
 }
 
+// Most columns are empty or contain one floor. Keep those inline, and
+// share taller columns across A* cache lookups rather than cloning labels.
 #[derive(Clone, Default)]
-struct ColumnLayers {
-    items: [FloorLayer; MAX_LAYERS_PER_CELL],
-    len: u8,
+enum ColumnLayers {
+    #[default]
+    Empty,
+    One(FloorLayer),
+    Many(std::rc::Rc<Vec<FloorLayer>>),
+}
+
+impl ColumnLayers {
+    fn push(&mut self, layer: FloorLayer) {
+        match self {
+            Self::Empty => *self = Self::One(layer),
+            Self::One(first) => {
+                *self = Self::Many(std::rc::Rc::new(vec![std::mem::take(first), layer]));
+            }
+            Self::Many(items) => std::rc::Rc::make_mut(items).push(layer),
+        }
+    }
+}
+
+impl std::ops::Deref for ColumnLayers {
+    type Target = [FloorLayer];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items.as_slice(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2253,7 +3323,7 @@ struct ColumnLayers {
 struct NodeKey {
     gx: i16,
     gz: i16,
-    layer: u8,
+    layer: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -2298,6 +3368,29 @@ struct RawNode {
     label: String,
 }
 
+// A fixed minimum stride can leave a gap wider than a small agent.
+// Match the air-clearance probe's lower bound to cap work for tiny radii.
+fn probe_stride(nav: &NavWorld, radius: f64, usual: f64, from: [f64;3], to: [f64;3]) -> f64 {
+    let mut stride = usual.min((radius - 0.02).max(0.05));
+    if nav.reduced_clearance.is_empty() || stride <= 0.05 {
+        return stride;
+    }
+    // Each solid's bucket padding includes at least half a stud. A
+    // midpoint per stud therefore covers obstacles along the whole edge.
+    let dx = to[0] - from[0];
+    let dz = to[2] - from[2];
+    let count = dx.hypot(dz).ceil().max(1.) as usize;
+    for i in 0..count {
+        let t = (i as f64 + 0.5) / count as f64;
+        if let Some(index) = nav.bucket_index(from[0] + t * dx, from[2] + t * dz) {
+            let scale = f64::from(nav.reduced_clearance[index]);
+            stride = stride.min((radius * scale - 0.02).max(0.05));
+            if stride <= 0.05 { break; }
+        }
+    }
+    stride
+}
+
 fn check_walk_step(
     nav: &NavWorld,
     params: &AgentParameters,
@@ -2305,14 +3398,17 @@ fn check_walk_step(
     p2: [f64; 3],
 ) -> bool {
     let dy = p2[1] - p1[1];
-    if dy > STEP_CLIMB + 1e-4 || dy < -MAX_SAFE_DROP {
+    let rise = STEP_CLIMB.max(params.max_step);
+    if dy > rise + 1e-4 || dy < -MAX_SAFE_DROP {
         return false;
     }
     let dist_xz = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
-    let samples = ((dist_xz / (params.radius * 0.6).clamp(0.45, 1.0)).ceil() as usize).max(2);
+    let step = probe_stride(nav, params.radius, (params.radius * 0.6).clamp(0.45, 1.0), p1, p2);
+    let samples = ((dist_xz / step).ceil() as usize).max(2);
     let step_band = STEP_CLIMB.min(params.height * 0.6);
 
     if dy >= -STEP_CLIMB - 1e-4 {
+        if nav.crosses_forbidden_floor(p1,p2,samples) { return false; }
         // Walk on flat, ramp, or stairs (`|dy| <= 2.5`).
         let mut support = p1[1];
         for i in 1..samples {
@@ -2332,28 +3428,28 @@ fn check_walk_step(
             }
             // Ensure continuous floor support beneath the step (no walking over open chasms!).
             let layers = nav.layers_at(sx, sz, params);
-            let supported = (0..layers.len as usize).any(|li| {
-                let ly = layers.items[li].y as f64;
-                (ly - interp_y).abs() <= STEP_CLIMB + 0.35
+            let supported = (0..layers.len()).any(|li| {
+                let ly = layers[li].y as f64;
+                (ly - interp_y).abs() <= rise + 0.35
             });
             if !supported {
                 return false;
             }
             // The surface the feet are on here: the highest within a step of
-            // the last one. Rising more than MAX_STEP_UP at once is a ledge
+            // the last one. Rising more than the configured step is a ledge
             // to jump onto, not a step.
-            let here = (0..layers.len as usize)
-                .map(|li| layers.items[li].y as f64)
-                .filter(|ly| *ly <= support + STEP_CLIMB + 0.35)
+            let here = (0..layers.len())
+                .map(|li| layers[li].y as f64)
+                .filter(|ly| *ly <= support + rise + 0.35)
                 .fold(f64::NEG_INFINITY, f64::max);
             if here.is_finite() {
-                if here - support > MAX_STEP_UP {
+                if here - support > params.max_step {
                     return false;
                 }
                 support = here;
             }
         }
-        p2[1] - support <= MAX_STEP_UP
+        p2[1] - support <= params.max_step
     } else {
         // Safe ledge drop-down (`-48 <= dy < -2.5`): translate horizontally at `p1.y` then drop at `p2`.
         for i in 1..=samples {
@@ -2404,7 +3500,8 @@ fn check_jump_arc(
     }
 
     // Try candidate clearance heights from lowest needed up to `p1[1] + MAX_JUMP_HEIGHT` (`7.2` studs).
-    let samples = ((dist_xz / (params.radius * 0.5).clamp(0.45, 0.9)).ceil() as usize).max(3);
+    let step = probe_stride(nav, params.radius, (params.radius * 0.5).clamp(0.45, 0.9), p1, p2);
+    let samples = ((dist_xz / step).ceil() as usize).max(3);
     for step_idx in 0..=6 {
         let y_clear = min_foot_y + (max_foot_y - min_foot_y) * (step_idx as f64 / 6.0);
         // 1. Ascent at takeoff `(p1.x, p1.z)`.
@@ -2473,10 +3570,20 @@ fn check_climb_step(
     if dy <= STEP_CLIMB || dy > 36.0 || dist_xz > params.radius * 2.0 + 3.0 {
         return false;
     }
-    let Some(truss_bounds) = nav.touches_truss(p1[0], p1[2], params.radius, p1[1], p1[1] + params.height) else {
+    if !nav.truss_reaches(p1[0], p1[2], params.radius, p1[1], p2[1])
+        && !nav.rung_ladder_reaches(p1,p2,params.radius) { return false; }
+    // Sweep up the approach column, then across the lip to the landing.
+    let head = p2[1] + params.height - 0.02;
+    if !nav.cylinder_air_clear(p1[0], p1[2], params.radius, p1[1]+0.08, head) {
         return false;
-    };
-    truss_bounds.low[1] <= p1[1] + 2.0 && truss_bounds.high[1] >= p2[1] - 1.5
+    }
+    let stride = probe_stride(nav, params.radius, params.radius.clamp(0.25, 1.), p1, p2);
+    let steps = (dist_xz / stride).ceil() as usize;
+    (1..steps).all(|i| {
+        let t = i as f64 / steps as f64;
+        nav.cylinder_air_clear(p1[0]+(p2[0]-p1[0])*t, p1[2]+(p2[2]-p1[2])*t,
+            params.radius, p2[1]+0.08, head)
+    })
 }
 
 #[inline]
@@ -2487,24 +3594,204 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt() as f32
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct NavigationWaypoint {
     pub position: [f64; 3],
-    pub action: String,
+    pub action: &'static str,
     pub label: String,
 }
 
-pub(crate) fn navigation_parameters(options: Option<Value>) -> mlua::Result<AgentParameters> {
-    parse_agent_parameters(options)
+#[derive(Debug, PartialEq)]
+struct GeneratorRegion {
+    center: [f64; 3],
+    radius: f64,
 }
 
-pub(crate) fn navigation_costs(params: &mut AgentParameters, costs: BTreeMap<String, f64>) {
-    params.costs = costs.into_iter().collect();
+impl GeneratorRegion {
+    fn contains(&self, p: [f64; 3]) -> bool {
+        (0..3).map(|i| (p[i] - self.center[i]).powi(2)).sum::<f64>() <= self.radius * self.radius
+    }
+
+    fn read(ctx: &WorldRef, generator: &str) -> Option<Self> {
+        let radius = {
+            let w = ctx.borrow();
+            let workspace = w.services.get("Workspace")?;
+            if !in_workspace_root(&w, generator, workspace, &mut HashMap::new()) { return None; }
+            let prop = |key| read_prop_non_materializing(&w, generator, "NavigationGenerator", key);
+            if !prop("Enabled")?.as_bool()? { return None; }
+            prop("Radius")?.as_f64()?
+        };
+        if radius <= 0. { return None; }
+        Some(Self { center: super::movement::spatial_frame(ctx, generator)?.position, radius })
+    }
 }
 
-pub(crate) fn navigation_allowed(params: &mut AgentParameters, allowed: &BTreeSet<String>) {
-    params.can_jump = allowed.contains("Jump");
-    params.can_climb = allowed.contains("Climb");
+impl AgentParameters {
+    pub(super) fn cloned_for_tree(&self, ids: &HashMap<String, String>) -> Self {
+        let mut result = self.clone();
+        result.coverage = None;
+        if let Some(mapped) = self.configuration.as_deref().and_then(|id| ids.get(id)) {
+            result.configuration = Some(mapped.as_str().into());
+        }
+        result
+    }
+
+    pub(super) fn refresh_coverage(
+        &mut self, ctx: &WorldRef, automatic: bool,
+        generators: &std::collections::BTreeMap<String, BTreeSet<String>>,
+    ) -> bool {
+        if automatic { return self.coverage.take().is_some(); }
+        let regions: Vec<_> = generators.iter().filter_map(|(id, configs)| {
+            if !configs.contains(self.configuration.as_deref()?) { return None; }
+            GeneratorRegion::read(ctx, id)
+        }).collect();
+        if self.coverage.as_deref() == Some(&regions) { return false; }
+        self.coverage = Some(Rc::new(regions));
+        true
+    }
+
+    pub(super) fn covered(&self, point: [f64; 3]) -> bool {
+        self.coverage.as_ref().is_none_or(|regions| regions.iter().any(|r| r.contains(point)))
+    }
+
+    // Each sphere cuts a single interval from the segment. Merge those
+    // intervals so even a gap shorter than a pathfinding cell is respected.
+    fn covered_edge(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        let Some(regions) = &self.coverage else { return true };
+        if regions.iter().any(|r| r.contains(a) && r.contains(b)) { return true; }
+        if regions.len() < 2 { return false; }
+        let d = [0,1,2].map(|i| b[i] - a[i]);
+        let length_sq = d.iter().map(|x| x*x).sum::<f64>();
+        if length_sq == 0. { return false; }
+        let mut spans = Vec::new();
+        for r in regions.iter() {
+            let v = [0,1,2].map(|i| r.center[i] - a[i]);
+            let t = (0..3).map(|i| v[i]*d[i]).sum::<f64>() / length_sq;
+            let dist_sq = (0..3).map(|i| (v[i]-t*d[i]).powi(2)).sum::<f64>();
+            let chord = r.radius*r.radius - dist_sq;
+            if chord < 0. { continue; }
+            let half = (chord / length_sq).sqrt();
+            spans.push((t-half, t+half));
+        }
+        spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let mut end = 0_f64;
+        for (lo, hi) in spans {
+            if lo > end + 1e-10 { break; }
+            end = end.max(hi);
+            if end >= 1. - 1e-10 { return true; }
+        }
+        false
+    }
+
+    pub(super) fn refresh_configuration(&mut self, ctx: &WorldRef) -> mlua::Result<bool> {
+        let Some(id) = self.configuration.as_deref() else { return Ok(false) };
+        let w = ctx.borrow();
+        let class = "NavigationMeshConfiguration";
+        if w.nodes.live_class_name(id) != Some(class) {
+            return Err(err("NavigationMeshConfiguration is no longer available"));
+        }
+        let number = |key: &str, limit: f64, zero: bool| {
+            read_prop_non_materializing(&w, id, class, key)
+                .and_then(|v| v.as_f64())
+                .filter(|&v| (v > 0. || (zero && v == 0.)) && v <= limit)
+                .ok_or_else(|| err(format!("Invalid NavigationMeshConfiguration.{key}")))
+        };
+        let dimensions = (number("AgentRadius", 128., false)?, number("AgentHeight", 256., false)?,
+            number("AgentMaxStepHeight", 256., true)?);
+        let angle = number("AgentMaxSlopeAngle", 90., true)?;
+        let min_up = if angle == 90. { 0. } else { angle.to_radians().cos() };
+        let raw = read_prop_non_materializing(&w, id, class, "SupportedMaterials");
+        let source = raw.as_ref().and_then(Json::as_str).unwrap_or("").trim();
+        let materials_changed = self.materials.as_ref().map_or("", |f| f.source.as_str()) != source;
+        if materials_changed {
+            self.materials = if source.is_empty() {
+                None
+            } else {
+                if source.len() > 4096 {
+                    return Err(err("NavigationMeshConfiguration.SupportedMaterials is too long"));
+                }
+                let mut names = BTreeSet::new();
+                for item in source.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let key = item.strip_prefix("Enum.Material.").unwrap_or(item);
+                    let name = material_names().values().find(|name| name.as_str() == key)
+                        .ok_or_else(|| err("Invalid NavigationMeshConfiguration.SupportedMaterials"))?;
+                    names.insert(name.as_str());
+                }
+                Some(Rc::new(MaterialFilter { source: source.to_owned(), names }))
+            };
+        }
+        let changed = materials_changed || dimensions != (self.radius, self.height, self.max_step)
+            || self.min_surface_up != min_up;
+        self.min_surface_up = min_up;
+        (self.radius, self.height, self.max_step) = dimensions;
+        Ok(changed)
+    }
+}
+
+pub(crate) fn navigation_parameters(ctx: &WorldRef, options: Option<Value>) -> mlua::Result<AgentParameters> {
+    let config = match &options {
+        Some(Value::Table(t)) => t.get::<Value>("NavigationMeshConfiguration")?,
+        _ => Value::Nil,
+    };
+    let mut params = parse_agent_parameters(options)?;
+    if !config.is_nil() {
+        let id = world::instance_id(&config).filter(|_| world::instance_belongs_to(&config, ctx))
+            .ok_or_else(|| err("Expected a NavigationMeshConfiguration"))?;
+        params.configuration = Some(id.into());
+        params.refresh_configuration(ctx)?;
+    }
+    params.navigation_links = true;
+    Ok(params)
+}
+
+pub(crate) fn parse_navigation_costs(costs_table: &Table) -> mlua::Result<HashMap<String, f64>> {
+    let mut costs = HashMap::new();
+    for pair in costs_table.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        if costs.len() >= MAX_COST_ENTRIES {
+            return Err(err("Costs table exceeds maximum entry limit"));
+        }
+        let Value::String(key_str) = k else {
+            return Err(err("Costs keys must be strings"));
+        };
+        let key_text = key_str
+            .to_str()
+            .map_err(|_| err("Costs keys must be valid UTF-8"))?
+            .to_owned();
+        if key_text.is_empty() || key_text.len() > MAX_LABEL_BYTES {
+            return Err(err("Costs key length must be 1..=128 bytes"));
+        }
+        let cost = match v {
+            Value::Number(n) if !n.is_nan() && n > 0.0 => n,
+            Value::Integer(n) if n > 0 => n as f64,
+            _ => return Err(err("Costs values must be positive numbers or math.huge")),
+        };
+        costs.insert(key_text, cost);
+    }
+    costs.shrink_to_fit();
+    Ok(costs)
+}
+
+pub(crate) fn navigation_costs(params: &mut AgentParameters, costs: HashMap<String, f64>) -> bool {
+    if params.costs == costs {
+        return false;
+    }
+    params.costs = costs;
+    true
+}
+
+pub(crate) fn navigation_allowed(params: &mut AgentParameters, allowed: Option<BTreeSet<String>>) -> bool {
+    let jump = allowed.as_ref().is_none_or(|set| set.contains("Jump"));
+    let climb = allowed.as_ref().is_none_or(|set| set.contains("Climb"));
+    if params.navigation_links && params.can_jump == jump && params.can_climb == climb
+        && params.traversal_types.as_deref() == allowed.as_ref() {
+        return false;
+    }
+    params.navigation_links = true;
+    params.can_jump = jump;
+    params.can_climb = climb;
+    params.traversal_types = allowed.map(Rc::new);
+    true
 }
 
 pub(crate) fn navigation_compute(
@@ -2513,12 +3800,19 @@ pub(crate) fn navigation_compute(
     start: [f64; 3],
     finish: [f64; 3],
 ) -> (String, Vec<NavigationWaypoint>) {
+    if !params.covered(start) || !params.covered(finish) {
+        return ("NoPath".into(), Vec::new());
+    }
     let (status, waypoints) = run_compute(ctx, params, start, finish, MAX_SEARCH_DISTANCE, true);
     let waypoints = waypoints
         .into_iter()
         .map(|waypoint| NavigationWaypoint {
             position: waypoint.position,
-            action: if waypoint.action == ACTION_JUMP { "Jump" } else { "Walk" }.into(),
+            action: match waypoint.action {
+                ACTION_JUMP => "Jump",
+                ACTION_CUSTOM => "Custom",
+                _ => "Walk",
+            },
             label: String::from_utf8_lossy(&waypoint.label).into_owned(),
         })
         .collect();
@@ -2530,12 +3824,31 @@ pub(crate) fn navigation_project(
     params: &AgentParameters,
     position: [f64; 3],
 ) -> Option<[f64; 3]> {
+    if !params.covered(position) { return None; }
     let bounds = Bounds {
         low: [position[0] - 64.0, position[1] - 64.0, position[2] - 64.0],
         high: [position[0] + 64.0, position[1] + 64.0, position[2] + 64.0],
     };
     let nav = NavWorld::build(ctx, params, bounds)?;
-    nav.snap_endpoint(position, params).map(|(position, ..)| position)
+    let (ground, ..) = nav.snap_endpoint(position, params)?;
+    params.covered_edge(position, ground).then_some(ground)
+}
+
+fn search_bounds(start: [f64; 3], finish: [f64; 3]) -> Bounds {
+    let dist_xz = (finish[0] - start[0]).hypot(finish[2] - start[2]);
+    let margin = (dist_xz * 0.6 + 32.0).clamp(32.0, 256.0);
+    Bounds {
+        low: [
+            start[0].min(finish[0]) - margin,
+            start[1].min(finish[1]) - MAX_SAFE_DROP - 16.,
+            start[2].min(finish[2]) - margin,
+        ],
+        high: [
+            start[0].max(finish[0]) + margin,
+            start[1].max(finish[1]) + MAX_JUMP_HEIGHT + 32.,
+            start[2].max(finish[2]) + margin,
+        ],
+    }
 }
 
 fn run_compute(
@@ -2554,20 +3867,7 @@ fn run_compute(
         return (PathStatusKind::ClosestOutOfRange, Vec::new());
     }
 
-    let dist_xz = (finish[0] - start[0]).hypot(finish[2] - start[2]);
-    let margin = (dist_xz * 0.6 + 32.0).clamp(32.0, 256.0);
-    let query_bounds = Bounds {
-        low: [
-            start[0].min(finish[0]) - margin,
-            start[1].min(finish[1]) - MAX_SAFE_DROP - 16.0,
-            start[2].min(finish[2]) - margin,
-        ],
-        high: [
-            start[0].max(finish[0]) + margin,
-            start[1].max(finish[1]) + MAX_JUMP_HEIGHT + 32.0,
-            start[2].max(finish[2]) + margin,
-        ],
-    };
+    let query_bounds = search_bounds(start, finish);
 
     // The area searched covers walkable ground up to SNAP_EXTENT above and
     // below either endpoint; sideways, it first covers the usual margin, and
@@ -2581,13 +3881,7 @@ fn run_compute(
     };
     let mut snapped = (nav.snap_endpoint(start, params), nav.snap_endpoint(finish, params));
     if snapped.0.is_none() || snapped.1.is_none() {
-        let reach = SNAP_EXTENT + params.radius;
-        for p in [start, finish] {
-            nav_bounds.low[0] = nav_bounds.low[0].min(p[0] - reach);
-            nav_bounds.low[2] = nav_bounds.low[2].min(p[2] - reach);
-            nav_bounds.high[0] = nav_bounds.high[0].max(p[0] + reach);
-            nav_bounds.high[2] = nav_bounds.high[2].max(p[2] + reach);
-        }
+        nav_bounds = query_bounds.with_snap_margin(params, start, finish);
         let Some(wider) = NavWorld::build(ctx, params, nav_bounds) else {
             return (PathStatusKind::NoPath, Vec::new());
         };
@@ -2601,6 +3895,9 @@ fn run_compute(
     else {
         return (PathStatusKind::NoPath, Vec::new());
     };
+    if !params.covered_edge(start, start_snapped) || !params.covered_edge(finish, finish_snapped) {
+        return (PathStatusKind::NoPath, Vec::new());
+    }
     // The search may also step around ground an endpoint snapped to.
     let mut query_bounds = query_bounds;
     for p in [start_snapped, finish_snapped] {
@@ -2613,6 +3910,7 @@ fn run_compute(
     // Fast trivial / direct check when start and finish practically coincide.
     if (finish_snapped[0] - start_snapped[0]).hypot(finish_snapped[2] - start_snapped[2]) < 0.05
         && (finish_snapped[1] - start_snapped[1]).abs() < 0.2
+        && params.covered_edge(start_snapped, finish_snapped)
     {
         return (
             PathStatusKind::Success,
@@ -2642,29 +3940,27 @@ fn run_compute(
             // Guarantee exact start cell `(0, 0)` includes `start_snapped`.
             if gx == 0
                 && gz == 0
-                && !(0..cols.len as usize)
-                    .any(|i| (cols.items[i].y as f64 - start_snapped[1]).abs() <= 0.4)
-                && (cols.len as usize) < MAX_LAYERS_PER_CELL
+                && !(0..cols.len())
+                    .any(|i| (cols[i].y as f64 - start_snapped[1]).abs() <= 0.4)
             {
-                cols.items[cols.len as usize] = FloorLayer {
+                cols.push(FloorLayer {
                     y: start_snapped[1] as f32,
                     cost: start_cost as f32,
                     label: start_label.clone(),
-                };
-                cols.len += 1;
+                });
             }
             cache.insert((gx, gz), cols.clone());
             cols
         };
 
     let start_cols = get_layers(0, 0, &mut column_cache);
-    let Some(start_layer) = (0..start_cols.len as usize)
+    let Some(start_layer) = (0..start_cols.len())
         .min_by(|&a, &b| {
-            (start_cols.items[a].y as f64 - start_snapped[1])
+            (start_cols[a].y as f64 - start_snapped[1])
                 .abs()
-                .total_cmp(&(start_cols.items[b].y as f64 - start_snapped[1]).abs())
+                .total_cmp(&(start_cols[b].y as f64 - start_snapped[1]).abs())
         })
-        .filter(|&li| (start_cols.items[li].y as f64 - start_snapped[1]).abs() <= 1.0)
+        .filter(|&li| (start_cols[li].y as f64 - start_snapped[1]).abs() <= 1.0)
     else {
         return (PathStatusKind::NoPath, Vec::new());
     };
@@ -2685,20 +3981,21 @@ fn run_compute(
             let cgz = goal_gz.saturating_add(dgz);
             let cols = get_layers(cgx, cgz, &mut column_cache);
             let (wx, wz) = world_of(cgx, cgz);
-            for li in 0..cols.len as usize {
-                let wy = cols.items[li].y as f64;
+            for li in 0..cols.len() {
+                let wy = cols[li].y as f64;
+                if !params.covered_edge([wx, wy, wz], finish_snapped) { continue; }
                 let dist = (wx - finish_snapped[0]).hypot(wz - finish_snapped[2]);
                 if dist <= 0.05 && (wy - finish_snapped[1]).abs() <= 0.5 {
                     goal_keys.insert(NodeKey {
                         gx: cgx,
                         gz: cgz,
-                        layer: li as u8,
+                        layer: li as u16,
                     });
                 } else if dist <= cell * 1.6 && check_walk_step(&nav, params, [wx, wy, wz], finish_snapped) {
                     goal_keys.insert(NodeKey {
                         gx: cgx,
                         gz: cgz,
-                        layer: li as u8,
+                        layer: li as u16,
                     });
                 }
             }
@@ -2715,7 +4012,7 @@ fn run_compute(
     let synthetic_goal_key = NodeKey {
         gx: goal_gx,
         gz: goal_gz,
-        layer: MAX_LAYERS_PER_CELL as u8,
+        layer: GOAL_LAYER,
     };
     let links = links::Graph::build(&nav, params, start_snapped, cell, query_bounds, |gx, gz| {
         get_layers(gx, gz, &mut column_cache)
@@ -2724,12 +4021,12 @@ fn run_compute(
         goal_keys.insert(synthetic_goal_key);
     }
 
-    let heuristic = links::Estimate::new(&nav, finish_snapped);
+    let heuristic = links::Estimate::new(&nav, finish_snapped, params.radius);
 
     let start_key = NodeKey {
         gx: 0,
         gz: 0,
-        layer: start_layer as u8,
+        layer: start_layer as u16,
     };
     let mut nodes: Vec<SearchNode> = Vec::with_capacity(512);
     let mut index_by_key: HashMap<NodeKey, u32> = HashMap::with_capacity(512);
@@ -2793,7 +4090,7 @@ fn run_compute(
         } else {
             let (x, z) = world_of(cur_key.gx, cur_key.gz);
             let cols = get_layers(cur_key.gx, cur_key.gz, &mut column_cache);
-            [x, cols.items[cur_key.layer as usize].y as f64, z]
+            [x, cols[cur_key.layer as usize].y as f64, z]
         };
         let [x1, y1, z1] = p1;
         let cur_g = nodes[cur_idx].g;
@@ -2806,7 +4103,12 @@ fn run_compute(
                                      nodes: &mut Vec<SearchNode>,
                                      index_by_key: &mut HashMap<NodeKey, u32>,
                                      open: &mut BinaryHeap<HeapEntry>| {
+            if !params.covered_edge(p1, p2) { return; }
             let step_dist = distance(p1, p2);
+            let dest_cost = if nav.expensive_floors && action == ACTION_WALK as u8
+                && p1[1] - p2[1] <= STEP_CLIMB {
+                nav.walk_cost(p1, p2, dest_cost)
+            } else { dest_cost };
             let tentative_g = cur_g + step_dist * dest_cost + extra_penalty;
             if let Some(&existing_idx) = index_by_key.get(&nkey) {
                 let existing = &mut nodes[existing_idx as usize];
@@ -2899,14 +4201,14 @@ fn run_compute(
             }
             let ncols = get_layers(ngx, ngz, &mut column_cache);
             let mut walked_any_layer = false;
-            for nli in 0..ncols.len as usize {
-                let ny = ncols.items[nli].y as f64;
-                let ncost = ncols.items[nli].cost;
+            for nli in 0..ncols.len() {
+                let ny = ncols[nli].y as f64;
+                let ncost = ncols[nli].cost;
                 let p2 = [nx, ny, nz];
                 let nkey = NodeKey {
                     gx: ngx,
                     gz: ngz,
-                    layer: nli as u8,
+                    layer: nli as u16,
                 };
                 if check_walk_step(&nav, params, p1, p2) {
                     walked_any_layer = true;
@@ -2960,13 +4262,13 @@ fn run_compute(
                     }
                     let jcols = get_layers(jgx, jgz, &mut column_cache);
                     let mut landed_ground = false;
-                    for jli in 0..jcols.len as usize {
-                        let jy = jcols.items[jli].y as f64;
+                    for jli in 0..jcols.len() {
+                        let jy = jcols[jli].y as f64;
                         let p2 = [jx, jy, jz];
                         let nkey = NodeKey {
                             gx: jgx,
                             gz: jgz,
-                            layer: jli as u8,
+                            layer: jli as u16,
                         };
                         if mult <= max_drop_cells
                             && jy < y1 - STEP_CLIMB
@@ -2975,7 +4277,7 @@ fn run_compute(
                             try_push_neighbor(
                                 nkey,
                                 p2,
-                                jcols.items[jli].cost,
+                                jcols[jli].cost,
                                 ACTION_WALK as u8,
                                 0.0,
                                 &mut nodes,
@@ -2990,7 +4292,7 @@ fn run_compute(
                             try_push_neighbor(
                                 nkey,
                                 p2,
-                                jcols.items[jli].cost,
+                                jcols[jli].cost,
                                 ACTION_JUMP as u8,
                                 3.5,
                                 &mut nodes,
@@ -3044,7 +4346,7 @@ fn run_compute(
         } else {
             let (wx, wz) = world_of(sn.key.gx, sn.key.gz);
             let cols = get_layers(sn.key.gx, sn.key.gz, &mut column_cache);
-            let layer = &cols.items[sn.key.layer as usize];
+            let layer = &cols[sn.key.layer as usize];
             ([wx, layer.y as f64, wz], layer.cost as f64, layer.label.clone())
         };
         if outgoing_action == ACTION_JUMP {
@@ -3108,7 +4410,8 @@ fn run_compute(
     };
 
     // Never announce success with a truncated crossing or a missing goal.
-    if smoothed.len() > MAX_WAYPOINTS {
+    if smoothed.len() > MAX_WAYPOINTS || (params.coverage.is_some()
+        && smoothed.windows(2).any(|pair| !params.covered_edge(pair[0].pos, pair[1].pos))) {
         return (PathStatusKind::NoPath, Vec::new());
     }
     // Subdivide segments according to `WaypointSpacing`.
@@ -3124,20 +4427,26 @@ fn walk_los_clear(
     max_allowed_cost: f64,
     expected_label: &str,
 ) -> bool {
+    if !params.covered_edge(p1, p2) { return false; }
     let dist = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
     if dist <= 1e-5 {
         return true;
     }
-    let step = (params.radius * 0.45).clamp(0.4, 0.9);
+    let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
+    if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
+    if nav.expensive_floors && nav.floor_crossings(p1, p2, n,
+        |c| c > max_allowed_cost + 1e-4, |_, a, b| b > a) {
+        return false;
+    }
     for i in 1..n {
         let t = i as f64 / n as f64;
         let sx = p1[0] + t * (p2[0] - p1[0]);
         let sy = p1[1] + t * (p2[1] - p1[1]);
         let sz = p1[2] + t * (p2[2] - p1[2]);
         let layers = nav.layers_at(sx, sz, params);
-        let matching = (0..layers.len as usize).find(|&li| {
-            let l = &layers.items[li];
+        let matching = (0..layers.len()).find(|&li| {
+            let l = &layers[li];
             (l.y as f64 - sy).abs() <= 0.25
                 && (l.cost as f64) <= max_allowed_cost + 1e-4
                 && l.label == expected_label
@@ -3171,10 +4480,15 @@ fn smooth_walk_runs(
         // leading up to it. End a walk there, never smooth across it.
         let base_y = raw[i].pos[1];
         let base_label = &raw[i].label;
+        // Preserve both sides of a price transition. A single expensive
+        // endpoint must not authorize a shortcut over an entire costly
+        // surface, or erase the benefit of a discounted lane.
+        let base_cost = raw[i].cost;
         let mut run_end = i;
         while run_end + 1 < raw.len()
             && raw[run_end].action == ACTION_WALK
             && (raw[run_end + 1].pos[1] - base_y).abs() <= 0.2
+            && raw[run_end + 1].cost as f32 == base_cost as f32
             && (&raw[run_end + 1].label == base_label
                 || matches!(raw[run_end + 1].action, ACTION_CUSTOM | ACTION_JUMP | TRUSS))
         {
@@ -3205,16 +4519,12 @@ fn smooth_walk_runs(
             });
             let mut chosen = anchor + 1;
             for candidate in ((anchor + 2)..=run_end).rev() {
-                let max_cost = raw[anchor..=candidate]
-                    .iter()
-                    .map(|n| n.cost)
-                    .fold(1.0, f64::max);
                 if walk_los_clear(
                     nav,
                     params,
                     raw[anchor].pos,
                     raw[candidate].pos,
-                    max_cost,
+                    base_cost,
                     base_label,
                 ) {
                     chosen = candidate;
@@ -3337,9 +4647,8 @@ fn service_find_path_common(
     if !smooth {
         params.waypoint_spacing = f64::INFINITY;
     }
-    let (path_id, inst) = create_path_instance(lua, ctx, params.clone())?;
-    let (status, waypoints) = run_compute(ctx, &params, start, finish, max_distance, smooth);
-    update_path_status(lua, ctx, &path_id, status, waypoints)?;
+    let (path_id, inst) = create_path_instance(lua, ctx, params)?;
+    compute_route(lua, ctx, &path_id, start, finish, max_distance, smooth)?;
     Ok(MultiValue::from_vec(vec![inst]))
 }
 
@@ -3378,17 +4687,7 @@ fn path_compute_async(
 ) -> mlua::Result<MultiValue> {
     let start = read_vec3(&args.pop_front().unwrap_or(Value::Nil), "start")?;
     let finish = read_vec3(&args.pop_front().unwrap_or(Value::Nil), "finish")?;
-    let reg = registry(lua)?;
-    let wkey = world_key(ctx);
-    let params = reg
-        .borrow()
-        .paths
-        .get(&(wkey, id.to_owned()))
-        .map(|r| r.params.clone())
-        .ok_or_else(|| err("Path state is unavailable"))?;
-    let (status, waypoints) =
-        run_compute(ctx, &params, start, finish, MAX_SEARCH_DISTANCE, true);
-    update_path_status(lua, ctx, id, status, waypoints)?;
+    compute_route(lua,ctx,id,start,finish,MAX_SEARCH_DISTANCE,true)?;
     Ok(MultiValue::new())
 }
 
@@ -3468,14 +4767,7 @@ fn path_check_occlusion_async(
     Ok(MultiValue::from_vec(vec![Value::Integer(result)]))
 }
 
-fn blocked_indices(
-    ctx: &WorldRef,
-    params: &AgentParameters,
-    waypoints: &[ComputedWaypoint],
-    start_index: usize,
-) -> Option<Vec<monitor::Block>> {
-    // Build tightly bounded NavWorld around the checked slice `[start_index - 1 ..]`.
-    let slice = &waypoints[(start_index - 1)..];
+fn occlusion_bounds(params: &AgentParameters, slice: &[ComputedWaypoint]) -> Bounds {
     let mut low = slice[0].position;
     let mut high = slice[0].position;
     for wp in &slice[1..] {
@@ -3484,7 +4776,7 @@ fn blocked_indices(
             high[k] = high[k].max(wp.position[k]);
         }
     }
-    let bounds = Bounds {
+    Bounds {
         low: [
             low[0] - params.radius - 4.0,
             low[1] - MAX_SAFE_DROP - 4.0,
@@ -3495,8 +4787,16 @@ fn blocked_indices(
             high[1] + MAX_JUMP_HEIGHT + params.height + 4.0,
             high[2] + params.radius + 4.0,
         ],
-    };
+    }
+}
 
+fn blocked_indices(
+    ctx: &WorldRef,
+    params: &AgentParameters,
+    waypoints: &[ComputedWaypoint],
+    start_index: usize,
+) -> Option<Vec<monitor::Block>> {
+    let bounds = occlusion_bounds(params, &waypoints[(start_index - 1)..]);
     let Some(nav) = NavWorld::build(ctx, params, bounds) else {
         return None;
     };
@@ -3583,7 +4883,7 @@ fn navigation_project_method(
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let position = read_vec3(args.front().unwrap_or(&Value::Nil), "position")?;
-    let params = navigation_parameters(args.get(1).cloned())?;
+    let params = super::client_0751::navigation_query_parameters(lua, ctx, args.get(1))?;
     let Some(position) = navigation_project(ctx, &params, position) else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
@@ -3601,13 +4901,13 @@ fn navigation_find_path_method(
 ) -> mlua::Result<MultiValue> {
     let start = read_vec3(args.front().unwrap_or(&Value::Nil), "start")?;
     let finish = read_vec3(args.get(1).unwrap_or(&Value::Nil), "destination")?;
-    let params = navigation_parameters(args.get(2).cloned())?;
+    let params = super::client_0751::navigation_query_parameters(lua, ctx, args.get(2))?;
     let (status, computed) = navigation_compute(ctx, &params, start, finish);
     let waypoints = lua.create_table_with_capacity(computed.len(), 0)?;
     for (index, waypoint) in computed.into_iter().enumerate() {
         let row = lua.create_table()?;
         row.set("position", super::values::from_json(lua, &json!({"$vector3":waypoint.position}))?)?;
-        row.set("action", Value::UserData(enums::enum_item(lua, "PathWaypointAction", &waypoint.action)?))?;
+        row.set("action", Value::UserData(enums::enum_item(lua, "PathWaypointAction", waypoint.action)?))?;
         row.set("label", waypoint.label)?;
         waypoints.set(index + 1, row)?;
     }

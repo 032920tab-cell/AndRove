@@ -14,6 +14,8 @@ pub(super) struct Binding {
 
 // Only published readings need an owner, not every substep's scratch slot.
 pub(super) struct Reading {
+    pub mass: f64,
+    pub gravity: f64,
     pub root: Arc<str>,
     pub first: Arc<str>,
     pub second: Option<Arc<str>>,
@@ -127,7 +129,7 @@ pub(super) fn solve<T>(
             torques[n] = scale3(b.momentum(sub3(b.ang_vel, w)), 1. / h);
         }
     }
-    let reaction = !matches!(&joint.kind, ConstraintKind::Line(line) if !line.reaction);
+    let reaction = joint.reacts();
     if reaction {
         // A fixed endpoint receives no velocity update. Balance the dynamic
         // body's wrench about the fixed attachment, including its lever arm.
@@ -150,6 +152,214 @@ pub(super) fn solve<T>(
     sample.torque = add3(sample.torque, torques[0]);
     sample.other_torque = add3(sample.other_torque, torques[1]);
     result
+}
+
+// Welding endpoints can invalidate a sample without changing either
+// attachment or its parent. Remove it permanently, even on a filtered
+// step: breaking the weld later cannot restore the old reaction.
+pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
+    if state.loads.is_empty() {
+        state.load_topology = None;
+        return;
+    }
+    let topology = joint_graph::Graph::topology_mark(ctx);
+    if state.load_topology == Some(topology) { return; }
+    let mut pins = WakePins::default();
+    state.loads.retain(|id, reading| {
+        let Some(other) = reading.second.as_deref() else { return true };
+        // These drives only use the other attachment as a coordinate frame.
+        if matches!(ctx.borrow().nodes.class_name(id),Some("VectorForce" | "Torque")) {
+            return true;
+        }
+        !pins.same_body(ctx,&reading.first,other)
+    });
+    state.load_topology = Some(topology);
+}
+
+// Walk back through edits on the current ancestry. A moved folder can
+// switch the owning part or simulation without changing the socket ID.
+fn kept_ancestor(
+    w: &world::World,
+    edits: &HashMap<&str, Vec<(usize, Option<&str>)>>,
+    start: &str,
+    owner: &str,
+    boundary: fn(&str) -> bool,
+) -> bool {
+    let mut before = usize::MAX;
+    loop {
+        let mut current = std::borrow::Cow::Borrowed(start);
+        let mut latest = None;
+        let mut found = false;
+        for _ in 0..w.nodes.len().min(100_000) {
+            if current == owner {
+                found = true;
+                break;
+            }
+            let Some(class) = w.nodes.live_class_name(&current) else { return false };
+            if boundary(class) { return false; }
+            let parent = if let Some(history) = edits.get(current.as_ref()) {
+                let split = history.partition_point(|(index, _)| *index < before);
+                if split > 0 {
+                    latest = latest.max(Some(history[split - 1].0));
+                }
+                history.get(split).map(|(_, old)| *old)
+            } else { None };
+            current = match parent {
+                Some(Some(id)) => std::borrow::Cow::Borrowed(id),
+                Some(None) => return false,
+                None => match w.nodes.live_parent_str(&current) {
+                    Some(id) => id,
+                    _ => return false,
+                },
+            };
+        }
+        if !found { return false; }
+        let Some(index) = latest else { return true };
+        before = index;
+    }
+}
+
+// Replay binding edits only after commit. Comparing the final graph alone
+// misses a detach/rebind or disable/enable pair in the same receipt.
+pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, actions: &[Json], previous: u64,
+    hierarchy: &crate::rust_host::hierarchy_events::Receipt) {
+    use super::super::character_touch;
+    let w = ctx.borrow();
+    let state = lua.app_data_ref::<LocalPhysicsRef>();
+    let mut local = state.as_ref().and_then(|state| state.0.try_borrow_mut().ok())
+        .filter(|st| st.world_uid == w.uid &&
+            !(st.loads.is_empty() && st.positions.is_empty() && st.active_touches.is_empty()));
+    let character = character_touch::has_contacts(lua, w.uid);
+    if local.is_none() && !character { return; }
+    {
+        let mut edits = HashMap::<_, Vec<_>>::new();
+        for (index, id, old) in hierarchy.parent_edits() {
+            if matches!(actions[index]["kind"].as_str(), Some("set" | "set_property")) {
+                edits.entry(id).or_default().push((index, old));
+            }
+        }
+        if !edits.is_empty() {
+            for history in edits.values_mut() {
+                history.sort_unstable_by_key(|entry| entry.0);
+            }
+            let stayed_in_world = |id: &str, root: &str| {
+                kept_ancestor(&w, &edits, id, root, |class| matches!(class, "Workspace" | "WorldModel"))
+            };
+            // Retire contacts before hierarchy callbacks can query them.
+            // Queue TouchEnded for the same phase as a local reparent.
+            if character || local.as_ref().is_some_and(|st| !st.active_touches.is_empty()) {
+                // If no edited node has children in the final tree, an
+                // unchanged endpoint cannot have an edited ancestor.
+                let containers = edits.keys().any(|id| w.has_live_children(id));
+                if containers || edits.keys().any(|id| w.nodes.class_name(id)
+                    .is_some_and(|class| world::class_is_a_pub(class, "BasePart")))
+                {
+                    let member = |part: &str, root: &str| {
+                        (!containers && !edits.contains_key(part)) || stayed_in_world(part, root)
+                    };
+                    if character {
+                        if let Some(root) = w.services.get("Workspace") {
+                            character_touch::retain_contacts(lua, w.uid, |part| member(part, root));
+                        }
+                    }
+                    if let Some(LocalPhysicsState { active_touches, pending_departures, .. }) = local.as_deref_mut() {
+                        active_touches.retain(|root, sample| {
+                            retain_contacts(lua, &w, sample, pending_departures, |part| member(part, root))
+                        });
+                    }
+                }
+            }
+            let Some(st) = local.as_deref_mut() else { return };
+            st.loads.retain(|id, reading| {
+                stayed_in_world(id, &reading.root) &&
+                    reading.sockets.iter().zip([Some(&reading.first), reading.second.as_ref()])
+                        .all(|(socket, part)| part.is_none_or(|part| {
+                            stayed_in_world(part, &reading.root) && socket.as_ref().is_none_or(|socket|
+                                kept_ancestor(&w, &edits, socket, part, joint_graph::attachment_boundary))
+                        }))
+            });
+            st.positions.retain(|id, record| {
+                if edits.contains_key(id.as_str()) || !stayed_in_world(&record.part, &record.root) {
+                    return record.retain_displaced();
+                }
+                true
+            });
+            trim_samples(&mut st.positions);
+        }
+    }
+    let Some(mut st) = local else { return };
+    for row in actions {
+        if st.loads.is_empty() && st.positions.is_empty() { break; }
+        let Some(id) = row["id"].as_str() else { continue };
+        let LocalPhysicsState { loads, positions, .. } = &mut *st;
+        let reading = loads.get_mut(id);
+        let position = positions.get_mut(id);
+        if reading.is_none() && position.is_none() { continue; }
+        if row["sequence"].as_u64().unwrap_or(0) <= previous
+            || !matches!(row["kind"].as_str(), Some("set" | "set_property")) { continue; }
+        let single = row["property"].as_str().or_else(|| row["key"].as_str());
+        let field = |key: &str| {
+            if single == Some(key) { row.get("value") } else { row["fields"].get(key) }
+        };
+        // A goal can move away and back between samples. Match the getter's
+        // public-name precedence on ties, including projected world updates.
+        if let Some(record) = position {
+            if let Some(value) = field("Position").or_else(|| field("position")) {
+                if record.goal.is_some() && parse_vec3_any(Some(value)) != record.goal {
+                    record.goal = None;
+                }
+            }
+        }
+        let Some(reading) = reading else { continue };
+        let displaced = |side: usize, key| reading.sockets[side].as_deref().is_some_and(|socket| {
+            field(key).is_some_and(|v| v.as_str().or_else(|| v["$ref"].as_str()) != Some(socket))
+        });
+        let class = w.nodes.class_name(id).unwrap_or_default();
+        let number = |v: &Json| v.as_i64().or_else(|| v["$enum"]["value"].as_i64());
+        let switched = match class {
+            "LinearVelocity" | "AngularVelocity" | "VectorForce" | "Torque" =>
+                field("RelativeTo").and_then(number).is_some_and(|v| (v == 1) != reading.second.is_some()),
+            "AlignPosition" | "AlignOrientation" =>
+                field("Mode").and_then(number).is_some_and(|v| (v != 0) != reading.second.is_some()),
+            _ => false,
+        };
+        if field("Enabled") == Some(&Json::Bool(false)) || switched
+            || displaced(0, "Attachment0") || displaced(1, "Attachment1")
+        {
+            st.loads.remove(id);
+        } else if match class {
+            "LinearVelocity" | "AlignPosition" | "LineForce" => field("ReactionForceEnabled"),
+            "AngularVelocity" | "AlignOrientation" => field("ReactionTorqueEnabled"),
+            _ => None,
+        } == Some(&Json::Bool(false)) {
+            reading.sample.reaction = false;
+        }
+    }
+    trim_samples(&mut st.loads);
+}
+
+// Invalidate on the write, not just when queried: a script can restore
+// the original binding before the next read or solver step.
+pub(crate) fn binding_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    if st.world_uid != ctx.borrow().uid { return; }
+    let Some(reading) = st.loads.get_mut(id) else { return };
+    match key {
+        "ReactionForceEnabled" | "ReactionTorqueEnabled" => {
+            if ctx.borrow().nodes.class_name(id).is_some_and(|c| !receives_reaction(ctx, id, c)) {
+                reading.sample.reaction = false;
+            }
+        }
+        "Enabled" if read_bool(ctx, id, "Enabled") == Some(false) => {
+            st.loads.remove(id);
+        }
+        _ if !reading.matches(ctx, id) => {
+            st.loads.remove(id);
+        }
+        _ => {}
+    }
+    trim_samples(&mut st.loads);
 }
 
 fn read(
@@ -183,7 +393,10 @@ fn read(
         return Err(err("constraint does not expose solver loads"));
     }
     let state = ensure_state(lua);
-    let st = state.borrow();
+    let mut st = state.borrow_mut();
+    if st.world_uid == ctx.borrow().uid {
+        retire_internal(ctx,&mut st);
+    }
     let value = st
         .loads
         .get(id)

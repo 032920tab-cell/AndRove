@@ -11,7 +11,17 @@ fn outer_add(matrix: &mut Matrix, v: [f64; 3], weight: f64) {
     }
 }
 
-// Covariance of a uniform primitive about its geometric center. The tensor is
+// Shared with the sweep broad phase, which also needs the pivot for
+// passive parts that don't have a force solver's inverse tensor.
+pub(crate) fn primitive_center([x,y,z]: [f64;3], shape:i64) -> [f64;3] {
+    match shape {
+        3 => [0., -y / 6., z / 6.],
+        4 => [x / 8., -y / 4., -z / 8.],
+        _ => [0.;3],
+    }
+}
+
+// Covariance of a uniform primitive about its mass center. The tensor is
 // m * (trace(covariance) * identity - covariance).
 fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
     if size.iter().any(|v| !v.is_finite() || *v <= 0.) {
@@ -19,7 +29,7 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
     }
     let [x, y, z] = size;
     let mut c = [[0.; 3]; 3];
-    let mut center = [0.; 3];
+    let center = primitive_center(size,shape);
     match shape {
         0 => {
             let r = x.min(y).min(z) / 2.;
@@ -39,7 +49,6 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
             c[2][2] = r * r / 4.;
         }
         3 => {
-            center = [0., -y / 6., z / 6.];
             c[0][0] = x * x / 12.;
             c[1][1] = y * y / 18.;
             c[2][2] = z * z / 18.;
@@ -49,7 +58,6 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
         4 => {
             // A corner wedge is a square-based pyramid. Split the base on its
             // diagonal; the resulting tetrahedra have equal volume.
-            center = [x / 8., -y / 4., -z / 8.];
             let vertices = [
                 [-x / 2., -y / 2., -z / 2.],
                 [x / 2., -y / 2., -z / 2.],
@@ -77,6 +85,25 @@ pub(crate) fn unit_primitive(size:[f64;3], shape:i64) -> Option<([f64;3], Matrix
     let (center,covariance) = primitive(size,shape).ok()?;
     let inertia = Accumulator { mass:1., center, covariance }.finish().ok()?;
     Some((center,inertia.tensor))
+}
+
+fn mesh_covariance(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matrix> {
+    let Some(raw) = world::stored_property(ctx, id, "__MeshCovariance").filter(|v| !v.is_null()) else {
+        return part_mass_properties::received_mesh_covariance(size, |key| world::get_property(ctx,id,key).ok())
+            .or_else(|| part_mass_properties::hull_moments(ctx,id,size).map(|m|m.2));
+    };
+    let [xx, yy, zz, xy, xz, yz] = serde_json::from_value::<[f64; 6]>(raw).ok()?;
+    let unit = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+    Some(std::array::from_fn(|i| std::array::from_fn(|j| unit[i][j]*size[i]*size[j])))
+}
+
+pub(crate) fn unit_mesh(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matrix> {
+    let covariance = mesh_covariance(ctx, id, size)?;
+    unit_tensor(covariance)
+}
+
+pub(crate) fn unit_tensor(covariance: Matrix) -> Option<Matrix> {
+    Some(Accumulator { mass: 1., center: [0.; 3], covariance }.finish().ok()?.tensor)
 }
 
 fn rotate(c: Matrix, r: [f64; 9]) -> Matrix {
@@ -123,7 +150,7 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
     Ok(Some(component_inertia(ctx, id, &members, None)?.1.tensor))
 }
 
-pub(super) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str) -> mlua::Result<(f64, Inertia)> {
+pub(in crate::rust_host) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str) -> mlua::Result<(f64, Inertia)> {
     component_inertia(ctx, id, members, Some(root))
 }
 
@@ -182,11 +209,8 @@ impl Accumulator {
         let (mut local, mut c) = primitive(size, shape)?;
         if shape == 1 && is_mesh(ctx, id) {
             local = mass_local_center(ctx, id)?;
-            if let Some(raw) = world::stored_property(ctx, id, "__MeshCovariance") {
-                if let Ok([xx, yy, zz, xy, xz, yz]) = serde_json::from_value::<[f64; 6]>(raw) {
-                    let unit = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
-                    c = std::array::from_fn(|i| std::array::from_fn(|j| unit[i][j]*size[i]*size[j]));
-                }
+            if let Some(mesh) = mesh_covariance(ctx, id, size) {
+                c = mesh;
             }
         }
         let position = add3(pos, transform(rot, local));

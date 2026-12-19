@@ -15,6 +15,29 @@ mod deadline_interrupt;
 
 pub type SchedulerRef = Rc<RefCell<Scheduler>>;
 
+/// The idle cutoff is fixed between frames. Only search past a short
+/// wait once, even if many incoming receipts query the same deadline.
+#[derive(Default)]
+pub(super) struct IdleDeadline(Cell<Option<(Instant, Option<Instant>)>>);
+
+impl IdleDeadline {
+    pub(super) fn reset(&self) {
+        self.0.set(None);
+    }
+
+    pub(super) fn eligible(&self, first: Option<Instant>, cutoff: Instant,
+        deadlines: impl Iterator<Item = Instant>) -> Option<Instant> {
+        let first = first?;
+        if first >= cutoff { return Some(first); }
+        if let Some((cached, result)) = self.0.get() {
+            if cached == cutoff { return result; }
+        }
+        let result = deadlines.filter(|due| *due >= cutoff).min();
+        self.0.set(Some((cutoff, result)));
+        result
+    }
+}
+
 /// How many finished tasks' diagnostics and results are kept, and how many
 /// tasks one scheduler step may resume. There is no limit on queued tasks:
 /// Roblox (checked: 200,000 task.defer calls and 300,000 deferred event
@@ -206,6 +229,15 @@ pub struct SchedulerSnapshot {
     pub ready_owner_attribution_available: bool,
 }
 
+// Frame callbacks run separately from ordinary work. Keep suspended
+// queues reachable so cancellation and explicit resumes can unlink jobs.
+struct SuspendedQueues {
+    ready: VecDeque<Pending>,
+    late: VecDeque<Pending>,
+    sleeping: Vec<Pending>,
+    next_wake_at: Option<Instant>,
+}
+
 #[derive(Default)]
 pub struct Scheduler {
     /// Milliseconds of resumes per owning script ("script:<id>" or another
@@ -218,6 +250,8 @@ pub struct Scheduler {
     late: VecDeque<Pending>,
     sleeping: Vec<Pending>,
     next_wake_at: Option<Instant>,
+    idle_deadline: IdleDeadline,
+    suspended: Vec<SuspendedQueues>,
     tasks: HashMap<usize, TaskState>,
     outcomes: HashMap<usize, TaskOutcome>,
     outcome_order: VecDeque<usize>,
@@ -338,6 +372,7 @@ impl Scheduler {
 
     #[inline]
     fn push_sleeper(&mut self, item: Pending) {
+        self.idle_deadline.reset();
         self.note_queued(thread_key(&item.thread));
         if let Some(due) = item.due {
             self.next_wake_at = Some(self.next_wake_at.map_or(due, |earliest| earliest.min(due)));
@@ -346,6 +381,7 @@ impl Scheduler {
     }
 
     fn recompute_next_wake_at(&mut self) {
+        self.idle_deadline.reset();
         self.next_wake_at = self.sleeping.iter().filter_map(|item| item.due).min();
     }
 
@@ -355,17 +391,34 @@ impl Scheduler {
             Some(task) if task.queued > 0 => task.queued = 0,
             _ => return,
         }
+        self.unlink_queued(|candidate| candidate == key);
+    }
+
+    fn unlink_queued(&mut self, remove: impl Fn(usize) -> bool) {
+        for saved in &mut self.suspended {
+            saved.ready.retain(|item| !remove(thread_key(&item.thread)));
+            saved.late.retain(|item| !remove(thread_key(&item.thread)));
+            let before = saved.sleeping.len();
+            saved.sleeping.retain(|item| !remove(thread_key(&item.thread)));
+            if saved.sleeping.len() != before {
+                saved.next_wake_at = saved.sleeping.iter().filter_map(|item| item.due).min();
+            }
+            shrink_vec_deque(&mut saved.ready);
+            shrink_vec_deque(&mut saved.late);
+            shrink_vec(&mut saved.sleeping);
+        }
         if !self.ready.is_empty() {
-            self.ready.retain(|item| thread_key(&item.thread) != key);
+            self.ready.retain(|item| !remove(thread_key(&item.thread)));
         }
         if !self.late.is_empty() {
-            self.late.retain(|item| thread_key(&item.thread) != key);
+            self.late.retain(|item| !remove(thread_key(&item.thread)));
         }
         if !self.sleeping.is_empty() {
             let earliest = self.next_wake_at;
+            self.idle_deadline.reset();
             let mut removed_earliest = false;
             self.sleeping.retain(|item| {
-                if thread_key(&item.thread) == key {
+                if remove(thread_key(&item.thread)) {
                     if item.due == earliest {
                         removed_earliest = true;
                     }
@@ -490,6 +543,7 @@ impl Scheduler {
     #[inline]
     fn maybe_shrink_buffers(&mut self) {
         shrink_vec_deque(&mut self.ready);
+        shrink_vec_deque(&mut self.late);
         shrink_vec(&mut self.sleeping);
         shrink_hash_map(&mut self.tasks);
         self.maybe_shrink_outcomes();
@@ -562,6 +616,7 @@ impl Scheduler {
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if let Some(due) = item.due {
+            self.idle_deadline.reset();
             self.next_wake_at = Some(self.next_wake_at.map_or(due, |earliest| earliest.min(due)));
             self.sleeping.push(item);
         } else {
@@ -694,7 +749,10 @@ fn thread_key(thread: &Thread) -> usize {
 pub(super) fn prune_closed_owners(lua: &Lua, owners: &mut std::collections::HashSet<usize>) {
     let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return };
     let Ok(state) = scheduler.try_borrow() else { return };
-    for item in state.ready.iter().chain(&state.late).chain(&state.sleeping) {
+    let suspended = state.suspended.iter().flat_map(|q| {
+        q.ready.iter().chain(&q.late).chain(&q.sleeping)
+    });
+    for item in state.ready.iter().chain(&state.late).chain(&state.sleeping).chain(suspended) {
         let key = thread_key(&item.thread);
         if owners.contains(&key)
             && matches!(item.thread.status(), ThreadStatus::Finished | ThreadStatus::Error)
@@ -1344,17 +1402,61 @@ pub(super) fn destroy_script_owners(lua: &Lua, ids: &[String]) -> Result<std::co
         }
         if thread_key(&thread) == current_key {
             preserved.insert(owner.trim_start_matches("script:").to_owned());
-        } else if thread.is_resumable() {
+        } else if thread.is_resumable() || (
+            matches!(thread.status(), ThreadStatus::Finished | ThreadStatus::Error)
+            && scheduler.borrow().tasks.contains_key(&thread_key(&thread))
+        ) {
+            // coroutine.close ends execution without unlinking scheduled
+            // work. Retire those tasks too, but leave completed outcomes alone.
             cancel.push(thread);
         }
     }
     // Do not hold scheduler/context borrows while the official VM closes the
     // child coroutine and its to-be-closed values.
-    let cancel_fn: Function = lua.globals().get::<Table>("task")?.get("cancel")?;
-    for thread in cancel {
-        cancel_fn.call::<()>(thread)?;
+    if !cancel.is_empty() {
+        let close: Function = lua.named_registry_value("Rove.CloseScheduledThread")?;
+        // Keep all thread handles alive until the queue pass so their
+        // addresses cannot be recycled. On error retire only the closed prefix.
+        let mut closed = Vec::with_capacity(cancel.len());
+        let result = cancel.iter().try_for_each(|thread| {
+            close.call::<()>(thread.clone())?;
+            closed.push(thread_key(thread));
+            Ok::<_, mlua::Error>(())
+        });
+        retire_closed(lua, &closed)?;
+        result?;
     }
     Ok(preserved)
+}
+
+fn retire_closed(lua: &Lua, keys: &[usize]) -> Result<()> {
+    if keys.is_empty() { return Ok(()); }
+    // Share the index across lookup and scheduler queues during script teardown.
+    let closed = (keys.len() > 1).then(|| keys.iter().copied().collect::<HashSet<_>>());
+    if let Some(closed) = &closed {
+        super::web_lookup::cancel_waiters(lua, |owner| closed.contains(&owner));
+    } else {
+        super::web_lookup::cancel_waiter(lua, keys[0]);
+    }
+    if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+        let mut state = scheduler.borrow_mut();
+        if let Some(closed) = &closed {
+            if keys.iter().any(|key| state.tasks.get(key).is_some_and(|task| task.queued > 0)) {
+                state.unlink_queued(|key| closed.contains(&key));
+            }
+        } else {
+            state.remove_queued_thread(keys[0]);
+        }
+        for &key in keys {
+            if state.tasks.contains_key(&key) {
+                state.publish_outcome(key, TaskOutcome::Cancelled);
+                state.remove_task(key);
+                state.set_diagnostic_state(key, TaskStateKind::Cancelled);
+            }
+        }
+        state.maybe_shrink_buffers();
+    }
+    super::script_threads::cleanup_resumed(lua, keys)
 }
 
 fn install_thread_context(
@@ -1517,9 +1619,10 @@ pub fn snapshot(scheduler: &SchedulerRef) -> SchedulerSnapshot {
     scheduler.borrow().snapshot()
 }
 
-/// When the earliest sleeping task (task.wait, task.delay) is due, if any.
-pub(crate) fn next_wake_at(scheduler: &SchedulerRef) -> Option<Instant> {
-    scheduler.borrow().next_wake_at
+pub(crate) fn next_wake_at(scheduler: &SchedulerRef, cutoff: Instant) -> Option<Instant> {
+    let state = scheduler.borrow();
+    state.idle_deadline.eligible(state.next_wake_at, cutoff,
+        state.sleeping.iter().filter_map(|item| item.due))
 }
 
 pub fn drain_errors(scheduler: &SchedulerRef) -> Vec<String> {
@@ -1768,6 +1871,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
     lua.set_named_registry_value("Rove.AdoptWait", adopt_wait)?;
 
     let close_thread: Function = lua.globals().get::<Table>("coroutine")?.get("close")?;
+    lua.set_named_registry_value("Rove.CloseScheduledThread", close_thread.clone())?;
     let cancel = lua.create_function(move |lua, thread: Thread| {
         // Let the official VM validate and close the coroutine before changing
         // scheduler state. A suspended stack can otherwise be resumed manually
@@ -1786,21 +1890,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
                 error
             }
         })?;
-        super::web_lookup::cancel_waiter(lua, thread_key(&thread));
-        if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
-            let scheduler = scheduler.clone();
-            let key = thread_key(&thread);
-            let mut state = scheduler.borrow_mut();
-            state.remove_queued_thread(key);
-            if state.tasks.contains_key(&key) {
-                state.publish_outcome(key, TaskOutcome::Cancelled);
-                state.remove_task(key);
-                state.set_diagnostic_state(key, TaskStateKind::Cancelled);
-            }
-            state.maybe_shrink_buffers();
-        }
-        super::script_threads::cleanup_resumed(lua, &[thread_key(&thread)])?;
-        Ok(())
+        retire_closed(lua, &[thread_key(&thread)])
     })?;
     task.set("cancel", cancel)?;
     let desynchronize = lua.create_function(|lua, ()| {
@@ -2237,20 +2327,21 @@ pub(crate) fn step_phase(
     budget: Duration,
     fire: impl FnOnce() -> Result<()>,
 ) -> Result<StepReport> {
-    let (mut ready, mut late, mut sleeping, saved_next_wake) = {
+    {
         let mut state = scheduler.borrow_mut();
-        let next_wake = state.next_wake_at.take();
-        (
-            std::mem::take(&mut state.ready),
-            std::mem::take(&mut state.late),
-            std::mem::take(&mut state.sleeping),
-            next_wake,
-        )
-    };
+        let saved = SuspendedQueues {
+            ready: std::mem::take(&mut state.ready),
+            late: std::mem::take(&mut state.late),
+            sleeping: std::mem::take(&mut state.sleeping),
+            next_wake_at: state.next_wake_at.take(),
+        };
+        state.suspended.push(saved);
+        state.idle_deadline.reset();
+    }
     let fire_result = fire();
     let has_phase_work = {
         let state = scheduler.borrow();
-        !state.ready.is_empty() || state.next_wake_at.is_some()
+        !state.ready.is_empty() || !state.late.is_empty() || state.next_wake_at.is_some()
     };
     let result = fire_result.map(|()| {
         if has_phase_work {
@@ -2264,12 +2355,15 @@ pub(crate) fn step_phase(
     });
     // Restore on enqueue errors too; unrelated jobs must never disappear.
     let mut state = scheduler.borrow_mut();
+    let SuspendedQueues { mut ready, mut late, mut sleeping, next_wake_at: saved_next_wake } =
+        state.suspended.pop().expect("frame phase has suspended queues");
     ready.append(&mut state.ready);
     late.append(&mut state.late);
     sleeping.append(&mut state.sleeping);
     state.ready = ready;
     state.late = late;
     state.sleeping = sleeping;
+    state.idle_deadline.reset();
     state.next_wake_at = match (saved_next_wake, state.next_wake_at) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
@@ -2355,6 +2449,7 @@ fn step_with_limits_for(
                 }
             }
             state.next_wake_at = next_wake;
+            state.idle_deadline.reset();
             ready_sleepers.sort_unstable_by_key(|item| (item.due, item.sequence));
             for mut item in ready_sleepers {
                 if let Some(wake) = item.wake.take() {
@@ -2854,6 +2949,21 @@ mod queue_diagnostic_tests {
     use super::*;
 
     #[test]
+    fn phase_drains_late_only_wakeups_before_restoring_ordinary_tasks() -> Result<()> {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler)?;
+        lua.load("task.defer(function() ordinary = true end)").exec()?;
+        let thread = lua.create_thread(lua.load("woke = true").into_function()?)?;
+        step_phase(&lua, &scheduler, Duration::from_millis(50), || {
+            resume_late(&lua, thread, MultiValue::new())
+        })?;
+        lua.load("assert(woke and not ordinary)").exec()?;
+        step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+        lua.load("assert(ordinary)").exec()
+    }
+
+    #[test]
     fn failed_resume_keeps_the_error_value_and_lua_frames() {
         let lua = Lua::new();
         let body = lua
@@ -3244,6 +3354,81 @@ mod queue_diagnostic_tests {
         // Its order entry is left behind and skipped when it comes up.
         assert!(!scheduler.outcomes.contains_key(&key));
         assert!(!scheduler.outcome_order.contains(&key));
+    }
+
+    #[test]
+    fn retiring_an_owner_clears_bulk_timers_across_frame_queues() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load("task.delay(90, function() end)").exec().unwrap();
+        let owner = enqueue_owned(&lua, lua.load(r#"
+            for i = 1, 3000 do
+                task.delay(30, function() error("cancelled") end)
+            end
+            task.wait(60)
+        "#).into_function().unwrap(), MultiValue::new(), "script:retiring".into()).unwrap();
+        let budget = Duration::from_secs(2);
+        let result = step(&lua, &scheduler, Instant::now(), budget);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.sleeping, 3002);
+        let start = Instant::now();
+        step_phase(&lua, &scheduler, budget, || {
+            lua.load("task.delay(75, function() end)").exec()?;
+            destroy_script_owners(&lua, &["retiring".into()])?;
+            Ok(())
+        }).unwrap();
+        eprintln!("retire 3001 tasks: {:?}", start.elapsed());
+        assert!(!owner.is_resumable());
+        let state = scheduler.borrow();
+        assert_eq!(state.sleeping.len(), 2);
+        assert_eq!(state.tasks.len(), 2);
+        assert_eq!(state.next_wake_at, state.sleeping.iter().filter_map(|item| item.due).min());
+    }
+
+    #[test]
+    fn nested_frame_error_does_not_restore_cancelled_timers() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load("outer = task.delay(60, function() end)").exec().unwrap();
+        let result = step_phase(&lua, &scheduler, Duration::ZERO, || {
+            lua.load("inner = task.delay(30, function() end)").exec()?;
+            step_phase(&lua, &scheduler, Duration::ZERO, || {
+                lua.load("task.cancel(outer); task.cancel(inner)").exec()?;
+                Err(mlua::Error::RuntimeError("phase failed".into()))
+            })?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        let state = scheduler.borrow();
+        assert!(state.suspended.is_empty());
+        assert!(state.sleeping.is_empty());
+        assert_eq!(state.next_wake_at, None);
+    }
+
+    #[test]
+    fn frame_cancellation_drops_suspended_jobs_and_recomputes_idle_deadline() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load(r#"
+            pending = task.defer(function() error("cancelled defer") end)
+            early = task.delay(10, function() error("cancelled timer") end)
+            survivor = task.delay(30, function() fired = true end)
+        "#).exec().unwrap();
+        let survivor = scheduler.borrow().sleeping.last().unwrap().due.unwrap();
+        let budget = Duration::from_millis(50);
+        let report = step_phase(&lua, &scheduler, budget, || {
+            lua.load("task.defer(function() task.cancel(pending); task.cancel(early) end)").exec()
+        }).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(scheduler.borrow().sleeping.len(), 1);
+        assert!(scheduler.borrow().ready.is_empty());
+        assert_eq!(scheduler.borrow().next_wake_at, Some(survivor));
+        let report = step(&lua, &scheduler, survivor, budget);
+        assert!(report.errors.is_empty());
+        assert!(lua.globals().get::<bool>("fired").unwrap());
     }
 
     #[test]

@@ -15,6 +15,10 @@ use super::{
 mod tests;
 #[path = "gamepads.rs"]
 mod gamepads;
+#[path = "input_pinch.rs"]
+mod pinch;
+#[path = "input_gestures.rs"]
+mod gestures;
 #[path = "drag_detector.rs"]
 mod drag;
 #[cfg(test)]
@@ -35,23 +39,64 @@ const INPUT_CAPABILITY_KEYS: [&str; 7] = [
 
 #[derive(Clone)]
 struct Contact {
+    playback: bool,
+    driving: bool,
     id: String,
     input_type: String,
     key: String,
+    pressure: f64,
+    order: u64,
+    touch_slot: Option<usize>,
+}
+
+fn button_key(input_type:&str)->Option<&'static str>{
+    match input_type {
+        "MouseButton1"=>Some("MouseLeftButton"),
+        "MouseButton2"=>Some("MouseRightButton"),
+        "MouseButton3"=>Some("MouseMiddleButton"),
+        _=>None,
+    }
+}
+
+impl Contact {
+    fn action_key(&self)->&str {
+        button_key(&self.input_type).unwrap_or(&self.key)
+    }
+
+    fn cancel(&self, identity:&str)->Json {
+        let mut event=json!({"phase":"cancel","input_type":self.input_type});
+        if self.input_type=="Keyboard" || gamepads::slot(&self.input_type).is_some() {
+            event["key_code"]=json!(self.key);
+        } else if let Some((_,id))=identity.split_once(':') {
+            event["input_id"]=json!(id);
+        }
+        event
+    }
 }
 
 #[derive(Default)]
 struct InputState {
+    vehicle: Option<Box<VehicleInput>>,
+    controller_buttons: BTreeMap<String, BTreeMap<i32, Box<[u8]>>>,
     capabilities: BTreeMap<String, bool>,
     navigation_gamepads: u8,
     gamepads: BTreeMap<u8, gamepads::Pad>,
     contacts: BTreeMap<String, Contact>,
+    // A device can report its physical release after focus cancellation.
+    // Only tolerate releases for known cancelled identities, never stray ends.
+    cancelled_contacts: std::collections::VecDeque<String>,
     continuous: BTreeMap<String, String>,
     last_type: String,
     preferred: String,
     mouse: [f32; 2],
     frame_delta: [f32; 2],
+    pointer_clock: Option<Instant>,
+    pointer_dt: Option<f64>,
+    pinch: pinch::Tracker,
+    pan: Option<Box<pinch::Pan>>,
+    gesture: Option<Box<gestures::Gesture>>,
     next_id: u64,
+    next_press: u64,
     properties: BTreeMap<String, Json>,
     gui_pointer_target: Option<String>,
     context_actions: BTreeMap<String, ContextBinding>,
@@ -71,7 +116,6 @@ struct InputState {
     playback_cursor: usize,
     playback_additional_state: String,
     playback_last_error: String,
-    playback_owned: BTreeMap<String, Contact>,
     playback_owned_gui_pointer: Option<String>,
     /// Latest world pick under the virtual cursor, refreshed on move/click so
     /// PlayerMouse.Target/Hit and VirtualUser clicks stay coherent.
@@ -359,6 +403,211 @@ fn method_keydown(
     input_method(lua, ctx, id, args, "IsKeyDown")
 }
 
+pub(super) fn ensure_humanoid_controller(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<()> {
+    if !world::children(ctx, service).iter().any(|id| world::is_a(ctx, id, "HumanoidController")) {
+        world::create_initialized_instance(
+            lua, ctx, "HumanoidController", Some(service),
+            Some(("HumanoidController", Default::default())), None,
+        )?;
+    }
+    Ok(())
+}
+
+struct VehicleInput {
+    seat: String,
+    rider: String,
+    applied: [f64; 2],
+}
+
+pub(super) fn vehicle_leave(lua: &Lua, ctx: &WorldRef, seat: &str, rider: &str) -> mlua::Result<()> {
+    let Ok(data) = state(lua) else { return Ok(()) };
+    let old = data.borrow_mut().vehicle.take_if(|v| v.seat == seat && v.rider == rider);
+    if let Some(old) = old {
+        write_vehicle_axes(lua, ctx, seat, old.applied, [0.; 2])?;
+    }
+    Ok(())
+}
+
+pub(super) fn vehicle_enter(lua: &Lua, ctx: &WorldRef, seat: &str, rider: &str) -> mlua::Result<()> {
+    if ctx.borrow().nodes.server_owned(seat) != Some(false) { return Ok(()); }
+    let Ok(data) = state(lua) else { return Ok(()) };
+    let old = data.borrow_mut().vehicle.replace(Box::new(VehicleInput {
+        seat: seat.into(), rider: rider.into(), applied: [0.; 2],
+    }));
+    if let Some(old) = old {
+        write_vehicle_axes(lua, ctx, &old.seat, old.applied, [0.; 2])?;
+    }
+    update_vehicle(lua, ctx)
+}
+
+fn write_vehicle_axes(lua: &Lua, ctx: &WorldRef, seat: &str, old: [f64; 2], next: [f64; 2]) -> mlua::Result<()> {
+    if ctx.borrow().nodes.live_class_name(seat) != Some("VehicleSeat") { return Ok(()); }
+    for (i, key) in ["ThrottleFloat", "SteerFloat"].into_iter().enumerate() {
+        if old[i] == next[i] { continue; }
+        // Releasing a control must not erase a newer script override.
+        if next[i] == 0. && world::get_property(ctx, seat, key)?.as_f64() != Some(old[i]) {
+            continue;
+        }
+        world::set_property(lua, ctx, seat, key, json!(next[i]))?;
+    }
+    Ok(())
+}
+
+pub(super) fn update_vehicle(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let Ok(data) = state(lua) else { return Ok(()) };
+    let (seat, old, next) = {
+        let mut s = data.borrow_mut();
+        let Some(v) = s.vehicle.as_ref() else { return Ok(()) };
+        if !super::seats::is_local_humanoid(ctx, &v.rider)
+            || !ctx.borrow().nodes.is_live(&v.rider)
+            || !ctx.borrow().nodes.is_live(&v.seat)
+        {
+            let stale = s.vehicle.take().unwrap();
+            drop(s);
+            return write_vehicle_axes(lua, ctx, &stale.seat, stale.applied, [0.; 2]);
+        }
+        // Stick and pedals belong to the same controller. Preserve the
+        // other pads' held inputs so a slot handoff needs no new press.
+        let active = s.gamepads.first_key_value();
+        let mut throttle = KeyAxis::default();
+        let mut steering = KeyAxis::default();
+        let mut pedals = KeyAxis::default();
+        let mut arrows = KeyAxis::default();
+        for c in s.contacts.values().filter(|c| c.driving) {
+            if c.input_type == "Keyboard" {
+                match c.key.as_str() {
+                    "W" | "Up" => throttle.positive = true,
+                    "S" | "Down" => throttle.negative = true,
+                    "D" => steering.positive = true,
+                    "A" => steering.negative = true,
+                    "Right" => arrows.positive = true,
+                    "Left" => arrows.negative = true,
+                    _ => {}
+                }
+            } else if active.is_some_and(|(&slot, _)| gamepads::slot(&c.input_type) == Some(slot)) {
+                match c.key.as_str() {
+                    "ButtonR2" => pedals.positive = true,
+                    "ButtonL2" => pedals.negative = true,
+                    _ => {}
+                }
+            }
+        }
+        // VehicleController applies digital pedal and steering actions
+        // on top of the current movement vector, not as analog pressure.
+        let [y,x] = movement_stick(active.map(|(_, pad)| pad));
+        let next = [
+            (throttle.resolve(y) + pedals.resolve(0.)).clamp(-1.,1.),
+            (steering.resolve(x) + arrows.resolve(0.)).clamp(-1.,1.),
+        ];
+        if next == v.applied { return Ok(()); }
+        let v = s.vehicle.as_mut().unwrap();
+        (v.seat.clone(), std::mem::replace(&mut v.applied, next), next)
+    };
+    write_vehicle_axes(lua, ctx, &seat, old, next)
+}
+
+const JUMP: i32 = 32;
+const DISMOUNT: i32 = 8;
+
+fn controller_button(device: &str, key: &str) -> Option<i32> {
+    match (device, key) {
+        ("Keyboard", "Space") => Some(JUMP),
+        (pad, "ButtonA") if gamepads::slot(pad).is_some() => Some(JUMP),
+        ("Keyboard", "Backspace") => Some(DISMOUNT),
+        _ => None,
+    }
+}
+
+fn button_down(input: &InputState, button: i32) -> bool {
+    input.contacts.values().any(|c| controller_button(&c.input_type, &c.key) == Some(button))
+}
+
+pub(super) fn forget_controller(lua: &Lua, id: &str) {
+    if let Ok(input) = state(lua) {
+        input.borrow_mut().controller_buttons.remove(id);
+    }
+}
+
+fn controller_method(lua: &Lua, id: &str, args: MultiValue, method: &str) -> mlua::Result<MultiValue> {
+    let button = super::enums::cast_enum_arg(lua, "Button", args.front(), 1)?;
+    let input = state(lua)?;
+    match method {
+        "GetButton" | "getButton" => {
+            let s = input.borrow();
+            let held = s.controller_buttons.get(id).is_some_and(|b| b.contains_key(&button))
+                && button_down(&s, button);
+            return Ok(MultiValue::from_vec(vec![Value::Boolean(held)]));
+        }
+        "UnbindButton" => {
+            let mut s = input.borrow_mut();
+            if let Some(bindings) = s.controller_buttons.get_mut(id) {
+                bindings.remove(&button);
+                if bindings.is_empty() {
+                    s.controller_buttons.remove(id);
+                }
+            }
+        }
+        _ => {
+            let caption = super::arg_cast::check_string(lua, &args, 1, method)?;
+            if caption.as_bytes().len() > 1024 {
+                return Err(mlua::Error::RuntimeError("Caption too long".into()));
+            }
+            input.borrow_mut().controller_buttons.entry(id.to_owned()).or_default()
+                .insert(button, caption.as_bytes().to_vec().into_boxed_slice());
+        }
+    }
+    Ok(MultiValue::new())
+}
+
+#[derive(Default)]
+struct KeyAxis {
+    positive: bool,
+    negative: bool,
+}
+
+impl KeyAxis {
+    fn resolve(&self, analog: f64) -> f64 {
+        // Opposing keys explicitly request neutral. Only an idle keyboard
+        // hands the axis back to the current stick position.
+        match (self.positive, self.negative) {
+            (true, true) => 0.,
+            (true, false) => 1.,
+            (false, true) => -1.,
+            (false, false) => analog,
+        }
+    }
+}
+
+fn stick_active([x,y]: [f64;2]) -> bool {
+    x*x + y*y > 0.2*0.2
+}
+
+// Apply the radial deadzone only to movement, preserving raw queries.
+fn movement_stick(active: Option<&gamepads::Pad>) -> [f64; 2] {
+    active.and_then(|pad| {
+        let [x, y] = pad.sticks[0];
+        (pad.driving && stick_active([x,y])).then_some([y, x])
+    }).unwrap_or_default()
+}
+
+pub(super) fn skateboard_axes(lua: &Lua) -> [f64; 2] {
+    let Ok(input) = state(lua) else { return [0.; 2] };
+    let input = input.borrow();
+    let stick = movement_stick(input.gamepads.first_key_value().map(|(_, pad)| pad));
+    let mut throttle = KeyAxis::default();
+    let mut steering = KeyAxis::default();
+    for c in input.contacts.values().filter(|c| c.driving) {
+        match c.key.as_str() {
+            "W" => throttle.positive = true,
+            "S" => throttle.negative = true,
+            "D" => steering.positive = true,
+            "A" => steering.negative = true,
+            _ => {}
+        }
+    }
+    [throttle.resolve(stick[0]), steering.resolve(stick[1])].map(|v| v.clamp(-1.,1.))
+}
+
 fn modifier_down(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let modifier = super::enums::cast_enum_arg(lua, "ModifierKey", args.front(), 1)?;
     let keys: &[&str] = match modifier {
@@ -406,6 +655,56 @@ fn method_location(
 }
 fn method_delta(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     input_method(lua, ctx, id, args, "GetMouseDelta")
+}
+
+fn write_input_object(lua: &Lua, ctx: &WorldRef, id: &str, type_value: Json,
+    key_value: Json, state_name: &str, event: &Json) -> mlua::Result<()> {
+    let mut node = Node {
+        id: id.to_owned(),
+        class_name: "InputObject".into(),
+        name: "InputObject".into(),
+        parent: None,
+        destroyed: false,
+        parent_locked: false,
+        server_owned: false,
+        received_creation_complete: false,
+        attributes_known: true,
+        collection_tags_known: true,
+        projected: None,
+        data: crate::rust_host::world::NodeData {
+            properties: Default::default(),
+            local_overrides: Default::default(),
+            attributes: Default::default(),
+            revisions: Default::default(),
+            local_revision: 0,
+            collection_tags: Default::default(),
+        }
+        .pack(),
+    };
+    node.properties.insert("UserInputType".into(), type_value);
+    node.properties.insert("KeyCode".into(), key_value);
+    node.properties.insert(
+        "UserInputState".into(),
+        enum_json_lua(lua, "UserInputState", state_name)?,
+    );
+    node.properties.insert(
+        "Position".into(),
+        event
+            .get("position")
+            .cloned()
+            .map(|a| json!({"$vector3":a}))
+            .unwrap_or(json!({"$vector3":[0,0,0]})),
+    );
+    node.properties.insert(
+        "Delta".into(),
+        event
+            .get("delta")
+            .cloned()
+            .map(|a| json!({"$vector3":a}))
+            .unwrap_or(json!({"$vector3":[0,0,0]})),
+    );
+    ctx.borrow_mut().nodes.insert(id.to_owned(), node);
+    Ok(())
 }
 
 fn get_input(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
@@ -458,6 +757,12 @@ fn action_with_origin(
     action: &Json,
     synthetic: bool,
 ) -> mlua::Result<()> {
+    dispatch_batch(lua,ctx,action,synthetic,true,false)
+}
+
+// The focus event already represents these releases on a recording. Do not
+// record them again before the batch containing the original press.
+fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool,playback:bool)->mlua::Result<()> {
     if action
         .get("kind")
         .and_then(Json::as_str)
@@ -539,6 +844,16 @@ fn action_with_origin(
             .ok_or_else(|| mlua::Error::RuntimeError("input type is missing".into()))?;
         let key = e.get("key_code").and_then(Json::as_str).unwrap_or("None");
         let pad = gamepads::slot(input_type);
+        if matches!(phase, "connect" | "disconnect") {
+            if pad.is_none() || (e.as_object().is_none_or(|obj| obj.len() != 2)
+                && crate::input_bridge::standard_pad(e).is_none())
+                || (phase == "connect" && state(lua)?.borrow().capabilities.get("GamepadEnabled") != Some(&true))
+            {
+                return Err(mlua::Error::RuntimeError("invalid gamepad connection event".into()));
+            }
+            parsed.push((e.clone(), input_type.to_owned(), key.to_owned(), phase.to_owned(), None));
+            continue;
+        }
         if pad.is_none() && !matches!(
             input_type,
             "Keyboard"
@@ -633,7 +948,13 @@ fn action_with_origin(
             controller,
         ));
     }
-    for (event, input_type, key, state_name, controller) in parsed {
+    for (mut event, input_type, key, state_name, controller) in parsed {
+        if matches!(state_name.as_str(), "connect" | "disconnect") {
+            let standard=crate::input_bridge::standard_pad(&event)
+                .map(|(buttons,sticks,rumble)| (buttons,sticks,rumble && !playback && !synthetic));
+            gamepads::connection(lua, ctx, &sid, &input_type, state_name == "connect",standard)?;
+            continue;
+        }
         super::idle::record_activity(lua, &input_type, &state_name, synthetic);
         let key_name = if input_type == "Keyboard" || controller.is_some() {
             key.as_str()
@@ -646,9 +967,14 @@ fn action_with_origin(
         let (old_type, old_preferred);
         let mut connected = false;
         let mut stick_direction = None;
+        let mut touch_slot = None;
+        let button_before;
         {
             let state = state(lua)?;
             let mut s = state.borrow_mut();
+            button_before = controller_button(&input_type, &key)
+                .filter(|_| !s.controller_buttons.is_empty())
+                .map(|button| (button, button_down(&s, button)));
             old_type = s.last_type.clone();
             old_preferred = s.preferred.clone();
             let identity = if input_type == "Keyboard" {
@@ -661,6 +987,8 @@ fn action_with_origin(
                 input_type.to_owned()
             };
             let stick = controller.is_some_and(|(_, code)| matches!(code, 1016 | 1017));
+            let driving = s.window_focused && event["processed"] != true
+                && ctx.borrow().focused_textbox.is_none();
             let continuous = stick || matches!(input_type.as_str(), "MouseMovement" | "MouseWheel" | "Focus");
             if !continuous
                 && state_name == "Begin"
@@ -675,13 +1003,27 @@ fn action_with_origin(
                 return Err(mlua::Error::RuntimeError("input is already pressed".into()));
             }
             if !continuous && state_name != "Begin" && !s.contacts.contains_key(&identity) {
+                if matches!(state_name.as_str(),"End"|"Cancel") {
+                    if let Some(i)=s.cancelled_contacts.iter().position(|k|k==&identity) {
+                        s.cancelled_contacts.remove(i);
+                        continue;
+                    }
+                }
                 return Err(mlua::Error::RuntimeError(
                     "input must begin before change or end".into(),
                 ));
             }
+            if input_type=="Touch" {
+                touch_slot=s.contacts.get(&identity).and_then(|c|c.touch_slot).or_else(|| {
+                    (0..MAX_HELD).find(|i| !s.contacts.values().any(|c|c.touch_slot==Some(*i)))
+                });
+            }
+            let mut pad_position = [0.;3];
             let existing = if let Some((slot, code)) = controller {
                 connected = !s.gamepads.contains_key(&slot);
-                s.gamepads.get(&slot).and_then(|p| p.inputs.get(&code)).cloned()
+                let previous = s.gamepads.get(&slot).and_then(|p| p.inputs.get(&code));
+                pad_position = gamepads::sample(&mut event,previous,&state_name,stick);
+                previous.map(|sample| sample.id.clone())
             } else if continuous {
                 s.continuous.get(&input_type).cloned()
             } else {
@@ -693,71 +1035,67 @@ fn action_with_origin(
                 s.next_id = s.next_id.saturating_add(1);
                 format!("__input_{}", s.next_id)
             };
-            let type_value = input_tag.clone();
-            let key_value = key_tag.clone();
-            let mut node = Node {
-                id: id.clone(),
-                class_name: "InputObject".into(),
-                name: "InputObject".into(),
-                parent: None,
-                destroyed: false,
-                parent_locked: false,
-                server_owned: false,
-                received_creation_complete: false,
-                attributes_known: true,
-                collection_tags_known: true,
-                projected: None,
-                data: crate::rust_host::world::NodeData {
-                    properties: Default::default(),
-                    local_overrides: Default::default(),
-                    attributes: Default::default(),
-                    revisions: Default::default(),
-                    local_revision: 0,
-                    collection_tags: Default::default(),
-                }
-                .pack(),
-            };
-            node.properties.insert("UserInputType".into(), type_value);
-            node.properties.insert("KeyCode".into(), key_value);
-            node.properties.insert(
-                "UserInputState".into(),
-                enum_json_lua(lua, "UserInputState", &state_name)?,
-            );
-            node.properties.insert(
-                "Position".into(),
-                event
-                    .get("position")
-                    .cloned()
-                    .map(|a| json!({"$vector3":a}))
-                    .unwrap_or(json!({"$vector3":[0,0,0]})),
-            );
-            node.properties.insert(
-                "Delta".into(),
-                event
-                    .get("delta")
-                    .cloned()
-                    .map(|a| json!({"$vector3":a}))
-                    .unwrap_or(json!({"$vector3":[0,0,0]})),
-            );
-            ctx.borrow_mut().nodes.insert(id.clone(), node);
+            write_input_object(lua,ctx,&id,input_tag.clone(),key_tag.clone(),&state_name,&event)?;
             if let Some((slot, code)) = controller {
                 let pad = s.gamepads.entry(slot).or_default();
-                pad.inputs.entry(code).or_insert_with(|| id.clone());
+                // A held stick produces Change events even while chat owns
+                // input. Only a new excursion from neutral may resume driving.
+                let can_steer = pad.driving || !stick_active(pad.sticks[0]);
+                pad.observed |= 1 << (code-1000);
+                pad.inputs.entry(code).and_modify(|s| s.position=pad_position)
+                    .or_insert_with(|| gamepads::Sample { id:id.clone(), position:pad_position });
+                if stick {
+                    pad.playback_sticks[(code-1016) as usize] = playback
+                        && !matches!(state_name.as_str(),"End"|"Cancel");
+                    pad.sticks[(code-1016) as usize] = if matches!(state_name.as_str(),"End"|"Cancel") {
+                        [0.;2]
+                    } else {
+                        [0,1].map(|i| event["position"][i].as_f64().unwrap_or(0.))
+                    };
+                }
                 if code == 1016 {
                     stick_direction = pad.direction(&event, &state_name);
+                    pad.driving = driving && can_steer && !matches!(state_name.as_str(), "End" | "Cancel");
                 }
             }
             if continuous && !stick {
                 s.continuous.insert(input_type.clone(), id.clone());
                 if input_type == "Focus" {
                     s.window_focused = state_name == "Begin";
+                    if !s.window_focused {
+                        for (&slot,pad) in &mut s.gamepads { gamepads::stop(ctx,slot,pad,0); }
+                    }
                 }
             } else if stick || state_name == "End" || state_name == "Cancel" {
                 s.contacts.remove(&identity);
+                if !stick && state_name=="Cancel" {
+                    if s.cancelled_contacts.len()>=MAX_HELD {s.cancelled_contacts.pop_front();}
+                    s.cancelled_contacts.push_back(identity);
+                }
             } else {
+                if state_name=="Begin" {
+                    if let Some(i)=s.cancelled_contacts.iter().position(|k|k==&identity) {
+                        s.cancelled_contacts.remove(i);
+                    }
+                }
+                let (order,previous,owned,can_drive) = if let Some(contact) = s.contacts.get(&identity) {
+                    (contact.order,contact.pressure,contact.playback && playback,contact.driving)
+                } else {
+                    s.next_press = s.next_press.saturating_add(1);
+                    (s.next_press,1.,playback,true)
+                };
+                let pressure = if controller.is_some() && matches!(key.as_str(),"ButtonL2"|"ButtonR2") {
+                    event["position"][2].as_f64().unwrap_or(previous).clamp(0.,1.)
+                } else { 1. };
                 s.contacts.insert(
                     identity,
                     Contact {
+                        playback: owned,
+                        driving: driving && can_drive && (input_type == "Keyboard" ||
+                            (controller.is_some() && matches!(key.as_str(), "ButtonL2" | "ButtonR2"))),
+                        touch_slot,
+                        order,
+                        pressure,
                         id: id.clone(),
                         input_type: input_type.clone(),
                         key: key.clone(),
@@ -842,10 +1180,41 @@ fn action_with_origin(
             _ => "InputEnded",
         };
         super::signals::fire(lua, ctx, &sid, signal, args)?;
+        if connected || input_type == "Keyboard" || (controller.is_some()
+            && matches!(key.as_str(), "Thumbstick1" | "ButtonL2" | "ButtonR2")) {
+            update_vehicle(lua, ctx)?;
+        }
+        if let Some((button, before)) = button_before {
+            // Merge physical sources: a second press or partial release
+            // must not toggle a logical button. Include focus cancellation.
+            let input = state(lua)?;
+            let targets = {
+                let s = input.borrow();
+                if before == button_down(&s, button) {
+                    Vec::new()
+                } else {
+                    s.controller_buttons.iter().filter(|(_, b)| b.contains_key(&button))
+                        .map(|(id, _)| id.clone()).collect::<Vec<_>>()
+                }
+            };
+            for target in targets {
+                if ctx.borrow().nodes.is_live(&target) {
+                    let item = super::enums::enum_item(lua, "Button", if button == JUMP { "Jump" } else { "Dismount" })?;
+                    super::signals::fire(lua, ctx, &target, "ButtonChanged",
+                        MultiValue::from_vec(vec![Value::UserData(item)]))?;
+                }
+            }
+        }
+        if input_type == "Keyboard" && key == "Escape" && state_name == "Begin"
+            && ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) != 0
+        {
+            super::seats::release_board(lua, ctx)?;
+        }
         if input_type == "Focus" && state_name == "Begin" {
             super::signals::fire(lua, ctx, &sid, "WindowFocused", MultiValue::new())?;
         }
         if input_type == "Focus" && matches!(state_name.as_str(), "End" | "Cancel") {
+            cancel_devices(lua,ctx,|_|true,None,false)?;
             super::signals::fire(lua, ctx, &sid, "WindowFocusReleased", MultiValue::new())?;
         }
         if input_type == "Touch" {
@@ -892,22 +1261,24 @@ fn action_with_origin(
         } else if input_type == "Keyboard" && ready && matches!(key.as_str(), "BackSlash" | "Up" | "Down" | "Left" | "Right") {
             gui::navigate_gamepad(lua, ctx, u8::MAX, &key, &state_name, &id)?;
         }
-        if input_type == "Keyboard" || (controller.is_some() && state_name != "Change") {
+        if input_type == "Keyboard" || controller.is_some() || button_key(&input_type).is_some() {
             // Drive the new InputAction API (Pressed/Released/StateChanged).
-            let held_keys: std::collections::HashSet<String> = state(lua)?
-                .borrow()
-                .contacts
-                .values()
-                .filter(|c| c.input_type == input_type)
-                .map(|c| c.key.clone())
-                .collect();
-            for (action, value) in super::input_actions::dispatch_key(
-                ctx,
-                &key,
-                state_name == "Begin",
-                false,
-                &|k| held_keys.contains(k),
-            ) {
+            let changes = {
+                let state=state(lua)?;
+                let state=state.borrow();
+                let analog=|k:&str| {
+                    let i=usize::from(k=="Thumbstick2");
+                    let norm=|v:&[f64;2]| v[0]*v[0]+v[1]*v[1];
+                    state.gamepads.values().map(|pad|pad.sticks[i])
+                        .max_by(|a,b|norm(a).total_cmp(&norm(b))).unwrap_or_default()
+                };
+                let contact = |k:&str| state.contacts.values()
+                    .filter(|c| c.action_key()==k)
+                    .max_by(|a,b|a.pressure.total_cmp(&b.pressure).then(a.order.cmp(&b.order)))
+                    .map(|c|(c.pressure,c.order));
+                super::input_actions::dispatch(ctx,button_key(&input_type).unwrap_or(&key),false,&contact,&analog)
+            };
+            for (action, value) in changes {
                 if let Some(pressed) = value.as_bool() {
                     super::signals::fire(
                         lua,
@@ -927,6 +1298,27 @@ fn action_with_origin(
                 )?;
             }
         }
+        if matches!(input_type.as_str(),"MouseMovement"|"MouseWheel"|"Touch") {
+            let state=state(lua)?;
+            let dt=state.borrow().pointer_dt.unwrap_or(1./60.);
+            if let Some(slot)=touch_slot {
+                gestures::update(lua,ctx,&sid,&state,slot,&event)?;
+                if super::signals::has_listeners(lua,ctx,&sid,"TouchPan")? {
+                    let pan=state.borrow_mut().pan.get_or_insert_with(Default::default)
+                        .update(slot,&event,dt);
+                    if let Some(sample)=pan {sample.emit(lua,ctx,&sid)?;}
+                } else {
+                    state.borrow_mut().pan=None;
+                }
+            }
+            let gesture=touch_slot.and_then(|slot|
+                state.borrow_mut().pinch.update(slot,&event,dt));
+            if let Some(sample)=&gesture {
+                sample.emit(lua,ctx,&sid)?;
+            }
+            super::input_actions::pointer::dispatch(lua,ctx,&event,touch_slot,dt,gesture.map(|g|g.velocity),|key|
+                state.borrow().contacts.values().any(|c|c.action_key()==key))?;
+        }
         dispatch_context_actions(
             lua,
             ctx,
@@ -941,13 +1333,73 @@ fn action_with_origin(
                 .unwrap_or(false),
         )?;
     }
-    record_input_events(lua, events)?;
+    if record {record_input_events(lua, events)?;}
+    Ok(())
+}
+
+fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,only_pad:Option<u8>,record:bool)->mlua::Result<()> {
+    let data=state(lua)?;
+    let mut pending=Vec::new();
+    let gui_target;
+    {
+        let mut s=data.borrow_mut();
+        for (identity,c) in &s.contacts {
+            if only_pad.is_some_and(|slot| gamepads::slot(&c.input_type) != Some(slot)) {
+                continue;
+            }
+            let device=match c.input_type.as_str() {
+                "Touch"=>"TouchEnabled",
+                "Keyboard"=>"KeyboardEnabled",
+                name if button_key(name).is_some()=>"MouseEnabled",
+                _=>"GamepadEnabled",
+            };
+            if disabled(device) { pending.push(c.cancel(identity)); }
+        }
+        if disabled("GamepadEnabled") {
+            for (slot,pad) in &s.gamepads {
+                if only_pad.is_some_and(|target| *slot != target) { continue; }
+                for (i,xy) in pad.sticks.iter().enumerate() {
+                    if *xy!=[0.;2] {
+                        pending.push(json!({"input_type":format!("Gamepad{}",slot+1),
+                            "key_code":format!("Thumbstick{}",i+1),"phase":"cancel","position":[0,0,0]}));
+                    }
+                }
+            }
+        }
+        gui_target=if disabled("MouseEnabled") {
+            s.frame_delta=[0.;2];
+            s.gui_pointer_target.clone()
+        } else {None};
+    }
+    if let Some(target)=gui_target {
+        pointer_action(lua,ctx,&json!({"kind":"pointer_cancel","id":target}))?;
+    }
+    while !pending.is_empty() {
+        let rest=pending.split_off(pending.len().min(MAX_BATCH));
+        dispatch_batch(lua,ctx,&Json::Array(pending),true,record,false)?;
+        pending=rest;
+    }
     Ok(())
 }
 
 /// Read the currently focused local TextBox from the per-session world.
 pub fn focused_textbox(ctx: &WorldRef) -> Option<String> {
     ctx.borrow().focused_textbox.clone()
+}
+
+// A key held while chat opens must not keep driving or restart the
+// vehicle as soon as the text field closes.
+pub(super) fn suspend_driving(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    if let Ok(data) = state(lua) {
+        let mut s = data.borrow_mut();
+        for c in s.contacts.values_mut() {
+            c.driving = false;
+        }
+        for pad in s.gamepads.values_mut() {
+            pad.driving = false;
+        }
+    }
+    update_vehicle(lua, ctx)
 }
 
 fn text_action(lua: &Lua, ctx: &WorldRef, action: &Json) -> mlua::Result<()> {
@@ -1005,6 +1457,7 @@ fn text_action(lua: &Lua, ctx: &WorldRef, action: &Json) -> mlua::Result<()> {
             w.focused_cursor = text.len().saturating_add(1).min(i32::MAX as usize) as i32;
             w.focused_anchor = -1;
         }
+        suspend_driving(lua, ctx)?;
         super::signals::fire(lua, ctx, id, "Focused", MultiValue::new())?;
         fire_service_text_event(lua, ctx, "TextBoxFocused", id)?;
         return Ok(());
@@ -1851,7 +2304,7 @@ fn record_input_events(lua: &Lua, events: &[Json]) -> mlua::Result<()> {
     }
     for event in events {
         let entry =
-            json!({"time":started.elapsed().as_secs_f64(),"method":"__host","args":[event]});
+            json!({"time":started.elapsed().as_secs_f64(),"method":"__host","args":[[event]]});
         let size = entry.to_string().len();
         if size > 2 * 1024 * 1024usize - state.recording_bytes {
             state.recording_last_error = "virtual input recording byte limit exceeded".into();
@@ -1971,6 +2424,14 @@ fn validate_tape(
             .and_then(Json::as_array)
             .ok_or_else(|| mlua::Error::RuntimeError("recording event args are invalid".into()))?;
         if method == "__host" {
+            // Older recordings wrote a single event instead of a batch.
+            if args.len() == 1 && args[0].is_object() {
+                validate_recorded_input(lua, &args[0])?;
+                let mut normalized = event.clone();
+                normalized["args"][0] = json!([args[0]]);
+                validated.push(normalized);
+                continue;
+            }
             if args.len() != 1
                 || !args[0].is_array()
                 || args[0].as_array().unwrap().len() > MAX_BATCH
@@ -1981,7 +2442,7 @@ fn validate_tape(
             }
             // Validate each action without dispatching it.
             for input in args[0].as_array().unwrap() {
-                validate_recorded_input(input)?;
+                validate_recorded_input(lua, input)?;
             }
         } else if method == "__gui" {
             if args.len() != 1 || !args[0].is_object() {
@@ -2125,9 +2586,24 @@ fn validate_vim_tape_args(method: &str, args: &[Json]) -> mlua::Result<()> {
     Ok(())
 }
 
-fn validate_recorded_input(event: &Json) -> mlua::Result<()> {
+fn validate_recorded_input(lua: &Lua, event: &Json) -> mlua::Result<()> {
     let phase = event.get("phase").and_then(Json::as_str);
     let input_type = event.get("input_type").and_then(Json::as_str);
+    if input_type.and_then(gamepads::slot).is_some() {
+        if (matches!(phase, Some("connect" | "disconnect"))
+            && event.as_object().is_some_and(|o| o.len() == 2))
+            || crate::input_bridge::standard_pad(event).is_some()
+        {
+            return Ok(());
+        }
+        if matches!(phase, Some("begin" | "change" | "end" | "cancel")) {
+            gamepads::code(lua, event["key_code"].as_str().unwrap_or_default())?;
+            for key in ["position", "delta"] {
+                if let Some(v) = event.get(key) { check_vector(v, 3, key)?; }
+            }
+            return Ok(());
+        }
+    }
     let valid = matches!(phase, Some("begin" | "change" | "end" | "cancel"))
         && matches!(
             input_type,
@@ -2165,7 +2641,6 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
     state.playback_additional_state = additional;
     state.mouse = initial_mouse;
     state.playback_last_error.clear();
-    state.playback_owned.clear();
     state.playback_owned_gui_pointer = None;
     state.playback_started_at = Some(Instant::now());
     Ok(())
@@ -2175,6 +2650,19 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
 /// due events are dispatched in one tick so a malformed/large recording cannot
 /// monopolize a frame.
 pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant, _vm_started: Instant) -> mlua::Result<()> {
+    gestures::tick(lua,ctx,now)?;
+    {
+        let state=state(lua)?;
+        let mut s=state.borrow_mut();
+        if let Some(previous)=s.pointer_clock.replace(now) {
+            let dt=now.saturating_duration_since(previous).as_secs_f64();
+            if dt>0. {s.pointer_dt=Some(dt);}
+        }
+    }
+    super::input_actions::pointer::reset(lua,ctx)?;
+    super::input_actions::motion::step(lua, ctx, |key| {
+        state(lua).is_ok_and(|s| s.borrow().contacts.values().any(|c| c.action_key() == key))
+    })?;
     let (due, finish) = {
         let state = state(lua)?;
         if state.borrow().drag.is_some() {
@@ -2252,17 +2740,16 @@ fn dispatch_tape_event(lua: &Lua, ctx: &WorldRef, event: &Json) -> mlua::Result<
         .get("VirtualInputManager")
         .cloned()
         .unwrap_or_default();
-    let before = state(lua)?.borrow().contacts.clone();
     let gui_before = state(lua)?.borrow().gui_pointer_target.clone();
     match method {
-        "__host" => action_with_origin(lua, ctx, &json!({"events":args[0]}), true)?,
+        "__host" => dispatch_batch(lua, ctx, &args[0], true, false, true)?,
         "__gui" => action_with_origin(lua, ctx, &args[0], true)?,
         method if VIM_METHODS.contains(&method) => {
             let lua_args = args
                 .iter()
                 .map(|v| decode_tape_value(lua, ctx, v))
                 .collect::<mlua::Result<Vec<_>>>()?;
-            let _ = virtual_method(lua, ctx, &manager, MultiValue::from_vec(lua_args), method)?;
+            let _ = virtual_input(lua, ctx, &manager, MultiValue::from_vec(lua_args), method, true)?;
         }
         _ => {
             return Err(mlua::Error::RuntimeError(
@@ -2270,20 +2757,9 @@ fn dispatch_tape_event(lua: &Lua, ctx: &WorldRef, event: &Json) -> mlua::Result<
             ))
         }
     }
-    let current = state(lua)?.borrow().contacts.clone();
     let gui_current = state(lua)?.borrow().gui_pointer_target.clone();
     let state = state(lua)?;
     let mut state = state.borrow_mut();
-    for (key, contact) in current {
-        if !before.contains_key(&key) {
-            state.playback_owned.insert(key, contact);
-        }
-    }
-    for key in before.keys() {
-        if !state.contacts.contains_key(key) {
-            state.playback_owned.remove(key);
-        }
-    }
     if gui_before.is_none() {
         state.playback_owned_gui_pointer = gui_current;
     } else if gui_current.is_none() {
@@ -2299,28 +2775,29 @@ fn stop_playback(lua: &Lua, ctx: &WorldRef, id: &str, completed: bool) -> mlua::
         if state.playback_started_at.take().is_none() {
             return Ok(());
         }
-        (
-            std::mem::take(&mut state.playback_owned),
-            state.playback_owned_gui_pointer.take(),
-        )
+        // Track ownership on the input itself, not the reusable InputObject
+        // ID. This also covers a tape failing halfway through a host batch.
+        let mut owned = Vec::new();
+        for (identity, contact) in &state.contacts {
+            if contact.playback { owned.push(contact.cancel(identity)); }
+        }
+        for (slot, pad) in &state.gamepads {
+            for (i, &active) in pad.playback_sticks.iter().enumerate() {
+                if active {
+                    owned.push(json!({"phase":"cancel","input_type":format!("Gamepad{}",slot+1),
+                        "key_code":format!("Thumbstick{}",i+1),"position":[0,0,0]}));
+                }
+            }
+        }
+        (owned, state.playback_owned_gui_pointer.take())
     };
     if let Some(gui_id) = owned_gui {
         if state(lua)?.borrow().gui_pointer_target.as_deref() == Some(gui_id.as_str()) {
             let _ = action(lua, ctx, &json!({"kind":"pointer_up","id":gui_id}));
         }
     }
-    for (identity, contact) in owned {
-        if !state(lua)?.borrow().contacts.contains_key(&identity) {
-            continue;
-        }
-        let mut event = json!({"phase":"cancel","input_type":contact.input_type});
-        if contact.input_type == "Keyboard" {
-            event["key_code"] = json!(contact.key);
-        }
-        if contact.input_type == "Touch" {
-            event["input_id"] = json!(identity.strip_prefix("Touch:").unwrap_or(&identity));
-        }
-        let _ = action(lua, ctx, &json!({"events":[event]}));
+    for event in owned {
+        let _ = dispatch_batch(lua, ctx, &Json::Array(vec![event]), true, false, false);
     }
     if completed {
         let additional = state(lua)?.borrow().playback_additional_state.clone();
@@ -3098,6 +3575,12 @@ fn virtual_method(
     args: MultiValue,
     operation: &str,
 ) -> mlua::Result<MultiValue> {
+    virtual_input(lua, ctx, id, args, operation, false)
+}
+
+fn virtual_input(
+    lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, operation: &str, playback: bool,
+) -> mlua::Result<MultiValue> {
     if !world::is_a(ctx, id, "VirtualInputManager") {
         return Err(mlua::Error::RuntimeError(
             "live VirtualInputManager receiver required".into(),
@@ -3354,7 +3837,7 @@ fn virtual_method(
         }
     }
     let payload = json!({"events":[Json::Object(event)]});
-    let result = action_with_origin(lua, ctx, &payload, true);
+    let result = dispatch_batch(lua, ctx, &payload, true, !playback, playback);
     {
         let s = state(lua)?;
         let mut s = s.borrow_mut();
@@ -3765,7 +4248,29 @@ fn mouse_property(lua: &Lua, c: &WorldRef, i: &str, k: &str) -> mlua::Result<Opt
     player_mouse_getter(lua, c, i, k)
 }
 
+pub(super) fn gamepad_slots(value: &Json) -> mlua::Result<u8> {
+    gamepads::slots(value)
+}
+
+pub(super) fn refresh_gamepads(lua: &Lua,ctx: &WorldRef,slots: u8) -> mlua::Result<()> {
+    gamepads::reconcile(lua,ctx,slots)
+}
+
+pub(super) fn refresh_haptics(lua: &Lua,ctx: &WorldRef) {
+    gamepads::refresh(lua,ctx);
+}
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    for method in ["GetMotor","SetMotor","IsMotorSupported","IsVibrationSupported"] {
+        world::register_method_closure(ctx,"HapticService",method,move |lua,ctx,_,args| {
+            gamepads::haptic(lua,ctx,&args,method)
+        });
+    }
+    for method in ["BindButton", "bindButton", "GetButton", "getButton", "UnbindButton"] {
+        world::register_method_closure(ctx, "Controller", method, move |lua, _, id, args| {
+            controller_method(lua, id, args, method)
+        });
+    }
     for (key,kind) in [("GetDeviceAcceleration","Accelerometer"),("GetDeviceGravity","Accelerometer"),("GetDeviceRotation","Gyro")] {
         world::register_method_closure(ctx,"UserInputService",key,move |lua,ctx,_,_| sensor(lua,ctx,key,kind));
     }
@@ -3800,6 +4305,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             }
         }
     }
+    if initial.capabilities.get("GamepadEnabled") == Some(&true) {
+        let slots = gamepads::slots(&ctx.borrow().snapshot["client_api"]["connectedGamepads"])?;
+        for i in 0..8 {
+            if slots & (1 << i) != 0 { initial.gamepads.insert(i,gamepads::Pad::default()); }
+        }
+    }
     if initial.capabilities.get("TouchEnabled") == Some(&true)
         && initial.capabilities.get("KeyboardEnabled") != Some(&true)
         && initial.capabilities.get("MouseEnabled") != Some(&true)
@@ -3808,6 +4319,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     }
     super::styling::query::preferred(ctx, &initial.preferred);
     lua.set_app_data(InputStateRef(Rc::new(RefCell::new(initial))));
+    let service = ctx.borrow().services.get("ControllerService").cloned();
+    if let Some(id) = service.filter(|id| ctx.borrow().nodes.live_class_name(id) == Some("ControllerService")) {
+        ensure_humanoid_controller(lua, ctx, &id)?;
+    }
     let dispatcher: Function = lua
         .load(
             r#"return function(bindings, inputState, inputObject)
@@ -4327,7 +4842,8 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     let disconnect = object.get("GamepadEnabled") == Some(&Json::Bool(false))
         && !current.gamepads.is_empty();
     drop(current);
-    if changed.is_empty() && !disconnect {
+    let disabled=|device:&str|object.get(device)==Some(&Json::Bool(false));
+    if changed.is_empty() && !disconnect && !["TouchEnabled","KeyboardEnabled","MouseEnabled"].into_iter().any(disabled) {
         return Ok(());
     }
     let Some(ctx) = lua.app_data_ref::<std::rc::Weak<RefCell<world::World>>>()
@@ -4337,8 +4853,13 @@ pub fn update_capabilities(lua: &Lua, patch: &Json) -> mlua::Result<()> {
     let Some(service) = ctx.borrow().services.get("UserInputService").cloned() else {
         return Ok(());
     };
+    cancel_devices(lua,&ctx,disabled,None,true)?;
     if disconnect {
         gamepads::disconnect_all(lua, &ctx, &service)?;
+    } else if changed.contains(&"GamepadEnabled") && !disabled("GamepadEnabled") {
+        let slots = ctx.borrow().snapshot["client_api"].get("connectedGamepads")
+            .map(gamepads::slots).transpose()?;
+        if let Some(mask) = slots { gamepads::reconcile(lua,&ctx,mask)?; }
     }
     for key in changed {
         world::emit_property_changed_direct(lua, &ctx, &service, key)?;

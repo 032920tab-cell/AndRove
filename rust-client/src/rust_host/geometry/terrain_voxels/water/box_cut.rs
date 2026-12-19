@@ -171,22 +171,78 @@ pub(super) struct Cut {
     volume: f64,
     moment: V,
     slope: f64,
+    omega: Option<V>,
+    load: V,
+}
+
+// Vertical integrals about the body center for a constant-section column.
+// Gaps affect the second moment and which faces touch water, not just depth.
+#[derive(Default)]
+pub(super) struct Column {
+    pub(super) depth: f64,
+    pub(super) first: f64,
+    pub(super) second: f64,
+    pub(super) slope: f64,
+}
+
+impl Column {
+    pub(super) fn include(&mut self, low: f64, high: f64, center: f64, bottom: f64, top: f64, spin: bool) {
+        let depth = high - low;
+        let mid = (low - center) + depth * 0.5;
+        self.depth += depth;
+        self.first += depth * mid;
+        if spin {
+            self.second += depth * (mid * mid + depth * depth / 12.);
+        }
+        if low == bottom { self.slope += 1.; }
+        if high == top { self.slope -= 1.; }
+    }
 }
 
 impl Cut {
+    pub(super) fn add_column(&mut self, column: Column, [dx, _, dz]: V, [x, z]: [f64; 2]) {
+        if column.depth <= 0. { return; }
+        let area = dx * dz;
+        let volume = area * column.depth;
+        self.volume += volume;
+        self.slope += area * column.slope;
+        self.moment = add3(self.moment, [x * volume, area * column.first, z * volume]);
+        if let Some(w) = self.omega {
+            let y = column.first / column.depth;
+            let vx = dx * dx / 12.;
+            let vy = (column.second / column.depth - y * y).max(0.);
+            let vz = dz * dz / 12.;
+            let intrinsic = [(vy+vz)*w[0], (vx+vz)*w[1], (vx+vy)*w[2]];
+            let mid = [x, y, z];
+            let shift = cross(mid, cross(w, mid));
+            self.load = add3(self.load, scale3(add3(intrinsic, shift), volume));
+        }
+    }
+
+    pub(super) fn with_spin(omega: Option<V>) -> Self {
+        Self { omega, ..Self::default() }
+    }
+
     // Intersect world-aligned boxes directly. Accumulate relative to the
     // body center just like the general polyhedron integrator.
-    pub(super) fn add_aligned(&mut self, center: V, ext: V, a: V, b: V) {
+    pub(super) fn add_aligned(&mut self, center: V, ext: V, a: V, b: V, sign: f64) {
         let low: V = std::array::from_fn(|i| (a[i] - center[i]).max(-ext[i]));
         let high: V = std::array::from_fn(|i| (b[i] - center[i]).min(ext[i]));
         let [dx, dy, dz] = sub3(high, low);
         if dx <= 0. || dy <= 0. || dz <= 0. {
             return;
         }
-        let area = dx * dz;
+        let area = sign * dx * dz;
         let volume = area * dy;
         self.volume += volume;
         self.moment = add3(self.moment, scale3(add3(low, high), volume * 0.5));
+        if let Some(w) = self.omega {
+            let mid = scale3(add3(low, high), 0.5);
+            let [x,y,z] = [dx,dy,dz].map(|d| d*d / 12.);
+            let intrinsic = [(y+z)*w[0], (x+z)*w[1], (x+y)*w[2]];
+            let shift = cross(mid, cross(w, mid));
+            self.load = add3(self.load, scale3(add3(intrinsic, shift), volume));
+        }
         if low[1] == -ext[1] {
             self.slope += area;
         }
@@ -287,16 +343,18 @@ impl Cut {
         for pair in poly[1..n].windows(2) {
             let a = sub3(pair[0], poly[0]);
             let b = sub3(pair[1], poly[0]);
-            let cross = [
-                a[1] * b[2] - a[2] * b[1],
-                a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0],
-            ];
-            let area = sign * dot3(cross, normal).abs() * 0.5;
+            let area = sign * dot3(cross(a, b), normal).abs() * 0.5;
             let dv = area * h / 3.;
             self.volume += dv;
             let sum = add3(poly[0], add3(pair[0], pair[1]));
             self.moment = add3(self.moment, scale3(sum, dv * 0.25));
+            if let Some(w) = self.omega {
+                // Signed tetrahedron with fourth vertex at the part origin.
+                let angular = |r| cross(r, cross(w, r));
+                let load = add3(add3(angular(poly[0]), angular(sum)),
+                                add3(angular(pair[0]), angular(pair[1])));
+                self.load = add3(self.load, scale3(load, dv / 20.));
+            }
             if water {
                 self.slope += area * normal[1];
             }
@@ -317,9 +375,16 @@ impl Cut {
         if self.volume <= total * 1e-12 {
             return Immersion::default();
         }
+        let offset = scale3(self.moment, self.volume.recip());
+        let spin_load = self.omega.and_then(|w| {
+            let load = sub3(scale3(self.load, self.volume.recip()), cross(offset, cross(w, offset)));
+            (dot3(w, load) >= 0. && load.iter().all(|v| v.is_finite())).then_some(load)
+        });
         Immersion {
+            spin_load,
+            clip_plane: None,
             fraction: (self.volume / total).min(1.),
-            center: add3(center, scale3(self.moment, self.volume.recip())),
+            center: add3(center, offset),
             gradient: self.slope.max(0.) / total,
             touches: true,
             submerged: false,
@@ -341,14 +406,14 @@ pub(super) fn projected_area(poly: &[V]) -> f64 {
         .sum()
 }
 
-fn cross(a: V, b: V) -> V {
+pub(super) fn cross(a: V, b: V) -> V {
     std::array::from_fn(|i| {
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         a[j] * b[k] - a[k] * b[j]
     })
 }
 
-use crate::rust_host::geometry::fluid_surface::Surface;
+use crate::rust_host::geometry::fluid_surface::{Surface,received_skin,rotated};
 
 pub(super) struct MeshProbe {
     center: V,
@@ -364,15 +429,16 @@ impl MeshProbe {
         half: V,
         cost: u64,
     ) -> Option<Self> {
-        let surface = Surface::new(w, id, rotation, half)?;
-        if cost.max(1).saturating_mul(surface.triangles.len() as u64) > 16384 {
-            return None;
-        }
-        let triangles = surface
-            .triangles
-            .iter()
-            .map(|tri| surface.triangle(tri))
-            .collect::<Option<_>>()?;
+        let fits=|count:usize| cost.max(1).saturating_mul(count as u64)<=16384;
+        let triangles = if let Some(surface)=Surface::new(w,id,rotation,half) {
+            if !fits(surface.triangles.len()) {return None;}
+            surface.triangles.iter().map(|tri| surface.triangle(tri)).collect::<Option<_>>()?
+        } else {
+            let skin=received_skin(w,id,scale3(half,2.))?;
+            let faces=skin.faces.as_deref()?;
+            if !fits(faces.len()) {return None;}
+            rotated(faces,rotation).collect::<Option<_>>()?
+        };
         Some(Self { center, triangles })
     }
 
@@ -432,39 +498,183 @@ pub(super) fn mesh(
     center: V,
     rotation: [f64; 9],
     half: V,
+    omega: Option<V>,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
-    let surface = Surface::new(w, id, rotation, half)?;
-    integrate(center, surface.triangles.iter().map(|tri|surface.triangle(tri)), visit)
+    if let Some(surface)=Surface::new(w,id,rotation,half) {
+        return integrate(center, surface.triangles.iter().map(|tri|surface.triangle(tri)), omega, visit);
+    }
+    let skin=received_skin(w,id,scale3(half,2.))?;
+    integrate(center,rotated(skin.faces.as_deref()?,rotation),omega,visit)
+}
+
+// Visit a bounded number of raw slabs before charging the more expensive
+// tetrahedron intersections. Preserve signed snapshot edits and dry gaps.
+pub(super) fn slab_budget(faces: usize) -> usize {
+    (16384 / faces.max(1)).max(512)
+}
+
+pub(super) type Slab = (V,V,f64);
+
+// Subtract whole edited cell footprints before adding back their liquid.
+// Each intersecting box leaves at most two disjoint strips per axis.
+pub(super) fn replace_slabs(
+    mut water: Vec<Slab>,
+    mut edits: Vec<Slab>,
+    mut liquid: Vec<Slab>,
+) -> Option<Vec<Slab>> {
+    merge_slabs(&mut water, 1);
+    merge_slabs(&mut edits, 1);
+    let mut next = Vec::new();
+    let mut work = 32768usize;
+    for (min, max, _) in edits {
+        work = work.checked_sub(water.len())?;
+        for (mut a, mut b, sign) in water.drain(..) {
+            if (0..3).any(|i| b[i] <= min[i] || a[i] >= max[i]) {
+                next.push((a, b, sign));
+                continue;
+            }
+            for i in 0..3 {
+                if a[i] < min[i] {
+                    let mut end = b;
+                    end[i] = min[i];
+                    next.push((a, end, sign));
+                    a[i] = min[i];
+                }
+                if b[i] > max[i] {
+                    let mut start = a;
+                    start[i] = max[i];
+                    next.push((start, b, sign));
+                    b[i] = max[i];
+                }
+            }
+        }
+        if next.len() > 8192 {
+            return None;
+        }
+        std::mem::swap(&mut water, &mut next);
+        if water.is_empty() {
+            break;
+        }
+    }
+    liquid.extend(water);
+    merge_slabs(&mut liquid, 1);
+    Some(liquid)
+}
+
+#[test]
+fn water_partial_refill_preserves_disjoint_snapshot_remainders() {
+    let slabs = replace_slabs(
+        vec![([0.; 3], [6.; 3], 1.)],
+        vec![([1.; 3], [5.; 3], 1.)],
+        vec![([1.; 3], [5., 3., 5.], 1.)],
+    )
+    .unwrap();
+    for x in 0..6 {
+        for y in 0..6 {
+            for z in 0..6 {
+                let p = [x, y, z].map(|v| f64::from(v) + 0.5);
+                let count = slabs
+                    .iter()
+                    .filter(|(a, b, _)| (0..3).all(|i| a[i] <= p[i] && p[i] < b[i]))
+                    .count();
+                let dry = (1..5).contains(&x) && (3..5).contains(&y) && (1..5).contains(&z);
+                assert_eq!(count, usize::from(!dry), "at {p:?}");
+            }
+        }
+    }
+}
+
+pub(super) fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
+    for axis in 0..3 {
+        if slabs.len() <= limit { break; }
+        let u = (axis+1)%3;
+        let v = (axis+2)%3;
+        let section = |&(lo,hi,sign): &Slab| [sign,lo[u],hi[u],lo[v],hi[v]];
+        slabs.sort_unstable_by(|a,b| section(a).partial_cmp(&section(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0[axis].total_cmp(&b.0[axis])));
+        slabs.dedup_by(|next,prev| {
+            if prev.1[axis] != next.0[axis] || section(prev) != section(next) {
+                return false;
+            }
+            prev.1[axis] = next.1[axis];
+            true
+        });
+    }
 }
 
 pub(super) fn integrate(
     center: V,
     triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
+    omega: Option<V>,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),
 ) -> Option<Immersion> {
+    integrate_complete(center, triangles, omega, |add| {
+        visit(add);
+        Some(())
+    })
+}
+
+// A truncated terrain walk must stop before clipping any triangles.
+pub(super) fn integrate_complete(
+    center: V,
+    triangles: impl ExactSizeIterator<Item=Option<[V;3]>>,
+    omega: Option<V>,
+    visit: impl FnOnce(&mut dyn FnMut(V, V, f64)) -> Option<()>,
+) -> Option<Immersion> {
+    let mut slabs = Vec::new();
+    let mut first = None;
     let mut cells = Vec::new();
+    let prepare = |a,b,sign| {
+        let cell = Bounds::cell(sub3(a, center), sub3(b, center));
+        let corners = cell.corners();
+        (corners, cell.planes(&corners), sign)
+    };
     // Bound work for dense meshes and large snapshot/local edit overlaps.
-    let limit = 16384 / triangles.len().max(1);
+    const MAX_CLIPS: usize = 16384;
+    let limit = MAX_CLIPS / triangles.len().max(1);
+    let budget = slab_budget(triangles.len());
     visit(&mut |a, b, sign| {
-        if cells.len() <= limit && (0..3).all(|i| b[i] > a[i]) {
-            let cell = Bounds::cell(sub3(a, center), sub3(b, center));
-            let corners = cell.corners();
-            cells.push((corners, cell.planes(&corners), sign));
+        if (0..3).all(|i| b[i] > a[i]) {
+            // Small surfaces already accept the whole visit budget. Avoid
+            // a second buffer there, and on the common single-slab path.
+            if budget == limit {
+                if cells.len() <= limit { cells.push(prepare(a,b,sign)); }
+            } else if first.is_none() && slabs.is_empty() {
+                first = Some((a,b,sign));
+            } else if slabs.len() <= budget {
+                slabs.extend(first.take());
+                slabs.push((a,b,sign));
+            }
         }
-    });
-    if cells.len() > limit {
-        return None;
-    }
+    })?;
+    // Small surfaces store one extra cell as an overflow marker, never
+    // integrate that truncated prefix even if it fits the AABB budget.
+    if slabs.len() > budget || cells.len() > limit { return None; }
+    merge_slabs(&mut slabs,limit);
+    // A sparse shoreline can exceed the Cartesian product limit while
+    // touching very few tetrahedra. Bound the cheap AABB checks separately
+    // and charge only possible intersections against the clipping budget.
+    let max_checks = 4 * MAX_CLIPS / triangles.len().max(1);
+    if slabs.len() > max_checks { return None; }
+    if let Some((a,b,sign)) = first { cells.push(prepare(a,b,sign)); }
+    cells.extend(slabs.into_iter().map(|(a,b,sign)| prepare(a,b,sign)));
     if cells.is_empty() {
         return Some(Immersion::default());
     }
+    if limit == 0 || cells.len() > max_checks { return None; }
     let mut total = 0.;
-    let mut cut = Cut::default();
+    let mut cut = Cut::with_spin(omega);
+    let mut remaining = MAX_CLIPS;
     for tri in triangles {
         let [a, b, c] = tri?;
         let dv = dot3(a, cross(b, c)) / 6.;
-        if dv == 0. {
+        // Faces through the origin have zero signed volume. Rotation
+        // roundoff can leave a tiny triple product even if two vertices
+        // are exactly opposite, making a side normal undefined.
+        let scale = length3(a) * length3(b) * length3(c);
+        if dv.abs() <= 8. * f64::EPSILON * scale {
             continue;
         }
         total += dv;
@@ -482,6 +692,7 @@ pub(super) fn integrate(
             if (0..3).any(|i| high[i] <= corners[0][i] || low[i] >= corners[7][i]) {
                 continue;
             }
+            remaining = remaining.checked_sub(1)?;
             let sign = weight * dv.signum();
             for (face, (normal, _)) in faces.iter().zip(planes) {
                 let mut poly = [[0.; 3]; 10];
@@ -495,13 +706,99 @@ pub(super) fn integrate(
             }
         }
     }
-    if total == 0. || !total.is_finite() {
+    if total == 0. || !total.is_finite() || !cut.volume.is_finite()
+        || !cut.moment.iter().all(|v| v.is_finite()) || !cut.slope.is_finite() {
         return None;
     }
     cut.volume *= total.signum();
+    cut.load = scale3(cut.load, total.signum());
     cut.moment = scale3(cut.moment, total.signum());
     cut.slope *= total.signum();
     Some(cut.result(center, total.abs()))
+}
+
+#[test]
+fn mesh_water_rejects_truncated_and_dense_intersections() {
+    let mesh = crate::rust_host::geometry::FixedGeometry::from_hulls(vec![
+        (0..8).map(|i| std::array::from_fn(|j| if i & (1<<j) == 0 { -1. } else { 1. })).collect()
+    ]);
+    let faces = mesh.water_faces().unwrap();
+    // The extra (dry) cells must not turn overflow into a partial result.
+    let partial = integrate([0.;3],faces.iter().copied().map(Some),None,|add| {
+        add([-2.;3],[2.;3],1.);
+        for i in 0..slab_budget(faces.len())+1 {
+            let x = 4.+i as f64;
+            add([x,0.,0.],[x+1.,1.,1.],1.);
+        }
+    });
+    assert!(partial.is_none());
+    // All pairs overlap. The AABB budget allows them but the clipping
+    // limit must still reject the result.
+    let repeated = (0..faces.len()*16).map(|i| Some(faces[i%faces.len()]));
+    let dense = integrate([0.;3],repeated,None,|add| {
+        for _ in 0..100 { add([-2.;3],[2.;3],1.); }
+    });
+    assert!(dense.is_none());
+}
+
+#[test]
+fn sparse_water_clips_only_intersecting_mesh_sections() {
+    // 128 separate two-stud cubes, every eighth one submerged. The full
+    // face/slab product exceeds the budget but most pairs are disjoint.
+    let parts = (0..128).map(|i| {
+        (0..8).map(|j| [
+            4.*(i as f64-63.5)+if j&1==0 {-1.} else {1.},
+            if j&2==0 {-1.} else {1.}, if j&4==0 {-1.} else {1.}
+        ]).collect()
+    }).collect();
+    let mesh = crate::rust_host::geometry::FixedGeometry::from_hulls(parts);
+    let faces = mesh.water_faces().unwrap();
+    assert!(faces.len()*16 > 16384);
+    let wet = integrate([0.;3],faces.iter().copied().map(Some),Some([1.;3]),|add| {
+        for i in 0..16 {
+            let x = 32.*i as f64 - 256.;
+            add([x,-2.,-2.],[x+4.,2.,2.],1.);
+        }
+    }).unwrap();
+    assert!((wet.fraction-0.125).abs()<1e-9,"{wet:?}");
+    assert!(length3(sub3(wet.center,[-14.,0.,0.]))<1e-8);
+    let variance = 32.*32.*(16.*16.-1.)/12.;
+    let spin = [2./3.,2./3.+variance,2./3.+variance];
+    assert!(length3(sub3(wet.spin_load.unwrap(),spin))<1e-6);
+}
+
+#[test]
+fn fragmented_water_preserves_mesh_displacement_and_spin() {
+    let parts=(0..128).map(|i| {
+        (0..8).map(|j| [
+            4.*(i as f64-63.5)+if j&1==0 {-1.} else {1.},
+            if j&2==0 {-1.} else {1.}, if j&4==0 {-1.} else {1.}
+        ]).collect()
+    }).collect();
+    let mesh=crate::rust_host::geometry::FixedGeometry::from_hulls(parts);
+    let faces=mesh.water_faces().unwrap();
+    let sample=|split:bool| integrate([0.;3],faces.iter().copied().map(Some),Some([1.,2.,3.]),|add| {
+        if split {
+            for z in [-1.,0.] {
+                for x in (0..64).rev() {
+                    let x=x as f64*4.;
+                    for y in [-1.,0.] {
+                        add([x,y,z],[x+4.,y+1.,z+1.],1.);
+                    }
+                }
+            }
+        } else {
+            add([0.,-1.,-1.],[256.,1.,1.],1.);
+        }
+        // A local edit removes a block from the positive snapshot.
+        add([0.,-1.,-1.],[4.,1.,1.],-1.);
+    }).unwrap();
+    let reference=sample(false);
+    let wet=sample(true);
+    assert!((wet.fraction-63./128.).abs()<1e-9,"{wet:?}");
+    assert!(length3(sub3(wet.center,reference.center))<1e-8);
+    assert!(length3(sub3(wet.spin_load.unwrap(),reference.spin_load.unwrap()))<1e-7);
+    assert!((wet.gradient-reference.gradient).abs()<1e-9);
 }
 
 #[test]
@@ -520,7 +817,8 @@ fn voxel_partition_conserves_tilted_volume_and_moments() {
                 center: [0.27, -0.32, 0.15],
                 half: [1.1, 0.85, 0.62],
             };
-            let mut total = Cut::default();
+            let omega = [0.6, -0.9, 1.3];
+            let mut total = Cut::with_spin(Some(omega));
             for k in 0..8 {
                 let low = std::array::from_fn(|i| if k & (1 << i) == 0 { -3. } else { 0. });
                 let high = low.map(|x| x + 3.);
@@ -533,6 +831,12 @@ fn voxel_partition_conserves_tilted_volume_and_moments() {
             let center = (0..3).fold([0.; 3], |p, j| add3(p, scale3(body.axes[j], offset[j])));
             assert!(length3(sub3(total.moment, scale3(center, total.volume))) < 1e-9);
             assert!(total.slope.abs() < 1e-9);
+            let local = body.axes.map(|axis| dot3(axis, omega));
+            let (_, tensor) = crate::rust_host::geometry::assembly_inertia::unit_primitive(
+                scale3(body.half, 2.), shape.into()).unwrap();
+            let expected = tensor.map(|row| dot3(row, local));
+            let load = total.finish(body).spin_load.unwrap();
+            assert!(length3(sub3(body.axes.map(|axis| dot3(axis, load)), expected)) < 1e-9);
         }
     }
 }

@@ -206,9 +206,9 @@ fn read_block(
     region.check_work(ctx, id)?;
     with_grid(ctx, id, |grid| {
         let w = ctx.borrow();
-        let source = snapshot::Snapshot::read(&w, id);
+        let read = water::reader(ctx, &w, id, grid);
         channel_tables(lua, region.size, requested, |x, y, z| {
-            Cell::from_voxel(snapshot::lookup(grid, source.as_ref(), region.at(x, y, z)).as_ref())
+            Cell::from_voxel(read(region.at(x, y, z)).as_ref())
         })
     })
 }
@@ -336,7 +336,7 @@ fn write_block(
     let mut edits = Vec::new();
     with_grid(ctx, id, |grid| -> Result<()> {
         let w = ctx.borrow();
-        let source = snapshot::Snapshot::read(&w, id);
+        let read = water::reader(ctx, &w, id, grid);
         let mut slabs = Vec::with_capacity(channels.len());
         let mut rows = Vec::with_capacity(channels.len());
         for x in 0..nx {
@@ -351,7 +351,7 @@ fn write_block(
                 }
                 for z in 0..nz {
                     let pos = region.at(x, y, z);
-                    let old = snapshot::lookup(grid, source.as_ref(), pos)
+                    let old = read(pos)
                         .unwrap_or_else(|| Voxel::new(MATERIAL_AIR, 0));
                     let mut cell = Cell::from_voxel(Some(&old));
                     for (channel, row) in &rows {
@@ -422,6 +422,12 @@ pub(super) fn commit_edits(
     id: &str,
     edits: impl ExactSizeIterator<Item = ([i32; 3], Voxel)> + Clone,
 ) -> Result<()> {
+    // Mesh conversion changes collision geometry. Only do it once all
+    // inputs have been validated and a real difference has been staged.
+    if edits.len() == 0 { return Ok(()); }
+    let absorbed = water::prepare_edit(ctx, id, edits.clone())?;
+    // A full refill merged into the mesh only needs to retire old overrides.
+    let edits = edits.map(|(pos,v)| (pos, if absorbed { Voxel::new(MATERIAL_AIR,0) } else { v }));
     let occupied = |v: Voxel| v.material != MATERIAL_AIR && v.occupancy != 0;
     let create = edits.clone().any(|(_, v)| occupied(v));
     mutate_grid(ctx, id, create, |grid| {

@@ -1,4 +1,4 @@
-use super::Immersion;
+use super::{Immersion, add3, scale3};
 use std::f64::consts::PI;
 
 type V = [f64; 3];
@@ -24,10 +24,10 @@ pub(super) fn plane(wet: &mut Immersion, pos: V, radius: f64) -> bool {
     true
 }
 
-// Oriented integrals of 1, x and z from the disk center to (x,z).
-fn quadrant(x: f64, z: f64, rr: f64) -> V {
+// Oriented integrals of 1, x, z and optionally x², z², xz from the disk center.
+fn quadrant(x: f64, z: f64, rr: f64, second: bool) -> [f64; 6] {
     if x == 0. || z == 0. {
-        return [0.; 3];
+        return [0.; 6];
     }
     let r = rr.sqrt();
     let a = x.abs().min(r);
@@ -35,6 +35,9 @@ fn quadrant(x: f64, z: f64, rr: f64) -> V {
     let mut area = a * b;
     let mut mx = area * a * 0.5;
     let mut mz = area * b * 0.5;
+    let mut xx = area * a * a / 3.;
+    let mut zz = area * b * b / 3.;
+    let mut xz = area * area / 4.;
     if a * a + b * b > rr {
         // Full-height strip up to u, then the circular arc up to a.
         let u = (rr - b * b).max(0.).sqrt();
@@ -43,31 +46,44 @@ fn quadrant(x: f64, z: f64, rr: f64) -> V {
         area = 0.5 * (u * b + a * v + rr * angle);
         mx = 0.5 * u * u * b + (b.powi(3) - v.powi(3)) / 3.;
         mz = 0.5 * v * v * a + (a.powi(3) - u.powi(3)) / 3.;
+        if second {
+            // Integrate x² sqrt(rr-x²) between the two arc endpoints.
+            let end = |x: f64, z: f64| x*z*(x*x-z*z);
+            let arc = (rr*rr*angle + end(a,v) - end(u,b)) / 8.;
+            xx = u.powi(3)*b/3. + arc;
+            zz = v.powi(3)*a/3. + arc;
+            xz -= (a*a + b*b - rr).powi(2) / 8.;
+        }
     }
     [
         area * x.signum() * z.signum(),
         mx * z.signum(),
         mz * x.signum(),
+        xx * x.signum() * z.signum(),
+        zz * x.signum() * z.signum(),
+        xz,
     ]
 }
 
-fn slice(lo: V, hi: V, y: f64) -> V {
-    disk_slice(lo, hi, 1. - y * y)
+fn slice(lo: V, hi: V, y: f64) -> [f64; 6] {
+    disk_slice(lo, hi, 1. - y * y, false)
 }
 
-pub(super) fn disk_slice(lo: V, hi: V, rr: f64) -> V {
+pub(super) fn disk_slice(lo: V, hi: V, rr: f64, second: bool) -> [f64; 6] {
     if rr <= 0. {
-        return [0.; 3];
+        return [0.; 6];
     }
-    let a = quadrant(hi[0], hi[2], rr);
-    let b = quadrant(lo[0], hi[2], rr);
-    let c = quadrant(hi[0], lo[2], rr);
-    let d = quadrant(lo[0], lo[2], rr);
+    let a = quadrant(hi[0], hi[2], rr, second);
+    let b = quadrant(lo[0], hi[2], rr, second);
+    let c = quadrant(hi[0], lo[2], rr, second);
+    let d = quadrant(lo[0], lo[2], rr, second);
     std::array::from_fn(|i| a[i] - b[i] - c[i] + d[i])
 }
 
 #[derive(Default)]
 pub(super) struct Cut {
+    pub(super) omega: Option<V>,
+    load: V,
     volume: f64,
     moment: V,
     slope: f64,
@@ -131,8 +147,12 @@ impl Cut {
             (0.932469514203152, 0.171324492379170),
         ] {
             for y in [mid - node * half, mid + node * half] {
-                let [area, x, z] = slice(lo, hi, y);
+                let [area, x, z, xx, zz, xz] = disk_slice(lo, hi, 1.-y*y, self.omega.is_some());
                 let w = weight * half * sign;
+                if let Some(omega) = self.omega {
+                    let load = super::disk_load(omega, [xx, area*y*y, zz, x*y, xz, y*z]);
+                    self.load = add3(self.load, scale3(load, w));
+                }
                 self.volume += area * w;
                 self.moment[0] += x * w;
                 self.moment[1] += y * area * w;
@@ -147,6 +167,9 @@ impl Cut {
         }
         let scale = 0.75 / PI;
         Immersion {
+            clip_plane: None,
+            spin_load: self.omega.map(|w| scale3(super::center_load(
+                w, self.load, self.moment, self.volume), r*r)),
             shape_clipped: false,
             fraction: (self.volume * scale).min(1.),
             gradient: self.slope.max(0.) * scale / r,
@@ -165,6 +188,9 @@ fn off_center_sphere_cuts_match_independent_vertical_columns() {
         ([-0.99, 0.2, -0.98], [0.98, 0.99, 0.93]),
     ] {
         let mut cut = Cut::default();
+        let omega = [-0.8, 0.45, 1.1];
+        cut.omega = Some(omega);
+        let mut load = [0.; 3];
         cut.add([0.; 3], 1., lo, hi, 1.);
         let mut reference = [0.; 4];
         let n = 600;
@@ -178,12 +204,19 @@ fn off_center_sphere_cuts_match_independent_vertical_columns() {
                 let a = lo[1].max(-y);
                 let b = hi[1].min(y);
                 let dv = (b - a).max(0.) * dx * dz;
+                let y = (a + b) * 0.5;
+                let yy = y*y + (b-a).powi(2)/12.;
+                let column = super::disk_load(omega, [x*x,yy,z*z,x*y,x*z,y*z]);
+                load = add3(load, scale3(column, dv));
                 for (m, c) in reference.iter_mut().zip([1., x, (a + b) * 0.5, z]) {
                     *m += dv * c;
                 }
             }
         }
         let actual = [cut.volume, cut.moment[0], cut.moment[1], cut.moment[2]];
+        for (a,b) in cut.load.into_iter().zip(load) {
+            assert!((a-b).abs() < 0.0002, "{a} vs {b}");
+        }
         for (value, expected) in actual.into_iter().zip(reference) {
             assert!(
                 (value - expected).abs() < 0.0002,

@@ -166,6 +166,8 @@ pub(crate) fn timings(lua: &Lua) -> serde_json::Value {
 
 #[derive(Default)]
 struct FrameAdmission {
+    tick_fraction: f64,
+    pending_ticks: [u8; 2],
     callbacks: Vec<(Thread, u64)>,
     elapsed: f64,
     /// Time owed to (positive) or borrowed from (negative) the FPS cap's interval by
@@ -201,11 +203,12 @@ pub(crate) fn step(
     lua: &Lua,
     ctx: &world::WorldRef,
     scheduler: &scheduler::SchedulerRef,
-    started: Instant,
+    _started: Instant,
     elapsed: f64,
     budget: Duration,
 ) -> mlua::Result<scheduler::StepReport> {
     let mut admission = lua.remove_app_data::<FrameAdmission>().unwrap_or_default();
+    let elapsed = if elapsed.is_finite() { elapsed.max(0.) } else { 0. };
     admission.elapsed += elapsed;
     admission.credit += elapsed;
     admission.callbacks.retain(|(thread, yields)| {
@@ -223,6 +226,17 @@ pub(crate) fn step(
         return Ok(report);
     }
     let elapsed = admission.elapsed;
+    if !world::uses_actor_namespace(ctx) {
+        let w = ctx.borrow();
+        let clock = &w.frame_clock;
+        clock.number.set(clock.number.get().saturating_add(1));
+        clock.seconds.set(clock.seconds.get() + elapsed);
+    }
+    // Keep sub-tick time across admitted frames. Limit backlog after a
+    // suspended client to one second of catch-up work.
+    let ticks = admission.tick_fraction + elapsed.max(0.).min(1.) * 60.;
+    let due = (ticks + 1e-9).floor() as u8;
+    let tick_fraction = ticks - f64::from(due);
     super::visual_effects::tick(ctx, elapsed);
     super::styling::tick(ctx, elapsed);
     super::gui::momentum::tick(lua, ctx, elapsed)?;
@@ -258,7 +272,7 @@ pub(crate) fn step(
                 }
                 let args = if *event == "Stepped" {
                     MultiValue::from_vec(vec![
-                        Value::Number(started.elapsed().as_secs_f64()),
+                        Value::Number(ctx.borrow().frame_clock.seconds.get()),
                         Value::Number(elapsed),
                     ])
                 } else {
@@ -275,6 +289,54 @@ pub(crate) fn step(
         }
         Ok(())
     };
+    let prune_finished = || {
+        if let Some(mut set) = lua.app_data_mut::<PrePhysicsThreads>() {
+            callbacks.borrow_mut().retain(|(thread, yields)| {
+                let keep = scheduler::frame_callback_unfinished(scheduler, thread, *yields);
+                if !keep { set.0.remove(&(thread.to_pointer() as usize)); }
+                keep
+            });
+        }
+    };
+    // Run one fixed tick at a time. A callback can replace a binding, and
+    // a paused client must not allocate a full second of threads up front.
+    let run_phase = |phase: &str, events: &[&str], allowance: Duration, pending: &mut u8|
+        -> mlua::Result<scheduler::StepReport> {
+        let mut ticks = pending.saturating_add(due).min(60);
+        *pending = 0;
+        let mut total = scheduler::StepReport::default();
+        loop {
+            let fixed = service.as_ref().filter(|id| ticks > 0 && signals::has_signal_key(lua, ctx, id, phase));
+            let last = fixed.is_none() || ticks <= 1;
+            let slice = allowance.saturating_sub(total.execution_time);
+            let report = scheduler::step_phase(lua, scheduler, slice, || {
+                if let Some(id) = fixed {
+                    let batch = scheduler::frame_callback_batch(scheduler, || {
+                        signals::fire_fixed(lua, ctx, id, phase)
+                    })?;
+                    note_pre_physics(&batch);
+                    callbacks.borrow_mut().extend(batch);
+                }
+                if last { fire(events)?; }
+                Ok(())
+            })?;
+            total.execution_time += report.execution_time;
+            total.resumed += report.resumed;
+            total.completed += report.completed;
+            total.preempted += report.preempted;
+            total.errors.extend(report.errors);
+            if last { return Ok(total); }
+            ticks -= 1;
+            // Drop completed coroutine handles before allocating the next batch.
+            prune_finished();
+            if total.execution_time >= allowance || report.ready != 0 {
+                // Preserve unstarted ticks across admission backpressure;
+                // normal frame events are still emitted exactly once.
+                *pending = ticks;
+                ticks = 0;
+            }
+        }
+    };
     // Reserve execution time for every phase. Unused time carries forward,
     // but a native callback that overruns its slice cannot starve later queues.
     // Keep accounting actual execution time in the returned report.
@@ -284,7 +346,7 @@ pub(crate) fn step(
     // scripts do their per-frame work; give each phase half the slice so a
     // large connection count finishes instead of aborting mid-callback.
     let reserved = budget / 2;
-    let animation = scheduler::step_phase(lua, scheduler, reserved, || fire(&["PreAnimation"]))?;
+    let animation = run_phase("fixed:animation", &["PreAnimation"], reserved, &mut admission.pending_ticks[0])?;
     observe(lua, "pre_animation", stage);
     let stage = Instant::now();
     playback::step(lua, ctx, elapsed)?;
@@ -292,9 +354,8 @@ pub(crate) fn step(
     let stage = Instant::now();
     let remaining = budget.saturating_sub(animation.execution_time.min(reserved));
     let simulation_allowance = remaining.saturating_sub(reserved);
-    let simulation = scheduler::step_phase(lua, scheduler, simulation_allowance, || {
-        fire(&["PreSimulation", "Stepped"])
-    })?;
+    let simulation = run_phase("fixed:simulation", &["PreSimulation", "Stepped"],
+        simulation_allowance, &mut admission.pending_ticks[1])?;
     observe(lua, "pre_simulation", stage);
     // Animator targets and PreSimulation edits are a single batch. Physics
     // and the same frame's contact tests must see the resulting poses.
@@ -345,7 +406,10 @@ pub(crate) fn step(
         scripts: result.execution_time.as_secs_f64(),
         render,
     });
+    prune_finished();
     lua.set_app_data(FrameAdmission {
+        tick_fraction,
+        pending_ticks: admission.pending_ticks,
         callbacks: callbacks.into_inner(),
         elapsed: 0.0,
         credit,
@@ -357,6 +421,173 @@ pub(crate) fn step(
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc, time::Duration};
+    #[test]
+    fn game_time_agrees_with_stepped_and_late_actor_bindings() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run","Workspace":"ws"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            game:GetService("RunService").Stepped:Connect(function(t, dt)
+                stamp, delta, observed = t, dt, time()
+            end)
+        "#).exec().unwrap();
+        let start = Instant::now();
+        let pump = |dt| {
+            let report = step(&lua, &ctx, &scheduler, start, dt, Duration::from_millis(100)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        };
+        pump(0.25);
+        lua.load("assert(stamp == .25 and observed == stamp and delta == .25, tostring(stamp))").exec().unwrap();
+        let actor = Lua::new();
+        let fork = Rc::new(RefCell::new(ctx.borrow().fork_for_actor("late")));
+        super::super::install_bindings(&actor, &fork).unwrap();
+        actor.load("assert(time() == .25 and workspace.DistributedGameTime == time())").exec().unwrap();
+        lua.load("setfpscap(20)").exec().unwrap();
+        pump(0.015625);
+        lua.load("assert(time() == .25)").exec().unwrap();
+        pump(0.0625);
+        lua.load("assert(time() == .328125 and stamp == time() and delta == .078125)").exec().unwrap();
+        actor.load("assert(time() == .328125 and workspace.DistributedGameTime == time())").exec().unwrap();
+    }
+
+    #[test]
+    fn frame_number_tracks_admission_not_packets_or_fixed_ticks() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":98,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game",
+                 "properties":{"FrameNumber":40}}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            run = game:GetService("RunService")
+            assert(run.FrameNumber == 40)
+            ticks, frames = {}, {}
+            run:BindToSimulation(function() table.insert(ticks, run.FrameNumber) end)
+            run.Heartbeat:Connect(function() table.insert(frames, run.FrameNumber) end)
+            setfpscap(20)
+        "#).exec().unwrap();
+        let started = Instant::now();
+        let pump = |dt| {
+            let report = step(&lua, &ctx, &scheduler, started, dt, Duration::from_millis(100)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        };
+        pump(0.02);
+        lua.load("assert(run.FrameNumber == 40)").exec().unwrap();
+        let actor = ctx.borrow().fork_for_actor("worker");
+        pump(0.03);
+        assert_eq!(actor.frame_clock.number.get(), 41);
+        lua.load("assert(run.FrameNumber == 41, tostring(run.FrameNumber))").exec().unwrap();
+        ctx.borrow_mut().sequence = 200;
+        pump(0.05);
+        assert_eq!(actor.frame_clock.number.get(), 42);
+        lua.load(r#"
+            assert(table.concat(ticks, ",") == "41,41,41,42,42,42")
+            assert(table.concat(frames, ",") == "41,42")
+            assert(run.FrameNumber == 42)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn fixed_bindings_preserve_ticks_priority_and_disconnect_across_frame_rates() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order, anim, frames, once = "", 0, 0, 0
+            run.PreSimulation:Connect(function() frames += 1 end)
+            run:BindToSimulation(function(dt)
+                assert(math.abs(dt - 1/60) < 1e-8)
+                order ..= "a"
+            end, nil, 100)
+            run:BindToSimulation(function(dt)
+                assert(math.abs(dt - 1/30) < 1e-8)
+                order ..= "b"
+            end, Enum.StepFrequency.Hz30)
+            run:BindToSimulation(function() order ..= "c" end, nil, 3000)
+            run:BindToAnimation(function(dt) anim += dt end, Enum.StepFrequency.Hz15)
+            local connection
+            connection = run:BindToAnimation(function()
+                once += 1
+                connection:Disconnect()
+            end)
+        "#).exec().unwrap();
+        let started = Instant::now();
+        for dt in [1./30., 1./120., 1./60., 1./120.] {
+            let report = step(&lua, &ctx, &scheduler, started, dt, Duration::from_millis(50)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
+        lua.load(r#"
+            assert(order == "acabcacabc", order)
+            assert(frames == 4 and once == 1)
+            assert(math.abs(anim - 1/15) < 1e-8)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn catch_up_observes_binding_changes_before_scheduling_the_next_tick() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        let tasks = scheduler.clone();
+        lua.globals().set("active", lua.create_function(move |_, ()| {
+            Ok(scheduler::snapshot(&tasks).active_tasks)
+        }).unwrap()).unwrap();
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            local first
+            later = 0
+            first = run:BindToSimulation(function()
+                peak = active()
+                first:Disconnect()
+                run:BindToSimulation(function() later += 1 end, Enum.StepFrequency.Hz30)
+            end)
+        "#).exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1., Duration::from_millis(200)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        lua.load("assert(peak==1, tostring(peak)); assert(later==29, tostring(later))").exec().unwrap();
+        assert!(lua.app_data_ref::<FrameAdmission>().unwrap().callbacks.is_empty());
+        assert!(lua.app_data_ref::<PrePhysicsThreads>().unwrap().0.is_empty());
+        // The next tick falls due immediately (59 ticks elapsed since binding).
+        // With no budget, queue that one and carry the rest without spawning.
+        step(&lua, &ctx, &scheduler, Instant::now(), 0.1, Duration::ZERO).unwrap();
+        assert_eq!(scheduler::snapshot(&scheduler).active_tasks, 1);
+        assert_eq!(lua.app_data_ref::<FrameAdmission>().unwrap().pending_ticks, [0, 5]);
+        for _ in 0..2 {
+            let report = step(&lua, &ctx, &scheduler, Instant::now(), 0., Duration::from_millis(100)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
+        lua.load("assert(later==32, tostring(later))").exec().unwrap();
+        assert_eq!(lua.app_data_ref::<FrameAdmission>().unwrap().pending_ticks, [0, 0]);
+    }
+
     #[test]
     fn unfinished_frame_callbacks_drain_before_admitting_another_frame() {
         let lua = Lua::new();

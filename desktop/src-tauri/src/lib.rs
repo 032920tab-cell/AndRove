@@ -850,9 +850,9 @@ async fn logs_around(state: State<'_, AppState>, instance: u32, seq: u64, before
 /// `{ok, unchanged: true, sample}` when it is still sample `after`. 3D parts
 /// are left out unless `parts` is true.
 #[tauri::command]
-async fn ui_render(state: State<'_, AppState>, instance: u32, after: Option<u64>, parts: Option<bool>) -> Res<Value> {
+async fn ui_render(state: State<'_, AppState>, instance: u32, after: Option<u64>, parts: Option<bool>, metrics: Option<Value>) -> Res<Value> {
     let manager = state.manager.clone();
-    manager.ui_request(instance, instances::UiRequest::Render { after, parts: parts.unwrap_or(false) }).await
+    manager.ui_request(instance, instances::UiRequest::Render { after, parts: parts.unwrap_or(false), metrics }).await
 }
 
 /// Complete a requested screenshot with the renderer's PNG bytes or failure.

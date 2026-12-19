@@ -250,9 +250,19 @@ pub(crate) fn advance_motors(
         }
     }
     let mut updates = Vec::new();
+    // Reverse the membership check: walk each selected component once,
+    // instead of allocating an owned list of its parts for every motor.
+    let selected = std::cell::OnceCell::new();
     state.borrow_mut().motors.retain(|id| {
         let Some(edge) = graph.edge(id).filter(|edge| edge.active) else { return false };
         let Some(part) = edge.a.as_deref() else { return false };
+        if let Some(parts) = filter {
+            if !parts.contains(part) && !selected.get_or_init(|| {
+                graph.selected_rigid_parts(parts.iter().map(String::as_str))
+            }).contains(part) {
+                return true;
+            }
+        }
         let number = |field| world::get_property(ctx, id, field).ok()
             .and_then(|v| v.as_f64()).filter(|x| x.is_finite()).unwrap_or(0.);
         let speed = number("MaxVelocity");
@@ -264,13 +274,6 @@ pub(crate) fn advance_motors(
         if !root.map_or_else(|| ctx.borrow().nodes.class_name(&container) == Some("Workspace"),
             |root| root == container) {
             return true;
-        }
-        if let Some(parts) = filter {
-            if !parts.contains(part) && !graph.connected(part, true).is_ok_and(|ids| {
-                ids.iter().any(|id| parts.contains(id))
-            }) {
-                return true;
-            }
         }
         let travel = speed * 60. * dt;
         let next = target.clamp(current - travel, current + travel);
@@ -287,6 +290,26 @@ pub(crate) fn advance_motors(
 }
 
 pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    flush_batch(lua, ctx, None)
+}
+
+pub(crate) fn flush_step(
+    lua: &Lua,
+    ctx: &WorldRef,
+    root: &str,
+    filter: Option<&HashSet<String>>,
+) -> mlua::Result<()> {
+    if filter.is_some_and(HashSet::is_empty) {
+        return Ok(());
+    }
+    flush_batch(lua, ctx, Some((root, filter)))
+}
+
+fn flush_batch(
+    lua: &Lua,
+    ctx: &WorldRef,
+    step: Option<(&str, Option<&HashSet<String>>)>,
+) -> mlua::Result<()> {
     let state = state(lua, ctx)?;
     {
         let s = state.borrow();
@@ -310,6 +333,25 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         if !s.sockets.is_empty() {
             graph.add_socket_targets(ctx, &s.sockets, &mut ids);
             s.sockets.clear();
+        }
+        if let Some((root, filter)) = step {
+            // Preserve deferred targets and their applied-pose markers. A
+            // detached joint has no branch to move and can finish normally.
+            let selected = std::cell::OnceCell::new();
+            s.pending.extend(ids.extract_if(|id| {
+                let Some(edge) = graph.edge(id).filter(|edge| registers_pose(edge)) else {
+                    return false;
+                };
+                let Some(part) = edge.a.as_deref() else { return false };
+                if let Some(parts) = filter {
+                    if !parts.contains(part) && !selected.get_or_init(|| {
+                        graph.selected_rigid_parts(parts.iter().map(String::as_str))
+                    }).contains(part) {
+                        return true;
+                    }
+                }
+                crate::rust_host::joint_graph::world_root(ctx, part).as_deref() != Some(root)
+            }));
         }
         ids
     };
@@ -352,8 +394,8 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
-#[test]
-fn animation_frames_skip_stable_activation_scans_but_still_see_topology_changes() -> mlua::Result<()> {
+#[cfg(test)]
+fn pose_test_world() -> mlua::Result<(Lua, WorldRef)> {
     let lua = Lua::new();
     let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
@@ -361,6 +403,36 @@ fn animation_frames_skip_stable_activation_scans_but_still_see_topology_changes(
     ]});
     let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
     crate::rust_host::install_bindings(&lua, &ctx)?;
+    Ok((lua, ctx))
+}
+
+#[test]
+fn deep_joint_container_reparent_invalidates_only_moved_joint() -> mlua::Result<()> {
+    let (lua, ctx) = pose_test_world()?;
+    lua.load(r#"
+        container = Instance.new("Folder", workspace)
+        destination = Instance.new("Folder", workspace)
+        local parent = container
+        for i = 1, 270 do parent = Instance.new("Folder", parent) end
+        for _, target in {parent, workspace} do
+            local j = Instance.new("Motor6D", target)
+            j.Part0 = Instance.new("Part", workspace)
+            j.Part1 = Instance.new("Part", workspace)
+        end
+    "#).exec()?;
+    flush(&lua, &ctx)?;
+    let current = state(&lua, &ctx)?;
+    assert_eq!(current.borrow().active.len(), 2);
+    lua.load("container.Parent = destination").exec()?;
+    assert_eq!(current.borrow().active.len(), 1);
+    flush(&lua, &ctx)?;
+    assert_eq!(current.borrow().active.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn animation_frames_skip_stable_activation_scans_but_still_see_topology_changes() -> mlua::Result<()> {
+    let (lua, ctx) = pose_test_world()?;
     lua.load(r#"
         a, b = Instance.new("Part", workspace), Instance.new("Part", workspace)
         a.Anchored = true
@@ -464,14 +536,15 @@ pub(crate) fn rebase(
     // UpperTorso.Position, not the root, moves only the UpperTorso).
     let carried = carried_by_socket_constraints(ctx, &graph, id)?;
     if !carried.is_empty() {
-        let delta = next.mul(frame(ctx, id, "CFrame")?.inv())?;
+        let relocate = next.move_from(frame(ctx, id, "CFrame")?)?;
         for part in &carried {
-            if let Some(write) = solver::part_write(ctx, part, delta.mul(frame(ctx, part, "CFrame")?)?) {
+            if let Some(write) = solver::part_write(ctx, part, relocate(frame(ctx, part, "CFrame")?)?) {
                 writes.push(write);
             }
             members.insert(part.clone());
         }
     }
+    let mut rebase = None;
     for index in graph.incident.get(id).into_iter().flatten() {
         let edge = &graph.edges[*index];
         if let Some(error) = &edge.error {
@@ -489,10 +562,11 @@ pub(crate) fn rebase(
         } else {
             "C1"
         };
-        let offset = next
-            .inv()
-            .mul(frame(ctx, id, "CFrame")?)?
-            .mul(frame(ctx, &edge.id, key)?)?;
+        let change = match rebase {
+            Some(change) => change,
+            None => *rebase.insert(next.to_local()(frame(ctx, id, "CFrame")?)?),
+        };
+        let offset = change.mul(frame(ctx, &edge.id, key)?)?;
         writes.push(world::PoseWrite {
             id: edge.id.clone(),
             fields: serde_json::Map::from_iter([(key.into(), offset.json())]),

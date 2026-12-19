@@ -40,6 +40,56 @@ fn setup() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn streamed_named_rig_resumes_waiter_once_before_reference_arrives() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"ps","Workspace":"ws"},
+        "local_player":"p","nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"ps","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"ps"}
+        ]});
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot,None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched)?;
+    crate::rust_host::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        p = game.Players.LocalPlayer
+        events = ""
+        p.CharacterAdded:Connect(function() events ..= "+" end)
+        p.CharacterRemoving:Connect(function() events ..= "-" end)
+        p:GetPropertyChangedSignal("Character"):Connect(function() events ..= "C" end)
+        task.spawn(function() arrived = p.CharacterAdded:Wait() end)
+    "#).exec()?;
+    let step = || {
+        let report = super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}",report.errors);
+    };
+    step();
+    for (index, (mut action, expected)) in [
+        (json!({"kind":"create","node":{"id":"rig","class_name":"Model","name":"Tester","parent":"ws"}}),"C+"),
+        (json!({"kind":"set","id":"rig","fields":{"Name":"Other"}}),"C+C-"),
+        (json!({"kind":"set","id":"rig","fields":{"Name":"Tester"}}),"C+C-C+"),
+        (json!({"kind":"remove","id":"rig"}),"C+C-C+C-"),
+        (json!({"kind":"create","node":{"id":"new","class_name":"Model","name":"Tester","parent":"ws"}}),"C+C-C+C-C+"),
+        (json!({"kind":"set","id":"p","fields":{"Character":{"$ref":"new"}}}),"C+C-C+C-C+"),
+        (json!({"kind":"set","id":"p","fields":{"Character":null}}),"C+C-C+C-C+C-"),
+        (json!({"kind":"set","id":"new","fields":{"Name":"Tester"}}),"C+C-C+C-C+C-"),
+    ].into_iter().enumerate() {
+        action["sequence"] = json!(index+1);
+        world::apply_delta_with_lua(&lua,&ctx,&json!({
+            "version":1,"delta":true,"sequence":index+1,"actions":[action]
+        }),None)?;
+        step();
+        if index == 0 {
+            lua.load("assert(p.Character == workspace.Tester); assert(arrived == p.Character, 'waiter missed rig')").exec()?;
+        }
+        assert_eq!(lua.globals().get::<String>("events")?,expected,"step {index}");
+    }
+    Ok(())
+}
+
+#[test]
 fn streamed_character_lookup_tracks_local_changes_between_receipts() {
     let snapshot = json!({"version":1,"sequence":1,"services":{"Players":"players","Workspace":"ws"},
         "nodes":[
@@ -51,12 +101,18 @@ fn streamed_character_lookup_tracks_local_changes_between_receipts() {
         ]});
     let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
     let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
     crate::rust_host::install_bindings(&lua, &ctx).unwrap();
     lua.load(r#"
         local players=game.Players
         local p=players.Tester
         local early=Instance.new("Model",workspace)
         local rig=Instance.new("Model",workspace)
+        events = ""
+        p:GetPropertyChangedSignal("Character"):Connect(function() events ..= "C" end)
+        p.CharacterAdded:Connect(function(model) events ..= model == rig and "+R" or "+E" end)
+        p.CharacterRemoving:Connect(function(model) events ..= model == rig and "-R" or "-E" end)
         assert(players:GetPlayerFromCharacter(rig)==nil)
         rig.Name="Tester"
         assert(players:GetPlayerFromCharacter(rig)==p,"miss cached across rename")
@@ -69,9 +125,16 @@ fn streamed_character_lookup_tracks_local_changes_between_receipts() {
         assert(players:GetPlayerFromCharacter(rig)==nil)
         rig.Parent=workspace
         assert(p.Character==rig and players:GetPlayerFromCharacter(rig)==p)
+        p.Name="Other"
+        p.Name="Tester"
         p.Character=nil
         assert(p.Character==nil and players:GetPlayerFromCharacter(rig)==nil)
+        rig.Parent=nil
+        rig.Parent=workspace
     "#).exec().unwrap();
+    let report = super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(lua.globals().get::<String>("events").unwrap(), "C+RC-R+EC-E+RC-RC+RC-RC+RC-R");
 }
 
 #[test]
@@ -422,6 +485,83 @@ fn debris_overflow_uses_full_destruction_and_keeps_new_items_queued() {
 }
 
 #[test]
+fn actor_debris_overflow_reaches_objects_missing_from_its_fork() -> mlua::Result<()> {
+    let (lua, root) = setup();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let peer = Lua::new();
+    world::install(&peer, &actor)?;
+    signals::install(&peer, &actor)?;
+    services::install(&peer, &actor)?;
+    lua.load(r#"
+        local d = game:GetService("Debris")
+        oldest = Instance.new("Folder", game)
+        second = Instance.new("Folder", game)
+        d:AddItem(oldest, 60)
+        d:AddItem(second, 60)
+        for i = 1, 998 do d:AddItem(game.TaggedPart, 60) end
+    "#).exec()?;
+    peer.load("game:GetService('Debris'):AddItem(game.TaggedPart, 60)").exec()?;
+    drop(peer);
+    drop(actor);
+    services::tick(&lua, &root)?;
+    lua.load("assert(oldest.Parent == nil and second.Parent == game and game.TaggedPart)").exec()?;
+    Ok(())
+}
+
+#[test]
+fn actor_debris_survives_vm_exit_and_only_ticks_in_its_root_world() -> mlua::Result<()> {
+    let (lua, root) = setup();
+    let (other_lua, other) = setup();
+    {
+        let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+        let peer = Lua::new();
+        world::install(&peer, &actor)?;
+        signals::install(&peer, &actor)?;
+        services::install(&peer, &actor)?;
+        peer.load("game:GetService('Debris'):AddItem(game.TaggedPart, 0)").exec()?;
+        services::tick(&peer, &actor)?;
+        assert!(actor.borrow().nodes.is_live("part"));
+    }
+    services::tick(&other_lua, &other)?;
+    assert!(other.borrow().nodes.is_live("part"));
+    services::tick(&lua, &root)?;
+    assert!(!root.borrow().nodes.is_live("part"));
+    Ok(())
+}
+
+#[test]
+fn debris_earlier_deadline_wakes_an_idle_queue() -> mlua::Result<()> {
+    let (lua, world) = setup();
+    lua.load("d=game:GetService('Debris'); slow=Instance.new('Folder',game); d:AddItem(slow,60)").exec()?;
+    services::tick(&lua, &world)?;
+    for _ in 0..2 {
+        lua.load("fast=Instance.new('Folder',game); d:AddItem(fast,0)").exec()?;
+        services::tick(&lua, &world)?;
+        lua.load("assert(fast.Parent==nil and slow.Parent==game)").exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn debris_timer_does_not_follow_a_reused_replication_id() -> mlua::Result<()> {
+    let (lua, world) = setup();
+    lua.load("game:GetService('Debris'):AddItem(game.TaggedPart, 0)").exec()?;
+    world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"remove","sequence":2,"id":"part"}
+        ]}), None)?;
+    world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"create","sequence":3,"node":{"id":"part","class_name":"Part",
+                "name":"Replacement","parent":"game","server_owned":true}}
+        ]}), None)?;
+    assert!(world.borrow().nodes.is_live("part"));
+    services::tick(&lua, &world)?;
+    assert!(world.borrow().nodes.is_live("part"), "old timer destroyed replacement");
+    Ok(())
+}
+
+#[test]
 fn debris_zero_lifetime_destroys_the_local_item_on_tick() {
     let (lua, world) = setup();
     lua.load(
@@ -604,6 +744,130 @@ fn collection_membership_follows_local_subtrees_and_destruction() {
     lua.load("assert(#collection:GetTagged('watch')==0); folder:Destroy()").exec().unwrap();
     collection_pump(&lua,&sched);
     assert_eq!(lua.load("return #events").eval::<usize>().unwrap(),4);
+}
+
+#[test]
+fn collection_membership_queues_tags_until_the_instance_arrives() {
+    for early in [
+        json!({"kind":"set_tags","sequence":2,"id":"late","tags":["watch"]}),
+        json!({"kind":"set_property","sequence":2,"id":"late","fields":{"Parent":"game"},
+            "tag_snapshot":{"collection_tags":["watch"]}}),
+    ] {
+        for same_batch in [false, true] {
+            check_queued_membership(early.clone(), same_batch);
+        }
+    }
+    fn check_queued_membership(early: serde_json::Value, same_batch: bool) {
+        let (lua, ctx, sched) = collection_runtime();
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let create = json!({"kind":"create","sequence":3,"node":{
+            "id":"late","class_name":"Folder","name":"late","parent":"game"
+        }});
+        let actions = if same_batch { vec![early, create] } else {
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":2,"actions":[early]
+            }), None).unwrap();
+            collection_pump(&lua, &sched);
+            assert_eq!(lua.load("return #events").eval::<usize>().unwrap(), 0);
+            vec![create]
+        };
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":3,"actions":actions
+        }), None).unwrap();
+        collection_pump(&lua, &sched);
+        assert_eq!(lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "+late");
+        lua.load("assert(collection:GetTagged('watch')[1] == game.late)").exec().unwrap();
+    }
+}
+
+#[test]
+fn collection_membership_recreated_id_uses_updates_after_removal() {
+    for removed in ["late", "outer"] {
+        for split in [0, 1, 2] {
+            check_recreation(removed, split);
+        }
+    }
+    fn check_recreation(removed: &str, split: usize) {
+        let (lua, ctx, sched) = collection_runtime();
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let apply = |sequence, actions| world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":sequence,"actions":actions
+        }), None);
+        apply(3, json!([
+            {"kind":"create","sequence":2,"node":{"id":"outer","class_name":"Folder","parent":"game"}},
+            {"kind":"create","sequence":3,"node":{"id":"late","name":"old","class_name":"Folder","parent":"outer"}}
+        ])).unwrap();
+        lua.load("game.ChildAdded:Connect(function(item) table.insert(events, 'child:'..item.Name) end)").exec().unwrap();
+        let rows = json!([
+            {"kind":"remove","sequence":4,"id":removed},
+            {"kind":"set","sequence":5,"id":"late","fields":{"Parent":"game","Name":"fresh"},
+                "tag_snapshot":{"collection_tags":["watch"]},
+                "attribute_snapshot":{"attributes_known":true,"attributes":{"Score":42}}},
+            {"kind":"create","sequence":6,"node":{"id":"late","class_name":"Folder"}}
+        ]);
+        let rows = rows.as_array().unwrap();
+        if split > 0 {
+            apply(3 + split, json!(&rows[..split])).unwrap();
+            collection_pump(&lua, &sched);
+            lua.load("assert(#events == 0)").exec().unwrap();
+        }
+        apply(6, json!(&rows[split..])).unwrap();
+        collection_pump(&lua, &sched);
+        assert_eq!(lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "+fresh,child:fresh", "split {split}");
+        lua.load("assert(game.fresh:GetAttribute('Score') == 42 and collection:GetTagged('watch')[1] == game.fresh)").exec().unwrap();
+    }
+}
+
+#[test]
+fn collection_membership_pending_snapshot_replaces_only_tags() {
+    let (lua, ctx, sched) = collection_runtime();
+    ctx.borrow_mut().tolerate_unknown_sets = true;
+    let apply = |sequence, actions| world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":sequence,"actions":actions
+    }), None);
+    apply(3, json!([
+        {"kind":"set","sequence":2,"id":"late","fields":{"Name":"saved","Parent":"game"}},
+        {"kind":"set_tags","sequence":3,"id":"late","tags":["watch"]}
+    ])).unwrap();
+    assert!(apply(4, json!([
+        {"kind":"set","sequence":4,"id":"late","tag_snapshot":{"collection_tags":["duplicate","duplicate"]}}
+    ])).is_err());
+    assert!(ctx.borrow().queued_tags("late").is_some());
+    apply(5, json!([
+        {"kind":"set","sequence":4,"id":"late","tag_snapshot":{"collection_tags_known":false,"collection_tags":[]}},
+        {"kind":"create","sequence":5,"node":{"id":"late","class_name":"Folder"}}
+    ])).unwrap();
+    collection_pump(&lua, &sched);
+    assert!(ctx.borrow().queued_tags("late").is_none());
+    lua.load("assert(game.saved and #events == 0 and #collection:GetTagged('watch') == 0)").exec().unwrap();
+}
+
+#[test]
+fn collection_membership_rejects_stale_queued_tags() {
+    let (lua, ctx, sched) = collection_runtime();
+    ctx.borrow_mut().tolerate_unknown_sets = true;
+    let apply = |sequence, actions| world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":sequence,"actions":actions
+    }), None);
+    apply(3, json!([
+        {"kind":"set_tags","sequence":2,"id":"late","tags":["watch"]},
+        {"kind":"set_tags","sequence":3,"id":"clear","tags":["watch"]}
+    ])).unwrap();
+    assert!(apply(5, json!([
+        {"kind":"create","sequence":4,"node":{"id":"late","class_name":"Folder","parent":"game"}},
+        {"kind":"invalid","sequence":5}
+    ])).is_err());
+    assert!(ctx.borrow().queued_tags("late").is_some());
+    apply(6, json!([
+        {"kind":"remove","sequence":4,"ids":["late"]},
+        {"kind":"create","sequence":5,"node":{"id":"late","class_name":"Folder","parent":"game"}},
+        {"kind":"create","sequence":6,"node":{"id":"clear","class_name":"Folder","parent":"game",
+            "collection_tags_known":true,"collection_tags":[]}}
+    ])).unwrap();
+    collection_pump(&lua, &sched);
+    assert!(ctx.borrow().queued_tags("late").is_none());
+    assert!(ctx.borrow().queued_tags("clear").is_none());
+    lua.load("assert(#events == 0 and #collection:GetTagged('watch') == 0)").exec().unwrap();
 }
 
 #[test]
@@ -907,7 +1171,8 @@ fn run_service_exposes_run_mode_and_session_local_rendering_and_focus_state() {
         assert(run:IsEdit() == false)
         assert(run:IsRunMode() == false)
         assert(run.RunState == Enum.RunState.Running)
-        assert(run.FrameNumber == 1)
+        -- No local frame has run, even though the snapshot sequence is 1.
+        assert(run.FrameNumber == 0)
         assert(not pcall(function() run.FrameNumber = 5 end))
         assert(not pcall(function() run.RunState = Enum.RunState.Stopped end))
         assert(pcall(function() run:IsRunMode(true) end))
@@ -1226,6 +1491,15 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
     signals::install(&lua, &world).unwrap();
     services::install(&lua, &world).unwrap();
 
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    lua.load(r#"
+        added = {}
+        game:GetService("CollectionService"):GetInstanceAddedSignal("quest"):Connect(function(item)
+            table.insert(added, item)
+        end)
+    "#).exec().unwrap();
+
     // Add a tagged workspace stub and a tagged detached stub via delta where
     // the worker delta omits `collection_tags` so both remain unmaterialized stubs.
     store
@@ -1244,6 +1518,8 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
                         "parent": "ws",
                         "properties": {},
                         "collection_tags": ["quest", "loot"],
+                        "attributes": {"Level": 7},
+                        "attributes_known": true,
                         "collection_tags_known": true
                     }
                 },
@@ -1295,7 +1571,48 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
             }
         ]
     });
+    // Full nodes with inline tags must inherit the same attributes as compact stubs.
+    let mut inline = worker_delta.clone();
+    inline["actions"][0]["node"]["collection_tags"] = json!(["quest"]);
+    let mut full = World::from_snapshot(&host_snapshot, Some(&view)).unwrap();
+    full.apply_delta(&inline, Some(&view2)).unwrap();
+    assert_eq!(full.nodes.attribute("tagged_stub", "Level"), Some(json!(7)));
+    assert_eq!(full.nodes.attributes_known("tagged_stub"), Some(true));
+
+    let mut cleared = worker_delta.clone();
+    cleared["actions"][0]["node"]["attributes"] = json!({});
+    let mut empty = World::from_snapshot(&host_snapshot, Some(&view)).unwrap();
+    empty.apply_delta(&cleared, Some(&view2)).unwrap();
+    assert_eq!(empty.nodes.attribute("tagged_stub", "Level"), None);
+    assert_eq!(empty.nodes.attributes_known("tagged_stub"), Some(true));
+
+    let mut snapshot = base_snapshot.clone();
+    snapshot["sequence"] = json!(3);
+    snapshot["nodes"].as_array_mut().unwrap().push(worker_delta["actions"][0]["node"].clone());
+    let restored = World::from_snapshot(&snapshot, Some(&view2)).unwrap();
+    assert_eq!(restored.nodes.attribute("tagged_stub", "Level"), Some(json!(7)));
+    assert_eq!(restored.nodes.attributes_known("tagged_stub"), Some(true));
+    assert_eq!(restored.nodes.tags_of("tagged_stub").unwrap().len(), 2);
+    let last = snapshot["nodes"].as_array_mut().unwrap().last_mut().unwrap();
+    last["attributes"] = json!({});
+    last["collection_tags"] = json!([]);
+    let restored = World::from_snapshot(&snapshot, Some(&view2)).unwrap();
+    assert_eq!(restored.nodes.attribute("tagged_stub", "Level"), None);
+    assert!(restored.nodes.tags_of("tagged_stub").unwrap().is_empty());
+
+    // A final projection must not leak a later set_tags into the create receipt.
+    let actions = [
+        worker_delta["actions"][0].clone(),
+        json!({"kind":"set_tags","sequence":3,"id":"tagged_stub","tags":["quest","loot"]}),
+    ];
+    let mut receipt = super::collection_events::prepare_shared(&world, &actions, Some(1), Some(&view2), &HashMap::new());
+    receipt.publish(&lua, &world, 0).unwrap();
+    collection_pump(&lua, &sched);
+    lua.load("assert(#added == 0)").exec().unwrap();
+
     world::apply_delta_with_lua(&lua, &world, &worker_delta, Some(&view2)).unwrap();
+    collection_pump(&lua, &sched);
+    lua.load("assert(#added == 1 and added[1] == workspace.TaggedStub, #added)").exec().unwrap();
 
     {
         let state = world.borrow();
@@ -1320,6 +1637,7 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
         assert(#all_tags == 2 and all_tags[1] == "loot" and all_tags[2] == "quest")
 
         local target = workspace.TaggedStub
+        assert(target:GetAttribute("Level") == 7 and target:GetAttributes().Level == 7)
         assert(cs:HasTag(target, "quest") == true)
         assert(cs:HasTag(target, "missing") == false)
         assert(target:HasTag("loot") == true)
@@ -1345,6 +1663,24 @@ fn collection_service_projected_stubs_stay_unmaterialized_across_tag_queries() {
         state.nodes.peek("detached_stub").is_none(),
         "Projected tag queries must keep detached_stub unmaterialized"
     );
+    drop(state);
+    lua.load(r#"
+        local cs = game:GetService("CollectionService")
+        local p = workspace.TaggedStub
+        p:SetAttribute("Score", 1)
+        assert(p:GetAttributes().Level == 7 and p:GetAttribute("Score") == 1)
+        assert(p:HasTag("quest") and cs:HasTag(p, "loot"), "tags lost after local edit")
+        assert(#cs:GetTagged("quest") == 1 and #cs:GetAllTags() == 2)
+        p:RemoveTag("quest")
+        assert(not p:HasTag("quest") and #cs:GetTagged("quest") == 0)
+        assert(table.concat(cs:GetAllTags(), ",") == "loot")
+        p.Parent = nil
+        assert(#cs:GetAllTags() == 0)
+        p.Parent = workspace
+        assert(cs:GetTagged("loot")[1] == p)
+        p:RemoveTag("loot")
+        assert(#cs:GetAllTags() == 0 and #p:GetTags() == 0)
+    "#).exec().unwrap();
 }
 
 #[test]
@@ -2694,6 +3030,90 @@ fn teleport_service_auto_provisions_records_bounded_requests_options_settings_gu
 }
 
 #[test]
+fn queued_character_resumes_waiter_when_model_streams_in() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::time::{Duration, Instant};
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for (same_batch, projected) in [(false, false), (true, false), (false, true), (true, true)] {
+        let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"players"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"}
+        ]});
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &sched)?;
+        crate::rust_host::install_bindings(&lua, &ctx)?;
+        let step = || {
+            let report = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        };
+        let early = json!({"kind":"set","sequence":1,"id":"p","fields":{
+            "Character":{"$ref":"avatar"},"AppearanceDidLoad":true
+        }});
+        let create = json!({"kind":"create","sequence":2,"node":{
+            "id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{}
+        }});
+        let mut store = WorldStore::from_snapshot(&snapshot).unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[create]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), projection.clone());
+        let actions = if same_batch { vec![early, create] } else {
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":1,"actions":[early]
+            }), None)?;
+            vec![create]
+        };
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":2,"local_player":"p","actions":actions
+        }), projected.then_some(&view))?;
+        lua.load(r#"
+            local p = game.Players.LocalPlayer
+            assert(not p:HasAppearanceLoaded())
+            count = 0
+            p.CharacterAdded:Connect(function(model)
+                assert(model == p.Character)
+                count += 1
+            end)
+            task.spawn(function() arrived = p.CharacterAdded:Wait() end)
+        "#).exec()?;
+        step();
+        for sequence in [3, 4] {
+            let actions = if sequence == 3 { json!([{"kind":"create","sequence":3,"node":{
+                "id":"avatar","class_name":"Model","name":"Avatar","parent":"game"
+            }}]) } else { json!([]) };
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":sequence,"actions":actions
+            }), None)?;
+            step();
+        }
+        assert_eq!(lua.load("return count, arrived == game.Avatar, game.Players.LocalPlayer:HasAppearanceLoaded()")
+            .eval::<(i32, bool, bool)>()?, (1, true, true));
+        let clear = json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":5,"id":"p","fields":{"Character":null}}
+        ]});
+        store.apply_delta(&clear).unwrap();
+        let cleared = SharedWorldView::projected(store.view(), projection.clone());
+        world::apply_delta_with_lua(&lua, &ctx, &clear, projected.then_some(&cleared))?;
+        step();
+        lua.load(r#"
+            local p = game.Players.LocalPlayer
+            assert(p.Character == nil and not p:HasAppearanceLoaded() and count == 1)
+        "#).exec()?;
+        if projected {
+            assert!(ctx.borrow().nodes["p"].properties.local("Character").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn appearance_completion_is_bound_to_the_current_character() {
     let snapshot = json!({"version":1,"sequence":0,"services":{"Players":"players"},
         "local_player":"p","nodes":[
@@ -3022,6 +3442,12 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
         dgt2 > dgt1,
         "DistributedGameTime must advance with VM uptime: {dgt2} <= {dgt1}"
     );
+    super::frame_phases::step(&lua, &world, &sched, Instant::now(), dgt2 * 0.5, Duration::from_millis(50)).unwrap();
+    let first = lua.load("return workspace.DistributedGameTime").eval::<f64>().unwrap();
+    assert!(first >= dgt2);
+    super::frame_phases::step(&lua, &world, &sched, Instant::now(), dgt2, Duration::from_millis(50)).unwrap();
+    let second = lua.load("return workspace.DistributedGameTime").eval::<f64>().unwrap();
+    assert!((second - dgt2 * 1.5).abs() < 1e-8);
 
     let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
     assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -3645,8 +4071,10 @@ fn get_tagged_index_matches_a_full_scan_through_random_edits() {
                 item.Name = 'n' .. round
             end
             end)
+            local all = {}
             for _, tag in ipairs(tags) do
                 local expected = scan(tag)
+                if next(expected) then table.insert(all, tag) end
                 local got = collection:GetTagged(tag)
                 local count = 0
                 for _ in pairs(expected) do count += 1 end
@@ -3655,6 +4083,11 @@ fn get_tagged_index_matches_a_full_scan_through_random_edits() {
                     assert(expected[item], ('round %d tag %s: unexpected %s'):format(round, tag, item:GetFullName()))
                 end
             end
+            local visible = {}
+            for _, tag in collection:GetAllTags() do
+                if table.find(tags, tag) then table.insert(visible, tag) end
+            end
+            assert(table.concat(visible,",") == table.concat(all,","), "GetAllTags round "..round)
         end
     "#).exec().unwrap();
 }

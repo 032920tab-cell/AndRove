@@ -161,6 +161,7 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
     let disposed = false;
     let busy = false;
     let sample: number | null = null;
+    let shadowMetrics = false;
     let failures = 0;
     let timer = 0;
     let presented = 0;
@@ -211,7 +212,10 @@ function Stage({ instance, mode }: { instance: Instance; mode: SizeMode }) {
       const started = performance.now();
       let delay = FRAME_MS;
       try {
-        const reply = await call<RenderReply>("ui_render", sample == null ? { instance: id, parts: true } : { instance: id, after: sample, parts: true });
+        const reply = await call<RenderReply>("ui_render", {
+          instance: id, after: sample ?? undefined, parts: true, metrics: world.renderMetrics(shadowMetrics) ?? undefined,
+        });
+        shadowMetrics = reply?.shadowMetrics === true;
         if (disposed) return;
         const recovered = failures > 0;
         failures = 0;

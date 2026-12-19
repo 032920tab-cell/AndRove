@@ -153,7 +153,7 @@ pub struct ReceivedPhysicsSnapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MovementIntent {
-    /// World-space input; Y is ignored and X/Z strength is capped at one.
+    /// World-space input; Y is used when swimming. Strength is capped at one.
     pub direction: [f64; 3],
 }
 
@@ -406,6 +406,31 @@ pub(crate) struct ContactPoint {
     pub yaw: f64,
 }
 
+#[derive(Debug)]
+struct RelativeSpin {
+    relative: [f64;3],
+    support: [f64;3],
+    torque: f64,
+    reference: Option<usize>,
+}
+
+#[derive(Debug)]
+struct MotorGroup {
+    free_yaw: bool,
+    direct_local: Option<[f64;3]>,
+    relative: Vec<RelativeSpin>,
+    initial_rate: Option<[f64;3]>,
+    references: Vec<Option<usize>>,
+    initial: Vec<crate::rust_host::frame_phases::local_physics::ReactionState>,
+    tensors: Vec<[[f64;3];3]>,
+    inverse: [[f64; 3]; 3],
+    orientations: Vec<crate::rust_host::frame_phases::local_physics::OwnedOrientation>,
+    drives: Vec<crate::rust_host::frame_phases::local_physics::AngularDrive>,
+}
+
+#[derive(PartialEq, Eq)]
+enum JumpContact { None, Stroke, Launch }
+
 /// Predicts the received local character in memory; no transport is attached.
 #[derive(Clone, Debug)]
 pub struct LivePhysicsSimulator {
@@ -418,7 +443,19 @@ pub struct LivePhysicsSimulator {
     free_motion: bool,
     flying: bool,
     active_state: Option<u8>,
+    stroke_pending: bool,
     mover_velocity: Option<[f64; 3]>,
+    mover_axes: humanoid_motion::MoverAxes,
+    mover_max_accel: Option<humanoid_motion::MoverLimit>,
+    vertical_accel: f64,
+    motor_spin: Option<[f64; 3]>,
+    motor_cost: Option<[[f64; 3]; 3]>,
+    motor_rate: [f64; 3],
+    motor_group: Option<Arc<MotorGroup>>,
+    motor_impulses: Vec<[f64; 3]>,
+    motor_elapsed: f64,
+    reactions: Vec<crate::rust_host::frame_phases::local_physics::ReactionState>,
+    orientation_rows: Vec<crate::rust_host::frame_phases::local_physics::OwnedCorrection>,
     velocity_pending: bool,
     launch_drift: [f64; 2],
     gravity: f64,
@@ -426,6 +463,14 @@ pub struct LivePhysicsSimulator {
     /// Collision geometry (oriented primitive shapes in a spatial grid).
     surfaces: Arc<CollisionWorld>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
+    streamed_water: Option<Arc<crate::save_game::terrain::Liquid>>,
+    replay_water: Option<Option<Arc<prediction_rewind::WaterWindow>>>,
+    replay_pool: Option<Option<Arc<CollisionWorld>>>,
+    sampled_support: Option<SupportSample>,
+    replay_support: Option<SupportSample>,
+    // Horizontal floor velocity at the end of the last simulated step.
+    // The live motion map and character dimensions may already be newer.
+    running_base: [f64; 2],
     /// The Humanoid controller's state machine and floor contact.
     motion: humanoid_motion::Motion,
     /// Hip height below the root (HipHeight; R6 adds its leg length).
@@ -495,13 +540,31 @@ impl LivePhysicsSimulator {
             free_motion: false,
             flying: false,
             active_state: None,
+            stroke_pending: false,
             mover_velocity: None,
+            mover_axes: humanoid_motion::MoverAxes::Full,
+            mover_max_accel: None,
+            vertical_accel: 0.,
+            motor_spin: None,
+            motor_cost: None,
+            motor_rate: [0.; 3],
+            motor_group: None,
+            motor_impulses: Vec::new(),
+            motor_elapsed: 0.,
+            reactions: Vec::new(),
+            orientation_rows: Vec::new(),
             velocity_pending: false,
             launch_drift: [0.; 2],
             gravity,
             walk_speed,
             surfaces,
             floor_motion: Arc::default(),
+            streamed_water: None,
+            replay_water: None,
+            replay_pool: None,
+            sampled_support: None,
+            replay_support: None,
+            running_base: [0.; 2],
             motion,
             leg_height: 0.0,
             max_slope_angle: humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE,
@@ -569,7 +632,9 @@ impl LivePhysicsSimulator {
             may_walk: self.facing.may_walk(self.active_state),
             forced,
             mover_velocity: self.mover_velocity,
-            no_gravity: self.flying,
+            mover_axes: self.mover_axes,
+            mover_max_accel: self.mover_max_accel,
+            no_gravity: self.flying && self.vertical_accel == 0.,
             keep_velocity: self.free_motion || self.velocity_pending,
             facing,
             floor_hint,
@@ -577,25 +642,120 @@ impl LivePhysicsSimulator {
     }
 
     fn motion_params(&self) -> humanoid_motion::Params {
-        humanoid_motion::Params::new(self.walk_speed, self.stepper.gravity, self.max_slope_angle)
+        let mut params = humanoid_motion::Params::new(self.walk_speed, self.stepper.gravity, self.max_slope_angle);
+        if self.vertical_accel != 0. {
+            params.gravity = if self.flying { 0. } else { params.gravity } - self.vertical_accel;
+        }
+        params
+    }
+
+    fn has_water(&self) -> bool {
+        self.streamed_water.is_some() || self.replay_pool.as_ref().unwrap_or(&self.surfaces.water).is_some()
+            || matches!(self.replay_water, Some(Some(_)))
+    }
+
+    fn immersion(&mut self, position: [f64; 3], half: [f64; 3]) -> f64 {
+        let snapshot = self.replay_pool.as_ref().unwrap_or(&self.surfaces.water)
+            .as_ref().map_or(0., |pool| pool.water_fraction(position, half, &mut self.scratch));
+        if let Some(window) = &self.replay_water {
+            let Some(window) = window else { return snapshot };
+            if let Some(depth) = window.sample(position,half) { return snapshot.max(depth); }
+        }
+        let Some(grid) = &self.streamed_water else { return snapshot };
+        let lo = [0,1,2].map(|i| position[i] - half[i]);
+        let hi = [0,1,2].map(|i| position[i] + half[i]);
+        if snapshot >= 1. || !grid.may_overlap(lo, hi) { return snapshot; }
+        // The same pool can be present in both sources. Never count it twice.
+        let water = crate::rust_host::geometry::terrain_voxels::water::received(
+            grid, 1, position, &rove_client_core::physics::IDENTITY_ROTATION, half.map(|v| 2.*v));
+        snapshot.max(water.fraction)
     }
 
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
-        input: &humanoid_motion::Input) {
+        input: &humanoid_motion::Input, swim_y: f64, goal: Option<[f64; 3]>) {
+        use crate::rust_host::frame_phases::local_physics::{deep_enough, SWIM_SPEED};
+        let mut input = *input;
+        let stroke = std::mem::take(&mut self.stroke_pending);
+        if let Some(grip) = self.motion.grip {
+            input.facing = grip;
+        }
+        let swimming = self.has_water() && input.forced.is_none()
+            && !input.keep_velocity && input.mover_velocity.is_none()
+            && self.motion.allows_state(humanoid_motion::SWIMMING)
+            && deep_enough(self.motion.water_state(),
+                self.immersion(self.motion.position, dims.root_half));
+        if swimming {
+            // Re-aim in three dimensions on every wet step, including
+            // the first step inside water and steps replayed after a correction.
+            let [x, mut y, z] = if let Some(target) = goal {
+                let d = [0,1,2].map(|i| target[i] - self.motion.position[i]);
+                let stride = params.walk_speed * SWIM_SPEED * self.stepper.step_seconds;
+                let scale = d[0].hypot(d[2]).hypot(d[1]).max(stride);
+                if scale > 1e-9 { d.map(|v| v / scale) } else { [0.;3] }
+            } else {
+                [input.move_dir[0], swim_y, input.move_dir[2]]
+            };
+            if stroke { y = 1.; }
+            let speed = if input.may_walk {
+                params.walk_speed * SWIM_SPEED / x.hypot(z).hypot(y).max(1.)
+            } else { 0. };
+            input.forced = Some(humanoid_motion::SWIMMING);
+            input.mover_velocity = Some([x * speed, y * speed, z * speed]);
+            input.mover_axes = humanoid_motion::MoverAxes::Full;
+            input.mover_max_accel = None;
+            input.floor_hint = None;
+            self.motion.sliding = false;
+            self.launch_drift = [0.; 2];
+        }
         let climb = self.motion.allows_state(humanoid_motion::CLIMBING);
-        let [x, z] = self.launch_drift;
-        let [px, _, pz] = self.motion.position;
+        // If this step finds no support, continue with the last contact's
+        // velocity. A new support replaces it, and a jump samples its own.
+        let leaving = self.motion.grounded && !swimming && !input.keep_velocity
+            && self.vertical_free() && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED);
+        if leaving {
+            self.launch_drift = self.running_base;
+        }
+        let mut params = *params;
+        params.launch_drift = self.launch_drift;
+        // Line movers also need the absolute steering base after the cast.
+        let [x, z] = if leaving || input.mover_velocity.is_some() { self.launch_drift } else { [0.; 2] };
+        let position = self.motion.position;
         let moving = &self.floor_motion;
-        self.motion.step_with_contacts(&self.surfaces, dims, params, input, self.stepper.step_seconds,
+        let sampled = &mut self.sampled_support;
+        let replay = self.replay_support;
+        let previous_state = self.motion.state;
+        self.motion.step_with_contacts(&self.surfaces, dims, &params, &input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |floor| {
                 if let Some(f) = floor {
-                    if let Some(m) = moving.get(&f.collider) {
-                        return (m.at([px, f.height, pz]), m.spin[1], [0.; 2]);
+                    let contact = SupportSample::resolve(f.collider, moving, replay);
+                    *sampled = Some(contact);
+                    if let Some(m) = contact.motion {
+                        return (m.at(f.support_point(position, dims.root_half)), m.spin[1], [0.; 2]);
                     }
                 }
                 let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
                 (base, 0., [0.; 2])
-            }, |_, _| {});
+            }, |_, hit| {
+                if let Some(hit) = hit { hit.clip_launch(&mut self.launch_drift); }
+            });
+        if swimming {
+            self.motion.grounded = false;
+            self.motion.floor = None;
+        }
+        self.running_base = [0.; 2];
+        if let Some(floor) = self.motion.floor {
+            // A motor may suppress transport, but running speed is still
+            // relative to the floor. Record that contact for replay too.
+            let contact = SupportSample::resolve(floor.collider, moving, replay);
+            *sampled = Some(contact);
+            if let Some(m) = contact.motion {
+                let [vx, _, vz] = m.at(floor.support_point(self.motion.position, dims.root_half));
+                self.running_base = [vx, vz];
+            }
+        }
+        if self.motion.state != previous_state {
+            self.motion.record_entry_speed(self.gait_speed());
+        }
         if self.motion.grounded || self.motion.state == humanoid_motion::CLIMBING {
             self.launch_drift = [0.; 2];
         }
@@ -606,9 +766,13 @@ impl LivePhysicsSimulator {
         self.motion.state
     }
 
-    /// The controller's state changes since the last call, oldest first.
-    pub(crate) fn take_state_transitions(&mut self) -> Vec<u8> {
-        self.motion.take_transitions()
+    fn gait_speed(&self) -> f64 {
+        let [x, y, z] = self.motion.velocity;
+        match self.motion.state {
+            humanoid_motion::SWIMMING => x.hypot(z).hypot(y),
+            humanoid_motion::CLIMBING => y,
+            _ => 0.,
+        }
     }
 
     /// Reconcile only a newer received pose with the same own-character binding.
@@ -672,6 +836,8 @@ impl LivePhysicsSimulator {
         self.received_revision = revision;
         self.received_at_monotonic = received_at_monotonic;
         self.state = body;
+        self.stroke_pending = false;
+        self.running_base = [0.; 2];
         self.launch_drift = [0.; 2];
         self.velocity_pending = false;
         self.gravity = gravity;
@@ -736,6 +902,8 @@ impl LivePhysicsSimulator {
             );
         }
         let mut input = self.motion_input(intent.direction, None);
+        let [x, y, z] = intent.direction;
+        let swim_y = y / x.hypot(z).max(1.);
         // Count only fixed steps ending by the deadline, including the
         // fractional step carried from the preceding frame.
         let steering_seconds = walk.as_ref().map_or(capped_delta, |w|
@@ -743,32 +911,45 @@ impl LivePhysicsSimulator {
         let cutoff = (steering_seconds < capped_delta).then(||
             self.stepper.clone().advance(steering_seconds).fixed_steps);
         let clock = self.stepper.advance(capped_delta);
-        // A single steering decision drives every fixed step in this frame.
-        // Don't walk through a nearby destination and reverse on every tick.
-        // Only limit the commanded walk, never an impulse or a mover.
-        if let Some(remaining) = walk.as_ref().map(|w| w.remaining) {
-            let travel = self.walk_speed * cutoff.unwrap_or(clock.fixed_steps) as f64 * self.stepper.step_seconds;
-            if travel > remaining {
-                let scale = remaining / travel;
-                input.move_dir[0] *= scale;
-                input.move_dir[2] *= scale;
-            }
-        }
+        let stride = self.walk_speed * self.stepper.step_seconds;
         let dims = self.dimensions();
         let params = self.motion_params();
         self.sync_motion_from_body();
         self.motion.contacts = 0;
         self.contact_path.clear();
         self.contact_path.push(ContactPoint { position:self.motion.position, yaw:0. });
+        let initial = self.rotation;
+        let mut swept_yaw = 0.;
         for step in 0..clock.fixed_steps {
             if cutoff == Some(step) {
                 if let Some(window) = walk.as_mut() {
-                    window.at_deadline = Some(self.motion.position);
+                    window.at_deadline = Some(WalkSample {
+                        position: self.motion.position, grounded: self.motion.grounded, state: self.motion.state,
+                    });
                 }
                 input.move_dir = [0.; 3];
             }
-            self.step_motion(&dims, &params, &input);
-            self.contact_path.push(ContactPoint { position:self.motion.position, yaw:0. });
+            let active = cutoff.is_none_or(|end| step < end);
+            let goal = walk.as_ref().filter(|_| active).map(|w| w.goal);
+            if let Some(target) = goal {
+                input.move_dir = crate::movement_math::walk_steering(self.motion.position, target, stride);
+            }
+            self.step_motion(&dims, &params, &input, if active { swim_y } else { 0. }, goal);
+            if let Some(target) = self.motor_spin {
+                let before = self.rotation;
+                self.advance_motor(target, self.stepper.step_seconds);
+                let free_yaw = self.motor_group.as_ref().is_some_and(|g| g.free_yaw);
+                if free_yaw {
+                    self.rotation = self.facing.turn(self.rotation, input.move_dir, self.stepper.step_seconds,
+                        self.active_state.or(Some(self.motion.state)), self.free_motion);
+                }
+                if !free_yaw && self.motor_rate[0] == 0. && self.motor_rate[2] == 0. {
+                    swept_yaw += self.motor_rate[1] * self.stepper.step_seconds;
+                } else if let (Some(a), Some(b)) = (prediction_facing::yaw_of(before), prediction_facing::yaw_of(self.rotation)) {
+                    swept_yaw += (b-a).sin().atan2((b-a).cos());
+                }
+            } else { self.motor_rate = [0.; 3]; }
+            self.contact_path.push(ContactPoint { position:self.motion.position, yaw:swept_yaw });
         }
         if self.flying {
             self.motion.grounded = false;
@@ -783,10 +964,13 @@ impl LivePhysicsSimulator {
             contacts: self.motion.contacts,
         };
         // AutoRotate: the Humanoid turns its root toward the move direction.
-        let initial = self.rotation;
-        self.rotation = self.facing.turn(initial, intent.direction, steering_seconds,
-            self.active_state.or(Some(self.motion.state)), self.free_motion);
-        if initial != self.rotation && clock.fixed_steps > 0 {
+        if self.motor_spin.is_some() {
+            for point in &mut self.contact_path { point.yaw -= swept_yaw; }
+        } else {
+            self.rotation = self.facing.turn(initial, intent.direction, steering_seconds,
+                self.active_state.or(Some(self.motion.state)), self.free_motion);
+        }
+        if self.motor_spin.is_none() && initial != self.rotation && clock.fixed_steps > 0 {
             let yaw = prediction_facing::yaw_of;
             if let (Some(from),Some(to)) = (yaw(initial),yaw(self.rotation)) {
                 let mut delta = (to-from).rem_euclid(std::f64::consts::TAU);
@@ -816,6 +1000,11 @@ impl LivePhysicsSimulator {
         Ok(frame)
     }
 
+    fn step_once(&mut self, direction: [f64; 3], jump: Option<f64>, floor: Option<(f64, [f64; 2])>)
+        -> Result<bool, LivePhysicsError> {
+        self.step_once_to(direction, jump, floor, None)
+    }
+
     /// One fixed simulation step (1/240 s) of server-authority prediction
     /// (`prediction_rewind`), driven by a step's input instead of wall time.
     ///
@@ -827,11 +1016,12 @@ impl LivePhysicsSimulator {
     /// colliders have none (meshes, terrain) or where the server's controller
     /// stands higher (Crossroads: 0.4-0.5 studs). Returns true when the step
     /// jumped.
-    fn step_once(
+    fn step_once_to(
         &mut self,
         direction: [f64; 3],
         jump: Option<f64>,
         floor: Option<(f64, [f64; 2])>,
+        goal: Option<[f64; 3]>,
     ) -> Result<bool, LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
@@ -842,26 +1032,31 @@ impl LivePhysicsSimulator {
         self.sync_motion_from_body();
         let mut jumped = false;
         if let Some(speed) = jump.filter(|s| s.is_finite() && *s > 0.0 && *s <= 100_000.0) {
-            if self.state.grounded
-                && self.motion.allows_state(humanoid_motion::JUMPING)
+            if self.motion.allows_state(humanoid_motion::JUMPING)
                 && !self.free_motion
-                && self.mover_velocity.is_none()
+                && self.vertical_free()
                 && self.facing.may_walk(self.active_state)
             {
-                // Running uphill gives positive vertical speed even though
-                // the previous step ended on the ground. Check contact instead.
-                let foot = self.state.center[1] - self.state.half_size[1];
-                let support = self.motion.takeoff_support(&self.surfaces, &self.dimensions(),
-                    &self.motion_params(), &mut self.scratch);
-                if support.is_some() || prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
-                {
-                    let [x, y, z] = self.takeoff_velocity(support);
-                    self.launch_drift = [x, z];
-                    self.motion.jump(speed + y);
-                    jumped = true;
-                } else {
-                    self.motion.grounded = false;
-                    self.motion.floor = None;
+                let contact = self.jump_contact();
+                if contact == JumpContact::Stroke {
+                    // Keep the held input available for takeoff at the surface.
+                    self.stroke_pending = true;
+                } else if self.state.grounded || contact == JumpContact::Launch {
+                    // Uphill motion can give positive vertical speed on the ground.
+                    let foot = self.state.center[1] - self.state.half_size[1];
+                    let support = self.motion.takeoff_support(&self.surfaces, &self.dimensions(),
+                        &self.motion_params(), &mut self.scratch);
+                    if contact == JumpContact::Launch || support.is_some()
+                        || prediction_rewind::Rewind::matches_floor(floor, self.state.center, foot)
+                    {
+                        let [x, y, z] = self.takeoff_velocity(support);
+                        self.launch_drift = [x, z];
+                        self.motion.jump(speed + y);
+                        jumped = true;
+                    } else {
+                        self.motion.grounded = false;
+                        self.motion.floor = None;
+                    }
                 }
             }
         }
@@ -885,26 +1080,79 @@ impl LivePhysicsSimulator {
         let input = self.motion_input(direction, floor.map(|(top, xz)| (top, xz, FLOOR_HALF_EXTENT)));
         let dims = self.dimensions();
         let params = self.motion_params();
-        self.step_motion(&dims, &params, &input);
+        let [x, y, z] = direction;
+        self.step_motion(&dims, &params, &input, y / x.hypot(z).max(1.), goal);
         self.state.center = self.motion.position;
         self.state.velocity = self.motion.velocity;
         self.state.grounded = self.motion.grounded && !self.flying;
-        self.rotation = self.facing.turn(self.rotation, direction, self.stepper.step_seconds,
-            self.active_state.or(Some(self.motion.state)), self.free_motion);
+        if let Some(omega) = self.motor_spin {
+            self.advance_motor(omega, self.stepper.step_seconds);
+        } else {
+            self.motor_rate = [0.; 3];
+        }
+        if self.motor_spin.is_none() || self.motor_group.as_ref().is_some_and(|g| g.free_yaw) {
+            self.rotation = self.facing.turn(self.rotation, direction, self.stepper.step_seconds,
+                self.active_state.or(Some(self.motion.state)), self.free_motion);
+        }
         self.velocity_pending = false;
         Ok(jumped)
     }
 
+    fn advance_motor(&mut self, omega: [f64; 3], seconds: f64) {
+        let omega = if let Some(local) = self.motor_group.as_ref().and_then(|g| g.direct_local) {
+            std::array::from_fn(|i| (0..3).map(|j| self.rotation[3*i+j]*local[j]).sum())
+        } else if let Some(group) = &self.motor_group {
+            self.orientation_rows.clear();
+            if self.motor_elapsed == 0. {
+                self.reactions.clone_from(&group.initial);
+                if let Some(rate) = group.initial_rate { self.motor_rate = rate; }
+            }
+            for row in &group.relative {
+                use crate::rust_host::frame_phases::local_physics::OwnedCorrection;
+                self.orientation_rows.push(OwnedCorrection::relative_spin(
+                    &self.rotation, &group.inverse, row.relative, row.support, self.motor_elapsed,
+                    row.torque * seconds, row.reference.map(|k| (k, &self.reactions[k], &group.tensors[k]))));
+            }
+            for (d, reference) in group.orientations.iter().zip(&group.references) {
+                let row = match *reference {
+                    Some(k) => d.prepare_pair(self.motion.position, &self.rotation, seconds,
+                        &group.inverse, k, &self.reactions[k], &group.tensors[k]),
+                    None => d.prepare(self.motion.position, &self.rotation, seconds,
+                        self.motor_elapsed, ([0.; 3], Some(&group.inverse))),
+                };
+                if let Some(row) = row {
+                    self.orientation_rows.push(row);
+                }
+            }
+            self.motor_elapsed += seconds;
+            let rate = crate::rust_host::frame_phases::local_physics::reaction_spin(
+                &self.rotation, self.motor_rate, [0.; 3], Some(&group.inverse), seconds,
+                &self.orientation_rows, group.drives.first(), group.drives.get(1..).unwrap_or_default(),
+                &mut self.motor_impulses, &mut self.reactions, &group.tensors,
+            ).unwrap_or(self.motor_rate);
+            for body in &mut self.reactions { body.advance(seconds); }
+            rate
+        } else { self.motor_cost.map_or(omega, |cost|
+            crate::rust_host::frame_phases::local_physics::limited_spin(
+                &self.rotation, cost, self.motor_rate, omega, seconds)) };
+        self.motor_rate = omega;
+        let speed = omega.iter().map(|v| v*v).sum::<f64>().sqrt();
+        self.rotation = crate::rust_host::frame_phases::local_physics::spin_rotation(
+            self.rotation, omega, seconds, speed,
+        );
+    }
+
     // Sample the actual contact, not a cached index that may refer to a
     // different collider after streaming. Hinted floors have no velocity.
-    fn takeoff_velocity(&self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
-        if self.free_motion || self.mover_velocity.is_some() || self.velocity_pending
+    fn takeoff_velocity(&mut self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
+        if self.free_motion || !self.vertical_free() || self.velocity_pending
             || !matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED | humanoid_motion::FREEFALL)
         { return [0.; 3]; }
         let Some(floor) = support else { return [0.; 3] };
-        let Some(motion) = self.floor_motion.get(&floor.collider) else { return [0.; 3] };
-        let [x, _, z] = self.motion.position;
-        motion.at([x, floor.height, z])
+        let contact = SupportSample::resolve(floor.collider, &self.floor_motion, self.replay_support);
+        self.sampled_support = Some(contact);
+        let Some(motion) = contact.motion else { return [0.; 3] };
+        motion.at(floor.support_point(self.motion.position, self.dimensions().root_half))
     }
 
     /// Take off relative to the seat's velocity at the rider's root.
@@ -918,6 +1166,33 @@ impl LivePhysicsSimulator {
         self.state.grounded = false;
     }
 
+    // Both jump paths can run before the next movement step notices a
+    // streamed-out ladder or a change in water level.
+    fn jump_contact(&mut self) -> JumpContact {
+        use crate::rust_host::frame_phases::local_physics::deep_enough;
+        let state = self.motion.state;
+        if !self.motion.allows_state(state) { return JumpContact::None; }
+        let launch = match state {
+            humanoid_motion::CLIMBING => {
+                let [x,z] = self.motion.grip.unwrap_or_else(|| self.motion_input([0.;3], None).facing);
+                humanoid_motion::ladder_ahead(&self.surfaces, self.motion.position, &self.dimensions(),
+                    [x,0.,z], &mut self.scratch).is_some()
+            }
+            // ChangeState can hold Swimming independently of terrain.
+            // Only automatically detected swimming needs a fresh sample.
+            humanoid_motion::SWIMMING if self.active_state == Some(state) => true,
+            humanoid_motion::SWIMMING if self.has_water() => {
+                let depth = self.immersion(self.motion.position, self.dimensions().root_half);
+                if deep_enough(humanoid_motion::JUMPING.into(), depth) {
+                    return JumpContact::Stroke;
+                }
+                deep_enough(state.into(), depth)
+            }
+            _ => false,
+        };
+        if launch { JumpContact::Launch } else { JumpContact::None }
+    }
+
     pub fn apply_jump(&mut self, speed: f64) -> Result<bool, LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
@@ -925,13 +1200,23 @@ impl LivePhysicsSimulator {
         if !speed.is_finite() || speed <= 0.0 || speed > 100_000.0 {
             return Err(LivePhysicsError::InvalidIntent);
         }
-        if !self.motion.allows_state(humanoid_motion::JUMPING) {
+        if !self.motion.allows_state(humanoid_motion::JUMPING) || !self.vertical_free() {
             return Ok(false);
         }
         self.sync_motion_from_body();
         let dims = self.dimensions();
         let params = self.motion_params();
         let support = self.motion.takeoff_support(&self.surfaces, &dims, &params, &mut self.scratch);
+        if matches!(self.motion.state, humanoid_motion::CLIMBING | humanoid_motion::SWIMMING) {
+            match self.jump_contact() {
+                JumpContact::Stroke => {
+                    self.stroke_pending = true;
+                    return Ok(true);
+                }
+                JumpContact::None if support.is_none() => return Ok(false),
+                _ => {}
+            }
+        }
         let [x, y, z] = self.takeoff_velocity(support);
         let jumped = self.motion.jump_from_support(support, speed + y);
         self.state.grounded = self.motion.grounded;
@@ -960,6 +1245,8 @@ impl LivePhysicsSimulator {
             || self.last_call_at.is_some_and(|last|now<last)
         { return Err(LivePhysicsError::InvalidIntent); }
         self.state.center=position;
+        self.running_base = [0.; 2];
+        self.stroke_pending = false;
         self.launch_drift = [0.; 2];
         self.state.grounded=false;
         self.rotation=rotation;
@@ -1008,6 +1295,10 @@ impl LivePhysicsSimulator {
         self.state.center
     }
 
+    fn vertical_free(&self) -> bool {
+        self.mover_velocity.is_none() || self.mover_axes.vertical_free()
+    }
+
     pub fn mover_velocity(&self) -> Option<[f64; 3]> {
         self.mover_velocity
     }
@@ -1016,6 +1307,41 @@ impl LivePhysicsSimulator {
         &mut self,
         velocity: Option<[f64; 3]>,
     ) -> Result<(), LivePhysicsError> {
+        self.set_mover_target(velocity, humanoid_motion::MoverAxes::Full)
+    }
+
+    fn release_mover(&mut self, direction: [f64; 3]) -> Result<(), LivePhysicsError> {
+        let had_mover = self.mover_velocity.is_some();
+        let axes = self.mover_axes;
+        self.set_mover_velocity(None)?;
+        if had_mover && !self.free_motion && !self.velocity_pending {
+            let h = crate::movement_math::horizontal_input(direction);
+            // Only release components the mover actually controlled.
+            let v = self.state.velocity;
+            self.state.velocity = axes.apply(v, [
+                h[0] * self.walk_speed,
+                v[1].min(0.),
+                h[2] * self.walk_speed,
+            ]);
+            self.sync_motion_from_body();
+        }
+        Ok(())
+    }
+
+    fn set_mover_target(
+        &mut self,
+        velocity: Option<[f64; 3]>,
+        axes: humanoid_motion::MoverAxes,
+    ) -> Result<(), LivePhysicsError> {
+        self.set_limited_mover(velocity, axes, None)
+    }
+
+    fn set_limited_mover(
+        &mut self,
+        velocity: Option<[f64; 3]>,
+        axes: humanoid_motion::MoverAxes,
+        limit: Option<humanoid_motion::MoverLimit>,
+    ) -> Result<(), LivePhysicsError> {
         if self.invalidated {
             return Err(LivePhysicsError::Invalidated);
         }
@@ -1023,14 +1349,19 @@ impl LivePhysicsSimulator {
             if v.iter().any(|c| !c.is_finite() || c.abs() > 1.0e6) {
                 return Err(LivePhysicsError::InvalidIntent);
             }
-            self.state.velocity = v;
             self.launch_drift = [0.; 2];
-            if v[1] > 0.0 {
-                self.state.grounded = false;
+            if limit.is_none() {
+                let v = axes.apply(self.state.velocity, v);
+                self.state.velocity = v;
+                if v[1] > 0.0 {
+                    self.state.grounded = false;
+                }
+                self.sync_motion_from_body();
             }
-            self.sync_motion_from_body();
         }
         self.mover_velocity = velocity;
+        self.mover_axes = axes;
+        self.mover_max_accel = limit;
         Ok(())
     }
 
@@ -1088,6 +1419,134 @@ fn received_reference(value: Option<serde_json::Value>) -> Option<String> {
     value?.get("$ref")?.as_str().map(str::to_owned)
 }
 
+fn motor_group(intent: &serde_json::Value) -> Result<Option<Arc<MotorGroup>>, LivePhysicsError> {
+    use crate::rust_host::frame_phases::local_physics::{AngularDrive, AngularTarget, inverse_wedge_tensor};
+    let value = &intent["motor_group"];
+    if value.is_null() { return Ok(None); }
+    let invalid = || LivePhysicsError::InvalidIntent;
+    use crate::rust_host::frame_phases::local_physics::SpinRow;
+    let rows = value.as_array().filter(|rows| !rows.is_empty()).ok_or_else(invalid)?;
+    let mut direct_local = None;
+    let inertia = motor_cost(intent)?;
+    let mut drives = Vec::with_capacity(rows.len());
+    let mut orientations = Vec::new();
+    let mut references = Vec::new();
+    let mut initial = Vec::new();
+    let mut tensors = Vec::new();
+    let mut slots = std::collections::HashMap::new();
+    let mut relative_rows = Vec::new();
+    let mut initial_rate = None;
+    let mut reference = |reaction: Option<(String, [[f64;3];3])>, support| {
+        let Some((id, tensor)) = reaction else { return Ok(None) };
+        if id.is_empty() || !(0..3).all(|i| tensor[i][i] > 0.) { return Err(invalid()); }
+        let inv = inverse_wedge_tensor(tensor, 1.).map_err(|_| invalid())?;
+        let k = *slots.entry(id).or_insert_with(|| {
+            tensors.push(inv);
+            initial.push(crate::rust_host::frame_phases::local_physics::ReactionState::new(support));
+            initial.len()-1
+        });
+        Ok(Some(k))
+    };
+    for row in rows {
+        let command = <SpinRow as serde::Deserialize>::deserialize(row).map_err(|_| invalid())?;
+        let valid_speed = |v: [f64; 3]| v.iter().all(|x| x.abs() <= 1e6);
+        let (target, gain, limits) = match command {
+            SpinRow::Align { offset, attachment, goal, support, kind, look, gain, speed_cap, torque, reaction } => {
+                if !(0..=5).contains(&kind) || !valid_speed(support)
+                    || !crate::physics_sender::validate_rotation(attachment)
+                    || !crate::physics_sender::validate_rotation(goal)
+                    || gain.is_some_and(|v| v <= 0.) || speed_cap.is_some_and(|v| v < 0.)
+                    || torque.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                references.push(reference(reaction, support)?);
+                orientations.push(crate::rust_host::frame_phases::local_physics::OwnedOrientation::new(
+                    offset, attachment, goal, support, kind, look, gain.unwrap_or(f64::INFINITY),
+                    speed_cap.unwrap_or(f64::INFINITY), torque.unwrap_or(f64::INFINITY)));
+                continue;
+            }
+            SpinRow::Relative { relative, support, torque, reaction, initial, resolved } => {
+                if ![relative, support, initial, resolved].into_iter().all(valid_speed)
+                    || torque.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                initial_rate.get_or_insert(initial);
+                relative_rows.push(RelativeSpin { relative, support, torque: torque.unwrap_or(f64::INFINITY),
+                    reference: reference(reaction, support)? });
+                continue;
+            }
+            SpinRow::Local { local_spin, torque, initial, resolved } => {
+                if ![local_spin, initial, resolved].into_iter().all(valid_speed)
+                    || torque.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                if rows.len() == 1 && torque.is_none() {
+                    direct_local = Some(local_spin);
+                    continue;
+                }
+                initial_rate.get_or_insert(initial);
+                (AngularTarget::Constraint { target: local_spin, local: true,
+                    max_torque: torque.unwrap_or(f64::INFINITY), reference_spin: [0.;3] }, 0., [Some(0.);3])
+            }
+            SpinRow::Constraint(target, cap) => {
+                if !valid_speed(target) || cap.is_some_and(|v| v <= 0.) { return Err(invalid()); }
+                (AngularTarget::Constraint { target, local: false, max_torque: cap.unwrap_or(f64::INFINITY),
+                    reference_spin: [0.; 3] }, 0., [Some(0.); 3])
+            }
+            SpinRow::Speed { speed, gain, limits } if valid_speed(speed) =>
+                (AngularTarget::Speed(speed), gain, limits),
+            SpinRow::Gyro { rotation, gain, damping, limits }
+                if damping >= 0. && crate::physics_sender::validate_rotation(rotation) =>
+                (AngularTarget::Orientation(rotation, damping), gain, limits),
+            _ => return Err(invalid()),
+        };
+        if gain < 0. || limits.iter().flatten().any(|v| *v < 0.) { return Err(invalid()); }
+        drives.push(AngularDrive { target, gain, limits: limits.map(|v| v.unwrap_or(f64::INFINITY)),
+            inverse_moments: [0.; 3] });
+    }
+    let inverse = if direct_local.is_some() { [[0.;3];3] } else {
+        inverse_wedge_tensor(inertia.ok_or_else(invalid)?, 1.).map_err(|_| invalid())?
+    };
+    let free_yaw = intent["yaw_driven"] == false;
+    if free_yaw && (direct_local.is_some() || !relative_rows.is_empty()
+        || drives.iter().any(|d| matches!(d.target, AngularTarget::Constraint { .. }) || d.limits[1] > 0.)) {
+        return Err(invalid());
+    }
+    Ok(Some(Arc::new(MotorGroup { free_yaw, direct_local, inverse, drives, orientations, references, initial, tensors,
+        relative: relative_rows, initial_rate })))
+}
+
+fn motor_cost(intent: &serde_json::Value) -> Result<Option<[[f64; 3]; 3]>, LivePhysicsError> {
+    let cost = &intent["motor_cost"];
+    if cost.is_null() { return Ok(None); }
+    let matrix = <[[f64; 3]; 3] as serde::Deserialize>::deserialize(cost)
+        .map_err(|_| LivePhysicsError::InvalidIntent)?;
+    if intent["motor_spin"].is_null() || !matrix.iter().flatten().all(|v| v.is_finite())
+        || !(0..3).all(|i| matrix[i][i] > 0.) {
+        return Err(LivePhysicsError::InvalidIntent);
+    }
+    Ok(Some(matrix))
+}
+
+fn motor_spin(intent: &serde_json::Value) -> Result<Option<[f64; 3]>, LivePhysicsError> {
+    let locked = intent["yaw_driven"] == true;
+    if intent["motor_spin"].is_null() { return Ok(locked.then_some([0.; 3])); }
+    let spin = received_vector_ref(intent.get("motor_spin")).ok_or(LivePhysicsError::InvalidIntent)?;
+    let tilt_only = intent["yaw_driven"] == false && intent["motor_group"].is_array() && spin == [0.;3];
+    if (!locked && !tilt_only) || spin.iter().any(|v| !v.is_finite() || v.abs() > 1e6) {
+        return Err(LivePhysicsError::InvalidIntent);
+    }
+    Ok(Some(spin))
+}
+
+fn mover_limit(intent: &serde_json::Value) -> Result<Option<humanoid_motion::MoverLimit>, LivePhysicsError> {
+    let value = &intent["mover_max_accel"];
+    if value.is_null() { return Ok(None); }
+    let limit = <humanoid_motion::MoverLimit as serde::Deserialize>::deserialize(value)
+        .map_err(|_| LivePhysicsError::InvalidIntent)?;
+    limit.valid().then_some(Some(limit)).ok_or(LivePhysicsError::InvalidIntent)
+}
+
+fn mover_axes(intent: &serde_json::Value) -> Result<humanoid_motion::MoverAxes, LivePhysicsError> {
+    let Some(raw) = intent.get("mover_axes") else { return Ok(humanoid_motion::MoverAxes::Full) };
+    <humanoid_motion::MoverAxes as serde::Deserialize>::deserialize(raw)
+        .ok().and_then(|axes| axes.normalized()).ok_or(LivePhysicsError::InvalidIntent)
+}
+
 fn received_vector_ref(value: Option<&serde_json::Value>) -> Option<[f64; 3]> {
     let value = value?;
     let values = value.get("$vector3").unwrap_or(value).as_array()?;
@@ -1137,25 +1596,20 @@ fn read_node_assembly_linear_velocity(node: &ReadOnlyNode) -> Option<[f64; 3]> {
 }
 
 fn read_node_frame_source(node: &ReadOnlyNode) -> Option<(serde_json::Value, bool)> {
-    let cf = node.property("CFrame");
-    let pv = node.property("ReplicationPV");
-    match (cf, pv) {
-        (Some(cf), None) => extract_frame_value(cf).map(|v| (v, true)),
-        (None, Some(pv)) => extract_frame_value(pv).map(|v| (v, false)),
-        (None, None) => None,
-        (Some(cf), Some(pv)) => {
-            let rev = |key| node.metadata_u64("property_revisions", key).unwrap_or(0);
-            if rev("CFrame") > rev("ReplicationPV") {
-                extract_frame_value(cf)
-                    .map(|v| (v, true))
-                    .or_else(|| extract_frame_value(pv).map(|v| (v, false)))
-            } else {
-                extract_frame_value(pv)
-                    .map(|v| (v, false))
-                    .or_else(|| extract_frame_value(cf).map(|v| (v, true)))
-            }
-        }
+    let key = node.latest_key("CFrame", "ReplicationPV");
+    let other = if key == "CFrame" { "ReplicationPV" } else { "CFrame" };
+    let read = |name: &str| extract_frame_value(node.property(name)?)
+        .map(|frame| (frame, name == "CFrame"));
+    read(key).or_else(|| read(other))
+}
+
+/// Surface reads do not need velocities or other packet metadata.
+fn read_surface_pose(node: &ReadOnlyNode) -> Option<([f64; 3], [f64; 9])> {
+    let key = node.latest_key("CFrame", "ReplicationPV");
+    if let Some((position, Some(rotation))) = node.property_cframe_with_axes(key) {
+        return Some((position, rotation));
     }
+    weld_frame(read_node_frame(node)?)
 }
 
 fn read_node_frame(node: &ReadOnlyNode) -> Option<serde_json::Value> {
@@ -1174,17 +1628,12 @@ fn read_node_vec3_with_default(
     node: &ReadOnlyNode,
     key: &str,
 ) -> Option<[f64; 3]> {
+    let key = if key == "Size" { received::latest_key(node,key,"size") } else { key };
     if let Some(v) = node.property_vec3(key).filter(|v| v.iter().all(|n| n.is_finite())) {
         return Some(v);
     }
     if node.has_property(key) {
         return received_vector(node.property(key));
-    }
-    if let Some(v) = node.property_vec3("size").filter(|v| v.iter().all(|n| n.is_finite())) {
-        return Some(v);
-    }
-    if node.has_property("size") {
-        return received_vector(node.property("size"));
     }
     received_vector(received::property(view, node.id(), key))
 }
@@ -1218,56 +1667,7 @@ fn humanoid_state_name(state: u64) -> Option<&'static str> {
     }
 }
 
-const ORIENT_AXES: [[f64; 3]; 6] = [
-    [1.0, 0.0, 0.0],
-    [0.0, 1.0, 0.0],
-    [0.0, 0.0, 1.0],
-    [-1.0, 0.0, 0.0],
-    [0.0, -1.0, 0.0],
-    [0.0, 0.0, -1.0],
-];
-
-fn basis_pair_matrix(code: usize) -> Option<[f64; 9]> {
-    if code >= 36 {
-        return None;
-    }
-    let first = ORIENT_AXES[code / 6];
-    let second = ORIENT_AXES[code % 6];
-    let dot = first[0] * second[0] + first[1] * second[1] + first[2] * second[2];
-    if dot != 0.0 {
-        return None;
-    }
-    let cross = [
-        first[1] * second[2] - first[2] * second[1],
-        first[2] * second[0] - first[0] * second[2],
-        first[0] * second[1] - first[1] * second[0],
-    ];
-    Some([
-        first[0], second[0], cross[0],
-        first[1], second[1], cross[1],
-        first[2], second[2], cross[2],
-    ])
-}
-
-/// Decode Roblox CFrame `rotation_id` selector (`1..=36`, where `2` is identity).
-fn cframe_selector_matrix(selector: u64) -> Option<[f64; 9]> {
-    if !(1..=36).contains(&selector) {
-        return None;
-    }
-    basis_pair_matrix((selector - 1) as usize)
-}
-
-/// Decode Roblox ReplicationPV compact rotation selector (`1..=24`, where `1` is identity).
-fn pv_selector_matrix(selector: u64) -> Option<[f64; 9]> {
-    const PAIRS: [usize; 25] = [
-        0, 1, 2, 4, 5, 6, 8, 9, 11, 12, 13, 15, 16, 19, 20, 22, 23, 24, 26, 27, 29, 30, 31, 33,
-        34,
-    ];
-    if !(1..=24).contains(&selector) {
-        return None;
-    }
-    basis_pair_matrix(PAIRS[selector as usize])
-}
+use rove_client_core::physics::{axis_aligned_rotation as cframe_selector_matrix, pv_selector_matrix};
 
 pub(crate) fn unpack_hex_quaternion_matrix(hex_str: &str) -> Option<[f64; 9]> {
     if hex_str.len() != 12 {
@@ -1277,41 +1677,7 @@ pub(crate) fn unpack_hex_quaternion_matrix(hex_str: &str) -> Option<[f64; 9]> {
     for (i, slot) in bytes.iter_mut().enumerate() {
         *slot = u8::from_str_radix(hex_str.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
-    let first = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-    let second = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-    let omitted = (second >> 30) as usize;
-    let packed = [first & 0x7fff, (second >> 15) & 0x7fff, second & 0x7fff];
-    let components = [[1usize, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]][omitted];
-    let mut q = [0.0f64; 4];
-    for (index, raw) in components.into_iter().zip(packed) {
-        let signed = if raw & 0x4000 != 0 {
-            (raw as i32) - 0x8000
-        } else {
-            raw as i32
-        };
-        q[index] = (f64::from(signed) / 16383.0) * std::f64::consts::FRAC_1_SQRT_2;
-    }
-    q[omitted] = (1.0 - q.iter().map(|v| v * v).sum::<f64>()).max(0.0).sqrt();
-    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if !norm.is_finite() || norm <= 0.0 {
-        return None;
-    }
-    for v in &mut q {
-        *v /= norm;
-    }
-    let [x, y, z, w] = q;
-    let matrix = [
-        1.0 - 2.0 * (y * y + z * z),
-        2.0 * (x * y - z * w),
-        2.0 * (x * z + y * w),
-        2.0 * (x * y + z * w),
-        1.0 - 2.0 * (x * x + z * z),
-        2.0 * (y * z - x * w),
-        2.0 * (x * z - y * w),
-        2.0 * (y * z + x * w),
-        1.0 - 2.0 * (x * x + y * y),
-    ];
-    crate::physics_sender::validate_rotation(matrix).then_some(matrix)
+    rove_client_core::physics::packed_quaternion_matrix(bytes)
 }
 
 pub(crate) fn parse_frame_rotation(frame: &serde_json::Value) -> Option<[f64; 9]> {
@@ -1408,9 +1774,10 @@ pub fn received_snapshot(
         streaming_region_confirmed,
         None,
         None,
-        |character, root, _, _, _| {
+        |character, root, center, _, _, _| {
             let (surfaces, server_owner_id) =
-                received_surfaces_excluding_and_terrain(view, class_parents, Some(character), Some(root), None);
+                received_surfaces_near(view, class_parents, Some(character), Some(root), None,
+                    &mut ColliderMemo::default(), Some(center));
             (Arc::new(CollisionWorld::new(surfaces)), server_owner_id)
         },
     )?;
@@ -1435,7 +1802,7 @@ fn resolve_snapshot_parts(
     streaming_region_confirmed: bool,
     humanoid_hint: Option<&str>,
     character_children: Option<&[String]>,
-    resolve_colliders: impl FnOnce(&str, &str, [f64; 3], Option<[f64; 9]>, bool) -> (Arc<CollisionWorld>, Option<u64>),
+    resolve_colliders: impl FnOnce(&str, &str, [f64; 3], Option<[f64; 9]>, bool, u64) -> (Arc<CollisionWorld>, Option<u64>),
 ) -> Option<ResolvedSnapshotParts> {
     if view.class_name(player_id) != Some("Player")
         || view
@@ -1540,10 +1907,8 @@ fn resolve_snapshot_parts(
                 if view.parent(id) == Some(character.as_str())
                     && received::name_is(view, id, "Left Leg")
                 {
-                    r6_leg = received_vector(
-                        view.get_property(id, "Size")
-                            .or_else(|| view.get_property(id, "size")),
-                    )
+                    r6_leg = received_vector(view.read_only_node(id).and_then(|node|
+                        node.property(received::latest_key(&node,"Size","size"))))
                     .map(|v| v[1]);
                 }
             };
@@ -1561,9 +1926,17 @@ fn resolve_snapshot_parts(
             leg_height = hip + r6_leg.unwrap_or(0.);
         }
     }
-    let velocity = read_node_assembly_linear_velocity(&root_node)
-        .or_else(|| received_vector_ref(frame.get("decoded_velocities")?.get(0)))
-        .unwrap_or([0.0; 3]);
+    // A newer motion update supersedes the creation velocity. Never copy
+    // a discarded movement packet's speed onto a reliable teleport.
+    let packet_velocity = || crate::owned_part_poses::packet_component(&frame, 0).ok();
+    let explicit_velocity = || read_node_assembly_linear_velocity(&root_node);
+    let velocity = if !cframe_won
+        && root_node.latest_key("AssemblyLinearVelocity", "ReplicationPV") == "ReplicationPV"
+    {
+        packet_velocity().or_else(explicit_velocity)
+    } else {
+        explicit_velocity().or_else(packet_velocity)
+    }.unwrap_or([0.; 3]);
     let workspace = received_workspace_id(view, &root)?.to_owned();
     let gravity =
         received::property(view, &workspace, "Gravity").and_then(|value| value.as_f64())?;
@@ -1635,6 +2008,7 @@ fn resolve_snapshot_parts(
         position,
         received_rotation,
         server_authority.is_some_and(|flag| flag.value),
+        pose_revision,
     );
     // A root that starts inside geometry (spawn inside terrain) is lifted onto
     // that collider's top so the controller starts supported instead of sinking.
@@ -1771,7 +2145,6 @@ fn is_descendant_memo<'v>(
     distance.is_some_and(|d| d <= BOUND)
 }
 
-#[cfg(test)]
 fn is_descendant_of(view: &WorldView, id: &str, ancestor: &str) -> bool {
     if id == ancestor {
         return true;
@@ -1823,16 +2196,47 @@ pub(crate) struct ColliderMemo {
     /// Seat welds present at the last collision build, including at join.
     seat_welds: Vec<Arc<str>>,
     seat_mount: Option<SeatMount>,
-    // New links aren't in the last collider snapshot. Resolve their compact
-    // receipt IDs against the committed view only if a rider needs a mount.
-    pending_links: Vec<String>,
+    // Resolve newly created and edited links against the committed view,
+    // after all endpoint updates in the batch have arrived.
+    pending_links: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
+    pending_parts: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     pair_rules: std::collections::HashSet<Arc<str>>,
+    terrain_ids: Vec<Arc<str>>,
+    terrain_window: Option<([f64;3],f64)>,
+    water_runs: Vec<Collider>,
+    pools: Vec<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>,
+    floor_materials: Vec<u16>,
+    floor_grids: Vec<crate::rust_host::geometry::FloorGrid>,
+    // Moving a container can change collision space without a part delta.
+    collider_parents: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
     floor_motion: Arc<HashMap<u32, SurfaceMotion>>,
     // Only welded roots need a one-to-many lookup. Direct indices fit
     // alongside the build stamp in the existing part memo.
-    floor_members: HashMap<Arc<str>, Vec<u32>>,
+    floor_members: HashMap<Arc<str>, FloorHub>,
     // Sorted by collider index. Only welded floors need component lookup.
     floor_components: Vec<(u32, u32)>,
+    // Dense build-local component IDs; one bit per assembly. A joint
+    // update must not scan every mesh face for each endpoint.
+    floor_groups: Vec<u64>,
+    // Preserve base indices during filtering and welding. Extra mesh
+    // colliders are appended after all ordinary parts have been placed.
+    mesh_floors: HashMap<u32, MeshFloor>,
+    mesh_templates: MeshTemplates,
+    #[cfg(test)]
+    template_hits: usize,
+    #[cfg(test)]
+    disable_template: bool,
+    #[cfg(test)]
+    single_template: bool,
+    // Only welded meshes can rotate without a change to their own record.
+    welded_rotations: HashMap<u32, [f64;9]>,
+    // Borrow the last build only while it is still in use. Never retain
+    // another copy of the hulls or keep a discarded collision world alive.
+    previous_world: std::sync::Weak<CollisionWorld>,
+    #[cfg(test)]
+    mesh_reuses: usize,
+    // Attachment paths and missing part IDs that can complete a joint.
+    socket_links: HashMap<Arc<str>, Vec<Arc<str>>, foldhash::fast::RandomState>,
     changed_floors: std::collections::HashSet<Arc<str>>,
     class_is_part: HashMap<Box<str>, bool, foldhash::fast::RandomState>,
     stamp: u32,
@@ -1854,11 +2258,25 @@ struct SeatBase {
 
 impl SeatBase {
     fn rider_velocity(&self, view: &WorldView, position: [f64; 3]) -> [f64; 3] {
-        SurfaceMotion::read(view, &self.source, self.origin).at(position)
+        SurfaceMotion::read(view, &self.source, self.origin, None).at(position)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SupportSample {
+    collider: u32,
+    // A stationary contact must remain stationary if the belt later starts.
+    motion: Option<SurfaceMotion>,
+}
+
+impl SupportSample {
+    fn resolve(collider: u32, motions: &HashMap<u32, SurfaceMotion>, replay: Option<Self>) -> Self {
+        replay.filter(|s| s.collider == collider)
+            .unwrap_or_else(|| Self { collider, motion: motions.get(&collider).copied() })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SurfaceMotion {
     pub linear: [f64; 3],
     pub spin: [f64; 3],
@@ -1867,10 +2285,17 @@ pub(crate) struct SurfaceMotion {
 
 impl SurfaceMotion {
     pub(crate) fn received(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Option<Self> {
+        Self::received_with_center(view, node, origin, None)
+    }
+
+    pub(crate) fn received_with_center(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3],
+        center: Option<[f64; 3]>) -> Option<Self> {
+        // Unlike an anchored conveyor, Terrain defines the fixed world frame.
+        if node.class_name() == "Terrain" { return None; }
         if !node.has_property("AssemblyLinearVelocity") && !node.has_property("AssemblyAngularVelocity")
             && !node.has_property("Velocity") && !node.has_property("RotVelocity")
             && !node.has_property("ReplicationPV") { return None; }
-        let motion = Self::read(view, node, origin);
+        let motion = Self::read(view, node, origin, center);
         motion.spin.iter().chain(&motion.linear).all(|v| v.is_finite() && v.abs() <= 1e6)
             .then_some(motion)
     }
@@ -1882,11 +2307,11 @@ impl SurfaceMotion {
         }
     }
 
-    fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Self {
+    fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3], center: Option<[f64; 3]>) -> Self {
         let created = node.created_sequence().unwrap_or(0);
         let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(created);
-        let pv = node.has_property("ReplicationPV")
-            .then(|| crate::owned_part_poses::velocities(view, node).ok()).flatten();
+        let pv = node.property("ReplicationPV");
+        let decoded = |index| crate::owned_part_poses::packet_component(pv.as_ref()?, index).ok();
         // Select each component independently: changing spin must not
         // restore an older linear velocity from the same physics packet.
         let component = |modern, legacy, decoded: Option<[f64; 3]>| {
@@ -1901,16 +2326,22 @@ impl SurfaceMotion {
             }
             (decoded.unwrap_or([0.;3]),false)
         };
-        let (linear,at_part) = component("AssemblyLinearVelocity","Velocity",pv.map(|v| v.0));
-        let (spin,_) = component("AssemblyAngularVelocity","RotVelocity",pv.map(|v| v.1));
+        let (linear,at_part) = component("AssemblyLinearVelocity","Velocity",decoded(0));
+        let (spin,_) = component("AssemblyAngularVelocity","RotVelocity",decoded(1));
         // Legacy Velocity is already evaluated at the part, not the assembly COM.
         let center = if at_part { origin } else {
-            received_vector(node.property("AssemblyCenterOfMass")).unwrap_or(origin)
+            center.or_else(|| received_vector(node.property("AssemblyCenterOfMass"))).unwrap_or_else(|| {
+                // Only spinning supports need a lever arm. The packet may
+                // omit the COM even when the shape has an off-center mass.
+                if spin == [0.;3] { origin } else {
+                    crate::owned_part_scene::shape_center(view,node,origin,None)
+                }
+            })
         };
         Self { linear, spin, center }
     }
 
-    fn at(self, position: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn at(self, position: [f64; 3]) -> [f64; 3] {
         let Self { linear, spin, center } = self;
         let result = std::array::from_fn(|i| {
             let j = (i + 1) % 3;
@@ -1929,23 +2360,157 @@ struct SeatMount {
 }
 
 impl ColliderMemo {
+    fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
+        let mut world = CollisionWorld::new(surfaces);
+        world.floor_grids = std::mem::take(&mut self.floor_grids);
+        if !self.water_runs.is_empty() || !self.pools.is_empty() {
+            let mut water = CollisionWorld::new(std::mem::take(&mut self.water_runs));
+            water.pools = std::mem::take(&mut self.pools);
+            world.water = Some(Arc::new(water));
+        }
+        let world = Arc::new(world);
+        if !self.mesh_floors.is_empty() {
+            self.previous_world = Arc::downgrade(&world);
+        }
+        world
+    }
+
     fn supports(&self, id: &str, floor: u32) -> bool {
         self.parts.get(id).is_some_and(|part| part.floor_index == floor
+            || self.mesh_floors.get(&part.floor_index).is_some_and(|m| m.extra.contains(&floor))
             || (part.component != 0 && self.floor_components.binary_search_by_key(&floor, |p| p.0)
                 .is_ok_and(|i| self.floor_components[i].1 == part.component)))
-            || self.floor_members.get(id).is_some_and(|indices| indices.binary_search(&floor).is_ok())
+            || self.floor_members.get(id).is_some_and(|hub| hub.members.binary_search_by_key(&floor, |p| p.0).is_ok())
     }
 
     fn affects_support(&self, id: &str, floor: u32) -> bool {
-        self.supports(id, floor) || self.welds.get(id).and_then(|entry| entry.offset.as_ref())
+        self.supports(id, floor)
+            || self.welds.get(id).and_then(|entry| entry.offset.as_ref())
             .is_some_and(|link| self.supports(&link.part0, floor) || self.supports(&link.part1, floor))
+    }
+
+    // A velocity packet often repeats the exact pose. Only skip invalidation
+    // when we know the source transform, never a derived welded deck pose.
+    fn support_pose_changed(&self, id: &str, fields: &serde_json::Value) -> bool {
+        if fields.get("CFrame").is_none() && fields.get("ReplicationPV").is_none() {
+            return false;
+        }
+        let previous = self.floor_members.get(id).map(|hub| hub.pose).or_else(|| {
+            let part = self.parts.get(id)?;
+            if part.welded_floor { return None; }
+            let c = part.collider.as_ref()?;
+            Some((c.center, c.rotation))
+        });
+        ["CFrame", "ReplicationPV"].iter().filter_map(|key| fields.get(*key)).any(|value| {
+            previous.is_none() || receipt_pose(value) != previous
+        })
+    }
+
+    fn near_path(sim: &LivePhysicsSimulator, (center,rotation):crate::character_contacts::Frame, half:[f64;3]) -> bool {
+        let t = COLLIDER_REUSE_SECONDS;
+        (0..3).all(|i| {
+            let extent = rotation[3*i].abs()*half[0] + rotation[3*i+1].abs()*half[1]
+                + rotation[3*i+2].abs()*half[2];
+            let delta = center[i]-sim.state.center[i];
+            let reach = extent + sim.state.half_size[i] + 0.5;
+            let travel = sim.state.velocity[i]*t;
+            if i==1 {
+                delta >= travel.min(0.) - 0.5*sim.gravity*t*t - reach && delta <= travel.max(0.) + reach
+            } else {
+                delta.abs() <= reach + travel.abs().max(sim.walk_speed*t)
+            }
+        })
+    }
+
+    fn queue_part(&mut self, id:&str) -> bool {
+        if self.pending_parts.len() >= 4096 { return false; }
+        self.pending_parts.insert(Arc::from(id));
+        true
+    }
+
+    // Compact receipts can omit initial properties. Read the committed
+    // part once after all creates and sets in this tick have landed.
+    fn streamed_into_path(&mut self, sim:&LivePhysicsSimulator, view:&WorldView,
+        parents:&HashMap<String,String>, character:Option<&str>) -> bool {
+        if self.pending_parts.is_empty() { return false; }
+        let workspace = character.and_then(|id| received_workspace_id(view,id));
+        self.pending_parts.drain().any(|id| {
+            let Some(node) = view.read_only_node(&id) else { return false };
+            if !is_base_part_class(parents,node.class_name()) { return false; }
+            let Some((c,_)) = part_collider(view,&node) else { return false };
+            Self::near_path(sim,(c.center,c.rotation),c.half)
+                && received_workspace_id(view,&id) == workspace
+                && !character.is_some_and(|ch| is_descendant_of(view,&id,ch))
+        })
+    }
+
+    // The support check only covers the current floor. During a fall, a
+    // different part can enter or leave the path before the next full scan.
+    fn changes_path(&self, id: &str, sim: &LivePhysicsSimulator, fields: Option<&serde_json::Value>) -> bool {
+        let Some(entry) = self.parts.get(id) else { return false };
+        let hub = self.floor_members.get(id);
+        if entry.floor_index == u32::MAX && hub.is_none() { return false; }
+        let near = |pose,half| Self::near_path(sim,pose,half);
+        let welded_pose = |index:u32| {
+            if let Some(&rotation) = self.welded_rotations.get(&index) {
+                Some((self.mesh_floors[&index].center,rotation))
+            } else if (index as usize) < sim.surfaces.len() {
+                let c = sim.surfaces.collider(index);
+                Some((c.center,c.rotation))
+            } else { None }
+        };
+        if let Some(hub) = hub {
+            // Apply the root delta to each resolved deck, not its stale
+            // replicated CFrame. A hub need not have a collider of its own.
+            let affects = |delta:Option<crate::character_contacts::Frame>| hub.members.iter().any(|(i,id)| {
+                let Some(pose) = welded_pose(*i) else { return true };
+                let Some(deck) = self.parts.get(id).and_then(|p|p.collider.as_ref()) else { return true };
+                near(pose,deck.half) || near((deck.center,deck.rotation),deck.half) && delta.is_none()
+                    || delta.is_some_and(|d| near(frame_mul(d,pose),deck.half))
+            });
+            let Some(fields) = fields else { return affects(None) || entry.floor_index != u32::MAX };
+            if fields.get("Parent").is_some() && affects(None) { return true; }
+            for value in ["CFrame","ReplicationPV"].iter().filter_map(|key| fields.get(*key)) {
+                let Some(next) = receipt_pose(value) else { return true };
+                if next != hub.pose && affects(Some(frame_mul(next,frame_inverse(hub.pose)))) { return true; }
+            }
+        }
+        if entry.floor_index == u32::MAX { return false; }
+        let Some(old) = entry.collider.as_deref() else { return false };
+        let previous = || {
+            if entry.welded_floor {
+                welded_pose(entry.floor_index).is_none_or(|pose| near(pose,old.half))
+            } else {
+                near((old.center,old.rotation),old.half)
+            }
+        };
+        let Some(fields) = fields else { return previous() };
+        if fields.get("Parent").is_some() && previous() { return true; }
+        if entry.welded_floor { return false; }
+        ["CFrame","ReplicationPV"].iter().filter_map(|key| fields.get(*key)).any(|value| {
+            let Some(next) = receipt_pose(value) else { return previous() };
+            next != (old.center,old.rotation) && (previous() || near(next,old.half))
+        })
     }
 
     fn queue_floor(&mut self, id: &str) {
         if let Some((key, entry)) = self.parts.get_key_value(id) {
-            if (!entry.welded_floor && entry.floor_index != u32::MAX) || self.floor_members.contains_key(id) {
+            if (!entry.inherits_motion && entry.floor_index != u32::MAX) || self.floor_members.contains_key(id) {
                 self.changed_floors.insert(key.clone());
             }
+        }
+    }
+
+    // Material changes don't alter geometry or the identity of a support
+    // during rewind. Update every hull, even on a welded child whose
+    // velocity is inherited from a different part.
+    fn set_floor_material(&mut self, id: &str, raw: &serde_json::Value) {
+        let Some(index) = self.parts.get(id).map(|p| p.floor_index)
+            .filter(|&index| index != u32::MAX) else { return };
+        let code = surface_material(raw);
+        let extra = self.mesh_floors.get(&index).map_or(0..0, |mesh| mesh.extra.clone());
+        for i in std::iter::once(index).chain(extra) {
+            record_material(&mut self.floor_materials, i as usize, code);
         }
     }
 
@@ -1957,36 +2522,144 @@ impl ColliderMemo {
             simulator.floor_motion = Arc::default();
         }
         let motions = Arc::make_mut(&mut self.floor_motion);
+        let mut update = |index, motion| {
+            let extra = self.mesh_floors.get(&index).map_or(0..0, |m| m.extra.clone());
+            for i in std::iter::once(index).chain(extra) {
+                motions.remove(&i);
+                SurfaceMotion::collect(motions, i as usize, motion);
+            }
+        };
         for id in self.changed_floors.drain() {
             let Some(entry) = self.parts.get(&id) else { continue };
             let motion = view.read_only_node(&id).and_then(|node| {
-                let origin = received_vector_ref(read_node_frame(&node)?.get("position"))?;
+                let origin = if entry.welded_floor && entry.floor_index != u32::MAX {
+                    self.mesh_floors.get(&entry.floor_index).map(|m| m.center)
+                        .unwrap_or_else(|| simulator.surfaces.collider(entry.floor_index).center)
+                } else {
+                    read_surface_pose(&node).map(|pose| pose.0)
+                        .or_else(|| received_vector_ref(read_node_frame(&node)?.get("position")))?
+                };
                 SurfaceMotion::received(view, &node, origin)
             });
-            let direct = (!entry.welded_floor && entry.floor_index != u32::MAX).then_some(entry.floor_index);
-            for index in direct.into_iter().chain(self.floor_members.get(&id).into_iter().flatten().copied()) {
-                motions.remove(&index);
-                SurfaceMotion::collect(motions, index as usize, motion);
+            if !entry.inherits_motion && entry.floor_index != u32::MAX {
+                update(entry.floor_index,motion);
+            }
+            let Some(hub) = self.floor_members.get(&id) else { continue };
+            for &(index, ref member) in &hub.members {
+                // A hub's first velocity (even zero) supersedes any deck
+                // fallback, regardless of the order of this batch.
+                if let Some(deck) = self.parts.get_mut(member) {
+                    deck.inherits_motion = motion.is_some();
+                }
+                let motion = motion.or_else(|| {
+                    let node = view.read_only_node(member)?;
+                    let center = self.mesh_floors.get(&index).map(|m| m.center)
+                        .unwrap_or_else(|| simulator.surfaces.collider(index).center);
+                    SurfaceMotion::received(view, &node, center)
+                });
+                update(index,motion);
             }
         }
     }
 
-    fn receive_links(
-        pending: &mut Vec<String>,
-        welds: &mut HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
-        stamp: u32,
-        view: &WorldView,
-        parents: &HashMap<String, String>,
+    // A constraint may arrive before either attachment. Keep the unresolved
+    // ID in the same reverse index so its creation retries just those links.
+    fn index_socket_links(
+        links_by_node: &mut HashMap<Arc<str>, Vec<Arc<str>>, foldhash::fast::RandomState>,
+        view: &WorldView, parents: &HashMap<String,String>, node: &ReadOnlyNode,
     ) {
-        for id in pending.drain(..) {
+        for key in ["Attachment0","Attachment1"] {
+            let Some(endpoint) = received_reference(node.property(key)) else { continue };
+            let mut current = endpoint.as_str();
+            for _ in 0..256 {
+                let ancestor = view.read_only_node(current);
+                if ancestor.as_ref().is_some_and(|a| matches!(a.class_name(),"Workspace"|"WorldModel")
+                    || is_base_part_class(parents,a.class_name())) { break; }
+                let id = ancestor.as_ref().map_or_else(|| Arc::from(current), |a| a.shared_id());
+                let links = links_by_node.entry(id).or_default();
+                if links.last().is_some_and(|id| id.as_ref()==node.id()) { break; }
+                links.push(node.shared_id());
+                let Some(parent) = view.parent(current) else { break };
+                current = parent;
+            }
+        }
+    }
+
+    // Keep incomplete welds out of the active graph. Both ends may be
+    // missing, and either one can arrive in the next committed packet.
+    fn missing_endpoints(
+        links: &mut HashMap<Arc<str>, Vec<Arc<str>>, foldhash::fast::RandomState>,
+        view:&WorldView, node:&ReadOnlyNode, link:&WeldOffset,
+    ) -> bool {
+        let mut missing = false;
+        for id in [&link.part0,&link.part1] {
+            if view.class_name(id).is_none() {
+                missing = true;
+                let waiting = links.entry(Arc::from(id.as_str())).or_default();
+                if !waiting.last().is_some_and(|last| last.as_ref()==node.id()) {
+                    waiting.push(node.shared_id());
+                }
+            }
+        }
+        missing
+    }
+
+    fn queue_socket_links(&mut self, id: &str) -> bool {
+        let Some(links) = self.socket_links.get(id) else { return true };
+        if self.pending_links.len() + links.len() > 4096 { return false; }
+        self.pending_links.extend(links.iter().cloned());
+        true
+    }
+
+    fn link_moves_floor(&self, link: &WeldOffset) -> bool {
+        [&link.part0,&link.part1].into_iter().any(|id| {
+            self.parts.get(id.as_str()).is_some_and(|part| {
+                (part.floor_index != u32::MAX && part.collider.as_ref().is_some_and(|c| !c.anchored))
+                    || self.floor_groups.get(part.component as usize / 64)
+                        .is_some_and(|bits| bits & (1u64 << (part.component % 64)) != 0)
+            })
+        })
+    }
+
+    fn receive_links(&mut self, view: &WorldView, parents: &HashMap<String,String>, character:Option<&str>) -> bool {
+        if self.pending_links.is_empty() { return false; }
+        let mut pending = std::mem::take(&mut self.pending_links);
+        let mut changed = false;
+        for id in pending.drain() {
             let Some(node) = view.read_only_node(&id) else { continue };
             if !mount_link(node.class_name()) { continue; }
-            welds.insert(node.shared_id(), WeldMemo {
+            let offset = weld_offset(view, parents, &node).filter(|link|
+                !Self::missing_endpoints(&mut self.socket_links,view,&node,link));
+            let previous = self.welds.get(id.as_ref());
+            let old = previous.and_then(|w| w.offset.as_ref());
+            // Swapping equal-pose sockets changes the ancestor index even
+            // though neither the owning parts nor the offset changed.
+            let reindex = socket_link(node.class_name()) && previous.is_none_or(|w| !w.record.is(&node));
+            if !changed && (old != offset.as_ref() || reindex) {
+                changed = old.into_iter().chain(offset.as_ref()).any(|link| self.link_moves_floor(link));
+                // A newly streamed deck is absent from the last part memo.
+                // Its reported pose may be far away from its welded pose.
+                if !changed {
+                    changed = offset.as_ref().is_some_and(|link| [&link.part0,&link.part1].into_iter().any(|id| {
+                        !self.parts.contains_key(id.as_str()) && view.read_only_node(id).is_some_and(|part|
+                            is_base_part_class(parents,part.class_name())
+                                && !character.is_some_and(|ch| is_descendant_of(view,id,ch))
+                                && received_workspace_id(view,id) == character.and_then(|ch| received_workspace_id(view,ch))
+                                && part_collider(view,&part).is_some_and(|(_,anchored)| !anchored))
+                    }));
+                }
+            }
+            if !changed && reindex {
+                Self::index_socket_links(&mut self.socket_links,view,parents,&node);
+            }
+            self.welds.insert(node.shared_id(), WeldMemo {
                 record: node.record_mark(),
-                offset: weld_offset(view, parents, &node),
-                stamp,
+                offset,
+                stamp: self.stamp,
             });
         }
+        self.pending_links = pending;
+        changed
     }
 
     fn seat_base(
@@ -1998,7 +2671,7 @@ impl ColliderMemo {
     ) -> Option<SeatBase> {
         let direct = |id: &str| {
             let source = view.read_only_node(id)?;
-            let pose = weld_frame(read_node_frame(&source)?)?;
+            let pose = read_surface_pose(&source)?;
             Some(SeatBase { pose, source, origin: pose.0 })
         };
         let anchored = |id: &str| view.read_only_node(id)
@@ -2104,11 +2777,16 @@ impl ColliderMemo {
     }
 }
 
+struct FloorHub {
+    pose: crate::character_contacts::Frame,
+    members: Vec<(u32, Arc<str>)>,
+}
+
 struct MemoEntry {
     component: u32,
-    // Welded members still identify the supporting shape for geometry
-    // changes, but only their root supplies motion updates.
+    // Welded decks without a received hub velocity use their own motion.
     welded_floor: bool,
+    inherits_motion: bool,
     floor_index: u32,
     /// The record the result came from.
     record: rove_client_core::world::RecordMark,
@@ -2117,7 +2795,100 @@ struct MemoEntry {
     stamp: u32,
 }
 
+// Repeated platforms and moving assemblies share a local-space tessellation.
+// A small move-to-front list avoids a hash table and keeps repeated hits
+// constant time. Charge every variant against the same per-scene budget.
+#[derive(Default)]
+struct MeshTemplates(Vec<MeshTemplate>);
+
+impl MeshTemplates {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_PIECES: usize = (65536 - Self::MAX_ENTRIES * std::mem::size_of::<MeshTemplate>())
+        / std::mem::size_of::<LocalPiece>();
+
+    fn get(&mut self, source: &Arc<crate::physical_config::Hulls>, half: [f64;3]) -> Option<&MeshTemplate> {
+        let index = self.0.iter().position(|t|
+            t.source.as_ptr() == Arc::as_ptr(source) && t.half == half)?;
+        if index != 0 { self.0[..=index].rotate_right(1); }
+        self.0.first()
+    }
+
+    fn insert(&mut self, template: MeshTemplate) {
+        self.0.retain(|t| t.source.strong_count() != 0);
+        let mut count = template.pieces.len();
+        let keep = self.0.iter().take(Self::MAX_ENTRIES-1).take_while(|t| {
+            count += t.pieces.len();
+            count <= Self::MAX_PIECES
+        }).count();
+        self.0.truncate(keep);
+        self.0.insert(0,template);
+    }
+}
+
+struct MeshTemplate {
+    source: std::sync::Weak<crate::physical_config::Hulls>,
+    half: [f64;3],
+    pieces: Box<[LocalPiece]>,
+}
+
+struct LocalPiece {
+    kind: ShapeKind,
+    center: [f64;3],
+    rotation: [f64;9],
+    half: [f64;3],
+}
+
+impl LocalPiece {
+    fn placed(&self, parent: &Collider) -> Collider {
+        let (center, rotation) = if parent.rotation == crate::physics_sender::IDENTITY {
+            (std::array::from_fn(|i|parent.center[i]+self.center[i]),self.rotation)
+        } else {
+            crate::character_contacts::mul(&(parent.center,parent.rotation),&(self.center,self.rotation))
+        };
+        Collider::from_half(self.kind,center,rotation,self.half,false)
+    }
+}
+
+impl MeshTemplate {
+    // Stream large meshes straight to the scene. Only stage up to 64 KiB
+    // of local shapes and leave the parent box intact on a partial decode.
+    fn build_into(hulls: &Arc<crate::physical_config::Hulls>, parent: &Collider,
+        surfaces: &mut Vec<Collider>, index: usize, cache: &mut MeshTemplates) -> Option<()> {
+        const LIMIT: usize = MeshTemplates::MAX_PIECES;
+        let half = parent.half;
+        let frame = Collider::from_half(ShapeKind::Block,[0.;3],crate::physics_sender::IDENTITY,half,false);
+        let pieces = crate::owned_part_scene::MeshPiece::from_hulls(hulls)?;
+        let mut local = Vec::new();
+        let mut first = None;
+        let start = surfaces.len();
+        let mut overflow = false;
+        for piece in pieces {
+            let valid = piece.walk(&frame,|c| {
+                if first.is_some() && surfaces.len() >= 65_536 { overflow = true; return; }
+                let p = LocalPiece {kind:c.kind, center:c.center, rotation:c.rotation, half:c.half};
+                let collider = p.placed(parent);
+                if first.is_none() { first = Some(collider); } else { surfaces.push(collider); }
+                if local.len() < LIMIT { local.push(p); }
+            });
+            if overflow || valid.is_none() { surfaces.truncate(start); return None; }
+        }
+        surfaces[index] = first?;
+        if surfaces.len()-start < LIMIT {
+            cache.insert(Self {source:Arc::downgrade(hulls),half,pieces:local.into_boxed_slice()});
+        }
+        Some(())
+    }
+}
+
+struct MeshFloor {
+    center: [f64; 3],
+    extra: std::ops::Range<u32>,
+    // Cache eviction must not keep decoded vertex buffers alive.
+    source: std::sync::Weak<crate::physical_config::Hulls>,
+}
+
 /// What `Collider::new` was given, which rebuilds the identical collider.
+#[derive(PartialEq)]
 struct MemoCollider {
     center: [f64; 3],
     rotation: [f64; 9],
@@ -2128,6 +2899,24 @@ struct MemoCollider {
 }
 
 impl MemoCollider {
+    fn dimensions_changed(&self, fields: &serde_json::Value) -> bool {
+        for key in ["Size", "size"] {
+            if let Some(value) = fields.get(key) {
+                if received_vector_ref(Some(value)).map(|v| v.map(|x| x * 0.5)) != Some(self.half) {
+                    return true;
+                }
+            }
+        }
+        for key in ["Shape", "shape"] {
+            if let Some(value) = fields.get(key) {
+                if ShapeKind::part_type(value).map(|n| ShapeKind::of("Part", Some(n))) != Some(self.kind) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn of(found: Option<(Collider, bool)>) -> Option<Box<Self>> {
         found.map(|(c, anchored)| Box::new(Self {
             center: c.center, rotation: c.rotation, half: c.half,
@@ -2161,22 +2950,20 @@ fn is_base_part_class<'a>(parents: &'a HashMap<String, String>, mut class: &'a s
 
 /// The collider a collidable part contributes, from its own record: its real
 /// primitive shape (Block, Wedge, CornerWedge, Cylinder, Ball) at its CFrame.
-/// Mesh and union parts use their oriented bounding box. The flag is Anchored.
+/// Mesh and union boxes expand to hulls after weld placement. The flag is Anchored.
 fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode) -> Option<(Collider, bool)> {
     if read_node_bool_with_default(view, node, "CanCollide") != Some(true) {
         return None;
     }
     let anchored = read_node_bool_with_default(view, node, "Anchored") == Some(true);
-    let frame = read_node_frame(node)?;
-    let rotation = parse_frame_rotation(&frame)?;
-    let position = received_vector_ref(frame.get("position"))?;
+    let (position, rotation) = read_surface_pose(node)?;
     let size = read_node_vec3_with_default(view, node, "Size")?;
     let class = node.class_name();
-    let part_type = (class == "Part")
+    let part_type = ShapeKind::has_shape(class)
         .then(|| {
-            let value = node.property("Shape").or_else(|| node.property("shape"))
+            let value = node.property(received::latest_key(node,"Shape","shape"))
                 .or_else(|| received::property(view, node.id(), "Shape"))?;
-            value.as_i64().or_else(|| value["$enum"].as_i64()).or_else(|| value["$enum"]["value"].as_i64())
+            ShapeKind::part_type(&value)
         })
         .flatten();
     Collider::new(ShapeKind::of(class, part_type), position, rotation, size, class == "TrussPart")
@@ -2184,6 +2971,7 @@ fn part_collider(view: &WorldView, node: &rove_client_core::world::ReadOnlyNode)
 }
 
 /// A rigid weld as received: `part1 = part0 * offset`.
+#[derive(PartialEq)]
 struct WeldOffset {
     part0: String,
     part1: String,
@@ -2192,8 +2980,12 @@ struct WeldOffset {
 }
 
 fn weld_frame(value: serde_json::Value) -> Option<([f64; 3], [f64; 9])> {
-    let frame = value.get("$cframe").cloned().unwrap_or(value);
-    Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(&frame)?))
+    receipt_pose(&value)
+}
+
+fn receipt_pose(value: &serde_json::Value) -> Option<crate::character_contacts::Frame> {
+    let frame = value.get("$cframe").unwrap_or(value);
+    Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(frame)?))
 }
 
 pub(crate) fn socket_link(class: &str) -> bool {
@@ -2264,9 +3056,10 @@ fn weld_offset(view: &WorldView, parents: &HashMap<String, String>, node: &ReadO
         }
         (a, b, frame_mul(first, frame_inverse(second)))
     } else if node.class_name() == "WeldConstraint" {
+        let [first, second] = received::joint_keys(node);
         (
-            reference("Part0Internal").or_else(|| reference("Part0"))?,
-            reference("Part1Internal").or_else(|| reference("Part1"))?,
+            reference(first)?,
+            reference(second)?,
             weld_frame(node.property("CFrame0")?)?,
         )
     } else {
@@ -2352,8 +3145,7 @@ fn welded_part_frames<'a>(
     };
     let pose = |id: &str| -> Option<([f64; 3], [f64; 9])> {
         let node = view.read_only_node(id)?;
-        let frame = read_node_frame(&node)?;
-        Some((received_vector_ref(frame.get("position"))?, parse_frame_rotation(&frame)?))
+        read_surface_pose(&node)
     };
     let mut roots: HashMap<&str, ([f64; 3], [f64; 9])> = HashMap::new();
     let mut queue = std::collections::VecDeque::new();
@@ -2449,23 +3241,58 @@ fn received_surfaces_excluding_and_terrain(
 }
 
 fn received_surfaces_memo(
+    view: &WorldView, parents: &HashMap<String,String>, character: Option<&str>,
+    root: Option<&str>, top: Option<f64>, memo: &mut ColliderMemo,
+) -> (Vec<Collider>, Option<u64>) {
+    received_surfaces_near(view,parents,character,root,top,memo,None)
+}
+
+fn surface_material(value: &serde_json::Value) -> u16 {
+    value["$enum"]["value"].as_u64().or_else(|| value.as_u64())
+        .and_then(|v| u16::try_from(v).ok()).unwrap_or(256)
+}
+
+// Keep all-Plastic scenes allocation-free. Expanded hulls use their parent material.
+fn record_material(materials: &mut Vec<u16>, index: usize, code: u16) {
+    if let Some(slot) = materials.get_mut(index) {
+        *slot = code;
+    } else if code != 256 {
+        materials.resize(index + 1, 256);
+        materials[index] = code;
+    }
+}
+
+fn received_surfaces_near(
     view: &WorldView,
     parents: &HashMap<String, String>,
     exclude_character: Option<&str>,
     exclude_root: Option<&str>,
     terrain_floor_top: Option<f64>,
     memo: &mut ColliderMemo,
+    focus: Option<[f64;3]>,
 ) -> (Vec<Collider>, Option<u64>) {
+    memo.terrain_window = None;
+    memo.water_runs.clear();
+    memo.pools.clear();
+    memo.floor_grids.clear();
+    let materials = &mut memo.floor_materials;
+    materials.clear();
     let mut surfaces = Vec::with_capacity(memo.counts[0]);
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
     memo.seat_mount = None;
     memo.pending_links.clear();
+    memo.pending_parts.clear();
     memo.pair_rules.clear();
     let mut blocked = std::collections::HashSet::new();
-    let mut terrain_index = None;
+    memo.terrain_ids.clear();
+    let mut terrain_ranges = Vec::new();
+    let mut mesh_parts = Vec::new();
+    let previous = std::mem::take(&mut memo.previous_world).upgrade();
     memo.floor_members.clear();
     memo.floor_components.clear();
+    memo.floor_groups.clear();
+    memo.socket_links.clear();
     memo.changed_floors.clear();
     // Simulator restarts can reuse the same geometry. Keep its sparse
     // motion table alive alongside it, never cloning the previous entries.
@@ -2529,11 +3356,15 @@ fn received_surfaces_memo(
                 if !is_descendant_memo(view, &link.part0, ws, &mut in_workspace_known)
                     || !is_descendant_memo(view, &link.part1, ws, &mut in_workspace_known)
                 {
+                    ColliderMemo::missing_endpoints(&mut memo.socket_links,view,&node,link);
                     memo_welds.remove(node.id());
                     return;
                 }
             }
             entry.stamp = stamp;
+            if socket_link(node.class_name()) {
+                ColliderMemo::index_socket_links(&mut memo.socket_links,view,parents,&node);
+            }
             if let (Some(character), "Weld", rove_client_core::world::ReadOnlyField::Value(seat)) =
                 (exclude_character, node.class_name(), node.parent())
             {
@@ -2553,6 +3384,7 @@ fn received_surfaces_memo(
         }
         // The server's session-local network id: Terrain is always server-owned.
         if node.class_name() == "Terrain" {
+            memo.terrain_ids.push(node.shared_id());
             if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
                 return;
             }
@@ -2563,16 +3395,84 @@ fn received_surfaces_memo(
             if exclude_root.is_some_and(|root| node.id() == root) {
                 return;
             }
-            // Terrain is not a BasePart. With a replicated extent, model it as
+            if node.property_bool("CanCollide") == Some(false) { return; }
+            // A native grid supersedes the extent, even when entirely empty.
+            // Never fill holes with an extent box if the grid exceeds budget.
+            let geometry = node.property("CollisionGeometry");
+            if let Some(data) = geometry.as_ref().filter(|v| matches!(v["kind"].as_str(),Some("triangle_mesh"|"voxel_grid"))) {
+                let start = surfaces.len();
+                let water_start = memo.water_runs.len();
+                let limit = 65_536 - unanchored.len();
+                let mesh = data["kind"] == "triangle_mesh";
+                let pose = read_surface_pose(&node).and_then(|(origin,rotation)| {
+                    Some((origin,rotation,read_node_vec3_with_default(view,&node,"Size")?))
+                });
+                if mesh && surface_material(&data["material"]) == 2048 {
+                    use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water};
+                    if let Some(shell) = received_water_shell(data,pose) {
+                        if let Some(tanks) = water::shell_tanks(&shell) {
+                            if tanks.len() <= (limit-start).saturating_sub(water_start) {
+                                memo.water_runs.extend(tanks.into_iter().filter_map(|(lo,hi)|
+                                    Collider::from_aabb(Aabb::new(lo,hi).ok()?)));
+                            }
+                        } else if let Some(pool) = water::PoolMesh::from_shell(&shell) {
+                            memo.pools.push(pool);
+                        }
+                    }
+                    return;
+                }
+                // Avoid allocating the full wedge set for a large remote mesh.
+                let oversized = mesh && data["triangles"].as_array()
+                    .is_some_and(|faces| faces.len() > (limit-start)/2);
+                for radius in [None,Some(256.),Some(64.),Some(16.)] {
+                    if radius.is_none() && oversized && focus.is_some() { continue; }
+                    let window = focus.zip(radius);
+                    if radius.is_some() && window.is_none() { break; }
+                    let ok = if mesh {
+                        crate::rust_host::geometry::received_terrain_faces(data,pose,|face| {
+                            if let Some((center,r)) = window {
+                                if (0..3).any(|i| face.iter().all(|p| p[i]<center[i]-r)
+                                    || face.iter().all(|p| p[i]>center[i]+r)) { return Some(()); }
+                            }
+                            crate::rust_host::frame_phases::local_physics::walk_triangle(face,|c| surfaces.push(c));
+                            (surfaces.len() <= limit).then_some(())
+                        }).is_some()
+                    } else {
+                        crate::rust_host::geometry::terrain_walk_grid(data,(limit-start).saturating_sub(water_start),window,|lo,hi,water| {
+                            if let Some(bounds) = Aabb::new(lo,hi).ok().and_then(Collider::from_aabb) {
+                                if water { memo.water_runs.push(bounds); } else { surfaces.push(bounds); }
+                            }
+                        })
+                    };
+                    if ok {
+                        if mesh {
+                            let code = surface_material(&data["material"]);
+                            for i in start..surfaces.len() { record_material(materials, i, code); }
+                        } else if surfaces.len() > start {
+                            if let Some(grid) = crate::rust_host::geometry::FloorGrid::read(data,start..surfaces.len(),window) {
+                                memo.floor_grids.push(grid);
+                            }
+                        }
+                        if let Some((center,r)) = window {
+                            let prior = memo.terrain_window.map_or(r,|(_,old)| old);
+                            memo.terrain_window = Some((center,prior.min(r)));
+                        }
+                        break;
+                    }
+                    surfaces.truncate(start);
+                    materials.truncate(start);
+                    memo.water_runs.truncate(water_start);
+                }
+                terrain_ranges.push((node.shared_id(),start..surfaces.len()));
+                return;
+            }
+            // Terrain is not a BasePart. With only a replicated extent, model it as
             // one unrotated box. Otherwise the old 2048x512x2048 guess put a
             // floor at y=256 on every place (bodies hovered there, e.g. 68
             // studs above Natural Disaster Survival's tower), so only add a
             // floor when terrain data arrived, at the height given.
-            if surfaces.len() < 65_536 {
-                let size = received_vector(
-                    node.property("Size")
-                        .or_else(|| received::property(view, node.id(), "Size")),
-                );
+            if surfaces.len() + unanchored.len() < 65_536 {
+                let size = read_node_vec3_with_default(view, &node, "Size");
                 let bounds = match (size, terrain_floor_top) {
                     (Some(size), _) => Aabb::new(
                         std::array::from_fn(|i| -size[i] / 2.),
@@ -2585,7 +3485,7 @@ fn received_surfaces_memo(
                     (None, _) => None,
                 };
                 if let Some(bounds) = bounds.and_then(Collider::from_aabb) {
-                    terrain_index = Some((node.shared_id(), surfaces.len() as u32));
+                    terrain_ranges.push((node.shared_id(),surfaces.len()..surfaces.len()+1));
                     surfaces.push(bounds);
                 }
             }
@@ -2606,16 +3506,29 @@ fn received_surfaces_memo(
         if !is_part {
             return;
         }
+        let mut old_index = u32::MAX;
         let collider = match parts.get_mut(node.id()) {
             Some(entry) => {
                 if !entry.record.is(&node) {
-                    entry.collider = MemoCollider::of(part_collider(view, &node));
+                    let updated = MemoCollider::of(part_collider(view, &node));
+                    if previous.is_some() && entry.floor_index != u32::MAX
+                        && memo.mesh_floors.get(&entry.floor_index).is_some_and(|mesh| {
+                            updated == entry.collider && crate::owned_part_scene::MeshPiece::source(&node)
+                                .is_some_and(|source| mesh.source.as_ptr() == Arc::as_ptr(&source))
+                        })
+                    {
+                        old_index = entry.floor_index;
+                    }
+                    entry.collider = updated;
                     entry.record = node.record_mark();
+                } else {
+                    old_index = entry.floor_index;
                 }
                 entry.stamp = stamp;
                 entry.floor_index = u32::MAX;
                 entry.component = 0;
                 entry.welded_floor = false;
+                entry.inherits_motion = false;
                 entry.collider.as_deref().map(MemoCollider::collider)
             }
             None => {
@@ -2623,6 +3536,7 @@ fn received_surfaces_memo(
                 parts.insert(node.shared_id(), MemoEntry {
                     component: 0,
                     welded_floor: false,
+                    inherits_motion: false,
                     floor_index: u32::MAX,
                     record: node.record_mark(),
                     collider: MemoCollider::of(collider),
@@ -2643,7 +3557,16 @@ fn received_surfaces_memo(
             });
             let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
+                if node.has_property("PhysicalConfigData") {
+                    let reuse = if previous.is_some() {
+                        memo.mesh_floors.get(&old_index).map(|m| (old_index,m.extra.clone(),m.source.clone()))
+                    } else { None };
+                    mesh_parts.push((node.shared_id(),reuse));
+                }
                 if anchored {
+                    if let Some(raw) = node.property("Material") {
+                        record_material(materials, surfaces.len(), surface_material(&raw));
+                    }
                     parts.get_mut(node.id()).unwrap().floor_index = surfaces.len() as u32;
                     SurfaceMotion::collect(floor_motion, surfaces.len(),
                         SurfaceMotion::received(view, &node, bounds.center));
@@ -2655,6 +3578,14 @@ fn received_surfaces_memo(
         }
     });
     memo_welds.retain(|_, entry| entry.stamp == stamp);
+    // Reuse the ancestry walk, including excluded containers that could
+    // return to Workspace. Retain shared IDs only, not old node records.
+    memo.collider_parents.clear();
+    memo.collider_parents.extend(in_workspace_known.into_keys()
+        .filter_map(|id| view.read_only_node(id).map(|node| node.shared_id())));
+    if memo.collider_parents.capacity() > memo.collider_parents.len().saturating_mul(4).max(64) {
+        memo.collider_parents.shrink_to_fit();
+    }
     // Constraints may arrive after their endpoints. Compact anchored
     // surfaces before adding loose parts, preserving receipt order and
     // remapping both the velocity table and the cached floor indices.
@@ -2664,8 +3595,8 @@ fn received_surfaces_memo(
             let part = parts.get(id.as_str())?;
             (part.stamp == stamp && part.floor_index != u32::MAX).then_some(part.floor_index)
         }).collect();
-        if let Some((id, index)) = terrain_index {
-            if blocked.contains(id.as_ref()) { removed.push(index); }
+        for (id, range) in terrain_ranges {
+            if blocked.contains(id.as_ref()) { removed.extend(range.map(|i| i as u32)); }
         }
         if !removed.is_empty() {
             removed.sort_unstable();
@@ -2687,6 +3618,19 @@ fn received_surfaces_memo(
                     part.floor_index = remap[part.floor_index as usize];
                 }
             }
+            memo.floor_grids.retain_mut(|grid| {
+                // A terrain node is excluded as a whole.
+                let first = remap[grid.range.start];
+                if first == u32::MAX { return false; }
+                let start = first as usize;
+                grid.range = start..start+grid.range.len();
+                true
+            });
+            let mut old_index = 0;
+            materials.retain(|_| {
+                old_index += 1;
+                remap[old_index - 1] != u32::MAX
+            });
             *floor_motion = floor_motion.drain().filter_map(|(old, motion)| {
                 let new = remap[old as usize];
                 (new != u32::MAX).then_some((new, motion))
@@ -2698,7 +3642,7 @@ fn received_surfaces_memo(
     // A noncolliding hub can be the only source of velocity for an entire
     // deck. Decode once per connected root, keeping its pivot in world space.
     let mut hub_motion = HashMap::new();
-    memo.counts = [surfaces.len() + unanchored.len(), unanchored.len()];
+    memo.counts[1] = unanchored.len();
     for &(mut bounds, ref id) in &unanchored {
         let placement = welded.get(id.as_ref());
         if let Some((_, (position, rotation))) = placement {
@@ -2719,33 +3663,112 @@ fn received_surfaces_memo(
             current = view.parent(parent);
         }
         if !character {
-            if let Some(&(root, _)) = placement {
-                if let Some((key, _)) = parts.get_key_value(root) {
-                    memo.floor_members.entry(key.clone()).or_default().push(surfaces.len() as u32);
-                }
+            let inherited = placement.and_then(|&(root, _)| {
+                *hub_motion.entry(root).or_insert_with(|| {
+                    let node = view.read_only_node(root)?;
+                    let (origin, rotation) = read_surface_pose(&node)?;
+                    if let Some((key, _)) = parts.get_key_value(root) {
+                        memo.floor_members.insert(key.clone(),FloorHub {
+                            pose:(origin,rotation),members:Vec::new(),
+                        });
+                    }
+                    SurfaceMotion::received(view, &node, origin)
+                })
+            });
+            if let Some(hub) = placement.and_then(|&(root,_)| memo.floor_members.get_mut(root)) {
+                hub.members.push((surfaces.len() as u32,id.clone()));
             }
             if let Some(part) = parts.get_mut(id) {
+                part.inherits_motion = inherited.is_some();
                 part.welded_floor = placement.is_some();
                 part.floor_index = surfaces.len() as u32;
                 if part.welded_floor && part.component != 0 {
                     memo.floor_components.push((part.floor_index, part.component));
+                    let word = part.component as usize / 64;
+                    if word >= memo.floor_groups.len() { memo.floor_groups.resize(word+1,0); }
+                    memo.floor_groups[word] |= 1u64 << (part.component % 64);
                 }
             }
-            let inherited = placement.and_then(|&(root, _)| {
-                *hub_motion.entry(root).or_insert_with(|| {
-                    let node = view.read_only_node(root)?;
-                    let origin = received_vector_ref(read_node_frame(&node)?.get("position"))?;
-                    SurfaceMotion::received(view, &node, origin)
-                })
-            });
+            if let Some(raw) = view.read_only_node(id).and_then(|node| node.property("Material")) {
+                record_material(materials, surfaces.len(), surface_material(&raw));
+            }
             SurfaceMotion::collect(floor_motion, surfaces.len(), inherited.or_else(|| {
                 SurfaceMotion::received(view, &view.read_only_node(id)?, bounds.center)
             }));
             surfaces.push(bounds);
         }
     }
+    // Check final poses before replacing the old index maps. A collider
+    // can move to a different index even if its geometry hasn't changed.
+    if previous.is_some() {
+        for (id,reuse) in &mut mesh_parts {
+            let Some((old,_,_)) = reuse.as_ref() else { continue };
+            let part = &parts[id];
+            let rotation = memo.welded_rotations.get(old);
+            if part.welded_floor != rotation.is_some() || rotation.is_some_and(|r| {
+                let parent = &surfaces[part.floor_index as usize];
+                *r != parent.rotation || memo.mesh_floors[old].center != parent.center
+            }) {
+                *reuse = None;
+            }
+        }
+    }
+    memo.welded_rotations.clear();
+    memo.mesh_floors.clear();
+    for (id,reuse) in mesh_parts {
+        let Some(part) = parts.get(&id) else { continue };
+        let index = part.floor_index;
+        if index == u32::MAX { continue; }
+        let parent = surfaces[index as usize];
+        let start = surfaces.len();
+        let source = if let (Some(world),Some((old,range,source))) = (&previous,reuse) {
+            if start + range.len() > 65_536 { continue; }
+            surfaces[index as usize] = *world.collider(old);
+            surfaces.extend(range.map(|i| *world.collider(i)));
+            #[cfg(test)]
+            { memo.mesh_reuses += 1; }
+            source
+        } else {
+            let Some(node) = view.read_only_node(&id) else { continue };
+            let Some(hulls) = crate::owned_part_scene::MeshPiece::source(&node) else { continue };
+            if rove_client_core::physics::OrientedBox::new(parent.center,parent.half,parent.rotation).is_err() {
+                continue;
+            }
+            #[cfg(test)]
+            if memo.disable_template { memo.mesh_templates.0.clear(); }
+            #[cfg(test)]
+            if memo.single_template { memo.mesh_templates.0.truncate(1); }
+            if let Some(template) = memo.mesh_templates.get(&hulls,parent.half) {
+                if start + template.pieces.len() - 1 > 65_536 { continue; }
+                surfaces[index as usize] = template.pieces[0].placed(&parent);
+                surfaces.extend(template.pieces[1..].iter().map(|p|p.placed(&parent)));
+                #[cfg(test)]
+                { memo.template_hits += 1; }
+            } else if MeshTemplate::build_into(&hulls,&parent,&mut surfaces,index as usize,
+                &mut memo.mesh_templates).is_none() {
+                continue;
+            }
+            Arc::downgrade(&hulls)
+        };
+        let extra = start as u32..surfaces.len() as u32;
+        let motion = floor_motion.get(&index).copied();
+        let material = materials.get(index as usize).copied().unwrap_or(256);
+        for i in extra.clone() {
+            record_material(materials, i as usize, material);
+            if part.welded_floor && part.component != 0 {
+                memo.floor_components.push((i,part.component));
+            }
+            SurfaceMotion::collect(floor_motion,i as usize,motion);
+        }
+        memo.mesh_floors.insert(index,MeshFloor { center: parent.center, extra, source });
+        if part.welded_floor { memo.welded_rotations.insert(index,parent.rotation); }
+    }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
+    memo.counts[0] = surfaces.len();
+    if materials.capacity() > materials.len().saturating_mul(4).max(64) {
+        materials.shrink_to_fit();
+    }
     (surfaces, terrain_owner)
 }
 
@@ -2863,14 +3886,32 @@ fn jump_speed(settings: &serde_json::Value, gravity: f64) -> Option<f64> {
     speed.is_finite().then_some(speed)
 }
 
+#[derive(Clone, Copy)]
+struct WalkSample {
+    position: [f64; 3],
+    grounded: bool,
+    state: u8,
+}
+
+impl WalkSample {
+    fn height_pending(self, goal_y: f64, feet: f64, climbed: bool) -> bool {
+        let dy = goal_y - self.position[1];
+        // A floor waypoint can be below the root by the standing height.
+        // A falling or climbing character must still reach that floor.
+        dy > 1. || dy < -feet - 1.
+            || (!self.grounded && (climbed || self.state == humanoid_motion::CLIMBING || dy < -1.))
+    }
+}
+
 struct WalkWindow {
-    remaining: f64,
+    goal: [f64; 3],
     deadline: f64,
-    at_deadline: Option<[f64; 3]>,
+    at_deadline: Option<WalkSample>,
 }
 
 #[derive(Clone, Debug)]
 struct MoveToState {
+    climbed: bool,
     target: [f64; 3],
     part: Option<String>,
     local: Option<prediction_move_target::TargetPose>,
@@ -3044,7 +4085,7 @@ pub struct LocalPrediction {
     /// The controller's Humanoid state changes, numbered, newest last. Each
     /// feedback carries the recent ones so Lua and the server see every state
     /// in order even when feedback frames are coalesced.
-    state_log: std::collections::VecDeque<(u64, u8)>,
+    state_log: std::collections::VecDeque<(u64, u8, f32)>,
     state_sequence: u64,
     rejected_jumps: u64,
     move_to: Option<MoveToState>,
@@ -3123,17 +4164,18 @@ impl LocalPrediction {
     /// No character: after a while drop the collision geometry and the
     /// per-part memo (every part in the world), which only a body uses.
     fn release_colliders_while_bodiless(&mut self, now: f64) {
+        let has_geometry = self.geometry.len() != 0 || self.geometry.water.is_some();
         let since = *self.bodiless_since.get_or_insert(now);
         if !(now - since >= BODILESS_RELEASE_SECONDS)
             || (self.collider_memo.parts.capacity() == 0
                 && self.cached_colliders.is_none()
-                && self.geometry.len() == 0)
+                && !has_geometry)
         {
             return;
         }
         self.collider_memo = ColliderMemo::default();
         self.cached_colliders = None;
-        if self.geometry.len() != 0 {
+        if has_geometry {
             self.geometry = Arc::new(CollisionWorld::default());
         }
     }
@@ -3261,27 +4303,44 @@ impl LocalPrediction {
         // rebuild schedule, and keep velocity-only changes on the fast path.
         let support = self.simulator.as_ref().and_then(|sim| sim.motion.floor)
             .map(|f| f.collider).filter(|&index| index != u32::MAX);
+        let own_root = self.simulator.as_ref().map(|sim| StackInstanceKey::new(sim.binding().root_part_id));
         if let Some(actions) = record.world_delta.lifecycle_actions() {
             for action in actions {
                 let memo = &mut self.collider_memo;
                 if memo.stamp != 0 {
                     match action["kind"].as_str() {
-                        Some("create") if action["node"]["class_name"] == "NoCollisionConstraint" => {
+                        Some("create") if matches!(action["node"]["class_name"].as_str(),
+                            Some("NoCollisionConstraint" | "Terrain")) => {
                             self.cached_colliders = None;
                         }
                         Some("create") if action["node"]["class_name"].as_str().is_some_and(mount_link) => {
                             if let Some(id) = action["node"]["id"].as_str() {
                                 if memo.pending_links.len() < 4096 {
-                                    memo.pending_links.push(id.to_owned());
+                                    memo.pending_links.insert(Arc::from(id));
                                 } else {
                                     self.cached_colliders = None;
                                 }
                                 memo.seat_mount = None;
                             }
                         }
+                        Some("create") => {
+                            if let Some(id) = action["node"]["id"].as_str() {
+                                if !memo.queue_socket_links(id) { self.cached_colliders = None; }
+                                let class = action["node"]["class_name"].as_str().unwrap_or_default();
+                                if self.cached_colliders.is_some() && memo.class_is_part.get(class) != Some(&false)
+                                    && !memo.queue_part(id) { self.cached_colliders = None; }
+                            }
+                        }
                         Some("remove") => {
                             if let Some(id) = action["id"].as_str() {
-                                if memo.pair_rules.contains(id) || support.is_some_and(|floor| memo.affects_support(id, floor)) {
+                                if memo.pair_rules.contains(id) || memo.collider_parents.contains(id)
+                                    || !memo.queue_socket_links(id)
+                                    || memo.welds.get(id).and_then(|w| w.offset.as_ref())
+                                        .is_some_and(|link| memo.link_moves_floor(link))
+                                    || memo.terrain_ids.iter().any(|t| t.as_ref()==id)
+                                    || (self.cached_colliders.is_some()
+                                        && self.simulator.as_ref().is_some_and(|s| memo.changes_path(id,s,None)))
+                                    || support.is_some_and(|floor| memo.affects_support(id, floor)) {
                                     self.cached_colliders = None;
                                 }
                                 memo.queue_floor(id);
@@ -3292,7 +4351,67 @@ impl LocalPrediction {
                         }
                         Some("set") => {
                             let fields = &action["fields"];
-                            if !memo.pair_rules.is_empty() && action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)) {
+                            if let (Some(id), Some(material)) = (action["id"].as_str(), fields.get("Material")) {
+                                memo.set_floor_material(id, material);
+                            }
+                            // A streamed part can get its first usable pose or
+                            // size in a later packet, before the normal scan.
+                            if self.cached_colliders.is_some() && ["CFrame","ReplicationPV","Size","size","CanCollide","Parent"]
+                                .iter().any(|key| fields.get(*key).is_some()) {
+                                if let Some(id) = action["id"].as_str() {
+                                    if !own_root.as_ref().is_some_and(|root| root.as_str()==id)
+                                        && memo.parts.get(id).is_none_or(|entry| entry.collider.is_none())
+                                        && !memo.queue_part(id) { self.cached_colliders = None; }
+                                }
+                            }
+                            if !memo.socket_links.is_empty() && self.cached_colliders.is_some() {
+                                if let Some(id) = action["id"].as_str() {
+                                    // A new parent can change the dependency path
+                                    // even when both transforms happen to match.
+                                    if (fields.get("Parent").is_some() && memo.socket_links.contains_key(id))
+                                        || ((fields.get("Transform").is_some() || fields.get("CFrame").is_some())
+                                            && !memo.queue_socket_links(id)) {
+                                        self.cached_colliders = None;
+                                    }
+                                }
+                            }
+                            if let Some((id,_)) = action["id"].as_str().and_then(|id| memo.welds.get_key_value(id)) {
+                                if ["Enabled","Part0","Part1","Part0Internal","Part1Internal","Attachment0",
+                                    "Attachment1","IsKinematic","C0","C1","CFrame0","Transform","CurrentAngle"]
+                                    .iter().any(|key| fields.get(*key).is_some()) {
+                                    if memo.pending_links.len() < 4096 {
+                                        memo.pending_links.insert(id.clone());
+                                    } else {
+                                        self.cached_colliders = None;
+                                    }
+                                }
+                            }
+                            if action["id"].as_str().is_some_and(|id| memo.pair_rules.contains(id)
+                                || (self.cached_colliders.is_some()
+                                    && (fields.get("CFrame").is_some() || fields.get("ReplicationPV").is_some()
+                                        || fields.get("Parent").is_some())
+                                    && self.simulator.as_ref().is_some_and(|s| memo.changes_path(id,s,Some(fields))))
+                                // Turning collision back on can introduce a floor
+                                // that had no surface index in the last build.
+                                || fields.get("CanCollide").is_some_and(|value| {
+                                    memo.parts.get(id).is_some_and(|part| match value.as_bool() {
+                                        Some(false) => part.floor_index != u32::MAX,
+                                        Some(true) => part.collider.is_none(),
+                                        None => true,
+                                    })
+                                })
+                                // A shape edit can fill or open a gap before the
+                                // character touches it, including mesh box fallbacks.
+                                || (["PhysicalConfigData","CollisionFidelity","Size","size","Shape","shape"]
+                                    .iter().any(|key| fields.get(*key).is_some())
+                                    && memo.parts.get(id).is_some_and(|part| part.floor_index != u32::MAX
+                                        && (fields.get("PhysicalConfigData").is_some()
+                                            || fields.get("CollisionFidelity").is_some()
+                                            || part.collider.as_ref().is_none_or(|c| c.dimensions_changed(fields)))))
+                                || (memo.terrain_ids.iter().any(|t| t.as_ref()==id)
+                                    && ["Parent","CanCollide","CollisionGeometry","Size","size","CFrame","ReplicationPV","NetworkOwnerV3"]
+                                        .iter().any(|key| fields.get(*key).is_some()))
+                                || (fields.get("Parent").is_some() && memo.collider_parents.contains(id))) {
                                 self.cached_colliders = None;
                             }
                             // Membership edits can introduce a previously
@@ -3304,17 +4423,18 @@ impl LocalPrediction {
                             }
                             if let (Some(floor), Some(id)) = (support, action["id"].as_str()) {
                                 if self.cached_colliders.is_some() && memo.affects_support(id, floor)
-                                    && ["CFrame", "ReplicationPV", "Size", "Shape", "shape", "CanCollide",
-                                        "Parent", "Anchored", "AssemblyRootPart", "PhysicsRepRootPart",
+                                    && (memo.support_pose_changed(id, fields)
+                                        || ["Parent", "Anchored", "AssemblyRootPart", "PhysicsRepRootPart",
                                         "Enabled", "Part0", "Part1", "Part0Internal", "Part1Internal",
                                         "Attachment0", "Attachment1", "IsKinematic", "C0", "C1", "CFrame0",
-                                        "Transform", "CurrentAngle"].iter().any(|key| fields.get(*key).is_some())
+                                        "Transform", "CurrentAngle"].iter().any(|key| fields.get(*key).is_some()))
                                 {
                                     self.cached_colliders = None;
                                 }
                             }
                             if ["ReplicationPV", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
-                                "Velocity", "RotVelocity", "AssemblyCenterOfMass"].iter().any(|key| fields.get(*key).is_some())
+                                "Velocity", "RotVelocity", "AssemblyCenterOfMass", "UnscaledCofm",
+                                "InitialSize", "UnscaledVolume"].iter().any(|key| fields.get(*key).is_some())
                             {
                                 if let Some(id) = action["id"].as_str() { memo.queue_floor(id); }
                             }
@@ -3411,6 +4531,30 @@ impl LocalPrediction {
         streaming_region_confirmed: bool,
         intents: &[serde_json::Value],
         now_monotonic: f64,
+    ) -> Result<Option<PredictionFrame>, LivePhysicsError> {
+        self.advance_with_water(None,view,class_parents,player_id,user_id,client_scope,
+            streaming_region_confirmed,intents,now_monotonic)
+    }
+
+    pub(crate) fn advance_with_water(
+        &mut self, water: Option<&Arc<crate::save_game::terrain::Liquid>>,
+        view: &WorldView, class_parents: &HashMap<String, String>, player_id: &str,
+        user_id: u64, client_scope: u64, streaming_region_confirmed: bool,
+        intents: &[serde_json::Value], now_monotonic: f64,
+    ) -> Result<Option<PredictionFrame>, LivePhysicsError> {
+        let result = self.advance_frame(water,view,class_parents,player_id,user_id,client_scope,
+            streaming_region_confirmed,intents,now_monotonic);
+        // The packet receiver needs exclusive access between frames, even
+        // after a failed prediction. Don't pin or duplicate the tile cache.
+        if let Some(sim) = self.simulator.as_mut() { sim.streamed_water = None; }
+        result
+    }
+
+    fn advance_frame(
+        &mut self, water: Option<&Arc<crate::save_game::terrain::Liquid>>,
+        view: &WorldView, class_parents: &HashMap<String, String>, player_id: &str,
+        user_id: u64, client_scope: u64, streaming_region_confirmed: bool,
+        intents: &[serde_json::Value], now_monotonic: f64,
     ) -> Result<Option<PredictionFrame>, LivePhysicsError> {
         if intents.len() > crate::movement_queue::BATCH_LIMIT {
             return Err(LivePhysicsError::InvalidIntent);
@@ -3619,11 +4763,20 @@ impl LocalPrediction {
                     self.rejected_intents += 1;
                     continue;
                 }
+                motor_spin(intent)?;
+                motor_cost(intent)?;
+                motor_group(intent)?;
+                if intent.get("yaw_driven").is_some_and(|v| !v.is_boolean())
+                    || intent.get("vertical_accel").is_some_and(|a| !a.as_f64().is_some_and(|v| v.abs() <= 1e6)) {
+                    return Err(LivePhysicsError::InvalidIntent);
+                }
                 let raw = intent
                     .get("velocity")
                     .or_else(|| intent.get("vector"))
                     .ok_or(LivePhysicsError::InvalidIntent)?;
                 if !raw.is_null() {
+                    mover_axes(intent)?;
+                    mover_limit(intent)?;
                     let v = received_vector_ref(Some(raw)).ok_or(LivePhysicsError::InvalidIntent)?;
                     if v.iter().any(|c| c.abs() > 1e6) {
                         return Err(LivePhysicsError::InvalidIntent);
@@ -3669,6 +4822,7 @@ impl LocalPrediction {
                         .ok_or(LivePhysicsError::InvalidIntent)?.to_owned()),
                 };
                 self.move_to = Some(MoveToState {
+                    climbed: false,
                     target: received_vector_ref(intent.get("vector"))
                         .ok_or(LivePhysicsError::InvalidIntent)?,
                     part,
@@ -3704,8 +4858,12 @@ impl LocalPrediction {
                 *self.resets.entry("move_to_cancelled_by_move").or_default() += 1;
             }
             let direction = if relative_to_camera {
-                camera_relative_direction(direction, intent.get("camera"))
-                    .ok_or(LivePhysicsError::InvalidIntent)?
+                let mut horizontal = camera_relative_direction(direction, intent.get("camera"))
+                    .ok_or(LivePhysicsError::InvalidIntent)?;
+                // The camera helper caps X/Z. Scale the vertical stroke
+                // by the same divisor so a large 3D input keeps its angle.
+                horizontal[1] = direction[1] / direction[0].hypot(direction[2]).max(1.);
+                horizontal
             } else {
                 direction
             };
@@ -3717,6 +4875,16 @@ impl LocalPrediction {
         let char_children = character
             .as_deref()
             .and_then(|id| self.character_children.get(view, id));
+        let focus = self.simulator.as_ref().map(|s| s.state.center);
+        let recenter = self.collider_memo.terrain_window.is_some_and(|(old,r)| {
+            let outside = |p: [f64;3]| (0..3).any(|i| (old[i]-p[i]).abs() > r*0.5);
+            focus.is_some_and(outside) || pending_pivots.iter().any(|p| outside(p.position))
+        });
+        let links_changed = self.cached_colliders.is_some()
+            && self.collider_memo.receive_links(view,class_parents,character.as_deref());
+        let streamed = self.cached_colliders.is_some() && self.simulator.as_ref().is_some_and(|sim|
+            self.collider_memo.streamed_into_path(sim,view,class_parents,character.as_deref()));
+        if recenter || links_changed || streamed { self.cached_colliders = None; }
         let collider_throttle_expired = self.cached_colliders.as_ref().is_none_or(|entry| {
             let age = now_monotonic - entry.built_at;
             !((0.0..COLLIDER_REUSE_SECONDS).contains(&age)
@@ -3724,7 +4892,7 @@ impl LocalPrediction {
                     || (0.0..COLLIDER_REBUILD_MIN_SECONDS).contains(&age)))
         });
         let cached_ready = self.cached_world.as_ref().is_some_and(|cached| {
-            cached.snapshot_computed && (!cached.colliders_throttled || !collider_throttle_expired)
+            !recenter && !links_changed && !streamed && cached.snapshot_computed && (!cached.colliders_throttled || !collider_throttle_expired)
         });
         let resolved = if cached_ready {
             self.cached_world
@@ -3739,6 +4907,7 @@ impl LocalPrediction {
             let recent_welds = &mut self.seat_welds;
             let last_received_pose = self.last_received_pose;
             let received_pose_revision = self.received_pose_revision;
+            let reliable_revision = self.received_reliable_pose_revision;
             let mut colliders_throttled = false;
             let computed = resolve_snapshot_parts(
                 view,
@@ -3749,7 +4918,7 @@ impl LocalPrediction {
                 streaming_region_confirmed,
                 Some(&humanoid),
                 char_children,
-                |char_str, root_str, received_center, received_rotation, is_server_authority| {
+                |char_str, root_str, received_center, received_rotation, is_server_authority, pose_revision| {
                     let char_key = received_instance_key(char_str).unwrap_or(u64::MAX);
                     let root_key = received_instance_key(root_str).unwrap_or(u64::MAX);
                     let terrain_floor_stale = terrain_voxels_received
@@ -3816,18 +4985,27 @@ impl LocalPrediction {
                             Some(top)
                         })
                         .flatten();
-                    let (vec_surfaces, server_owner_id) = received_surfaces_memo(
+                    let revision = pose_revision.max(if is_server_authority { reliable_revision } else { received_pose_revision });
+                    let binding = OwnBinding { world_generation:client_scope, user_id,
+                        character_id:char_key, root_part_id:root_key };
+                    let center = pending_pivots.iter().rev().find(|p| p.binding == binding
+                        && (revision..=view.sequence()).contains(&p.received_sequence))
+                        .map(|p| p.position).unwrap_or_else(|| if pose_changed {
+                            received_center
+                        } else { focus.unwrap_or(received_center) });
+                    let (vec_surfaces, server_owner_id) = received_surfaces_near(
                         view,
                         class_parents,
                         Some(char_str),
                         Some(root_str),
                         terrain_top,
                         collider_memo,
+                        Some(center),
                     );
                     *collider_builds = collider_builds.saturating_add(1);
                     // The snapshot now covers every creation up to this tick.
                     recent_welds.clear();
-                    let surfaces = Arc::new(CollisionWorld::new(vec_surfaces));
+                    let surfaces = collider_memo.finish_world(vec_surfaces);
                     if let Some(shared) = player_shared_id.clone() {
                         *cached_colliders = Some(CachedColliderSet {
                             world_generation: client_scope,
@@ -4093,6 +5271,7 @@ impl LocalPrediction {
         self.last_received_pose = Some(received_pose);
         self.last_received_velocity = Some(received_velocity);
         let simulator = self.simulator.as_mut().unwrap();
+        simulator.streamed_water = water.cloned();
         self.collider_memo.refresh_floors(view, simulator);
         if !self.collider_memo.floor_motion.is_empty()
             && !Arc::ptr_eq(&simulator.floor_motion, &self.collider_memo.floor_motion)
@@ -4103,7 +5282,7 @@ impl LocalPrediction {
         // Rebuilding a body is not a Humanoid transition. Keep the last
         // accepted state if the constructor's default cannot be entered.
         if rebuilding && !simulator.motion.allows_state(simulator.motion.state) {
-            if let Some(&(_, prior)) = self.state_log.back() {
+            if let Some(&(_, prior, _)) = self.state_log.back() {
                 if simulator.motion.allows_state(prior) {
                     simulator.motion.state = prior;
                 }
@@ -4167,8 +5346,6 @@ impl LocalPrediction {
             .chain(self.collider_memo.seat_welds.iter().rev().map(AsRef::as_ref));
         let mut pose = seat_pose(view, welds, root_key, self.released_seat_weld.as_deref(),
             class_parents, &mut self.seat_rig, |seat| {
-                ColliderMemo::receive_links(&mut self.collider_memo.pending_links,
-                    &mut self.collider_memo.welds, self.collider_memo.stamp, view, class_parents);
                 ColliderMemo::seat_base(&mut self.collider_memo.welds, &mut self.collider_memo.seat_mount,
                     view, class_parents, seat)
             });
@@ -4210,21 +5387,18 @@ impl LocalPrediction {
                         .or_else(|| control.get("vector"))
                         .ok_or(LivePhysicsError::InvalidIntent)?;
                     if raw.is_null() {
-                        let had_mover = simulator.mover_velocity.is_some();
-                        simulator.set_mover_velocity(None)?;
-                        if had_mover && !simulator.free_motion && !simulator.velocity_pending {
-                            let h = crate::movement_math::horizontal_input(self.intent.direction);
-                            simulator.state.velocity[0] = h[0] * simulator.walk_speed;
-                            simulator.state.velocity[2] = h[2] * simulator.walk_speed;
-                            if simulator.state.velocity[1] > 0.0 {
-                                simulator.state.velocity[1] = 0.0;
-                            }
-                        }
+                        simulator.release_mover(self.intent.direction)?;
                     } else {
                         let v =
                             received_vector_ref(Some(raw)).ok_or(LivePhysicsError::InvalidIntent)?;
-                        simulator.set_mover_velocity(Some(v))?;
+                        simulator.set_limited_mover(Some(v), mover_axes(control)?, mover_limit(control)?)?;
                     }
+                    simulator.vertical_accel = control["vertical_accel"].as_f64().unwrap_or_default();
+                    simulator.motor_spin = motor_spin(control)?;
+                    simulator.motor_cost = motor_cost(control)?;
+                    simulator.motor_group = motor_group(control)?;
+                    simulator.reactions.clear();
+                    simulator.motor_elapsed = 0.;
                     self.accepted_velocities += 1;
                 }
                 Some("SetStateEnabled") => {
@@ -4247,7 +5421,7 @@ impl LocalPrediction {
                     if simulator.motion.state_enabled & mask != 0 {
                         simulator.apply_humanoid_state(state);
                         if state == 3
-                            && simulator.mover_velocity.is_none()
+                            && simulator.vertical_free()
                             && simulator.state.velocity[1] <= 0.0
                         {
                             let _ = simulator.apply_jump(50.0);
@@ -4323,13 +5497,16 @@ impl LocalPrediction {
                     goal[2] - position[2],
                 ];
                 let distance = direction[0].hypot(direction[2]);
-                if pose.is_none() && (distance > 1.0 || !server_authority) {
+                let pending = distance > 1.0 || (WalkSample {
+                    position, grounded: simulator.state.grounded, state: simulator.motion.state,
+                }).height_pending(goal[1], simulator.state.half_size[1], target.climbed);
+                if pose.is_none() && (pending || !server_authority || simulator.has_water()) {
                     walk_window = Some(WalkWindow {
-                        remaining: distance, deadline: target.started_at + 8., at_deadline: None,
+                        goal, deadline: target.started_at + 8., at_deadline: None,
                     });
                 }
                 self.intent = MovementIntent {
-                    direction: if distance <= 1.0 || pose.is_some() { [0.; 3] } else { direction },
+                    direction: if !pending || pose.is_some() { [0.; 3] } else { direction },
                 };
             } else {
                 // A streamed-out target has no observed goal. Stop steering until
@@ -4339,6 +5516,7 @@ impl LocalPrediction {
         } else if self.move_to.is_some() {
             self.intent = MovementIntent { direction: [0.; 3] };
         }
+        let started_climbing = simulator.motion.state == humanoid_motion::CLIMBING;
         let mut frame = if server_authority {
             let tick_seconds = self.last_tick_at.map_or(0.0, |last| now_monotonic - last);
             self.last_tick_at = Some(now_monotonic);
@@ -4356,16 +5534,17 @@ impl LocalPrediction {
                     }
                     top
                 });
-                let (vec_surfaces, server_owner_id) = received_surfaces_memo(
+                let (vec_surfaces, server_owner_id) = received_surfaces_near(
                     view,
                     class_parents,
                     character.as_deref(),
                     Some(snapshot.root_id.as_str()),
                     terrain_top,
                     &mut self.collider_memo,
+                    Some(confirmed_center),
                 );
                 self.collider_builds = self.collider_builds.saturating_add(1);
-                let surfaces = Arc::new(CollisionWorld::new(vec_surfaces));
+                let surfaces = self.collider_memo.finish_world(vec_surfaces);
                 if let Some(shared) = player_shared_id.clone() {
                     let char_key = character
                         .as_deref()
@@ -4426,7 +5605,7 @@ impl LocalPrediction {
                         &mut on_teleport,
                     )?;
                     if let Some(cutoff) = server_cutoff {
-                        server_arrival = self.rewind.position_at(cutoff);
+                        server_arrival = self.rewind.walk_sample_at(cutoff);
                         if server_arrival.is_none() { walk_goal = None; }
                     }
                     if self.rewind.jumped {
@@ -4497,6 +5676,7 @@ impl LocalPrediction {
                 self.seat_weld = Some(weld);
                 simulator.apply_humanoid_state(13);
                 simulator.motion.set_state(humanoid_motion::SEATED);
+                simulator.running_base = [0.; 2];
                 simulator.launch_drift = [0.; 2];
                 simulator.state.center = position;
                 simulator.state.velocity = velocity;
@@ -4525,12 +5705,34 @@ impl LocalPrediction {
             None => {}
         }
         self.jumped_off_seat = false;
+        // A ladder can disappear under the climber. Freefall at the height
+        // of the landing isn't a dismount, even if the horizontal gap is zero.
+        if let Some(target) = self.move_to.as_mut() {
+            target.climbed |= started_climbing || simulator.motion.state == humanoid_motion::CLIMBING
+                || simulator.motion.transitions().iter().any(|&(s, _)| s == humanoid_motion::CLIMBING);
+        }
         // Resolve arrival against the actual post-step root, not the
         // previous frame, an interpolated display pose, or a pre-weld pose.
         if let Some((sequence, goal)) = walk_goal.filter(|_| self.seated_on.is_none()) {
-            let position = server_arrival.or_else(|| walk_window.and_then(|window| window.at_deadline))
-                .unwrap_or_else(|| simulator.position());
-            if (goal[0] - position[0]).hypot(goal[2] - position[2]) <= 1.0 {
+            let sample = server_arrival.or_else(|| walk_window.and_then(|window| window.at_deadline))
+                .unwrap_or_else(|| WalkSample {
+                    position: simulator.position(), grounded: simulator.state.grounded, state: simulator.motion.state,
+                });
+            let position = sample.position;
+            let horizontal = (goal[0] - position[0]).hypot(goal[2] - position[2]);
+            // A newly received body can have a zero-step first frame.
+            // Detect immersion before declaring a vertical goal reached.
+            let wet_spawn = frame.fixed_steps == 0 && simulator.has_water()
+                && simulator.motion.allows_state(humanoid_motion::SWIMMING)
+                && crate::rust_host::frame_phases::local_physics::deep_enough(
+                    simulator.motion.water_state(), simulator.immersion(position, simulator.dimensions().root_half));
+            let reached = if sample.state == humanoid_motion::SWIMMING || wet_spawn {
+                horizontal.hypot(goal[1] - position[1]) <= 1.
+            } else {
+                horizontal <= 1. && !sample.height_pending(goal[1], simulator.state.half_size[1],
+                    self.move_to.as_ref().is_some_and(|t| t.climbed))
+            };
+            if reached {
                 self.move_to = None;
                 self.intent = MovementIntent { direction: [0.; 3] };
                 self.completed_move_to = self.completed_move_to.saturating_add(1);
@@ -4545,16 +5747,24 @@ impl LocalPrediction {
             .ground_contacts
             .saturating_add(frame.ground_contacts as u64);
         self.last_reason = "active";
-        let mut transitions = simulator.take_state_transitions();
+        let mut transitions: Vec<_> = simulator.motion.drain_transitions().collect();
         if server_authority {
-            // Reconciles replay steps, and their state changes, again and again:
-            // report the presented timeline instead (a jump this tick, a
-            // landing, the current state).
+            // Rewind already discarded historical transitions. Preserve
+            // new substeps, then fill gaps for direct state corrections.
             let now = simulator.humanoid_state();
-            let mut last = self.state_log.back().map(|(_, state)| *state);
-            transitions.clear();
-            if self.rewind.jumped && !matches!(last, Some(humanoid_motion::JUMPING | humanoid_motion::FREEFALL)) {
-                transitions.push(humanoid_motion::JUMPING);
+            let mut last = self.state_log.back().map(|(_, state, _)| *state);
+            if self.seated_on.is_some() {
+                // The seat weld overrides the entire simulated path.
+                transitions.clear();
+            }
+            transitions.retain(|&(state, _)| {
+                let changed = last != Some(state);
+                last = Some(state);
+                changed
+            });
+            if transitions.is_empty() && self.rewind.jumped
+                && !matches!(last, Some(humanoid_motion::JUMPING | humanoid_motion::FREEFALL)) {
+                transitions.push((humanoid_motion::JUMPING, 0.));
                 last = Some(humanoid_motion::JUMPING);
             }
             if last != Some(now) {
@@ -4562,21 +5772,21 @@ impl LocalPrediction {
                     && simulator.motion.allows_state(humanoid_motion::LANDED)
                     && matches!(last, Some(humanoid_motion::FREEFALL | humanoid_motion::JUMPING))
                 {
-                    transitions.push(humanoid_motion::LANDED);
+                    transitions.push((humanoid_motion::LANDED, 0.));
                 }
-                transitions.push(now);
+                transitions.push((now, simulator.gait_speed() as f32));
             }
         }
         frame.humanoid_state = simulator.humanoid_state();
-        frame.passed_state = transitions.iter().rev().copied()
+        frame.passed_state = transitions.iter().rev().map(|&(state, _)| state)
             .find(|state| matches!(*state, humanoid_motion::JUMPING | humanoid_motion::LANDED))
             .filter(|state| *state != frame.humanoid_state);
-        for state in transitions {
+        for (state, speed) in transitions {
             self.state_sequence += 1;
             if self.state_log.len() >= STATE_LOG_LEN {
                 self.state_log.pop_front();
             }
-            self.state_log.push_back((self.state_sequence, state));
+            self.state_log.push_back((self.state_sequence, state, speed));
         }
         self.frame = Some(frame);
         self.expire_walk(now_monotonic);
@@ -4640,16 +5850,34 @@ impl LocalPrediction {
             humanoid_state_name(u64::from(code)).unwrap_or("Running"),
             i32::from(code),
         );
-        let base = self.simulator.as_ref().and_then(|sim| {
-            let floor = sim.motion.floor.filter(|_| frame.grounded)?;
-            let m = sim.floor_motion.get(&floor.collider)?;
-            Some(m.at([frame.position[0], floor.height, frame.position[2]]))
-        }).unwrap_or([0.; 3]);
+        let [base_x, base_z] = self.simulator.as_ref()
+            .filter(|sim| frame.grounded && sim.motion.floor.is_some())
+            .map_or([0.; 2], |sim| sim.running_base);
+        let floor_material = if !frame.grounded || self.seated_on.is_some() {
+            1792
+        } else {
+            self.simulator.as_ref().and_then(|sim| {
+                let floor = sim.motion.floor?;
+                let index = floor.collider as usize;
+                if let Some(grid) = sim.surfaces.floor_grids.iter().find(|g| g.range.contains(&index)) {
+                    let support = sim.surfaces.collider(floor.collider);
+                    let point = floor.support_point(sim.state.center,sim.dimensions().root_half);
+                    return Some(grid.at(point, support.minimum, support.maximum));
+                }
+                self.collider_memo.floor_materials.get(index).copied()
+            }).filter(|&code| crate::rust_host::enums::catalog_name("Material", code.into()).is_some())
+                .unwrap_or(256)
+        };
         let mut feedback = serde_json::json!({
             "humanoid_id":humanoid,
+            "floor_material":floor_material,
             "state":{"name":state_name,"value":state_val},
-            "state_transitions":self.state_log.iter().map(|(sequence, state)| serde_json::json!([sequence, state])).collect::<Vec<_>>(),
-            "running_speed":if self.seated_on.is_some() { 0. } else { (frame.velocity[0]-base[0]).hypot(frame.velocity[2]-base[2]) },
+            "state_transitions":self.state_log.iter().map(|&(sequence, state, speed)| {
+                if matches!(state, humanoid_motion::SWIMMING | humanoid_motion::CLIMBING) {
+                    serde_json::json!([sequence, state, speed])
+                } else { serde_json::json!([sequence, state]) }
+            }).collect::<Vec<_>>(),
+            "running_speed":if self.seated_on.is_some() { 0. } else { (frame.velocity[0]-base_x).hypot(frame.velocity[2]-base_z) },
             "move_input":crate::movement_math::horizontal_input(self.intent.direction),
             "move_sequence":self.cursor,
             "motion":{"root_id":root,"linear_velocity":frame.velocity},
@@ -4943,6 +6171,16 @@ mod tests {
             (14,json!({"kind":"set","id":"1:12","fields":{"Part1":{"$ref":"1:7"}}}),3),
             (15,json!({"kind":"set","id":"1:12","fields":{"Part1":{"$ref":"1:6"}}}),2),
             (16,json!({"kind":"remove","id":"1:12"}),3),
+            (17,json!({"kind":"create","node":{"id":"1:13","class_name":"Terrain",
+                "parent":"1:4","properties":{"CollisionGeometry":{"kind":"voxel_grid",
+                    "origin":[80,0,0],"cell_size":[4,4,4],"dimensions":[4,1,1],
+                    "occupancy":[true,true,false,true]}}}}),5),
+            (18,json!({"kind":"create","node":{"id":"1:14","class_name":"NoCollisionConstraint",
+                "parent":"1:4","properties":{"Part0":{"$ref":"1:6"},"Part1":{"$ref":"1:13"}}}}),3),
+            (19,json!({"kind":"remove","id":"1:14"}),5),
+            (20,json!({"kind":"set","id":"1:13","fields":{"CanCollide":false}}),3),
+            (21,json!({"kind":"set","id":"1:13","fields":{"CanCollide":true}}),5),
+            (22,json!({"kind":"remove","id":"1:13"}),3),
         ] {
             let mut action = action;
             action["sequence"] = json!(seq);
@@ -4980,7 +6218,13 @@ mod tests {
                 (14,"1:6",json!({"CollisionGroup":"Default"}),1),
                 (15,"1:7",json!({"CollisionGroupReplicate":{"$bytes_hex":"0247686f7374"}}),1),
                 (16,"1:6",json!({"CollisionGroup":"Players"}),0),
-                (17,"1:4",json!({(key):""}),1),
+                (17,"1:7",json!({"CollisionGroupId":0}),1),
+                (18,"1:7",json!({"CollisionGroup":"Ghost"}),0),
+                (19,"1:7",json!({"CollisionGroupReplicate":"\u{0}Default"}),1),
+                (20,"1:7",json!({"CollisionGroupId":2}),0),
+                (21,"1:4",json!({"CollisionGroups":""}),1),
+                (22,"1:4",json!({(key):table}),0),
+                (23,"1:4",json!({"CollisionGroupData":""}),1),
             ] {
                 let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
                     {"kind":"set","sequence":seq,"id":id,"fields":fields}
@@ -4993,6 +6237,185 @@ mod tests {
                 });
                 p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1. + seq as f64 * 0.01).unwrap();
                 assert_eq!(p.report()["ground_collider_count"], expected, "{key} at {seq}");
+            }
+        }
+    }
+
+    #[test]
+    fn reparented_platform_model_loses_support_before_jump() {
+        use serde_json::json;
+        for target in ["storage","preview","1:3","unrelated"] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap()["parent"] = json!("inner");
+            nodes.extend([
+                json!({"id":"inner","class_name":"Folder","parent":"platform","properties":{}}),
+                json!({"id":"platform","class_name":"Model","parent":"1:4","properties":{}}),
+                json!({"id":"storage","class_name":"ReplicatedStorage","properties":{}}),
+                json!({"id":"preview","class_name":"WorldModel","parent":"1:4","properties":{}}),
+                json!({"id":"other","class_name":"Folder","parent":"1:4","properties":{}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            for time in [1.,1.02] {
+                assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap().grounded);
+            }
+            let id = if target == "unrelated" { "other" } else { "platform" };
+            let target = if id == "other" { "storage" } else { target };
+            let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+                {"kind":"set","sequence":11,"id":id,"fields":{"Parent":{"$ref":target}}}
+            ]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:11,world_delta:delta.into(),
+                events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.04).unwrap().unwrap();
+            if id == "other" {
+                assert!(frame.velocity[1]>0.);
+                assert_eq!(p.collider_builds,1);
+            } else {
+                assert!(frame.velocity[1]<0., "{target}: {frame:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_socket_endpoints_restore_landing_before_the_next_scan() {
+        use serde_json::json;
+        for class in ["RigidConstraint","AnimationConstraint"] {
+            for initial in [true,false] {
+                let mut source = received_world(7.).to_snapshot();
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+                let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+                deck["properties"]["Anchored"] = json!(false);
+                deck["properties"]["CFrame"]["position"] = json!([100,-0.5,0]);
+                nodes.push(json!({"id":"hub","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":true,"CanCollide":false,"CFrame":{"position":[0,-0.5,0],"rotation_id":2}}}));
+                let link = json!({"id":"link","class_name":class,"parent":"hub","properties":{
+                    "IsKinematic":true,"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"deck_socket"}}});
+                if initial { nodes.push(link.clone()); }
+                let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let mut p = LocalPrediction::default();
+                let parents = test_parents();
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+                for (seq,node) in [
+                    (11,link),
+                    (12,json!({"id":"socket","class_name":"Attachment","parent":"hub","properties":{}})),
+                    (13,json!({"id":"unused","class_name":"Attachment","parent":"hub","properties":{}})),
+                    (14,json!({"id":"deck_socket","class_name":"Attachment","parent":"1:7","properties":{}})),
+                ] {
+                    if initial && seq==11 { continue; }
+                    let actions = json!([{"kind":"create","sequence":seq,"node":node}]);
+                    world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                    p.observe_replication(&make_session_record(131,seq,actions));
+                    p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+                    let hit = p.geometry.raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                    assert_eq!(hit.is_some(),seq==14,"{class} initial={initial} seq={seq}");
+                    assert_eq!(p.collider_builds,if seq==14 {2} else {1});
+                }
+                assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap().grounded);
+            }
+        }
+    }
+
+    #[test]
+    fn airborne_socket_edits_refresh_shared_bones_and_detached_endpoints() {
+        use serde_json::json;
+        for class in ["RigidConstraint","AnimationConstraint"] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+            let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["properties"]["Anchored"] = json!(false);
+            deck["properties"]["CFrame"]["position"] = json!([100,-0.5,0]);
+            nodes.extend([
+                json!({"id":"hub","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":true,"CanCollide":false,"CFrame":{"position":[0,-0.5,0],"rotation_id":2}}}),
+                json!({"id":"bone","class_name":"Bone","parent":"hub","properties":{}}),
+                json!({"id":"socket","class_name":"Attachment","parent":"bone","properties":{}}),
+                json!({"id":"deck_socket","class_name":"Attachment","parent":"1:7","properties":{}}),
+                json!({"id":"link","class_name":class,"parent":"hub","properties":{
+                    "IsKinematic":true,"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"deck_socket"}}}),
+                json!({"id":"second","class_name":"Part","parent":"1:4","properties":{
+                    "Anchored":false,"CanCollide":true,"Size":[8,1,8],"CFrame":{"position":[150,-0.5,0],"rotation_id":2}}}),
+                json!({"id":"replacement","class_name":"Attachment","parent":"hub","properties":{}}),
+                json!({"id":"other","class_name":"Attachment","parent":"second","properties":{
+                    "CFrame":{"position":[-40,0,0],"rotation_id":2}}}),
+                json!({"id":"another","class_name":class,"parent":"hub","properties":{
+                    "IsKinematic":true,"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"other"}}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            for (seq,mut action,first,second,builds) in [
+                (11,json!({"kind":"set","id":"bone","fields":{"Transform":{"position":[80,0,0],"rotation_id":2}}}),false,false,2),
+                (12,json!({"kind":"set","id":"socket","fields":{"CFrame":{"position":[-80,0,0],"rotation_id":2}}}),true,true,3),
+                (13,json!({"kind":"set","id":"deck_socket","fields":{"Parent":{"$ref":"1:4"}}}),false,true,4),
+                (14,json!({"kind":"set","id":"deck_socket","fields":{"Parent":{"$ref":"1:7"}}}),true,true,5),
+                (15,json!({"kind":"set","id":"bone","fields":{"Transform":{"position":[80,0,0],"rotation_id":2}}}),true,true,5),
+                (16,json!({"kind":"set","id":"link","fields":{"Attachment0":{"$ref":"replacement"}}}),true,true,6),
+                (17,json!({"kind":"set","id":"replacement","fields":{"CFrame":{"position":[80,0,0],"rotation_id":2}}}),false,true,7),
+                (18,json!({"kind":"remove","id":"socket"}),false,false,8),
+            ] {
+                action["sequence"] = json!(seq);
+                let actions = json!([action]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+                for (x,solid) in [(0.,first),(40.,second)] {
+                    let hit = p.geometry.raycast([x,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                    assert_eq!(hit.is_some(),solid,"{class} seq={seq} x={x}");
+                }
+                assert_eq!(p.collider_builds,builds,"{class} seq={seq}");
+            }
+        }
+    }
+
+    #[test]
+    fn socket_floor_rechecks_nested_attachment_motion_before_jump() {
+        use serde_json::json;
+        for class in ["RigidConstraint","AnimationConstraint"] {
+            for (id,fields) in [
+                ("bone",json!({"Transform":{"position":[100,0,0],"rotation_id":2}})),
+                ("socket",json!({"CFrame":{"position":[100,0,0],"rotation_id":2}})),
+                ("deck_socket",json!({"Parent":{"$ref":"1:4"}})),
+            ] {
+                let mut source = received_world(7.).to_snapshot();
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+                deck["properties"]["Anchored"] = json!(false);
+                deck["properties"]["CFrame"]["position"] = json!([100,-0.5,0]);
+                nodes.extend([
+                    json!({"id":"hub","class_name":"Part","parent":"1:4","properties":{
+                        "Anchored":true,"CanCollide":false,"CFrame":{"position":[0,-0.5,0],"rotation_id":2}}}),
+                    json!({"id":"bone","class_name":"Bone","parent":"hub","properties":{}}),
+                    json!({"id":"socket","class_name":"Attachment","parent":"bone","properties":{}}),
+                    json!({"id":"deck_socket","class_name":"Attachment","parent":"1:7","properties":{}}),
+                    json!({"id":"link","class_name":class,"parent":"hub","properties":{
+                        "IsKinematic":true,"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"deck_socket"}}}),
+                ]);
+                let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let mut p = LocalPrediction::default();
+                let parents = test_parents();
+                for time in [1.,1.02] {
+                    assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap().grounded);
+                }
+                let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+                    {"kind":"set","sequence":11,"id":id,"fields":fields}
+                ]});
+                world.apply_delta(&delta).unwrap();
+                p.observe_replication(&SessionRecord {
+                    packet_kind:131,world_sequence:11,world_delta:delta.into(),
+                    events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+                });
+                let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+                let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.04).unwrap().unwrap();
+                assert!(!frame.grounded && frame.velocity[1]<0., "{class} {id}: {frame:?}");
             }
         }
     }
@@ -5058,9 +6481,86 @@ mod tests {
     }
 
     #[test]
-    fn live_floor_velocity_changes_before_cached_geometry_expires() {
+    fn cached_platform_shapes_follow_inherited_and_repeated_properties() {
+        use serde_json::json;
+        for class in ["Part","SpawnLocation","Seat","FlagStand","Platform","SkateboardPlatform"] {
+            let mut parents = test_parents();
+            if class != "Part" { parents.insert(class.into(),"Part".into()); }
+            let mut source = received_world(7.).to_snapshot();
+            let deck = source["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["class_name"] = json!(class);
+            deck["properties"]["Shape"] = json!(1);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            p.advance(&world.view(), &parents, "1:2",42,7,true,&[],1.).unwrap();
+            for (seq,fields,hit,builds) in [
+                (11,json!({"shape":0}),false,2),
+                (12,json!({"Shape":{"$enum":{"value":0}},"size":[20,1,20]}),false,2),
+                (13,json!({"Shape":1}),true,3),
+                (14,json!({"Size":{"$vector3":[20,1,20]},"shape":1}),true,3),
+                (15,json!({"Size":[2,1,2]}),false,4),
+            ] {
+                let actions = json!([{"kind":"set","sequence":seq,"id":"1:7","fields":fields}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+                let ray = p.geometry.raycast([5.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                assert_eq!(ray.is_some(),hit,"{class} seq={seq}");
+                assert_eq!(p.collider_builds,builds,"{class} seq={seq}");
+            }
+        }
+    }
+
+    #[test]
+    fn stationary_support_updates_motion_without_rebuilding_colliders() {
         use serde_json::json;
         for welded in [false, true] {
+            let mut source = received_world(7.).to_snapshot();
+            let (id, x) = if welded {
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap()["properties"]["Anchored"] = json!(false);
+                nodes.extend([
+                    json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                        "Anchored":true,"CanCollide":false,"CFrame":{"position":[-3,-0.5,0],"rotation_id":2}}}),
+                    json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:8","properties":{
+                        "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
+                        "CFrame0":{"position":[3,0,0],"rotation_id":2}}}),
+                ]);
+                ("1:8", -3.)
+            } else { ("1:7", 0.) };
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let parents = test_parents();
+            let mut p = LocalPrediction::default();
+            for t in [1., 1.02] {
+                p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], t).unwrap();
+            }
+            assert!(p.simulator.as_ref().unwrap().motion.floor.is_some());
+            for (seq, speed, spin) in [(11, 6., 0.), (12, -4., 0.), (13, 0., 0.),
+                (14, 0., 2.), (15, 0., 0.), (16, 0., 0.)] {
+                let pos = if seq == 16 { 100. } else { x };
+                let actions = json!([{"kind":"set","sequence":seq,"id":id,"fields":{
+                    "AssemblyCenterOfMass":[-3,-0.5,0],
+                    "ReplicationPV":{"position":[pos,-0.5,0],"rotation":1,
+                        "decoded_velocities":[[speed,0,0],[0,spin,0]]}}}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(161, seq, actions));
+                let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
+                    1.02 + (seq-10) as f64 * 0.02).unwrap().unwrap();
+                assert_eq!(frame.grounded, seq != 16, "seq {seq}, welded={welded}");
+                if spin != 0. {
+                    assert!(frame.velocity[2] < -5., "welded={welded}: {frame:?}");
+                } else {
+                    assert_eq!(frame.velocity[0], speed, "seq {seq}, welded={welded}");
+                }
+                assert_eq!(p.collider_builds, if seq == 16 { 2 } else { 1 }, "seq {seq}, welded={welded}");
+            }
+        }
+    }
+
+    #[test]
+    fn live_floor_velocity_changes_before_cached_geometry_expires() {
+        use serde_json::json;
+        for (welded, deck) in [(false,false),(true,false),(true,true)] {
             let mut source = received_world(7.).to_snapshot();
             let id = if welded {
                 let nodes = source["nodes"].as_array_mut().unwrap();
@@ -5072,13 +6572,14 @@ mod tests {
                         "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
                         "CFrame0":{"position":[3,0,0],"rotation_id":2}}}),
                 ]);
-                "1:8"
+                if deck { "1:7" } else { "1:8" }
             } else { "1:7" };
             let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
             let mut p = LocalPrediction::default();
             let parents = test_parents();
             p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
-            for (seq, speed) in [(11,6.),(12,-9.),(13,0.),(14,3.)] {
+            for (seq, speed) in [(11,6.),(12,-9.),(13,0.),(14,3.),(15,7.),(16,8.),(17,0.),(18,4.)] {
+                let id = if deck && matches!(seq,15|17) { "1:8" } else { id };
                 let key = if seq==12 || seq==13 { "Velocity" } else { "AssemblyLinearVelocity" };
                 let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
                     {"kind":"set","sequence":seq,"id":id,"fields":{
@@ -5092,9 +6593,52 @@ mod tests {
                 });
                 let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
                     1. + (seq - 10) as f64 * 0.02).unwrap().unwrap();
-                assert_eq!(frame.velocity[0], speed, "seq {seq}, welded={welded}");
+                let expected = match (deck,seq) {
+                    (true,16) => 7.,
+                    (true,18) => 0.,
+                    _ => speed,
+                };
+                assert_eq!(frame.velocity[0], expected, "seq {seq}, welded={welded}, deck={deck}");
                 assert_eq!(p.collider_builds, 1);
             }
+        }
+    }
+
+    #[test]
+    fn spinning_mesh_floor_refreshes_its_pivot_on_late_mass_data() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let floor = source["nodes"].as_array_mut().unwrap().iter_mut()
+            .find(|n| n["id"]=="1:7").unwrap();
+        floor["class_name"] = json!("MeshPart");
+        floor["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,2,0]});
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.).unwrap();
+        for (seq, fields, x) in [
+            (11,json!({"InitialSize":{"$vector3":[10,1,10]},"UnscaledVolume":100.,
+                "UnscaledCofm":{"$vector3":[1,0,0]}}),2.),
+            (12,json!({"InitialSize":{"$vector3":[20,1,10]}}),1.),
+            (13,json!({"UnscaledCofm":{"$vector3":[-1,0,0]}}),-1.),
+            (14,json!({"AssemblyCenterOfMass":{"$vector3":[5,-0.5,0]}}),5.),
+            (15,json!({"UnscaledCofm":{"$vector3":[3,0,0]}}),5.),
+        ] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:7","fields":fields}
+            ]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind:131, world_sequence:seq, world_delta:delta.into(),
+                events:vec![], pings:vec![], tags:vec![], regions:vec![],
+                metadata:vec![], property_changes:vec![],
+            });
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
+                1. + (seq-10) as f64 * 0.01).unwrap();
+            let motion = p.collider_memo.floor_motion.values().next().unwrap();
+            assert_eq!(motion.at([0.;3]),[0.,0.,2.*x],"seq {seq}");
+            assert_eq!(p.collider_builds,1);
         }
     }
 
@@ -5161,6 +6705,36 @@ mod tests {
             for _ in 0..10 {
                 assert!(!sim.step_once([0.; 3], Some(50.), None).unwrap());
                 assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [4., -6.]);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_motion_packets_keep_the_valid_conveyor_or_turntable_component() {
+        use serde_json::json;
+        for (packed, expected) in [
+            (json!([[64,0x7ff00000u32],[0,12]]), [8.,0.,0.]),
+            (json!([[0,12],[32,0x7ff00]]), [0.,0.,-6.]),
+        ] {
+            let mut world = received_world(7.);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+                {"kind":"set","sequence":11,"id":"1:7","fields":{
+                    "AssemblyCenterOfMass":[-3,0,0],
+                    "ReplicationPV":{"position":[0,-0.5,0],"rotation":1,"packed_velocities":packed}}}
+            ]})).unwrap();
+            let view = world.view();
+            let floor = view.read_only_node("1:7").unwrap();
+            let motion = SurfaceMotion::received(&view, &floor, [0.,-0.5,0.]).unwrap();
+            assert_eq!(motion.at([0.;3]), expected);
+            let mut prediction = LocalPrediction::default();
+            let parents = test_parents();
+            for t in [1.,1.1] {
+                let frame = prediction.advance(&view,&parents,"1:2",42,7,true,&[],t).unwrap().unwrap();
+                assert!(frame.grounded);
+                if t > 1. {
+                    assert!((frame.velocity[0].hypot(frame.velocity[2]) -
+                        expected[0].hypot(expected[2])).abs() < 1e-6);
+                }
             }
         }
     }
@@ -5333,7 +6907,7 @@ mod tests {
         ];
         p.advance(&world.view(), &parents, "1:2", 42, 7, true, &actions, 1.2).unwrap().unwrap();
         assert!(p.move_to.is_some());
-        assert!(p.state_log.iter().any(|&(_, s)| s == humanoid_motion::JUMPING));
+        assert!(p.state_log.iter().any(|&(_, s, _)| s == humanoid_motion::JUMPING));
         let prior_sequence = p.state_sequence;
         world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
             {"kind":"remove","sequence":11,"id":"1:5"},
@@ -5345,7 +6919,7 @@ mod tests {
         assert_eq!(feedback["humanoid_id"], "1:8");
         assert!(p.move_to.is_none());
         assert_eq!(p.intent.direction, [0.; 3]);
-        assert!(p.state_log.iter().all(|&(seq, _)| seq > prior_sequence));
+        assert!(p.state_log.iter().all(|&(seq, _, _)| seq > prior_sequence));
     }
 
     #[test]
@@ -5373,7 +6947,7 @@ mod tests {
                 assert_ne!(frame.wire_humanoid_state(), disabled, "{name}");
             }
             assert!(p.last_frame().unwrap().grounded);
-            assert_eq!(p.state_log.iter().map(|&(_, s)| s).collect::<Vec<_>>(), expected, "{name}");
+            assert_eq!(p.state_log.iter().map(|&(_, s, _)| s).collect::<Vec<_>>(), expected, "{name}");
             p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[toggle(3, true)], 2.02).unwrap();
             assert_eq!(p.feedback().unwrap()["state"]["value"], 8);
         }
@@ -5646,6 +7220,25 @@ mod tests {
     }
 
     #[test]
+    fn coarse_walk_corrects_for_sideways_conveyor_during_the_frame() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:7","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[0,0,6]}}}
+        ]})).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        let walk = json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[2,0,0]});
+        p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[walk], 1.).unwrap();
+        let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.25).unwrap().unwrap();
+        assert!((frame.position[0] - 2.).hypot(frame.position[2]) < 0.1, "{:?}", frame.position);
+        assert_eq!(p.move_to_result, Some((1, true)));
+        let next = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.35).unwrap().unwrap();
+        assert!((next.position[2] - frame.position[2] - 0.6).abs() < 1e-5);
+    }
+
+    #[test]
     fn coarse_frames_reach_walk_target_without_clamping_manual_motion() {
         let world = received_world(7.);
         let parents = test_parents();
@@ -5744,14 +7337,14 @@ mod tests {
         let view = world.view();
         let surfaces = received_surfaces_excluding(&view, &parents, Some("1:3"), Some("1:6"));
         assert_eq!(surfaces.len(), 1, "preview floor shouldn't collide");
-        let target = MoveToState { target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
+        let target = MoveToState { climbed: false, target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
         assert!(target.resolve(&view, &parents, "1:4").is_none());
     }
 
     #[test]
     fn relative_move_to_requires_a_valid_received_part_pose_in_the_same_workspace() {
         let mut world = received_world(7.);
-        let mut target = MoveToState { target: [2., 3., 4.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
+        let mut target = MoveToState { climbed: false, target: [2., 3., 4.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
         assert_eq!(target.resolve(&world.view(), &test_parents(), "1:4"), Some([2., 2.5, 4.]));
         assert_eq!(target.resolve(&world.view(), &test_parents(), "other"), None);
         target.part = Some("1:3".into());
@@ -5928,6 +7521,30 @@ mod tests {
             .unwrap();
         assert!(frame.simulated_seconds <= 0.25 + 1e-9);
         assert!(frame.dropped_seconds >= 1.75);
+    }
+
+    #[test]
+    fn character_receipts_choose_current_velocity_and_reliable_pose_on_ties() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        for (seq, fields, x, speed) in [
+            (11, json!({"AssemblyLinearVelocity":[1,0,0]}), 0., 1.),
+            (12, json!({"ReplicationPV":{"position":[2,2,0],"rotation":1,
+                "decoded_velocities":[[3,0,0],[0,0,0]]}}), 2., 3.),
+            (13, json!({"AssemblyLinearVelocity":[4,0,0]}), 2., 4.),
+            (14, json!({"CFrame":{"position":[5,2,0],"rotation_id":2},
+                "ReplicationPV":{"position":[9,2,0],"rotation":1,"decoded_velocities":[[6,0,0],[0,0,0]]},
+                "AssemblyLinearVelocity":[7,0,0]}), 5., 7.),
+            (15, json!({"ReplicationPV":{"position":[6,2,0],"rotation":1,
+                "packed_velocities":[[32,0x7ff00000u32],null]}}), 6., 2.),
+        ] {
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:6","fields":fields}
+            ]})).unwrap();
+            let snap = received_snapshot(&world.view(), &test_parents(), "1:2", 42, 7, true, 1.).unwrap();
+            assert_eq!(snap.body.center[0], x, "sequence {seq}");
+            assert_eq!(snap.body.velocity[0], speed, "sequence {seq}");
+        }
     }
 
     #[test]
@@ -6235,6 +7852,55 @@ mod tests {
     }
 
     #[test]
+    fn walk_above_a_truss_does_not_finish_at_its_base() {
+        use serde_json::json;
+        for (server, drop_ladder) in [(false,false), (true,false), (false,true), (true,true)] {
+            let mut source = received_world(7.).to_snapshot();
+            if server {
+                let ws = source["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "1:4").unwrap();
+                ws["properties"]["AuthorityMode"] = json!(0);
+            }
+            source["nodes"].as_array_mut().unwrap().push(json!({
+                "id":"1:8","class_name":"TrussPart","parent":"1:4","properties":{
+                    "Anchored":true,"CanCollide":true,"Size":{"$vector3":[2,10,2]},
+                    "CFrame":{"position":[0,5,-2],"rotation_id":2}}}));
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut parents = test_parents();
+            parents.insert("TrussPart".into(), "BasePart".into());
+            let mut p = LocalPrediction::default();
+            let walk = json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5","vector":[0,10,-0.75]});
+            if server { p.input_target = Some((100,1)); }
+            p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[walk], 1.).unwrap();
+            assert!(p.move_to_result.is_none(), "early arrival server={server}");
+            if server { p.input_target = Some((124,2)); }
+            let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.1).unwrap().unwrap();
+            assert!(frame.position[1] > 2.5, "server={server} {:?}", frame.position);
+            assert!(p.move_to_result.is_none());
+            for tick in 2..=20 {
+                if drop_ladder && tick == 8 {
+                    world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+                        {"kind":"set","sequence":11,"id":"1:8","fields":{"CanCollide":false}}
+                    ]})).unwrap();
+                }
+                if server { p.input_target = Some((100 + 24 * tick, u64::from(tick) + 1)); }
+                let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[],
+                    1. + f64::from(tick) / 10.).unwrap().unwrap();
+                if drop_ladder && tick == 8 {
+                    assert!(!frame.grounded && (frame.position[1] - 10.).abs() <= 1.,
+                        "expected an airborne crossing server={server} {:?}", frame.position);
+                }
+                if p.move_to_result.is_some() {
+                    assert!(!drop_ladder, "midair arrival server={server} tick={tick} {:?}", frame.position);
+                    assert!(frame.grounded && (frame.position[1] - 12.).abs() < 0.05,
+                        "server={server} tick={tick} {:?} grounded={}", frame.position, frame.grounded);
+                    break;
+                }
+            }
+            assert_eq!(p.move_to_result, (!drop_ladder).then_some((1,true)), "server={server} {:?}", p.simulator.unwrap().position());
+        }
+    }
+
+    #[test]
     fn disabled_climbing_blocks_trusses_in_both_prediction_modes() {
         for server in [false, true] {
             let mut body = snapshot();
@@ -6258,6 +7924,55 @@ mod tests {
                 assert_eq!(sim.humanoid_state() == humanoid_motion::CLIMBING, tick == 2, "server={server}");
             }
         }
+    }
+
+    #[test]
+    fn predicted_climber_rechecks_grip_for_direct_and_queued_jumps() {
+        for queued in [false, true] {
+            for keep in [false, true] {
+                let mut body = snapshot();
+                body.body.center = [0., 9., 0.];
+                body.body.half_size = [1., 3., 0.5];
+                body.body.grounded = false;
+                let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+                sim.set_humanoid_shape(2., 45.);
+                let truss = Collider::new(ShapeKind::Block, [2.25,10.,0.], sim.rotation,
+                    [2.,20.,2.], true).unwrap();
+                sim.set_surfaces(Arc::new(CollisionWorld::new(vec![truss])));
+                sim.step_once([1.,0.,0.], None, None).unwrap();
+                assert_eq!(sim.motion.state, humanoid_motion::CLIMBING);
+                if !keep {
+                    sim.set_surfaces(Arc::new(CollisionWorld::new(vec![])));
+                }
+                let jumped = if queued {
+                    sim.step_once([0.;3], Some(50.), None).unwrap()
+                } else {
+                    sim.apply_jump(50.).unwrap()
+                };
+                assert_eq!(jumped, keep, "queued={queued} keep={keep}");
+                assert_eq!(sim.state.velocity[1] > 40., keep);
+            }
+        }
+    }
+
+    #[test]
+    fn predicted_climber_jumps_clear_of_a_truss_without_a_floor() {
+        let mut body = snapshot();
+        body.body.center = [0., 9., 0.5];
+        body.body.half_size = [1., 3., 0.5];
+        body.body.grounded = false;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.set_humanoid_shape(2., 45.);
+        let truss = Collider::new(ShapeKind::Block, [0., 10., -2.], sim.rotation, [2., 20., 2.], true).unwrap();
+        sim.set_surfaces(Arc::new(CollisionWorld::new(vec![truss])));
+        let forward = [0., 0., -1.];
+        sim.step_once(forward, None, None).unwrap();
+        assert_eq!(sim.motion.state, humanoid_motion::CLIMBING);
+        assert!(!sim.state.grounded);
+        assert!(sim.step_once(forward, Some(50.), None).unwrap());
+        assert!(sim.state.velocity[1] > 49.);
+        assert!(!sim.step_once(forward, Some(50.), None).unwrap());
+        assert_eq!(sim.motion.state, humanoid_motion::FREEFALL);
     }
 
     #[test]
@@ -6560,6 +8275,197 @@ mod tests {
     }
 
     #[test]
+    fn corner_support_samples_turntable_at_the_foot_for_riding_feedback_and_takeoff() {
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        // Only the +X,+Z corner of the footprint rests on this platform.
+        body.surfaces = vec![Aabb::new([0.3,-1.,0.3],[1.,0.,1.]).unwrap()];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let motion = SurfaceMotion { linear:[0.;3], spin:[0.,2.,4.], center:[0.;3] };
+        sim.floor_motion = Arc::new(HashMap::from([(0,motion)]));
+        let mut jumping = sim.clone();
+        sim.step_once([0.;3], None, None).unwrap();
+        assert!(sim.state.grounded);
+        let [x,_,z] = sim.state.center;
+        let velocity = motion.at([x+0.45,0.,z+0.45]);
+        for axis in [0,2] {
+            assert!((sim.state.velocity[axis]-velocity[axis]).abs()<1e-7,"{:?}",sim.state);
+        }
+        let mut frame = sim.current_frame();
+        frame.position[0] += 0.25;
+        let mut prediction = LocalPrediction::default();
+        prediction.humanoid = Some("1:5".into());
+        prediction.frame = Some(frame);
+        prediction.simulator = Some(sim);
+        assert!(prediction.feedback().unwrap()["running_speed"].as_f64().unwrap()<1e-7);
+        assert!(jumping.step_once([0.;3],Some(50.),None).unwrap());
+        let [vx,vy,vz] = jumping.state.velocity;
+        assert!((vx-0.9).abs()<1e-7 && (vz+0.9).abs()<1e-7);
+        assert!((vy-(51.8-jumping.gravity*jumping.stepper.step_seconds)).abs()<1e-7);
+    }
+
+    #[test]
+    fn corrected_last_grounded_step_preserves_belt_speed_for_departure() {
+        let mut body = snapshot();
+        body.body.center = [0., 0.5, 0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear: [12., 0., 0.], spin: [0.; 3], center: [0.; 3],
+        })]));
+        let mut rewind = prediction_rewind::Rewind::default();
+        rewind.advance(&mut sim, 100, Some(server_pose(96, [0., 0.5, 0.], 0.)), 0., |_, _| {}).unwrap();
+        rewind.advance(&mut sim, 108, None, 0., |_, _| {}).unwrap();
+        let mut pose = server_pose(108, sim.state.center, 0.);
+        pose.center[2] += 1.;
+        pose.velocity[0] = 12.;
+        rewind.advance(&mut sim, 108, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(sim.state.center[2], 1.);
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        sim.step_once([0.; 3], None, None).unwrap();
+        assert!(!sim.state.grounded);
+        assert_eq!(sim.state.velocity[0], 12.);
+    }
+
+    #[test]
+    fn walking_off_a_belt_retains_transport_but_not_released_steering() {
+        let mut body = snapshot();
+        body.body.center = [0., 4., 0.];
+        body.body.grounded = true;
+        body.surfaces = vec![Aabb::new([-5., 2., -5.], [0.1, 3.5, 5.]).unwrap()];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear: [12., 0., 3.], spin: [0.; 3], center: [0.; 3],
+        })]));
+        for _ in 0..20 {
+            sim.step_once([1., 0., 0.], None, None).unwrap();
+            if !sim.state.grounded { break; }
+        }
+        assert!(!sim.state.grounded);
+        assert_eq!(sim.state.velocity[0], 22.);
+        for _ in 0..3 {
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [12., 3.]);
+        }
+    }
+
+    #[test]
+    fn airborne_wall_hit_does_not_restore_launch_speed_after_wall_disappears() {
+        for speed in [12., 360.] {
+            let mut body = snapshot();
+            body.body.center = [0., 8., 0.];
+            body.surfaces = vec![Aabb::new([0.52, 0., -5.], [0.7, 20., 5.]).unwrap()];
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.launch_drift = [speed, 7.];
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert!(!sim.state.grounded);
+            assert!(sim.state.velocity[0].abs() < 1e-6);
+            sim.set_surfaces(Arc::new(CollisionWorld::default()));
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert!(sim.state.velocity[0].abs() < 1e-6, "{:?}", sim.state);
+            assert!((sim.state.velocity[2] - 7.).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn launch_drift_lasts_until_the_exact_landing_instant() {
+        for belt in [0., -4.] {
+            let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+            let half = sim.stepper.step_seconds / 2.;
+            sim.state.center[1] = 0.5 + 10. * half + 0.5 * sim.gravity * half * half;
+            sim.state.velocity = [12., -10., 0.];
+            sim.launch_drift = [12., 0.];
+            sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+                linear: [belt, 0., 0.], spin: [0.; 3], center: [0.; 3],
+            })]));
+            sim.step_once([0.; 3], None, None).unwrap();
+            assert!(sim.state.grounded);
+            assert!((sim.state.center[0] - (12. + belt) * half).abs() < 1e-7, "{:?}", sim.state);
+            assert_eq!(sim.state.velocity[0], belt);
+            assert_eq!(sim.launch_drift, [0.; 2]);
+        }
+    }
+
+    #[test]
+    fn launch_drift_can_reach_a_ledge_outside_the_initial_footprint() {
+        let mut body = snapshot();
+        body.surfaces = vec![Aabb::new([0.6, -1., -2.], [4., 0., 2.]).unwrap()];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let half = sim.stepper.step_seconds / 2.;
+        sim.state.center[1] = 0.5 + 10. * half + 0.5 * sim.gravity * half * half;
+        sim.state.velocity = [360., -10., 0.];
+        sim.launch_drift = [360., 0.];
+        sim.step_once([0.; 3], None, None).unwrap();
+        assert!(sim.state.grounded, "{:?}", sim.state);
+        assert!((sim.state.center[0] - 360. * half).abs() < 1e-7, "{:?}", sim.state);
+        assert_eq!(sim.state.velocity[0], 0.);
+    }
+
+    #[test]
+    fn running_feedback_uses_the_simulated_belt_until_the_next_step() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        let belt = |speed| Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[speed,0.,0.], spin:[0.;3], center:[0.;3],
+        })]));
+        sim.floor_motion = belt(6.);
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,108,None,0.,|_,_|{}).unwrap();
+        sim.floor_motion = belt(-12.);
+        let mut prediction = LocalPrediction::default();
+        prediction.humanoid = Some("1:5".into());
+        for (step,pose,expected) in [
+            (108,None,6.),
+            (108,Some(server_pose(100,[0.,0.5,1.],0.)),6.),
+            (109,None,-12.),
+        ] {
+            rewind.advance(&mut sim,step,pose,0.,|_,_|{}).unwrap();
+            assert_eq!(sim.state.velocity[0],expected);
+            prediction.frame = Some(sim.current_frame());
+            prediction.simulator = Some(sim.clone());
+            assert_eq!(prediction.feedback().unwrap()["running_speed"],0.);
+        }
+    }
+
+    #[test]
+    fn replay_samples_original_conveyor_and_takeoff_motion() {
+        use prediction_rewind::{Rewind, StepInput};
+        for (stationary, tick) in [(false,100), (true,100), (false,104), (true,104)] {
+            let mut body = snapshot();
+            body.body.center = [0.,0.5,0.];
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            let mut rewind = Rewind::default();
+            let belt = |x,y| Arc::new(HashMap::from([(0, SurfaceMotion {
+                linear:[x,y,0.], spin:[0.;3], center:[0.;3],
+            })]));
+            if !stationary { sim.floor_motion = belt(6.,0.); }
+            rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+            rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+            if !stationary { sim.floor_motion = belt(12.,3.); }
+            rewind.record_input(1,105,StepInput { direction:[0.;3], jump:Some(50.) });
+            rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+            let before = sim.state;
+            assert_eq!(before.velocity[0],if stationary {0.} else {12.});
+            assert!(before.velocity[1]>40.);
+            sim.floor_motion = belt(-20.,-5.);
+            // At 104, replay must take off without an intervening walking step.
+            let x = if stationary || tick == 100 { 0. } else { 4. * 6. / 240. };
+            rewind.advance(&mut sim,112,Some(server_pose(tick,[x,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+            assert_eq!(sim.state.velocity,before.velocity);
+            assert_eq!(sim.state.center[..2],before.center[..2]);
+            assert_eq!(sim.state.center[2],1.);
+            assert!(sim.replay_support.is_none());
+            assert_eq!(sim.floor_motion[&0].linear[0],-20.);
+        }
+    }
+
+    #[test]
     fn server_authority_prediction_moves_and_jumps_at_once() {
         use prediction_rewind::{Rewind, StepInput};
         let mut body = snapshot();
@@ -6596,7 +8502,7 @@ mod tests {
         rewind.advance(&mut sim, 160, Some(server_pose(110, [-1.5, 0.5, 0.], 0.)), 0., |_, _| {}).unwrap();
         assert_eq!(rewind.report()["replayed_steps"], 50);
         assert!((sim.state.center[0] + 1.5 - 14. * 10. / 240.).abs() < 1e-8, "{:?}", sim.state.center);
-        assert_eq!(rewind.position_at(124), Some(sim.state.center));
+        assert_eq!(rewind.walk_sample_at(124).map(|s| s.position), Some(sim.state.center));
     }
 
     #[test]
@@ -7263,6 +9169,1121 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual collision rebuild timing"]
+    fn benchmark_mesh_floor_reuse() {
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        for (anchored,welded,velocity,moving,variants) in [
+            (true,false,false,false,1),(false,false,false,false,1),(false,true,false,false,1),
+            (true,false,true,false,1),(true,false,false,true,1),(true,false,false,true,8),
+        ] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            let config = crate::physical_config::tests::platform_hex(5);
+            for i in 0..128 {
+                nodes.push(json!({"id":format!("mesh{i}"),"class_name":"MeshPart","parent":"1:4",
+                    "properties":{"Anchored":anchored,"CanCollide":true,"Size":[24+i%variants,2,4],
+                        "CFrame":{"position":[i%16*30,5,i/16*10],"rotation_id":2},
+                        "PhysicalConfigData":{"$bytes_hex":config}}}));
+                if welded {
+                    nodes.push(json!({"id":format!("weld{i}"),"class_name":"WeldConstraint","parent":"1:4",
+                        "properties":{"Part0Internal":{"$ref":"1:7"},"Part1Internal":{"$ref":format!("mesh{i}")},
+                            "CFrame0":{"position":[i%16*30,6,i/16*10],"rotation_id":2}}}));
+                }
+            }
+            let mut store = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut memo = ColliderMemo::default();
+            let build = |memo:&mut ColliderMemo, view:&rove_client_core::world::WorldView| {
+                let (surfaces,_) = received_surfaces_memo(view,&parents,None,None,None,memo);
+                memo.finish_world(surfaces)
+            };
+            let mut world = build(&mut memo,&store.view());
+            let mut times = [Vec::new(),Vec::new()];
+            for i in 0..20 {
+                if velocity || moving {
+                    let seq = 11 + i*128;
+                    let actions:Vec<_> = (0..128).map(|j| json!({
+                        "sequence":seq+j,"kind":"set","id":format!("mesh{j}"),
+                        "fields":if moving {
+                            json!({"CFrame":{"position":[j%16*30,6+i,j/16*10],"rotation_id":2}})
+                        } else { json!({"AssemblyLinearVelocity":[i+1,0,0]}) }
+                    })).collect();
+                    store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq+127,"actions":actions})).unwrap();
+                }
+                let view = store.view();
+                let cached = (i+i/2)%2;
+                memo.disable_template = cached==0 && variants==1;
+                memo.single_template = cached==0 && variants>1;
+                let hits = memo.template_hits;
+                if cached==0 { memo.previous_world = std::sync::Weak::new(); }
+                let start = std::time::Instant::now();
+                let next = build(&mut memo,&view);
+                times[cached].push(start.elapsed().as_micros());
+                if moving && cached==1 { assert!(memo.template_hits-hits >= 128-variants); }
+                assert_eq!(next.len(),world.len());
+                world = next;
+            }
+            let [baseline,cached] = times.map(|mut t| { t.sort_unstable(); (t[4]+t[5])/2 });
+            assert_eq!(memo.mesh_reuses,if moving {0} else {1280});
+            if moving && variants==1 { assert_eq!(memo.template_hits,127+1280); }
+            eprintln!("anchored={anchored} welded={welded} velocity={velocity} moving={moving} variants={variants} shapes={} baseline_us={baseline} cached_us={cached} hits={}",
+                world.len(),memo.mesh_reuses);
+        }
+    }
+
+    #[test]
+    fn mesh_templates_share_budget_and_evict_cold_or_expired_shapes() {
+        let value = serde_json::json!({"$bytes_hex":crate::physical_config::tests::platform_hex(5)});
+        let hulls = crate::physical_config::collision_hulls(&value,None).unwrap();
+        let mut cache = MeshTemplates::default();
+        let add = |cache:&mut MeshTemplates, source:&Arc<crate::physical_config::Hulls>, x:f64| {
+            let parent = Collider::from_half(ShapeKind::Block,[0.;3],crate::physics_sender::IDENTITY,[x,1.,2.],false);
+            let mut surfaces = vec![parent];
+            MeshTemplate::build_into(source,&parent,&mut surfaces,0,cache).unwrap();
+            let template = cache.get(source,parent.half).unwrap();
+            assert_eq!(template.pieces.len(),surfaces.len());
+            for (p,c) in template.pieces.iter().zip(surfaces) { assert_eq!(p.placed(&parent),c); }
+            assert!(cache.0.len()<=MeshTemplates::MAX_ENTRIES);
+            assert!(cache.0.iter().map(|t|t.pieces.len()).sum::<usize>()<=MeshTemplates::MAX_PIECES);
+        };
+        for i in 1..=32 {
+            add(&mut cache,&hulls,i as f64);
+            assert!(cache.get(&hulls,[1.,1.,2.]).is_some());
+        }
+        assert!(cache.get(&hulls,[2.,1.,2.]).is_none());
+        assert!(cache.get(&hulls,[32.,1.,2.]).is_some());
+        let mut many = (*hulls).clone();
+        many.hulls = (0..12).flat_map(|_| hulls.hulls.iter().cloned()).collect();
+        let many = Arc::new(many);
+        add(&mut cache,&many,1.);
+        assert_ne!(cache.get(&many,[1.,1.,2.]).unwrap().pieces.len(),
+            cache.get(&hulls,[1.,1.,2.]).unwrap().pieces.len());
+        add(&mut cache,&many,2.);
+        assert!(cache.get(&many,[1.,1.,2.]).is_none());
+        drop(many);
+        add(&mut cache,&hulls,33.);
+        assert!(cache.0.iter().all(|t| t.source.as_ptr()==Arc::as_ptr(&hulls)));
+    }
+
+    #[test]
+    fn mesh_template_rotates_gaps_and_limits_staging() {
+        let value = serde_json::json!({"$bytes_hex":crate::physical_config::tests::platform_hex(5)});
+        let hulls = crate::physical_config::collision_hulls(&value,None).unwrap();
+        let parent = Collider::from_half(ShapeKind::Block,[30.,5.,0.],
+            [0.,0.,1.,0.,1.,0.,-1.,0.,0.],[12.,1.,2.],false);
+        let mut cache = MeshTemplates::default();
+        let mut surfaces = vec![parent];
+        MeshTemplate::build_into(&hulls,&parent,&mut surfaces,0,&mut cache).unwrap();
+        assert_eq!(cache.get(&hulls,parent.half).unwrap().pieces.len(),surfaces.len());
+        for z in [-8.,0.,8.] {
+            let hit = surfaces.iter().any(|c| c.raycast([30.,9.,z],[0.,-1.,0.],10.).is_some());
+            assert_eq!(hit,z!=0.);
+        }
+        let mut many = (*hulls).clone();
+        many.hulls = (0..32).flat_map(|_| hulls.hulls.iter().cloned()).collect();
+        let mut cache = MeshTemplates::default();
+        let mut large = vec![parent];
+        MeshTemplate::build_into(&Arc::new(many),&parent,&mut large,0,&mut cache).unwrap();
+        assert_eq!(large.len(),32*surfaces.len());
+        assert!(cache.0.is_empty());
+        let mut full = vec![parent;65_535];
+        assert!(MeshTemplate::build_into(&hulls,&parent,&mut full,0,&mut cache).is_none());
+        assert_eq!(full.len(),65_535);
+        assert_eq!(full[0],parent);
+        assert!(cache.0.is_empty());
+    }
+
+    #[test]
+    fn loose_mesh_cache_respects_weld_creation_and_release() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        source["nodes"].as_array_mut().unwrap().push(json!({
+            "id":"1:8","class_name":"MeshPart","parent":"1:4","properties":{
+                "Anchored":false,"CanCollide":true,"Size":[24,2,4],
+                "CFrame":{"position":[0,5,0],"rotation_id":2},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(5)}
+            }
+        }));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut memo = ColliderMemo::default();
+        let build = |memo:&mut ColliderMemo, world:&rove_client_core::world::WorldStore| {
+            let (surfaces,_) = received_surfaces_memo(&world.view(),&parents,None,None,None,memo);
+            memo.finish_world(surfaces)
+        };
+        let mut current = build(&mut memo,&world);
+        for (seq, action, hits) in [
+            (11,json!({"kind":"set","id":"1:7","fields":{"Name":"base"}}),1),
+            (12,json!({"kind":"create","node":{"id":"1:9","class_name":"WeldConstraint","parent":"1:4",
+                "properties":{"Part0Internal":{"$ref":"1:7"},"Part1Internal":{"$ref":"1:8"},
+                    "CFrame0":{"position":[40,4,0],"rotation_id":2}}}}),1),
+            (13,json!({"kind":"set","id":"1:7","fields":{"AssemblyLinearVelocity":[5,0,0]}}),2),
+            (14,json!({"kind":"set","id":"1:9","fields":{"CFrame0":{"position":[40,4,0],
+                "rotation":[0,0,1,0,1,0,-1,0,0]}}}),2),
+            (15,json!({"kind":"set","id":"1:7","fields":{"Name":"floor"}}),3),
+            (16,json!({"kind":"set","id":"1:7","fields":{"CFrame":{"position":[20,0,0],"rotation_id":2}}}),3),
+            (17,json!({"kind":"remove","id":"1:9"}),3),
+            (18,json!({"kind":"set","id":"1:7","fields":{"Name":"base"}}),4),
+        ] {
+            let mut action = action;
+            action["sequence"] = json!(seq);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[action]})).unwrap();
+            let next = build(&mut memo,&world);
+            assert_eq!(memo.mesh_reuses,hits,"{seq}");
+            assert_eq!(memo.template_hits,match seq {11=>0,12|13=>1,14|15=>2,16=>3,_=>4},"{seq}");
+            let fresh = build(&mut ColliderMemo::default(),&world);
+            assert_eq!(next.len(),fresh.len());
+            for i in 0..next.len() as u32 { assert_eq!(next.collider(i),fresh.collider(i)); }
+            assert_eq!(current.collider(1)==next.collider(1),matches!(seq,11|13|15|18));
+            if seq == 13 {
+                for i in 1..next.len() as u32 {
+                    assert_eq!(memo.floor_motion[&i].linear,[5.,0.,0.]);
+                }
+            }
+            current = next;
+        }
+    }
+
+    #[test]
+    fn anchored_mesh_reuses_only_current_geometry_across_rebuilds() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        source["nodes"].as_array_mut().unwrap().push(json!({
+            "id":"1:8","class_name":"MeshPart","parent":"1:4","properties":{
+                "Anchored":true,"CanCollide":true,"Size":[24,2,4],
+                "CFrame":{"position":[0,5,0],"rotation_id":2},
+                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(5)}
+            }
+        }));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut memo = ColliderMemo::default();
+        let build = |memo:&mut ColliderMemo, world:&rove_client_core::world::WorldStore| {
+            let (surfaces,_) = received_surfaces_memo(&world.view(),&parents,None,None,None,memo);
+            memo.finish_world(surfaces)
+        };
+        let before = build(&mut memo,&world);
+        let old = Arc::downgrade(&before);
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"remove","sequence":11,"id":"1:7"}
+        ]})).unwrap();
+        let after = build(&mut memo,&world);
+        assert_eq!(memo.mesh_reuses,1);
+        assert_eq!(before.len(),after.len()+1);
+        let fresh = build(&mut ColliderMemo::default(),&world);
+        assert_eq!(fresh.len(),after.len());
+        for i in 0..fresh.len() as u32 { assert_eq!(fresh.collider(i),after.collider(i)); }
+        drop(before);
+        assert!(old.upgrade().is_none());
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"set","sequence":12,"id":"1:8","fields":{"AssemblyLinearVelocity":[7,0,0]}}
+        ]})).unwrap();
+        let moving = build(&mut memo,&world);
+        assert_eq!(memo.mesh_reuses,2);
+        assert_eq!(moving.len(),after.len());
+        for i in 0..moving.len() as u32 {
+            assert_eq!(moving.collider(i),after.collider(i));
+            assert_eq!(memo.floor_motion[&i].linear,[7.,0.,0.]);
+        }
+        let mut current = moving;
+        for (seq,fields) in [
+            (13,json!({"PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(3)}})),
+            (14,json!({"Size":[12,4,5]})),
+            (15,json!({"CFrame":{"position":[0,6,2],"rotation_id":2}})),
+        ] {
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:8","fields":fields}
+            ]})).unwrap();
+            let next = build(&mut memo,&world);
+            assert_eq!(memo.mesh_reuses,2,"{seq}");
+            assert_eq!(memo.template_hits,usize::from(seq==15),"{seq}");
+            let fresh = build(&mut ColliderMemo::default(),&world);
+            assert_eq!(next.len(),fresh.len());
+            for i in 0..next.len() as u32 { assert_eq!(next.collider(i),fresh.collider(i)); }
+            assert!(current.len()!=next.len() || (0..next.len() as u32).any(|i| current.collider(i)!=next.collider(i)));
+            current = next;
+        }
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":16,"actions":[
+            {"kind":"set","sequence":16,"id":"1:8","fields":{"CollisionFidelity":2}}
+        ]})).unwrap();
+        let simplified = build(&mut memo,&world);
+        assert_eq!(simplified.len(),1);
+        assert_eq!(memo.mesh_reuses,2);
+    }
+
+    #[test]
+    fn airborne_prediction_refreshes_platform_openings_before_landing() {
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let data = json!({"$bytes_hex":crate::physical_config::tests::platform_hex(5)});
+        for (class,initial,fields,open) in [
+            ("MeshPart",json!({"PhysicalConfigData":data}),json!({"CollisionFidelity":2}),false),
+            ("MeshPart",json!({"PhysicalConfigData":data,"CollisionFidelity":2}),json!({"CollisionFidelity":0}),true),
+            ("MeshPart",json!({}),json!({"PhysicalConfigData":data}),true),
+            ("Part",json!({}),json!({"CanCollide":false}),true),
+            ("Part",json!({"CanCollide":false}),json!({"CanCollide":true}),false),
+            ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),json!({"Size":[4,2,4]}),true),
+            ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2},"Size":[4,2,4]}),
+                json!({"Size":[24,2,4]}),false),
+            ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),json!({"Shape":0}),true),
+            ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),json!({"size":[4,2,4]}),true),
+            ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),json!({"shape":0}),true),
+            ("Part",json!({}),json!({"CFrame":{"position":[100,-1,0],"rotation_id":2}}),true),
+            ("Part",json!({"CFrame":{"position":[100,-1,0],"rotation_id":2}}),
+                json!({"ReplicationPV":{"position":[0,-1,0],"rotation_id":2}}),false),
+            ("Part",json!({"CFrame":{"position":[100,-1,0],"rotation_id":2}}),
+                json!({"CFrame":{"position":[0,-1,0],"rotation_id":2},
+                    "ReplicationPV":{"position":[100,-1,0],"rotation":1}}),false),
+            ("Part",json!({"CFrame":{"position":[8,-1,0],"rotation_id":2}}),
+                json!({"CFrame":{"$cframe":{"position":[8,-1,0],"rotation_id":32}}}),true),
+        ] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            let root = nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap();
+            root["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+            let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["class_name"] = json!(class);
+            deck["properties"]["Size"] = json!([24,2,4]);
+            deck["properties"]["CFrame"]["position"] = json!([0,-1,0]);
+            deck["properties"].as_object_mut().unwrap().extend(initial.as_object().unwrap().clone());
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let gap = |p:&LocalPrediction| p.simulator.as_ref().unwrap().surfaces
+                .raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new()).is_none();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            assert!(p.simulator.as_ref().unwrap().motion.floor.is_none());
+            assert_eq!(gap(&p),!open);
+            let actions = json!([{"kind":"set","sequence":11,"id":"1:7","fields":fields}]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,11,actions));
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.02).unwrap();
+            assert_eq!(gap(&p),open,"{fields}");
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap();
+            assert_eq!(frame.grounded,!open,"{fields}: {frame:?}");
+        }
+    }
+
+    #[test]
+    fn airborne_prediction_tracks_welded_platforms_through_noncolliding_hubs() {
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        for mesh in [false,true] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+            let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["properties"]["Anchored"] = json!(false);
+            deck["properties"]["Size"] = json!([24,2,4]);
+            deck["properties"]["CFrame"]["position"] = json!([200,-1,0]);
+            if mesh {
+                deck["class_name"] = json!("MeshPart");
+                deck["properties"]["PhysicalConfigData"] = json!({"$bytes_hex":crate::physical_config::tests::platform_hex(1)});
+            }
+            nodes.extend([
+                json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                    "CanCollide":false,"Anchored":true,"CFrame":{"position":[100,-1,0],"rotation_id":2}}}),
+                json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:4","properties":{
+                    "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
+                    "CFrame0":{"position":[32,0,0],"rotation_id":2}}}),
+            ]);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            for (seq,position,rot,solid,builds) in [
+                (11,[120,-1,0],2,false,1),
+                (12,[-24,-1,0],2,true,2),
+                (13,[-24,-1,0],32,false,3),
+                (14,[0,-1,24],32,true,4),
+            ] {
+                let actions = json!([{"kind":"set","id":"1:8","sequence":seq,
+                    "fields":{"ReplicationPV":{"position":position,"rotation_id":rot}}}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+                assert_eq!(p.collider_builds,builds,"mesh={mesh} seq={seq}");
+                let hit = p.geometry.raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                assert_eq!(hit.is_some(),solid,"mesh={mesh} seq={seq}");
+            }
+            assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap().grounded);
+        }
+    }
+
+    #[test]
+    fn airborne_weld_edits_refresh_the_deck_before_contact() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+        let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+        deck["properties"]["Anchored"] = json!(false);
+        deck["properties"]["CFrame"]["position"] = json!([90,-0.5,0]);
+        nodes.push(json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+            "CanCollide":false,"Anchored":true,"CFrame":{"position":[-30,-0.5,0],"rotation_id":2}}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+        let create = |id:&str| json!({"kind":"create","node":{"id":id,"class_name":"WeldConstraint",
+            "parent":"1:4","properties":{"Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
+                "CFrame0":{"position":[30,0,0],"rotation_id":2}}}});
+        for (seq,mut action,solid) in [
+            (11,create("1:9"),true),
+            (12,json!({"kind":"set","id":"1:9","fields":{"Enabled":false}}),false),
+            (13,json!({"kind":"set","id":"1:9","fields":{"Enabled":true}}),true),
+            (14,json!({"kind":"set","id":"1:9","fields":{"CFrame0":{"position":[80,0,0],"rotation_id":2}}}),false),
+            (15,json!({"kind":"set","id":"1:9","fields":{"CFrame0":{"position":[30,0,0],"rotation_id":2}}}),true),
+            (16,json!({"kind":"remove","id":"1:9"}),false),
+            (17,create("1:10"),true),
+            (18,json!({"kind":"set","id":"1:10","fields":{"CFrame0":{"position":[30,0,0],"rotation_id":2}}}),true),
+            (19,json!({"kind":"set","id":"1:10","fields":{"Part1Internal":{"$ref":"1:8"}}}),false),
+            (20,json!({"kind":"set","id":"1:10","fields":{"Part1Internal":{"$ref":"1:7"}}}),true),
+        ] {
+            action["sequence"] = json!(seq);
+            let actions = json!([action]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,seq,actions));
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+            let hit = p.geometry.raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+            assert_eq!(hit.is_some(),solid,"seq={seq}");
+            assert_eq!(p.collider_builds,seq-9-u64::from(seq>=18),"seq={seq}");
+        }
+        assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap().grounded);
+    }
+
+    #[test]
+    fn streamed_welded_platform_resolves_late_parts_before_contact() {
+        use serde_json::json;
+        for late in ["deck","hub","both","reverse","together","link_last"] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,2.1,0]);
+            nodes.retain(|n| n["id"]!="1:7");
+            let hub = json!({"id":"hub","class_name":"Part","parent":"1:4","properties":{
+                "CanCollide":false,"Anchored":true,"CFrame":{"position":[-40,-0.5,0],"rotation_id":2}}});
+            let deck = json!({"id":"deck","class_name":"Part","parent":"1:4","properties":{
+                "CanCollide":true,"Anchored":false,"Size":[12,1,8],"CFrame":{"position":[150,-0.5,0],"rotation_id":2}}});
+            let link = json!({"id":"joint","class_name":"WeldConstraint","parent":"1:4","properties":{
+                "Part0Internal":{"$ref":"hub"},"Part1Internal":{"$ref":"deck"},
+                "CFrame0":{"position":[40,0,0],"rotation_id":2}}});
+            if late=="deck" { nodes.push(hub.clone()); }
+            if late=="hub" { nodes.push(deck.clone()); }
+            if !matches!(late,"together"|"link_last") { nodes.push(link.clone()); }
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            let batches = match late {
+                "deck"=>vec![vec![deck]],
+                "hub"=>vec![vec![hub]],
+                "both"=>vec![vec![hub],vec![deck]],
+                "reverse"=>vec![vec![deck],vec![hub]],
+                "link_last"=>vec![vec![deck,hub],vec![link]],
+                _=>vec![vec![hub,deck,link]],
+            };
+            let mut seq = 10;
+            let final_seq = seq + batches.iter().map(|batch| batch.len() as u64).sum::<u64>();
+            for batch in batches {
+                let actions:Vec<_> = batch.into_iter().map(|node| {
+                    seq+=1;
+                    json!({"kind":"create","sequence":seq,"node":node})
+                }).collect();
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,json!(actions)));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.005).unwrap();
+                let hit = p.geometry.raycast([0.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                assert_eq!(hit.is_some(),seq==final_seq,"{late} seq={seq}");
+            }
+            assert_eq!(p.collider_builds,2,"{late}");
+            assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.048).unwrap().unwrap().grounded);
+        }
+    }
+
+    #[test]
+    fn streamed_landing_checks_committed_nearby_parts_before_the_throttle_expires() {
+        use serde_json::json;
+        for (split,initial) in [(false,false),(true,false),(true,true)] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,2.1,0]);
+            nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap()["properties"]["CanCollide"] = json!(false);
+            nodes.push(json!({"id":"preview","class_name":"WorldModel","parent":"1:4","properties":{}}));
+            if initial {
+                nodes.push(json!({"id":"deck","class_name":"Part","parent":"1:4",
+                    "properties":{"CanCollide":true,"Anchored":true,"Size":[20,1,20]}}));
+            }
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            let platform = |id:&str,parent:&str,x:i32,solid:bool| json!({"kind":"create","node":{
+                "id":id,"class_name":"Part","parent":parent,"properties":{
+                    "Anchored":true,"CanCollide":solid,"Size":[20,1,20],
+                    "CFrame":{"position":[x,-0.5,0],"rotation_id":2}}}});
+            let mut deck = platform("deck","1:4",0,true);
+            let frame = deck["node"]["properties"]["CFrame"].take();
+            if !split { deck["node"]["properties"]["CFrame"] = frame.clone(); }
+            for (i,mut action) in [
+                platform("far","1:4",400,true),platform("ghost","1:4",0,false),
+                platform("decoy","preview",0,true),platform("limb","1:3",0,true),
+                deck,json!({"kind":"set","id":"deck","fields":{"CFrame":frame}}),
+            ].into_iter().enumerate() {
+                if !split && i==5 { break; }
+                if initial && i==4 { continue; }
+                let seq = i as u64+11;
+                action["sequence"] = json!(seq);
+                let actions = json!([action]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(i+1) as f64*0.004).unwrap();
+                assert_eq!(p.collider_builds,if i==4+usize::from(split) {2} else {1},"split={split} seq={seq}");
+            }
+            assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.048).unwrap().unwrap().grounded);
+        }
+    }
+
+    #[test]
+    fn airborne_prediction_keeps_distant_and_unchanged_poses_cached() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
+        nodes.push(json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+            "CanCollide":true,"Size":[12,2,4],"CFrame":{"position":[100,-1,0],"rotation_id":2}}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+        for (seq,action) in [
+            (11,json!({"kind":"set","id":"1:8","fields":{"CFrame":{"position":[110,-1,0],"rotation_id":2}}})),
+            (12,json!({"kind":"set","id":"1:7","fields":{"ReplicationPV":{"position":[0,-0.5,0],"rotation_id":2,
+                "decoded_velocities":[[3,0,0],[0,0,0]]}}})),
+            (13,json!({"kind":"remove","id":"1:8"})),
+            (14,json!({"kind":"remove","id":"1:7"})),
+        ] {
+            let mut action = action;
+            action["sequence"] = json!(seq);
+            let actions = json!([action]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,seq,actions));
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+            assert_eq!(p.collider_builds,if seq==14 {2} else {1},"{seq}");
+        }
+        assert_eq!(p.geometry.len(),0);
+    }
+
+    #[test]
+    fn repeated_collision_flags_do_not_rebuild_geometry() {
+        use serde_json::json;
+        for enabled in [false,true] {
+            let mut source = received_world(7.).to_snapshot();
+            let deck = source["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"]=="1:7").unwrap();
+            deck["properties"]["CanCollide"] = json!(enabled);
+            let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let parents = test_parents();
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+            let actions = json!([{"kind":"set","sequence":11,"id":"1:7","fields":{"CanCollide":enabled}}]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,11,actions));
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.02).unwrap();
+            assert_eq!(p.collider_builds,1);
+        }
+    }
+
+    #[test]
+    fn predicted_mesh_platforms_keep_gaps_slopes_and_motion() {
+        use serde_json::json;
+        let mut parents = test_parents();
+        for class in ["MeshPart","UnionOperation"] {
+            parents.insert(class.into(),"BasePart".into());
+            for kind in [1,3,5] {
+                let mut source = received_world(7.).to_snapshot();
+                let deck = source["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"]=="1:7").unwrap();
+                deck["class_name"] = json!(class);
+                deck["properties"]["Size"] = json!([24,2,4]);
+                deck["properties"]["CFrame"]["position"] = json!([0,-1,0]);
+                deck["properties"]["PhysicalConfigData"] = json!({"$bytes_hex":crate::physical_config::tests::platform_hex(kind)});
+                let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let mut p = LocalPrediction::default();
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+                let sim = p.simulator.as_ref().unwrap();
+                let ray = |x| sim.surfaces.raycast([x,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+                assert!(ray(0.).is_none(),"{class} {kind}");
+                assert!(ray(-8.).unwrap().position[1].abs()<1e-6);
+                let right = ray(8.).unwrap_or_else(|| panic!("{class} {kind}, surfaces {}",sim.surfaces.len()));
+                let y = if kind==3 {-1.} else {0.};
+                assert!((right.position[1]-y).abs()<1e-6,"{right:?}");
+                let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+                    {"kind":"set","sequence":11,"id":"1:7","fields":{"AssemblyLinearVelocity":[4,0,0],"Material":1088}}
+                ]});
+                world.apply_delta(&delta).unwrap();
+                p.observe_replication(&SessionRecord {
+                    packet_kind:131,world_sequence:11,world_delta:delta.into(),
+                    events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+                });
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.02).unwrap();
+                let sim = p.simulator.as_ref().unwrap();
+                assert_eq!(sim.floor_motion[&right.collider].linear,[4.,0.,0.]);
+                assert_eq!(p.collider_memo.floor_materials[right.collider as usize],1088);
+                assert!(p.collider_memo.supports("1:7",right.collider));
+                assert_eq!(p.collider_builds,1);
+                let delta = json!({"version":1,"delta":true,"sequence":12,"actions":[
+                    {"kind":"create","sequence":12,"node":{"id":"1:8","class_name":"NoCollisionConstraint",
+                        "parent":"1:4","properties":{"Part0":{"$ref":"1:6"},"Part1":{"$ref":"1:7"}}}}
+                ]});
+                world.apply_delta(&delta).unwrap();
+                p.observe_replication(&SessionRecord {
+                    packet_kind:131,world_sequence:12,world_delta:delta.into(),
+                    events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+                });
+                p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.04).unwrap();
+                let sim = p.simulator.as_ref().unwrap();
+                assert_eq!(sim.surfaces.len(),0);
+                assert!(sim.floor_motion.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn dense_terrain_collision_merges_equivalent_solids() {
+        use serde_json::json;
+        let mut faces = vec![[0,1,2];32_768];
+        faces.push([2,1,0]);
+        let materials: Vec<_> = (0..65_537).map(|i| if i%2==0 {256} else {1280}).collect();
+        for (geometry,expected) in [
+            (json!({"kind":"triangle_mesh","vertices":[[-10,0,-10],[10,0,-10],[0,0,10]],
+                "triangles":faces}),2),
+            (json!({"kind":"voxel_grid","dimensions":[65537,1,1],
+                "origin":[-8.,-4.,-4.],"cell_size":[0.000244140625,4,8],
+                "materials":materials,"occupancy":vec![true;65537]}),1),
+        ] {
+            let mut source = received_world(7.).to_snapshot();
+            let nodes = source["nodes"].as_array_mut().unwrap();
+            nodes.retain(|n| n["id"]!="1:7");
+            nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+                "properties":{"CollisionGeometry":geometry}}));
+            let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+            let mut p = LocalPrediction::default();
+            let frame = p.advance(&world.view(),&test_parents(),"1:2",42,7,true,&[],1.).unwrap().unwrap();
+            assert!(frame.grounded,"{expected} colliders expected: {frame:?}");
+            assert_eq!(p.simulator.as_ref().unwrap().surfaces.len(),expected);
+        }
+    }
+
+    #[test]
+    fn oversized_terrain_grid_preserves_nearby_solids() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        let occupancy: Vec<_> = (0..131_073).map(|i| i%2==0).collect();
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4","properties":{
+            "CollisionGeometry":{"kind":"voxel_grid","dimensions":[131073,1,1],
+                "origin":[-2,-4,-2],"cell_size":[4,4,4],"occupancy":occupancy}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let frame = p.advance(&world.view(),&test_parents(),"1:2",42,7,true,&[],1.).unwrap().unwrap();
+        assert!(frame.grounded);
+        assert_eq!(p.simulator.as_ref().unwrap().surfaces.len(),33);
+    }
+
+    #[test]
+    fn oversized_terrain_moves_its_collision_window_with_prediction() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        let mut faces = vec![[0,1,2];32_768];
+        faces.extend([[3,4,5],[6,7,8]]);
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4","properties":{
+            "CollisionGeometry":{"kind":"triangle_mesh","vertices":[
+                [5000,0,0],[5004,0,0],[5000,0,4],
+                [-10,0,-10],[10,0,-10],[0,0,10],
+                [990,0,-10],[1010,0,-10],[1000,0,10]],"triangles":faces}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        let parents = test_parents();
+        for (i,x) in [0.,0.,1000.,1000.,0.].into_iter().enumerate() {
+            if let Some(sim) = p.simulator.as_mut() {
+                sim.state.center = [x,2.,0.];
+                sim.motion.clear_floor_after_pivot();
+            }
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+0.02*i as f64)
+                .unwrap().unwrap();
+            assert!(frame.grounded,"{i}: {frame:?}");
+            assert_eq!(p.simulator.as_ref().unwrap().surfaces.len(),2);
+        }
+        assert_eq!(p.collider_builds,3);
+    }
+
+    #[test]
+    fn scaled_terrain_faces_follow_movement_in_cached_prediction() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"] != "1:7");
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"Size":[4,2,4],"CFrame":{"position":[2,1,0],"rotation_id":2},
+                "CollisionGeometry":{"kind":"triangle_mesh","local_scaled":true,
+                    "vertices":[[0,0,0],[1,1,0],[0,0,1]],"material":256,"triangles":[[2,1,0]]}}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut prediction = LocalPrediction::default();
+        let parents = test_parents();
+        for (time, x) in [(1.,3.), (1.02,23.)] {
+            if time > 1. {
+                let actions = json!([{"kind":"set","sequence":11,"id":"1:99",
+                    "fields":{"ReplicationPV":{"position":[22,1,0],"rotation":1}}}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":11,"actions":actions})).unwrap();
+                prediction.observe_replication(&make_session_record(131,11,actions));
+            }
+            prediction.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap();
+            let surfaces = &prediction.simulator.as_ref().unwrap().surfaces;
+            let ray = |x| surfaces.raycast([x,6.,1.],[0.,-1.,0.],10.,&mut Vec::new());
+            assert!((ray(x).unwrap().position[1] - 1.5).abs() < 1e-6);
+            assert!(ray(26. - x).is_none());
+        }
+    }
+
+    #[test]
+    fn predicted_terrain_mesh_preserves_slope_and_open_edges() {
+        use serde_json::json;
+        for scaled in [false,true] {
+            for material in [256,1792,2048] {
+                let mut source = received_world(7.).to_snapshot();
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.retain(|n| n["id"]!="1:7");
+                let vertices = if scaled { json!([[0,0,0],[1,1,0],[0,0,1]]) }
+                    else { json!([[2,1,0],[6,3,0],[2,1,4]]) };
+                nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+                    "properties":{"Size":[4,2,4],"CFrame":{"position":[2,1,0],"rotation_id":2},
+                        "CollisionGeometry":{"kind":"triangle_mesh","local_scaled":scaled,
+                            "vertices":vertices,"material":material,
+                            "triangles":(if scaled {[[2,1,0]]} else {[[0,1,2]]})}}}));
+                let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let (surfaces,_) = received_surfaces_excluding_and_terrain(&world.view(),&test_parents(),None,None,Some(50.));
+                if material != 256 {
+                    assert!(surfaces.is_empty());
+                    continue;
+                }
+                let collision = CollisionWorld::new(surfaces);
+                let mut scratch = Vec::new();
+                for x in [2.5,3.,4.] {
+                    let hit = collision.raycast([x,6.,1.],[0.,-1.,0.],10.,&mut scratch).unwrap();
+                    assert!((hit.position[1]-x*0.5).abs()<1e-6);
+                    assert!(hit.normal[1] > 0.89 && hit.normal[0] < -0.44);
+                }
+                assert!(collision.raycast([5.,6.,3.],[0.,-1.,0.],10.,&mut scratch).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn server_catch_up_preserves_short_swim_once_despite_replay() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        nodes.iter_mut().find(|n| n["id"]=="1:4").unwrap()["properties"]["AuthorityMode"] = json!(0);
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-2,-6,-8],
+                "cell_size":[4,16,16],"dimensions":[1,1,1],
+                "occupancy":[true],"materials":[2048]}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let swim = json!({"sequence":1,"kind":"Move","instance_id":"1:5",
+            "vector":[1,0,0],"relative_to_camera":false});
+        p.input_target = Some((100,1));
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[swim],1.).unwrap();
+        assert!(p.server_authority());
+        p.input_target = Some((160,2));
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.25).unwrap();
+        let feedback = p.feedback().unwrap();
+        let rows = feedback["state_transitions"].as_array().unwrap();
+        let swims: Vec<_> = rows.iter().filter(|r| r[1] == 4).collect();
+        assert_eq!(swims.len(),1,"{rows:?}");
+        assert_eq!(swims[0][2],14.);
+        assert_eq!(rows.last().unwrap()[1],humanoid_motion::FREEFALL);
+        let sim = p.simulator.as_mut().unwrap();
+        p.rewind.advance(sim,160,Some(server_pose(100,[0.,2.,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(p.rewind.report()["replayed_steps"],60);
+        assert!(sim.motion.transitions().is_empty());
+        p.input_target = Some((164,3));
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.27).unwrap();
+        assert_eq!(p.feedback().unwrap()["state_transitions"],feedback["state_transitions"]);
+    }
+
+    #[test]
+    fn swim_move_to_keeps_vertical_goal_across_spawn_and_replay() {
+        use serde_json::json;
+        use prediction_rewind::{Rewind, StepInput};
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-8,-6,-8],
+                "cell_size":[16,16,16],"dimensions":[1,1,1],
+                "occupancy":[true],"materials":[2048]}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let target = json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5",
+            "vector":[0,5,0],"relative_to_camera":false});
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[target],1.).unwrap().unwrap();
+        assert!(p.move_to.is_some());
+        let mut sim = p.simulator.clone().unwrap();
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.1).unwrap().unwrap();
+        assert!((frame.position[1]-3.4).abs()<1e-7, "{frame:?}");
+        assert_eq!(p.feedback().unwrap()["state_transitions"][0][2], 14.);
+        assert!(p.move_to.is_some());
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.3).unwrap().unwrap();
+        assert_eq!(frame.position,[0.,5.,0.]);
+        assert_eq!(frame.velocity,[0.;3]);
+        assert_eq!(p.move_to_result,Some((1,true)));
+
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.record_input(1,101,StepInput::default());
+        rewind.record_walk_goal([0.,5.,0.],200);
+        rewind.advance(&mut sim,124,None,0.,|_,_|{}).unwrap();
+        assert!((sim.position()[1]-3.4).abs()<1e-7);
+        rewind.advance(&mut sim,124,Some(server_pose(100,[1.,2.,0.],0.)),0.,|_,_|{}).unwrap();
+        assert!(sim.position()[0] < 1. && sim.position()[0] > 0.);
+        rewind.advance(&mut sim,168,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.position(),[0.,5.,0.]);
+        assert_eq!(sim.state.velocity,[0.;3]);
+    }
+
+    #[test]
+    fn sloping_water_shell_samples_the_submerged_volume_not_its_bounds() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        // Water from y=-2 to y=x+2, extruded between z=-4 and z=4.
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4","properties":{
+            "CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+                "vertices":[[-4,-2,-4],[4,-2,-4],[4,6,-4],[-4,-2,4],[4,-2,4],[4,6,4]],
+                "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}}));
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut p = LocalPrediction::default();
+        for t in [1.,1.02] {
+            p.advance(&world.view(),&test_parents(),"1:2",42,7,true,&[],t).unwrap().unwrap();
+        }
+        let sim = p.simulator.as_mut().unwrap();
+        assert_eq!(sim.humanoid_state(),humanoid_motion::SWIMMING);
+        assert_eq!(sim.surfaces.len(),0);
+        for (pos,expected) in [
+            ([0.,2.,0.],0.5), ([0.,3.,0.],0.125), ([0.,1.,0.],0.875),
+            ([-2.,3.,0.],0.), ([2.,1.,0.],1.), ([0.,2.,4.],0.25),
+        ] {
+            let fraction = sim.immersion(pos,[1.;3]);
+            assert!((fraction-expected).abs()<1e-9,"{pos:?}: {fraction}");
+        }
+    }
+
+    #[test]
+    fn live_water_mesh_keeps_dry_gaps_and_rejects_open_shells() {
+        use serde_json::json;
+        for scaled in [false,true] {
+            let mut vertices = Vec::new();
+            let mut faces = Vec::new();
+            for x in [0.,16.] {
+                let base = vertices.len();
+                for [dx,y,z] in [[-4.,-4.,-4.],[4.,-4.,-4.],[4.,8.,-4.],[-4.,8.,-4.],
+                                  [-4.,-4.,4.],[4.,-4.,4.],[4.,8.,4.],[-4.,8.,4.]] {
+                    let point = [x+dx,y,z];
+                    vertices.push(if scaled { [(point[0]-8.)/24.,(y-2.)/12.,z/8.] } else { point });
+                }
+                for face in [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                             [3,7,6],[3,6,2],[0,4,7],[0,7,3],[1,2,6],[1,6,5]] {
+                    faces.push(face.map(|i| i+base));
+                }
+            }
+            for open in [false,true] {
+                if open { faces.pop(); }
+                let mut source = received_world(7.).to_snapshot();
+                let nodes = source["nodes"].as_array_mut().unwrap();
+                nodes.retain(|n| n["id"]!="1:7");
+                nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4","properties":{
+                    "Size":[24,12,8],"CFrame":{"position":[8,2,0],"rotation_id":2},
+                    "CollisionGeometry":{"kind":"triangle_mesh","material":2048,"local_scaled":scaled,
+                        "vertices":vertices,"triangles":faces}}}));
+                let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+                let mut p = LocalPrediction::default();
+                for t in [1.,1.02] {
+                    p.advance(&world.view(),&test_parents(),"1:2",42,7,true,&[],t).unwrap().unwrap();
+                }
+                let sim = p.simulator.as_mut().unwrap();
+                assert_eq!(sim.surfaces.len(),0);
+                assert_eq!(sim.humanoid_state()==humanoid_motion::SWIMMING,!open,"scaled={scaled}");
+                assert_eq!(sim.immersion([8.,2.,0.],[1.;3]),0.);
+                assert_eq!(sim.immersion([16.,2.,0.],[1.;3]),if open {0.} else {1.});
+                assert_eq!(sim.immersion([4.,2.,0.],[1.;3]),if open {0.} else {0.5});
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_water_is_shared_for_one_frame_and_drains_on_next_packet() {
+        use serde_json::json;
+        let packet = |raw: &[u8]| {
+            let compressed = zstd::bulk::compress(raw,1).unwrap();
+            let mut bytes = vec![141,1,1,0,0,0];
+            bytes.extend((compressed.len() as u32).to_le_bytes());
+            bytes.extend((raw.len() as u32).to_le_bytes());
+            bytes.extend(compressed);
+            bytes
+        };
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]
+            = json!({"position":[4,4,4],"rotation_id":2});
+        let world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let mut owner = crate::owned_part_poses::OwnedPartPoses::default();
+        owner.receive_water(&packet(&[1,0,0,0,0,129,7,0]));
+        for t in [1.,1.02] {
+            p.advance_with_water(owner.water_grid(),&world.view(),&parents,"1:2",42,7,true,&[],t).unwrap().unwrap();
+            assert_eq!(Arc::strong_count(owner.water_grid().unwrap()),1);
+        }
+        let frame = p.last_frame().unwrap();
+        assert_eq!(frame.humanoid_state,humanoid_motion::SWIMMING);
+        assert_eq!(frame.velocity,[0.;3]);
+        let mut sim = p.simulator.clone().unwrap();
+        let mut rewind = prediction_rewind::Rewind::default();
+        sim.streamed_water = owner.water_grid().cloned();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
+        sim.streamed_water = None;
+        assert_eq!(Arc::strong_count(owner.water_grid().unwrap()),1);
+        owner.receive_water(&packet(&[1,0,0,0,1,0]));
+        assert!(owner.water_grid().is_none());
+        let dry = p.advance_with_water(owner.water_grid(),&world.view(),&parents,"1:2",42,7,true,&[],1.04)
+            .unwrap().unwrap();
+        assert_eq!(dry.humanoid_state,humanoid_motion::FREEFALL);
+        assert!(dry.velocity[1]<0.);
+        rewind.advance(&mut sim,116,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        rewind.advance(&mut sim,116,Some(server_pose(100,[5.,4.,4.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.report()["replayed_steps"],16);
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert_eq!(sim.state.center[1],expected.center[1]);
+        assert!(sim.replay_water.is_none());
+        rewind.advance(&mut sim,116,Some(server_pose(104,[10.,4.,4.],0.)),0.,|_,_|{}).unwrap();
+        assert!(sim.state.velocity[1] < expected.velocity[1]);
+        assert!(sim.state.center[1] < expected.center[1]);
+    }
+
+    #[test]
+    fn predicted_swim_jump_requires_current_water_contact() {
+        let mut body = snapshot();
+        body.body.center = [0., 9., 0.];
+        body.body.half_size = [1., 3., 0.5];
+        body.body.grounded = false;
+        let mut swimmer = LivePhysicsSimulator::from_received(body).unwrap();
+        swimmer.set_humanoid_shape(2., 45.);
+        let pool = |top: f64| {
+            let water = Collider::new(ShapeKind::Block, [0.,top/2.,0.],
+                rove_client_core::physics::IDENTITY_ROTATION, [16.,top,16.], false).unwrap();
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Arc::new(CollisionWorld::new(vec![water])));
+            Arc::new(scene)
+        };
+        swimmer.set_surfaces(pool(10.));
+        swimmer.step_once([0.;3], None, None).unwrap();
+        assert_eq!(swimmer.motion.state, humanoid_motion::SWIMMING);
+        for queued in [false, true] {
+            let mut sim = swimmer.clone();
+            sim.set_surfaces(pool(16.));
+            if queued {
+                assert!(!sim.step_once([0.;3], Some(50.), None).unwrap(),
+                    "a stroke must not consume a queued surface jump");
+            } else {
+                assert!(sim.apply_jump(50.).unwrap());
+                assert_eq!(sim.motion.state, humanoid_motion::SWIMMING);
+                sim.step_once([0.;3], None, None).unwrap();
+            }
+            assert_eq!(sim.motion.state, humanoid_motion::SWIMMING);
+            assert!((sim.state.velocity[1] - sim.walk_speed * 0.875).abs() < 1e-6);
+            sim.step_once([0.;3], None, None).unwrap();
+            assert_eq!(sim.state.velocity[1], 0., "stroke leaked into the next step");
+        }
+        for queued in [false, true] {
+            for (top, enabled, expected) in [(2.,true,false), (8.49,true,false),
+                (8.5,true,true), (9.,false,false), (9.,true,true)] {
+                let mut sim = swimmer.clone();
+                sim.set_surfaces(pool(top));
+                if !enabled { sim.motion.state_enabled &= !(1 << humanoid_motion::SWIMMING); }
+                let jumped = if queued {
+                    sim.step_once([0.;3], Some(50.), None).unwrap()
+                } else {
+                    sim.apply_jump(50.).unwrap()
+                };
+                assert_eq!(jumped, expected, "queued={queued} top={top} enabled={enabled}");
+                assert_eq!(sim.state.velocity[1] > 40., expected);
+            }
+        }
+    }
+
+    #[test]
+    fn received_water_swims_in_both_predictors_and_drains() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        let grid = |occupied| json!({"kind":"voxel_grid","origin":[-8,-6,-8],
+            "cell_size":[16,16,16],"dimensions":[1,1,1],
+            "occupancy":[occupied],"materials":[2048]});
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"CollisionGeometry":grid(true)}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        for time in [1.,1.02] {
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap();
+        }
+        let sim = p.simulator.as_ref().unwrap();
+        assert_eq!(sim.motion.state, humanoid_motion::SWIMMING);
+        assert!(!sim.state.grounded);
+        assert_eq!(sim.state.velocity,[0.;3]);
+        assert_eq!(p.geometry.len(),0);
+        let mut idle = LocalPrediction::default();
+        idle.geometry = p.geometry.clone();
+        idle.release_colliders_while_bodiless(1.);
+        idle.release_colliders_while_bodiless(1. + BODILESS_RELEASE_SECONDS);
+        assert!(idle.geometry.water.is_none());
+        let mut server = sim.clone();
+        let mut local = sim.clone();
+        let direction = [3.,4.,0.];
+        server.step_once(direction,None,None).unwrap();
+        local.advance(1.04, MovementIntent { direction }).unwrap();
+        assert_eq!(server.state.velocity,local.state.velocity);
+        assert!((server.state.velocity[0]-8.4).abs()<1e-8);
+        assert!((server.state.velocity[1]-11.2).abs()<1e-8);
+        let stroke = json!({"sequence":1,"kind":"Move","instance_id":"1:5",
+            "vector":[3,4,0],"relative_to_camera":true,
+            "camera":{"rotation":[1,0,0,0,1,0,0,0,1]}});
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[stroke],1.04).unwrap().unwrap();
+        assert_eq!(frame.velocity,server.state.velocity);
+        server.motion.state_enabled &= !(1 << humanoid_motion::SWIMMING);
+        server.step_once([0.;3],None,None).unwrap();
+        assert_eq!(server.motion.state,humanoid_motion::FREEFALL);
+        let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:99","fields":{"CollisionGeometry":grid(false)}}
+        ]});
+        world.apply_delta(&delta).unwrap();
+        p.observe_replication(&SessionRecord {
+            packet_kind:131,world_sequence:11,world_delta:delta.into(),
+            events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+        });
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.14).unwrap().unwrap();
+        assert!(frame.velocity[1]<0. && !frame.grounded);
+        assert_eq!(frame.humanoid_state,humanoid_motion::FREEFALL);
+    }
+
+    #[test]
+    fn material_edits_preserve_other_floors_and_replay_scene() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.push(json!({"id":"1:19","class_name":"Part","parent":"1:4","properties":{
+            "Anchored":true,"CanCollide":true,"Material":512,"Size":[2,1,2],
+            "CFrame":{"position":[24,-0.5,0],"rotation_id":2}}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.).unwrap();
+        let scene = p.simulator.as_ref().unwrap().surfaces.clone();
+        for (seq, code) in [(11,848),(12,256),(13,1088)] {
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"1:7","fields":{"Material":code,"AssemblyLinearVelocity":[4,0,0]}}
+            ]});
+            world.apply_delta(&delta).unwrap();
+            p.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:seq,world_delta:delta.into(),
+                events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],
+                1.+(seq-10) as f64 * 0.02).unwrap().unwrap();
+            assert_eq!(frame.velocity[0],4.);
+            assert_eq!(p.feedback().unwrap()["floor_material"],code);
+            let other = p.collider_memo.parts["1:19"].floor_index;
+            assert_eq!(p.collider_memo.floor_materials[other as usize],512);
+            assert!(Arc::ptr_eq(&scene,&p.simulator.as_ref().unwrap().surfaces));
+            assert_eq!(p.collider_builds,1);
+        }
+    }
+
+    #[test]
+    fn predicted_floor_material_tracks_material_only_edits_and_takeoff() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        for time in [1.,1.02] {
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap();
+        }
+        assert_eq!(p.feedback().unwrap()["floor_material"],256);
+        let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:7","fields":{"Material":{"$enum":{"type":"Material","value":848}}}}
+        ]});
+        world.apply_delta(&delta).unwrap();
+        p.observe_replication(&SessionRecord {
+            packet_kind:131,world_sequence:11,world_delta:delta.into(),
+            events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+        });
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.04).unwrap();
+        assert_eq!(p.feedback().unwrap()["floor_material"],848);
+        assert_eq!(p.collider_builds,1);
+        let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.06).unwrap();
+        assert_eq!(p.feedback().unwrap()["floor_material"],1792);
+    }
+
+    #[test]
+    fn received_terrain_grid_tracks_holes_water_and_lost_support() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["id"]!="1:7");
+        let grid = |center| json!({"kind":"voxel_grid","origin":[-10,-4,-2],
+            "cell_size":[4,4,4],"dimensions":[5,1,1],
+            "occupancy":[true,false,center,true,true],"materials":[256,256,896,2048,1792]});
+        nodes.push(json!({"id":"1:99","class_name":"Terrain","parent":"1:4",
+            "properties":{"Size":[20,8,20],"CollisionGeometry":grid(true)}}));
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let parents = test_parents();
+        let (surfaces,_) = received_surfaces_excluding_and_terrain(&world.view(),&parents,None,None,Some(30.));
+        assert_eq!(surfaces.len(),2);
+        assert_eq!(surfaces[0].center,[-8.,-2.,0.]);
+        assert_eq!(surfaces[1].center,[0.,-2.,0.]);
+        let mut p = LocalPrediction::default();
+        for time in [1.,1.02] {
+            assert!(p.advance(&world.view(),&parents,"1:2",42,7,true,&[],time).unwrap().unwrap().grounded);
+        }
+        assert_eq!(p.feedback().unwrap()["floor_material"],896);
+        let delta = json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:99","fields":{"CollisionGeometry":grid(false)}}
+        ]});
+        world.apply_delta(&delta).unwrap();
+        p.observe_replication(&SessionRecord {
+            packet_kind:131,world_sequence:11,world_delta:delta.into(),
+            events:vec![],pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+        });
+        let jump = json!({"sequence":1,"kind":"Jump","instance_id":"1:5","jump_settings":{"JumpPower":50}});
+        let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[jump],1.04).unwrap().unwrap();
+        assert!(!frame.grounded && frame.velocity[1]<0., "{frame:?}");
+    }
+
+    #[test]
     fn terrain_without_extent_or_voxels_adds_no_floor_at_256() {
         // Natural Disaster Survival: an empty Terrain (no Size, no cluster
         // data). The old 2048x512x2048 guess floated bodies at y=259.44.
@@ -7509,6 +10530,7 @@ mod tests {
 
         // MoveToState::resolve also decodes non-identity rotation_id on target BaseParts.
         let rel = MoveToState {
+            climbed: false,
             target: [1.0, 2.0, 3.0],
             part: Some("1:7".into()),
             local: None,
@@ -7625,6 +10647,32 @@ mod tests {
     }
 
     #[test]
+    fn position_only_correction_keeps_launch_motion_cancelled_by_steering() {
+        use prediction_rewind::{Rewind, SeatLaunch, StepInput};
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim, 100, None, 0., |_, _| {}).unwrap();
+        rewind.record_input(1, 101, StepInput { direction: [-1., 0., 0.], jump: Some(50.) });
+        rewind.record_seat_launch(SeatLaunch {
+            position: [0., 10., 0.], rotation: sim.rotation, velocity: [10., 0., 0.], speed: 50.,
+        });
+        rewind.record_input(2, 106, StepInput::default());
+        rewind.advance(&mut sim, 104, None, 0., |_, _| {}).unwrap();
+        assert_eq!(sim.state.velocity[0], 0.);
+        let mut corrected = sim.state.center;
+        corrected[2] += 1.;
+        let pose = server_pose(104, corrected, sim.state.velocity[1]);
+        rewind.advance(&mut sim, 110, None, 0., |_, _| {}).unwrap();
+        let before = sim.state;
+        assert_eq!(before.velocity[0], 10.);
+        rewind.advance(&mut sim, 110, Some(pose), 0., |_, _| {}).unwrap();
+        assert_eq!(rewind.report()["replayed_steps"], 6);
+        assert_eq!(sim.state.velocity[0], before.velocity[0]);
+        assert!((sim.state.center[0] - before.center[0]).abs() < 1e-7);
+        assert_eq!(sim.state.center[2], corrected[2]);
+    }
+
+    #[test]
     fn midair_vehicle_correction_preserves_only_the_server_confirmed_drift() {
         use prediction_rewind::{Rewind, SeatLaunch, StepInput};
         let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
@@ -7692,6 +10740,111 @@ mod tests {
         assert_eq!(p.rewind.report()["replayed_steps"], 11);
         assert!((sim.state.center[0] - 5.1).abs() < 1e-6);
         assert!(!p.rewind.jumped);
+    }
+
+    #[test]
+    fn rotated_per_axis_drive_limits_follow_the_attachment() {
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        sim.state.center = [0.,100.,0.];
+        sim.state.velocity = [2.,0.,1.];
+        let limit = mover_limit(&serde_json::json!({"mover_max_accel":{
+            "basis":[[0,1,0],[-1,0,0],[0,0,1]],"caps":[240,null,0]
+        }})).unwrap();
+        sim.set_limited_mover(Some([50.,80.,0.]), humanoid_motion::MoverAxes::Plane([0.,0.,1.]), limit).unwrap();
+        sim.step_once([0.;3], None, None).unwrap();
+        let v = sim.state.velocity;
+        assert!((v[0]-50.).abs() < 1e-8 && (v[2]-1.).abs() < 1e-8, "{v:?}");
+        assert!((v[1]-(240.-sim.gravity)*sim.stepper.step_seconds).abs() < 1e-8, "{v:?}");
+        assert!(mover_limit(&serde_json::json!({"mover_max_accel":{
+            "basis":[[1,0,0],[1,0,0],[0,0,1]],"caps":[1,2,3]
+        }})).is_err());
+    }
+
+    #[test]
+    fn finite_mover_acceleration_is_shared_with_gravity_compensation() {
+        use humanoid_motion::MoverAxes;
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        sim.state.center = [0.,100.,0.];
+        let dt = sim.stepper.step_seconds;
+        sim.set_limited_mover(Some([100.,0.,0.]), MoverAxes::Line([1.,0.,0.]), Some(humanoid_motion::MoverLimit::Magnitude(24.))).unwrap();
+        assert_eq!(sim.state.velocity, [0.;3]);
+        for i in 1..=10 {
+            sim.step_once([0.;3], None, None).unwrap();
+            assert!((sim.state.velocity[0] - 24.*dt*i as f64).abs() < 1e-8);
+            assert!((sim.state.velocity[1] + sim.gravity*dt*i as f64).abs() < 1e-8);
+        }
+        sim.state.velocity = [0.;3];
+        sim.set_limited_mover(Some([0.;3]), MoverAxes::Full, Some(humanoid_motion::MoverLimit::Magnitude(50.))).unwrap();
+        sim.step_once([0.;3], None, None).unwrap();
+        assert!((sim.state.velocity[1] + (sim.gravity-50.)*dt).abs() < 1e-8);
+        assert!(mover_limit(&serde_json::json!({"mover_max_accel":-1})).is_err());
+    }
+
+    #[test]
+    fn line_drive_switches_free_axis_transport_at_touchdown() {
+        use humanoid_motion::MoverAxes;
+        for steer in [0., 1.] {
+            for belt in [0., -4.] {
+                let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+                let half = sim.stepper.step_seconds / 2.;
+                sim.state.center[1] = 0.5 + 10. * half + 0.5 * sim.gravity * half * half;
+                sim.state.velocity = [6., -10., 12.];
+                sim.set_mover_target(Some([6., 0., 0.]), MoverAxes::Line([1., 0., 0.])).unwrap();
+                sim.launch_drift = [40., 12.];
+                sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+                    linear: [-20., 0., belt], spin: [0.; 3], center: [0.; 3],
+                })]));
+                sim.step_once([0., 0., steer], None, None).unwrap();
+                let walk = steer * sim.walk_speed;
+                assert!(sim.state.grounded);
+                assert!((sim.state.center[0] - 12. * half).abs() < 1e-7);
+                assert!((sim.state.center[2] - (12. + belt + 2. * walk) * half).abs() < 1e-7,
+                    "steer={steer} belt={belt} {:?}", sim.state);
+                assert_eq!(sim.state.velocity, [6., 0., walk + belt]);
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_line_inherits_only_free_platform_motion() {
+        use humanoid_motion::MoverAxes;
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        sim.state.center[1] = 0.5;
+        sim.state.grounded = true;
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear: [12., 2., 3.], spin: [0.; 3], center: [0.; 3],
+        })]));
+        sim.set_mover_target(Some([6.,0.,0.]), MoverAxes::Line([1.,0.,0.])).unwrap();
+        for _ in 0..3 {
+            sim.step_once([0.;3], None, None).unwrap();
+            assert_eq!(sim.state.velocity, [6.,0.,3.]);
+        }
+        // Takeoff samples the current platform speed, not the last grounded one.
+        Arc::make_mut(&mut sim.floor_motion).get_mut(&0).unwrap().linear[2] = 5.;
+        assert!(sim.step_once([0.;3], Some(50.), None).unwrap());
+        assert!((sim.state.velocity[1] - (52. - sim.gravity * sim.stepper.step_seconds)).abs() < 1e-6);
+        for _ in 0..3 {
+            sim.step_once([0.;3], None, None).unwrap();
+            assert_eq!([sim.state.velocity[0],sim.state.velocity[2]], [6.,5.]);
+        }
+        sim.step_once([0.,0.,1.], None, None).unwrap();
+        assert_eq!([sim.state.velocity[0],sim.state.velocity[2]], [6.,15.]);
+    }
+
+    #[test]
+    fn horizontal_drive_keeps_jump_and_sideways_control() {
+        use humanoid_motion::MoverAxes;
+        for queued in [false, true] {
+            let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+            sim.state.center[1] = 0.5;
+            sim.state.grounded = true;
+            sim.set_mover_target(Some([6.,0.,0.]), MoverAxes::Line([1.,0.,0.])).unwrap();
+            if !queued { assert!(sim.apply_jump(50.).unwrap()); }
+            let jumped = sim.step_once([0.,0.,1.], queued.then_some(50.), None).unwrap();
+            assert_eq!(jumped, queued);
+            assert!(sim.state.velocity[1] > 0., "{:?}", sim.state);
+            assert_eq!([sim.state.velocity[0],sim.state.velocity[2]], [6.,10.]);
+        }
     }
 
     #[test]
@@ -7884,6 +11037,12 @@ mod tests {
             (12,json!({"Part0Internal":{"$ref":"1:30"},"Part1Internal":{"$ref":"1:42"}}),33.),
             (13,json!({"Enabled":false}),10.),
             (14,json!({"Enabled":true}),33.),
+            (15,json!({"Part1":{"$ref":"1:40"}}),18.),
+            (16,json!({"Part1":null}),10.),
+            (17,json!({"Part1Internal":{"$ref":"1:42"}}),33.),
+            (18,json!({"Part0":null}),10.),
+            (19,json!({"Part0":{"$ref":"1:30"}}),33.),
+            (20,json!({"Part0Internal":null}),10.),
         ] {
             world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":"1:41","fields":fields}
@@ -8030,7 +11189,7 @@ mod tests {
             assert_ne!(frame.humanoid_state, 8);
             assert!(p.seated_on.is_none());
             p.advance(&free.view(), &parents, "1:2", 42, 7, true, &[toggle(2, true)], 1.04).unwrap();
-            assert_eq!(p.state_log.iter().map(|&(_, state)| state).collect::<Vec<_>>(), [13, 8]);
+            assert_eq!(p.state_log.iter().map(|&(_, state, _)| state).collect::<Vec<_>>(), [13, 8]);
         }
     }
 
@@ -8120,6 +11279,23 @@ mod tests {
             top = top.max(frame.position[1]);
         }
         assert!(top > 3.0 + 1.0, "rose to {top}");
+    }
+
+    #[test]
+    fn vertical_force_intent_lifts_then_coasts_after_release() {
+        let world = received_world(7.);
+        let parents = test_parents();
+        let mut pred = LocalPrediction::default();
+        let lift = |sequence, accel: f64| serde_json::json!({
+            "sequence":sequence,"kind":"BodyMoverVelocity","root_id":"1:6",
+            "player_id":"1:2","character_id":"1:3","velocity":null,"vertical_accel":accel
+        });
+        pred.advance(&world.view(), &parents, "1:2", 42, 7, true, &[lift(1,396.2)], 1.).unwrap();
+        let raised = pred.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.1).unwrap().unwrap();
+        assert!(raised.velocity[1] > 15., "{:?}", raised.velocity);
+        let coast = pred.advance(&world.view(), &parents, "1:2", 42, 7, true, &[lift(2,0.)], 1.15).unwrap().unwrap();
+        assert!(coast.velocity[1] > 0. && coast.velocity[1] < raised.velocity[1]);
+        assert!(coast.position[1] > raised.position[1]);
     }
 
     #[test]
@@ -8230,6 +11406,33 @@ mod tests {
         assert!((m1.position[1] - 5.0).abs() < 1e-5);
         assert!((m2.position[1] - 8.0).abs() < 1e-5);
         assert_eq!(m2.velocity, [12.0, 30.0, 0.0]);
+
+        // Changing to a horizontal line must not discard the upward velocity
+        // from the previous drive. Gravity acts during subsequent steps.
+        let mut partial = LocalPrediction::default();
+        partial.advance(&world.view(), &parents, "1:2", 42, 7, true, &mover_on, 1.0)
+            .unwrap().unwrap();
+        let line = [serde_json::json!({
+            "sequence":2,"kind":"BodyMoverVelocity",
+            "root_id":"1:6","player_id":"1:2","character_id":"1:3",
+            "velocity":[6.,0.,0.],"mover_axes":{"Line":[1.,0.,0.]}
+        })];
+        let start = partial.advance(&world.view(), &parents, "1:2", 42, 7, true, &line, 1.05)
+            .unwrap().unwrap();
+        let next = partial.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], 1.1)
+            .unwrap().unwrap();
+        assert_eq!(next.velocity[0], 6.);
+        assert!(start.velocity[1] > next.velocity[1] && next.velocity[1] > 0.,
+            "{:?} -> {:?}", start.velocity, next.velocity);
+        assert!(mover_axes(&serde_json::json!({"mover_axes":{"Plane":[0.,0.,0.]}})).is_err());
+        let release = [serde_json::json!({
+            "sequence":3,"kind":"BodyMoverVelocity","root_id":"1:6",
+            "player_id":"1:2","character_id":"1:3","velocity":null
+        })];
+        let released = partial.advance(&world.view(), &parents, "1:2", 42, 7, true, &release, 1.11)
+            .unwrap().unwrap();
+        assert!(released.velocity[1] > 0. && released.velocity[1] <= next.velocity[1],
+            "horizontal mover release interrupted ascent: {:?}", released.velocity);
 
         // Clearing BodyMoverVelocity with null restores gravity pull immediately.
         let mover_off = [serde_json::json!({

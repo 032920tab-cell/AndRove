@@ -43,7 +43,7 @@ enum FFlagValue {
 struct LocalState {
     files: HashMap<String, Vec<u8>>,
     folders: HashSet<String>,
-    assets: HashMap<String, String>,
+    assets: HashMap<String, (String, u64)>,
     console: Vec<(String, String)>,
     clipboard: Option<String>,
     fflags: HashMap<String, FFlagValue>,
@@ -288,6 +288,11 @@ fn sync_disk(state: &mut LocalState) {
         }
         total += bytes.len();
         files.insert(rel.clone(), bytes);
+    }
+    for (path, revision) in state.assets.values_mut() {
+        if disk.stamps.get(path) != seen.get(path) {
+            *revision = revision.wrapping_add(1);
+        }
     }
     disk.stamps = seen;
     state.files = files;
@@ -749,15 +754,48 @@ fn decode_workspace_uri(uri: &str) -> Option<String> {
 
 /// Resolves an asset URI only from this VM's in-memory workspace.
 pub fn resolve_workspace_asset(lua: &Lua, uri: &str) -> Option<Vec<u8>> {
+    with_workspace_asset(lua, uri, <[u8]>::to_vec)
+}
+
+fn asset_changed(state: &mut LocalState, path: &str) {
+    if state.assets.is_empty() { return; }
+    if let Some((_, revision)) = state.assets.get_mut(&workspace_uri(path)) {
+        *revision = revision.wrapping_add(1);
+    }
+}
+
+pub(super) fn workspace_revision(lua: &Lua, uri: &str) -> u64 {
+    lua.app_data_ref::<Rc<RefCell<LocalState>>>()
+        .and_then(|state| state.borrow().assets.get(uri).map(|(_, rev)| *rev))
+        .unwrap_or(0)
+}
+
+pub(super) fn with_workspace_asset<T>(lua: &Lua, uri: &str, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
     lua.app_data_ref::<Rc<RefCell<LocalState>>>()
         .and_then(|state| {
             let state = state.borrow();
-            let path = state.assets.get(uri)?;
+            let (path, _) = state.assets.get(uri)?;
             if decode_workspace_uri(uri).as_deref() != Some(path.as_str()) {
                 return None;
             }
-            state.files.get(path).cloned()
+            Some(read(state.files.get(path)?))
         })
+}
+
+#[cfg(test)]
+pub(super) fn install_audio_fixture(lua: &Lua, bytes: Vec<u8>) {
+    let mut state = LocalState::default();
+    state.file_limit = 1 << 20;
+    state.total_limit = 2 << 20;
+    state.files.insert("tone.wav".into(), bytes);
+    state.assets.insert(workspace_uri("tone.wav"), ("tone.wav".into(), 1));
+    lua.set_app_data(Rc::new(RefCell::new(state)));
+}
+
+#[cfg(test)]
+pub(super) fn rewrite_audio_fixture(lua: &Lua, path: &str, bytes: Vec<u8>) {
+    let state = lua.app_data_ref::<Rc<RefCell<LocalState>>>().unwrap();
+    store_workspace_file(&mut state.borrow_mut(), path, bytes).unwrap();
 }
 
 fn insert_dirs(state: &mut LocalState, path: &str) -> mlua::Result<()> {
@@ -866,6 +904,7 @@ fn store_workspace_file(state: &mut LocalState, raw_path: &str, data: Vec<u8>) -
     }
     insert_dirs(state, &parent_path)?;
     state.files.insert(path.clone(), data);
+    asset_changed(state, &path);
     if state.files.len() + state.folders.len() > MAX_ENTRIES {
         return Err(err("workspace entry limit exceeded"));
     }
@@ -891,6 +930,7 @@ fn append_workspace_file(state: &mut LocalState, raw_path: &str, data: &[u8]) ->
     }
     if let Some(file) = state.files.get_mut(&path) {
         file.extend_from_slice(data);
+        asset_changed(state, &path);
     }
     disk_append(state, &path, existing, data);
     Ok(())
@@ -3816,6 +3856,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                 .files
                 .remove(&path)
                 .ok_or_else(|| err("file does not exist"))?;
+            asset_changed(&mut state, &path);
             disk_remove(&mut state, &path, false);
             Ok(())
         })?,
@@ -3835,6 +3876,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                 return Err(err("folder does not exist"));
             }
             state.files.retain(|p, _| !p.starts_with(&prefix));
+            for (file, revision) in state.assets.values_mut() {
+                if file.starts_with(&prefix) { *revision = revision.wrapping_add(1); }
+            }
             state
                 .folders
                 .retain(|p| p != &path && !p.starts_with(&prefix));
@@ -3875,7 +3919,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                 return Err(err("asset file does not exist"));
             }
             let uri = workspace_uri(&path);
-            state.assets.insert(uri.clone(), path);
+            state.assets.entry(uri.clone()).or_insert((path, 1));
             Ok(uri)
         })?,
     )?;
@@ -3954,6 +3998,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     let encode: Function = globals.get("base64encode")?;
     let decode: Function = globals.get("base64decode")?;
     source_crypto::install(lua, &globals, encode, decode)?;
+    // Game time belongs to the session, including Actors created mid-frame.
+    let clock = world.borrow().frame_clock.clone();
+    globals.set("time", lua.create_function(move |_, ()| Ok(clock.seconds.get()))?)?;
     if let Ok(crypt) = globals.get::<Table>("crypt") {
         for name in ["hash", "hmac", "generatebytes", "generatekey", "encrypt", "decrypt"] {
             if let Ok(func) = crypt.get::<Function>(name) {

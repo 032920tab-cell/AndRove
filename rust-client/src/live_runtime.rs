@@ -56,8 +56,19 @@ impl crate::rust_host::client_data::BadgeAwardReader for SessionAwards {
     }
 }
 
+/// Owned by one launch, never by the process or a public session report.
+#[derive(Clone, Default)]
+pub struct TeleportSettings(Arc<Mutex<Option<(u64, i64, TeleportPayload)>>>);
+
+pub(crate) struct TeleportPayload {
+    pub settings: serde_json::Map<String, Value>,
+    pub screen: Option<Box<[u8]>>,
+}
+
 #[derive(Clone)]
 pub struct RuntimeConfig {
+    teleport_settings: Option<TeleportSettings>,
+    teleport_scope: Option<(u64, i64)>,
     source: String,
     memory: u32,
     pub(crate) pinned_session_code: bool,
@@ -67,9 +78,38 @@ pub struct RuntimeConfig {
     pub(crate) dashboard: Option<crate::dashboard::DashboardControl>,
 }
 impl RuntimeConfig {
+    pub fn with_teleport_settings(mut self, settings: TeleportSettings) -> Self {
+        self.teleport_settings = Some(settings);
+        self
+    }
+
+    pub(crate) fn bind_teleport_scope(&mut self, user: u64, universe: i64) {
+        self.teleport_scope = (user > 0 && universe > 0).then_some((user, universe));
+    }
+
+    #[cfg(feature = "rust-host")]
+    fn save_teleport_settings(&self, vm: &mut Runtime) {
+        let (Some(store), Some((user, universe))) = (&self.teleport_settings, self.teleport_scope) else {
+            return;
+        };
+        let settings = vm.export_teleport_settings().ok().flatten();
+        if let Ok(mut slot) = store.0.lock() {
+            *slot = settings.map(|data| (user, universe, data));
+        }
+    }
+
     fn create_vm(&self, snapshot: Value, view: Option<&SharedProjectedWorldView>) -> Result<Runtime, String> {
         let mut vm = Runtime::with_animation_backend(snapshot, self.memory,
             self.animation_backend.clone().unwrap_or_else(crate::animation_assets::default_backend), view)?;
+        #[cfg(feature = "rust-host")]
+        if let Some(store) = &self.teleport_settings {
+            let saved = store.0.lock().ok().and_then(|mut slot| slot.take());
+            if let Some((user, universe, settings)) = saved {
+                if self.teleport_scope == Some((user, universe)) {
+                    vm.import_teleport_settings(settings)?;
+                }
+            }
+        }
         #[cfg(feature = "rust-host")]
         if let Some(reader) = &self.awards {
             vm.set_badge_award_reader(Some(reader.clone()))?;
@@ -89,6 +129,7 @@ impl RuntimeConfig {
     pub(crate) fn owned_fixture(source: &str) -> Self {
         Self {
             source: source.into(),
+            teleport_settings: None, teleport_scope: None,
             pinned_session_code: false,
             memory: 32,
             animation_backend: None,
@@ -115,12 +156,14 @@ impl RuntimeConfig {
         }
         let source = String::from_utf8(bytes).map_err(|_| "script must be UTF-8")?;
         Ok(Self { source, memory, pinned_session_code: false, animation_backend: None, dashboard: None,
+            teleport_settings: None, teleport_scope: None,
             #[cfg(feature = "rust-host")]
             awards: None })
     }
     pub fn interactive(memory: u32, dashboard: crate::dashboard::DashboardControl) -> Result<Self, String> {
         if !(8..=1536).contains(&memory) { return Err("Lua memory limit must be 8..512 MiB".into()); }
         Ok(Self { source: String::new(), memory, pinned_session_code: false, animation_backend: None, dashboard: Some(dashboard),
+            teleport_settings: None, teleport_scope: None,
             #[cfg(feature = "rust-host")]
             awards: None })
     }
@@ -453,12 +496,14 @@ impl Mailbox {
         }
     }
     fn close(&self) {
+        self.streams.close();
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
             self.changed.notify_all();
         }
     }
     fn finish(&self, failed: bool) -> (usize, usize) {
+        self.streams.close();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         state.failed = failed;
@@ -742,6 +787,10 @@ impl AfkPacing {
             Some(due) => wait.min(due.saturating_duration_since(now) + Duration::from_millis(1)),
             None => wait,
         }
+    }
+    fn timer(&self, now: Instant, pacing: &FramePacing, vm: &Runtime) -> Option<Instant> {
+        if !self.idle(now) { return None; }
+        vm.next_timer_wake(pacing.last + Self::TIMER_MIN)
     }
     /// Counts a frame that ran at `now`.
     fn stepped(&mut self, now: Instant, pacing: &FramePacing, timer: Option<Instant>) {
@@ -1464,6 +1513,8 @@ pub struct LiveRuntime {
     class_parents: Value,
     job_id: String,
     initialized: bool,
+    load_dashboard: Option<crate::dashboard::DashboardControl>,
+    load_stage: &'static str,
     local_player: Option<String>,
     initial_ready: bool,
     submitted: u64,
@@ -1478,6 +1529,7 @@ pub struct LiveRuntime {
     remote_server: Arc<Mutex<RemoteServerState>>,
     integrity: Arc<Mutex<Option<SessionIntegrityObserver>>>,
     session_rtt: SessionRtt,
+    pub(crate) teleport_failures: tokio::sync::mpsc::Sender<crate::session_control::TeleportFailure>,
     last_session_stats: Option<Value>,
     private_server: Option<Value>,
     pub(crate) session_place: Option<Value>,
@@ -1509,6 +1561,16 @@ impl LiveRuntime {
     /// Whether the next update would block on the VM; see `Mailbox::update_would_wait`.
     pub(crate) fn update_would_wait(&self) -> bool {
         self.mailbox.update_would_wait()
+    }
+
+    // A normal VM shutdown only starts when finish/drop takes ownership.
+    pub(crate) fn owner_stopped(&self) -> bool {
+        self.owner.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_invalid_delta(&self) {
+        self.mailbox.push(Frame::Delta(json!({}))).unwrap();
     }
 
     pub fn new(config: RuntimeConfig, job_id: String) -> Result<Self, String> {
@@ -1556,6 +1618,11 @@ impl LiveRuntime {
         let physics_for_vm = physics_feedback.clone();
         let remote_server = Arc::new(Mutex::new(RemoteServerState::default()));
         let server_for_vm = remote_server.clone();
+        let load_dashboard = config.dashboard.clone();
+        let (teleport_failures, teleport_rx) = tokio::sync::mpsc::channel(8);
+        if let Some(control) = &load_dashboard {
+            control.update(json!({"load_stage":"globals"}));
+        }
         let owner = thread::Builder::new()
             .name("rove-live-vm".into())
             .spawn(move || {
@@ -1570,6 +1637,7 @@ impl LiveRuntime {
                         &input_actions_for_vm,
                         &physics_for_vm,
                         &server_for_vm,
+                        teleport_rx,
                     )
                 }))
                 .unwrap_or_else(|_| json!({"ok":false,"error":"VM owner panicked"}));
@@ -1590,6 +1658,8 @@ impl LiveRuntime {
             class_parents,
             job_id,
             initialized: false,
+            load_dashboard,
+            load_stage: "globals",
             local_player: None,
             initial_ready: false,
             submitted: 0,
@@ -1604,6 +1674,7 @@ impl LiveRuntime {
             remote_server,
             integrity,
             session_rtt: SessionRtt::default(),
+            teleport_failures,
             last_session_stats: None,
             private_server: None,
             session_place: None,
@@ -1703,6 +1774,9 @@ impl LiveRuntime {
         state.results.extend(results);
         Ok(())
     }
+    pub(crate) fn loading_control(&self) -> Option<crate::dashboard::DashboardControl> {
+        self.load_dashboard.clone()
+    }
     pub fn active_remote_server_requests(&mut self) -> Result<HashSet<u64>, String> {
         self.remote_server
             .lock()
@@ -1720,6 +1794,15 @@ impl LiveRuntime {
         ready: bool,
         local_player: Option<String>,
     ) -> Result<(), String> {
+        // The tag can arrive on an otherwise empty receipt before the
+        // local player exists. Publish that transition before no-op filtering.
+        let stage = if !ready { "world" } else if local_player.is_none() { "local_player" } else { "runtime" };
+        if self.load_stage != stage {
+            self.load_stage = stage;
+            if let Some(control) = &self.load_dashboard {
+                control.update(json!({"load_stage":stage}));
+            }
+        }
         let ready = ready && local_player.is_some();
         let session_stats = self.session_rtt.statistics();
         if !self.initialized {
@@ -2678,6 +2761,7 @@ fn vm_loop(
     input_actions: &Arc<Mutex<Option<Value>>>,
     physics_feedback: &Arc<Mutex<PhysicsFeedbackQueue>>,
     remote_server: &Arc<Mutex<RemoteServerState>>,
+    mut teleport_rx: tokio::sync::mpsc::Receiver<crate::session_control::TeleportFailure>,
 ) -> Value {
     // A yielded authored job resumes inside update/poll requests. Keep its
     // execution slice consistent with submission; a 5 ms maintenance request
@@ -2697,6 +2781,7 @@ fn vm_loop(
     let mut submission_error = None;
     let mut ready = false;
     let mut bound = false;
+    let mut dashboard_ready_seen = false;
     let mut packets_applied = 0;
     let mut batches = 0;
     let mut initializations = 0;
@@ -2717,7 +2802,8 @@ fn vm_loop(
         while let Some(batch) = queue.next_queued_with_wait(vm.as_ref().map_or(Duration::from_millis(20), |vm| {
             let normal = vm.idle_poll_interval();
             if afk.enabled() {
-                afk.wait(Instant::now(), &pacing, normal, vm.next_timer_wake())
+                let now = Instant::now();
+                afk.wait(now, &pacing, normal, afk.timer(now, &pacing, vm))
             } else {
                 pacing.wait(Instant::now(), normal)
             }
@@ -2741,8 +2827,13 @@ fn vm_loop(
                         }
                     }
                 }
+                #[cfg(feature = "rust-host")]
+                if ready && bound && !teleport_rx.is_empty() && vm.drain_server_teleport_failures(&mut teleport_rx)? {
+                    afk.wake("teleport_failed", Instant::now(), &mut pacing, vm.idle_poll_interval());
+                }
                 if let Some(dashboard) = dashboard.as_mut() {
                     dashboard.poll(vm, ready && bound)?;
+                    dashboard_ready_seen |= config.dashboard.as_ref().is_some_and(|c| c.ready());
                 }
                 if let Some(response) =
                     deliver_remote_server_results(vm, remote_server, VM_SLICE_MS)?
@@ -2771,7 +2862,7 @@ fn vm_loop(
                     if motion.moving {
                         afk.wake("moving", Instant::now(), &mut pacing, normal);
                     }
-                    let timer = afk.enabled().then(|| vm.next_timer_wake()).flatten();
+                    let timer = afk.timer(Instant::now(), &pacing, vm);
                     let interval = afk.interval(Instant::now(), normal);
                     if afk.enabled() && !pacing.due(Instant::now(), interval)
                         && !timer.is_some_and(|due| due <= Instant::now() && due >= pacing.last + AfkPacing::TIMER_MIN)
@@ -2884,14 +2975,19 @@ fn vm_loop(
                 let mut command = json!({"op":"update","timeout_ms":VM_SLICE_MS});
                 let drain_permits = shared_drain.permits(Instant::now());
                 let wait = if drain_permits { shared_drain.backlog_wait(Instant::now(), queue.producer_behind()) } else { Duration::ZERO };
-                let more_shared = continuable_shared && delta.get("local_player").is_none()
+                // Continuous receipts may prevent an empty mailbox poll.
+                // Honor the same idle timer deadline on this path too.
+                let now = Instant::now();
+                let timer = vm.as_ref().and_then(|vm| afk.timer(now, &pacing, vm));
+                let timer_due = timer.is_some_and(|due| due <= now);
+                let more_shared = !timer_due && continuable_shared && delta.get("local_player").is_none()
                     && (!final_frame || queue.next_shared_compatible_within(&delta, wait)?);
                 // Received data between two frames is applied now and seen by
                 // scripts at the next frame, as a Roblox client processes it once
                 // per frame: a delta must not run a frame of its own, however large
                 // (the VM still runs the frame when the receipts it would hold for
                 // the next one pass their bound).
-                let between_frames = shared_delta
+                let between_frames = !timer_due && shared_delta
                     && delta.get("local_player").is_none()
                     && vm.as_ref().is_some_and(|vm| {
                         let now = Instant::now();
@@ -2919,12 +3015,12 @@ fn vm_loop(
                 if !deferred_pending {
                     let runtime = vm.as_ref().unwrap();
                     let now = Instant::now();
-                    if afk.idle(now) && !pacing.due(now, afk.interval(now, runtime.idle_poll_interval())) {
+                    if !timer_due && afk.idle(now) && !pacing.due(now, afk.interval(now, runtime.idle_poll_interval())) {
                         let why = if !shared_delta { "unshared" }
                             else if command_deferred { "vm_declined" } else { "other" };
                         *afk.early_frames.entry(why).or_default() += 1;
                     }
-                    afk.stepped(now, &pacing, None);
+                    afk.stepped(now, &pacing, timer);
                     pacing.stepped(now, afk.interval(now, runtime.idle_poll_interval()));
                 }
                 if response["script_runtime"]["local_scripts"].as_u64().is_some_and(|n| n > 0) {
@@ -3022,6 +3118,12 @@ fn vm_loop(
         }
         Ok(())
     })();
+    #[cfg(feature = "rust-host")]
+    if result.is_ok() && crate::session_control::teleport_pending() {
+        if let Some(vm) = vm.as_mut() {
+            config.save_teleport_settings(vm);
+        }
+    }
     let mut report = json!({"ok":result.is_ok(),"initialized":vm.is_some(),"source_sha256":source_hash,
         "source_completed_successfully":false,
         "source_submitted":job.is_some(),"snapshot_initializations":initializations,"updates_applied":packets_applied,
@@ -3029,6 +3131,11 @@ fn vm_loop(
         "update_batches":batches,"last_applied_sequence":sequence,"initial_replication_complete":ready,
         "local_player_bound":bound,"engine_logic_still_native":!cfg!(feature = "rust-host"),
         "engine_host":if cfg!(feature = "rust-host") { "rust" } else { "legacy_cpp" }});
+    if dashboard.is_some() {
+        // Final bindings alone cannot tell whether an interactive session
+        // ever opened: the player may disappear again before shutdown.
+        report["dashboard_ready_seen"] = json!(dashboard_ready_seen);
+    }
     report["script_catalog"] = script_catalog.report();
     report["vm_stage_timings"] = json!(stage_timings);
     report["join_milestones_unix_ms"] = json!(milestones);
@@ -4156,6 +4263,201 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_closing_before_globals_never_published_ready() {
+        let control = crate::dashboard::DashboardControl::new();
+        let config = RuntimeConfig::interactive(32, control).unwrap();
+        let engine = LiveRuntime::new(config, "no-world".into()).unwrap();
+        let report = engine.finish();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["dashboard_ready_seen"], false);
+        assert_eq!(report["initialized"], false);
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn teleport_settings_are_scoped_and_consumed_between_live_vms() {
+        let config = RuntimeConfig::owned_fixture("").with_teleport_settings(TeleportSettings::default());
+        let create = |config: &RuntimeConfig| {
+            let mut snapshot: Value = serde_json::from_str(include_str!(
+                "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+            )).unwrap();
+            snapshot["initial_replication_complete"] = json!(true);
+            config.create_vm(snapshot, None).unwrap()
+        };
+        let mut source = config.clone();
+        source.bind_teleport_scope(7, 123);
+        let mut vm = create(&source);
+        let reply = vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            local ts = game:GetService("TeleportService")
+            ts:SetTeleportSetting("route",{level=4})
+            local screen = Instance.new("ScreenGui")
+            screen.Name = "Handoff"
+            Instance.new("TextLabel", screen).Text = "Arriving"
+            Instance.new("ObjectValue", screen)
+            ts:SetTeleportGui(screen)
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        for (user, universe, expected) in [(7,123,4), (7,124,0), (8,123,0), (7,0,0)] {
+            source.save_teleport_settings(&mut vm);
+            let mut target = config.clone();
+            target.bind_teleport_scope(user, universe);
+            let mut next = create(&target);
+            let reply = next.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+                local ts = game:GetService("TeleportService")
+                local route = ts:GetTeleportSetting("route")
+                local screen = ts:GetArrivingTeleportGui()
+                assert(ts:GetTeleportGui() == nil)
+                if screen then
+                    assert(screen.Name == "Handoff" and screen.Parent == nil)
+                    assert(#screen:GetChildren() == 1 and screen.TextLabel.Text == "Arriving")
+                    assert(ts:GetArrivingTeleportGui() == screen)
+                end
+                return route and route.level or 0, screen ~= nil
+            "#})).unwrap();
+            successful(&reply).unwrap();
+            assert_eq!(reply["values"][0].as_f64(), Some(expected as f64));
+            assert_eq!(reply["values"][1], expected != 0);
+            // An arriving screen isn't automatically the next outgoing one.
+            if let Some(payload) = next.export_teleport_settings().unwrap() {
+                assert!(payload.screen.is_none());
+            }
+            let empty = create(&source).export_teleport_settings().unwrap().unwrap();
+            assert!(empty.settings.is_empty() && empty.screen.is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn teleport_settings_are_scoped_without_masking_destination_provider() {
+        use crate::rust_host::client_data::{Provider, Query};
+        struct Arrival;
+        impl Provider for Arrival {
+            fn lookup(&self, query: Query<'_>) -> Option<Value> {
+                (query.topic == "teleportArrival").then(|| json!({
+                    "data":{"level":7},"settings":{"route":"destination"}
+                }))
+            }
+        }
+        let mut config = RuntimeConfig::owned_fixture("").with_teleport_settings(TeleportSettings::default());
+        config.bind_teleport_scope(7, 123);
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        )).unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        let mut source = config.create_vm(snapshot.clone(), None).unwrap();
+        successful(&source.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            local ts = game:GetService("TeleportService")
+            ts:SetTeleportSetting("route","source")
+            ts:SetTeleportSetting("volume",0.5)
+        "#})).unwrap()).unwrap();
+        config.save_teleport_settings(&mut source);
+        let mut target = config.create_vm(snapshot, None).unwrap();
+        target.set_client_data_provider(Some(Box::new(Arrival))).unwrap();
+        let reply = target.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            local ts = game:GetService("TeleportService")
+            local data = ts:GetLocalPlayerTeleportData()
+            return data and data.level, ts:GetTeleportSetting("route"), ts:GetTeleportSetting("volume")
+        "#})).unwrap();
+        successful(&reply).unwrap();
+        assert_eq!(reply["values"], json!([7.0,"destination",0.5]));
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn teleport_settings_are_scoped_even_for_empty_arrivals() {
+        let mut config = RuntimeConfig::owned_fixture("").with_teleport_settings(TeleportSettings::default());
+        config.bind_teleport_scope(7, 123);
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        )).unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        let mut source = config.create_vm(snapshot.clone(), None).unwrap();
+        config.save_teleport_settings(&mut source);
+        for expected in [1., 0.] {
+            let mut next = config.create_vm(snapshot.clone(), None).unwrap();
+            let reply = next.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+                _G.arrivals = 0
+                game:GetService("TeleportService").LocalPlayerArrivedFromTeleport:Connect(function(gui,data)
+                    assert(gui == nil and data == nil)
+                    _G.arrivals += 1
+                end)
+            "#})).unwrap();
+            successful(&reply).unwrap();
+            for _ in 0..3 { next.step_frame().unwrap(); }
+            let reply = next.call(json!({"op":"execute","timeout_ms":500,"source":"return _G.arrivals"})).unwrap();
+            successful(&reply).unwrap();
+            assert_eq!(reply["values"][0].as_f64(), Some(expected));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn dashboard_server_teleport_refusal_reaches_both_signals_once() {
+        let control = crate::dashboard::DashboardControl::new();
+        let config = RuntimeConfig::interactive(32, control.clone()).unwrap();
+        let engine = LiveRuntime::new(config, "refusal-fixture".into()).unwrap();
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        )).unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        engine.mailbox.push(Frame::Init(snapshot)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let wait = |stage: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {stage}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait("VM", &|| control.ready());
+        control.execute(r#"
+            local p = game:GetService("Players").LocalPlayer
+            local ts = game:GetService("TeleportService")
+            local counts = {0,0,0}
+            p.OnTeleport:Connect(function(state, place)
+                if state == Enum.TeleportState.Failed and place == 42 then counts[1] += 1 end
+            end)
+            ts.TeleportInitFailed:Connect(function(player, result, msg, place, options)
+                if player == p and result == Enum.TeleportResult.GameFull and msg == "full"
+                    and place == 42 and options:IsA("TeleportOptions") then counts[2] += 1 end
+                if player == p and result == Enum.TeleportResult.Flooded
+                    and place == 42 and options:IsA("TeleportOptions") then counts[3] += 1 end
+            end)
+            _G.readRefusal = function() return counts[1], counts[2], counts[3] end
+            return "listening"
+        "#.into()).unwrap();
+        let observed = |values: Value| control.drain_events().iter().any(|e| {
+            assert_ne!(e["reply"]["ok"], false, "fixture error: {}", e["reply"]["error"]);
+            e["reply"]["values"] == values
+                || e["reply"]["completed_jobs"].as_array().is_some_and(|jobs|
+                    jobs.iter().any(|job| job["ok"] == true && job["values"] == values))
+        });
+        wait("listeners", &|| observed(json!(["listening"])));
+        engine.teleport_failures.try_send(crate::session_control::TeleportFailure {
+            place: 42, result: "GameFull", message: "full".into(),
+        }).unwrap();
+        control.execute("task.wait(); task.wait(); return _G.readRefusal()".into()).unwrap();
+        wait("signals", &|| observed(json!([1.0,1.0,0.0])));
+        let answer = crate::join_coordinator::JoinOutcome::Rejected {
+            attempts: 1, http_status: 429, status: Some(6), message: None,
+        };
+        engine.teleport_failures.try_send(crate::session_control::TeleportFailure::from_answer(
+            42, Ok(answer))).unwrap();
+        control.execute("task.wait(); task.wait(); return _G.readRefusal()".into()).unwrap();
+        wait("rate limit", &|| observed(json!([2.0,1.0,1.0])));
+        // More than both the network channel and the host feedback queue.
+        for _ in 0..72 {
+            wait("VM feedback capacity", &|| engine.teleport_failures.capacity() > 0);
+            engine.teleport_failures.try_send(crate::session_control::TeleportFailure {
+                place: 42, result: "GameFull", message: "full".into(),
+            }).unwrap();
+        }
+        control.execute("while select(1, _G.readRefusal()) < 74 do task.wait() end; task.wait(); return _G.readRefusal()".into()).unwrap();
+        wait("burst", &|| observed(json!([74.0,73.0,1.0])));
+        assert!(control.ready());
+        assert_eq!(engine.finish()["ok"], true);
+    }
+
+    #[test]
     fn dashboard_commands_reach_the_live_vm_owner() {
         let control = crate::dashboard::DashboardControl::new();
         let config = RuntimeConfig::interactive(32, control.clone()).unwrap();
@@ -4184,6 +4486,7 @@ mod tests {
         }
         let report = engine.finish();
         assert!(observed, "dashboard job never completed: {report}");
+        assert_eq!(report["dashboard_ready_seen"], true);
         assert_eq!(report["ok"], true, "{report}");
         assert!(!control.ready());
     }
@@ -4489,6 +4792,29 @@ mod tests {
             !queue.update_would_wait(),
             "a closed queue reports through push"
         );
+    }
+    #[test]
+    fn mailbox_shutdown_releases_stream_waiters_and_rejects_late_requests() {
+        for owner_failed in [false, true] {
+            let queue = Mailbox::default();
+            let now = Instant::now();
+            let request = |timeout| queue.streams.request([0.; 3], 64., timeout, true, now);
+            let sent = request(0.).unwrap();
+            assert!(queue.streams.service(now, true, false, |_| false).is_some());
+            let pending = request(5.).unwrap();
+            assert!(!sent.done(now) && !pending.done(now));
+            if owner_failed {
+                queue.finish(true);
+            } else {
+                queue.close();
+            }
+            assert!(sent.done(now) && pending.done(now));
+            assert!(!queue.streams.active());
+            queue.streams.cancel_all();
+            queue.streams.refresh_settings(Some(true), 128.);
+            assert!(request(0.).is_none());
+            assert!(queue.streams.service(now, true, false, |_| false).is_none());
+        }
     }
     #[test]
     fn bounded_queue_closure_wakes_producers_and_preserves_queued_data() {

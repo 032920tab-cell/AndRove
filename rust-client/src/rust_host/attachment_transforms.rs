@@ -25,7 +25,14 @@ const RECEIVED_POSE: &str = "__RoveAttachmentReceivedPose";
 mod events;
 pub(crate) use events::{refresh, watch_signal};
 
+const GENERATOR_FRAMES: [&str; 4] = ["CFrame", "Position", "WorldCFrame", "WorldPosition"];
+
+fn generator(ctx: &WorldRef, id: &str) -> bool {
+    ctx.borrow().nodes.class_name(id) == Some("NavigationGenerator")
+}
+
 pub(crate) fn transform_property(ctx: &WorldRef, id: &str, key: &str) -> bool {
+    if generator(ctx, id) { return GENERATOR_FRAMES.contains(&key); }
     attachment(ctx, id)
         && (LOCAL.contains(&key)
             || WORLD.contains(&key)
@@ -46,6 +53,7 @@ fn require_attachment(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
 /// its last values, as Roblox does; only writes and queries need a live one. A save script
 /// reading attachments of a model the game removes mid-save otherwise fails.
 fn readable_attachment(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    if generator(ctx, id) { return Ok(()); }
     if !ctx.borrow().nodes.contains_key(id) {
         return Err(err("attachment is unavailable"));
     }
@@ -197,7 +205,7 @@ fn prepare_local(raw: &Json, key: &str, value: &Json) -> mlua::Result<Json> {
         frame.p = position(raw)?;
         return Ok(frame.json());
     }
-    let mut frame = Frame::decode(raw)?;
+    let frame = Frame::decode(raw)?;
     let mut x = [frame.r[0], frame.r[3], frame.r[6]];
     let mut y = [frame.r[1], frame.r[4], frame.r[7]];
     let z = [frame.r[2], frame.r[5], frame.r[8]];
@@ -208,19 +216,32 @@ fn prepare_local(raw: &Json, key: &str, value: &Json) -> mlua::Result<Json> {
     } else {
         return Err(err("unsupported attachment local property"));
     }
+    frame_from_axes(frame.p, x, y, (key == "Axis").then_some(z))
+}
+
+fn frame_from_axes(
+    p: [f64; 3],
+    x: [f64; 3],
+    mut y: [f64; 3],
+    fallback_z: Option<[f64; 3]>,
+) -> mlua::Result<Json> {
     let along = dot(x, y);
     y = std::array::from_fn(|i| y[i] - along * x[i]);
     if dot(y, y) < 1e-20 {
-        if key == "SecondaryAxis" {
-            return Err(err("attachment axes must not be parallel"));
-        }
+        let z = fallback_z.ok_or_else(|| err("attachment axes must not be parallel"))?;
         y = cross(z, x);
     }
     y = unit(y)?;
     let z = unit(cross(x, y))?;
-    frame.r = [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
+    let frame = Frame { p, r: [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]] };
     Frame::from_cf(&frame.value())?;
     Ok(frame.json())
+}
+
+// Two axes fully specify a basis. Applying them as
+// individual edits would require an unrelated previous orientation.
+fn received_axes(raw: &Json, axis: &Json, secondary: &Json) -> mlua::Result<Json> {
+    frame_from_axes(position(raw)?, unit(vector_json(axis)?)?, unit(vector_json(secondary)?)?, None)
 }
 fn received_revision(node: &world::Node, key: &str) -> u64 {
     node.revisions
@@ -243,13 +264,31 @@ fn received_property(node: &world::Node, key: &str) -> Option<Json> {
     }
 }
 
+// Rotation math uses a complete frame, but its translation is irrelevant.
+// Supply a temporary origin only during composition, never on a public read.
+fn rotation_workspace(raw: &mut Json) -> mlua::Result<bool> {
+    let fields = raw.get_mut("$cframe").and_then(Json::as_object_mut)
+        .ok_or_else(|| err("invalid attachment CFrame"))?;
+    if fields.contains_key("position") {
+        return Ok(false);
+    }
+    fields.insert("position".into(), json!([0., 0., 0.]));
+    Ok(true)
+}
+
+fn finish_components(mut raw: Json, missing_position: bool) -> mlua::Result<Json> {
+    validate_frame(&raw)?;
+    if missing_position {
+        raw["$cframe"].as_object_mut().unwrap().remove("position");
+    }
+    Ok(raw)
+}
+
 // Only component receipts need a canonical pose. Axes are relative operations,
 // so retaining just the latest value of each axis would lose earlier rotations.
 fn received_frame(node: &world::Node) -> mlua::Result<Json> {
     if let Some(state) = node.properties.get(RECEIVED_POSE) {
-        let raw = &state["frame"];
-        validate_frame(raw)?;
-        return Ok(raw.clone());
+        return Ok(state["frame"].clone());
     }
     let original = received_property(node, "CFrame");
     let mut raw = original.clone().unwrap_or_else(|| json!({"$cframe":{}}));
@@ -262,32 +301,65 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
             raw = json!({"$cframe":{"position":[0.0,0.0,0.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}});
         }
     }
+    let missing_position = rotation_workspace(&mut raw)?;
     let base = received_revision(node, "CFrame");
+    let axis_revision = received_revision(node, "Axis");
+    let secondary_revision = received_revision(node, "SecondaryAxis");
+    let pair = if original.is_none() || axis_revision.min(secondary_revision) >= base
+    {
+        received_property(node, "Axis").zip(received_property(node, "SecondaryAxis"))
+            .filter(|_| {
+                (axis_revision == secondary_revision && (original.is_none() || axis_revision > base))
+                    || Frame::decode(&raw).is_err()
+            })
+    } else {
+        None
+    };
     let mut components = LOCAL
         .iter()
         .enumerate()
         .skip(1)
         .filter_map(|(order, key)| {
-            let sequence = received_revision(node, key);
-            (sequence > base || original.is_none()).then_some((sequence, order, *key))
+            let sequence = if pair.is_some() && *key == "Axis" {
+                axis_revision.max(secondary_revision)
+            } else {
+                received_revision(node, key)
+            };
+            (sequence > base || original.is_none() || (*key == "Axis" && pair.is_some()))
+                .then_some((sequence, order, *key))
         })
         .collect::<Vec<_>>();
     components.sort_unstable();
     for (_, _, key) in components {
-        if let Some(value) = received_property(node, key) {
+        if let (Some((x, y)), "Axis") = (&pair, key) {
+            raw = received_axes(&raw, x, y)?;
+        } else if key == "SecondaryAxis" && pair.is_some() {
+            continue;
+        } else if let Some(value) = received_property(node, key) {
+            if matches!(key, "Axis" | "SecondaryAxis") && Frame::decode(&raw).is_err() {
+                unit(vector_json(&value)?)?;
+                continue;
+            }
             raw = prepare_local(&raw, key, &value)?;
         }
     }
-    validate_frame(&raw)?;
-    Ok(raw)
+    finish_components(raw, missing_position)
 }
 
-pub(crate) fn attachment_frame(node: &world::Node) -> mlua::Result<Json> {
+fn attachment_components(node: &world::Node) -> mlua::Result<Json> {
     if let Some(raw) = node.local_overrides.get("CFrame") {
         validate_frame(raw)?;
         return Ok(raw.clone());
     }
     received_frame(node)
+}
+
+pub(crate) fn attachment_frame(node: &world::Node) -> mlua::Result<Json> {
+    let raw = attachment_components(node)?;
+    if raw["$cframe"].get("position").is_none() {
+        return Err(err("attachment position is unavailable"));
+    }
+    Ok(raw)
 }
 pub(crate) fn clear_received_attachment_overrides(
     node: &mut world::Node,
@@ -314,15 +386,44 @@ pub(crate) fn clear_received_attachment_overrides(
         }
     }
     if touched {
-        if fields.contains_key("CFrame") {
+        let pair = fields.get("Axis").zip(fields.get("SecondaryAxis"));
+        if let Some(frame) = fields.get("CFrame") {
+            // Validate a missing basis before committing this receipt. A
+            // complete CFrame still takes precedence over same-revision aliases.
+            if let Some((x, y)) = pair {
+                if Frame::decode(frame).is_err() {
+                    received_axes(frame, x, y).map_err(|e| e.to_string())?;
+                }
+            }
             node.properties.remove(RECEIVED_POSE);
         } else {
             let mut raw = received_frame(node).unwrap_or_else(|_| json!({"$cframe":{}}));
+            let missing_position = !fields.contains_key("Position")
+                && rotation_workspace(&mut raw).map_err(|e| e.to_string())?;
             for key in LOCAL.into_iter().skip(1) {
+                if pair.is_some() && matches!(key, "Axis" | "SecondaryAxis") {
+                    continue;
+                }
                 if let Some(value) = fields.get(key) {
+                    if matches!(key, "Axis" | "SecondaryAxis") && Frame::decode(&raw).is_err() {
+                        // Keep a lone axis in the ordinary received properties.
+                        // Never combine it with an axis from an older CFrame.
+                        let other = if key == "Axis" { "SecondaryAxis" } else { "Axis" };
+                        if received_revision(node, other) >= received_revision(node, "CFrame") {
+                            if let Some(previous) = received_property(node, other) {
+                                let (x, y) = if key == "Axis" { (value, &previous) } else { (&previous, value) };
+                                raw = received_axes(&raw, x, y).map_err(|e| e.to_string())?;
+                            }
+                        }
+                        continue;
+                    }
                     raw = prepare_local(&raw, key, value).map_err(|e| e.to_string())?;
                 }
             }
+            if let Some((x, y)) = pair {
+                raw = received_axes(&raw, x, y).map_err(|e| e.to_string())?;
+            }
+            let raw = finish_components(raw, missing_position).map_err(|e| e.to_string())?;
             node.properties.insert(
                 RECEIVED_POSE.into(),
                 json!({"frame":raw,"revision":sequence}),
@@ -354,7 +455,7 @@ pub(crate) fn preserve_attachment_pose(node: &world::Node, properties: &mut Map<
     {
         return;
     }
-    let raw = attachment_frame(node).unwrap_or_else(|_| json!({"$cframe":{}}));
+    let raw = attachment_components(node).unwrap_or_else(|_| json!({"$cframe":{}}));
     properties.remove(RECEIVED_POSE);
     for key in LOCAL {
         properties.remove(key);
@@ -435,6 +536,43 @@ pub(crate) fn attachment_origin(ctx: &WorldRef, id: &str, key: &str) -> Option<S
 }
 
 fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame> {
+    ancestor_frame(ctx, id, animated, false, |node| frame(ctx, node, "Transform"))
+}
+
+fn rotation_property(key: &str) -> bool {
+    matches!(key.strip_prefix("World").unwrap_or(key),
+        "Axis" | "SecondaryAxis" | "Rotation" | "Orientation")
+}
+
+fn property_parent(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
+    ancestor_frame(ctx, id, false, rotation_property(key), |node| frame(ctx, node, "Transform"))
+}
+
+// IK runs before the animation batch is committed. Keep the same world
+// boundaries and model pivots as TransformedWorldCFrame, substituting only
+// this frame's bone transforms.
+pub(crate) fn animated_frame(
+    ctx: &WorldRef,
+    id: &str,
+    transform: impl Fn(&str) -> Option<CFrameValue>,
+) -> Option<CFrameValue> {
+    let mut local = frame(ctx, id, "CFrame").ok()?;
+    if world::is_a(ctx, id, "Bone") {
+        local = local.mul(Frame::from_cf(&transform(id)?).ok()?).ok()?;
+    }
+    let parent = ancestor_frame(ctx, id, true, false, |node| {
+        Frame::from_cf(&transform(node).ok_or_else(|| err("missing bone transform"))?)
+    }).ok()?;
+    parent.mul(local).ok().map(Frame::value)
+}
+
+fn ancestor_frame(
+    ctx: &WorldRef,
+    id: &str,
+    animated: bool,
+    rotation_only: bool,
+    transform: impl Fn(&str) -> mlua::Result<Frame>,
+) -> mlua::Result<Frame> {
     let mut result = Frame::identity();
     let mut seen = HashSet::from([id.to_owned()]);
     let mut parent = ctx.borrow().nodes.parent(id).flatten();
@@ -452,9 +590,15 @@ fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame>
             return Ok(result);
         }
         if attachment(ctx, &id) {
-            let mut local = frame(ctx, &id, "CFrame")?;
+            let mut local = if rotation_only {
+                let mut raw = components(ctx, &id)?;
+                rotation_workspace(&mut raw)?;
+                Frame::decode(&raw)?
+            } else {
+                frame(ctx, &id, "CFrame")?
+            };
             if animated && world::is_a(ctx, &id, "Bone") {
-                local = local.mul(frame(ctx, &id, "Transform")?)?;
+                local = local.mul(transform(&id)?)?;
             }
             result = local.mul(result)?;
         } else if world::is_a(ctx, &id, "PVInstance") || world::is_a(ctx, &id, "Camera") {
@@ -469,12 +613,29 @@ fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame>
     }
     Ok(result)
 }
+// Rotation reads and position edits can use a partial received pose. Keep
+// the ordinary CFrame getter strict for callers that need the translation.
+fn components(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
+    world::get_property(ctx, id, "CFrame").or_else(|error| {
+        if !attachment(ctx, id) {
+            return Err(error);
+        }
+        ctx.borrow().nodes.with_node(id, attachment_components).ok_or(error)?
+    })
+}
+
 pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     readable_attachment(ctx, id)?;
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
         return world::get_property(ctx, id, key);
     }
-    let raw = world::get_property(ctx, id, "CFrame")?;
+    let raw = if rotation_property(key) {
+        let mut raw = components(ctx, id)?;
+        rotation_workspace(&mut raw)?;
+        raw
+    } else {
+        world::get_property(ctx, id, "CFrame")?
+    };
     if LOCAL.contains(&key) {
         return local_value(&raw, key);
     }
@@ -488,7 +649,7 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
         }
         return Ok(pose.json());
     }
-    let parent = parent_frame(ctx, id, false)?;
+    let parent = property_parent(ctx, id, key)?;
     if key == "WorldPosition" {
         let p = rotated(parent, position(&raw)?);
         return Ok(json!({"$vector3":std::array::from_fn::<_,3,_>(|i|parent.p[i]+p[i])}));
@@ -502,7 +663,7 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
 fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
     readable_attachment(ctx, id)?;
     let parent = if WORLD.contains(&key) {
-        Some(parent_frame(ctx, id, false)?.json())
+        Some(property_parent(ctx, id, key)?.json())
     } else {
         None
     };
@@ -517,7 +678,7 @@ fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
             )
         })
         .ok_or_else(|| err("attachment unavailable"))?;
-    let raw = world::get_property(ctx, id, "CFrame").ok();
+    let raw = components(ctx, id).ok();
     let input = json!({"frame":raw,"parent_frame":parent,"parent":node_parent,"class":node_class,"revision":node_revision,
         "sequence":ctx.borrow().sequence,"transform":if node_class=="Bone"{world::get_property(ctx,id,"Transform").ok()}else{None}});
     Ok(format!(
@@ -526,7 +687,12 @@ fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
     ))
 }
 fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlua::Result<()> {
-    require_attachment(ctx, id)?;
+    let generator = generator(ctx, id);
+    if generator && GENERATOR_FRAMES.contains(&key) {
+        live(ctx, id)?;
+    } else {
+        require_attachment(ctx, id)?;
+    }
     if key == "WorldRotation" || TRANSFORMED.contains(&key) {
         return Err(err("attachment property is read-only"));
     }
@@ -534,7 +700,7 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
         Frame::decode(input)?;
         Map::from_iter([("Transform".into(), input.clone())])
     } else {
-        let raw = world::get_property(ctx, id, "CFrame").unwrap_or_else(|_| {
+        let raw = components(ctx, id).unwrap_or_else(|_| {
             ctx.borrow()
                 .nodes
                 .with_node(id, |n| world::node_property(n, "CFrame"))
@@ -542,7 +708,7 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
                 .unwrap_or_else(|| json!({"$cframe":{}}))
         });
         let next = if let Some(key) = key.strip_prefix("World") {
-            let parent = parent_frame(ctx, id, false)?;
+            let parent = property_parent(ctx, id, key)?;
             let inv = parent.inv();
             match key {
                 "CFrame" => inv.mul(Frame::decode(input)?)?.json(),
@@ -557,17 +723,34 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
                     &json!({"$vector3":rotated(inv,vector_json(input)?)}),
                 )?,
                 "Orientation" => {
-                    let p = vector_json(&value(ctx, id, "WorldPosition")?)?;
-                    let mut target = angles(vector_json(input)?, true)?;
-                    target.p = p;
-                    inv.mul(target)?.json()
+                    // Only change the basis. Round-tripping a small offset
+                    // through world coordinates loses precision far from zero.
+                    let basis = Frame { p: [0.; 3], ..inv };
+                    let mut local = basis.mul(angles(vector_json(input)?, true)?)?;
+                    local.p = position(&raw)?;
+                    local.json()
                 }
                 _ => return Err(err("unsupported attachment world setter")),
             }
         } else {
             prepare_local(&raw, key, input)?
         };
-        local_fields(&next)?
+        if generator {
+            Map::from_iter([("CFrame".into(), next)])
+        } else {
+            // A translation can be authored even if the received compact
+            // rotation is undecodable. Preserve that uncertainty as a
+            // position-only frame, not an invalid selector or an identity.
+            let next = if matches!(key, "Position" | "WorldPosition")
+                && next["$cframe"].get("rotation_id").is_some()
+                && Frame::decode(&next).is_err()
+            {
+                json!({"$cframe":{"position":position(&next)?}})
+            } else {
+                next
+            };
+            local_fields(&next)?
+        }
     };
     let command = if world::uses_actor_namespace(ctx) {
         Some(
@@ -588,7 +771,7 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
     world::pose_events(lua, ctx, changes)
 }
 fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: Value) -> mlua::Result<bool> {
-    if !attachment(ctx, id) || key == "Transform" && !world::is_a(ctx, id, "Bone") {
+    if !transform_property(ctx, id, key) {
         return Ok(false);
     }
     if matches!(key, "CFrame" | "WorldCFrame" | "Transform") {
@@ -628,39 +811,187 @@ pub(crate) fn replay_attachment_pose(
     set_json(lua, root, id, key, input)?;
     Ok(true)
 }
+// Built only for VMs that ask for GetConstraints. Keep shared IDs in
+// receipt order, not Lua handles, so removed instances can be collected.
+#[derive(Default)]
+struct ConstraintIndex {
+    cursor: Option<world::SyncCursor>,
+    headers: Option<world::HeaderMark>,
+    order_epoch: u64,
+    scanned: usize,
+    slots: std::collections::HashMap<SharedId, usize>,
+    candidates: Vec<(SharedId, [Option<SharedId>; 2])>,
+    by_socket: std::collections::HashMap<SharedId, Vec<usize>>,
+    // Only the known partner of an unavailable endpoint can safely query it.
+    partial: std::collections::HashMap<usize, Option<SharedId>>,
+    #[cfg(test)]
+    inspected: usize,
+    #[cfg(test)]
+    refreshed: usize,
+}
+
+type SharedId = std::sync::Arc<str>;
+
+impl ConstraintIndex {
+    fn append_candidates(&mut self, w: &world::World, start: usize) {
+        for candidate in w.header_order_shared_from(start) {
+            #[cfg(test)]
+            { self.inspected += 1; }
+            if w.nodes.class_name(candidate).is_some_and(|c| world::class_is_a_pub(c, "Constraint")) {
+                self.slots.insert(candidate.clone(), self.candidates.len());
+                self.candidates.push((candidate.clone(), [None, None]));
+            }
+        }
+    }
+
+    fn refresh(&mut self, w: &world::World, slot: usize) {
+        #[cfg(test)]
+        { self.refreshed += 1; }
+        let (candidate, old) = &mut self.candidates[slot];
+        let mut endpoints = [None, None];
+        let mut missing = false;
+        if w.nodes.is_live(candidate) {
+            for (i, key) in ["Attachment0", "Attachment1"].into_iter().enumerate() {
+                match world::get_property_from_world(w, candidate, key) {
+                    Ok(v) => if let Some(target) = v.get("$ref").and_then(Json::as_str) {
+                        endpoints[i] = Some(old[i].as_ref().filter(|s| s.as_ref() == target)
+                            .cloned().unwrap_or_else(|| SharedId::from(target)));
+                    },
+                    Err(_) => missing = true,
+                }
+            }
+        }
+        if missing {
+            self.partial.insert(slot, endpoints.iter().flatten().next().cloned());
+        } else {
+            self.partial.remove(&slot);
+        }
+        if endpoints[0] == endpoints[1] {
+            endpoints[1] = None;
+        }
+        if *old == endpoints {
+            return;
+        }
+        for target in old.iter().flatten() {
+            if let Some(ids) = self.by_socket.get_mut(target) {
+                if let Ok(i) = ids.binary_search(&slot) {
+                    ids.remove(i);
+                }
+                if ids.is_empty() {
+                    self.by_socket.remove(target);
+                }
+            }
+        }
+        for target in endpoints.iter().flatten() {
+            let ids = self.by_socket.entry(target.clone()).or_default();
+            if let Err(i) = ids.binary_search(&slot) {
+                ids.insert(i, slot);
+            }
+        }
+        *old = endpoints;
+    }
+
+    fn lookup(&mut self, w: &world::World, id: &str) -> mlua::Result<Vec<SharedId>> {
+        let is_constraint = |node: &str| w.nodes.class_name(node)
+            .is_some_and(|class| world::class_is_a_pub(class, "Constraint"));
+        let mut changed = Vec::new();
+        let valid = self.order_epoch == w.order_epoch && self.scanned <= w.order_len()
+            && self.cursor.is_some_and(|cursor| w.nodes.general_changes_since(cursor, |node| {
+                if let Some(&slot) = self.slots.get(node) {
+                    changed.push(slot);
+                }
+            }));
+        // Only an order change, a lost log or a change in class membership
+        // invalidates existing slot numbers. Resolve newly appended IDs first.
+        let start = self.candidates.len();
+        if valid {
+            self.append_candidates(w, self.scanned);
+        }
+        let rebuild = !valid || self.headers.and_then(|mark| {
+            w.nodes.header_changes_since(mark, |node| is_constraint(node) != self.slots.contains_key(node))
+        }) != Some(false);
+        if rebuild {
+            self.candidates = Vec::new();
+            self.slots = Default::default();
+            self.by_socket = Default::default();
+            self.partial = Default::default();
+            self.append_candidates(w, 0);
+        } else {
+            changed.sort_unstable();
+            changed.dedup();
+            for slot in changed {
+                self.refresh(w, slot);
+            }
+        }
+        for slot in (if rebuild { 0 } else { start })..self.candidates.len() {
+            self.refresh(w, slot);
+        }
+        self.cursor = Some(w.nodes.sync_cursor());
+        self.headers = Some(w.nodes.header_mark());
+        self.order_epoch = w.order_epoch;
+        self.scanned = w.order_len();
+        if self.partial.values().any(|known| known.as_deref() != Some(id)) {
+            return Err(err("constraint attachment references are unavailable in snapshot"));
+        }
+        Ok(self.by_socket.get(id).into_iter().flatten()
+            .map(|&slot| self.candidates[slot].0.clone()).collect())
+    }
+}
+
 fn constraints(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     require_attachment(ctx, id)?;
     if !args.is_empty() {
         return Err(err("GetConstraints expects no arguments"));
     }
-    let result = lua.create_table()?;
-    let mut count = 0;
-    for candidate in world::ordered_ids(ctx) {
-        if !world::is_a(ctx, &candidate, "Constraint") || !ctx.borrow().nodes.is_live(&candidate) {
-            continue;
-        }
-        let refs = [
-            world::get_property(ctx, &candidate, "Attachment0"),
-            world::get_property(ctx, &candidate, "Attachment1"),
-        ];
-        if refs.iter().any(|r| {
-            r.as_ref()
-                .ok()
-                .and_then(|v| v.get("$ref"))
-                .and_then(Json::as_str)
-                == Some(id)
-        }) {
-            count += 1;
-            result.raw_set(count, world::instance(lua, ctx, &candidate)?)?;
-        } else if refs.iter().any(Result::is_err) {
-            return Err(err(
-                "constraint attachment references are unavailable in snapshot",
-            ));
-        }
+    if lua.app_data_ref::<ConstraintIndex>().is_none() {
+        lua.set_app_data(ConstraintIndex::default());
+    }
+    let ids = lua.app_data_mut::<ConstraintIndex>().unwrap().lookup(&ctx.borrow(), id)?;
+    let result = lua.create_table_with_capacity(ids.len(), 0)?;
+    for (index, candidate) in ids.iter().enumerate() {
+        result.raw_set(index + 1, world::instance(lua, ctx, candidate)?)?;
     }
     Ok(MultiValue::from_vec(vec![Value::Table(result)]))
 }
+
+#[test]
+fn constraint_index_reuses_order_and_preserves_partial_refs() {
+    let mut nodes = vec![
+        json!({"id":"a","name":"A","class_name":"Attachment","properties":{}}),
+        json!({"id":"j","name":"J","class_name":"RopeConstraint","properties":{"Attachment0":{"$ref":"a"}}}),
+        json!({"id":"f","name":"Force","class_name":"VectorForce","properties":{"Attachment0":{"$ref":"a"},"Attachment1":null}}),
+    ];
+    for i in 0..1000 {
+        nodes.push(json!({"id":format!("f{i}"),"name":"F","class_name":"Folder","properties":{}}));
+    }
+    let snapshot = json!({"version":1,"sequence":1,"services":{},"nodes":nodes});
+    let mut w = world::World::from_snapshot(&snapshot, None).unwrap();
+    let mut index = ConstraintIndex::default();
+    for i in 0..100 {
+        let fields = &mut w.nodes.data_mut("f").unwrap().local_overrides;
+        fields.insert("Force".into(), json!({"$vector3":[i,0,0]}));
+        let target = if i % 10 < 5 { "a" } else { "other" };
+        fields.insert("Attachment0".into(), json!({"$ref":target}));
+        let ids = index.lookup(&w, "a").unwrap();
+        assert_eq!(ids[0].as_ref(), "j");
+        assert_eq!(ids.len(), if target == "a" { 2 } else { 1 });
+        assert!(index.lookup(&w, "other").is_err());
+    }
+    assert_eq!(index.inspected, w.order_len());
+    assert_eq!(index.refreshed, 101);
+    w.nodes.data_mut("j").unwrap().local_overrides
+        .insert("Attachment1".into(), json!({"$ref":"other"}));
+    let ids = index.lookup(&w, "other").unwrap();
+    assert_eq!(ids.iter().map(|id| id.as_ref()).collect::<Vec<_>>(), ["j", "f"]);
+    assert_eq!(index.refreshed, 102);
+    assert_eq!(index.inspected, w.order_len());
+}
 pub(super) fn install(ctx: &WorldRef) {
+    for key in GENERATOR_FRAMES {
+        world::register_class_keyed_getter(ctx, "NavigationGenerator", key, |lua, ctx, id, key| {
+            Ok(Some(world::value_from_json(lua, ctx, &value(ctx, id, key)?)?))
+        });
+    }
     for key in LOCAL.into_iter().chain(WORLD).chain(TRANSFORMED) {
         world::register_class_keyed_getter(ctx, "Attachment", key, |lua, ctx, id, key| {
             if !attachment(ctx, id) || TRANSFORMED.contains(&key) && !world::is_a(ctx, id, "Bone") {

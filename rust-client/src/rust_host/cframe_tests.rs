@@ -318,6 +318,33 @@ fn cframe_euler_orders_axis_angle_orthonormalize_fuzzy_and_camelcase_aliases() {
 }
 
 #[test]
+fn optional_rotation_ids_use_property_table_even_for_invalid_selectors() {
+    let lua = mlua::Lua::new();
+    super::super::numeric::install(&lua).unwrap();
+    install(&lua).unwrap();
+    for id in 0..=37 {
+        let expected = axis_aligned_rotation(id);
+        for field in ["rotation", "rotation_id"] {
+            let mut raw = json!({"$cframe":{"position":[1,2,3]}});
+            raw["$cframe"][field] = json!(id);
+            let Value::UserData(ud) = decode(&lua, &raw).unwrap() else { panic!() };
+            let frame = userdata_value(&ud).unwrap();
+            assert_eq!(frame.rotation_known, expected.is_some(), "{raw}");
+            if let Some(rotation) = expected {
+                assert_eq!(frame.rotation, rotation, "{raw}");
+            }
+            assert_eq!(encode(&ud).unwrap().unwrap(), raw);
+            lua.globals().set("cf", ud).unwrap();
+            let known = lua.load(r#"
+                assert(cf.Position == Vector3.new(1,2,3))
+                return pcall(function() return cf:Inverse() end)
+            "#).eval::<bool>().unwrap();
+            assert_eq!(known, expected.is_some(), "{raw}");
+        }
+    }
+}
+
+#[test]
 fn partial_cframe_rejects_all_rotation_queries_including_euler_helpers() {
     let lua = mlua::Lua::new();
     super::super::enums::install(&lua).unwrap();

@@ -10,19 +10,56 @@ impl std::fmt::Debug for Rail {
 }
 
 impl Rail {
+    pub(super) const DEFAULT_RESPONSE: f64 = 45.;
+    pub(super) const REST_DISTANCE: f64 = 1e-9;
+
+    pub(super) fn servo_error(target: f64, station: f64) -> f64 {
+        let error = target - station;
+        if error.abs() <= Self::REST_DISTANCE { 0. } else { error }
+    }
+
+    pub(super) fn local(ctx: &world::WorldRef, id: &str, cylinder: bool) -> Self {
+        Self::from_fields(
+            read_enum_val(ctx, id, "ActuatorType").unwrap_or(0),
+            cylinder.then(|| Box::new(cylinder::Spin::read(ctx, id))),
+            read_bool(ctx, id, "LimitsEnabled").unwrap_or(false),
+            |key| read_number_allow_inf(ctx, id, key),
+        )
+    }
+
     pub(crate) fn received(mode:i64,angular:Option<i64>,field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
-        let n = |key,d|field(key).and_then(|v|v.as_f64()).unwrap_or(d);
-        let cap = |key,d|field(key).map_or(d,|v|if v["$number"]=="inf" {f64::INFINITY}
-            else {v.as_f64().unwrap_or(d).max(0.)});
+        Self::from_fields(
+            mode,
+            angular.map(|m| Box::new(cylinder::Spin::received(false, m, &field))),
+            field("LimitsEnabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            |key| parse_number_json(&field(key)?),
+        )
+    }
+
+    // Sparse snapshots omit constructor defaults. Both solvers must produce
+    // the same command, including when a finite cap is explicitly zero.
+    fn from_fields(
+        actuator_type: i64,
+        spin: Option<Box<cylinder::Spin>>,
+        limits_enabled: bool,
+        number: impl Fn(&str) -> Option<f64>,
+    ) -> Self {
+        let n = |key, default| number(key).filter(|v| v.is_finite()).unwrap_or(default);
+        let cap = |key, default| number(key).unwrap_or(default).max(0.);
         Self(ConstraintKind::Prismatic {
-            spin:angular.map(|m|Box::new(cylinder::Spin::received(false,m,&field))),
-            actuator_type:mode,velocity:n("Velocity",0.),speed:cap("Speed",0.),
-            motor_max_force:cap("MotorMaxForce",0.),motor_max_accel:cap("MotorMaxAcceleration",f64::INFINITY),
-            servo_max_force:cap("ServoMaxForce",0.),target_position:n("TargetPosition",0.),
-            responsiveness:n("LinearResponsiveness",18.).max(0.),
-            limits_enabled:field("LimitsEnabled").and_then(|v|v.as_bool())==Some(true),
-            lower_limit:n("LowerLimit",0.),upper_limit:n("UpperLimit",5.),
-            restitution:n("Restitution",0.).clamp(0.,1.),
+            spin,
+            actuator_type,
+            velocity: n("Velocity", 0.),
+            speed: cap("Speed", 0.),
+            motor_max_force: cap("MotorMaxForce", 0.),
+            motor_max_accel: cap("MotorMaxAcceleration", f64::INFINITY),
+            servo_max_force: cap("ServoMaxForce", 0.),
+            target_position: n("TargetPosition", 0.),
+            responsiveness: n("LinearResponsiveness", Self::DEFAULT_RESPONSE).max(0.),
+            limits_enabled,
+            lower_limit: n("LowerLimit", 0.),
+            upper_limit: n("UpperLimit", 5.),
+            restitution: n("Restitution", 0.).clamp(0., 1.),
         })
     }
 }
@@ -70,6 +107,221 @@ impl Stop {
     }
 }
 
+pub(super) fn relative_gravity(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], axis_y: f64, gravity: f64,
+) -> f64 {
+    // Match free velocity integration: flying bodies have inertia but no weight.
+    let falls = |ep: &ConstraintEndpoint| ep.body().is_some_and(|i| !bodies[i].humanoid_flying);
+    match (falls(&mc.ep0), falls(&mc.ep1)) {
+        (false, true) => -gravity * axis_y,
+        (true, false) => gravity * axis_y,
+        _ => 0.,
+    }
+}
+
+// Schedule each change of direction before collision sweeps. A stop at
+// the beginning of a step is handled by release_stop instead.
+pub(super) fn crossings(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], dt: f64, gravity: f64,
+    times: &mut Vec<f64>, cap: usize, colliders: Colliders<'_>, sensors: Option<&Passives<'_>>,
+) {
+    let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
+        else { return };
+    let observe = sensors.is_some();
+    if !mc.recipients().any(|i| bodies[i].can_collide || (observe && bodies[i].can_touch)) { return; }
+    let (p, r, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+    let axis = normalize3(col0(&r));
+    let initial = dot3(sub3(u, v), axis);
+    let station = dot3(sub3(q, p), axis);
+    let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    if station < lo || station > hi || hi == lo { return; }
+    // The motor acts after gravity. Only equal accelerations cancel.
+    let acceleration = relative_gravity(mc, bodies, axis[1], gravity);
+    let driven_rate = |h| {
+        let incoming = initial + acceleration * h;
+        drive_limits(&mc.kind, station, h).map_or(incoming, |drive| {
+            incoming + drive.applied_change(incoming, ma + mb, acceleration * h)
+        })
+    };
+    // Before reaching the requested speed a saturated drive adds a
+    // constant acceleration of either sign. Check each possible peak
+    // of s(t) = initial*t + a*t² against the actual drive, since braking
+    // or gravity can erase an earlier crossing by the end of the frame.
+    let mut horizon = dt;
+    if initial != 0. {
+        let distance = if initial > 0. { hi - station } else { station - lo };
+        let limit = drive_limits(&mc.kind, station, dt).map_or(0., |d| {
+            d.max_change.min(d.max_impulse * (ma + mb)) / dt
+        });
+        for a in [acceleration - limit, acceleration + limit] {
+            if initial * a < 0. {
+                let peak = -0.5 * initial / a;
+                if peak > 0. && peak < horizon && driven_rate(peak) * initial.signum() * peak >= distance {
+                    horizon = peak;
+                }
+            }
+            if limit == 0. { break; }
+        }
+    }
+    let rate = driven_rate(horizon);
+    if rate == 0. { return; }
+    let travel = (if rate > 0. { hi } else { lo }) - station;
+    let mut time = travel / rate;
+    if time >= dt { return; }
+    // Include both the unconstrained sweep and possible rebound travel.
+    // A free pair can also collide with its other end, so only cull
+    // isolated rails with one stationary support.
+    let ends = [mc.ep0.body(), mc.ep1.body()];
+    if let [Some(i), None] | [None, Some(i)] = ends {
+        let body = &bodies[i];
+        let extent = len3(body.collision_half()) + len3(sub3(body.center(), body.pos));
+        let motor = rate - (initial + acceleration * horizon);
+        let change = if ends[0].is_some() { -motor } else { motor };
+        let mut driven = add3(body.lin_vel, scale3(axis, change));
+        // Use the same gravity state as the rail crossing time. Otherwise
+        // a flying body's upward sweep and return path can both vanish.
+        if !body.humanoid_flying {
+            driven[1] -= gravity * horizon;
+        }
+        let area = Aabb3::from_center_extents(body.center(), [extent; 3])
+            .swept(scale3(driven, dt))
+            .swept(scale3(axis, -dot3(driven, axis) * dt * (1. + restitution)));
+        if !rod::sweep_candidate(body, bodies, ends, colliders, sensors, dt, gravity, area,
+            |bounds| area.overlaps(bounds, TOUCH_MARGIN)) { return; }
+    }
+    // A shorter step also shortens the acceleration and impulse budgets.
+    // Find the time at which the actual drive first covers the distance.
+    if time > 0. && driven_rate(time) != rate {
+        let (mut left, mut right) = (0., horizon);
+        for _ in 0..32 {
+            let mid = (left + right) * 0.5;
+            if driven_rate(mid) * mid * rate.signum() >= travel.abs() {
+                right = mid;
+            } else {
+                left = mid;
+            }
+        }
+        time = right;
+    }
+    let mut speed = if time > 0. { driven_rate(time).abs() } else { rate.abs() };
+    while time < dt && times.len() < cap {
+        if time > 0. { times.push(time); }
+        if speed <= BOUNCE_VELOCITY_THRESHOLD || restitution == 0. { break; }
+        speed *= restitution;
+        let next = time + (hi - lo) / speed;
+        if next <= time { break; }
+        time = next;
+    }
+}
+
+pub(super) fn release_stop(
+    mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], gravity_step: f64,
+) {
+    let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
+        else { return };
+    let (p, r, v, w, ma, _) = eval_endpoint(&mc.ep0, bodies);
+    let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+    let axis = normalize3(col0(&r));
+    if ma + mb <= 0. || non_zero_vec3(cross3(axis, w)) { return; }
+    let station = dot3(sub3(q, p), axis);
+    let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    let rate = dot3(sub3(u, v), axis);
+    // A rotated axis or subtraction of world positions can put a
+    // projected stop a few ulps inside the rail on the next substep.
+    let epsilon = (16. * f64::EPSILON * (1. + len3(p) + len3(q)))
+        .min(if hi > lo { (hi - lo) * 0.25 } else { f64::INFINITY });
+    let at = if (station - lo).abs() <= epsilon { lo }
+        else if (station - hi).abs() <= epsilon { hi }
+        else { return };
+    let stop = Stop::at(at, lo, hi);
+    if stop.permits(rate) { return; }
+    // Gravity pushing into an already engaged stop is a support load,
+    // not impact speed. Still cancel the full kick in the reaction.
+    let kick = relative_gravity(mc, bodies, axis[1], gravity_step);
+    let incident = if stop.permits(kick) { rate } else { rate - kick };
+    let target = stop.target(incident, restitution).unwrap_or(0.);
+    let impulse = scale3(axis, (target - rate) / (ma + mb));
+    for (ep, weight) in [(&mc.ep0, -ma), (&mc.ep1, mb)] {
+        if let Some(i) = ep.body() {
+            bodies[i].lin_vel = add3(bodies[i].lin_vel, scale3(impulse, weight));
+        }
+    }
+}
+
+// Axial travel is independent on a fixed prismatic rail and on centered
+// sliders whose spin leaves the rail direction unchanged.
+pub(super) fn impact(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
+) -> Option<rod::Impact> {
+    let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution: e, ref spin, .. } = mc.kind
+        else { return None };
+    let (p, r, v, w, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (q, second, u, z, ..) = eval_endpoint(&mc.ep1, bodies);
+    // An initial alignment correction can move an offset attachment
+    // independently of the predicted linear travel.
+    if spin.is_none() && rotation_error(&r, &second).is_some() { return None; }
+    let axis = normalize3(col0(&r));
+    // Allow for roundoff when the world axis came through a Luau Vector3.
+    let transverse = |omega| len3(cross3(axis, omega)) > 1e-6 * len3(omega).max(1.);
+    if transverse(w) { return None; }
+    if transverse(z) {
+        let spin = spin.as_ref()?;
+        let twist = col0(&mul_mat(&r, &spin.incline));
+        if mc.ep0.body().is_some() || len3(sub3(twist, col0(&second))) > 1e-6
+            || len3(cross3(twist, z)) > 1e-6 * len3(z).max(1.) { return None; }
+    }
+    let delta = sub3(q, p);
+    let speed = sub3(u, v);
+    let station = dot3(delta, axis);
+    let rate = dot3(speed, axis);
+    let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    let (target, outgoing) = rebound(station, rate, h, (lo, hi, e), BOUNCE_VELOCITY_THRESHOLD)?;
+    let end = add3(delta, scale3(speed, h));
+    Some(rod::Impact {
+        end, speed,
+        change: scale3(axis, outgoing - rate),
+        shift: scale3(axis, target - dot3(end, axis)),
+    })
+}
+
+pub(super) fn rebound(
+    station: f64, rate: f64, h: f64, (lo, hi, e): (f64, f64, f64), threshold: f64,
+) -> Option<(f64, f64)> {
+    if rate.abs() <= threshold || station < lo || station > hi || lo >= hi { return None; }
+    let stop = if rate > 0. { hi } else { lo };
+    let time = h - (stop - station) / rate;
+    if time <= 0. { return None; }
+
+    // Full traversals take width/(speed*e^k) seconds. Invert the sum
+    // to skip them together, even for a very narrow elastic rail.
+    let width = hi - lo;
+    let travel = time * rate.abs();
+    let (count, residual, factor) = if travel * e < width {
+        (0., travel * e, 1.)
+    } else if e == 1. {
+        ((travel / width).floor(), travel % width, 1.)
+    } else {
+        let log = -e.ln();
+        let possible = ((travel / width * (1. - e)).ln_1p() / log).floor();
+        // Don't count crossings after the first non-bouncing impact:
+        // each extra crossing would switch which end holds the part.
+        let cutoff = if threshold == 0. { f64::INFINITY }
+            else { ((rate.abs() / threshold).ln() / log).ceil() };
+        let n = possible.min(cutoff);
+        let spent = width * (n * log).exp_m1() / (1. - e);
+        let factor = if n == cutoff { 0. } else { (-n * log).exp() };
+        (n, (travel - spent).max(0.) * factor * e, factor)
+    };
+    let odd = count % 2. == 1.;
+    let direction = if odd { rate.signum() } else { -rate.signum() };
+    let last = if direction > 0. { lo } else { hi };
+    let stopped = rate.abs() * factor <= threshold;
+    let target = if stopped { last } else { last + direction * residual };
+    let outgoing = if stopped { 0. } else { direction * rate.abs() * factor * e };
+    Some((target, outgoing))
+}
+
 pub(super) fn align(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
     let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
     let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);
@@ -114,10 +366,21 @@ pub(super) struct Drive {
 }
 
 impl Drive {
+    pub(super) fn applied_change(&self, speed: f64, inverse_mass: f64, kick: f64) -> f64 {
+        let cap = self.max_impulse * inverse_mass;
+        self.change_under_load(speed, kick).clamp(-cap, cap)
+    }
+
     pub(super) fn change(&self, speed: f64) -> f64 {
+        self.change_under_load(speed, 0.)
+    }
+
+    pub(super) fn change_under_load(&self, speed: f64, kick: f64) -> f64 {
         // Resolve an existing impact before any motor command, even a
         // zero-speed brake. Separating motion can still be braked to rest.
-        if !self.stop.permits(speed) {
+        // Gravity alone is not an impact. Keep it in the requested
+        // change so lifting still costs the full supporting impulse.
+        if !self.stop.permits(speed) && !self.stop.permits(speed - kick) {
             return 0.;
         }
         let target = if self.stop.permits(self.target) { self.target } else { 0. };
@@ -151,7 +414,7 @@ pub(super) fn drive_limits(kind: &ConstraintKind, station: f64, h: f64) -> Optio
     let (target, max_change, max_impulse) = match actuator_type {
         1 if motor_max_force > 0. => (velocity, motor_max_accel * h, motor_max_force * h),
         2 if servo_max_force > 0. => {
-            let request = (target_position - station) * responsiveness.min(1. / h);
+            let request = Rail::servo_error(target_position, station) * responsiveness.min(1. / h);
             (
                 request.clamp(-speed, speed),
                 f64::INFINITY,
@@ -218,6 +481,7 @@ pub(super) fn drive_pair(
     point: [f64; 3],
     pivot: Option<(Pivot, (f64, f64))>,
     drive: Drive,
+    kick: f64,
 ) {
     let total = a.mass + b.mass;
     let mu = a.mass * b.mass / total;
@@ -228,7 +492,7 @@ pub(super) fn drive_pair(
     let relative = sub3(b.ang_vel, a.ang_vel);
     let drift = add3(cross3(a.ang_vel, r), cross3(relative, arm));
     let speed = dot3(axis, sub3(sub3(b.lin_vel, a.lin_vel), drift));
-    let change = drive.change(speed);
+    let change = drive.change_under_load(speed, kick);
     if change == 0. && pivot.as_ref().is_none_or(|(_, (dw, _))| *dw == 0.) {
         return;
     }

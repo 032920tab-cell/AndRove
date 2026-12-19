@@ -8,7 +8,7 @@ pub(super) mod wireframe;
 pub(in crate::rust_host) use viewport::{copy_frame, retain_frame, snapshot};
 mod transfer;
 pub(super) use transfer::transfer;
-pub(super) use layers::compose;
+pub(super) use layers::{compose, get_layers, Composition};
 
 pub(super) struct Image(pub(super) Object);
 impl Handle for Image {
@@ -49,6 +49,10 @@ pub(super) fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Re
         }),
     )
 }
+pub(in crate::rust_host) fn preload_image(lua: &Lua, ctx: &WorldRef, uri: &str) -> bool {
+    matches!(host_pixels(lua, ctx, uri), Ok(Some(_)))
+}
+
 fn host_pixels(lua: &Lua, ctx: &WorldRef, uri: &str) -> Result<Option<Object>> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let Value::Table(row) = crate::rust_host::engine_methods::image_content(lua, ctx, uri)? else {
@@ -668,6 +672,15 @@ impl Pixels {
 }
 
 impl Pixels {
+    pub(super) fn from_video(w: usize, h: usize, hex: &str) -> Option<Self> {
+        let size = w.checked_mul(h)?.checked_mul(4)?;
+        if size == 0 || size > 16 * 1024 * 1024 || hex.len() != size * 2 {
+            return None;
+        }
+        let data = crate::rust_host::values::decode_hex(hex, size).ok()?;
+        Some(Self { w, h, data })
+    }
+
     /// No external encoder or asset fetch. The preview transport is capped,
     /// so downsample only the preview when a noisy image won't fit the frame.
     pub(super) fn preview(&self, max: usize) -> Option<String> {

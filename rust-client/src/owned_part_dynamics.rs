@@ -14,6 +14,7 @@ pub(crate) struct Belt {
 
 #[derive(Debug, Default)]
 pub(crate) struct Loads {
+    pub rockets: Vec<crate::rust_host::frame_phases::local_physics::OwnedRocket>,
     pub water: Option<std::sync::Arc<crate::save_game::terrain::Liquid>>,
     pub mesh_volume: Option<f64>,
     pub air: Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)>,
@@ -41,6 +42,8 @@ pub(crate) struct Loads {
     pub world_moments: Vec<WorldMoment>,
     pub inverse_moments: [f64; 3],
     pub wedge: Option<Box<([f64;3],[[f64;3];3])>>,
+    /// Forward unit-mass inertia for free rotation and swept contacts.
+    pub mesh_tensor: Option<Box<[[f64;3];3]>>,
     pub extra_linear: Vec<Servo>,
     pub extra_angular: Vec<AngularDrive>,
     pub angular: Option<AngularDrive>,
@@ -79,9 +82,10 @@ impl Loads {
         p:&mut PartFrame,size:[f64;3],gravity:f64,h:f64,shared_vertical:bool) -> bool {
         use crate::rust_host::geometry::{part_mass_properties,terrain_voxels::water};
         let shape=self.primitive.unwrap_or(1);
+        let omega=(p.angular!=[0.;3]).then_some(p.angular);
         let wet=self.moving_mesh.as_ref()
-            .and_then(|mesh|water::received_mesh(grid,mesh,p.position,&p.rotation,size))
-            .unwrap_or_else(||water::received(grid,shape as u8,p.position,&p.rotation,size));
+            .and_then(|mesh|water::received_mesh(grid,mesh,p.position,&p.rotation,size,omega))
+            .unwrap_or_else(||water::received_with_budget(grid,shape as u8,p.position,&p.rotation,size,16384,omega));
         if wet.fraction<=0. || self.mass<=0. {return false;}
         let volume=self.mesh_volume.unwrap_or_else(||part_mass_properties::primitive_volume(size,shape));
         let displaced=volume*wet.fraction;
@@ -93,16 +97,30 @@ impl Loads {
         // existing velocity until the solver shares the impulse.
         let advance=gravity*h*(ratio-1.);
         if !shared_vertical {velocity[1]+=advance;}
-        let drag=h*ratio*(10.+0.3*dot(velocity,velocity).sqrt().min(60.));
         let stiffness=gravity*h*h*volume*wet.gradient/self.mass;
-        p.linear=velocity.map(|v|v/(1.+drag));
-        p.linear[1]=velocity[1]/(1.+drag+stiffness)+gravity*h;
-        if shared_vertical {p.linear[1]+=advance;}
         let rotate=|v:[f64;3]| -> [f64;3] {
             std::array::from_fn(|i|(0..3).map(|j|p.rotation[3*i+j]*v[j]).sum())
         };
         let offset=rotate(self.center_offset());
-        let arm:[f64;3]=std::array::from_fn(|i|wet.center[i]-p.position[i]-offset[i]);
+        let full_mesh=self.mesh_volume.is_some() && wet.fraction>=1.-1e-12;
+        let arm=if full_mesh {[0.;3]} else {
+            std::array::from_fn(|i|wet.center[i]-p.position[i]-offset[i])
+        };
+        use crate::rust_host::frame_phases::local_physics::{damp_wet_spin,wet_point_drag};
+        let spin=|v|rotate(self.resolve_moments(&[WorldMoment::Torque(v)],[0.;3],
+            &p.rotation,0.,h,&mut [0.;3]));
+        if let Some(w)=omega {
+            let load=if let (true,Some(tensor))=(full_mesh,self.mesh_tensor.as_deref()) {
+                let local=std::array::from_fn(|i|(0..3).map(|j|p.rotation[3*j+i]*w[j]).sum());
+                Some(rotate(tensor.map(|row|dot(row,local))))
+            } else {wet.spin_load};
+            if let Some(load)=load {
+                p.angular=damp_wet_spin(w,load.map(|v|v*displaced),displaced,h,spin);
+            }
+        }
+        (p.linear,p.angular)=wet_point_drag(velocity,p.angular,arm,self.mass,ratio,h,stiffness,spin);
+        p.linear[1]+=gravity*h;
+        if shared_vertical {p.linear[1]+=advance;}
         let lift=gravity*displaced;
         let torque=WorldMoment::Torque([-arm[2]*lift,0.,arm[0]*lift]);
         let turn=rotate(self.resolve_moments(&[torque],[0.;3],&p.rotation,0.,h,&mut [0.;3]));
@@ -137,6 +155,13 @@ impl Loads {
 
     pub(crate) fn center_offset(&self) -> [f64;3] {
         self.wedge.as_ref().map_or([0.;3],|w|w.0)
+    }
+
+    pub(crate) fn sweep_offset(&self, size:[f64;3]) -> [f64;3] {
+        match self.primitive {
+            Some(shape @ (3|4)) => crate::rust_host::frame_phases::local_physics::primitive_center(size,shape),
+            _ => self.center_offset(),
+        }
     }
 
     pub(crate) fn moments_at(&self, rotation: &[f64;9], time:f64, h:f64, external:&mut [f64;3]) -> [f64;3] {
@@ -492,9 +517,26 @@ pub(crate) fn motion_bounds(
         WorldMoment::Rotating {vector,arm:Some(_),..} => Some(dot(vector,vector).sqrt()/loads.mass),
         _ => None,
     }).sum();
-    if rotating>0. || loads.local_linear != [0.; 3] || !loads.velocity_drives.is_empty() || !loads.positions.is_empty() {
-        let alignment: f64 = loads.positions.iter().map(|d| d.reach(p,dt)).sum();
+    if rotating>0. || loads.local_linear != [0.; 3] || !loads.velocity_drives.is_empty() || !loads.positions.is_empty() || !loads.rockets.is_empty() {
+        // Point solves apply each substep's impulse before flight. The
+        // displacement coefficient is (dt² + sum(h²))/2, with h <= 1/240.
+        let impulse_time = if loads.positions.is_empty() && loads.rockets.is_empty() { 0. } else { dt.min(1./240.) };
+        let travel = 0.5*dt*(dt+impulse_time);
+        let alignment: f64 = loads.positions.iter().map(|d| {
+            use crate::rust_host::frame_phases::local_physics::DistanceDrive;
+            // LineForce can push past either attachment. Its finite force
+            // bounds travel independently of the target's distance or spin.
+            if let Some(DistanceDrive::Line {magnitude,inverse_cap}) = d.distance {
+                let limit = inverse_cap.unwrap_or(magnitude.abs());
+                if limit.is_finite() && loads.mass > 0. {
+                    return limit/loads.mass*travel;
+                }
+            }
+            d.reach(p,dt)
+        }).sum();
         // Rotation can redirect the entire thrust along any world axis.
+        let rocket_reach: f64 = loads.rockets.iter().map(|r|
+            (r.thrust / loads.mass * travel).min((r.speed + dot(v,v).sqrt()) * dt)).sum();
         let thrust = dot(loads.local_linear, loads.local_linear).sqrt()+rotating;
         let velocity_reach = if loads.velocity_drives.is_empty() { 0. } else {
             let targets: f64 = loads.velocity_drives.iter().map(|d| d.speed_bound()).sum();
@@ -516,7 +558,7 @@ pub(crate) fn motion_bounds(
                 }
             }
             let external = loads.acceleration[i] - if i == 1 { gravity } else { 0. };
-            let reach = alignment + velocity_reach + speed*dt + 0.5*(external.abs()+thrust+drive)*dt*dt;
+            let reach = rocket_reach + alignment + velocity_reach + speed*dt + (external.abs()+thrust+drive)*travel;
             low[i] -= reach;
             high[i] += reach;
         }
@@ -620,7 +662,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
         (0..3).map(|j| frame.rotation[3+j]*loads.local_linear[j]).sum::<f64>() >= gravity-1e-9)
         || loads.water.is_some() || loads.air.is_some() || loads.primitive.is_some() || split || !loads.shapes.is_empty() || !loads.hulls.is_empty() || loads.belts.iter().any(|b| b.angular != [0.;3])
         || loads.moving_mesh.is_some() || loads.wedge.is_some() || frame.angular != [0.; 3] || loads.local_angular != [0.; 3] || loads.angular.is_some()
-        || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() {
+        || !loads.world_moments.is_empty() || !loads.orientations.is_empty() || !loads.positions.is_empty() || !loads.rockets.is_empty() {
         let mut result = frame.clone();
         let mut remaining = dt;
         let mut stalled = 0;
@@ -630,6 +672,8 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
         let mut impulses = Vec::new();
         let mut corrections = Vec::new();
         let mut pushes = vec![[0.;3];loads.positions.len()];
+        let position_relax = 1. / loads.positions.iter()
+            .filter(|d| !d.prescribed_force()).count().max(1) as f64;
         let shared_stops = loads.positions.iter().filter(|d|d.chain_stop()).nth(1).is_some();
         let mut impulse_window = 0_f64;
         let mut steps = 0;
@@ -652,7 +696,8 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 }
                 if let Some((air,epoch)) = loads.air {
                     air.apply_owned(&mut result,size,loads.primitive.unwrap_or(1) as u8,
-                        loads.mass,loads.joint_inertia(loads.inverse_moments),h,epoch+start_time+(dt-remaining));
+                        loads.mass,loads.joint_inertia(loads.inverse_moments),loads.moving_mesh.as_deref(),
+                        h,epoch+start_time+(dt-remaining));
                     impulse_window = h;
                 }
             }
@@ -674,7 +719,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
             }
             let angular = if retry {
                 [0.;3]
-            } else if !loads.positions.is_empty() {
+            } else if !loads.positions.is_empty() || !loads.rockets.is_empty() {
                 torque_accel
             } else if !corrections.is_empty() {
                 // Orientation drives impose a velocity before the sweep;
@@ -699,11 +744,11 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                     external[i] += axis[j] * loads.local_linear[j];
                 }
             }
-            let (accel,angular) = if retry && !loads.positions.is_empty() {
+            let (accel,angular) = if retry && (!loads.positions.is_empty() || !loads.rockets.is_empty()) {
                 // The point solve below already folded external loads and
                 // gravity into the velocity for the entire substep.
                 ([0.;3],[0.;3])
-            } else if loads.positions.is_empty() {
+            } else if loads.positions.is_empty() && loads.rockets.is_empty() {
                 (acceleration(result.position, result.linear, loads, &result.rotation,
                     &mut linear_scratch, external, h, start_time+dt-remaining, gravity, &[]),angular)
             } else {
@@ -714,7 +759,6 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 let mut dv = [0.;3];
                 let mut dw = [0.;3];
                 let mut pose = result.clone();
-                let relax = 1./loads.positions.len() as f64;
                 for pass in 0..=96 {
                     let linear = std::array::from_fn(|i| result.linear[i]+dv[i]);
                     let a = acceleration(result.position,linear,loads,&result.rotation,
@@ -722,6 +766,10 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                     pose.linear = std::array::from_fn(|i| linear[i]+a[i]*h);
                     pose.angular = std::array::from_fn(|i| result.angular[i]+dw[i]+h*
                         (0..3).map(|j| result.rotation[3*i+j]*angular[j]).sum::<f64>());
+                    for rocket in &loads.rockets {
+                        rocket.apply(&mut pose,loads.mass,(loads.inverse_moments,loads.inverse_tensor()),
+                            start_time+dt-remaining,h,&mut impulses)?;
+                    }
                     if !corrections.is_empty() || loads.angular.is_some() {
                         pose.angular = crate::rust_host::frame_phases::local_physics::aligned_spin(
                             &result.rotation,pose.angular,loads.inverse_moments,loads.inverse_tensor(),h,&corrections,
@@ -730,9 +778,10 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                     if pass == 96 { break; }
                     let mut largest = 0_f64;
                     for (drive,old) in loads.positions.iter().zip(&mut pushes) {
+                        if pass != 0 && drive.prescribed_force() { continue; }
                         let (next,change,spin) = drive.project(&pose,loads.mass,
                             (loads.inverse_moments,loads.inverse_tensor()),loads.center_offset(),
-                            h,start_time+dt-remaining,*old,relax)?;
+                            h,start_time+dt-remaining,*old,position_relax)?;
                         *old = next;
                         largest = largest.max(dot(change,change)).max(dot(spin,spin));
                         for i in 0..3 { dv[i] += change[i]; dw[i] += spin[i]; }
@@ -750,7 +799,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                 for drive in &loads.positions {
                     drive.drive_joint(&mut result,loads.mass,loads.joint_inertia(loads.inverse_moments),None,start_time+dt-remaining,h);
                 }
-                if !loads.positions.is_empty() || !corrections.is_empty() {
+                if !loads.positions.is_empty() || !loads.rockets.is_empty() || !corrections.is_empty() {
                     impulse_window = h;
                 }
             }
@@ -760,7 +809,7 @@ pub(crate) fn step_interval(frame:&PartFrame, size:[f64;3], dt:f64, gravity:f64,
                     start.angular[i] += 0.5*h*result.rotation[3*i+j]*angular[j];
                 }
             }
-            let moment_time = (!loads.world_moments.is_empty() && loads.positions.is_empty()
+            let moment_time = (!loads.world_moments.is_empty() && loads.positions.is_empty() && loads.rockets.is_empty()
                 && !retry && corrections.is_empty() && loads.angular.is_none()).then_some(start_time+dt-remaining);
             let elapsed = crate::rust_host::frame_phases::local_physics::owned_box_flight(
                 &mut result, size, accel, angular, moment_time, h, surfaces, loads)?;
@@ -1061,6 +1110,32 @@ mod tests {
         assert!((out.linear[0]-0.35).abs()<1e-10, "{out:?}");
         let (_,high) = motion_bounds(frame.position,frame.linear,h,0.,&loads);
         assert!((high[0]-out.position[0]).abs()<1e-10);
+    }
+
+    #[test]
+    fn line_force_bounds_follow_impulse_not_target_distance() {
+        use crate::rust_host::frame_phases::local_physics::{OwnedPosition,DistanceDrive};
+        let frame = PartFrame { id:1, position:[0.;3], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+            linear:[0.;3], angular:[0.;3] };
+        for (distance,magnitude,inverse_cap) in [
+            (0.1,-2000.,None), (100000.,2000.,None), (0.1,-1e6,Some(2000.))
+        ] {
+            let drive = OwnedPosition {
+                stops:None, distance:Some(DistanceDrive::Line {magnitude,inverse_cap}),
+                offset:[0.;3], target:[distance,0.,0.], support:[0.;3], pivot:None,
+                centered:true, gain:f64::INFINITY, speed:f64::INFINITY, force:f64::INFINITY, axes:None,
+            };
+            let loads = Loads { positions:vec![drive],mass:2.,..Default::default() };
+            for dt in [1./480.,0.025,0.1] {
+                let out = step_traced(&frame,[2.;3],dt,100.,&loads,&[],&mut |_,_,_| {}).unwrap();
+                let (lo,hi) = motion_bounds(frame.position,frame.linear,dt,100.,&loads);
+                for i in 0..3 {
+                    assert!(lo[i]-1e-9<=out.position[i] && out.position[i]<=hi[i]+1e-9,
+                        "{distance} {dt}: {lo:?} {hi:?} {out:?}");
+                    assert!(hi[i]<6. && lo[i]>-6.,"{distance} {dt}: {lo:?} {hi:?}");
+                }
+            }
+        }
     }
 
     #[test]

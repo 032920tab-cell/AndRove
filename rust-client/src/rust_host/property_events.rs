@@ -11,13 +11,16 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Receipt<'a>(HashMap<usize, Vec<Change<'a>>>);
+pub(super) struct Receipt<'a>(HashMap<usize, Vec<Change<'a>>>, Vec<&'a str>);
 struct Change<'a> {
     id: String,
     key: String,
     value: Option<Cow<'a, Json>>,
 }
 impl Receipt<'_> {
+    pub(super) fn changed_session_ids(&self) -> &[&str] {
+        &self.1
+    }
     // A single collider replaces raw property receipts with the effective
     // flags visible after the entire hierarchy update.
     pub(super) fn suppress_collision_flags(&mut self, parts: &HashSet<String>) {
@@ -137,8 +140,7 @@ fn stored(ctx: &WorldRef, id: &str, key: &str, created: Option<&Json>) -> Option
     }
 }
 struct Alias<'a> {
-    // Match public reads: a local public override wins, followed by an explicit
-    // stored public property, followed by the decoded received wire property.
+    // Keep the explicit public value for aliases that prefer it across receipts.
     base: Option<Cow<'a, Json>>,
     current: Option<Cow<'a, Json>>,
     brick: Option<Json>,
@@ -197,6 +199,10 @@ impl<'a> Alias<'a> {
         if received {
             if let Some(value) = explicit {
                 self.base = Some(Cow::Borrowed(value));
+            } else if incoming.is_some() && world::latest_wire_alias(public, class) == Some(wire) {
+                // These aliases prefer the latest receipt. An explicit
+                // public key only wins a tie within the same update.
+                self.base = None;
             }
         }
         let next = if received && incoming.is_some() {
@@ -213,6 +219,12 @@ impl<'a> Alias<'a> {
             return false;
         };
         let changed = match (&self.current, &next) {
+            (Some(a), Some(b)) if wire == "shape" => {
+                match (world_aliases::received_part_type(a), world_aliases::received_part_type(b)) {
+                    (Some(old), Some(new)) => old != new,
+                    _ => !world::attribute_value_eq(a, b),
+                }
+            }
             (Some(a), Some(b)) => !world::attribute_value_eq(a, b),
             (None, None) => false,
             _ => true,
@@ -226,15 +238,29 @@ impl<'a> Alias<'a> {
         changed
     }
 }
-// CFrame packet metadata is not part of the Luau value. Compare validated
-// position/rotation components so an equal explicit frame after PV stays silent.
-fn property_equal(key: &str, left: &Json, right: &Json) -> bool {
-    if key == "CFrame" {
+// Compare the components visible to Luau, not encoding metadata or
+// intermediate double precision. Leave ordinary numeric properties alone.
+pub(super) fn property_equal(key: &str, left: &Json, right: &Json) -> bool {
+    if matches!(key, "CFrame" | "Transform" | "C0" | "C1" | "WorldPivot" | "CoordinateFrame" | "PivotOffset" | "Value")
+        && left.get("$cframe").is_some() && right.get("$cframe").is_some()
+    {
         if let (Ok(a), Ok(b)) = (
             super::movement::cframe_from_json(left),
             super::movement::cframe_from_json(right),
         ) {
-            return a == b;
+            return a.to_f32() == b.to_f32();
+        }
+    }
+    if matches!(key, "Position" | "Orientation" | "Rotation" | "Value") {
+        if let (Some(a), Some(b)) = (
+            left.get("$vector3").and_then(Json::as_array),
+            right.get("$vector3").and_then(Json::as_array),
+        ) {
+            if a.len() == 3 && b.len() == 3 && a.iter().zip(b).all(|(x, y)| {
+                matches!((x.as_f64(), y.as_f64()), (Some(x), Some(y)) if x as f32 == y as f32)
+            }) {
+                return true;
+            }
         }
     }
     world::attribute_value_eq(left, right)
@@ -261,20 +287,28 @@ fn physics_silent(action: &Json, key: &str) -> bool {
             .is_some_and(|fields| fields.iter().any(|value| value.as_str() == Some(mask_key)))
 }
 
+#[cfg(test)]
 pub(super) fn prepare<'a>(
     lua: &Lua,
     ctx: &WorldRef,
     actions: &'a [Json],
     previous: Option<u64>,
 ) -> Receipt<'a> {
-    prepare_where(lua, ctx, actions, previous, |_| true)
+    prepare_received(lua, ctx, actions, previous, &Default::default())
+}
+
+pub(super) fn prepare_received<'a>(
+    lua: &Lua, ctx: &WorldRef, actions: &'a [Json], previous: Option<u64>,
+    hierarchy: &super::hierarchy_events::Receipt,
+) -> Receipt<'a> {
+    prepare_where(lua, ctx, actions, previous, hierarchy, |_| true)
 }
 
 /// Property keys whose change reaches engine state (joint graphs, joint poses)
 /// through `world::emit_property_changed_value` even when no script listens.
 const ENGINE_OBSERVED_KEYS: &[&str] = &[
     "Parent", "Anchored", "Enabled", "Part0", "Part1", "Attachment0", "Attachment1", "Mode",
-    "RelativeTo", "Transform",
+    "RelativeTo", "Transform", "RobloxLocaleId",
 ];
 
 /// `prepare` for an Actor VM refreshing from root: a property row is planned only
@@ -291,7 +325,7 @@ pub(super) fn prepare_for_actor<'a>(
     if !actions.iter().any(relevant) {
         return Receipt::default();
     }
-    prepare_where(lua, ctx, actions, None, |action| {
+    prepare_where(lua, ctx, actions, None, &Default::default(), |action| {
         !relevant(action)
             || action["id"].as_str().is_some_and(|id| listened.contains(id))
             || any_field_key(action, |key| ENGINE_OBSERVED_KEYS.contains(&key))
@@ -303,6 +337,7 @@ fn prepare_where<'a>(
     ctx: &WorldRef,
     actions: &'a [Json],
     previous: Option<u64>,
+    hierarchy: &super::hierarchy_events::Receipt,
     keep: impl Fn(&Json) -> bool,
 ) -> Receipt<'a> {
     // Each action is classified once: `keep` can build field maps and every lookup
@@ -343,13 +378,68 @@ fn prepare_where<'a>(
     let mut masses = HashMap::<String, super::geometry::part_mass_properties::Observation>::new();
     // Retain only touched values, not a second copy of each node's property map.
     let mut state = HashMap::<String, HashMap<String, Option<Cow<'_, Json>>>>::new();
-    let mut created = HashMap::<&str, &Json>::new();
+    let mut created = HashMap::<&str, Cow<'_, Json>>::new();
+    let streaming = previous.is_some() && ctx.borrow().tolerate_unknown_sets;
+    // No baseline is needed for a create with no subsequent write. In
+    // particular, do not build a second pending queue in set-only batches.
+    let mut last_write = HashMap::new();
+    if streaming && actions.iter().enumerate().any(|(i, a)| fresh[i] && a["kind"] == "create") {
+        for (i, action) in actions.iter().enumerate().filter(|(i, _)| rows[*i]) {
+            if let Some(id) = action["id"].as_str() { last_write.insert(id, i); }
+        }
+    }
+    let mut retired = HashSet::new();
+    let mut pending = HashMap::<&str, BTreeMap<&str, &Json>>::new();
+    let mut consumed = HashSet::new();
     let mut aliases = HashMap::<String, HashMap<&'static str, Alias<'_>>>::new();
     let mut basepart_classes = HashMap::<String, bool>::new();
     for (index, action) in actions.iter().enumerate().filter(|&(i, _)| fresh[i]) {
+        if streaming && matches!(action["kind"].as_str(), Some("remove" | "destroy")) {
+            for id in action["id"].as_str().into_iter()
+                .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                .chain(hierarchy.removed(index))
+            {
+                created.remove(id);
+                pending.remove(id);
+                retired.insert(id);
+                consumed.insert(id);
+            }
+            continue;
+        }
         if action["kind"] == "create" {
             if let Some(id) = action["node"]["id"].as_str() {
-                created.insert(id, &action["node"]);
+                if streaming && last_write.get(id).is_none_or(|&last| last <= index) {
+                    pending.remove(id);
+                    continue;
+                }
+                let mut node = Cow::Borrowed(&action["node"]);
+                if streaming {
+                    retired.remove(id);
+                    let mut overlay = |key: &str, value: &Json| {
+                        match key {
+                            "Parent" => (),
+                            "Name" => {
+                                if node.get("name").is_none() && value.is_string() {
+                                    node.to_mut()["name"] = value.clone();
+                                }
+                            }
+                            _ if node["properties"].get(key).is_none()
+                                && (node["properties"].is_null() || node["properties"].is_object()) => {
+                                node.to_mut()["properties"][key] = value.clone();
+                            }
+                            _ => (),
+                        }
+                    };
+                    // Fill only missing fields, newest source first. Leave the
+                    // ordinary create record borrowed when nothing was queued.
+                    if let Some(fields) = pending.remove(id) {
+                        for (key, value) in fields { overlay(key, value); }
+                    }
+                    if consumed.insert(id) {
+                        for (key, value) in ctx.borrow().queued_properties(id) { overlay(key, value); }
+                    }
+                }
+                created.insert(id, node);
                 state.remove(id);
                 aliases.remove(id);
                 masses.remove(id);
@@ -366,8 +456,18 @@ fn prepare_where<'a>(
             .get(id)
             .and_then(|n| n["class_name"].as_str())
             .map(str::to_owned)
-            .or_else(|| ctx.borrow().nodes.class_name(id).map(str::to_owned));
-        let Some(class) = class else { continue };
+            .or_else(|| {
+                let w = ctx.borrow();
+                if !streaming { w.nodes.class_name(id) }
+                else if retired.contains(id) { None }
+                else { w.nodes.live_class_name(id) }.map(str::to_owned)
+            });
+        let Some(class) = class else {
+            if last_write.get(id).is_some_and(|&last| last > index) {
+                pending.entry(id).or_default().extend(fields(action));
+            }
+            continue;
+        };
         let is_basepart = is_basepart_class(&class, &mut basepart_classes);
         let values = state.entry(id.to_owned()).or_default();
         let mut changes = Vec::new();
@@ -411,13 +511,35 @@ fn prepare_where<'a>(
                 values.insert(key.to_owned(), Some(Cow::Borrowed(value)));
                 continue;
             }
-            let old = values
-                .entry(key.to_owned())
-                .or_insert_with(|| initial(ctx, id, key, created.get(id).copied()).map(Cow::Owned));
+            // A host record can mask a received party or locale, and a
+            // simultaneous identity change may select a different record.
+            // Compare the resolved values once the transaction is applied.
+            if class == "Player" && matches!(key, "PartyId" | "LocaleId") && !created.contains_key(id) {
+                receipt.1.push(id);
+                continue;
+            }
+            if class == "LocalizationService" && key == "RobloxLocaleId" {
+                receipt.1.push(id);
+            }
+            let creator = class == "DataModel" && matches!(key, "CreatorId" | "CreatorType");
+            // Even a matching explicit owner field disables the product
+            // fallback for its counterpart.
+            if creator { receipt.1.push(id); }
+            let old = values.entry(key.to_owned()).or_insert_with(|| {
+                if creator && !created.contains_key(id) {
+                    world::visible_creator(lua, ctx, id, key).map(Cow::Owned)
+                } else {
+                    initial(ctx, id, key, created.get(id).map(Cow::as_ref)).map(Cow::Owned)
+                }
+            });
             if !old
                 .as_ref()
                 .is_some_and(|old| property_equal(key, old, value))
             {
+                if matches!((class.as_str(), key), ("Player", "UserId")
+                    | ("DataModel", "PlaceId" | "GameId")) {
+                    receipt.1.push(id);
+                }
                 changes.push(Change {
                     id: id.to_owned(),
                     key: key.to_owned(),
@@ -437,13 +559,13 @@ fn prepare_where<'a>(
                             .get(id)
                             .and_then(|node| node["properties"].get("CFrame"))
                             .map(|frame| super::movement::part_alias_from_frame(frame, key).ok())
-                            .unwrap_or_else(|| initial(ctx, id, key, created.get(id).copied()))
+                            .unwrap_or_else(|| initial(ctx, id, key, created.get(id).map(Cow::as_ref)))
                             .map(Cow::Owned)
                     }
                 });
                 let next = super::movement::part_alias_from_frame(frame, key).ok();
                 let changed = !silent_physics && match (old.as_deref(), next.as_ref()) {
-                    (Some(a), Some(b)) => !world::attribute_value_eq(a, b),
+                    (Some(a), Some(b)) => !property_equal(key, a, b),
                     (None, None) => false,
                     _ => true,
                 };
@@ -470,7 +592,7 @@ fn prepare_where<'a>(
                         &class,
                         public,
                         wire,
-                        created.get(id).copied(),
+                        created.get(id).map(Cow::as_ref),
                         watch_brick,
                     )
                 });
@@ -658,6 +780,83 @@ mod tests {
         assert!(aliases.0[&0][0].value.is_none());
         // Only the wire-alias planning path expands its record.
         assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
+    }
+
+    #[test]
+    fn queued_properties_are_the_creation_baseline() {
+        let frame = json!({"$cframe":{"position":[8,0,0],"rotation_id":2}});
+        let actions = [
+            json!({"kind":"set","sequence":1,"id":"late","fields":{"Name":"Deck","Anchored":false,"CFrame":frame}}),
+            json!({"kind":"set_property","sequence":2,"id":"late","key":"Anchored","value":true}),
+            json!({"kind":"create","sequence":3,"node":{"id":"late","class_name":"Part","properties":{"Anchored":false}}}),
+            json!({"kind":"set","sequence":4,"id":"late","fields":{"Name":"Deck","Anchored":false,"CFrame":frame}}),
+            json!({"kind":"set","sequence":5,"id":"late","fields":{"Name":"Dock","Anchored":true}})
+        ];
+        for split in 0..=2 {
+            let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+            world.tolerate_unknown_sets = true;
+            if split > 0 {
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&actions[..split]}), None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(world));
+            let receipt = prepare(&Lua::new(), &ctx, &actions, Some(split as u64));
+            assert_eq!(receipt.0[&4].iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["Anchored","Name"]);
+            assert_eq!(receipt.rows(), 1, "split {split}: {:?}", receipt.0.keys());
+        }
+    }
+
+    #[test]
+    fn value_receipts_suppress_equivalent_poses_but_preserve_numeric_precision() {
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({
+            "version":1,"sequence":0,"nodes":[
+                {"id":"v","class_name":"Vector3Value","name":"V","properties":{}},
+                {"id":"c","class_name":"CFrameValue","name":"C","properties":{}},
+                {"id":"n","class_name":"NumberValue","name":"N","properties":{}}
+            ]
+        }), None).unwrap()));
+        let update = |sequence: u64, id: &str, value: Json| json!({
+            "kind":"set","sequence":sequence,"id":id,"property":"Value","value":value
+        });
+        let actions = [
+            update(1, "v", json!({"$vector3":[8.00000001,0,0]})),
+            update(2, "c", json!({"$cframe":{"position":[8,0,0],"rotation_id":2}})),
+            update(3, "n", json!(8.00000001)),
+            update(4, "v", json!({"$vector3":[8,0,0]})),
+            update(5, "c", json!({"$cframe":{"position":[8,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
+            update(6, "n", json!(8)),
+            update(7, "v", json!({"$vector3":[8.000001,0,0]})),
+            update(8, "c", json!({"$cframe":{"position":[8,0,0],"rotation_id":3}})),
+        ];
+        let receipt = prepare(&Lua::new(), &ctx, &actions, Some(0));
+        for i in 0..actions.len() {
+            assert_eq!(receipt.0.contains_key(&i), !matches!(i, 3 | 4), "{}", actions[i]);
+        }
+    }
+
+    #[test]
+    fn pose_signals_use_visible_precision_and_ignore_encoding_changes() {
+        let compact = json!({"$cframe":{"position":[8,0,0],"rotation_id":3}});
+        let explicit = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,0,-1,0,1,0]}});
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({
+            "version":1,"sequence":0,"nodes":[
+                {"id":"part","class_name":"Part","name":"Part","properties":{}},
+                {"id":"joint","class_name":"Motor6D","name":"Joint","properties":{}}
+            ]
+        }), None).unwrap()));
+        let actions = [
+            json!({"kind":"set","sequence":1,"id":"part","fields":{"CFrame":compact},"_physics_fields":["CFrame"]}),
+            json!({"kind":"set","sequence":2,"id":"part","fields":{"CFrame":explicit(8.00000001)}}),
+            json!({"kind":"set","sequence":3,"id":"joint","fields":{"C0":compact,"C1":compact,"Transform":compact}}),
+            json!({"kind":"set","sequence":4,"id":"joint","fields":{"C0":explicit(8.),"C1":explicit(8.),"Transform":explicit(8.)}}),
+            json!({"kind":"set","sequence":5,"id":"part","fields":{"CFrame":explicit(8.000001)}}),
+            json!({"kind":"set","sequence":6,"id":"joint","fields":{"C0":explicit(9.)}}),
+        ];
+        let receipt = prepare(&Lua::new(), &ctx, &actions, Some(0));
+        assert!(!receipt.0.contains_key(&1), "sub-f32 movement");
+        assert!(!receipt.0.contains_key(&3), "equivalent joint matrix");
+        let keys = |i| receipt.0[&i].iter().map(|c| c.key.as_str()).collect::<Vec<_>>();
+        assert_eq!(keys(4), ["CFrame","Position"]);
+        assert_eq!(keys(5), ["C0"]);
     }
 
     #[test]

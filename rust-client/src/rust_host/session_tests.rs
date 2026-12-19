@@ -1,6 +1,152 @@
 use super::*;
 
 #[test]
+fn body_mover_legacy_snapshots_and_received_changes_share_force() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+        parent_property_id: 0, decoded_bytes: 0,
+    };
+    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
+    for shared in [false, true] {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"p","class_name":"Part","name":"P","parent":"ws"},
+            {"id":"f","class_name":"BodyForce","name":"F","parent":"p","received_creation_complete":true,
+             "properties":{"force":{"$vector3":[12,0,0]}}}
+        ]})).unwrap();
+        let view = SharedWorldView::projected(store.view(), context.clone());
+        let mut session = Session::new();
+        let mut snapshot = store.to_snapshot();
+        snapshot["services"] = json!({"Workspace":"ws"});
+        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}), shared.then_some(&view)).unwrap();
+        let initial = command(&mut session, json!({"op":"execute","source":r#"
+            f=workspace.P.F
+            local start=f.Force.X
+            f.force=Vector3.new(24,0,0)
+            changes=0
+            f:GetPropertyChangedSignal("force"):Connect(function() changes+=1 end)
+            return start,f.Force.X
+        "#}));
+        assert_eq!(initial["values"], json!([12.0,24.0]), "shared={shared}: {initial}");
+        let delta = json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":2,"id":"f","fields":{"force":{"$vector3":[36,0,0]}}},
+            {"kind":"set","sequence":3,"id":"f","fields":{"force":{"$vector3":[36,0,0]}}},
+            {"kind":"set","sequence":4,"id":"f","fields":{"Force":{"$vector3":[48,0,0]}}},
+            {"kind":"set","sequence":5,"id":"f","fields":{"force":{"$vector3":[60,0,0]}}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":"return f.force.X,f.Force.X,changes,f:Clone().Force.X"}));
+        assert_eq!(result["values"], json!([60.0,60.0,3.0,60.0]), "shared={shared}: {result}");
+    }
+}
+
+#[test]
+fn body_mover_legacy_properties_share_the_solver_value() {
+    let mut session = Session::new();
+    let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}
+        ]}}));
+    assert_eq!(init["ok"], true, "{init}");
+    session.vm.as_ref().unwrap().lua.load(r#"
+        for class, pairs in {
+            BodyForce={force="Force"},
+            BodyThrust={force="Force",location="Location"},
+            BodyGyro={cframe="CFrame",maxTorque="MaxTorque"},
+            BodyPosition={position="Position",maxForce="MaxForce"},
+            BodyVelocity={velocity="Velocity",maxForce="MaxForce"},
+            BodyAngularVelocity={angularvelocity="AngularVelocity",maxTorque="MaxTorque"},
+        } do
+            local mover=Instance.new(class)
+            for alias, key in pairs do
+                local a=if key=="CFrame" then CFrame.new(1,2,3) else Vector3.new(1,2,3)
+                local b=if key=="CFrame" then CFrame.new(4,5,6) else Vector3.new(4,5,6)
+                assert(mover:GetPropertyChangedSignal(alias)==mover:GetPropertyChangedSignal(key))
+                mover[alias]=a
+                assert(mover[key]==a,class.."."..alias.." write")
+                mover[key]=b
+                assert(mover[alias]==b,class.."."..alias.." read")
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
+fn idle_wake_tracks_actor_timers_across_cancellation_and_removal() {
+    use super::super::{actors, shared_tables::SharedTableRegistry};
+    let mut session = Session::new();
+    let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"a","class_name":"Actor","name":"First","parent":"ws"},
+            {"id":"b","class_name":"Actor","name":"Second","parent":"ws"}
+        ]}}));
+    assert_eq!(init["ok"], true, "{init}");
+    let vm = session.vm.as_ref().unwrap();
+    let pool = vm.lua.app_data_ref::<SharedTableRegistry>().unwrap().clone();
+    for id in ["a", "b"] {
+        actors::ensure_actor(&vm.lua, &vm.world, &pool, id).unwrap();
+    }
+    let run = |id, source: &str| {
+        actors::with_actor(&vm.lua, id, |lua, _, _| lua.load(source).exec()).unwrap().unwrap();
+    };
+    let start = Instant::now();
+    let cutoff = start + Duration::from_secs(3);
+    vm.lua.load("task.delay(60, function() end)").exec().unwrap();
+    let wake = || session.next_timer_wake(cutoff).unwrap().duration_since(start).as_secs();
+    assert_eq!(wake(), 60);
+    run("a", "task.delay(1, function() end); timer=task.delay(10, function() end)");
+    run("b", "task.delay(25, function() end)");
+    assert_eq!(wake(), 10);
+    run("a", "task.cancel(timer)");
+    assert_eq!(wake(), 25);
+    world::destroy_instance(&vm.lua, &vm.world, "b").unwrap();
+    assert_eq!(wake(), 60);
+}
+
+#[test]
+fn idle_timer_tracks_cleanup_independently_of_short_task_waits() {
+    let mut session = Session::new();
+    let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"nodes":[{"id":"game","class_name":"DataModel","name":"game"}]
+    }}));
+    assert_eq!(init["ok"], true, "{init}");
+    let start = Instant::now();
+    let result = command(&mut session, json!({"op":"execute","source":r#"
+        local d = game:GetService("Debris")
+        early = Instance.new("Folder", game)
+        late = Instance.new("Folder", game)
+        d:AddItem(late, 60)
+        d:AddItem(early, 20)
+        task.delay(5, function() end)
+        middle = task.delay(15, function() end)
+    "#}));
+    assert_eq!(result["ok"], true, "{result}");
+    let wake = |s: &Session, minimum| s.next_timer_wake(start + Duration::from_secs(minimum))
+        .unwrap().duration_since(start).as_secs();
+    assert_eq!(wake(&session, 0), 5);
+    assert_eq!(wake(&session, 10), 15);
+    assert_eq!(wake(&session, 16), 20);
+    assert_eq!(wake(&session, 25), 60);
+    assert_eq!(wake(&session, 10), 15);
+    let result = command(&mut session, json!({"op":"execute","source":"task.cancel(middle)"}));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(wake(&session, 10), 20);
+    let result = command(&mut session, json!({"op":"execute","source":"early:Destroy()"}));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(wake(&session, 10), 60);
+}
+
+#[test]
 fn authored_environment_is_an_overlay_over_persistent_executor_globals() {
     let mut session = Session::new();
     command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
@@ -341,6 +487,134 @@ fn stored_humanoid_health_preserves_intermediate_events_and_death() {
             return h.Health,changes,table.concat(values,","),deaths,h:GetState()==Enum.HumanoidStateType.Dead,b.Health,other
         "#}));
         assert_eq!(result["values"], json!([0.0,2.0,"40,0",1.0,true,90.0,0.0]), "shared={shared}: {result}");
+
+        command(&mut session, json!({"op":"execute","source":r#"
+            transitions={}
+            h.StateChanged:Connect(function(a,b) table.insert(transitions,a.Name..">"..b.Name) end)
+            h.Died:Connect(function() table.insert(transitions,"Died") end)
+        "#}));
+        let delta = json!({"version":1,"delta":true,"sequence":10,"actions":[
+            {"kind":"set","sequence":7,"id":"h","fields":{"Health_XML":75,"HumanoidStateType":3}},
+            {"kind":"set","sequence":8,"id":"h","fields":{"Health_XML":0}},
+            {"kind":"set","sequence":9,"id":"h","fields":{"HumanoidStateType":15}},
+            {"kind":"set","sequence":10,"id":"h","fields":{"Health_XML":100,"HumanoidStateType":8}}
+        ]});
+        store.apply_delta(&delta).unwrap();
+        let next = SharedWorldView::projected(store.view(), context.clone());
+        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            return h.Health,h:GetState().Name,table.concat(transitions,",")
+        "#}));
+        assert_eq!(result["values"], json!([100.0,"Running","Dead>Jumping,Jumping>Dead,Died,Dead>Running"]), "shared={shared}: {result}");
+
+        // The switch at the time of death matters, not its value at dispatch.
+        for (sequence, enabled, expected) in [
+            (11, false, json!(["Running","Died"])),
+            (14, true, json!(["Dead","Running>Dead,Died"])),
+        ] {
+            command(&mut session, json!({"op":"execute","source":"transitions={}"}));
+            let delta = json!({"version":1,"delta":true,"sequence":sequence+2,"actions":[
+                {"kind":"set","sequence":sequence,"id":"h","fields":{"Health_XML":100,"EvaluateStateMachine":enabled}},
+                {"kind":"set","sequence":sequence+1,"id":"h","fields":{"Health_XML":0}},
+                {"kind":"set","sequence":sequence+2,"id":"h","fields":{"EvaluateStateMachine":!enabled}}
+            ]});
+            store.apply_delta(&delta).unwrap();
+            let next = SharedWorldView::projected(store.view(), context.clone());
+            let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}), shared.then_some(&next)).unwrap();
+            assert_eq!(update["ok"], true, "{update}");
+            let result = command(&mut session, json!({"op":"execute","source":r#"
+                return h:GetState().Name,table.concat(transitions,",")
+            "#}));
+            assert_eq!(result["values"], expected, "shared={shared} enabled={enabled}: {result}");
+        }
+    }
+}
+
+#[test]
+fn humanoid_death_uses_collision_rules_before_later_rig_changes() {
+    for split in [true, false] {
+        let mut session = Session::new();
+        let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+            "version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                {"id":"a","class_name":"Model","name":"A","parent":"ws"},
+                {"id":"p","class_name":"Part","name":"Head","parent":"a","properties":{"CanCollide":false}},
+                {"id":"q","class_name":"Part","name":"HumanoidRootPart","parent":"a","properties":{"CanCollide":true}},
+                {"id":"hand","class_name":"Part","name":"LeftHand","parent":"a","properties":{"CanCollide":false}},
+                {"id":"foot","class_name":"Part","name":"LeftFoot","parent":"a","properties":{"CanCollide":false}},
+                {"id":"h","class_name":"Humanoid","name":"H","parent":"a",
+                 "properties":{"Health_XML":75,"MaxHealth":100,"BreakJointsOnDeath":false,"RigType":0}}
+            ]
+        }}));
+        assert_eq!(init["ok"], true, "{init}");
+        let actions = [
+            json!({"kind":"set","sequence":2,"id":"h","fields":{"RigType":1,"UsesAvatarCollider":true}}),
+            json!({"kind":"set","sequence":3,"id":"h","fields":{"Health_XML":0}}),
+            json!({"kind":"set","sequence":4,"id":"h","fields":{"RigType":0,"UsesAvatarCollider":false}}),
+            json!({"kind":"set","sequence":5,"id":"hand","fields":{"CanCollide":false}}),
+            json!({"kind":"set","sequence":6,"id":"foot","fields":{"Name":"MovedFoot","Parent":{"$ref":"ws"}}}),
+            json!({"kind":"create","sequence":7,"node":{"id":"new","class_name":"Part","name":"RightHand",
+                  "parent":"a","properties":{"CanCollide":false}}}),
+        ];
+        for rows in actions.chunks(if split { 1 } else { actions.len() }) {
+            let update = command(&mut session, json!({"op":"update","delta":{
+                "version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows
+            }}));
+            assert_eq!(update["ok"], true, "{update}");
+        }
+        let result = command(&mut session, json!({"op":"execute","source":r#"
+            return workspace.A.Head.CanCollide,workspace.A.HumanoidRootPart.CanCollide,
+                workspace.A.LeftHand.CanCollide,workspace.MovedFoot.CanCollide,workspace.A.RightHand.CanCollide
+        "#}));
+        assert_eq!(result["values"], json!([true,false,false,true,false]), "split={split}: {result}");
+    }
+}
+
+#[test]
+fn humanoid_death_breaks_only_the_rig_at_the_health_edge() {
+    for split in [false, true] {
+        for breaks in [true, false] {
+            let mut session = Session::new();
+            let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+                "version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+                    {"id":"game","class_name":"DataModel","name":"game"},
+                    {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+                    {"id":"a","class_name":"Model","name":"A","parent":"ws"},
+                    {"id":"b","class_name":"Model","name":"B","parent":"ws"},
+                    {"id":"p","class_name":"Part","name":"P","parent":"a"},
+                    {"id":"q","class_name":"Part","name":"Q","parent":"b"},
+                    {"id":"j","class_name":"Weld","name":"J","parent":"a","properties":{"Part0":{"$ref":"p"}}},
+                    {"id":"k","class_name":"Weld","name":"K","parent":"b","properties":{"Part0":{"$ref":"q"}}},
+                    {"id":"h","class_name":"Humanoid","name":"H","parent":"a",
+                     "properties":{"Health_XML":75,"MaxHealth":100,"BreakJointsOnDeath":breaks}}
+                ]
+            }}));
+            assert_eq!(init["ok"], true, "{init}");
+            let actions = [
+                json!({"kind":"set","sequence":2,"id":"h","fields":{"Health_XML":0}}),
+                json!({"kind":"set","sequence":3,"id":"h","fields":{"Parent":{"$ref":"b"},"BreakJointsOnDeath":!breaks}}),
+                json!({"kind":"create","sequence":4,"node":{"id":"replacement","class_name":"Motor6D",
+                    "name":"Replacement","parent":"a","properties":{"Part0":{"$ref":"p"}}}}),
+                json!({"kind":"create","sequence":5,"node":{"id":"att","class_name":"Attachment",
+                    "name":"Attachment","parent":"p"}}),
+                json!({"kind":"create","sequence":6,"node":{"id":"anim","class_name":"AnimationConstraint",
+                    "name":"Animated","parent":"a","properties":{"Attachment0":{"$ref":"att"}}}}),
+            ];
+            for rows in actions.chunks(if split { 1 } else { actions.len() }) {
+                let update = command(&mut session, json!({"op":"update","delta":{
+                    "version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows
+                }}));
+                assert_eq!(update["ok"], true, "{update}");
+            }
+            let result = command(&mut session, json!({"op":"execute","source":r#"
+                return workspace.A:FindFirstChild("J")~=nil,workspace.B:FindFirstChild("K")~=nil,
+                    workspace.B:FindFirstChild("H")~=nil,workspace.A:FindFirstChild("Replacement")~=nil,
+                    workspace.A:FindFirstChild("Animated")~=nil
+            "#}));
+            assert_eq!(result["values"], json!([!breaks,true,true,true,true]), "split={split} breaks={breaks}: {result}");
+        }
     }
 }
 
@@ -568,6 +842,272 @@ fn received_players_capacity_tracks_internal_fields_in_shared_and_eager_worlds()
                 "return players.MaxPlayers,players.PreferredPlayers,maxChanges,prefChanges"}));
             assert_eq!(result["values"], json!([100.0,0.0,1.0,1.0]), "shared={shared}: {result}");
         }
+    }
+}
+
+#[test]
+fn creator_events_follow_visible_owner_across_product_and_session_sources() {
+    let mut session = Session::new();
+    let product = json!({"AssetTypeId":9,"UniverseId":77,
+        "Creator":{"CreatorType":"Group","CreatorTargetId":7}});
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,
+        "session_place":{"PlaceId":42,"GameId":77,"CreatorId":7,"CreatorType":1},
+        "client_api":{"productInfo":{"Asset":{"43":product}}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game","properties":{"GameId":77}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        ids,kinds=0,0
+        game:GetPropertyChangedSignal("CreatorId"):Connect(function() ids+=1 end)
+        game:GetPropertyChangedSignal("CreatorType"):Connect(function() kinds+=1 end)
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    for (seq,fields,owner,group,ids,kinds) in [
+        (1,json!({"PlaceId":43}),7.,true,0.,0.),
+        (2,json!({"GameId":78}),0.,false,1.,1.),
+        (3,json!({"GameId":77}),7.,true,2.,2.),
+        (4,json!({"CreatorId":7}),7.,false,2.,3.),
+        (5,json!({"PlaceId":42}),7.,true,2.,4.),
+    ] {
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"game","sequence":seq,"fields":fields}
+            ]}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return game.CreatorId,game.CreatorType==Enum.CreatorType.Group,ids,kinds"}));
+        assert_eq!(result["values"],json!([owner,group,ids,kinds]),"step {seq}: {result}");
+    }
+}
+
+#[test]
+fn place_creator_requires_consistent_product_identity() {
+    for (field, value, expected) in [
+        ("placeId",42,7.), ("placeId",43,0.), ("assetId",43,0.),
+        ("targetId",43,0.), ("assetTypeId",8,0.), ("universeId",78,0.),
+    ] {
+        let mut row = json!({"AssetTypeId":9,"AssetId":42,"UniverseId":77,
+            "Creator":{"CreatorType":"Group","CreatorTargetId":7}});
+        row[field] = json!(value);
+        let mut session = Session::new();
+        command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+            "version":1,"sequence":0,"session_place":{"PlaceId":42,"GameId":77},
+            "client_api":{"productInfo":{"Asset":{"42":row}}},
+            "nodes":[{"id":"game","class_name":"DataModel","name":"game"}]
+        }}));
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return game.CreatorId,game.CreatorType==Enum.CreatorType.Group"}));
+        assert_eq!(result["values"],json!([expected,expected!=0.]),"{field}: {result}");
+    }
+}
+
+#[test]
+fn partial_creator_updates_never_mix_conflicting_owners() {
+    for change_type in [false, true] {
+        let mut session = Session::new();
+        command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+            "version":1,"sequence":0,
+            "session_place":{"PlaceId":42,"GameId":77,"CreatorId":7,"CreatorType":1},
+            "nodes":[{"id":"game","class_name":"DataModel","name":"game"}]
+        }}));
+        let setup = command(&mut session,json!({"op":"execute","source":r#"
+            ids,kinds=0,0
+            game:GetPropertyChangedSignal("CreatorId"):Connect(function() ids+=1 end)
+            game:GetPropertyChangedSignal("CreatorType"):Connect(function() kinds+=1 end)
+        "#}));
+        assert_eq!(setup["ok"],true,"{setup}");
+        for (seq, matches) in [(1,false),(2,false),(3,true)] {
+            let fields = if change_type {
+                json!({"CreatorType":{"$enum":{"type":"CreatorType",
+                    "name":if matches {"Group"} else {"User"},"value":i32::from(matches)}}})
+            } else { json!({"CreatorId":if matches {7} else {18}}) };
+            let update = command(&mut session,json!({"op":"update","delta":{
+                "version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","id":"game","sequence":seq,"fields":fields}
+                ]}}));
+            assert_eq!(update["ok"],true,"{update}");
+            let result = command(&mut session,json!({"op":"execute","source":
+                "return game.CreatorId,game.CreatorType==Enum.CreatorType.Group,ids,kinds"}));
+            let owner = if matches {7.} else if change_type {0.} else {18.};
+            let changes = if matches {2.} else {1.};
+            assert_eq!(result["values"],json!([owner,matches,changes,changes]),"step {seq}: {result}");
+        }
+    }
+}
+
+#[test]
+fn place_reassignment_notifies_only_changed_session_metadata() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,
+        "session_place":{"PlaceId":42,"GameId":77,"PlaceVersion":819,"CreatorId":7,"CreatorType":1},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game","properties":{"PlaceVersion":123}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        changes={GameId=0,PlaceVersion=0,CreatorId=0,CreatorType=0}
+        for key in changes do
+            game:GetPropertyChangedSignal(key):Connect(function() changes[key]+=1 end)
+        end
+        assert(game.GameId==77 and game.PlaceVersion==123 and game.CreatorType==Enum.CreatorType.Group)
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    for (seq,place,count) in [(1,43,1),(2,44,1),(3,42,2),(4,43,3),(5,42,4)] {
+        let mut fields = json!({"PlaceId":place});
+        if seq == 4 { fields["GameId"] = json!(91); }
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"game","sequence":seq,"fields":fields}
+            ]}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":r#"
+            return game.GameId,game.PlaceVersion,game.CreatorId,game.CreatorType==Enum.CreatorType.Group,
+                changes.GameId,changes.PlaceVersion,changes.CreatorId,changes.CreatorType
+        "#}));
+        let game_id = if seq >= 4 { 91. } else if place == 42 { 77. } else { 0. };
+        assert_eq!(result["values"],json!([game_id,123.,if place==42 {7.} else {0.},place==42,
+            count.min(3) as f64,0.,count as f64,count as f64]),"step {seq}: {result}");
+    }
+}
+
+#[test]
+fn script_preferences_compare_against_visible_host_values() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,
+        "client_api":{"clientSettings":{"MouseSensitivity":2.5,"GamepadCameraSensitivity":1.75,
+            "SavedQualityLevel":7,"CameraYInverted":true}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        gs=UserSettings().GameSettings
+        assert(gs.MouseSensitivity==2.5 and gs:GetCameraYInvertValue()==-1)
+        counts={0,0,0,0}
+        for i,key in {"MouseSensitivity","GamepadCameraSensitivity","SavedQualityLevel","CameraYInverted"} do
+            gs:GetPropertyChangedSignal(key):Connect(function() counts[i]+=1 end)
+        end
+        gs.MouseSensitivity=2.5
+        gs.GamepadCameraSensitivity=1
+        gs.SavedQualityLevel=Enum.SavedQualitySetting.QualityLevel7
+        gs.CameraYInverted=false
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    let result = command(&mut session,json!({"op":"execute","source":r#"
+        return counts[1],counts[2],counts[3],counts[4],
+            gs.MouseSensitivity,gs.GamepadCameraSensitivity,gs:GetCameraYInvertValue(),
+            gs.SavedQualityLevel==Enum.SavedQualitySetting.QualityLevel7
+    "#}));
+    assert_eq!(result["values"],json!([0.,1.,0.,1.,2.5,1.,1.,true]),"{result}");
+}
+
+#[test]
+fn player_host_properties_follow_identity_binding_and_locale_service() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"services":{"LocalizationService":"loc"},
+        "client_api":{"clientSettings":{"RobloxLocaleId":"fr-FR"},
+            "playerLocales":{"8":"de-DE"},"partyId":{"8":"blue"},"initialPartyId":{"7":"red"}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"loc","class_name":"LocalizationService","name":"LocalizationService","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":7}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        p=game.Tester
+        locales,parties=0,0
+        p:GetPropertyChangedSignal("LocaleId"):Connect(function() locales+=1 end)
+        p:GetPropertyChangedSignal("PartyId"):Connect(function() parties+=1 end)
+        return p.LocaleId,p.PartyId
+    "#}));
+    assert_eq!(setup["values"],json!(["en-us","red"]),"{setup}");
+    for (seq,id,fields,binding,locale,party,l,p) in [
+        (1,"p",json!({}),Some("p"),"fr-fr","red",1.,0.),
+        (2,"loc",json!({"RobloxLocaleId":"ja-JP"}),Some("p"),"ja-jp","red",2.,0.),
+        (3,"p",json!({"UserId":8}),Some("p"),"de-de","blue",3.,1.),
+        (4,"p",json!({"PartyId":"other","LocaleId":"de-de"}),None,"de-de","blue",3.,1.),
+        (5,"p",json!({"UserId":7}),None,"de-de","other",3.,2.),
+        (6,"p",json!({"PartyId":""}),None,"de-de","",3.,3.),
+    ] {
+        let actions = if seq==1 { json!([]) } else {
+            json!([{"kind":"set","id":id,"sequence":seq,"fields":fields}])
+        };
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"local_player":binding,"actions":actions}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return p.LocaleId,p.PartyId,locales,parties"}));
+        assert_eq!(result["values"],json!([locale,party,l,p]),"step {seq}: {result}");
+    }
+}
+
+#[test]
+fn received_user_id_refreshes_appearance_and_local_session_defaults() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"local_player":"p",
+        "session_player":{"user":7,"properties":{"CharacterAppearanceId":83,"AccountAge":100}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":0}},
+            {"id":"q","class_name":"Player","name":"Other","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":0}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        p,q=game.Tester,game.Other
+        a,b,c=0,0,0
+        p:GetPropertyChangedSignal("CharacterAppearanceId"):Connect(function() a+=1 end)
+        p:GetPropertyChangedSignal("AccountAge"):Connect(function() b+=1 end)
+        q:GetPropertyChangedSignal("CharacterAppearanceId"):Connect(function() c+=1 end)
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    for (step,user,appearance,count) in [(1,7,83,1),(2,7,83,1),(3,9,9,2),(4,7,83,3)] {
+        let seq = step*2;
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"p","sequence":seq-1,"fields":{"UserId":user}},
+                {"kind":"set","id":"q","sequence":seq,"property":"UserId","value":user+10}
+            ]}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return p.CharacterAppearanceId,q.CharacterAppearanceId,a,b,c"}));
+        assert_eq!(result["values"],json!([appearance as f64,(user+10) as f64,count as f64,
+            count as f64,count as f64]),"step {step}: {result}");
+    }
+}
+
+#[test]
+fn player_binding_notifies_only_changed_session_defaults() {
+    let mut session = Session::new();
+    command(&mut session,json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":0,"session_player":{"user":7,"properties":{
+            "CharacterAppearanceId":83,"AccountAge":100,"HasVerifiedBadge":true}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":7,"HasVerifiedBadge":false}},
+            {"id":"q","class_name":"Player","name":"Other","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":8}}]
+    }}));
+    let setup = command(&mut session,json!({"op":"execute","source":r#"
+        p=game.Tester
+        changes={CharacterAppearanceId=0,AccountAge=0,HasVerifiedBadge=0}
+        for key in changes do
+            p:GetPropertyChangedSignal(key):Connect(function() changes[key]+=1 end)
+        end
+        other=0
+        game.Other.Changed:Connect(function(k) if changes[k] then other+=1 end end)
+    "#}));
+    assert_eq!(setup["ok"],true,"{setup}");
+    for (seq, binding, appearance, count) in [
+        (1,Some("p"),83,1), (2,Some("p"),83,1), (3,Some("q"),7,2),
+        (4,Some("p"),83,3), (5,None,7,4), (6,Some("p"),95,5),
+    ] {
+        let actions = if seq == 6 { json!([{"kind":"set","id":"p","sequence":seq,
+            "fields":{"CharacterAppearanceId":95,"AccountAgeReplicate":50}}]) } else { json!([]) };
+        let update = command(&mut session,json!({"op":"update","delta":{
+            "version":1,"delta":true,"sequence":seq,"local_player":binding,"actions":actions}}));
+        assert_eq!(update["ok"],true,"{update}");
+        let result = command(&mut session,json!({"op":"execute","source":
+            "return p.CharacterAppearanceId,changes.CharacterAppearanceId,changes.AccountAge,changes.HasVerifiedBadge,other"}));
+        assert_eq!(result["values"],json!([appearance as f64,count as f64,count as f64,0.,0.]),"step {seq}: {result}");
     }
 }
 

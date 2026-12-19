@@ -50,6 +50,11 @@ fn prune_far_drops_only_pristine_far_parts() {
              "properties":{},"received_creation_complete":true}}
         ]}))
         .unwrap();
+    // Move both parts across the keep radius without overwriting the spawn CFrame.
+    store.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+        {"kind":"set","sequence":10,"id":"near","fields":{"ReplicationPV":{"position":[6000,0,0],"rotation":1}}},
+        {"kind":"set","sequence":11,"id":"far","fields":{"ReplicationPV":{"position":[0,0,0],"rotation":1}}}
+    ]})).unwrap();
     let schema = Schema {
         version: 3,
         flags: 0,
@@ -65,7 +70,7 @@ fn prune_far_drops_only_pristine_far_parts() {
     };
     let projection = ProjectionContext::new(&schema, HashMap::new()).unwrap();
     let view = SharedWorldView::projected(store.view(), projection);
-    let snapshot = serde_json::json!({"version":1,"sequence":9,"nodes":[]});
+    let snapshot = serde_json::json!({"version":1,"sequence":11,"nodes":[]});
     let world: WorldRef = Rc::new(RefCell::new(
         World::from_snapshot(&snapshot, Some(&view)).unwrap(),
     ));
@@ -84,11 +89,10 @@ fn prune_far_drops_only_pristine_far_parts() {
     let mut changed: Vec<String> = world.borrow().nodes.take_changes().expect("logged ids")
         .iter().map(|(id, _)| String::from(id)).collect();
     changed.sort();
-    assert_eq!(changed, ["far", "far_mesh"]);
-    // Near and non-geometry Folder keep wrappers; far Part and MeshPart drop back to projected stubs.
-    assert!(world.borrow().nodes.peek("near").is_some());
+    assert_eq!(changed, ["far_mesh", "near"]);
+    assert!(world.borrow().nodes.peek("near").is_none());
     assert!(world.borrow().nodes.peek("far_folder").is_some());
-    assert!(world.borrow().nodes.peek("far").is_none());
+    assert!(world.borrow().nodes.peek("far").is_some());
     assert!(world.borrow().nodes.peek("far_mesh").is_none());
     // Second pass is a no-op and leaves the epoch alone.
     let before = world.borrow().nodes.epoch();

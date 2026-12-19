@@ -568,19 +568,13 @@ fn balance(
         } else if !pivot(&joints[i]) {
             let d = len3(gap);
             if let Some((motor, h)) = chain::motor(&joints[i]).zip(drive) {
-                if d < 1e-9 {
-                    return false;
-                }
-                let n = scale3(gap, d.recip());
+                let n = separation_axis(gap, d, speed);
                 let (desired, limit) = motor.command(d, h);
                 cap = limit;
                 axis = Some(n);
                 speed = scale3(n, dot3(speed, n) - desired);
             } else if let Some((target, sign, limited)) = chain::stop(&joints[i], d) {
-                if d < 1e-9 {
-                    return false;
-                }
-                let n = scale3(gap, sign / d);
+                let n = chain::distance_axis(&joints[i], &frame, gap, d, speed, sign);
                 axis = Some(n);
                 unilateral = limited;
                 gap = scale3(n, sign * (d - target));

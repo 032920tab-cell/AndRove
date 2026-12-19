@@ -320,7 +320,7 @@ impl ProjectedNode {
 
     #[inline]
     pub fn property_cframe(&self, key: &str) -> Option<([f64; 3], Option<[f64; 9]>)> {
-        self.node.property_cframe(key)
+        self.node.property_cframe_with_axes(key)
     }
 
     #[inline]
@@ -328,18 +328,20 @@ impl ProjectedNode {
         self.node.metadata_u64(section, key)
     }
 
-    /// Zero-JSON projected `Size` (`Vector3`), resolving lowercase wire `size`
-    /// (schema type 22) when `Size` itself is absent.
+    pub(crate) fn size_key(&self) -> Result<Option<&'static str>, String> {
+        rove_client_core::runtime_snapshot::projected_size_key(
+            &self.node,
+            self.context.property_types.get(self.class_name()),
+        )
+    }
+
+    /// Read the newest size without materializing the property map.
     #[inline]
     pub fn projected_size_vec3(&self) -> Option<[f64; 3]> {
         if matches!(self.class_property_type("Size"), Some(27 | 51 | 57)) {
             return None;
         }
-        let v = self.node.property_vec3("Size").or_else(|| {
-            (!self.node.has_property("Size") && self.class_property_type("size") == Some(22))
-                .then(|| self.node.property_vec3("size"))
-                .flatten()
-        })?;
+        let v = self.node.property_vec3(self.size_key().ok()??)?;
         v.iter()
             .all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
             .then_some(v)
@@ -420,11 +422,11 @@ impl ProjectedNode {
     /// `CFrame` vs `ReplicationPV` revision precedence.
     #[inline]
     pub fn projected_cframe(&self) -> Option<([f64; 3], [f64; 9])> {
-        let cf = self.node.property_cframe("CFrame");
+        let cf = self.property_cframe("CFrame");
         if cf.is_none() && self.node.has_property("CFrame") {
             return None;
         }
-        let rp = self.node.property_cframe("ReplicationPV");
+        let rp = self.property_cframe("ReplicationPV");
         if rp.is_none() && self.node.has_property("ReplicationPV") {
             return None;
         }
@@ -687,6 +689,112 @@ mod tests {
             lr_types: vec![],
             parent_property_id: 3,
             decoded_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn packed_motion_matches_export_with_partial_or_overridden_components() {
+        let schema = schema();
+        let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        for (pair, speed) in [
+            (json!([[32,0x7ff00000u32],null]), Some(2.)),
+            (json!([null,[0,0]]), Some(0.)),
+            (json!([[0,12],[0,0]]), None),
+        ] {
+            let raw = json!({"version":1,"sequence":3,"nodes":[{
+                "id":"p","class_name":"Part","properties":{
+                    "ReplicationPV":{"position":[4,5,6],"rotation":1,"packed_velocities":pair},
+                    "AssemblyAngularVelocity":{"$vector3":[0,9,0]}
+                },"property_revisions":{"ReplicationPV":2,"AssemblyAngularVelocity":3}
+            }]});
+            let store = WorldStore::from_snapshot(&raw).unwrap();
+            let view = SharedWorldView::projected(store.view(), context.clone());
+            let node = view.lookup_node("p").unwrap();
+            let export = build_runtime_snapshot(&schema, &raw, &RuntimeSnapshotMetadata::default()).unwrap();
+            let part = &export["nodes"][0];
+            for key in ["AssemblyLinearVelocity","Velocity","AssemblyAngularVelocity","RotVelocity"] {
+                let expected = match key {
+                    "AssemblyAngularVelocity" => Some(json!({"$vector3":[0,9,0]})),
+                    "RotVelocity" => Some(json!({"$vector3":[0.,0.,0.]})),
+                    _ => speed.map(|x| json!({"$vector3":[x,0.,0.]})),
+                };
+                assert_eq!(node.property(key).unwrap(), expected, "{key}");
+                assert_eq!(part["properties"].get(key), expected.as_ref(), "{key}");
+                assert_eq!(node.revision(key).unwrap(), part["property_revisions"].get(key).cloned());
+                assert_eq!(node.origin(key).unwrap(), part["origins"].get(key).cloned());
+            }
+        }
+    }
+
+    #[test]
+    fn projected_pv_matches_physics_for_all_compact_rotations() {
+        let schema = schema();
+        let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        for selector in (1..=24).map(|n| json!(n)).chain([json!("0000000000c0"),json!("0010001000c0")]) {
+            let pv = json!({"position":[4,5,6],"rotation":selector});
+            let expected = crate::live_physics::parse_frame_rotation(&pv).unwrap();
+            let raw = json!({"version":1,"sequence":2,"nodes":[{"id":"p","class_name":"Part",
+                "properties":{"CFrame":{"position":[0,0,0],"rotation_id":2},"ReplicationPV":pv},
+                "property_revisions":{"CFrame":1,"ReplicationPV":2}},
+                {"id":"moving","class_name":"Part","properties":{"ReplicationPV":{
+                    "position":[4,5,6],"rotation":selector,"decoded_velocities":[[1,2,3],[0,0,0]]
+                }}}]});
+            let store = WorldStore::from_snapshot(&raw).unwrap();
+            let view = SharedWorldView::projected(store.view(), context.clone());
+            let node = view.lookup_node("p").unwrap();
+            let frame = node.property("CFrame").unwrap().unwrap();
+            if selector.is_number() {
+                assert_eq!(frame["$cframe"]["rotation"], json!(expected), "{selector}");
+            }
+            assert_eq!(node.projected_cframe(), Some(([4.,5.,6.], expected)), "{selector}");
+            let moving = view.lookup_node("moving").unwrap();
+            assert_eq!(moving.projected_cframe(), node.projected_cframe(), "{selector}");
+            assert_eq!(moving.property("AssemblyLinearVelocity").unwrap(), Some(json!({"$vector3":[1,2,3]})));
+        }
+    }
+
+    #[test]
+    fn projected_compact_axes_match_received_rotation_decoder() {
+        let schema = schema();
+        let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        for id in 0..=37 {
+            let raw = json!({"version":1,"sequence":1,"nodes":[
+                {"id":"raw","class_name":"Part","properties":{"CFrame":{"position":[1,2,3],"rotation_id":id}}},
+                {"id":"wrapped","class_name":"Part","properties":{"CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":id,"packed_rotation":null}}}}
+            ]});
+            let store = WorldStore::from_snapshot(&raw).unwrap();
+            let view = SharedWorldView::projected(store.view(), context.clone());
+            let expected = rove_client_core::physics::axis_aligned_rotation(id).map(|r| ([1.,2.,3.], r));
+            for key in ["raw", "wrapped"] {
+                assert_eq!(view.lookup_node(key).unwrap().projected_cframe(), expected, "{key} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn projected_size_uses_newest_vector_and_preserves_ties() {
+        let schema = schema();
+        for (upper, lower, width) in [(1, 2, 8), (2, 2, 4), (3, 2, 4)] {
+            let raw = json!({"version":1,"sequence":3,"nodes":[{"id":"p","class_name":"Part",
+                "properties":{"Size":{"$vector3":[4,2,2]}, "size":{"$vector3":[8,2,2]}},
+                "origins":{"Size":"received","size":"received"},
+                "property_revisions":{"Size":upper,"size":lower}
+            }]});
+            let store = WorldStore::from_snapshot(&raw).unwrap();
+            let context = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+            let view = SharedWorldView::projected(store.view(), context);
+            let node = view.lookup_node("p").unwrap();
+            let expected = json!({"$vector3":[width,2,2]});
+            assert_eq!(node.projected_size_vec3(), Some([width as f64,2.,2.]));
+            assert_eq!(node.property("Size").unwrap(), Some(expected.clone()));
+            assert_eq!(node.revision("Size").unwrap(), Some(json!(upper.max(lower))));
+            let origin = if lower > upper { "derived_received" } else { "received" };
+            assert_eq!(node.origin("Size").unwrap(), Some(json!(origin)));
+            let snapshot = build_runtime_snapshot(&schema, &raw, &RuntimeSnapshotMetadata::default()).unwrap();
+            let exported = &snapshot["nodes"][0];
+            assert_eq!(exported["properties"]["Size"], expected);
+            assert_eq!(exported["origins"]["Size"], origin);
+            assert_eq!(exported["property_revisions"]["Size"], upper.max(lower));
         }
     }
 

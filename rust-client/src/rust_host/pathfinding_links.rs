@@ -5,7 +5,7 @@ use super::super::movement;
 use super::*;
 
 const MAX_LINKS: usize = 512;
-const STOP_LAYER: u8 = MAX_LAYERS_PER_CELL as u8 + 1;
+const STOP_LAYER: u16 = u16::MAX;
 
 pub(super) struct Anchors {
     ends: [[f64; 3]; 2],
@@ -57,10 +57,18 @@ pub(super) fn anchors(
                 .all(|i| p[i] >= bounds.low[i] && p[i] <= bounds.high[i])
                 .then_some(p)
         };
-        let Some(a) = anchor("Attachment0") else {
+        let modern = world.nodes.class_name(id) == Some("NavigationLink");
+        if modern {
+            let kind = prop("TraversalType");
+            let kind = kind.as_ref().and_then(Json::as_str).unwrap_or("Jump");
+            if params.traversal_types.as_ref().is_some_and(|set| !set.contains(kind))
+                || (kind == "Jump" && !params.can_jump) || (kind == "Climb" && !params.can_climb)
+            { continue; }
+        }
+        let Some(a) = anchor(if modern { "StartAttachment" } else { "Attachment0" }) else {
             continue;
         };
-        let Some(b) = anchor("Attachment1") else {
+        let Some(b) = anchor(if modern { "EndAttachment" } else { "Attachment1" }) else {
             continue;
         };
         let label = bounded_label(prop("Label"));
@@ -68,7 +76,7 @@ pub(super) fn anchors(
         if a == b || !cost.is_finite() {
             continue;
         }
-        let both = prop("IsBidirectional")
+        let both = prop(if modern { "Bidirectional" } else { "IsBidirectional" })
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         result.push(Anchors {
@@ -93,17 +101,10 @@ pub(super) fn project(
     let mut project_stop = |[x, y, z]: [f64; 3]| {
         // Accept markers just above the deck or embedded in its floor.
         // Unlike a query endpoint, never search sideways across open space.
-        nav.standing_surfaces_at(
-            x,
-            z,
-            y - params.height.clamp(4.0, 12.0),
-            y + STEP_CLIMB,
-            params,
-            &mut surfaces,
-        );
-        let (floor, cost, label) = surfaces
-            .drain(..)
-            .min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs()))?;
+        let (floor, _, _) = nav.supporting_storey(
+            [x, y, z], params.height.clamp(4.0, 12.0), STEP_CLIMB, params, &mut surfaces,
+        )?;
+        let (cost, label) = nav.evaluate_standing(x, floor, z, params)?;
         Some(Stop {
             pos: [x, floor, z],
             cost,
@@ -167,7 +168,46 @@ pub(super) fn stop(links: &[Link], key: NodeKey) -> Option<(&Stop, &str)> {
 pub(super) struct Estimate {
     finish: [f64; 3],
     walk: f32,
+    full_price_tail: f32,
+    discount_entries: Option<Bounds>,
+    gaps: [PaidAxis; 2],
     rides: Vec<Ride>,
+}
+
+// Collapse each discounted interval to zero length. The remaining X/Z
+// distance cannot exceed the full-price travel: discounted edges move
+// nowhere in this coordinate system, and other edges only get shorter.
+#[derive(Default)]
+struct PaidAxis {
+    spans: Vec<(f64, f64)>,
+    goal: f64,
+}
+
+impl PaidAxis {
+    fn prepare(&mut self, goal: f64) {
+        self.spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        self.spans.dedup_by(|next, prior| {
+            if next.0 > prior.1 { return false; }
+            prior.1 = prior.1.max(next.1);
+            true
+        });
+        // Store each interval's collapsed position and original end.
+        let mut removed = 0.;
+        for (low, high) in &mut self.spans {
+            *low -= removed;
+            removed = *high - *low;
+        }
+        self.goal = self.project(goal);
+    }
+
+    fn project(&self, p: f64) -> f64 {
+        let index = self.spans.partition_point(|&(_, end)| end < p);
+        let mapped = if index == 0 { p } else {
+            let (flat, end) = self.spans[index - 1];
+            flat + (p - end)
+        };
+        self.spans.get(index).map_or(mapped, |&(flat, _)| mapped.min(flat))
+    }
 }
 
 struct Ride {
@@ -179,23 +219,79 @@ struct Ride {
 }
 
 impl Estimate {
-    pub fn new(nav: &NavWorld, finish: [f64; 3]) -> Self {
+    pub fn new(nav: &NavWorld, finish: [f64; 3], radius: f64) -> Self {
         let mut result = Self {
             finish,
             walk: 1.,
+            full_price_tail: 0.,
+            discount_entries: None,
+            gaps: Default::default(),
             rides: Vec::new(),
         };
-        if nav.links.is_empty() {
-            return result;
-        }
+        // Discounted walking can beat a direct route even without links.
+        // A unit estimate would let A* close the goal before finding it.
         // Use costs of actual surfaces, not the names of unused cost entries.
         // Overlapping modifier zones can multiply the cost of a floor.
-        let mut walk = nav.solids.iter().map(|s| s.cost_mult).fold(1., f64::min);
+        // After the final discounted landing every edge costs at least its
+        // length. Bound that tail by the closest possible landing to the
+        // goal. Ignore height so surfaces on other storeys remain eligible.
+        let mut tail = f64::INFINITY;
+        let mut entries = Bounds { low: [f64::INFINITY; 3], high: [f64::NEG_INFINITY; 3] };
+        // The destination sets an edge's rate. Allow entry from one full
+        // jump (14 studs) or diagonal drop (6 cells of at most 2 studs).
+        let reach = 14_f64.max(6. * radius.clamp(1., 2.) * std::f64::consts::SQRT_2);
+        let mut extend = |bounds: Bounds, pad: f64| {
+            for i in [0, 2] {
+                entries.low[i] = entries.low[i].min(bounds.low[i] - pad);
+                entries.high[i] = entries.high[i].max(bounds.high[i] + pad);
+            }
+        };
+        let mut include = |bounds: Bounds, pad: f64| {
+            extend(bounds, pad + reach);
+            for (axis, i) in result.gaps.iter_mut().zip([0, 2]) {
+                axis.spans.push((bounds.low[i] - pad - reach, bounds.high[i] + pad + reach));
+            }
+            let gap = |i: usize| (bounds.low[i] - finish[i])
+                .max(finish[i] - bounds.high[i]).max(0.);
+            tail = tail.min((gap(0).hypot(gap(2)) - pad).max(0.));
+        };
+        let mut walk = 1_f64;
+        for solid in &nav.solids {
+            if solid.cost_mult < 1. {
+                walk = walk.min(solid.cost_mult);
+                include(solid.bounds, 0.01);
+            }
+        }
         for zone in &nav.zones {
-            walk *= zone.cost_mult.min(1.);
+            if zone.cost_mult < 1. {
+                walk *= zone.cost_mult;
+                include(zone.bounds, zone_radius(radius, zone.clearance_scale));
+            }
         }
         let walk = walk as f32;
         result.walk = walk;
+        if walk < 1. {
+            // Even a fare above the cheapest floor can shorten this tail.
+            for link in nav.links.iter().filter(|l| l.cost < 1.) {
+                let pickup = link.stops[0].pos;
+                let arrival = link.stops[1].pos;
+                for (axis, i) in result.gaps.iter_mut().zip([0, 2]) {
+                    axis.spans.push((pickup[i].min(arrival[i]), pickup[i].max(arrival[i])));
+                }
+                extend(Bounds { low: pickup, high: pickup }, 0.);
+                tail = tail.min(f64::from(distance(link.stops[1].pos, finish)));
+                if link.both {
+                    let pickup = link.stops[1].pos;
+                    extend(Bounds { low: pickup, high: pickup }, 0.);
+                    tail = tail.min(f64::from(distance(link.stops[0].pos, finish)));
+                }
+            }
+            result.full_price_tail = tail as f32;
+            result.discount_entries = Some(entries);
+            for (axis, i) in result.gaps.iter_mut().zip([0, 2]) {
+                axis.prepare(finish[i]);
+            }
+        }
         let rides = &mut result.rides;
         for link in &nav.links {
             if link.cost >= walk {
@@ -239,10 +335,24 @@ impl Estimate {
 
     #[inline]
     pub fn at(&self, p: [f64; 3]) -> f32 {
-        let mut best = self.walk * distance(p, self.finish);
+        let direct = distance(p, self.finish);
+        let mut best = self.walk * direct;
         for ride in &self.rides {
             if ride.remaining < best {
                 best = best.min(self.walk * distance(p, ride.from) + ride.remaining);
+            }
+        }
+        // The full-price prefix and suffix are disjoint even when the
+        // route uses only one discount. A route with none costs at least
+        // the direct distance.
+        if let Some(entries) = self.discount_entries {
+            let gap = |i: usize| (entries.low[i] - p[i]).max(p[i] - entries.high[i]).max(0.);
+            let prefix = gap(0).hypot(gap(2)) as f32;
+            best = best.max(direct.min(prefix + self.full_price_tail));
+            if best < direct && self.gaps.iter().any(|axis| axis.spans.len() > 1) {
+                let [x, z] = &self.gaps;
+                let paid = (x.project(p[0]) - x.goal).hypot(z.project(p[2]) - z.goal);
+                best = best.max(direct.min(paid as f32));
             }
         }
         best
@@ -357,13 +467,12 @@ impl Graph {
                             continue;
                         }
                         let cols = layers(gx, gz);
-                        for layer in 0..cols.len {
-                            let floor = &cols.items[layer as usize];
+                        for (layer, floor) in cols.iter().enumerate() {
                             let p = [x, floor.y as f64, z];
                             if (p[1] - stop.pos[1]).abs() > STEP_CLIMB {
                                 continue;
                             }
-                            let grid = NodeKey { gx, gz, layer };
+                            let grid = NodeKey { gx, gz, layer: layer as u16 };
                             if check_walk_step(nav, params, p, stop.pos) {
                                 graph.connect(grid, here, stop.pos, stop.cost as f32, ACTION_WALK);
                             }

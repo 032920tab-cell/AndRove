@@ -60,13 +60,21 @@ type ObservedProperty = (String, &'static str, Value);
 fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<Value> {
     match key {
         "PartyId" => Some(Value::String(party_id(lua, ctx, id))),
-        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" | "Fullscreen" =>
+        // Compare the same effective values as the solver, including
+        // received properties and script overrides ahead of host defaults.
+        "Gravity" | "AirDensity" | "AirTurbulenceIntensity" | "GlobalWind"
+        | "FallHeightEnabled" | "FallenPartsDestroyHeight" | "TouchesUseCollisionGroups" => {
+            world::get_property(ctx, id, key).ok()
+        }
+        _ if services::is_game_preference(key) =>
             services::game_preference(lua, ctx, id, key),
         "CreatorId" | "CreatorType" => {
             let (owner, kind) = services::product_info::place_creator(lua, ctx, id).unwrap_or((0, "User"));
             Some(if key == "CreatorId" { owner.into() } else { kind.into() })
         }
-        _ => services::host_locale(lua, ctx, id, key).map(Value::String),
+        "LocaleId" | "RobloxLocaleId" | "SystemLocaleId" =>
+            services::host_locale(lua, ctx, id, key).map(Value::String),
+        _ => services::player_stream::observed_setting(lua, ctx, id, key),
     }
 }
 
@@ -77,8 +85,17 @@ fn observed_properties(
 ) -> Vec<ObservedProperty> {
     let settings = changed("clientSettings");
     let products = changed("productInfo");
+    let workspace = changed("workspaceSettings");
     let fields = [
+        ("Workspace", "Gravity", "property:Gravity", workspace),
+        ("Workspace", "AirDensity", "property:AirDensity", workspace),
+        ("Workspace", "AirTurbulenceIntensity", "property:AirTurbulenceIntensity", workspace),
+        ("Workspace", "GlobalWind", "property:GlobalWind", workspace),
+        ("Workspace", "FallHeightEnabled", "property:FallHeightEnabled", workspace),
+        ("Workspace", "FallenPartsDestroyHeight", "property:FallenPartsDestroyHeight", workspace),
+        ("Workspace", "TouchesUseCollisionGroups", "property:TouchesUseCollisionGroups", workspace),
         ("DataModel", "CreatorId", "property:CreatorId", products),
+        ("Player", "FrustumStreaming", "property:FrustumStreaming", changed("frustumStreaming")),
         ("DataModel", "CreatorType", "property:CreatorType", products),
         ("Player", "PartyId", "property:PartyId", changed("partyId") || changed("initialPartyId")),
         ("Player", "LocaleId", "property:LocaleId", settings || changed("playerLocales")),
@@ -89,8 +106,11 @@ fn observed_properties(
         ("UserGameSettings", "GamepadCameraSensitivity", "property:GamepadCameraSensitivity", settings),
         ("UserGameSettings", "SavedQualityLevel", "property:SavedQualityLevel", settings),
         ("UserGameSettings", "Fullscreen", "property:Fullscreen", settings),
+        ("UserGameSettings", "MasterVolume", "property:MasterVolume", settings),
     ];
-    let mut names: Vec<_> = fields.iter().filter(|f| f.3).map(|f| f.2).collect();
+    let fields = fields.into_iter().chain(services::player_stream::SETTINGS.iter()
+        .map(|&(key, _, signal)| ("Workspace", key, signal, workspace)));
+    let mut names: Vec<_> = fields.clone().filter(|f| f.3).map(|f| f.2).collect();
     if names.is_empty() {
         return Vec::new();
     }
@@ -122,6 +142,16 @@ fn observed_properties(
     before
 }
 
+pub(super) fn refresh_video_frames(lua: &Lua, ctx: &world::WorldRef) -> Result<(), String> {
+    let frames = ctx.borrow().nodes.class_ids("VideoFrame");
+    for id in frames {
+        if ctx.borrow().nodes.is_live(&id) {
+            super::engine_methods::sync_video_frame(lua, ctx, &id).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn notify_properties(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -142,6 +172,140 @@ fn notify_properties(
 }
 
 const SUBSCRIPTION_EVENT: &str = "UserSubscriptionStatusChanged";
+
+#[cfg(test)]
+#[test]
+fn gamepad_snapshot_and_hotplug_updates_reconcile_only_changed_slots() {
+    use serde_json::json;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "input_capabilities":{"GamepadEnabled":true},
+        "client_api":{"connectedGamepads":["Gamepad3","Gamepad1"],
+            "gamepadKeys":{"Gamepad3":["ButtonA"]},"haptics":{"Gamepad1":["Large"]}},
+        "services":{"Workspace":"ws","UserInputService":"uis"},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"uis","class_name":"UserInputService","name":"UserInputService","parent":"game"}
+        ]
+    }),32).unwrap();
+    let setup = vm.execute_control(r#"
+        u=game:GetService("UserInputService")
+        h=game:GetService("HapticService")
+        p=Enum.UserInputType
+        active=u:GetGamepadState(p.Gamepad3)[1]
+        changes={}
+        u.GamepadConnected:Connect(function(k) table.insert(changes,"+"..k.Name) end)
+        u.GamepadDisconnected:Connect(function(k) table.insert(changes,"-"..k.Name) end)
+        local slots=u:GetConnectedGamepads()
+        return #slots,slots[1].Name,slots[2].Name,active.KeyCode.Name,h:IsVibrationSupported(p.Gamepad1)
+    "#.into(),500).unwrap();
+    assert_eq!(setup["values"],json!([2.,"Gamepad1","Gamepad3","ButtonA",true]));
+    for invalid in [json!(["Gamepad1","Gamepad1"]),json!(["Gamepad9"]),json!("Gamepad2")] {
+        assert!(vm.patch_client_data(json!({"connectedGamepads":invalid,"haptics":null})).is_err());
+    }
+    let check=vm.execute_control("return #changes,h:IsVibrationSupported(p.Gamepad1)".into(),500).unwrap();
+    assert_eq!(check["values"],json!([0.,true]));
+    for slots in [json!(["Gamepad3","Gamepad8"]),json!(["Gamepad8","Gamepad3"])] {
+        vm.patch_client_data(json!({"connectedGamepads":slots})).unwrap();
+        vm.step_frame().unwrap();
+    }
+    let check=vm.execute_control(r#"
+        return table.concat(changes,","),active==u:GetGamepadState(p.Gamepad3)[1],
+            u:GetGamepadConnected(p.Gamepad8),h:IsVibrationSupported(p.Gamepad1)
+    "#.into(),500).unwrap();
+    assert_eq!(check["values"],json!(["+Gamepad8,-Gamepad1",true,true,false]));
+    vm.patch_client_data(json!({"connectedGamepads":null})).unwrap();
+    vm.step_frame().unwrap();
+    let check=vm.execute_control("return #changes,#u:GetConnectedGamepads()".into(),500).unwrap();
+    assert_eq!(check["values"],json!([4.,0.]));
+}
+
+#[cfg(test)]
+#[test]
+fn streaming_patch_signals_compare_typed_values_and_defaults() {
+    use serde_json::json;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "services":{"Workspace":"ws","Players":"players"},"local_player":"p",
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game",
+             "properties":{"StreamingTargetRadius":256}},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"players","properties":{"UserId":7}}
+        ]
+    }),32).unwrap();
+    let setup = vm.execute_control(r#"
+        counts = {0,0,0,0,0,0}
+        for i,key in {"StreamingEnabled","StreamingMinRadius","StreamOutBehavior","InsertPoint","StreamingTargetRadius","FrustumStreaming"} do
+            local object = if i == 6 then game.Players.LocalPlayer else workspace
+            object:GetPropertyChangedSignal(key):Connect(function() counts[i] += 1 end)
+        end
+        return true
+    "#.into(),500).unwrap();
+    assert_eq!(setup["values"], json!([true]));
+    let mut patch = json!({"workspaceSettings":{"StreamingEnabled":true,"StreamingMinRadius":128,
+        "StreamOutBehavior":"LowMemory","InsertPoint":[1,2,3],"StreamingTargetRadius":512},
+        "frustumStreaming":{"7":"Enabled"}});
+    let mut check = |patch, expected| {
+        vm.patch_client_data(patch).unwrap();
+        vm.step_frame().unwrap();
+        let reply = vm.execute_control("return table.concat(counts, ',')".into(),500).unwrap();
+        assert_eq!(reply["values"],json!([expected]));
+    };
+    check(patch.clone(),"1,1,1,1,0,1");
+    patch["workspaceSettings"]["StreamOutBehavior"] = json!(1);
+    patch["workspaceSettings"]["InsertPoint"] = json!({"$vector3":[1,2,3]});
+    patch["frustumStreaming"]["7"] = json!({"name":"Enabled","value":1});
+    check(patch,"1,1,1,1,0,1");
+    check(json!({"workspaceSettings":{"StreamingMinRadius":-1},"frustumStreaming":null}),"2,2,2,2,0,2");
+    check(json!({"workspaceSettings":null}),"2,2,2,2,0,2");
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_physics_patches_notify_effective_values_once() {
+    use serde_json::json;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "services":{"Workspace":"ws"},
+        "client_api":{"workspaceSettings":{"Gravity":30,"GlobalWind":[0,0,0],"FallHeightEnabled":true}},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game",
+             "properties":{"AirDensity":0.01}}
+        ]
+    }),32).unwrap();
+    let setup = vm.execute_control(r#"
+        workspace.FallenPartsDestroyHeight = -200
+        changes, gravity = {}, {}
+        workspace.Changed:Connect(function(key)
+            if key == "Gravity" or key == "GlobalWind" or key == "FallHeightEnabled"
+                or key == "AirDensity" or key == "FallenPartsDestroyHeight" then
+                table.insert(changes,key)
+            end
+        end)
+        workspace:GetPropertyChangedSignal("Gravity"):Connect(function()
+            table.insert(gravity,workspace.Gravity + workspace.GlobalWind.X)
+        end)
+        return workspace.Gravity
+    "#.into(),500).unwrap();
+    assert_eq!(setup["values"], json!([30.]));
+    let patch = json!({"workspaceSettings":{"Gravity":60,"GlobalWind":[5,0,0],
+        "FallHeightEnabled":false,"AirDensity":0.1,"FallenPartsDestroyHeight":-100}});
+    for _ in 0..2 {
+        vm.patch_client_data(patch.clone()).unwrap();
+        vm.step_frame().unwrap();
+    }
+    let read = "table.sort(changes); return table.concat(changes,','), #gravity, gravity[1]";
+    let report = vm.execute_control(read.into(),500).unwrap();
+    assert_eq!(report["values"],json!(["FallHeightEnabled,GlobalWind,Gravity",1.,65.]));
+    vm.patch_client_data(json!({"workspaceSettings":null})).unwrap();
+    vm.step_frame().unwrap();
+    let report = vm.execute_control("return #gravity, gravity[2] == workspace.Gravity, #changes".into(),500).unwrap();
+    assert_eq!(report["values"],json!([2.,true,6.]));
+}
 
 fn subscription_status(
     provider: Option<&dyn Provider>, data: Option<&Value>, user: i64, key: &str, plan: &str,
@@ -375,6 +539,11 @@ pub trait Provider: 'static {
     /// Optional Normalizations maps canonical nonzero signed decimal keys
     /// (absolute value below 2^53) to {Offset, Scale} buffers of the same
     /// dimension. Key zero always uses the top-level transform.
+    /// `animatedImages` maps decimal asset IDs to {Frames:[name,...],
+    /// Clips:{name:[{FrameName,Duration},...]}, DefaultClip?:name,
+    /// FrameImages?:{name:"rbxassetid://ID"}}. Durations are seconds.
+    /// `textDocuments` takes a decimal asset ID and returns a UTF-8 string
+    /// admitted for this session. No filesystem paths or external URLs.
     /// `imageAssets` and `imageVersions` take asset and asset version IDs
     /// respectively. Supply {Width, Height, RgbaBase64} with 1–1024 pixels
     /// per side and tightly packed row-major RGBA8 bytes (standard Base64).
@@ -460,7 +629,7 @@ pub trait Provider: 'static {
     /// `clientSettings.CorescriptLocalizations` lists world node IDs of
     /// public core LocalizationTables in lookup order (at most 4096).
     /// The same topic accepts Fullscreen and CameraYInverted (bool), MouseSensitivity
-    /// and GamepadCameraSensitivity (numbers), and SavedQualityLevel
+    /// and GamepadCameraSensitivity (numbers), MasterVolume (0–1), and SavedQualityLevel
     /// (SavedQualitySetting code, 0 for automatic). Local edits win.
     /// `friendsOnline` and `friendsInUniverse` take a decimal user ID and
     /// return ordered online friend IDs or presence records with VisitorId.
@@ -496,6 +665,8 @@ pub trait Provider: 'static {
     /// `userThumbnails` keys are userId/ThumbnailType/ThumbnailSize (or
     /// scoped/experienceId/ followed by that key). Supply {Content, IsReady},
     /// a thumbnail service row or {data:[...]} with one matching targetId.
+    /// inputDevices maps a logical input name and GUID to a boolean.
+    /// These records describe local selections only; they grant no audio access.
     /// Unkeyed teleportArrival is read once per world. Supply only client-
     /// visible data: {guiId: local ScreenGui node ID, data: teleport value,
     /// settings: map of values carried into this experience}.
@@ -635,7 +806,10 @@ pub(super) fn lookup(
         | "userInfo"
         | "userThumbnails"
         | "workspaceSettings"
+        | "textDocuments"
+        | "animatedImages"
         | "clientSettings"
+        | "inputDevices"
         | "playerLocales"
         | "translations"
         | "localizationEntries"
@@ -654,6 +828,32 @@ pub(super) fn lookup(
     host.0.lookup(Query { topic, key, subkey })
 }
 
+/// Invalid actuator metadata must not power the joint or remove its passive stops.
+pub(crate) fn actuator_mode(raw: &Value) -> i64 {
+    i64::from(enum_code("ActuatorType", raw).unwrap_or(0))
+}
+
+/// Resolve host enum records without requiring a Lua state in the solver.
+/// When both representations are supplied they must identify the same item.
+pub(crate) fn enum_code(kind: &str, raw: &Value) -> Option<i32> {
+    let item = raw.get("$enum").unwrap_or(raw);
+    if item.get("type").is_some_and(|ty| ty != kind) {
+        return None;
+    }
+    let label = item.get("name").unwrap_or(item).as_str();
+    let number = item.get("value").unwrap_or(item).as_i64();
+    if (item.get("name").is_some() && label.is_none())
+        || (item.get("value").is_some() && number.is_none()) {
+        return None;
+    }
+    if let Some(n) = number {
+        let name = super::enums::catalog_name(kind, n)?;
+        return label.is_none_or(|s| s == name).then_some(n as i32);
+    }
+    let label = label?;
+    super::enums::catalog_iter(kind)?.find(|&(name, _)| name == label).map(|(_, n)| n)
+}
+
 // Missing topics and missing keys in partial maps allow provider fallback.
 // A present non-map is a mask, not a missing key. A null patch removes the
 // topic before reads reach this point, restoring fallback.
@@ -662,6 +862,16 @@ fn snapshot_entry<'a>(api: &'a Value, topic: &str, key: &str) -> Option<&'a Valu
         Value::Object(rows) => rows.get(key),
         _ => Some(&Value::Null),
     }
+}
+
+pub(super) fn document_available(lua: &Lua, ctx: &super::world::WorldRef, uri: &str) -> bool {
+    let Some(id) = super::engine_methods::asset_uri_id(uri) else { return false };
+    let key = id.to_string();
+    // Preloading only needs the type. Don't copy potentially large document bodies.
+    if let Some(row) = snapshot_entry(&ctx.borrow().snapshot["client_api"], "textDocuments", &key) {
+        return row.is_string();
+    }
+    lookup(lua, "textDocuments", Some(&key), None).is_some_and(|row| row.is_string())
 }
 
 // Public display records only. Host keys are decimal IDs and ASCII-lowercase
@@ -1001,7 +1211,7 @@ pub(super) fn resolve_profiles(
     let mut out = HashMap::new();
     let mut missing = HashSet::new();
     for uid in ids {
-        if uid <= 0 {
+        if !(1..(1 << 53)).contains(&uid) {
             continue;
         }
         match keyed_record(lua, ctx, "userInfo", &uid.to_string()) {
@@ -1076,6 +1286,13 @@ pub(super) fn profile_id_matches(row: &Value, uid: i64) -> bool {
 }
 
 pub(super) fn profile_fields(row: &Value, uid: i64) -> Option<(&str, &str, bool)> {
+    let (username, display, verified) = partial_profile(row, uid)?;
+    let username = username?;
+    Some((username, display.unwrap_or(username), verified))
+}
+
+// Keep missing names distinct until all chunks of a friend list are merged.
+pub(super) fn partial_profile(row: &Value, uid: i64) -> Option<(Option<&str>, Option<&str>, bool)> {
     let fields = row.as_object()?;
     if !profile_id_matches(row, uid) {
         return None;
@@ -1085,22 +1302,19 @@ pub(super) fn profile_fields(row: &Value, uid: i64) -> Option<(&str, &str, bool)
         let first = values.next();
         values.all(|v| Some(v) == first).then_some(first)
     };
-    let username = agreed(&["Username", "username", "name"])??.as_str()?;
-    if username.is_empty() || username.len() > 64 {
-        return None;
-    }
-    let display = match agreed(&["DisplayName", "displayName", "display_name"])? {
-        Some(value) => value.as_str()?,
-        None => username,
+    let username = match agreed(&["Username", "username", "name"])? {
+        Some(value) => Some(value.as_str().filter(|s| !s.is_empty() && s.len() <= 64)?),
+        None => None,
     };
-    if display.len() > 256 {
-        return None;
-    }
+    let display = match agreed(&["DisplayName", "displayName", "display_name"])? {
+        Some(value) => Some(value.as_str().filter(|s| s.len() <= 256)?).filter(|s| !s.is_empty()),
+        None => None,
+    };
     let verified = match agreed(&["HasVerifiedBadge", "hasVerifiedBadge", "has_verified_badge"])? {
         Some(value) => value.as_bool()?,
         None => false,
     };
-    Some((username, if display.is_empty() { username } else { display }, verified))
+    Some((username, display, verified))
 }
 
 #[derive(Default)]
@@ -1113,7 +1327,7 @@ impl ProfileIndex {
             let mut names = std::collections::HashMap::new();
             for (raw, row) in rows {
                 let Ok(id) = raw.parse::<i64>() else { continue };
-                if id <= 0 || id.to_string() != *raw {
+                if !(1..(1 << 53)).contains(&id) || id.to_string() != *raw {
                     continue;
                 }
                 let Some((username, _, _)) = profile_fields(row, id) else {
@@ -1142,31 +1356,43 @@ fn roster_entry(
     if ctx.borrow().snapshot["offline_sandbox"] != true {
         return None;
     }
+    let children = super::world::children(ctx, players);
     let mut found = None;
-    for child in super::world::children(ctx, players) {
-        let username = {
+    for child in &children {
+        let matches = {
             let world = ctx.borrow();
-            if !world.nodes.is_live(&child) || world.nodes.class_name(&child) != Some("Player") {
+            if !world.nodes.is_live(child) || world.nodes.class_name(child) != Some("Player") {
                 continue;
             }
-            let Some(n) = world.nodes.header_name(&child) else {
-                continue;
-            };
-            if n.is_empty() || n.len() > 64 || name.is_some_and(|s| !n.eq_ignore_ascii_case(s)) {
-                continue;
-            }
-            n.into_owned()
+            name.is_none_or(|s| world.nodes.header_name(child).is_some_and(|n| n.eq_ignore_ascii_case(s)))
         };
-        let uid = super::services::player_user_id(ctx, &child);
-        if uid <= 0 || id.is_some_and(|wanted| uid != wanted) {
+        if !matches {
+            continue;
+        }
+        let uid = super::services::player_user_id(ctx, child);
+        if !(1..(1 << 53)).contains(&uid) || id.is_some_and(|wanted| uid != wanted) {
             continue;
         }
         if found.is_some() {
             return None;
         }
-        found = Some((uid, username));
+        found = Some((uid, child));
     }
-    found
+    let (uid, child) = found?;
+    // A unique name can still refer to an ambiguous UserId. Check only
+    // successful name lookups, reusing the same roster without a second index.
+    if name.is_some() && children.iter().any(|other| {
+        let is_other_player = {
+            let world = ctx.borrow();
+            other != child && world.nodes.is_live(other)
+                && world.nodes.class_name(other) == Some("Player")
+        };
+        is_other_player && super::services::player_user_id(ctx, other) == uid
+    }) {
+        return None;
+    }
+    let username = ctx.borrow().nodes.header_name(child)?.into_owned();
+    (!username.is_empty() && username.len() <= 64).then_some((uid, username))
 }
 
 pub(super) fn username(
@@ -1261,6 +1487,8 @@ impl Runtime {
             w.snapshot.invalidate_media();
             w.snapshot.profile_index = std::rc::Rc::default();
             drop(w);
+            services::player_stream::refresh_requests(lua, world);
+            refresh_video_frames(lua, world)?;
             notify_subscriptions(lua, world, subscriptions)?;
             services::notify_social(lua, world, social)?;
             notify_properties(lua, world, before)
@@ -1273,6 +1501,17 @@ impl Runtime {
     /// receipt). Supply it in the initial snapshot for an immediate anchor;
     /// later corrections are rate limited. Null cancels pending correction.
     /// Updates are atomic; null removes a topic and allows provider fallback again.
+    /// The sensors topic accepts right-handed [x,y,z] samples: RotationRate
+    /// (rad/s), Gravity and LinearAcceleration (m/s², gravity excluded from
+    /// linear acceleration). Supply any legacy UIS records in the same patch.
+    /// connectedGamepads lists present slots (e.g. ["Gamepad1","Gamepad3"])
+    /// when GamepadEnabled is true. An empty array or null disconnects all.
+    /// gamepadKeys maps connected slots to KeyCode names, for example
+    /// {"Gamepad1":["ButtonA","Thumbstick1"]}. Input events add observed
+    /// controls for the lifetime of the connection.
+    /// haptics maps connected controller slots to supported VibrationMotor
+    /// names, e.g. {"Gamepad1":["Large","Small"]}. Frame haptic_motors
+    /// effects carry changed levels keyed by slot and then motor name.
     /// This is a trusted host operation, never a script command.
     pub fn patch_client_data(&mut self, patch: Value) -> Result<(), String> {
         let Value::Object(patch) = patch else {
@@ -1285,6 +1524,8 @@ impl Runtime {
         {
             return Err("Invalid client data topic".into());
         }
+        let slots = patch.get("connectedGamepads").map(crate::rust_host::input::gamepad_slots)
+            .transpose().map_err(|e| e.to_string())?;
         self.with_host_world(|lua, world| {
             if patch.is_empty() {
                 return Ok(());
@@ -1303,8 +1544,23 @@ impl Runtime {
                 .map(|next| subscription_changes(lua, world, Some(next), None)).unwrap_or_default();
             let mut w = world.borrow_mut();
             w.note_snapshot_write();
+            let video_changed = patch.contains_key("video");
+            let workspace_changed = patch.contains_key("workspaceSettings");
+            let haptics_changed = patch.contains_key("haptics");
             w.snapshot.patch_client_data(patch);
             drop(w);
+            if haptics_changed {
+                crate::rust_host::input::refresh_haptics(lua,world);
+            }
+            if let Some(mask) = slots {
+                crate::rust_host::input::refresh_gamepads(lua,world,mask).map_err(|e| e.to_string())?;
+            }
+            if workspace_changed {
+                services::player_stream::refresh_requests(lua, world);
+            }
+            if video_changed {
+                refresh_video_frames(lua, world)?;
+            }
             notify_subscriptions(lua, world, subscriptions)?;
             services::notify_social(lua, world, social)?;
             notify_properties(lua, world, before)

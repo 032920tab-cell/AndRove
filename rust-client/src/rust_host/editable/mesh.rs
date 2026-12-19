@@ -22,7 +22,7 @@ const UV: usize = 3;
 const FACE: usize = 4;
 const BONE: usize = 5;
 const MAX_VERTICES: usize = 60_000;
-const MAX_TRIANGLES: usize = 20_000;
+pub(in crate::rust_host) const MAX_TRIANGLES: usize = 20_000;
 const MAX_ROWS: usize = MAX_VERTICES * 4 + MAX_TRIANGLES;
 const HEADROOM: usize = 1024;
 const VERT_COST: usize = 112;
@@ -1000,6 +1000,9 @@ fn solid_from_geometry(
         fields.insert(name.into(), json!({"$enum":{"type":name,"value":val}}));
     }
     let is_box = fields["CollisionFidelity"]["$enum"]["value"] == 2;
+    let precise_air = fields["FluidFidelity"]["$enum"]["value"] == 2;
+    let hull_air = fields["FluidFidelity"]["$enum"]["value"] == 1
+        && fields["CollisionFidelity"]["$enum"]["value"] == 1;
     let actor = world::uses_actor_namespace(ctx);
     mesh.read(|g| {
         if g.faces.is_empty() {
@@ -1037,15 +1040,23 @@ fn solid_from_geometry(
                 }
             }
             bake_mass(&positions, &triangles, size, &mut fields);
+            if hull_air {
+                if let Some(faces) = solids::air_hull(&positions) {
+                    fields.insert("__AeroHull".into(), json!(faces));
+                }
+            }
             if !is_box && triangles.is_empty() {
                 return Err(err("Cannot create collision for a degenerate mesh"));
             }
-            if !is_box {
+            if !is_box || (precise_air && fields.contains_key("__MeshCovariance")) {
                 let collider = json!({
                     "kind": "triangle_mesh", "local_scaled": true,
                     "vertices": positions, "triangles": triangles,
                 });
-                fields.insert("CollisionGeometry".into(), collider);
+                // Keep box raycasts and buoyancy independent of the requested
+                // aerodynamic surface. Other modes already retain the triangles.
+                let key = if is_box { "__AeroGeometry" } else { "CollisionGeometry" };
+                fields.insert(key.into(), collider);
             }
         }
         fields.insert("MeshContent".into(), mesh.0.content());

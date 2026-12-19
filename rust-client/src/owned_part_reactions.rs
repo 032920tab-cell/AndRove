@@ -43,7 +43,7 @@ fn disjoint_flight(
         let dt = (now-body.at).min(0.25);
         let (mut lo,mut hi) = dynamics::motion_bounds(body.frame.position,body.frame.linear,
             dt,g,&dynamics::Loads::default());
-        let radius = sweep_radius(size,shape)+offset_margin(scene::mesh_offset(view,&item.id,size));
+        let radius = sweep_radius(size,shape)+offset_margin(scene.moving_offset(view,&item.id,size));
         for k in 0..3 {
             lo[k]-=radius;
             hi[k]+=radius;
@@ -615,6 +615,14 @@ fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
     }
 }
 
+fn apply_drive_load(frame:&mut PartFrame, h:f64, linear:[f64;3], thrust:[f64;3], angular:[f64;3]) {
+    for i in 0..3 {
+        let axis = &frame.rotation[3*i..3*i+3];
+        frame.linear[i] += h*(linear[i]+(0..3).map(|j|axis[j]*thrust[j]).sum::<f64>());
+        frame.angular[i] += h*(0..3).map(|j|axis[j]*angular[j]).sum::<f64>();
+    }
+}
+
 fn solve(
     scene: &Scene,
     view: &WorldView,
@@ -626,8 +634,8 @@ fn solve(
 ) -> Result<(), &'static str> {
     let mut drives = Vec::new();
     let mut changes = vec![[[0.; 3]; 2]; members.len()];
-    // Linear drives, angular drives, and joint projections per member.
-    let mut degree = vec![[0usize; 3]; members.len()];
+    // Linear drives, angular drives, joint projections and prescribed loads.
+    let mut degree = vec![[0usize; 4]; members.len()];
     let mut pairs = Vec::new();
     for (row, &(i, j)) in rows.iter().zip(links) {
         if let Some(contact) = row.contact {
@@ -637,8 +645,13 @@ fn solve(
             continue;
         }
         let reacts = row.reacts;
-        let row = row.drive.as_deref().expect("drive edge");
+        let Some(row) = row.drive.as_deref() else { continue }; // Rocket pose dependency.
         drives.push((row,i,j,reacts));
+        if matches!(&row.alignment,Some(scene::Alignment::Position(d)) if d.prescribed_force()) {
+            degree[i][3] += 1;
+            degree[j][3] += usize::from(reacts);
+            continue;
+        }
         let axis = usize::from(
             row.angular.is_some()
                 || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
@@ -685,14 +698,27 @@ fn solve(
     // enforcing relative velocities. Remove them from per-body flights
     // so collision prediction and partial replays cannot spend them again.
     // Leave contact-only bodies on the continuous acceleration sweep.
-    let coupled = |index:usize| degree[index][0]!=0 || degree[index][1]!=0 ||
-        drives.iter().any(|&(_,_,j,reacts)| !reacts && j==index);
+    let coupled = |index:usize| degree[index][0]!=0 || degree[index][1]!=0 || degree[index][3]!=0;
     let mut scripted = Vec::new();
+    let mut previews = Vec::new();
     for (index,m) in members.iter_mut().enumerate() {
         let loads = &mut m.solved.loads;
-        if loads.acceleration==[0.;3] && loads.local_linear==[0.;3] &&
-            loads.local_angular==[0.;3] && loads.world_moments.is_empty() { continue; }
-        if !coupled(index) { continue; }
+        let scripted_load = loads.acceleration!=[0.;3] || loads.local_linear!=[0.;3] ||
+            loads.local_angular!=[0.;3] || !loads.world_moments.is_empty();
+        if !coupled(index) {
+            // Read-only followers need the upcoming velocity, but the
+            // reference still integrates its own forces continuously.
+            if !scripted_load && loads.water.is_none() && loads.air.is_none() && loads.rockets.is_empty() { continue; }
+            if drives.iter().any(|&(row,_,j,reacts)| {
+                // LineForce samples separation only, never relative velocity.
+                !reacts && j==index && !matches!(&row.alignment,Some(scene::Alignment::Position(d))
+                    if d.prescribed_force())
+            }) {
+                previews.push((index,[0.;3],[0.;3]));
+            }
+            continue;
+        }
+        if !scripted_load { continue; }
         scripted.push((index,std::mem::take(&mut loads.acceleration),
             std::mem::take(&mut loads.local_linear),std::mem::take(&mut loads.local_angular),
             std::mem::take(&mut loads.world_moments)));
@@ -706,8 +732,71 @@ fn solve(
         Vec::new()
     } else { vec![false;members.len()] };
     let duration = dt;
+    let mut followers = Vec::new();
+    let mut powered = Vec::new();
+    let mut rocket_impulses = Vec::new();
+    for (i, member) in members.iter_mut().enumerate() {
+        let rockets = &mut member.solved.loads.rockets;
+        if rockets.is_empty() { continue; }
+        if coupled(i) {
+            // Spend the impulse before joint projection, never again during
+            // swept flight or when replaying a partial flight after impact.
+            for rocket in std::mem::take(rockets) {
+                let target = if let Some((id, offset)) = &rocket.follow {
+                    let j = rows.iter().zip(links).find_map(|(row,&(a,b))|
+                        (a == i && row.second == *id).then_some(b)).ok_or("rocket_target_unavailable")?;
+                    Some((j,*offset))
+                } else { None };
+                powered.push((i,rocket,target));
+            }
+        }
+    }
+    for (i, member) in members.iter().enumerate() {
+        for (k, rocket) in member.solved.loads.rockets.iter().enumerate() {
+            if let Some((target,offset)) = &rocket.follow {
+                let j = members.iter().position(|m| m.id == *target).ok_or("rocket_target_unavailable")?;
+                followers.push((i,k,j,*offset));
+            }
+        }
+    }
+    // Rocket flight uses the post-gravity velocity for the whole substep.
+    // Match that timing on connected drives, including one-way followers,
+    // but leave unrelated collision peers on their usual parabolic flight.
+    let mut impulse_gravity = Vec::new();
+    let mut impulse_motion = Vec::new();
+    if !powered.is_empty() || previews.iter().any(|&(i,_,_)| !members[i].solved.loads.rockets.is_empty()) {
+        impulse_motion.resize(members.len(), false);
+        let marked = &mut impulse_motion;
+        for &(i,_,_) in &powered { marked[i] = true; }
+        for &(i,_,_) in &previews {
+            marked[i] = !members[i].solved.loads.rockets.is_empty();
+        }
+        loop {
+            let mut changed = false;
+            for &(_,i,j,reacts) in &drives {
+                if marked[j] && !marked[i] {
+                    marked[i] = true;
+                    changed = true;
+                } else if reacts && marked[i] && !marked[j] {
+                    marked[j] = true;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+        for (i,m) in members.iter().enumerate() {
+            if marked[i] && coupled(i) && m.gravity != 0. {
+                impulse_gravity.push((i,m.gravity));
+            }
+        }
+    }
     while dt > 1e-12 {
         let h = dt.min(1. / 240.);
+        // Read all targets before advancing any body, including mutual pursuit.
+        for &(i,k,j,offset) in &followers {
+            let origin = members[j].solved.frame.position;
+            members[i].solved.loads.rockets[k].goal = std::array::from_fn(|a| origin[a]+offset[a]);
+        }
         // A resting stack shares vertical motion through contact pressure.
         // Detect it before either fluid predicts independent body motion.
         if !stacked.is_empty() {
@@ -745,17 +834,14 @@ fn solve(
             let Solved { frame,loads,.. } = &mut members[*index].solved;
             let mut linear = *world;
             let angular = loads.resolve_moments(moments,*torque,&frame.rotation,duration-dt,h,&mut linear);
-            for i in 0..3 {
-                frame.linear[i] += h * (linear[i]+(0..3).map(|j|frame.rotation[3*i+j]*thrust[j]).sum::<f64>());
-                frame.angular[i] += h * (0..3).map(|j|frame.rotation[3*i+j]*angular[j]).sum::<f64>();
-            }
+            apply_drive_load(frame,h,linear,*thrust,angular);
         }
         for &(index,field,start,_,coupled) in &air {
             let m = &mut members[index];
             let shape = m.solved.loads.primitive.unwrap_or(1) as u8;
             let vertical = m.solved.frame.linear[1];
             field.apply_owned(&mut m.solved.frame,m.size,shape,m.mass,
-                m.solved.loads.joint_inertia(m.inverse),h,start+(duration-dt));
+                m.solved.loads.joint_inertia(m.inverse),m.solved.loads.moving_mesh.as_deref(),h,start+(duration-dt));
             // Apply pressure continuously through co-moving faces, even
             // when it exceeds gravity. Joint drives still need the impulse.
             if !stacked.is_empty() && stacked[index] && !coupled {
@@ -768,12 +854,43 @@ fn solve(
         for &(index,_,_,jointed,lift) in &water {
             if jointed { members[index].solved.frame.linear[1]+=lift; }
         }
+        for (index,rocket,target) in &mut powered {
+            *failed = *index;
+            if let Some((j,offset)) = *target {
+                let origin = members[j].solved.frame.position;
+                rocket.goal = std::array::from_fn(|a| origin[a]+offset[a]);
+            }
+            let m = &mut members[*index];
+            let Solved {frame,loads,..} = &mut m.solved;
+            // Steering sees free fall, but flight still integrates gravity.
+            frame.linear[1] -= m.gravity*h;
+            rocket.apply(frame,m.mass,(m.inverse,loads.inverse_tensor()),duration-dt,h,&mut rocket_impulses)?;
+            frame.linear[1] += m.gravity*h;
+        }
+        for (index,linear,angular) in &mut previews {
+            let m = &mut members[*index];
+            let Solved {frame,loads,..} = &mut m.solved;
+            *linear = frame.linear;
+            *angular = frame.angular;
+            let mut a = loads.acceleration;
+            let spin = loads.moments_at(&frame.rotation,duration-dt,h,&mut a);
+            apply_drive_load(frame,h,a,loads.local_linear,spin);
+            for rocket in &loads.rockets {
+                *failed = *index;
+                frame.linear[1] -= m.gravity*h;
+                rocket.apply(frame,loads.mass,(loads.inverse_moments,loads.inverse_tensor()),
+                    duration-dt,h,&mut rocket_impulses)?;
+                frame.linear[1] += m.gravity*h;
+            }
+        }
         old.fill([0.; 3]);
-        for _ in 0..96 {
+        for pass in 0..96 {
             if drives.is_empty() { break; }
             let mut largest = 0_f64;
             changes.fill([[0.; 3]; 2]);
             for (&(row,i,j,reacts), previous) in drives.iter().zip(&mut old) {
+                if pass != 0 && matches!(&row.alignment,Some(scene::Alignment::Position(d))
+                    if d.prescribed_force()) { continue; }
                 *failed = i;
                 let (a, b) = (&members[i], &members[j]);
                 let (p, q) = (&a.solved.frame, &b.solved.frame);
@@ -788,14 +905,15 @@ fn solve(
                     row.angular.is_some()
                         || matches!(row.alignment, Some(scene::Alignment::Orientation(_))),
                 );
-                let relax = 1. / degree[i][axis].max(degree[j][axis]) as f64;
+                let shared = |k:usize| degree[i][k].max(if reacts { degree[j][k] } else { 0 }).max(1);
+                let relax = 1. / shared(axis) as f64;
                 let spin_a = (a.inverse,a.solved.loads.inverse_tensor());
                 let spin_b = (inv_b,if reacts {b.solved.loads.inverse_tensor()} else {None});
                 let (next, da, db) = if let Some(scene::Alignment::Position(d)) = &row.alignment {
                     let relax = if d.centered {
                         relax
                     } else {
-                        relax.min(1. / degree[i][1].max(degree[j][1]) as f64)
+                        relax.min(1. / shared(1) as f64)
                     };
                     let (next, wa, wb) = d.solve_point(
                         p,
@@ -868,14 +986,28 @@ fn solve(
                     Some((&mut b.solved.frame,b.mass,b.solved.loads.joint_inertia(b.inverse))),duration-dt,h);
             }
         }
-        // Joints saw the full water impulse. Trade that impulse for the
-        // equivalent acceleration during flight, preserving their reactions.
+        for &(index,linear,angular) in &previews {
+            let frame = &mut members[index].solved.frame;
+            frame.linear = linear;
+            frame.angular = angular;
+        }
+        // Only parabolic flights trade the water impulse for continuous
+        // acceleration. Rocket drives already balanced lift against gravity
+        // at the start of the step, including on passive followers.
         for &(index,_,_,jointed,lift) in &water {
-            if jointed {
+            if jointed && !impulse_motion.get(index).copied().unwrap_or(false) {
                 let m=&mut members[index];
                 m.solved.frame.linear[1]-=lift;
                 m.solved.loads.acceleration[1]+=lift/h;
+            } else {
+                water_lift[index] = 0.;
             }
+        }
+        // The solve used velocities relative to free fall. Restore that
+        // common velocity now, and don't integrate gravity again on replays.
+        for &(i,g) in &impulse_gravity {
+            members[i].solved.frame.linear[1] -= g*h;
+            members[i].gravity = 0.;
         }
         let mut remaining = h;
         for _ in 0..32 {
@@ -918,7 +1050,7 @@ fn solve(
             let sweep = |i:usize| {
                 let m = &members[i];
                 (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1),
-                    m.solved.loads.center_offset(),m.solved.loads.moving_mesh.as_deref())
+                    (m.solved.loads.center_offset(),m.solved.loads.mesh_tensor.as_deref()),m.solved.loads.moving_mesh.as_deref())
             };
             hits.clear();
             let mut elapsed = remaining;
@@ -955,7 +1087,7 @@ fn solve(
             for (_,i,j,contact,p,n,state) in &mut hits {
                 *state = PairImpulse::new(&members[*i].solved.frame,&members[*j].solved.frame,*p,*n,contact.1,
                     [pose(&members[*i]),pose(&members[*j])],
-                    [members[*i].solved.loads.center_offset(),members[*j].solved.loads.center_offset()]);
+                    [*i,*j].map(|k| { let loads=&members[k].solved.loads; (loads.center_offset(),loads.mesh_tensor.as_deref()) }));
             }
             for pass in 0..96 {
                 let mut change = 0_f64;
@@ -969,6 +1101,7 @@ fn solve(
             }
         }
         if remaining>1e-12 { return Err("moving_contact_budget"); }
+        for &(i,g) in &impulse_gravity { members[i].gravity = g; }
         for &(row,i,j,_) in &drives {
             if let Some(scene::Alignment::Position(d)) = &row.alignment {
                 let [a,b] = members.get_disjoint_mut([i,j]).expect("distinct constraint ends");

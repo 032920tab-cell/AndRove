@@ -61,7 +61,11 @@ pub(super) fn publish(
     ctx: &world::WorldRef,
     scene: &str,
     explicit: bool,
+    selected: Option<&HashSet<Arc<str>>>,
 ) -> mlua::Result<()> {
+    if selected.is_some_and(HashSet::is_empty) {
+        return Ok(());
+    }
     let ids = ctx.borrow().nodes.class_ids_unordered(&[
         "GroundController",
         "AirController",
@@ -70,8 +74,11 @@ pub(super) fn publish(
     ]);
     let mut changes = Vec::new();
     for id in ids {
-        let previous = read_bool(ctx, &id, "Active") == Some(true);
         let parent = ctx.borrow().nodes.live_parent(&id);
+        if selected.is_some_and(|ids| parent.as_deref().is_none_or(|p| !ids.contains(p))) {
+            continue;
+        }
+        let previous = read_bool(ctx, &id, "Active") == Some(true);
         let mut active = false;
         if let Some(manager) = parent.filter(|p| world::is_a(ctx, p, "ControllerManager")) {
             if !explicit && !local(ctx, &manager) {
@@ -137,8 +144,8 @@ enum Mode {
         offset: f64,
         stand: f64,
         lift: f64,
-        accel: f64,
-        brake: f64,
+        acceleration_limit: f64,
+        braking_limit: f64,
         traction: Traction,
     },
 }
@@ -187,7 +194,7 @@ pub(super) struct Drive {
 struct Probe {
     id: String,
     mount: String,
-    filter: Option<Box<geometry::SensorFilter>>,
+    filter: Option<Box<part_sensor::StepProbe>>,
 }
 
 fn bounded(v: V, max: f64) -> V {
@@ -290,7 +297,20 @@ impl Drive {
         let mut facing = normalize3(read_vec3_prop(ctx, id, "FacingDirection").unwrap_or_default());
         let climbing = world::is_a(ctx, &active, "ClimbController");
         let mut automatic = None;
-        let mode = if world::is_a(ctx, &active, "SwimController") {
+        let speed = read_number(ctx, id, "BaseMoveSpeed").unwrap_or(16.).max(0.)
+            * prop("MoveSpeedFactor", 1.);
+        let mut input = bounded(read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(), 1.);
+        let swimming = world::is_a(ctx, &active, "SwimController");
+        if !swimming && !climbing {
+            // Vertical input must select coast/brake despite projection roundoff.
+            let lateral = plane(input, up);
+            input = if dot3(lateral, lateral) <= dot3(input, input) * (8. * f64::EPSILON).powi(2) {
+                [0.; 3]
+            } else {
+                lateral
+            };
+        }
+        let mode = if swimming {
             Mode::Swim {
                 rates: if rigid {
                     [f64::INFINITY; 3]
@@ -395,13 +415,18 @@ impl Drive {
                     force: prop("MoveMaxForce", 10000.),
                 }
             } else {
+                // AccelerationTime is measured to the requested speed;
+                // DecelerationTime is measured from full speed to rest.
+                let rate = |target: f64, time: f64| {
+                    if time > 0. && target > 0. { target / time } else { f64::INFINITY }
+                };
                 Mode::Ground {
                     contact,
                     offset: prop("GroundOffset", 1.),
                     stand: prop("StandForce", 10000.),
                     lift: prop("StandSpeed", 100.),
-                    accel: prop("AccelerationTime", 0.),
-                    brake: prop("DecelerationTime", 0.),
+                    acceleration_limit: rate(speed * len3(input), prop("AccelerationTime", 0.)),
+                    braking_limit: rate(speed, prop("DecelerationTime", 0.)),
                     traction,
                 }
             }
@@ -417,10 +442,7 @@ impl Drive {
             sensor: automatic.map(|(id, mount)| Probe { id, mount, filter: None }),
             mode,
             up,
-            input: bounded(
-                read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(),
-                1.,
-            ),
+            input,
             facing,
             turn: if climbing {
                 if rigid {
@@ -431,8 +453,7 @@ impl Drive {
             } else {
                 turn * prop("TurnSpeedFactor", 1.)
             },
-            speed: read_number(ctx, id, "BaseMoveSpeed").unwrap_or(16.).max(0.)
-                * prop("MoveSpeedFactor", 1.),
+            speed,
             balance: if rigid {
                 f64::INFINITY
             } else {
@@ -470,7 +491,7 @@ impl Drive {
         };
         let (p, rot) = Self::frame(b, member);
         let Some((hit, position)) = part_sensor::probe_at(
-            ctx, id, scene, mount, p, rot, Some((moving, index, filter)),
+            ctx, id, scene, mount, p, rot, Some((moving, index, filter, Some(b))),
         )?
         else {
             return Ok(());
@@ -569,20 +590,46 @@ impl Drive {
         self.arc = Some((b.lin_vel, exit));
     }
 
+    // Integrate the velocity perpendicular to the spin axis along an arc.
+    // Keep straight translation separate and charge only the remaining drive budget.
+    fn follow_arc(&mut self, b: &mut SimulatedAssembly, axis: V, angle: f64, v: V, remaining: f64) {
+        let speed = len3(v);
+        if remaining <= 0. || speed == 0. || angle.abs() <= 1e-8 { return; }
+        let max_turn = remaining / speed;
+        let angle = angle.clamp(-max_turn, max_turn);
+        if angle == 0. { return; }
+        let side = cross3(axis, v);
+        let (sin, cos) = angle.sin_cos();
+        let across = if angle.abs() < 1e-6 { angle * 0.5 } else { (1. - cos) / angle };
+        let chord = add3(b.lin_vel, add3(scale3(v, sin / angle - 1.), scale3(side, across)));
+        let tangent = add3(b.lin_vel, add3(scale3(v, cos - 1.), scale3(side, sin)));
+        b.lin_vel = chord;
+        self.arc = Some((chord, tangent));
+    }
+
     fn translate(&mut self, b: &mut SimulatedAssembly, pos: V, h: f64, gravity: f64) {
         let up = self.up;
-        let desired = scale3(plane(self.input, up), self.speed);
+        let desired = scale3(self.input, self.speed);
         match self.mode {
             Mode::Climb { contact, force } => {
-                let Some(Contact { normal, base, .. }) = contact else {
+                let Some(Contact { normal, base, spin, point, transport }) = contact else {
                     return;
                 };
+                // The controller root follows a different radius than the rung.
+                let base = add3(base, cross3(spin, sub3(pos, point)));
                 let target = add3(base, scale3(plane(self.input, normal), self.speed));
-                let change = bounded(sub3(target, b.lin_vel), force * h / b.mass);
+                let cap = force * h / b.mass;
+                let change = bounded(sub3(target, b.lin_vel), cap);
                 b.lin_vel = add3(b.lin_vel, change);
+                let rate = len3(spin);
+                if self.sensor.is_some() && rate * h > 1e-8 {
+                    let axis = scale3(spin, rate.recip());
+                    let v = plane(sub3(base, transport), axis);
+                    self.follow_arc(b, axis, rate * h, v, cap - len3(change));
+                }
             }
             Mode::Swim { .. } => {
-                b.lin_vel = scale3(self.input, self.speed);
+                b.lin_vel = desired;
             }
             Mode::Air { force, coast, .. } => {
                 if !coast || desired != [0.; 3] {
@@ -595,8 +642,8 @@ impl Drive {
                 offset,
                 stand,
                 lift,
-                accel,
-                brake,
+                acceleration_limit,
+                braking_limit,
                 ref traction,
             } => {
                 let Some(Contact {
@@ -609,8 +656,18 @@ impl Drive {
                 else {
                     return;
                 };
-                let relative = sub3(b.lin_vel, base);
                 let alignment = dot3(normal, up);
+                let rate = dot3(spin, up);
+                let rotating = alignment >= 1. - 1e-9 && self.sensor.is_some()
+                    && rate.abs() * h > 1e-8;
+                // An offset foot or a corner ray locates the support, but
+                // the drive controls the root's orbit, not the ray's radius.
+                let base = if rotating {
+                    add3(base, scale3(cross3(up, sub3(pos, point)), rate))
+                } else {
+                    base
+                };
+                let relative = sub3(b.lin_vel, base);
                 let vertical = dot3(sub3(pos, point), normal) / alignment;
                 // A sensor can see the floor throughout a jump. Keep balance
                 // active but don't borrow the belt's speed or brake a fall
@@ -621,31 +678,51 @@ impl Drive {
                 if gap + approach * h < -tolerance {
                     return;
                 }
-                let time = if desired == [0.; 3] { brake } else { accel };
-                let limit = if time > 0. {
-                    self.speed * h / time
+                let landing = gap < -tolerance;
+                let airborne = if landing { (-gap / approach).min(h) } else { 0. };
+                // The ray samples the platform before free flight. Advance
+                // the contact radius in the platform's translating frame.
+                let current = if landing && rotating {
+                    let travel = sub3(b.lin_vel, transport);
+                    plane(sub3(relative, scale3(cross3(up, travel), rate * airborne)), up)
                 } else {
-                    f64::INFINITY
+                    plane(relative, up)
                 };
-                let grip = traction.coefficient * stand * h / b.mass;
-                let mut change = bounded(
-                    sub3(desired, plane(relative, up)),
-                    limit.min(grip),
-                );
-                if gap < -tolerance {
-                    // The solver advances position using the updated velocity.
-                    // Only the post-contact fraction contributes belt travel.
-                    let supported = (1. + gap / (approach * h)).clamp(0., 1.);
-                    change = scale3(change, supported);
+                let grip_rate = traction.coefficient * stand / b.mass;
+                let grip = grip_rate * h;
+                let accel = acceleration_limit.min(grip_rate);
+                let brake = braking_limit.min(grip_rate);
+                let delta = sub3(desired, current);
+                let distance = len3(delta);
+                let mut limit = accel * h;
+                if accel != brake && distance > 0. {
+                    // Along current + t*delta the speed falls until the
+                    // velocity is perpendicular to delta. This can happen
+                    // inside a turn even when both endpoints have equal speed.
+                    let projection = -dot3(current, delta);
+                    if projection > 0. {
+                        let slowing = projection / distance;
+                        limit = if slowing >= distance || slowing >= brake * h {
+                            brake * h
+                        } else {
+                            slowing + accel * (h - slowing / brake)
+                        };
+                    }
                 }
+                let change = if distance > limit {
+                    scale3(delta, limit / distance)
+                } else {
+                    delta
+                };
+                // Compute the response at contact, not at the beginning
+                // of a step that was partly spent in free fall.
                 // Predict the floor height under the next footprint, so
                 // climbing a ramp does not lag a full substep behind it.
-                let lateral = add3(plane(relative, up), change);
+                let lateral = add3(current, change);
                 let slope_rate = -dot3(lateral, normal) / alignment;
-                // For a crossing, gap/h consumes the distance to contact.
                 // While lifting, only gravity can brake the ascent.
                 let braking = gravity * up[1];
-                let mut correction = gap / h;
+                let mut correction = if landing { 0. } else { gap / h };
                 if gap > 0. && braking > 0. {
                     let half_step = 0.5 * braking * h;
                     let safe =
@@ -666,34 +743,27 @@ impl Drive {
                 } else {
                     requested
                 };
+                let incoming = b.lin_vel;
                 b.lin_vel = add3(b.lin_vel, response);
                 // A planted foot follows the rotating velocity field. Sweep
                 // the chord through collision detection and keep the exit
                 // tangent for the next step, including an immediate jump.
-                let angle = dot3(spin, up) * h;
-                if angle.abs() > 1e-8 && alignment >= 1. - 1e-9 && gap.abs() <= tolerance
-                    && self.sensor.is_some() && traction.coefficient > 0.
+                let angle = rate * (h - airborne);
+                if rotating && gap <= tolerance && traction.coefficient > 0.
                     && len3(sub3(lateral, desired)) < 1e-8
                 {
                     let v = plane(sub3(b.lin_vel, transport), up);
                     // Picking up belt speed and following its curvature both
                     // consume traction. The integrated turn costs speed times
                     // swept angle, even if the final tangent wraps around.
-                    let remaining = (grip - len3(change)).max(0.);
-                    let speed = len3(v);
-                    if remaining == 0. || speed == 0. {
-                        return;
-                    }
-                    let max_turn = remaining / speed;
-                    let angle = angle.clamp(-max_turn, max_turn);
-                    let side = cross3(up, v);
-                    let (sin, cos) = angle.sin_cos();
-                    let across = if angle.abs() < 1e-6 { angle * 0.5 } else { (1. - cos) / angle };
-                    let chord = add3(b.lin_vel, add3(scale3(v, sin / angle - 1.),
-                        scale3(side, across)));
-                    let tangent = add3(b.lin_vel, add3(scale3(v, cos - 1.), scale3(side, sin)));
-                    b.lin_vel = chord;
-                    self.arc = Some((chord, tangent));
+                    self.follow_arc(b, up, angle, v, grip - len3(change));
+                }
+                if landing {
+                    // Blend the free-flight and supported displacements,
+                    // retaining the exit tangent for the following step.
+                    let exit = self.arc.take().map_or(b.lin_vel, |(_, tangent)| tangent);
+                    b.lin_vel = add3(b.lin_vel, scale3(sub3(incoming, b.lin_vel), airborne / h));
+                    self.arc = Some((b.lin_vel, exit));
                 }
             }
         }
@@ -827,6 +897,31 @@ mod checks {
     }
 
     #[test]
+    fn climbing_rotating_truss_preserves_standoff_and_exit_tangent() {
+        run(r#"
+            workspace.Gravity=0
+            local c=Instance.new("ClimbController",m)
+            m.ActiveController=c
+            s.SensorMode=Enum.SensorMode.Ladder
+            m.ClimbSensor=s
+            m.MovingDirection=Vector3.zero
+            m.BaseTurnSpeed=20
+            c.MoveMaxForce=100000
+            local ladder=Instance.new("TrussPart",workspace)
+            ladder.Size=v(2,30,2)
+            ladder.Position=v(0,15,-2.5)
+            ladder.AssemblyLinearVelocity=v(3,0,0)
+            ladder.AssemblyAngularVelocity=v(0,2,0)
+            workspace:StepPhysics(.5)
+            local arm=v(2.5*math.sin(1),-12,2.5*math.cos(1))
+            local expected=v(3,0,0)+v(0,2,0):Cross(arm)
+            assert((p.Position-ladder.Position-arm).Magnitude<.005,tostring(p.Position))
+            assert((p.AssemblyLinearVelocity-expected).Magnitude<.005,tostring(p.AssemblyLinearVelocity))
+            assert(c.Active)
+        "#)
+    }
+
+    #[test]
     fn manager_climb_requires_contact_and_tracks_moving_truss() {
         run(r#"
             local c=Instance.new("ClimbController",m)
@@ -900,6 +995,33 @@ mod checks {
     }
 
     #[test]
+    fn filtered_step_samples_and_publishes_only_selected_controller_assemblies() {
+        let (lua, ctx, _) = tests::setup_world(vec![]);
+        lua.load(format!("{SETUP}\n{}", r#"
+            ground, sensor, body = g, s, p
+            m.ActiveController = g
+            limb = Instance.new("Part", workspace)
+            limb.Position = p.Position
+            limb.CanCollide, limb.Massless = false, true
+            local weld = Instance.new("WeldConstraint", p)
+            weld.Part0, weld.Part1 = p, limb
+        "#)).exec().unwrap();
+        let id = |key: &str| world::instance_id(&lua.globals().get::<Value>(key).unwrap()).unwrap();
+        let (sensor, ground) = (id("sensor"), id("ground"));
+        // The Luau getters resample on demand. Inspect published state instead.
+        let sample = || (read_ref(&ctx, &sensor, "SensedPart"), read_bool(&ctx, &ground, "Active") == Some(true));
+        let before = sample();
+        lua.load("workspace:StepPhysics(.01, {workspace.Baseplate})").exec().unwrap();
+        assert_eq!(sample(), before);
+        lua.load("workspace:StepPhysics(.01, {limb})").exec().unwrap();
+        assert_eq!(sample(), (Some("floor".into()), true));
+        lua.load("sensor.SearchDistance = 1; workspace:StepPhysics(.01, {})").exec().unwrap();
+        assert_eq!(sample(), (Some("floor".into()), true));
+        lua.load("workspace:StepPhysics(.01, {body})").exec().unwrap();
+        assert_eq!(sample(), (None, false));
+    }
+
+    #[test]
     fn manager_ground_manual_active_events_follow_contact_loss() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
         lua.load(format!(
@@ -954,6 +1076,103 @@ mod checks {
         lua.load("table.sort(changes); assert(table.concat(changes,',')=='afalse,atrue,gfalse,gtrue',table.concat(changes,','))").exec().unwrap();
     }
     #[test]
+    fn zero_walk_speed_retains_ground_traction_relative_to_platform() {
+        run(r#"
+            m.ActiveController=g
+            local belt=workspace.Baseplate
+            g.DecelerationTime=.5
+            for _, zeroBase in {true,false} do
+                m.BaseMoveSpeed=zeroBase and 0 or 12
+                g.MoveSpeedFactor=zeroBase and .5 or 0
+                for _, speed in {0,5} do
+                    belt.AssemblyLinearVelocity=v(speed,0,0)
+                    p.AssemblyLinearVelocity=v(-3,0,0)
+                    workspace:StepPhysics(.6)
+                    assert(math.abs(p.AssemblyLinearVelocity.X-speed)<.001,tostring(p.AssemblyLinearVelocity))
+                end
+            end
+            belt.CustomPhysicalProperties=PhysicalProperties.new(1,0,0,1,1)
+            g.Friction=0
+            p.AssemblyLinearVelocity=v(-3,0,0)
+            workspace:StepPhysics(.1)
+            assert(math.abs(p.AssemblyLinearVelocity.X+3)<.001)
+        "#)
+    }
+
+    #[test]
+    fn right_angle_ground_turn_changes_rate_at_minimum_relative_speed() {
+        run(r#"
+            m.ActiveController=g
+            g.AccelerationTime=1
+            g.DecelerationTime=.25
+            m.MovingDirection=Vector3.zAxis
+            local belt=v(2,0,-3)
+            workspace.Baseplate.AssemblyLinearVelocity=belt
+            local start=v(6,0,0)
+            local delta=v(-6,0,6)
+            local half=delta.Magnitude/2
+            local function check(t)
+                local travelled=math.min(t*24,half)+math.max(0,t-half/24)*6
+                local expected=belt+start+delta.Unit*travelled
+                assert((p.AssemblyLinearVelocity-expected).Magnitude<.002,
+                    tostring(p.AssemblyLinearVelocity).." vs "..tostring(expected))
+            end
+            p.AssemblyLinearVelocity=belt+start
+            workspace:StepPhysics(.1)
+            check(.1)
+            workspace:StepPhysics(.15)
+            check(.25)
+            p.AssemblyLinearVelocity=belt+start
+            workspace:StepPhysics(.25)
+            check(.25)
+        "#)
+    }
+
+    #[test]
+    fn partial_release_and_reversal_brake_relative_to_the_floor() {
+        run(r#"
+            m.ActiveController=g
+            g.AccelerationTime=1
+            g.DecelerationTime=.25
+            local function step(t, expected)
+                workspace:StepPhysics(t)
+                assert(math.abs(p.AssemblyLinearVelocity.X-expected)<.002,
+                    tostring(p.AssemblyLinearVelocity).." vs "..expected)
+            end
+            for _, belt in {0,4} do
+                workspace.Baseplate.AssemblyLinearVelocity=v(belt,0,0)
+                p.AssemblyLinearVelocity=v(belt+6,0,0)
+                m.MovingDirection=v(.125,0,0)
+                step(.125,belt+3)
+                step(.125,belt+.75)
+                m.MovingDirection=v(-.5,0,0)
+                step(.125,belt-.28125)
+                step(.125,belt-.65625)
+            end
+        "#)
+    }
+
+    #[test]
+    fn ground_analog_input_ramps_to_requested_speed_then_brakes_at_full_rate() {
+        run(r#"
+            m.ActiveController=g
+            m.MovingDirection=v(.3,0,.4)
+            g.AccelerationTime=.5
+            g.DecelerationTime=.5
+            local function check(seconds, expected)
+                workspace:StepPhysics(seconds)
+                assert((p.AssemblyLinearVelocity-expected).Magnitude<.002,
+                    tostring(p.AssemblyLinearVelocity).." vs "..tostring(expected))
+            end
+            check(.25,v(.9,0,1.2))
+            check(.25,v(1.8,0,2.4))
+            m.MovingDirection=Vector3.zero
+            check(.125,v(.9,0,1.2))
+            check(.125,Vector3.zero)
+        "#)
+    }
+
+    #[test]
     fn manager_automatic_steps_turn_accelerate_and_release() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
         lua.load(format!("{SETUP}\n manager=m; ground=g; body=p; m.ActiveController=g; g.AccelerationTime=.5; m.FacingDirection=Vector3.xAxis; m.BaseTurnSpeed=2")).exec().unwrap();
@@ -979,6 +1198,35 @@ mod checks {
             .exec()
             .unwrap();
     }
+    #[test]
+    fn long_step_reuses_welded_mesh_sensor_geometry() {
+        for touch in [true, false] {
+            part_sensor::MESH_LOADS.with(|n| n.set(0));
+            part_sensor::STEP_LOADS.with(|n| n.set(0));
+            run(&format!(r#"
+                local model=Instance.new("Model")
+                for _,x in {{-2,2}} do
+                    local part=Instance.new("Part",model)
+                    part.Size=v(2,1,2)
+                    part.Position=v(x,3,0)
+                end
+                local foot=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                foot.CanCollide,foot.CanTouch,foot.Anchored=false,{touch},false
+                foot.Parent=workspace
+                local weld=Instance.new("WeldConstraint",p)
+                weld.Part0,weld.Part1=p,foot
+                s.Parent=foot
+                m.ActiveController=g
+                workspace:StepPhysics(.25)
+                assert(p.Position.X>.1 and math.abs(p.Position.Y-3)<.1,tostring(p.Position))
+            "#));
+            let loads = part_sensor::MESH_LOADS.with(|n| n.get());
+            let fallback = part_sensor::STEP_LOADS.with(|n| n.get());
+            assert_eq!(fallback, usize::from(!touch), "touch={touch}");
+            assert!(loads - fallback <= 2, "sensor loaded geometry {loads} times, touch={touch}");
+        }
+    }
+
     #[test]
     fn manager_ground_welded_sensor_leaves_ledge_before_root() {
         run(r#"
@@ -1123,6 +1371,55 @@ mod checks {
                 assert((p.Position-v(0,{height},0)-expected*.01).Magnitude<.001,tostring(p.Position))
             "#))
         }
+    }
+
+    #[test]
+    fn rotating_floor_landing_uses_impact_radius_and_remaining_time() {
+        run(r#"
+            workspace.Gravity=0
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            local belt=workspace.Baseplate
+            local h=1/240
+            g.StandForce=p.AssemblyMass*500/h
+            for _, rate in {-12,12} do
+                belt.AssemblyAngularVelocity=v(0,rate,0)
+                for _, fraction in {.25,.5,.75} do
+                    local fall=h*fraction
+                    p.Position=v(6,3+24*fall,0)
+                    p.AssemblyLinearVelocity=v(48,-24,0)
+                    workspace:StepPhysics(h)
+                    local angle=rate*(h-fall)
+                    local radius=v(math.cos(angle),0,-math.sin(angle))*(6+48*fall)
+                    local exit=v(0,rate,0):Cross(radius)
+                    assert((p.Position-v(0,3,0)-radius).Magnitude<.0001,tostring(p.Position))
+                    assert((p.AssemblyLinearVelocity-exit).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+                end
+            end
+        "#)
+    }
+
+    #[test]
+    fn halfway_landing_keeps_exit_velocity_separate_from_travel() {
+        run(r#"
+            workspace.Gravity=0
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            workspace.Baseplate.AssemblyLinearVelocity=v(8,0,0)
+            workspace.Baseplate.CustomPhysicalProperties=PhysicalProperties.new(1,1,0,1,1)
+            g.Friction=1
+            local h=1/240
+            for _, cap in {100,4} do
+                p.Position=v(0,3+6*h,0)
+                p.AssemblyLinearVelocity=v(0,-12,0)
+                g.StandForce=p.AssemblyMass*cap/h
+                workspace:StepPhysics(h)
+                local exit=v(math.min(8,cap),-12+math.min(12,cap),0)
+                local expected=v(0,3,0)+exit*h/2
+                assert((p.Position-expected).Magnitude<.0001,tostring(p.Position))
+                assert((p.AssemblyLinearVelocity-exit).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+            end
+        "#)
     }
 
     #[test]
@@ -1298,6 +1595,36 @@ mod checks {
     }
 
     #[test]
+    fn offset_foot_on_turntable_preserves_root_orbit_after_release() {
+        run(r#"
+            workspace.Gravity=0
+            local belt=workspace.Baseplate
+            belt.AssemblyAngularVelocity=v(0,3,0)
+            local foot=Instance.new("Part",workspace)
+            foot.Size=v(.2,.2,.2)
+            foot.CanCollide=false
+            foot.Massless=true
+            p.Position=v(6,3,0)
+            foot.Position=v(8,3,0)
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0,weld.Part1=p,foot
+            s.Parent=foot
+            m.ActiveController=g
+            m.MovingDirection=Vector3.zero
+            g.StandForce=100000
+            workspace:StepPhysics(.25)
+            local pos=v(6*math.cos(.75),3,-6*math.sin(.75))
+            local tangent=v(0,3,0):Cross(pos)
+            assert((p.Position-pos).Magnitude<.003,tostring(p.Position))
+            assert((p.AssemblyLinearVelocity-tangent).Magnitude<.003,tostring(p.AssemblyLinearVelocity))
+            belt:Destroy()
+            workspace:StepPhysics(.1)
+            assert(not g.Active)
+            assert((p.Position-pos-tangent*.1).Magnitude<.004,tostring(p.Position))
+        "#)
+    }
+
+    #[test]
     fn controller_turntable_preserves_radius_and_exit_tangent() {
         for steps in [1, 30] {
             run(&format!(r#"
@@ -1468,6 +1795,55 @@ mod checks {
         "#)).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 1, 1. / 60.);
         lua.load("assert(changes==1,tostring(changes))").exec().unwrap();
+    }
+
+    #[test]
+    fn air_controller_vertical_input_preserves_lateral_momentum() {
+        run(r#"
+            workspace.Gravity=0
+            m.ActiveController=a
+            m.UpDirection=v(0,1,1)
+            m.FacingDirection=Vector3.xAxis
+            p.CFrame=CFrame.lookAt(v(0,12,0),v(1,12,0),m.UpDirection)
+            a.MaintainLinearMomentum=true
+            for _, sign in {-1,1} do
+                m.MovingDirection=m.UpDirection*sign
+                p.AssemblyLinearVelocity=v(4,0,0)
+                workspace:StepPhysics(.1)
+                assert(math.abs(p.AssemblyLinearVelocity.X-4)<.001,tostring(p.AssemblyLinearVelocity))
+            end
+            m.MovingDirection=v(.0001,0,0)
+            workspace:StepPhysics(.1)
+            assert(math.abs(p.AssemblyLinearVelocity.X-.0012)<.0001)
+        "#)
+    }
+
+    #[test]
+    fn air_controller_vertical_facing_does_not_command_yaw() {
+        run(r#"
+            workspace.Gravity=0
+            m.ActiveController=a
+            m.MovingDirection=Vector3.zero
+            a.TurnMaxTorque=10000
+            for _, up in {Vector3.yAxis, Vector3.xAxis, v(0,.6,.8)} do
+                m.UpDirection=up
+                local look=up:Cross(Vector3.zAxis).Unit
+                for _, sign in {-1,1} do
+                    p.CFrame=CFrame.lookAt(v(0,12,0),v(0,12,0)+look,up)
+                    m.FacingDirection=up*sign
+                    p.AssemblyAngularVelocity=up*3
+                    a.MaintainAngularMomentum=true
+                    workspace:StepPhysics(.1)
+                    assert((p.AssemblyAngularVelocity-up*3).Magnitude<.001,tostring(p.AssemblyAngularVelocity))
+                    a.MaintainAngularMomentum=false
+                    workspace:StepPhysics(.1)
+                    assert(p.AssemblyAngularVelocity.Magnitude<.001,tostring(p.AssemblyAngularVelocity))
+                    m.FacingDirection=look+up
+                    workspace:StepPhysics(.2)
+                    assert(p.CFrame.LookVector:Dot(look)>.999)
+                end
+            end
+        "#)
     }
 
     #[test]

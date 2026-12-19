@@ -159,6 +159,13 @@ local function assetUri(uri)
     assert(type(uri)=="string","Expected content URI")
     return id(tonumber(uri:match("^rbxassetid://(%d+)$") or uri:match("^https://www%.roblox%.com/asset/%?id=(%d+)$")))
 end
+function M.ReadAsync(document)
+    local asset=assetUri(document.TextContent.Uri)
+    pause()
+    local text=read("textDocuments",string.format("%.0f",asset))
+    assert(type(text)=="string","TextDocument content unavailable")
+    return text
+end
 local function parsePin(uri)
     assert(type(uri)=="string","Expected content URI")
     local asset,pin=uri:match("^rbxassetid://(%d+)%?version=(%d+)$")

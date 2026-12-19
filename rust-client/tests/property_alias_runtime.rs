@@ -108,9 +108,25 @@ fn unchanged_wire_value_still_notifies_when_it_clears_a_local_public_override() 
     assert_eq!(execute(&mut vm,"return colors,groups,workspace.Part.Color.R,workspace.Part.CollisionGroup,workspace.Worker.Reader:GetAttribute('Colors'),workspace.Worker.Reader:GetAttribute('Groups')"),json!([1.0,1.0,0.0,"Default",2.0,2.0]));
 }
 #[test]
-fn explicit_public_properties_keep_precedence_and_suppress_masked_wire_notifications() {
-    let mut vm = fixture(false, true);
+fn explicit_color_masks_wire_color_but_newer_collision_groups_reach_parts_and_actors() {
+    let mut vm = fixture(true, true);
+    assert_eq!(execute(&mut vm, "return workspace.Part.Color.G,workspace.Part.CollisionGroup"), json!([1.0,"Explicit"]));
     call(&mut vm, batch());
+    settle(&mut vm);
+    // Ghost with two different numeric IDs is one public name change.
+    // The final Default is a second change. Neither wire color is visible.
+    assert_eq!(execute(&mut vm, r#"
+        local p=workspace.Part
+        local c=p:Clone()
+        local reader=workspace.Worker.Reader
+        return colors,groups,table.concat(names,','),p.Color.G,p.CollisionGroup,
+            c.Color.G,c.CollisionGroup,reader:GetAttribute('Colors') or 0,reader:GetAttribute('Groups')
+    "#), json!([0.0,2.0,"CollisionGroup,CollisionGroup",1.0,"Default",1.0,"Default",0.0,2.0]));
+}
+
+#[test]
+fn explicit_public_properties_win_when_both_names_arrive_together() {
+    let mut vm = fixture(false, true);
     assert_eq!(
         execute(
             &mut vm,

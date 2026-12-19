@@ -78,8 +78,28 @@ impl ScaleState {
         self.caches = root.caches.clone();
         self.caches.extend(local);
     }
-    pub(crate) fn remove(&mut self, id: &str) {
-        self.caches.remove(id);
+    pub(crate) fn is_empty(&self) -> bool { self.caches.is_empty() }
+    pub(crate) fn remove_destroyed(&mut self, ids: &std::collections::HashSet<String>) {
+        if self.caches.is_empty() || ids.is_empty() { return; }
+        if ids.len() < self.caches.len() {
+            for id in ids { self.caches.remove(id); }
+        } else {
+            self.caches.retain(|id, _| !ids.contains(id));
+        }
+        // A row may outlive reparenting, so checking current ancestors
+        // alone would miss old baselines. Only copy affected shared maps.
+        for cache in self.caches.values_mut() {
+            if ids.len() < cache.rows.len() {
+                if !ids.iter().any(|id| cache.rows.contains_key(id)) { continue; }
+                let cache = Arc::make_mut(cache);
+                for id in ids { cache.rows.remove(id); }
+                cache.bytes.take();
+            } else if cache.rows.keys().any(|id| ids.contains(id)) {
+                let cache = Arc::make_mut(cache);
+                cache.rows.retain(|id, _| !ids.contains(id));
+                cache.bytes.take();
+            }
+        }
     }
     fn cache_bytes(id: &str, cache: &ScaleCache) -> usize {
         // Include map/key/container overhead as well as serialized geometry.
@@ -254,6 +274,7 @@ enum Shape {
     Scalar,
     Vector3,
     Vector2,
+    AttachmentFrame,
     LocalFrame,
     WorldFrame,
     Range,
@@ -442,7 +463,7 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
             Field::new("Velocity", Vector3),
         ]
     } else if world::is_a(ctx, id, "Attachment") {
-        let mut f = vec![Field::new("CFrame", LocalFrame).required()];
+        let mut f = vec![Field::new("CFrame", AttachmentFrame).required()];
         if class == "Bone" {
             f.push(Field::new("Transform", LocalFrame));
         }
@@ -542,7 +563,10 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
     Ok(out)
 }
 
-fn scaled(base: &Json, field: &Field, ratio: f64, origin: Option<[f64; 3]>) -> mlua::Result<Json> {
+fn scaled(
+    base: &Json, field: &Field, target: f64, at_scale: f64, origin: Option<[f64; 3]>,
+) -> mlua::Result<Json> {
+    let ratio = (target / at_scale).powf(field.exponent);
     if !ratio.is_finite() || ratio <= 0. {
         return Err(err("scaled ratio must be positive and finite"));
     }
@@ -575,6 +599,20 @@ fn scaled(base: &Json, field: &Field, ratio: f64, origin: Option<[f64; 3]>) -> m
     use Shape::*;
     match field.shape {
         Scalar => component(base),
+        AttachmentFrame => {
+            // A streamed attachment can have a known offset before its
+            // orientation arrives. Scale only the translation and retain
+            // the original rotation encoding (including absent rotation).
+            let mut next = base.clone();
+            let position = next["$cframe"]["position"]
+                .as_array_mut()
+                .filter(|p| p.len() == 3)
+                .ok_or_else(|| err("invalid attachment position"))?;
+            for value in position {
+                *value = component(value)?;
+            }
+            Ok(next)
+        }
         LocalFrame | WorldFrame => {
             let mut cf = Frame::decode(base)?;
             if ratio == 1. {
@@ -584,7 +622,15 @@ fn scaled(base: &Json, field: &Field, ratio: f64, origin: Option<[f64; 3]>) -> m
                 cf.p.map(|v| v * ratio)
             } else {
                 let p = origin.ok_or_else(|| err("missing world scale origin"))?;
-                std::array::from_fn(|i| p[i] + (cf.p[i] - p[i]) * ratio)
+                // Near unity, add just the change to the original position.
+                // Subtracting a distant pivot and adding it back can erase
+                // all local spacing. Compute the delta before division too.
+                if (0.5..=2.).contains(&ratio) {
+                    let delta = (target - at_scale) / at_scale;
+                    std::array::from_fn(|i| (cf.p[i] - p[i]).mul_add(delta, cf.p[i]))
+                } else {
+                    std::array::from_fn(|i| (cf.p[i] - p[i]).mul_add(ratio, p[i]))
+                }
             };
             Frame::from_cf(&cf.value())?;
             Ok(cf.json())
@@ -692,8 +738,8 @@ fn apply(
         return Ok(());
     }
     let ids = descendants(ctx, root)?;
-    let primary = primary(ctx, root)?;
-    if primary.as_ref().is_some_and(|p| !ids.contains(p)) {
+    let root_primary = primary(ctx, root)?;
+    if root_primary.as_ref().is_some_and(|p| !ids.contains(p)) {
         return Err(err("ScaleTo PrimaryPart must be inside the model"));
     }
     let pivot = pivot(ctx, root, Some(&ids))?;
@@ -709,6 +755,10 @@ fn apply(
         bytes: Default::default(),
     };
     let mut writes = Vec::new();
+    // Below this threshold even a three-axis rotation, relative translation,
+    // half-size projection and full width fit comfortably in a float. Avoid
+    // traversing every nested model separately for ordinary geometry.
+    let mut extreme_geometry = false;
     for id in &ids {
         let mut after = Map::new();
         let mut entries = BTreeMap::new();
@@ -740,7 +790,8 @@ fn apply(
             let next = scaled(
                 base,
                 &field,
-                (target / at_scale).powf(field.exponent),
+                target,
+                at_scale,
                 origin,
             )?;
             // A positive ratio can still underflow when multiplied by an
@@ -760,40 +811,47 @@ fn apply(
             {
                 return Err(err("scaled part Size must be positive"));
             }
-            // Omit only exact invariant baselines, not values rounded to
-            // zero by an earlier scale. World frames still depend on pivot.
-            if field.name != "CFrame" {
-                let zero = |v: &Json| v.as_array().is_some_and(|a| {
-                    a.iter().all(|n| n.as_f64() == Some(0.))
-                });
-                let invariant = match field.shape {
-                    Shape::Vector3 => zero(&base["$vector3"]),
-                    Shape::Vector2 => zero(&base["$vector2"]),
-                    Shape::LocalFrame => {
-                        let frame = &base["$cframe"];
-                        zero(&frame["position"]) && frame["rotation"].as_array().is_some_and(|r| {
-                            r.len() == 9 && r.iter().zip(Frame::identity().r)
-                                .all(|(n, expected)| n.as_f64() == Some(expected))
-                        })
-                    }
-                    Shape::Scalar => base.as_f64() == Some(0.),
-                    _ => false,
+            if !extreme_geometry {
+                let components = match field.name {
+                    "CFrame" | "PivotOffset" => next["$cframe"]["position"].as_array(),
+                    "Size" => next.get("$vector3").and_then(Json::as_array),
+                    _ => None,
                 };
-                if invariant {
-                    // Preserve canonicalization writes (e.g. integer zeros
-                    // becoming floating-point zeros) without retaining a row.
-                    if next != value {
-                        after.insert(field.name.into(), next);
-                    }
-                    continue;
-                }
+                extreme_geometry = components.is_some_and(|values| values.iter().any(|v| {
+                    v.as_f64().is_some_and(|n| n.abs() > f32::MAX as f64 / 64.)
+                }));
             }
-            if field.name == "CFrame" {
-                for (key, value) in part_fields(&Frame::decode(&next)?.value()) {
+            if field.shape == Shape::AttachmentFrame {
+                if next["$cframe"]["position"] != value["$cframe"]["position"] {
+                    after.insert("Position".into(), json!({"$vector3":next["$cframe"]["position"]}));
+                }
+            } else if field.name == "CFrame" {
+                let frame = Frame::decode(&next)?;
+                for (key, value) in part_fields(&frame.value()) {
                     if world::get_property(ctx, id, key).as_ref().ok() != Some(&value) {
                         after.insert(key.into(), value);
                     }
                 }
+            }
+            // Omit only exact invariant baselines, not values rounded to
+            // zero by an earlier scale. World frames still depend on pivot.
+            let zero = |v: &Json| v.as_array().is_some_and(|a| {
+                a.iter().all(|n| n.as_f64() == Some(0.))
+            });
+            let invariant = match field.shape {
+                Shape::Vector3 => zero(&base["$vector3"]),
+                Shape::Vector2 => zero(&base["$vector2"]),
+                Shape::AttachmentFrame | Shape::LocalFrame => zero(&base["$cframe"]["position"]),
+                Shape::Scalar => base.as_f64() == Some(0.),
+                _ => false,
+            };
+            if invariant {
+                // Preserve canonicalization writes (e.g. integer zeros
+                // becoming floating-point zeros) without retaining a row.
+                if next != value {
+                    after.insert(field.name.into(), next);
+                }
+                continue;
             }
             if next != value {
                 after.insert(field.name.into(), next.clone());
@@ -835,37 +893,41 @@ fn apply(
     };
     // Cache the getter's resulting pivot, including cancellation roundoff in
     // primary offsets and automatic bounding boxes. The original stays in each entry.
-    if let Some(primary) = primary {
-        cache.pivot = Frame::decode(&staged(&primary, "CFrame")?)?
-            .mul(Frame::decode(&staged(&primary, "PivotOffset")?)?)?
-            .json();
-    } else if automatic(ctx, root) {
-        let mut low = [f64::INFINITY; 3];
-        let mut high = [f64::NEG_INFINITY; 3];
-        let mut any = false;
-        for id in &ids {
-            if world::is_a(ctx, id, "BasePart") {
-                let cf = Frame::decode(&staged(id, "CFrame")?)?;
-                let size = staged(id, "Size")?;
-                let a = size["$vector3"]
-                    .as_array()
-                    .ok_or_else(|| err("invalid scaled Size"))?;
-                for i in 0..3 {
-                    let extent = (0..3)
-                        .map(|j| cf.r[i * 3 + j].abs() * a[j].as_f64().unwrap() / 2.)
-                        .sum::<f64>();
-                    low[i] = low[i].min(cf.p[i] - extent);
-                    high[i] = high[i].max(cf.p[i] + extent);
-                }
-                any = true;
-            }
+    let auto = root_primary.is_none() && automatic(ctx, root);
+    let axes = if let Some(primary) = root_primary {
+        let result = Frame::decode(&staged(&primary, "CFrame")?)?
+            .mul(Frame::decode(&staged(&primary, "PivotOffset")?)?)?;
+        cache.pivot = result.json();
+        result
+    } else if auto {
+        Frame::identity()
+    } else {
+        pivot
+    };
+    // Combined extents can overflow even when each part fits. Measure in
+    // GetBoundingBox's axes, but only automatic pivots follow the center.
+    let (center, _) = bounds_with(ctx, &ids, axes, false, staged)?;
+    if auto {
+        cache.pivot = center.json();
+    }
+    if extreme_geometry {
+        // Bound work for deeply nested models. Only scaled descendants
+        // participate; folders may intervene between models and parts.
+        let mut remaining = MAX_NODES;
+        for id in ids.iter().skip(1).filter(|id| model(ctx, id)) {
+            let members = descendants(ctx, id)?;
+            remaining = remaining.checked_sub(members.len())
+                .ok_or_else(|| err("nested model bounds traversal limit exceeded"))?;
+            let axes = if let Some(part) = primary(ctx, id)? {
+                Frame::decode_shorthand(&staged(&part, "CFrame")?)?
+                    .mul(Frame::decode_shorthand(&staged(&part, "PivotOffset")?)?)?
+            } else if automatic(ctx, id) {
+                Frame::identity()
+            } else {
+                Frame::decode_shorthand(&staged(id, "WorldPivot")?)?
+            };
+            bounds_with(ctx, &members, axes, false, staged)?;
         }
-        let mut final_pivot = Frame::identity();
-        if any {
-            final_pivot.p = std::array::from_fn(|i| low[i] / 2. + high[i] / 2.);
-        }
-        Frame::from_cf(&final_pivot.value())?;
-        cache.pivot = final_pivot.json();
     }
     let mut state = ctx.borrow().scale_state.clone();
     state

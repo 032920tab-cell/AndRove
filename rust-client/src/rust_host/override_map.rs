@@ -277,6 +277,27 @@ impl Overrides {
         Some(self.fields.get(key)?.matches(proposed))
     }
 
+    /// Compare public pose values without expanding packed fields into JSON.
+    /// Storage and animation cache checks still use exact equality.
+    pub(crate) fn pose_matches(&self, key: &str, proposed: &Json) -> Option<bool> {
+        let field = self.fields.get(key)?;
+        match field {
+            Field::Frame(f) => {
+                if let Some((p, r)) = frame(proposed) {
+                    return Some(f.numbers.0.map(|x| x as f32) == p.map(|x| x as f32)
+                        && f.numbers.1.map(|x| x as f32) == r.map(|x| x as f32));
+                }
+            }
+            Field::Vector(_) | Field::Inline(..) => {
+                if let Some(next) = vector(proposed) {
+                    return Some(field.numbers()?.map(|x| x as f32) == next.map(|x| x as f32));
+                }
+            }
+            Field::Raw(_) => {}
+        }
+        Some(super::property_events::property_equal(key, field.json(), proposed))
+    }
+
     pub fn contains_key(&self, key: &str) -> bool {
         self.fields.contains_key(key)
     }

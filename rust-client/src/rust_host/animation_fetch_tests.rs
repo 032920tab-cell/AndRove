@@ -238,6 +238,38 @@ fn graph_output_plays_a_registered_clip_and_rebinds_copied_links() {
 }
 
 #[test]
+fn priority_select_nested_condition_round_trips_with_local_references() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local graph=Instance.new("AnimationGraphDefinition")
+        local select=Instance.new("AnimationNodeDefinition",graph)
+        select.Name,select.NodeType="Choose",Enum.AnimationNodeType.PrioritySelectNode
+        select:AddInputPin("Jump")
+        local clip=Instance.new("AnimationNodeDefinition",graph)
+        clip.Name,clip.NodeType="Motion",Enum.AnimationNodeType.ClipNode
+        local expr=Instance.new("AnimationValueNodeDefinition",graph)
+        expr.Name,expr.NodeType="Enabled",Enum.AnimationValueNodeType.Expression
+        expr:SetAttribute("Expression","true")
+        local value=Instance.new("AnimationValueOutputDefinition",expr)
+        value.Name="Result"
+        local input=Instance.new("ObjectValue",select)
+        input.Name,input.Value="Jump",clip
+        local trigger=Instance.new("ObjectValue",input)
+        trigger.Name,trigger.Value="Trigger",value
+        local id=provider:RegisterAnimationClip(graph)
+        graph:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        assert(copy.Choose.Jump.Value==copy.Motion)
+        assert(copy.Choose.Jump.Trigger.Value==copy.Enabled.Result)
+        assert(provider:RegisterAnimationClip(copy)==id)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn graph_nodes_preserve_order_attributes_and_independent_pin_lists() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"
@@ -253,7 +285,14 @@ fn graph_nodes_preserve_order_attributes_and_independent_pin_lists() {
         param.Name,param.NodeId="Rate","rate"
         param:SetAttribute("Parameter","Speed")
         local id=provider:RegisterAnimationClip(graph)
+        local clone=graph:Clone()
+        assert(table.concat(clone.Movement:GetOrderedInputPinNames(),",")=="Walk,Run")
+        assert(provider:RegisterAnimationClip(clone)==id)
+        clone.Movement:AddInputPin("Sprint")
+        assert(#blend:GetOrderedInputPinNames()==2)
         blend:RemoveInputPin("Run")
+        assert(table.concat(clone.Movement:GetOrderedInputPinNames(),",")=="Walk,Run,Sprint")
+        clone:Destroy()
         assert(provider:RegisterAnimationClip(graph)~=id)
         graph:Destroy()
         local copy=provider:GetAnimationClipAsync(id)
@@ -376,6 +415,39 @@ fn child_methods_filter_direct_children_and_keep_removed_nodes_alive() {
 }
 
 #[test]
+fn equal_time_body_keys_survive_preview_roundtrip() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider = game:GetService("AnimationClipProvider")
+        local seq = Instance.new("KeyframeSequence")
+        for i = 1, 3 do
+            local key = Instance.new("Keyframe", seq)
+            key.Name = "Pose"..i
+            key.Time = 1
+            local root = Instance.new("Pose", key)
+            root.Name = "Root"
+            root.CFrame = CFrame.new(i, 0, 0)
+            local arm = Instance.new("Pose", root)
+            arm.Name = "Arm"
+            arm.CFrame = CFrame.new(0, i*2, 0)
+            arm.Weight = i/4
+        end
+        local id = provider:RegisterActiveAnimationClip(seq)
+        seq:Destroy()
+        local preview = provider:GetAnimationClipAsync(id)
+        assert(#preview:GetKeyframes() == 3)
+        for i = 1, 3 do
+            local key = preview["Pose"..i]
+            assert(key.Time == 1 and key.Root.CFrame.X == i)
+            assert(key.Root.Arm.CFrame.Y == i*2 and key.Root.Arm.Weight == i/4)
+        end
+        completed = true
+    "#);
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn sparse_facial_tracks_rebuild_shared_zero_weight_parents_per_frame() {
     let (lua, ctx, scheduler) = setup();
     let mut clip = fixture();
@@ -406,10 +478,85 @@ fn sparse_facial_tracks_rebuild_shared_zero_weight_parents_per_frame() {
         end
         local seq=provider:GetAnimationClipAsync("asset")
         check(seq)
-        check(provider:GetAnimationClipAsync(provider:RegisterActiveAnimationClip(seq)))
+        local jaw=seq:GetKeyframes()[1].Root.Head.FaceControls.JawDrop
+        local note=Instance.new("StringValue",jaw)
+        local preview=provider:GetAnimationClipAsync(provider:RegisterActiveAnimationClip(seq))
+        check(preview)
+        assert(#preview:GetKeyframes()[1].Root.Head.FaceControls.JawDrop:GetChildren()==0)
+        assert(note.Parent==jaw)
         completed=true
     "#);
     complete(&lua, clip);
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn facial_folder_does_not_merge_with_a_same_named_body_pose() {
+    let (lua, ctx, scheduler) = setup();
+    let mut clip = fixture();
+    clip["keyframes"][0]["poses"] = json!([{
+        "path":["Head","FaceControls"],"position":[3,0,0],"rotation":[1,0,0,0,1,0,0,0,1]
+    }]);
+    clip["keyframes"][0]["number_poses"] = json!([
+        {"path":["Head","FaceControls","JawDrop"],"value":0.5}
+    ]);
+    start(&lua, &scheduler, r#"
+        local provider = game:GetService("AnimationClipProvider")
+        local function check(seq)
+            local head = seq:GetKeyframes()[1].Head
+            local body = head:FindFirstChildOfClass("Pose")
+            local folder = head:FindFirstChildOfClass("Folder")
+            assert(body and body.Name == "FaceControls" and body.CFrame.X == 3)
+            assert(folder and folder.Name == "FaceControls" and folder.JawDrop.Value == .5)
+            assert(#body:GetChildren() == 0 and #head:GetChildren() == 2)
+        end
+        local seq = provider:GetAnimationClipAsync("asset")
+        check(seq)
+        check(provider:GetAnimationClipAsync(provider:RegisterActiveAnimationClip(seq)))
+        completed = true
+    "#);
+    complete(&lua, clip);
+    finish(&lua, &ctx, &scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn authored_rig_survives_local_preview_roundtrip() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        Instance.new("Keyframe",seq)
+        local rig=Instance.new("AnimationRigData",seq)
+        rig.Name="Skeleton"
+        local model=Instance.new("Model")
+        local a,b,c=Instance.new("Part",model),Instance.new("Part",model),Instance.new("Part",model)
+        b.Name,c.Name="Torso","Head"
+        local neck=Instance.new("Motor6D",model)
+        neck.Name,neck.Part0,neck.Part1="Neck",b,c
+        neck.C0=CFrame.new(0,1,2)*CFrame.Angles(0,.4,0)
+        neck.C1=CFrame.new(0,-1,0)
+        neck.Transform=CFrame.new(.5,0,0)
+        local root=Instance.new("Motor6D",model)
+        root.Part0,root.Part1=a,b
+        assert(rig:LoadFromModel(model))
+        local hash=provider:RegisterAnimationClip(seq)
+        c.Name="Changed"
+        assert(rig:LoadFromModel(model))
+        assert(provider:RegisterAnimationClip(seq)~=hash,"rig change ignored")
+        seq:Destroy()
+        local copy=provider:GetAnimationClipAsync(hash)
+        local data=copy.Skeleton
+        assert(table.concat(data:GetNames(),",")=="Torso,Head")
+        assert(table.concat(data:GetParents(),",")=="0,1")
+        assert(data:GetLabels()[2]==Enum.RigLabel.Neck)
+        assert(data:GetPreTransforms()[2]==neck.C0)
+        assert(data:GetPostTransforms()[2]==neck.C1:Inverse())
+        assert(data:GetTransforms()[2]==neck.Transform)
+        assert(provider:RegisterAnimationClip(copy)==hash)
+        completed=true
+    "#);
     finish(&lua, &ctx, &scheduler);
     assert!(lua.globals().get::<bool>("completed").unwrap());
 }
@@ -571,6 +718,67 @@ fn failures_and_timeouts_are_catchable_and_late_results_do_not_resume_twice() {
         .unwrap();
 }
 #[test]
+fn local_registration_replaces_failed_fetch_only_after_validation() {
+    let source = r#"
+        provider = game:GetService("AnimationClipProvider")
+        seq = Instance.new("KeyframeSequence")
+        Instance.new("Keyframe", seq)
+    "#;
+    let (first, _world, _) = setup();
+    first.load(source).exec().unwrap();
+    let key: String = first.load("return provider:RegisterAnimationClip(seq)").eval().unwrap();
+    let (lua, ctx, _) = setup();
+    lua.load(source).exec().unwrap();
+    assert!(request_animation(&mut ensure_store(&lua), &ctx, &key));
+    complete_animation_requests(&lua, &json!([{"reference":key,"error":"unavailable"}])).unwrap();
+    ensure_store(&lua).animation_clip_bytes = ANIMATION_CLIP_BUDGET;
+    let register = || lua.load("return provider:RegisterAnimationClip(seq)").eval::<String>();
+    assert!(register().is_err());
+    assert_eq!(ensure_store(&lua).animation_errors[&key], "unavailable");
+    ensure_store(&lua).animation_clip_bytes = 0;
+    assert_eq!(register().unwrap(), key);
+    let store = ensure_store(&lua);
+    assert_eq!(store.animation_count(), 1);
+    assert!(store.animation_clips.contains_key(&key));
+    assert!(store.animation_requested.is_empty() && store.animation_errors.is_empty());
+}
+
+#[test]
+fn saturated_registry_rejects_new_fetch_without_parking_or_blocking_an_existing_clip() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        provider = game:GetService("AnimationClipProvider")
+        first = provider:GetAnimationClipAsync("asset")
+    "#);
+    ensure_store(&lua).animation_requested.extend((1..4096).map(|i| i.to_string()));
+    start(&lua, &scheduler, r#"
+        ok,reason = pcall(provider.GetAnimationClipAsync, provider, "overflow")
+    "#);
+    lua.load("assert(ok == false and string.find(tostring(reason),'request limit'))").exec().unwrap();
+    assert_eq!(state(&lua).borrow().pending.len(), 1);
+    complete(&lua, fixture());
+    finish(&lua, &ctx, &scheduler);
+    start(&lua, &scheduler, "second = provider:GetAnimationClipAsync('asset')");
+    finish(&lua, &ctx, &scheduler);
+    lua.load("assert(first and second and first ~= second)").exec().unwrap();
+}
+
+#[test]
+fn waiting_for_clip_does_not_expand_frame_journal_until_building() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"result=game:GetService("AnimationClipProvider"):GetAnimationClipAsync("asset")"#);
+    world::internal_frame(&ctx, || {
+        step(&lua).unwrap();
+        assert!(ctx.borrow().numeric_poses());
+        complete(&lua, fixture());
+        step(&lua).unwrap();
+        assert!(!ctx.borrow().numeric_poses());
+    });
+    finish(&lua, &ctx, &scheduler);
+    lua.load("assert(result)").exec().unwrap();
+}
+
+#[test]
 fn concurrent_waiters_share_a_request_and_enforce_the_pending_limit() {
     let (lua, ctx, scheduler) = setup();
     for _ in 0..32 {
@@ -641,6 +849,21 @@ fn timeout_is_not_starved_by_other_world_effects() {
     lua.load("assert(not ok and reason:find('timed out'))")
         .exec()
         .unwrap();
+}
+
+#[test]
+fn cyclic_preview_rig_rejected_before_creating_sequence() {
+    let (lua, ctx, scheduler) = setup();
+    let mut clip = fixture();
+    let frames = [[0.;12];3];
+    clip["rig_data"] = json!([{"fields":{},"authored_joints":[["Head",1,0,frames]]}]);
+    start(&lua, &scheduler, r#"
+        ok,reason=pcall(function() game:GetService("AnimationClipProvider"):GetAnimationClipAsync("asset") end)
+    "#);
+    complete(&lua, clip);
+    finish(&lua, &ctx, &scheduler);
+    lua.load("assert(not ok and reason:find('Invalid animation rig joint'))").exec().unwrap();
+    assert!(!ctx.borrow().nodes.values().any(|n| n.class_name=="KeyframeSequence"));
 }
 
 #[test]

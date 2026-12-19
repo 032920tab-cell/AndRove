@@ -397,14 +397,14 @@ pub(super) fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
     match mc.kind {
         // Cone limits constrain transverse motion, not axial support.
         // The linked settling pass projects both cones after this solve.
-        ConstraintKind::Rod { length, .. } if length > 1e-6 => Some((length, length)),
-        ConstraintKind::Rope { length, .. } if length > 1e-6 => Some((0., length)),
+        ConstraintKind::Rod { length, .. } if length > 0. => Some((length, length)),
+        ConstraintKind::Rope { length, .. } if length > 0. => Some((0., length)),
         ConstraintKind::Spring {
             limits_enabled: true,
             min_length,
             max_length,
             ..
-        } if max_length > 1e-6 => Some((min_length, max_length)),
+        } if max_length > 0. => Some((min_length, max_length)),
         _ => None,
     }
 }
@@ -413,11 +413,14 @@ pub(super) fn bounds(mc: &MechanicalConstraintSpec) -> Option<(f64, f64)> {
 // pulls at a maximum and pushes at a minimum. Locked stops allow both.
 pub(super) fn stop(mc: &MechanicalConstraintSpec, distance: f64) -> Option<(f64, f64, bool)> {
     let (lo, hi) = bounds(mc)?;
+    // A fixed tolerance can cover an entire short rope or both ends
+    // of a narrow spring range. Leave the interior unconstrained.
+    let tolerance = 1e-10_f64.min((hi - lo) * 1e-6);
     if lo == hi {
         Some((hi, 1., false))
-    } else if distance >= hi - 1e-10 {
+    } else if distance >= hi - tolerance {
         Some((hi, 1., true))
-    } else if lo > 0. && distance <= lo + 1e-10 {
+    } else if lo > 0. && distance <= lo + tolerance {
         Some((lo, -1., true))
     } else {
         None
@@ -428,6 +431,19 @@ fn ends(mc: &MechanicalConstraintSpec) -> [Option<usize>; 2] {
     [mc.ep0.body(), mc.ep1.body()]
 }
 
+// Match the individual projections before any neighboring row moves
+// the endpoints: rods use Attachment0's axis, springs use separation.
+pub(super) fn distance_axis(mc: &MechanicalConstraintSpec, frame: &[f64; 9],
+    delta: [f64; 3], dist: f64, relative: [f64; 3], sign: f64) -> [f64; 3] {
+    if dist > 0. {
+        scale3(delta, sign / dist)
+    } else if matches!(mc.kind, ConstraintKind::Rod { .. }) {
+        col0(frame)
+    } else {
+        scale3(separation_axis(delta, dist, relative), sign)
+    }
+}
+
 pub(super) fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winch> {
     match mc.kind {
         ConstraintKind::Rope { winch, .. } => winch,
@@ -436,6 +452,55 @@ pub(super) fn motor(mc: &MechanicalConstraintSpec) -> Option<physics_winch::Winc
 }
 
 impl Chains {
+    // A vertical tree has one incoming support per body. Count the
+    // outgoing links too: an unexamined joint may still drive the group.
+    // Strict descent rules out cycles regardless of solver row order.
+    pub(super) fn resting<'a>(&self, joints: &'a [MechanicalConstraintSpec],
+        bodies: &[SimulatedAssembly], held: &mut HashMap<usize, &'a str>) {
+        let mut nodes = HashMap::<usize, (usize, Option<&str>), foldhash::fast::RandomState>::default();
+        'group: for group in self.paths.iter().chain(&self.branches) {
+            nodes.clear();
+            let mut anchored = false;
+            for &index in group {
+                if !self.solved(index) { continue 'group; }
+                let joint = &joints[index];
+                let length = match joint.kind {
+                    ConstraintKind::Rod { length, limits: None }
+                    | ConstraintKind::Rope { length, winch: None, .. } => length,
+                    _ => continue 'group,
+                };
+                let (p, _, v, w, ..) = eval_endpoint(&joint.ep0, bodies);
+                let (q, _, u, spin, ..) = eval_endpoint(&joint.ep1, bodies);
+                if p[0] != q[0] || p[2] != q[2] || p[1] == q[1]
+                    || ((p[1] - q[1]).abs() - length).abs() > 1e-9
+                    || len3(v) > 1e-12 || len3(w) > 1e-12
+                    || len3(u) > 1e-12 || len3(spin) > 1e-12
+                { continue 'group; }
+                for (ep, point, lower) in [(&joint.ep0, p, p[1] < q[1]), (&joint.ep1, q, q[1] < p[1])] {
+                    let Some(i) = ep.body() else {
+                        if lower || anchored { continue 'group; }
+                        anchored = true;
+                        continue;
+                    };
+                    let body = &bodies[i];
+                    if body.grounded || body.controller_driven || body.humanoid_id.is_some()
+                        || body.incoming_vertical_motion
+                        || !body.movers.is_empty() || body.shifted_by_contact
+                        || len3(sub3(point, body.center())) > 1e-9
+                    { continue 'group; }
+                    let (degree, support) = nodes.entry(i).or_default();
+                    *degree += 1;
+                    if lower && support.replace(joint.id.as_str()).is_some() { continue 'group; }
+                }
+            }
+            if anchored && nodes.iter().all(|(&i, (degree, support))|
+                support.is_some() && *degree == usize::from(bodies[i].joint_count))
+            {
+                held.extend(nodes.drain().filter_map(|(i, (_, support))| Some((i, support?))));
+            }
+        }
+    }
+
     fn network(&mut self, group: Vec<usize>, joints: &[MechanicalConstraintSpec], count: usize) {
         if group.len() > 48 {
             self.matrix.motion.resize(count, [[0.; 3]; 2]);
@@ -688,7 +753,7 @@ impl Chains {
         let mut previous = [None; 2];
         for &i in path {
             let mc = &joints[i];
-            let (p, _, v, _, a, _) = eval_endpoint(&mc.ep0, bodies);
+            let (p, frame, v, _, a, _) = eval_endpoint(&mc.ep0, bodies);
             let (q, _, u, _, b, _) = eval_endpoint(&mc.ep1, bodies);
             let delta = sub3(q, p);
             let dist = len3(delta);
@@ -700,10 +765,9 @@ impl Chains {
                 break;
             };
             let error = sign * (dist - target);
-            if dist < 1e-8 {
-                break;
-            }
-            let axis = scale3(delta, sign / dist);
+            // A small gap still determines the direction of the whole
+            // span. Sequential projection can flip the next compressed link.
+            let axis = distance_axis(mc, &frame, delta, dist, sub3(u, v), sign);
             let current = ends(mc);
             // Pose projection translates the centers. Velocity impulses at
             // the actual attachments also rotate each body. Cache I^-1(r×n)

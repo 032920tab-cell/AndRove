@@ -157,12 +157,12 @@ fn prepare(
     let mut unchanged = Vec::new();
     let mut reads = Vec::new();
     for component in &components {
-        let delta = if component.members.len() > 1 {
+        let relocate = if component.members.len() > 1 {
             let original = frame(ctx, &component.anchor, "CFrame")?;
             if original == component.target {
                 None
             } else {
-                Some(component.target.mul(original.inv())?)
+                Some(component.target.move_from(original)?)
             }
         } else {
             None
@@ -173,8 +173,8 @@ fn prepare(
                 component.target
             } else {
                 let original = frame(ctx, id, "CFrame")?;
-                if let Some(delta) = delta {
-                    delta.mul(original)?
+                if let Some(relocate) = &relocate {
+                    relocate(original)?
                 } else {
                     original
                 }

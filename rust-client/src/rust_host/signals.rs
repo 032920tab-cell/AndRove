@@ -99,14 +99,9 @@ struct ClosedEntry {
 
 pub struct SignalHub {
     signals: RawHashMap<SignalKey, Vec<ConnectionRecord>, RandomState>,
-    /// Every (world, instance) that has had a key in `signals` since its last
-    /// `cleanup_instance` (a superset: keys removed elsewhere leave theirs here).
-    /// An instance not listed has no keys, so destroying it skips the walk over
-    /// every connection in the game.
-    keyed_instances: RawHashMap<ClosedKey, (), foldhash::fast::RandomState>,
-    /// For each signal name, every (world, instance) that has had a key of that name
-    /// in `signals` since its last `cleanup_instance` (a superset, like
-    /// `keyed_instances`): `observed_ids` reads these instead of every connection.
+    /// Share signal names with the primary index. The common single-signal
+    /// instance needs no secondary allocation or scan at destruction.
+    keyed_instances: RawHashMap<ClosedKey, InstanceSignals, foldhash::fast::RandomState>,
     keys_by_name: RawHashMap<Arc<str>, RawHashMap<ClosedKey, (), RandomState>, RandomState>,
     closed_instances: RawHashMap<ClosedKey, ClosedEntry, RandomState>,
     closed_order: VecDeque<ClosedKey>,
@@ -142,6 +137,8 @@ impl Default for SignalHub {
 struct ConnectionRecord {
     id: u64,
     priority: i32,
+    fixed_period: u8,
+    fixed_remaining: u8,
     callback: Option<Function>,
     waiter: Option<Thread>,
     creator_thread: Option<Thread>,
@@ -230,8 +227,7 @@ pub(crate) fn connection_descriptors(
         Vec::new()
     };
     if remove_key {
-        state.signals.remove(&key);
-        state.maybe_shrink_signals();
+        state.remove_signal(key);
     }
     Ok(out)
 }
@@ -248,20 +244,53 @@ impl SignalHub {
     }
 
     fn records_mut(&mut self, key: &SignalKey) -> &mut Vec<ConnectionRecord> {
-        if !self.keyed_instances.contains_key(&ClosedKeyRef(key.0, &key.1)) {
-            self.keyed_instances.insert((key.0, key.1.clone()), ());
+        self.signals.entry(key.clone()).or_insert_with(|| {
+            self.keyed_instances.entry((key.0, key.1.clone()))
+                .and_modify(|names| names.insert(key.2.clone()))
+                .or_insert_with(|| InstanceSignals::One(key.2.clone()));
+            self.keys_by_name.entry(key.2.clone())
+                .or_insert_with(|| RawHashMap::with_hasher(RandomState::new()))
+                .insert((key.0, key.1.clone()), ());
+            Vec::new()
+        })
+    }
+
+    fn unindex(&mut self, key: SignalKeyRef<'_>) {
+        let id = ClosedKeyRef(key.0, key.1);
+        if self.keyed_instances.get_mut(&id).is_some_and(|names| names.remove(key.2)) {
+            self.keyed_instances.remove(&id);
         }
-        let named = match self.keys_by_name.get_mut(key.2.as_ref()) {
-            Some(named) => named,
-            None => self
-                .keys_by_name
-                .entry(key.2.clone())
-                .or_insert_with(|| RawHashMap::with_hasher(RandomState::new())),
-        };
-        if !named.contains_key(&ClosedKeyRef(key.0, &key.1)) {
-            named.insert((key.0, key.1.clone()), ());
+        self.remove_named(id, key.2);
+    }
+
+    fn remove_named(&mut self, id: ClosedKeyRef<'_>, name: &str) {
+        if let Some(ids) = self.keys_by_name.get_mut(name) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.keys_by_name.remove(name);
+            } else if ids.capacity() > 16 && ids.len() * 4 <= ids.capacity() {
+                ids.shrink_to(ids.len() * 2);
+            }
         }
-        self.signals.entry(key.clone()).or_default()
+    }
+
+    fn remove_signal(&mut self, key: SignalKeyRef<'_>) {
+        if self.signals.remove(&key).is_some() {
+            self.unindex(key);
+            self.maybe_shrink_signals();
+        }
+    }
+
+    fn retain_records(&mut self, mut keep: impl FnMut(&mut Vec<ConnectionRecord>) -> bool) {
+        let mut removed = Vec::new();
+        self.signals.retain(|key, records| {
+            if keep(records) { return true; }
+            removed.push(key.clone());
+            false
+        });
+        for key in &removed {
+            self.unindex(key_ref(key));
+        }
     }
 
     /// A handle to the running thread for a record's `creator_thread`.
@@ -320,14 +349,19 @@ impl SignalHub {
             false
         };
         if remove_key {
-            self.signals.remove(&key);
-            self.maybe_shrink_signals();
+            self.remove_signal(key);
         }
     }
 
     fn maybe_shrink_signals(&mut self) {
         let len = self.signals.len();
         let cap = self.signals.capacity();
+        if self.keyed_instances.capacity() > 16 && self.keyed_instances.len() * 4 <= self.keyed_instances.capacity() {
+            self.keyed_instances.shrink_to(self.keyed_instances.len() * 2);
+        }
+        if self.keys_by_name.capacity() > 16 && self.keys_by_name.len() * 4 <= self.keys_by_name.capacity() {
+            self.keys_by_name.shrink_to(self.keys_by_name.len() * 2);
+        }
         if len == 0 {
             self.keyed_instances = RawHashMap::with_hasher(Default::default());
             self.keys_by_name = RawHashMap::with_hasher(RandomState::new());
@@ -534,6 +568,105 @@ pub(super) fn may_observe_touches(lua: &Lua) -> bool {
     state.keys_by_name.contains_key("Touched") || state.keys_by_name.contains_key("TouchEnded")
 }
 
+enum InstanceSignals {
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
+    Large { names: Box<HashSet<Arc<str>>>, frames: usize, loops: bool },
+}
+
+impl InstanceSignals {
+    fn visit(&self, mut visit: impl FnMut(&Arc<str>)) {
+        match self {
+            Self::One(name) => visit(name),
+            Self::Many(names) => names.iter().for_each(visit),
+            Self::Large { names, .. } => names.iter().for_each(visit),
+        }
+    }
+
+    fn insert(&mut self, name: Arc<str>) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![first.clone(), name]),
+            Self::Many(names) if names.len() == 16 => {
+                let names: HashSet<_> = names.drain(..).chain([name]).collect();
+                *self = Self::Large {
+                    frames: names.iter().filter(|n| frame_signal(n)).count(),
+                    loops: names.contains("DidLoop"),
+                    names: Box::new(names),
+                };
+            }
+            Self::Many(names) => names.push(name),
+            Self::Large { names, frames, loops } => {
+                let frame = frame_signal(&name);
+                let did_loop = name.as_ref() == "DidLoop";
+                if names.insert(name) {
+                    *frames += usize::from(frame);
+                    *loops |= did_loop;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, name: &str) -> bool {
+        match self {
+            Self::One(only) => only.as_ref() == name,
+            Self::Large { names, frames, loops } => {
+                if !names.remove(name) { return false; }
+                *frames -= usize::from(frame_signal(name));
+                if name == "DidLoop" { *loops = false; }
+                if names.len() <= 8 {
+                    *self = Self::Many(names.drain().collect());
+                } else if names.len() * 4 <= names.capacity() {
+                    names.shrink_to(names.len() * 2);
+                }
+                false
+            }
+            Self::Many(names) => {
+                if let Some(at) = names.iter().position(|n| n.as_ref() == name) {
+                    names.swap_remove(at);
+                    if names.len() == 1 {
+                        *self = Self::One(names.pop().unwrap());
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+fn frame_signal(name: &str) -> bool {
+    name == "KeyframeReached" || name.starts_with("marker:")
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct TimelineInterest {
+    pub loops: bool,
+    pub frames: bool,
+    pub markers: bool,
+}
+
+pub(super) fn timeline_interest(lua: &Lua, ctx: &WorldRef, id: &str) -> TimelineInterest {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return TimelineInterest::default() };
+    let state = hub.borrow();
+    state.keyed_instances.get(&ClosedKeyRef(world_key(ctx), id))
+        .map(|entry| {
+            if let InstanceSignals::Large { frames, loops, names } = entry {
+                return TimelineInterest {
+                    frames: *frames != 0,
+                    loops: *loops,
+                    markers: *frames > 1 || (*frames == 1 && !names.contains("KeyframeReached")),
+                };
+            }
+            let mut interest = TimelineInterest::default();
+            entry.visit(|name| {
+                interest.frames |= frame_signal(name);
+                interest.markers |= name.starts_with("marker:");
+                interest.loops |= name.as_ref() == "DidLoop";
+            });
+            interest
+        })
+        .unwrap_or_default()
+}
+
 /// Conservative batch check: any signal on an instance (even stale keys)
 /// sends its batch down the ordinary notification path.
 pub(super) fn none_keyed<'a>(
@@ -553,6 +686,12 @@ pub(super) fn has_signal_key(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> 
     let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return true };
     let state = hub.borrow();
     state.signals.contains_key(&SignalKeyRef(world_key(ctx), id, key))
+}
+
+pub(super) fn has_instance_signals(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
+    lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
+        hub.borrow().keyed_instances.contains_key(&ClosedKeyRef(world_key(ctx), id))
+    })
 }
 
 pub(super) fn is_instance_closed(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
@@ -579,8 +718,7 @@ pub(crate) fn has_listeners(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> R
         false
     };
     if remove_key {
-        hub.signals.remove(&key_ref);
-        hub.maybe_shrink_signals();
+        hub.remove_signal(key_ref);
     }
     Ok(has)
 }
@@ -591,7 +729,12 @@ pub(crate) fn storage_bytes(lua: &Lua) -> usize {
     let Ok(hub) = hub.try_borrow() else { return 0 };
     hub.signals.capacity() * size_of::<(SignalKey, Vec<ConnectionRecord>)>()
         + hub.signals.values().map(|v| v.capacity()).sum::<usize>() * size_of::<ConnectionRecord>()
-        + hub.keyed_instances.capacity() * size_of::<ClosedKey>()
+        + hub.keyed_instances.capacity() * size_of::<(ClosedKey, InstanceSignals)>()
+        + hub.keyed_instances.values().map(|entry| match entry {
+            InstanceSignals::One(_) => 0,
+            InstanceSignals::Many(names) => names.capacity() * size_of::<Arc<str>>(),
+            InstanceSignals::Large { names, .. } => size_of::<HashSet<Arc<str>>>() + names.capacity() * size_of::<Arc<str>>(),
+        }).sum::<usize>()
         + hub.closed_instances.capacity() * size_of::<(ClosedKey, ClosedEntry)>()
         + hub.closed_order.capacity() * size_of::<ClosedKey>()
 }
@@ -601,7 +744,7 @@ pub(crate) fn storage_bytes(lua: &Lua) -> usize {
 pub fn diagnostics(lua: &Lua) -> Result<SignalDiagnostics> {
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
-    hub.signals.retain(|_, records| {
+    hub.retain_records(|records| {
         records.retain(|record| record.is_live(lua));
         maybe_shrink_records(records);
         !records.is_empty()
@@ -714,12 +857,7 @@ pub(crate) fn deferred_once(
         } else { Ok(()) };
         let mut state = hub.borrow_mut();
         let uid = world_key(&ctx);
-        state.signals.remove(&SignalKeyRef(uid, &id, "Ready"));
-        state.keyed_instances.remove(&ClosedKeyRef(uid, &id));
-        if let Some(set) = state.keys_by_name.get_mut("Ready") {
-            set.remove(&ClosedKeyRef(uid, &id));
-            if set.is_empty() { state.keys_by_name.remove("Ready"); }
-        }
+        state.remove_signal(SignalKeyRef(uid, &id, "Ready"));
         result
     })?;
     scheduler::enqueue(lua, deliver, args)?;
@@ -810,6 +948,8 @@ pub(crate) fn connect_managed(
     hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
         priority: 0,
+        fixed_period: 0,
+        fixed_remaining: 0,
         callback: Some(callback),
         waiter: None,
         creator_thread: Some(creator),
@@ -873,6 +1013,8 @@ pub fn connect_native(
     hub.push_record(&signal_key, ConnectionRecord {
         id: conn_id,
         priority: 0,
+        fixed_period: 0,
+        fixed_remaining: 0,
         callback: None,
         waiter: None,
         creator_thread: None,
@@ -920,8 +1062,7 @@ pub fn disconnect_owned(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, owner: &
         false
     };
     if remove_key {
-        state.signals.remove(&key_ref);
-        state.maybe_shrink_signals();
+        state.remove_signal(key_ref);
     }
     Ok(())
 }
@@ -944,7 +1085,7 @@ pub(crate) fn disconnect_script_connections(
     let mut removed = 0;
     // Many connections share a creator thread; look each one up once.
     let mut by_thread: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
-    hub.signals.retain(|_, records| {
+    hub.retain_records(|records| {
         let before = records.len();
         records.retain(|record| {
             // Engine listeners (`connect_owned`) and native rows are not a
@@ -980,7 +1121,7 @@ pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
     let mut removed = 0;
-    hub.signals.retain(|_, records| {
+    hub.retain_records(|records| {
         let before = records.len();
         records.retain(|c| c.owner.as_deref() != Some(owner));
         removed += before - records.len();
@@ -993,6 +1134,26 @@ pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {
     Ok(removed)
 }
 
+pub(super) fn disable_touches(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()> {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return Ok(()) };
+    let mut waiters = Vec::new();
+    {
+        let mut state = hub.borrow_mut();
+        for name in ["Touched", "TouchEnded"] {
+            let key = SignalKeyRef(world_key(ctx), id, name);
+            if let Some(records) = state.signals.get(&key) {
+                for record in records {
+                    if let Some(gate) = &record.gate { gate.set(false); }
+                    if let Some(thread) = &record.waiter { waiters.push(thread.clone()); }
+                }
+                state.remove_signal(key);
+            }
+        }
+    }
+    drop(hub);
+    release_waiters(lua, waiters).map(|_| ())
+}
+
 /// Drop an instance's callbacks and wake parked Wait coroutines with an empty
 /// tuple so destroying a node cannot leave scheduler tasks parked forever.
 pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
@@ -1002,32 +1163,22 @@ pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
         let mut state = hub.borrow_mut();
         state.record_closed_instance(ctx, id);
         let mut waiters = Vec::new();
-        if state.keyed_instances.remove(&ClosedKeyRef(world_id, id)).is_some() {
-            let before = state.signals.len();
-            let mut names = Vec::new();
-            state.signals.retain(|key, records| {
-                if key.0 == world_id && key.1.as_ref() == id {
-                    waiters.extend(records.drain(..).filter_map(|record| record.waiter));
-                    names.push(key.2.clone());
-                    false
-                } else {
-                    true
+        let instance = ClosedKeyRef(world_id, id);
+        if let Some(entry) = state.keyed_instances.remove(&instance) {
+            entry.visit(|name| {
+                if let Some(records) = state.signals.remove(&SignalKeyRef(world_id, id, name)) {
+                    waiters.extend(records.into_iter().filter_map(|record| record.waiter));
                 }
+                state.remove_named(instance, name);
             });
-            for name in names {
-                if let Some(named) = state.keys_by_name.get_mut(name.as_ref()) {
-                    named.remove(&ClosedKeyRef(world_id, id));
-                    if named.is_empty() {
-                        state.keys_by_name.remove(name.as_ref());
-                    }
-                }
-            }
-            if state.signals.len() != before {
-                state.maybe_shrink_signals();
-            }
+            state.maybe_shrink_signals();
         }
         waiters
     };
+    release_waiters(lua, waiters)
+}
+
+fn release_waiters(lua: &Lua, waiters: Vec<Thread>) -> Result<usize> {
     let mut count = 0;
     let mut first_error = None;
     for thread in waiters {
@@ -1066,8 +1217,7 @@ pub(super) fn has_receivers(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> R
         false
     };
     if remove_key {
-        state.signals.remove(&key_ref);
-        state.maybe_shrink_signals();
+        state.remove_signal(key_ref);
     }
     Ok(has)
 }
@@ -1179,8 +1329,7 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
             false
         };
         if remove_key {
-            state.signals.remove(&key_ref);
-            state.maybe_shrink_signals();
+            state.remove_signal(key_ref);
         }
     }
     if deliveries.is_empty() {
@@ -1338,8 +1487,7 @@ fn deliver_firesignal(lua: &Lua, hub: &SignalHubRef, kref: SignalKeyRef<'_>, arg
             false
         };
         if remove_key {
-            state.signals.remove(&kref);
-            state.maybe_shrink_signals();
+            state.remove_signal(kref);
         }
     }
     for delivery in deliveries {
@@ -1434,6 +1582,8 @@ fn register_waiter(lua: &Lua, key: SignalKey, hub: Weak<RefCell<SignalHub>>) -> 
         state.push_record(&key, ConnectionRecord {
             id,
             priority: 0,
+            fixed_period: 0,
+            fixed_remaining: 0,
             callback: None,
             waiter: Some(thread.clone()),
             creator_thread: Some(thread.clone()),
@@ -1456,57 +1606,52 @@ impl UserData for SignalHandle {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        for name in ["Connect", "connect", "Once", "ConnectParallel"] {
+            let once = name == "Once";
+            methods.add_function(name, move |lua, args: MultiValue| {
+                // Roblox (checked): ConnectParallel outside an Actor
+                // fails before any argument check, and a call with no
+                // arguments at all is a "missing argument" error.
+                if name == "ConnectParallel" && super::actors::actor_id(lua).is_none() {
+                    return Err(mlua::Error::RuntimeError(
+                        "Function Event.ConnectParallel can only be used inside scripts".into(),
+                    ));
+                }
+                let Some(first) = args.front().cloned() else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "missing argument #1 to '{name}' (RBXScriptSignal expected)"
+                    )));
+                };
+                let signal = match &first {
+                    Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone(), h.completed.as_ref().is_some_and(|c| c.get()))),
+                    _ => None,
+                };
+                let Some((signal_key, weak, world, completed)) = signal else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to '{name}' (RBXScriptSignal expected, got {})",
+                        world::luau_typeof(lua, &first)
+                    )));
+                };
+                if completed {
+                    return lua.create_userdata(ConnectionHandle {
+                        key: signal_key, id: 0, hub: weak, foreign: None, gate: None,
+                    });
+                }
+                let callback = match args.get(1) {
+                    Some(Value::Function(f)) => Some(f.clone()),
+                    _ => None,
+                };
+                let hub = weak.upgrade().ok_or_else(|| {
+                    mlua::Error::RuntimeError("local signal hub has been released".into())
+                })?;
+                if let Some(world) = world.upgrade() {
+                    world::watch_property_signal(lua, &world, &signal_key.1, &signal_key.2)?;
+                }
+                lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once, name == "ConnectParallel")?)
+            });
+        }
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
             match key.as_str() {
-                "Connect" | "connect" | "Once" | "ConnectParallel" => {
-                    let once = key == "Once";
-                    let name = key.clone();
-                    // Like Roblox, the method checks its first argument is a
-                    // signal and connects to that one; without a function it
-                    // still returns a connection.
-                    let f = lua.create_function(move |lua, args: MultiValue| {
-                        // Roblox (checked): ConnectParallel outside an Actor
-                        // fails before any argument check, and a call with no
-                        // arguments at all is a "missing argument" error.
-                        if name == "ConnectParallel" && super::actors::actor_id(lua).is_none() {
-                            return Err(mlua::Error::RuntimeError(
-                                "Function Event.ConnectParallel can only be used inside scripts".into(),
-                            ));
-                        }
-                        let Some(first) = args.front().cloned() else {
-                            return Err(mlua::Error::RuntimeError(format!(
-                                "missing argument #1 to '{name}' (RBXScriptSignal expected)"
-                            )));
-                        };
-                        let signal = match &first {
-                            Value::UserData(ud) => ud.borrow::<SignalHandle>().ok().map(|h| (h.key.clone(), h.hub.clone(), h.world.clone(), h.completed.as_ref().is_some_and(|c| c.get()))),
-                            _ => None,
-                        };
-                        let Some((signal_key, weak, world, completed)) = signal else {
-                            return Err(mlua::Error::RuntimeError(format!(
-                                "invalid argument #1 to '{name}' (RBXScriptSignal expected, got {})",
-                                world::luau_typeof(lua, &first)
-                            )));
-                        };
-                        if completed {
-                            return lua.create_userdata(ConnectionHandle {
-                                key: signal_key, id: 0, hub: weak, foreign: None, gate: None,
-                            });
-                        }
-                        let callback = match args.get(1) {
-                            Some(Value::Function(f)) => Some(f.clone()),
-                            _ => None,
-                        };
-                        let hub = weak.upgrade().ok_or_else(|| {
-                            mlua::Error::RuntimeError("local signal hub has been released".into())
-                        })?;
-                        if let Some(world) = world.upgrade() {
-                            world::watch_property_signal(lua, &world, &signal_key.1, &signal_key.2)?;
-                        }
-                        lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once, name == "ConnectParallel")?)
-                    })?;
-                    Ok(Value::Function(named_native(lua, f, &key)?))
-                }
                 "Wait" | "wait" => {
                     let method = key.clone();
                     let weak = this.hub.clone();
@@ -1604,14 +1749,7 @@ impl UserData for SignalHandle {
     }
 }
 
-/// A Rust function given the debug name `name` in place (a native function
-/// named like Roblox's own method), without a wrapper frame.
-fn named_native(lua: &Lua, f: Function, name: &str) -> Result<Function> {
-    let one = lua.create_table()?;
-    one.raw_set(name, f.clone())?;
-    super::closures::name_unnamed(lua, one)?;
-    Ok(f)
-}
+
 
 /// Bind an engine event using the same lifetime, ownership and disconnect
 /// gates as signal:Connect, without compiling a Lua connector for every call.
@@ -1674,6 +1812,52 @@ pub(super) fn connect_callback(
     Ok(Value::UserData(lua.create_userdata(connection)?))
 }
 
+pub(super) fn bind_fixed(
+    lua: &Lua, ctx: &WorldRef, id: &str, phase: &str, callback: Function,
+    period: u8, priority: i32, parallel: bool,
+) -> Result<Value> {
+    let hub = app_hub(lua)?;
+    let key = make_signal_key(ctx, id, phase);
+    let connection = connect_to(lua, &hub, &key, Some(callback), false, parallel)?;
+    {
+        let mut state = hub.borrow_mut();
+        let rows = state.signals.get_mut(&key).unwrap();
+        let mut row = rows.pop().unwrap();
+        row.priority = priority;
+        row.fixed_period = period;
+        row.fixed_remaining = period;
+        let at = rows.partition_point(|r| r.priority <= priority);
+        rows.insert(at, row);
+    }
+    Ok(Value::UserData(lua.create_userdata(connection)?))
+}
+
+pub(super) fn fire_fixed(lua: &Lua, ctx: &WorldRef, id: &str, phase: &str) -> Result<()> {
+    let hub = app_hub(lua)?;
+    let key = SignalKeyRef(world_key(ctx), id, phase);
+    let mut state = hub.borrow_mut();
+    let Some(rows) = state.signals.get_mut(&key) else { return Ok(()) };
+    let mut deliveries = Vec::new();
+    let depth = scheduler::current_depth(lua) + 1;
+    for row in rows.iter_mut() {
+        if !row.connected || !row.enabled || row.fixed_period == 0 { continue; }
+        row.fixed_remaining -= 1;
+        if row.fixed_remaining != 0 { continue; }
+        row.fixed_remaining = row.fixed_period;
+        let Some(callback) = row.callback.clone() else { continue };
+        let gate = row.delivery_gate();
+        deliveries.push((callback, row.creator_thread.clone(), gate, row.fixed_period, row.parallel));
+    }
+    drop(state);
+    for (callback, creator, gate, period, parallel) in deliveries {
+        let thread = scheduler::enqueue_gated(lua, callback,
+            MultiValue::from_vec(vec![Value::Number(f64::from(period) / 60.)]),
+            creator.as_ref(), gate, depth)?;
+        if parallel { scheduler::start_parallel(lua, &thread)?; }
+    }
+    Ok(())
+}
+
 fn connect_to(
     lua: &Lua,
     hub: &SignalHubRef,
@@ -1700,6 +1884,8 @@ fn connect_to(
     state.push_record(key, ConnectionRecord {
         id,
         priority: 0,
+        fixed_period: 0,
+        fixed_remaining: 0,
         callback,
         waiter: None,
         creator_thread: Some(creator),
@@ -1724,33 +1910,25 @@ impl UserData for ConnectionHandle {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        for name in ["Disconnect", "disconnect"] {
+            methods.add_function(name, move |lua, args: MultiValue| {
+                let first = args.front().cloned().unwrap_or(Value::Nil);
+                let conn = match &first {
+                    Value::UserData(ud) => ud.borrow::<ConnectionHandle>().ok().map(|c| ConnectionHandle {
+                        key: c.key.clone(), id: c.id, hub: c.hub.clone(), foreign: c.foreign.clone(), gate: c.gate.clone(),
+                    }),
+                    _ => None,
+                };
+                let Some(conn) = conn else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid argument #1 to '{name}' (RBXScriptConnection expected, got {})",
+                        world::luau_typeof(lua, &first)
+                    )));
+                };
+                disconnect(lua, &conn)
+            });
+        }
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
-            if matches!(key.as_str(), "Disconnect" | "disconnect") {
-                let method = key.clone();
-                let key = this.key.clone();
-                let id = this.id;
-                let weak = this.hub.clone();
-                let foreign = this.foreign.clone();
-                let _ = (&key, id, &weak, &foreign);
-                let name = method.clone();
-                let f = lua.create_function(move |lua, args: MultiValue| {
-                    let first = args.front().cloned().unwrap_or(Value::Nil);
-                    let conn = match &first {
-                        Value::UserData(ud) => ud.borrow::<ConnectionHandle>().ok().map(|c| ConnectionHandle {
-                            key: c.key.clone(), id: c.id, hub: c.hub.clone(), foreign: c.foreign.clone(), gate: c.gate.clone(),
-                        }),
-                        _ => None,
-                    };
-                    let Some(conn) = conn else {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "invalid argument #1 to '{name}' (RBXScriptConnection expected, got {})",
-                            world::luau_typeof(lua, &first)
-                        )));
-                    };
-                    disconnect(lua, &conn)
-                })?;
-                return Ok(Value::Function(named_native(lua, f, &method)?));
-            }
             let hub = this.hub.upgrade().ok_or_else(|| {
                 mlua::Error::RuntimeError("local signal hub has been released".into())
             })?;
@@ -1955,8 +2133,7 @@ fn disconnect(lua: &Lua, this: &ConnectionHandle) -> Result<()> {
         false
     };
     if remove_key {
-        state.signals.remove(&kref);
-        state.maybe_shrink_signals();
+        state.remove_signal(kref);
     }
     Ok(())
 }
@@ -1977,8 +2154,7 @@ fn disconnect_foreign(lua: &Lua, foreign: &ForeignConnection) -> Result<()> {
             false
         };
         if remove_key {
-            state.signals.remove(&kref);
-            state.maybe_shrink_signals();
+            state.remove_signal(kref);
         }
         Ok(())
     })?;
@@ -1989,6 +2165,9 @@ fn disconnect_foreign(lua: &Lua, foreign: &ForeignConnection) -> Result<()> {
 /// events; it does not create Roblox globals, methods, or remote bindings.
 pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
     if lua.app_data_ref::<SignalHubRef>().is_none() {
+        // Build the connection metatable before a first Connect can run
+        // at the script's native recursion limit.
+        lua.exec_raw_lua(|raw| raw.prepare_userdata::<ConnectionHandle>())?;
         lua.set_app_data(Rc::new(RefCell::new(SignalHub::new())));
     }
     let globals = lua.globals();

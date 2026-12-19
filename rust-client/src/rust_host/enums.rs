@@ -1342,35 +1342,31 @@ impl UserData for EnumItem {
             },
         );
         // EnumItem:IsA(enumName), and Roblox's message for other members.
-        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
-            if key == "IsA" {
-                let f = lua.create_function(|lua, args: MultiValue| {
-                    let first = args.front().cloned().unwrap_or(Value::Nil);
-                    let item = match &first {
-                        Value::UserData(ud) => ud.borrow::<EnumItem>().ok().map(|e| e.enum_name),
-                        _ => None,
-                    };
-                    let Some(enum_name) = item else {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "invalid argument #1 to 'IsA' (EnumItem expected, got {})",
-                            super::world::luau_typeof(lua, &first)
-                        )));
-                    };
-                    let name = match args.get(1) {
-                        Some(Value::String(s)) => s.to_string_lossy().to_string(),
-                        Some(Value::Number(n)) => n.to_string(),
-                        Some(Value::Integer(n)) => n.to_string(),
-                        _ => {
-                            return Err(mlua::Error::RuntimeError(
-                                "missing argument #2 to 'IsA' (string expected)".into(),
-                            ))
-                        }
-                    };
-                    Ok(name == enum_name)
-                })?;
-                super::closures::set_cname(lua, &f, "IsA")?;
-                return Ok(Value::Function(f));
-            }
+        methods.add_function("IsA", |lua, args: MultiValue| {
+            let first = args.front().cloned().unwrap_or(Value::Nil);
+            let item = match &first {
+                Value::UserData(ud) => ud.borrow::<EnumItem>().ok().map(|e| e.enum_name),
+                _ => None,
+            };
+            let Some(enum_name) = item else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #1 to 'IsA' (EnumItem expected, got {})",
+                    super::world::luau_typeof(lua, &first)
+                )));
+            };
+            let name = match args.get(1) {
+                Some(Value::String(s)) => s.to_string_lossy().to_string(),
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::Integer(n)) => n.to_string(),
+                _ => {
+                    return Err(mlua::Error::RuntimeError(
+                        "missing argument #2 to 'IsA' (string expected)".into(),
+                    ))
+                }
+            };
+            Ok(name == enum_name)
+        });
+        methods.add_meta_method(MetaMethod::Index, |_, this, key: String| -> Result<Value> {
             Err(mlua::Error::RuntimeError(format!(
                 "{key} is not a valid member of \"Enum.{}.{}\"",
                 this.enum_name, this.name

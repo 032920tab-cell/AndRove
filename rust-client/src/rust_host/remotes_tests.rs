@@ -779,6 +779,32 @@ fn json_encoded_len_matches_serde_json_string_len_across_all_shapes() {
 }
 
 #[test]
+fn remote_queue_bytes_follow_mixed_appends_and_same_length_refills() {
+    let (lua, ctx, _sched) = runtime();
+    let events = "remote_server_events";
+    let calls = "remote_server_calls";
+    let verify = |key: &str| {
+        let expected: usize = ctx.borrow().effects[key].as_array().unwrap().iter()
+            .map(|row| row.to_string().len()).sum();
+        assert_eq!(super::effect_bytes(&ctx, key), expected);
+        assert_eq!(super::effect_bytes(&ctx, key), expected);
+    };
+    for n in [90, 2, 600] {
+        super::world::emit(&ctx, events, json!({"event":"x".repeat(n)}));
+        super::world::emit(&ctx, calls, json!({"arguments":["y".repeat(n)]}));
+        verify(events);
+        verify(calls);
+        lua.load("workspace.Event:FireServer('mixed')").exec().unwrap();
+        verify(events);
+        if n == 2 {
+            ctx.borrow_mut().take_all_effects();
+        } else {
+            super::drain_outbound(&ctx);
+        }
+    }
+}
+
+#[test]
 fn zero_alloc_byte_counters_enforce_exact_argument_and_queue_budgets() {
     let (lua, ctx, sched) = runtime();
     crate::rust_host::reflected_signals::install(&lua, &ctx).unwrap();

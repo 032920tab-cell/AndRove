@@ -61,6 +61,8 @@ impl History {
                 "VertexCount",
                 "CollisionGeometry",
                 "__MeshCovariance",
+                "__AeroGeometry",
+                "__AeroHull",
                 "__EditableMeshCenter",
                 "UnscaledVolume",
                 "UnscaledCofm",

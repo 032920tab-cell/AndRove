@@ -647,6 +647,52 @@ fn client_catalogs_respect_user_choices_and_missing_items() -> Result<()> {
 }
 
 #[test]
+fn experience_rating_requires_host_outcome() -> Result<()> {
+    use crate::rust_host::{rating_host as host, scheduler};
+    use std::time::{Duration, Instant};
+    let (lua, _w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        social=game:GetService("SocialService")
+        rating=Enum.ExperienceRatingResult
+        assert(social:PromptRateExperienceAsync()==rating.NotAllowed)
+        assert(not pcall(social.PromptRateExperienceAsync,workspace))
+        function ask()
+            result=nil
+            task.spawn(function() result=social:PromptRateExperienceAsync() end)
+        end
+    "#).exec()?;
+    host::configure(&lua, true);
+    for (i, expected) in ["Completed","Dismissed","Failed","Failed"].into_iter().enumerate() {
+        lua.load("ask()").exec()?;
+        tick(&lua, &s);
+        let request = host::take(&lua).expect("pending prompt");
+        assert!(host::take(&lua).is_none());
+        lua.load(r#"
+            duplicate=nil
+            task.spawn(function() duplicate=social:PromptRateExperienceAsync() end)
+        "#).exec()?;
+        tick(&lua, &s);
+        lua.load("assert(duplicate==rating.NotAllowed)").exec()?;
+        assert!(host::take(&lua).is_none());
+        lua.load("assert(result==nil)").exec()?;
+        match i {
+            0 => assert!(request.complete(host::Outcome::Completed)),
+            1 => assert!(request.complete(host::Outcome::Dismissed)),
+            2 => drop(request),
+            _ => {
+                host::configure(&lua, false);
+                assert!(!request.complete(host::Outcome::Completed));
+            }
+        }
+        let report = scheduler::step(&lua, &s, Instant::now()+Duration::from_secs(1), Duration::from_millis(60));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        lua.load(format!("assert(result==rating.{expected}, tostring(result))")).exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn notifications_and_offline_consent_have_terminal_events() -> Result<()> {
     let (lua, w) = setup()?;
     let s = scheduler_for(&lua)?;
@@ -1006,8 +1052,14 @@ fn recorder_capture_and_media_pin_contracts() -> Result<()> {
         local audio=game:GetService("SoundService")
         local breeze=Instance.new("AudioWindSynthesizer")
         assert(#breeze:GetInputPins()==0 and breeze:GetOutputPins()[1]=="Output")
+        assert(select('#',audio:GetInputDevice())==2)
         audio:SetInputDevice(breeze,"Output")
         assert(not pcall(audio.SetInputDevice,audio,breeze,"unknown"))
+        local source,pin=audio:GetInputDevice()
+        assert(source==breeze and pin=="Output")
+        breeze:Destroy()
+        source,pin=audio:GetInputDevice()
+        assert(source=="" and pin=="")
         local player=Instance.new("VideoPlayer")
         local display=Instance.new("VideoDisplay")
         assert(#player:GetInputPins()==0 and #display:GetOutputPins()==0)
@@ -1947,6 +1999,33 @@ fn group_info_joins_public_roles_and_emblem_and_respects_host_overrides() -> Res
 }
 
 #[test]
+fn friend_pages_merge_partial_profiles_across_chunks_without_reordering() -> Result<()> {
+    let (lua,w) = setup()?;
+    w.borrow_mut().snapshot["client_api"] = json!({
+        "friendPages":{"4":{"data":[
+            {"Id":7,"Username":"Seven"}, {"Id":8,"displayName":"Eight here"},
+            {"Id":9,"name":"Nine"}, {"Id":11,"display_name":"Hidden"},
+            {"Id":12,"Username":"Twelve"}, {"Id":13,"Username":"First"}
+        ],"nextPageCursor":"next"}},
+        "friendPageChunks":{"4":{"next":{"data":[
+            {"user_id":7,"display_name":"Seven here","private":"omit"},
+            {"id":8,"name":"Eight"}, {"Id":9,"userId":10,"DisplayName":"Wrong"},
+            {"Id":13,"Username":"Second","DisplayName":"Wrong"}
+        ]}}},
+        "userInfo":{"9":{"Username":"Nine","DisplayName":"Nine here"},"11":null}
+    });
+    lua.load(r#"
+        local page=game.Players:GetFriendsAsync(User.fromId(4)):GetCurrentPage()
+        assert(#page==5, #page)
+        assert(page[1].Id==7 and page[1].DisplayName=="Seven here" and page[1].private==nil)
+        assert(page[2].Username=="Eight" and page[2].DisplayName=="Eight here")
+        assert(page[3].Username=="Nine" and page[3].DisplayName=="Nine here")
+        assert(page[4].Id==12 and page[4].DisplayName=="Twelve")
+        assert(page[5].Username=="First" and page[5].DisplayName=="First")
+    "#).exec()
+}
+
+#[test]
 fn friend_pages_request_only_absent_public_profiles_and_recheck_host_masks() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -2536,11 +2615,12 @@ fn public_user_batches_merge_only_requested_unmasked_profiles() -> Result<()> {
 #[test]
 fn pending_store_searches_and_group_pages_follow_session_changes() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
-    use std::sync::{Arc, Mutex};
-    struct Store(Arc<Mutex<usize>>);
+    use std::sync::{Arc, Condvar, Mutex};
+    struct Store(Arc<Mutex<usize>>, Arc<Condvar>);
     impl Fetch for Store {
         fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
             *self.0.lock().unwrap() += 1;
+            self.1.notify_one();
             if req.url().contains("relationships") { return Err("unavailable".into()); }
             Ok(json!({"creatorStoreAssets":[]}))
         }
@@ -2550,7 +2630,8 @@ fn pending_store_searches_and_group_pages_follow_session_changes() -> Result<()>
     w.borrow_mut().snapshot["client_api"] = json!({"publicStoreSearch":true});
     let requests = Arc::new(Mutex::new(0));
     let guard = requests.lock().unwrap();
-    set_fetch(&lua, Arc::new(Store(requests.clone())));
+    let started = Arc::new(Condvar::new());
+    set_fetch(&lua, Arc::new(Store(requests.clone(), started.clone())));
     lua.load(r#"
         replies={}
         local ins=game:GetService("InsertService")
@@ -2589,7 +2670,14 @@ fn pending_store_searches_and_group_pages_follow_session_changes() -> Result<()>
         p:AdvanceToNextPageAsync()
         assert(p.IsFinished and p:GetCurrentPage()[1].Id==7)
     "#).exec()?;
-    assert_eq!(*requests.lock().unwrap(),5);
+    // Patched session data can satisfy every Lua waiter before the mock
+    // workers acquire the released lock. Observe their starts separately.
+    let (count, _) = started.wait_timeout_while(
+        requests.lock().unwrap(), std::time::Duration::from_secs(2), |n| *n < 5,
+    ).unwrap();
+    let observed = *count;
+    drop(count);
+    assert_eq!(observed, 5);
     Ok(())
 }
 

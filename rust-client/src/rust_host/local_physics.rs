@@ -28,8 +28,15 @@ mod animation;
 pub(crate) use animation::Spring as AnimationSpring;
 #[path = "physics_position.rs"]
 mod position;
+#[path = "physics_rocket.rs"]
+mod rocket;
+pub(crate) use rocket::OwnedRocket;
+#[path = "physics_board.rs"]
+mod board;
 #[path = "physics_loads.rs"]
 mod loads;
+pub(crate) use loads::binding_changed;
+pub(in crate::rust_host) use loads::received_bindings;
 #[path = "physics_align.rs"]
 mod align;
 pub(crate) use align::{OwnedPosition,DistanceDrive,JointStops,ForceFrame};
@@ -37,7 +44,8 @@ pub(crate) use physics_socket::Socket;
 pub(crate) use physics_winch::Winch;
 #[path = "physics_orientation.rs"]
 mod orientation;
-pub(crate) use orientation::OwnedOrientation;
+pub(crate) use orientation::{OwnedOrientation, OwnedCorrection, ReactionState};
+pub(crate) use physics_angular::reaction_spin;
 pub(crate) use physics_angular::{aligned_spin,pair_spin};
 #[path = "physics_line.rs"]
 mod physics_line;
@@ -118,7 +126,7 @@ pub(crate) fn owned_overlap(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimit
     Some((face.normal,depth))
 }
 
-pub(crate) use geometry::assembly_inertia::unit_primitive;
+pub(crate) use geometry::assembly_inertia::{primitive_center,unit_primitive,unit_tensor};
 pub(crate) fn inverse_wedge_tensor(tensor:[[f64;3];3],mass:f64) -> Result<[[f64;3];3],&'static str> {
     let mut inverse = [[0.;3];3];
     for (i,row) in inverse.iter_mut().enumerate() {
@@ -137,7 +145,7 @@ mod box_contact;
 #[path = "physics_poly.rs"]
 mod poly;
 pub(in crate::rust_host) use poly::visit_faces as visit_poly_faces;
-pub(in crate::rust_host) use poly::disc_patch;
+pub(in crate::rust_host) use poly::{disc_integral, disc_patch};
 #[path = "physics_drum.rs"]
 mod drum;
 #[path = "physics_compound.rs"]
@@ -151,8 +159,11 @@ use physics_passive::{PassiveIndex, Passives};
 mod physics_pose;
 #[path = "physics_walk.rs"]
 mod physics_walk;
+pub(crate) use physics_walk::triangle as walk_triangle;
+pub(crate) use physics_walk::publish_material;
 #[path = "physics_velocity.rs"]
 mod velocity;
+pub(crate) use velocity::character_target;
 pub(crate) use velocity::OwnedLinear;
 #[path = "physics_buoyancy_sensor.rs"]
 mod buoyancy_sensor;
@@ -162,6 +173,7 @@ mod part_sensor;
 mod controller;
 #[path = "physics_water.rs"]
 mod physics_water;
+pub(crate) use physics_water::{damp_wet_spin, wet_point_drag, deep_enough, SWIM_SPEED};
 #[path = "physics_air.rs"]
 mod air;
 pub(crate) use air::Air as OwnedAir;
@@ -171,6 +183,14 @@ const DEFAULT_WALK_SPEED: f64 = 16.0;
 const DEFAULT_JUMP_POWER: f64 = 50.0;
 const DEFAULT_JUMP_HEIGHT: f64 = 7.2;
 const MOVE_TO_ARRIVAL_RADIUS: f64 = 1.5;
+
+// Waypoints can name the ground beneath the rig or its root.
+// Don't report arrival on another storey, or while still descending
+// toward a floor waypoint or dismounting a ladder.
+fn walk_goal_pending(height: f64, feet: f64, climbing: bool, grounded: bool) -> bool {
+    height > MOVE_TO_ARRIVAL_RADIUS || height < -feet - MOVE_TO_ARRIVAL_RADIUS
+        || (!grounded && (climbing || height < -MOVE_TO_ARRIVAL_RADIUS))
+}
 const MOVE_TO_TIMEOUT_SECONDS: f64 = 8.0;
 const MAX_AUTO_DT: f64 = 0.25;
 const MAX_SUBSTEP_DT: f64 = 1.0 / 60.0;
@@ -211,6 +231,7 @@ pub(crate) fn contact_restitution(approach: f64, elasticity: f64) -> f64 {
 const IDENTITY_ROT: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 const MOVER_CLASSES: &[&str] = &[
+    "RocketPropulsion",
     "BodyVelocity",
     "BodyPosition",
     "BodyGyro",
@@ -249,6 +270,7 @@ struct LocalPhysicsRef(Rc<RefCell<LocalPhysicsState>>);
 
 #[derive(Clone, Debug)]
 struct MoveToGoal {
+    climbing: bool,
     sequence: u64,
     point: [f64; 3],
     part_id: Option<String>,
@@ -278,6 +300,7 @@ struct HumanoidController {
     sample_slope_cos: f32,
     fixed_support: Option<Arc<str>>,
     support_cursor: (u64, u64),
+    support_header_epoch: u64,
     last_speed: f64,
 }
 
@@ -285,7 +308,11 @@ struct HumanoidController {
 struct LocalPhysicsState {
     positions: HashMap<String, position::Record>,
     loads: HashMap<Arc<str>, loads::Reading>,
+    // Braking impulses are observable for their final step, not a static
+    // reaction that should persist while the assembly sleeps.
+    sleeping_brakes: Vec<Arc<str>>,
     workspace_time: f64,
+    model_times: HashMap<Arc<str>, f64>,
     full_gravity_enabled: bool,
     world_uid: u64,
     initial_scan_done: bool,
@@ -296,6 +323,8 @@ struct LocalPhysicsState {
     idle_topology_revision: u64,
     idle_header_epoch: u64,
     idle_record_epoch: u64,
+    idle_workspace_revision: u64,
+    idle_board_axes: Option<[f64; 2]>,
     idle_node_count: usize,
     // A slack joint may engage at a later sample if the frame length changes.
     idle_support_dt: Option<f64>,
@@ -307,8 +336,12 @@ struct LocalPhysicsState {
     // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
+    sleep_revision: u64,
+    suspended: HashMap<Arc<str>, Arc<str>>,
+    chain_parents: HashMap<Arc<str>, Arc<str>>,
     sleeping_groups: compound::SleepingGroups,
     sleep_cursor: Option<(u64, u64)>,
+    sleep_headers: Option<world::HeaderMark>,
     sleep_rules: geometry::GroupRules,
     sleep_destroy_height: Option<f64>,
     sleep_exclusions: ExclusionPairs,
@@ -321,6 +354,9 @@ struct LocalPhysicsState {
     // A preview WorldModel has its own simulation clock. Stepping it cannot
     // end the Workspace's contacts, or keep the automatic simulation awake.
     active_touches: HashMap<String, ContactSample>,
+    pending_departures: Vec<TouchPair>,
+    sample_header_epoch: u64,
+    load_topology: Option<(u64,usize)>,
     /// The last world root scan (see `WorkspaceScan`).
     scan: Option<Rc<WorkspaceScan>>,
     /// Geometry sampled once per step, shared across unchanged frames.
@@ -674,14 +710,20 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     || geometry::terrain_voxels::water::present(ctx, id) {
                     scene.sparse.push(id.clone());
                 }
-                let grid = geometry::terrain_snapshot_boxes(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat| {
+                let decoded = geometry::terrain_snapshot_colliders(ctx,id,MAX_TERRAIN_CELLS,|min,max,mat,mesh| {
                     let surface = terrain_surface(&scene.terrain_slots, id, mat, 0);
                     if !can_collide {
                         scene.trigger(scene.fixed.len(), true);
                     }
-                    scene.fixed.push(StaticCollider::voxel(id, Aabb3 { min, max }, surface, can_touch, can_collide));
+                    let mut col = StaticCollider::voxel(id, Aabb3 { min, max }, surface, can_touch, can_collide);
+                    if let Some(mut mesh) = mesh {
+                        col.shape |= precise::MESH;
+                        mesh.index_triangles(precise::MeshCache::BUDGET);
+                        precise::MeshCache::remember(&scene.meshes, &col, Some(Rc::new(mesh)));
+                    }
+                    scene.fixed.push(col);
                 });
-                if !grid && can_collide {
+                if !decoded && can_collide {
                     if let Some(bounds) = read_terrain_bounds(ctx, id) {
                         scene.fixed.push(StaticCollider::terrain(id, bounds));
                     }
@@ -978,7 +1020,19 @@ fn workspace_scan(
     scan
 }
 
+// Only shrink on retirement, never during the clear-and-refill phase
+// of a normal step. Leave headroom for small changes in the next frame.
+fn trim_samples<K: Eq + std::hash::Hash, V>(records: &mut HashMap<K, V>) {
+    if records.capacity() > 64 && records.len() < records.capacity() / 4 {
+        records.shrink_to(records.len() * 2);
+    }
+}
+
 impl LocalPhysicsState {
+    fn sleeping_part(&self, id: &str) -> bool {
+        self.sleeping.contains_key(id) || self.sleeping_groups.contains_member(id)
+    }
+
     fn ensure_world(&mut self, ctx: &world::WorldRef) {
         let uid = ctx.borrow().uid;
         if self.world_uid == uid {
@@ -987,38 +1041,22 @@ impl LocalPhysicsState {
         // The bindings normally did this already. A replacement world can
         // occupy the same Rc, so identify it by uid, not address.
         install_world(ctx);
-        self.world_uid = uid;
-        self.positions.clear();
-        self.loads.clear();
-        self.workspace_time = 0.;
-        self.initial_scan_done = false;
-        self.paused_activity = false;
-        self.idle_sequence = u64::MAX;
-        self.idle_topology_revision = u64::MAX;
-        self.idle_header_epoch = u64::MAX;
-        self.idle_record_epoch = u64::MAX;
-        self.idle_node_count = usize::MAX;
-        self.last_mutations_stamp = (0, 0);
-        self.last_intent_sequence = 0;
-        self.active_roots.clear();
-        self.auto_cursor = 0;
-        self.auto_throttle = None;
-        self.sleeping.clear();
-        self.sleeping_groups = compound::SleepingGroups::default();
-        self.water = physics_water::Watch::default();
-        self.wind = air::Watch::default();
-        self.sleep_cursor = None;
-        self.sleep_rules = geometry::GroupRules::default();
-        self.sleep_destroy_height = None;
-        self.sleep_exclusions.clear();
-        self.active_humanoids.clear();
-        self.local_owned_humanoids.clear();
-        self.active_touches.clear();
-        self.scan = None;
-        self.scene = None;
-        self.parts_cursor = None;
-        self.material_stamp = (0, false, false);
-        self.surfaces.clear();
+        // Release the previous world's high-water allocations. Only the
+        // VM's simulation preference and diagnostic counter span worlds.
+        *self = Self {
+            world_uid: uid,
+            full_gravity_enabled: self.full_gravity_enabled,
+            #[cfg(test)]
+            runs: self.runs,
+            idle_sequence: u64::MAX,
+            idle_topology_revision: u64::MAX,
+            idle_header_epoch: u64::MAX,
+            idle_record_epoch: u64::MAX,
+            idle_node_count: usize::MAX,
+            sample_header_epoch: u64::MAX,
+            sleep_revision: self.sleep_revision.wrapping_add(1),
+            ..Self::default()
+        };
     }
 }
 
@@ -1026,9 +1064,48 @@ fn err(msg: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(msg.into())
 }
 
+// Bounded per-VM history shared by sensors with the same output type.
+// Air samples include simulation time because wind changes without edits.
+struct SensorHistory<T> {
+    stamp: (u64, u64),
+    entries: [Option<(Arc<str>, T)>; 4],
+    next: usize,
+}
+
+impl<T: Copy + 'static> SensorHistory<T> {
+    fn get(lua: &Lua, ctx: &world::WorldRef, id: &str) -> Option<T> {
+        let cache = lua.app_data_ref::<Self>()?;
+        let w = ctx.borrow();
+        if cache.stamp != (w.uid, w.nodes.epoch()) { return None; }
+        cache.entries.iter().flatten().find(|(key, _)| key.as_ref() == id).map(|(_, v)| *v)
+    }
+
+    fn record(lua: &Lua, ctx: &world::WorldRef, id: &str, value: T) {
+        let w = ctx.borrow();
+        let stamp = (w.uid, w.nodes.epoch());
+        let Some(key) = w.nodes.shared_id(id) else { return };
+        let mut cache = lua.app_data_mut::<Self>();
+        if let Some(cache) = cache.as_mut() {
+            if cache.stamp != stamp {
+                cache.entries.fill(None);
+                cache.stamp = stamp;
+                cache.next = 0;
+            }
+            let slot = cache.entries.iter().position(|entry| entry.as_ref()
+                .is_some_and(|(k, _)| k == &key)).unwrap_or_else(|| {
+                    let next = cache.next;
+                    cache.next = (next + 1) % cache.entries.len();
+                    next
+                });
+            cache.entries[slot] = Some((key, value));
+        } else {
+            drop(cache);
+            lua.set_app_data(Self { stamp, entries: [Some((key, value)), None, None, None], next: 1 });
+        }
+    }
+}
+
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
-    buoyancy_sensor::init(lua);
-    part_sensor::init(lua);
     let state = Rc::new(RefCell::new(LocalPhysicsState::default()));
     lua.set_app_data(LocalPhysicsRef(state.clone()));
     let globals = lua.globals();
@@ -1083,6 +1160,7 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
         part_sensor::install(ctx);
         controller::install(ctx);
         position::install(ctx);
+        rocket::install(ctx);
         loads::install(ctx);
         air::install(ctx);
         world::register_class_keyed_getter(ctx, "CylindricalConstraint", "WorldRotationAxis", cylinder::world_axis);
@@ -1126,6 +1204,139 @@ fn resolve_default_world_root(
             .or_else(|| w.nodes.first_live_id_of_class("WorldModel"))
     };
     ws.ok_or_else(|| err("Workspace is unavailable"))
+}
+
+// Retire displaced loads before ancestry listeners can restore a binding.
+// Unrelated leaf edits need no scan of active drives.
+pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previous: &str) {
+    let w = ctx.borrow();
+    if super::character_touch::has_contacts(lua, w.uid) {
+        if let Some(root) = w.services.get("Workspace") {
+            if in_world_root(&w, previous, root) && !in_world_root(&w, id, root) {
+                if w.has_live_children(id) {
+                    super::character_touch::retain_contacts(lua, w.uid, |part| in_world_root(&w, part, root));
+                } else if w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")) {
+                    super::character_touch::disable_touches(lua, ctx, id);
+                }
+            }
+        }
+    }
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    if st.active_touches.is_empty() && st.loads.is_empty() && st.positions.is_empty() { return; }
+    if st.world_uid != w.uid { return; }
+    // A part may leave and re-enter between steps. Drop the old sample
+    // immediately but defer signals until the solver releases its borrows.
+    let has_children = w.has_live_children(id);
+    if !st.active_touches.is_empty() && (has_children
+        || w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")))
+    {
+        let LocalPhysicsState { active_touches, pending_departures, .. } = &mut *st;
+        active_touches.retain(|root, sample| {
+            if !in_world_root(&w, previous, root) || in_world_root(&w, id, root) {
+                return true;
+            }
+            // Only a container can carry other endpoints out with it.
+            // For leaf moves, avoid walking two ancestry chains per pair.
+            if has_children {
+                retain_contacts(lua, &w, sample, pending_departures, |part| in_world_root(&w, part, root))
+            } else {
+                retain_contacts(lua, &w, sample, pending_departures, |part| part != id)
+            }
+        });
+    }
+    if st.loads.is_empty() && st.positions.is_empty() { return; }
+    if has_children {
+        retire_displaced_loads(ctx, &mut st);
+        return;
+    }
+    if st.positions.get_mut(id).is_some_and(|r| !r.retain_displaced()) {
+        st.positions.remove(id);
+        trim_samples(&mut st.positions);
+    }
+    if st.loads.get(id).is_some_and(|reading| !reading.matches(ctx, id)) {
+        st.loads.remove(id);
+    }
+    if !st.loads.is_empty() && w.nodes.class_name(id)
+        .is_some_and(|class| world::class_is_a_pub(class, "Attachment"))
+    {
+        st.loads.retain(|cid, reading| {
+            !reading.sockets.iter().any(|s| s.as_deref() == Some(id))
+                || reading.matches(ctx, cid)
+        });
+    }
+    trim_samples(&mut st.loads);
+}
+
+// Explicit steps can visit multiple worlds before the next automatic
+// frame. Retire departed pairs before a destination can start them again.
+// Keep a separate cursor so manual steps never acknowledge idle/sleep edits.
+fn retire_departed_samples(
+    lua: &Lua, ctx: &world::WorldRef, state: &mut LocalPhysicsState,
+) -> Vec<TouchPair> {
+    let mut ended = std::mem::take(&mut state.pending_departures);
+    loads::retire_internal(ctx,state);
+    let w = ctx.borrow();
+    let epoch = w.nodes.header_epoch();
+    if state.sample_header_epoch == epoch { return ended; }
+    state.sample_header_epoch = epoch;
+    if !state.model_times.is_empty() {
+        state.model_times.retain(|root, _| w.nodes.live_class_name(root) == Some("WorldModel"));
+        if state.model_times.capacity() > 4 * state.model_times.len() {
+            state.model_times.shrink_to_fit();
+        }
+    }
+    retire_displaced_loads(ctx, state);
+    state.active_touches.retain(|root, sample| {
+        if !w.nodes.is_live(root) { return false; }
+        retain_contacts(lua, &w, sample, &mut ended, |part| in_world_root(&w, part, root))
+    });
+    ended
+}
+
+pub(crate) fn disable_touches(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    let w = ctx.borrow();
+    if st.world_uid != w.uid { return; }
+    let LocalPhysicsState { active_touches, pending_departures, .. } = &mut *st;
+    active_touches.retain(|_, sample| {
+        retain_contacts(lua, &w, sample, pending_departures, |part| part != id)
+    });
+}
+
+fn retain_contacts(
+    lua: &Lua, w: &world::World, sample: &mut ContactSample, ended: &mut Vec<TouchPair>,
+    member: impl Fn(&str) -> bool,
+) -> bool {
+    sample.pairs.retain(|pair| {
+        let (a, b) = pair;
+        if member(a) && member(b) { return true; }
+        if signals::may_observe_touches(lua) && w.nodes.is_live(a) && w.nodes.is_live(b) {
+            ended.push(pair.clone());
+        }
+        false
+    });
+    sample.controller_contacts.retain(|c| member(&c.root) && member(&c.surface));
+    !sample.pairs.is_empty()
+}
+
+fn retire_displaced_loads(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
+    let w = ctx.borrow();
+    // A filtered step need not select a transferred control. Its old
+    // reading must not reappear if it returns before the next full step.
+    state.loads.retain(|id, reading| w.nodes.is_live(id) && reading.matches(ctx, id));
+    state.positions.retain(|id, record| {
+        if !w.nodes.is_live(id) || !w.nodes.is_live(&record.part) { return false; }
+        if w.nodes.live_parent_str(id).as_deref() != Some(record.part.as_ref())
+            || !in_world_root(&w, id, &record.root)
+        {
+            return record.retain_displaced();
+        }
+        true
+    });
+    trim_samples(&mut state.positions);
+    trim_samples(&mut state.loads);
 }
 
 fn step_physics_method(
@@ -1188,9 +1399,9 @@ fn step_physics_method(
     let limit = MAX_EXPLICIT_PARTS.min(MAX_EXPLICIT_BODY_STEPS / steps)
         .min((MAX_EXPLICIT_PAIR_WORK / steps).isqrt());
     let state_ref = ensure_state(lua);
-    if filter_parts.as_ref().map_or_else(|| ctx.borrow().nodes.len(), HashSet::len) > limit {
-        // Validate before advancing motors or the workspace clock. Each
-        // selected unanchored part can start at most one assembly.
+    if ctx.borrow().nodes.len() > limit && filter_parts.as_ref().is_none_or(|parts| !parts.is_empty()) {
+        // Validate before advancing motors or the workspace clock. Even a
+        // single selected part can pull a large rigid assembly into the solve.
         state_ref.borrow_mut().ensure_world(ctx);
         let scan = workspace_scan(ctx, &state_ref, root_id);
         let count = if scan.parts.len() <= limit {
@@ -1199,9 +1410,26 @@ fn step_physics_method(
             // Use the same dynamic index as the solver so rigidly anchored
             // members do not consume the budget in either selection mode.
             let scene = sample_scene(ctx, &scan, &mut state_ref.borrow_mut());
-            if let Some(parts) = &filter_parts {
-                parts.iter().filter(|id| scene.moving_part(&scan.set, id).is_some())
-                    .take(limit + 1).count()
+            if let Some(parts) = filter_parts.as_ref().filter(|_| scene.dynamic.len() > limit) {
+                let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?;
+                let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+                let mut connected = Vec::new();
+                let mut count = 0;
+                for id in parts {
+                    if covered.contains(id.as_str()) || scene.moving_part(&scan.set, id).is_none() {
+                        continue;
+                    }
+                    count += 1;
+                    // Match the solver's singleton fallback for incomplete
+                    // joints and count each in-world member only once.
+                    if graph.connected_into(id, &mut covered, &mut connected).is_ok() {
+                        count += connected.iter().filter(|m| scene.moving_part(&scan.set, m).is_some()).count();
+                    }
+                    if count > limit {
+                        break;
+                    }
+                }
+                count
             } else {
                 scene.dynamic.len()
             }
@@ -1211,13 +1439,13 @@ fn step_physics_method(
         }
     }
     // Capture assembly offsets only after newly joined sockets have aligned.
-    if ctx.borrow().nodes.class_count(&["RigidConstraint", "Motor", "Motor6D"]) != 0 {
+    if ctx.borrow().nodes.class_count(&["RigidConstraint", "Motor", "Motor6D", "AnimationConstraint"]) != 0 {
         crate::rust_host::movement::advance_motors(
             lua, ctx, dt, Some(root_id), filter_parts.as_ref(),
         )?;
-        crate::rust_host::movement::flush_joint_poses(lua, ctx)?;
+        crate::rust_host::movement::flush_step_joint_poses(lua, ctx, root_id, filter_parts.as_ref())?;
     }
-    {
+    let departed = {
         let mut st = state_ref.borrow_mut();
         prepare_commands(ctx, &mut st);
         st.paused_activity = false;
@@ -1226,7 +1454,14 @@ fn step_physics_method(
             // for a sleeping assembly that it is not going to integrate.
             refresh_sleepers(ctx, &mut st, root_id);
         }
+        retire_departed_samples(lua, ctx, &mut st)
+    };
+    for (a, b) in departed {
+        fire_pair_touch(lua, ctx, &a, &b, "TouchEnded")?;
     }
+    if !ctx.borrow().nodes.is_live(root_id) { return Ok(MultiValue::new()); }
+    let boards = super::super::seats::boards(lua, ctx, root_id, filter_parts.as_ref())?;
+    let mut managers = filter_parts.as_ref().map(|_| HashSet::new());
     run_simulation(
         lua,
         ctx,
@@ -1235,8 +1470,10 @@ fn step_physics_method(
         dt,
         true,
         filter_parts.as_ref(),
+        boards,
+        managers.as_mut(),
     )?;
-    controller::publish(lua, ctx, root_id, true)?;
+    controller::publish(lua, ctx, root_id, true, managers.as_ref())?;
     Ok(MultiValue::new())
 }
 
@@ -1259,6 +1496,11 @@ pub(crate) fn position_goal_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) 
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn simulation_runs(lua: &Lua) -> usize {
+    ensure_state(lua).borrow().runs as usize
 }
 
 fn ensure_state(lua: &Lua) -> Rc<RefCell<LocalPhysicsState>> {
@@ -1336,7 +1578,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             scan.root.as_ref() == workspace && scan.stamp.get().1 == state.idle_header_epoch
                 && scan.current(&w)
         });
-    let mut workspace_changed = false;
+    let mut workspace_changed = state.idle_workspace_revision != w.snapshot.workspace_revision;
     let mut leg_changed = false;
     let mut constraints_changed = false;
     let mut regions = Vec::new();
@@ -1370,6 +1612,24 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         })
     });
     state.sleep_cursor = Some(w.nodes.sync_cursor());
+    // A folder moved into Workspace brings fixed colliders with it, but
+    // only the folder itself is journaled. Include the incoming parts in
+    // the normal bounds checks. A lost or oversized journal must not
+    // leave sleeping bodies embedded in an unobserved collider.
+    let headers = w.nodes.header_mark();
+    let previous = state.sleep_headers.replace(headers);
+    let known = known && (state.sleeping.is_empty() || same_hierarchy
+        || previous == Some(headers) || previous.is_some_and(|mark| {
+            let mut consider = |id: &str| {
+                if w.nodes.class_name(id).is_some_and(|class| world::class_is_a_pub(class, "BasePart"))
+                    && in_world_root(&w, id, workspace)
+                {
+                    if let Some(key) = w.nodes.shared_id(id) { changed.insert(key); }
+                }
+            };
+            !subtrees_need_scan(&w, mark, false, &mut consider)
+                || visit_moved_parts(&w, mark, &mut consider)
+        }));
     // A disabled, destroyed or reparented constraint may no longer expose
     // either endpoint. Compare effective pairs, not constraint identities:
     // duplicate rules must not wake a stack until the last one goes away.
@@ -1377,9 +1637,9 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         && (!state.sleep_exclusions.is_empty() || w.nodes.class_count(&["NoCollisionConstraint"]) != 0)
     {
         let mut current = ExclusionPairs::new();
-        for id in w.nodes.class_ids_unordered(&["NoCollisionConstraint"]) {
-            if in_world_root(&w, &id, workspace) {
-                add_exclusion(ctx, &id, &mut current);
+        for id in w.nodes.live_class_ids("NoCollisionConstraint") {
+            if in_world_root(&w, id, workspace) {
+                add_exclusion(ctx, id, workspace, None, &mut current);
             }
         }
         let old = &state.sleep_exclusions;
@@ -1387,9 +1647,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
             if old.get(id) == current.get(id) || read_bool(ctx,id,"Anchored") != Some(false) {
                 continue;
             }
-            if let Some(key) = w.nodes.shared_id(id) {
-                changed.insert(key);
-            }
+            changed.insert(id.clone());
         }
         state.sleep_exclusions = current;
     }
@@ -1402,6 +1660,13 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     // changing their supports. Include low members of compound assemblies;
     // publication tests each member's center and server ownership exactly.
     if known && workspace_changed {
+        // A stationary free body in zero gravity uses its world as the
+        // support. Restoring gravity releases only these sleepers.
+        if read_gravity(ctx, workspace) > 0. {
+            wake.extend(state.sleeping.iter()
+                .filter(|(_, body)| body.support.as_ref() == workspace)
+                .map(|(root, _)| root.clone()));
+        }
         let height = read_fallen_parts_destroy_height(ctx,workspace);
         if let Some(y) = height.filter(|y|state.sleep_destroy_height.is_none_or(|old|*y>old)) {
             wake.extend(state.sleeping.iter()
@@ -1495,8 +1760,10 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
                         ctx, Some(id), low, high, |_, _, _, _| true,
                     ))
             })
+            // Reparenting a folder can remove any section of a split
+            // floor without changing the supported parts' own headers.
             && (same_hierarchy || (in_world_root(&w, root, workspace)
-                && in_world_root(&w, &body.support, workspace)))
+                && body.supports().all(|id| in_world_root(&w, id, workspace))))
         {
             continue;
         }
@@ -1507,7 +1774,15 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
     }
     for root in wake {
         let Some(body) = state.sleeping.remove(&root) else { continue };
+        state.sleep_revision = state.sleep_revision.wrapping_add(1);
         state.sleeping_groups.forget(&root);
+        // A deferred Parent callback can return a free probe after this
+        // frame retires its old contacts. Keep it eligible for the next
+        // workspace scan, as for an active body parked in a preview.
+        if body.support.as_ref() == workspace && w.nodes.is_live(&root) {
+            state.active_roots.insert(root);
+            continue;
+        }
         if w.nodes.is_live(&root)
             && in_world_root(&w, &root, workspace)
             && read_bool(ctx, &root, "Anchored") == Some(false)
@@ -1556,7 +1831,13 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     let mut st = state_app.0.borrow_mut();
     st.ensure_world(ctx);
     st.auto_throttle = None;
-    let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch, record_epoch) = {
+    if !st.sleeping_brakes.is_empty() {
+        let LocalPhysicsState { sleeping_brakes, loads, .. } = &mut *st;
+        for id in sleeping_brakes.drain(..) {
+            loads.remove(&id);
+        }
+    }
+    let (sequence, topology_rev, node_count, mutations_stamp, intents_max_seq, header_epoch, record_epoch, workspace_revision) = {
         let w = ctx.borrow();
         let mut_stamp = w
             .effects
@@ -1579,16 +1860,23 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             max_intent,
             w.nodes.header_epoch(),
             w.nodes.epoch(),
+            w.snapshot.workspace_revision,
         )
     };
 
     // O(1) zero-allocation fast exit when nothing has changed and nothing is awake.
     if !st.full_gravity_enabled
         && st.initial_scan_done
+        && st.idle_workspace_revision == workspace_revision
+        && st.pending_departures.is_empty()
+        && st.idle_board_axes.is_none_or(|axes| {
+            st.idle_record_epoch == record_epoch && axes == super::super::input::skateboard_axes(lua)
+        })
         && st.water.idle(&ctx.borrow(), st.idle_record_epoch)
         && (!st.wind.present() || st.idle_record_epoch == record_epoch)
         && (st.paused_activity || (st.active_roots.is_empty() && st.active_humanoids.is_empty()))
-        && ((!st.paused_activity && st.active_touches.is_empty() && st.sleeping.is_empty())
+        && ((!st.paused_activity && st.active_touches.is_empty() && st.sleeping.is_empty()
+                && st.suspended.is_empty())
             || st.idle_record_epoch == record_epoch)
         && st.idle_sequence == sequence
         && st.idle_topology_revision == topology_rev
@@ -1622,12 +1910,20 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         st.idle_topology_revision = topology_rev;
         st.idle_header_epoch = header_epoch;
         st.idle_record_epoch = record_epoch;
+        st.idle_workspace_revision = workspace_revision;
         st.idle_node_count = node_count;
         st.last_mutations_stamp = mutations_stamp;
         st.last_intent_sequence = intents_max_seq;
         return Ok(());
     };
 
+    // Mounts and held keys can change while every assembly is pinned.
+    // Resolve them before the wake decision, outside the state borrow.
+    let mut boards = super::super::seats::boards(lua, ctx, &workspace_id, None)?;
+    boards.retain(|id| ctx.borrow().nodes.server_owned(id) == Some(false));
+    state_rc.borrow_mut().idle_board_axes =
+        (ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) != 0)
+            .then(|| super::super::input::skateboard_axes(lua));
     let live_excluded_char = live_detached_character_root(ctx, &state_rc.borrow());
     physics_water::wake(ctx, &mut state_rc.borrow_mut(), &workspace_id,
         live_excluded_char.as_ref().and_then(|e| e.root_id.as_deref()));
@@ -1645,6 +1941,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         elapsed.min(MAX_AUTO_DT),
     );
 
+    let departed;
     let should_run = {
         let mut st = state_rc.borrow_mut();
         // Movement queues and the mutation journal can still mention objects
@@ -1653,19 +1950,13 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         let w = ctx.borrow();
         st.idle_record_epoch = record_epoch;
         let check_contacts = refresh_sleepers(ctx, &mut st, &workspace_id);
+        st.idle_workspace_revision = workspace_revision;
+        departed = retire_departed_samples(lua, ctx, &mut st);
         st.active_roots.retain(|id| w.nodes.is_live(id));
         st.active_humanoids.retain(|id, _| w.nodes.is_live(id));
         if st.idle_header_epoch != header_epoch {
             st.idle_header_epoch = header_epoch;
             st.local_owned_humanoids.retain(|id| w.nodes.is_live(id));
-            st.active_touches.retain(|root, sample| {
-                let pairs = &mut sample.pairs;
-                if !w.nodes.is_live(root) {
-                    return false;
-                }
-                pairs.retain(|(a, b)| w.nodes.is_live(a) && w.nodes.is_live(b));
-                !pairs.is_empty()
-            });
             if st.scan.as_ref().is_some_and(|scan| !scan.current(&w)) {
                 st.scan = None;
                 st.scene = None;
@@ -1674,6 +1965,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         }
         let run = st.full_gravity_enabled
             || check_contacts
+            || boards.iter().any(|id| pins.free(ctx, id))
             || st.active_roots.iter().any(|id| {
                 live_excluded_char.as_ref().and_then(|c| c.root_id.as_ref()) != Some(id)
                     && in_world_root(&w, id, &workspace_id)
@@ -1691,9 +1983,14 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     };
     // Release shared scene/graph handles before updating either cache.
     drop(pins);
+    // Publish after removing the pairs and releasing both borrows. A
+    // callback can query or step the old preview without a second end.
+    for (a, b) in departed {
+        fire_pair_touch(lua, ctx, &a, &b, "TouchEnded")?;
+    }
     if !should_run {
         state_rc.borrow_mut().workspace_time += elapsed.min(MAX_AUTO_DT);
-        return controller::publish(lua, ctx, &workspace_id, false);
+        return controller::publish(lua, ctx, &workspace_id, false, None);
     }
 
     // Fraction of elapsed time advanced per active candidate. Manual steps
@@ -1707,8 +2004,10 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         elapsed.min(MAX_AUTO_DT),
         false,
         None,
+        boards,
+        None,
     )?;
-    controller::publish(lua, ctx, &workspace_id, false)
+    controller::publish(lua, ctx, &workspace_id, false, None)
 }
 
 /// `LocalPlayer.Character` when the live session's simulator drives it, so local physics
@@ -2008,12 +2307,15 @@ fn harvest_activity(
         pins.cached = Some((scan.clone(), scene.clone()));
     }
     for mover_id in mover_ids {
-        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins) {
+        if let Some(part_id) = active_mover_target_part(ctx, &mover_id, workspace_id, &mut pins, state,
+            state.positions.get(&mover_id).filter(|record|record.root.as_ref()==workspace_id)) {
             if excluded_root != Some(part_id.as_str()) {
                 state.active_roots.insert(part_id);
             }
         }
     }
+    pins.track_loads = constraint_ids.len() > 1 && read_gravity(ctx, workspace_id) > 0.
+        && ctx.borrow().nodes.static_class_count(&["SpringConstraint", "RopeConstraint"]) != 0;
     for cid in constraint_ids {
         if let Some(parts) = active_mechanical_constraint_parts(ctx, &cid, workspace_id, dt, &mut state.idle_support_dt, &mut pins) {
             for part_id in parts.into_iter().flatten() {
@@ -2023,6 +2325,95 @@ fn harvest_activity(
             }
         }
     }
+    // AssemblyMass includes welds, but not loads transmitted by another
+    // moving joint. Leave those to the coupled solver regardless of scan order.
+    let mut checked = HashSet::default();
+    let mut peers = Vec::new();
+    for part in &pins.force_limited {
+        if pins.mobile.is_empty() { break; }
+        if excluded_root == Some(part.as_ref()) { continue; }
+        if !pins.mobile.contains(part) {
+            let Some(graph) = pins.graph.get().and_then(Option::as_ref) else { continue };
+            // A single awake member selects the entire rigid assembly.
+            // Repeated supports on it return no peers. On graph errors
+            // keep the conservative wake and let the solver decide.
+            if graph.connected_into(part, &mut checked, &mut peers).is_ok()
+                && !peers.iter().any(|&id| pins.mobile.contains(id))
+            {
+                continue;
+            }
+        }
+        state.active_roots.insert(part.to_string());
+    }
+    drop((checked, peers));
+    pins.extend_chains(ctx, state, excluded_root, dt, workspace_id);
+    // A new weight changes even a motionless joint's reaction.
+    if !pins.held.is_empty() {
+        let gravity = read_gravity(ctx, workspace_id);
+        let w = ctx.borrow();
+        let rewired = topology_rev != state.idle_topology_revision;
+        let mut edited = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
+        let journal = !state.loads.is_empty() && state.sleep_cursor.is_some_and(|cursor| {
+            w.nodes.physics_changes_since(cursor, |id, _| {
+                if !edited.contains(id) && w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")) {
+                    if let Some(id) = w.nodes.shared_id(id) { edited.insert(id); }
+                }
+            })
+        });
+        // Expand each edited rigid component once, not once per joint.
+        let mut members = HashSet::<&str, foldhash::fast::RandomState>::default();
+        let mut scratch = Vec::new();
+        let known = journal && (edited.is_empty() || pins.graph.get().and_then(Option::as_ref)
+            .is_some_and(|graph| edited.iter().all(|id|
+                graph.connected_into(id, &mut members, &mut scratch).is_ok())));
+        for (joint, part) in &pins.held {
+            if excluded_root == Some(part.as_ref()) { continue; }
+            let Some(reading) = state.loads.get(joint).filter(|r| r.root.as_ref() == workspace_id) else {
+                // A balanced local support has no velocity to wake it.
+                // Measure its first reaction when gravity starts acting.
+                if gravity > 0. && w.nodes.class_name(joint).is_some_and(|class| !legacy_axis(class)) {
+                    state.active_roots.insert(part.to_string());
+                }
+                continue;
+            };
+            let changed = |id: &Arc<str>| !known || edited.contains(id) || members.contains(id.as_ref());
+            let mass_changed = || {
+                if !rewired && !changed(part) { return false; }
+                let mut work = 0;
+                geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
+                    .ok().and_then(|m| m.as_f64()).is_some_and(|mass|
+                        (reading.mass - mass).abs() > mass.abs() * 1e-6)
+            };
+            // A fixed endpoint can shift relative to its center even when
+            // its attachment stays put. Recompute the reaction moment.
+            let anchor_changed = if part == &reading.first {
+                reading.second.as_ref().is_some_and(changed)
+            } else {
+                changed(&reading.first)
+            };
+            if anchor_changed || reading.gravity != gravity || mass_changed() {
+                state.active_roots.insert(part.to_string());
+            }
+        }
+    }
+    // Initially balanced loads may never enter the solver. Track their
+    // supports too so a deleted or rewired constraint releases the old end.
+    for (joint, root) in &state.suspended {
+        if excluded_root != Some(root.as_ref())
+            && !pins.held.get(joint).is_some_and(|part| pins.same_body(ctx, part, root))
+        {
+            state.active_roots.insert(root.to_string());
+            // Detach callbacks can already have retired the reading.
+            // The upper span still needs a solve with the reduced load.
+            if let Some(parent) = state.chain_parents.get(joint) {
+                if excluded_root != Some(parent.as_ref()) && pins.free(ctx, parent) {
+                    state.active_roots.insert(parent.to_string());
+                }
+            }
+        }
+    }
+    state.suspended = std::mem::take(&mut pins.held);
+    state.chain_parents = std::mem::take(&mut pins.chain_parents);
 
     // 3. Check Humanoids for active local intents (`MoveDirection`, `Jump`).
     let humanoid_ids = ctx.borrow().nodes.class_ids_unordered(&["Humanoid"]);
@@ -2043,8 +2434,7 @@ fn harvest_activity(
         state.initial_scan_done = true;
         let has_projected_root = {
             let w = ctx.borrow();
-            w.nodes
-                .first_live_id_of_class("DataModel")
+            world::preferred_game(&w)
                 .is_some_and(|dm| w.nodes.projected(&dm).is_some())
         };
         if !has_projected_root && node_count <= 4_096 {
@@ -2101,6 +2491,7 @@ fn apply_humanoid_intent(
                     .and_then(Json::as_str)
                     .map(str::to_owned);
                 entry.move_to = Some(MoveToGoal {
+                    climbing: false,
                     sequence: intent["sequence"].as_u64().unwrap_or(0),
                     point: pt,
                     part_id,
@@ -2231,6 +2622,8 @@ fn active_mover_target_part(
     mover_id: &str,
     world_root_id: &str,
     pins: &mut WakePins,
+    state: &LocalPhysicsState,
+    position_record: Option<&position::Record>,
 ) -> Option<String> {
     let (class, server_mover, mover_local_rev) = {
         let w = ctx.borrow();
@@ -2246,7 +2639,7 @@ fn active_mover_target_part(
     if server_mover && mover_local_rev == 0 {
         return None;
     }
-    let part_id = if class.starts_with("Body") {
+    let part_id = if class.starts_with("Body") || class=="RocketPropulsion" {
         let parent = ctx.borrow().nodes.live_parent(mover_id)?;
         if !world::is_a(ctx, &parent, "BasePart") || world::is_a(ctx, &parent, "Terrain") {
             return None;
@@ -2266,9 +2659,18 @@ fn active_mover_target_part(
     if !pins.free(ctx, &part_id) {
         return None;
     }
-    build_mover_spec(ctx, mover_id, &class, |part| {
+    let (_,spec,_) = build_mover_spec(ctx, mover_id, &class, |part| {
         part == part_id || in_world_root(&ctx.borrow(), part, world_root_id)
     })?;
+    if let Some(other) = spec.relative_body() {
+        if pins.same_body(ctx,&part_id,other) { return None; }
+    }
+    if spec.resting_brake() && state.sleeping_part(&part_id) {
+        return None;
+    }
+    if let MoverSpec::BodyPosition(s) = spec {
+        if !s.needs_sample(ctx,position_record) { return None; }
+    }
     Some(part_id)
 }
 
@@ -2276,13 +2678,103 @@ fn active_mover_target_part(
 // when possible; after rewiring, visit only queried rigid components.
 #[derive(Default)]
 struct WakePins {
+    chain_parents: HashMap<Arc<str>, Arc<str>>,
+    children: HashMap<Arc<str>, Vec<(Arc<str>, Arc<str>)>>,
+    loose: Vec<LooseRope>,
+    held: HashMap<Arc<str>, Arc<str>>,
+    force_limited: Vec<Arc<str>>,
+    track_loads: bool,
+    mobile: HashSet<Arc<str>, foldhash::fast::RandomState>,
     vehicles: std::cell::OnceCell<vehicle::Vehicles>,
     cached: Option<(Rc<WorkspaceScan>, Rc<Scene>)>,
     graph: std::cell::OnceCell<Option<Rc<joint_graph::Graph>>>,
-    components: HashMap<String, bool, foldhash::fast::RandomState>,
+    components: HashMap<Arc<str>, bool, foldhash::fast::RandomState>,
+}
+
+struct LooseRope {
+    joint: Arc<str>,
+    ends: [Arc<str>; 2],
+    points: [[f64; 3]; 2],
+    length: f64,
 }
 
 impl WakePins {
+    fn extend_chains(&mut self, ctx: &world::WorldRef, state: &mut LocalPhysicsState,
+        excluded: Option<&str>, dt: f64, workspace: &str) {
+        if self.held.is_empty() || (self.children.is_empty() && self.loose.is_empty()) { return; }
+        let mut pending: Vec<_> = self.held.values().cloned().collect();
+        // A lower span may attach to a different member of the same rigid
+        // assembly. Visit each welded component once, keeping the actual
+        // endpoint IDs for reaction readings and subsequent detach events.
+        let mut expanded = HashSet::<&str, foldhash::fast::RandomState>::default();
+        let mut peers = Vec::new();
+        let graph = self.graph.get().and_then(Option::as_ref);
+        while let Some(parent) = pending.pop() {
+            if let Some((g, key)) = graph.and_then(|g| g.incident.get_key_value(parent.as_ref())
+                .map(|(key, _)| (g, key.as_str()))) {
+                // connected_into clears peers on revisits and rolls back
+                // just the failed walk if a joint is unresolved.
+                if g.connected_into(key, &mut expanded, &mut peers).is_ok() {
+                    for &peer in &peers {
+                        if let Some((key, _)) = self.children.get_key_value(peer) {
+                            pending.push(key.clone());
+                        }
+                    }
+                }
+            }
+            let Some(links) = self.children.remove(&parent) else { continue };
+            for (joint, child) in links {
+                // The first taut sample may have solved against a sleeping
+                // upper endpoint. Rebind both spans for the new reaction.
+                if state.chain_parents.get(&joint) != Some(&parent)
+                    && excluded != Some(parent.as_ref())
+                {
+                    state.active_roots.insert(parent.to_string());
+                }
+                pending.push(child.clone());
+                self.chain_parents.insert(joint.clone(), parent.clone());
+                self.held.insert(joint, child);
+            }
+        }
+        if self.loose.is_empty() { return; }
+        // A new slack or angled link transmits no static vertical support.
+        // Start its free end under gravity even if the upper chain is idle.
+        let supported: HashSet<_, foldhash::fast::RandomState> = self.held.values().collect();
+        let steps = substep_count(dt) as f64;
+        let drop = read_gravity(ctx, workspace) * dt * dt * (steps + 1.) / (2. * steps);
+        for rope in &self.loose {
+            let [a, b] = &rope.ends;
+            let supported_end = |id: &Arc<str>| supported.contains(id) || expanded.contains(id.as_ref());
+            let i = match (supported_end(a), supported_end(b)) {
+                (true, false) => 1,
+                (false, true) => 0,
+                _ => continue,
+            };
+            let child = &rope.ends[i];
+            let parent = &rope.ends[1-i];
+            if excluded == Some(child.as_ref()) { continue; }
+            if !state.loads.contains_key(&rope.joint) && !state.active_roots.contains(child.as_ref()) {
+                state.active_roots.insert(child.to_string());
+            }
+            // Include the resting span in the impact solve, not just the
+            // following frame. Match the solver's semi-implicit free drift.
+            let point = rope.points[i];
+            let (velocity, _) = support_point_motion(ctx, child, point, || point);
+            let mut separation = add3(sub3(point, rope.points[1-i]), scale3(velocity, dt));
+            separation[1] -= drop;
+            if len3(separation) >= rope.length - 1e-9 && excluded != Some(parent.as_ref()) {
+                state.active_roots.insert(parent.to_string());
+            }
+        }
+    }
+
+    fn record_support(&mut self, ctx: &world::WorldRef, joint: &str, part: &str) {
+        let w = ctx.borrow();
+        if let (Some(joint), Some(part)) = (w.nodes.shared_id(joint), w.nodes.shared_id(part)) {
+            self.held.insert(joint, part);
+        }
+    }
+
     // A new rigid link can suppress the entire automatic pass, including
     // the normal reset of last-step readings. Keep reactions on a fixed
     // support when the other endpoint is still a free (sleeping) body.
@@ -2324,20 +2816,28 @@ impl WakePins {
                 return scene.pinned.binary_search(index).is_err();
             }
         }
-        let Some(graph) = self.graph.get_or_init(|| {
+        self.component_free(ctx, id).unwrap_or(true)
+    }
+
+    fn same_body(&self,ctx:&world::WorldRef,a:&str,b:&str) -> bool {
+        if a==b { return true; }
+        let graph = self.graph.get_or_init(||joint_graph::Graph::build(ctx,joint_graph::Scope::Rigid).ok());
+        graph.as_ref().is_some_and(|g| g.same_body(a, b))
+    }
+
+    fn component_free(&mut self, ctx: &world::WorldRef, id: &str) -> Option<bool> {
+        if let Some(&entry) = self.components.get(id) { return Some(entry); }
+        let graph = self.graph.get_or_init(|| {
             joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
-        }) else { return true };
-        if !graph.incident.contains_key(id) {
-            return true;
-        }
-        if let Some(&free) = self.components.get(id) {
-            return free;
-        }
-        let Ok(members) = graph.connected(id, true) else { return true };
-        let fixed = members.iter().any(|part| read_bool(ctx, part, "Anchored") == Some(true));
-        self.components.insert(id.to_owned(), !fixed);
-        self.components.extend(members.into_iter().map(|part| (part, !fixed)));
-        !fixed
+        }).as_ref()?;
+        if !graph.incident.contains_key(id) { return None; }
+        // free() already checked the starting part's anchor.
+        let members = graph.connected_ids(id, &mut HashSet::default()).ok()?;
+        let free = !members.iter().any(|part| read_bool(ctx, part, "Anchored") == Some(true));
+        let w = ctx.borrow();
+        self.components.extend(std::iter::once(id).chain(members)
+            .filter_map(|part| w.nodes.shared_id(part).map(|part| (part, free))));
+        Some(free)
     }
 }
 
@@ -2402,15 +2902,41 @@ fn active_mechanical_constraint_parts(
     if !u0 && !u1 {
         return None;
     }
+    if pins.same_body(ctx,&part0,&part1) { return None; }
+    if u0 && u1 && matches!(class.as_str(), "RopeConstraint" | "RodConstraint") {
+        let p = read_attachment_world_frame(ctx, &att0)?.0;
+        let q = read_attachment_world_frame(ctx, &att1)?.0;
+        let length = read_number(ctx, cid, "Length").unwrap_or(5.);
+        if length > 0. && p[0] == q[0] && p[2] == q[2] && ((p[1]-q[1]).abs()-length).abs() <= 1e-9
+            && read_bool(ctx, cid, if class == "RopeConstraint" { "WinchEnabled" } else { "LimitsEnabled" }) != Some(true)
+        {
+            let (parent, child) = if p[1] > q[1] { (&part0,&part1) } else { (&part1,&part0) };
+            let w = ctx.borrow();
+            pins.children.entry(w.nodes.shared_id(parent)?).or_default()
+                .push((w.nodes.shared_id(cid)?, w.nodes.shared_id(child)?));
+        } else if pins.track_loads && class == "RopeConstraint" && len3(sub3(q,p)) <= length + 1e-9 {
+            let w = ctx.borrow();
+            pins.loose.push(LooseRope {
+                joint: w.nodes.shared_id(cid)?,
+                ends: [w.nodes.shared_id(&part0)?, w.nodes.shared_id(&part1)?],
+                points: [p, q],
+                length,
+            });
+        }
+    }
+    if u0 && u1 && pins.track_loads {
+        let w = ctx.borrow();
+        pins.mobile.extend([&part0, &part1].into_iter().filter_map(|id| w.nodes.shared_id(id)));
+    }
     if legacy {
         let ((p,r),(q,s)) = physics_joints::rotate_frames(ctx, cid, &part0, &part1)?;
         let spin = if class == "Rotate" {
             pins.vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
-                .motor(ctx, cid, &part0, &part1)
+                .motor(ctx, cid, &part0, &part1, None)
         } else {
             cylinder::Spin::surface(ctx, cid, &class, &part0, None)
         };
-        if len3(sub3(p,q)) <= 1e-4 && !spin.wake(&r,&s) {
+        if len3(sub3(p,q)) <= PIN_REST_DISTANCE && !spin.wake(&r,&s) {
             if u0 == u1 { return None; }
             let (base, tip, pivot) = if u0 { (&part1,&part0,q) } else { (&part0,&part1,p) };
             let moving = part_has_active_local_velocity(ctx, base) && {
@@ -2419,9 +2945,15 @@ fn active_mechanical_constraint_parts(
                 support_point_moves(ctx, base, v, w, dt, idle_support_dt) || spin.spin_load(&r,&s,w)
             };
             if !moving {
-                if read_gravity(ctx, world_root_id) == 0. { return None; }
+                if read_gravity(ctx, world_root_id) == 0. {
+                    pins.record_support(ctx, cid, tip);
+                    return None;
+                }
                 let arm = sub3(geometry::assembly_center_for_motion(ctx, tip)?, pivot);
-                if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= 1e-4 { return None; }
+                if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= GRAVITY_ARM_EPS {
+                    pins.record_support(ctx, cid, tip);
+                    return None;
+                }
             }
         }
     } else if let Some(drive) = drive {
@@ -2457,14 +2989,37 @@ fn active_mechanical_constraint_parts(
         }) {
             return None;
         }
+    } else if class == "SpringConstraint" && u0 != u1 {
+        let (base, part) = if u0 { (&part1, &part0) } else { (&part0, &part1) };
+        if !moving_support_load(ctx, cid, &class, base, [&att0, &att1], u0, dt, idle_support_dt) {
+            let gravity = read_gravity(ctx, world_root_id);
+            let moving = if gravity == 0. {
+                mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
+            } else {
+                pivot_gravity_load(ctx, cid, &class, part, [&att0, &att1], u0,
+                    gravity, &mut pins.force_limited)
+            };
+            if !moving {
+                pins.record_support(ctx, cid, part);
+                return None;
+            }
+        }
     } else if !mechanical_constraint_wants_wake(ctx, cid, &class, &att0, &att1)
         && !(u0 != u1 && moving_support_load(ctx, cid, &class,
             if u0 { &part1 } else { &part0 }, [&att0, &att1], u0, dt, idle_support_dt))
         && !(u0 != u1 && matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint"
                 | "UniversalConstraint" | "PrismaticConstraint" | "CylindricalConstraint"
-                | "SpringConstraint" | "RopeConstraint" | "RodConstraint" | "PlaneConstraint")
-            && read_gravity(ctx, world_root_id) > 0.
-            && pivot_gravity_load(ctx, cid, &class, if u0 { &part0 } else { &part1 }, [&att0, &att1], u0)) {
+                | "RopeConstraint" | "RodConstraint" | "PlaneConstraint")
+            && {
+                let gravity = read_gravity(ctx, world_root_id);
+                let part = if u0 { &part0 } else { &part1 };
+                let moving = gravity > 0. && pivot_gravity_load(ctx, cid, &class,
+                    part, [&att0, &att1], u0, gravity, &mut pins.force_limited);
+                if !moving {
+                    pins.record_support(ctx, cid, part);
+                }
+                moving
+            }) {
         return None;
     }
     Some([u0.then_some(part0), u1.then_some(part1)])
@@ -2677,9 +3232,9 @@ fn moving_support_load(
                     continue;
                 }
                 let dist = len3(offset);
-                let rate = if dist > 1e-6 {
+                let rate = if dist > 0. {
                     -dot3(speed, offset) / dist
-                } else if reversed { speed[1] } else { -speed[1] };
+                } else { len3(speed) };
                 if (hi == 0. && non_zero_vec3(speed))
                     || (step > 0 && (dist < lo - 1e-6 || dist > hi + 1e-6))
                     || (dist <= lo && lo > 0. && rate < -1e-6)
@@ -2705,29 +3260,74 @@ fn moving_support_load(
     }
 }
 
+// Outward gravity competes with inward spring tension. A stop can
+// absorb a residual force only when it points out of the allowed range.
+fn balanced_spring(distance: f64, lo: f64, hi: f64, free: f64, stiffness: f64,
+    cap: f64, weight: f64) -> bool {
+    if distance < lo || distance > hi { return false; }
+    let tension = ((distance - free) * stiffness).clamp(-cap, cap);
+    let residual = weight - tension;
+    // Iterated integration need not land on the exact equilibrium bit.
+    // Bound both relative force error and remaining travel. Never forgive
+    // a force deficit beyond the cap: that load cannot come to rest.
+    residual == 0. || (distance == lo && residual < 0.) || (distance == hi && residual > 0.)
+        || (weight.abs() <= cap && stiffness > 0.
+            && residual.abs() <= (weight.abs() * 1e-9).min(stiffness * 1e-9))
+}
+
+// An offset weight applies torque even when the joint has no position
+// error. Reject projection noise, not the larger positional solve slop.
+const GRAVITY_ARM_EPS: f64 = 1e-9;
+
 // Remove the components of gravity supported by the distance stops and
 // the fixed rod cone. Even a fully supported pivot may have an offset load.
 fn distance_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str,
-    (base, frame): ([f64; 3], [f64; 9]), (tip, end): ([f64; 3], [f64; 9]), fixed: usize,
+    (base, frame): ([f64; 3], [f64; 9]), (tip, end): ([f64; 3], [f64; 9]), fixed: usize, gravity: f64,
+    force_limited: &mut Vec<Arc<str>>,
 ) -> bool {
     let delta = sub3(tip, base);
     let distance = len3(delta);
     let (lo, hi) = if class == "SpringConstraint" {
-        if read_bool(ctx, id, "LimitsEnabled") != Some(true) { return true; }
-        let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
-        (lo, read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo))
+        if read_bool(ctx, id, "LimitsEnabled") != Some(true) {
+            (0., f64::INFINITY)
+        } else {
+            let lo = read_number(ctx, id, "MinLength").unwrap_or(0.).max(0.);
+            (lo, read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo))
+        }
     } else {
         let length = read_number(ctx, id, "Length").unwrap_or(5.).max(0.);
         (if class == "RodConstraint" { length } else { 0. }, length)
     };
     let limits = if class == "RodConstraint" && hi > 1e-9 { rod::limits(ctx, id) } else { None };
+    if hi <= 1e-9 && distance > 1e-9 { return true; }
     if hi > 1e-9 {
         if distance <= 1e-9 { return true; }
         let axis = scale3(delta, distance.recip());
         let radial = -axis[1];
-        if lo != hi && ((radial > 1e-6 && distance < hi) || (radial < -1e-6 && distance > lo)) {
-            return true;
+        let spring = class == "SpringConstraint";
+        if spring && delta[0].hypot(delta[2]) > distance * 1e-6 { return true; }
+        if spring || (lo != hi && ((radial > 1e-6 && distance < hi)
+            || (radial < -1e-6 && distance > lo))) {
+            let support = if spring { 0. } else {
+                let Some(motor) = physics_winch::Winch::read(ctx, id, hi) else { return true };
+                motor.holding_force(distance)
+            };
+            if !spring && support <= 0. { return true; }
+            let mut work = 0;
+            let Some(mass) = geometry::query_mass(ctx, part, "AssemblyMass", &mut work)
+                .ok().and_then(|m| m.as_f64()).filter(|m| *m > 0.) else { return true };
+            if spring {
+                let free = read_number(ctx, id, "FreeLength").unwrap_or(1.).max(0.);
+                let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.).max(0.);
+                let cap = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY).max(0.);
+                if !balanced_spring(distance, lo, hi, free, stiffness, cap, gravity * mass * radial) {
+                    return true;
+                }
+            } else if support < gravity * mass * radial.abs() { return true; }
+            if let Some(id) = ctx.borrow().nodes.shared_id(part) {
+                force_limited.push(id);
+            }
         }
         let mut tangent = sub3([0., -1., 0.], scale3(axis, radial));
         if let Some(angles) = limits {
@@ -2747,13 +3347,15 @@ fn distance_gravity_load(
             torque = sub3(torque, scale3(blocked, dot3(torque, blocked)));
         }
     }
-    len3(torque) > 1e-4
+    len3(torque) > GRAVITY_ARM_EPS
 }
 
 // Gravity acts at the assembly center, which may be far from a welded hub.
 // Joint stops use the motion of attachment 1 relative to attachment 0.
 fn pivot_gravity_load(
     ctx: &world::WorldRef, id: &str, class: &str, part: &str, attachments: [&str; 2], reversed: bool,
+    gravity: f64,
+    force_limited: &mut Vec<Arc<str>>,
 ) -> bool {
     let Some((p, a)) = read_attachment_world_frame(ctx, attachments[0]) else { return false };
     let Some((q, b)) = read_attachment_world_frame(ctx, attachments[1]) else { return false };
@@ -2762,20 +3364,20 @@ fn pivot_gravity_load(
         // A nonhorizontal plane leaves a downhill component. On a level
         // plane the reaction acts through attachment 1 in either order,
         // not through the arbitrary origin of the plane.
-        if normal[0].hypot(normal[2]) > 1e-6 { return true; }
+        if normal[0].hypot(normal[2]) > JOINT_REST_ANGLE { return true; }
         return geometry::assembly_center_for_motion(ctx, part)
-            .is_some_and(|center| len3(cross3(sub3(center, q), normal)) > 1e-4);
+            .is_some_and(|center| len3(cross3(sub3(center, q), normal)) > GRAVITY_ARM_EPS);
     }
     if matches!(class, "SpringConstraint" | "RopeConstraint" | "RodConstraint") {
         let fixed = usize::from(reversed);
         let ends = [(p, a), (q, b)];
-        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed);
+        return distance_gravity_load(ctx, id, class, part, ends[fixed], ends[1 - fixed], fixed, gravity, force_limited);
     }
     let cylinder = class == "CylindricalConstraint";
     if cylinder || class == "PrismaticConstraint" {
         let axis = col0(&a);
         let downhill = if reversed { axis[1] } else { -axis[1] };
-        if downhill.abs() > 1e-6 {
+        if downhill.abs() > JOINT_REST_ANGLE {
             if read_bool(ctx, id, "LimitsEnabled") != Some(true) { return true; }
             let lo = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
             let hi = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
@@ -2791,14 +3393,29 @@ fn pivot_gravity_load(
     let pivot = if reversed && !cylinder { p } else { q };
     let arm = if reversed { sub3(pivot, center) } else { sub3(center, pivot) };
     let torque = [arm[2], 0., -arm[0]];
-    if len3(torque) <= 1e-4 { return false; }
+    if len3(torque) <= GRAVITY_ARM_EPS { return false; }
     if cylinder || class == "HingeConstraint" {
         let drive = dot3(col0(&b), torque);
-        if drive.abs() <= 1e-4 { return false; }
+        if drive.abs() <= GRAVITY_ARM_EPS { return false; }
         let spin = if cylinder { cylinder::Spin::read(ctx, id) } else { cylinder::Spin::hinge(ctx, id) };
         return !spin.angular_stop(&a, &b).is_some_and(|stop| stop.blocks(drive));
     }
     physics_socket::Socket::read(ctx, id, class).gravity_load(&a, &b, torque)
+}
+
+// Use the same positional thresholds for waking and projecting a joint.
+const PIN_REST_DISTANCE: f64 = 1e-7;
+const PLANE_REST_DISTANCE: f64 = 1e-8;
+// Attachment axes are exposed at float precision. Ignore reconstruction
+// noise while waking smaller rotations than the old matrix-entry test.
+const JOINT_REST_ANGLE: f64 = 1e-7;
+
+// Keep numerical noise at a settled distance from retriggering the solver
+// without swallowing small edits or treating a short link as a pin.
+fn distance_stop_tolerance(length: f64) -> f64 {
+    // Zero-length links use the socket solver, whose position threshold
+    // is 1e-14 in squared distance.
+    if length == 0. { PIN_REST_DISTANCE } else { 1e-9_f64.min(length * 1e-6) }
 }
 
 fn mechanical_constraint_wants_wake(
@@ -2810,7 +3427,7 @@ fn mechanical_constraint_wants_wake(
 ) -> bool {
     if legacy_axis(cls) {
         return physics_joints::rotate_frames(ctx,id,att0_id,att1_id).is_some_and(|((p,r),(q,s))|
-            len3(sub3(p,q)) > 1e-4 || cylinder::Spin::surface(ctx,id,cls,att0_id,None).wake(&r,&s));
+            len3(sub3(p,q)) > PIN_REST_DISTANCE || cylinder::Spin::surface(ctx,id,cls,att0_id,None).wake(&r,&s));
     }
     if cls == "LineForce" {
         return physics_line::Line::read(ctx, id)
@@ -2828,8 +3445,8 @@ fn mechanical_constraint_wants_wake(
         "AnimationConstraint" => animation::Drive::read(ctx, id)
             .is_some_and(|drive| drive.wants_wake(p0, r0, p1, r1)),
         "TorsionSpringConstraint" => torsion::Spring::read(ctx, id).wants_wake(&r0, &r1),
-        "PlaneConstraint" => dot3(delta, col0(&r0)).abs() > 1.0e-4,
-        "BallSocketConstraint" | "UniversalConstraint" => dist > 1.0e-4
+        "PlaneConstraint" => dot3(delta, col0(&r0)).abs() > PLANE_REST_DISTANCE,
+        "BallSocketConstraint" | "UniversalConstraint" => dist > PIN_REST_DISTANCE
             || physics_socket::Socket::read(ctx, id, cls).wants_wake(&r0, &r1),
         "SpringConstraint" => {
             let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.0).max(0.0);
@@ -2840,22 +3457,28 @@ fn mechanical_constraint_wants_wake(
             let limits = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
             let min_len = read_number(ctx, id, "MinLength").unwrap_or(0.0).max(0.0);
             let max_len = read_number(ctx, id, "MaxLength").unwrap_or(5.0).max(min_len);
-            (stiffness > 0.0 && max_force > 0.0 && (dist - free_len).abs() > 1.0e-3)
-                || (limits && (dist < min_len - 1.0e-3 || dist > max_len + 1.0e-3))
+            // A preloaded spring at a hard stop cannot move itself farther.
+            // Keep the real free length in the force solver for external
+            // loads, but only request a wake for reachable travel.
+            let reachable = if limits { free_len.clamp(min_len, max_len) } else { free_len };
+            (stiffness > 0.0 && max_force > 0.0 && (dist - reachable).abs() > SPRING_REST_DISTANCE)
+                || (limits && (dist < min_len - SPRING_REST_DISTANCE || dist > max_len + SPRING_REST_DISTANCE))
         }
         "RopeConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
-            dist > length + 1.0e-3 || physics_winch::Winch::read(ctx, id, length)
+            dist > length + distance_stop_tolerance(length) || physics_winch::Winch::read(ctx, id, length)
                 .is_some_and(|motor| motor.wants_wake(dist))
         }
         "RodConstraint" => {
             let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
-            (dist - length).abs() > 1.0e-3
+            (dist - length).abs() > distance_stop_tolerance(length)
                 || rod::limits(ctx, id).is_some_and(|angles| rod::outside(delta, &r0, &r1, angles))
         }
-        "HingeConstraint" => dist > 1e-4 || cylinder::Spin::hinge(ctx, id).wake(&r0, &r1),
+        "HingeConstraint" => dist > PIN_REST_DISTANCE || cylinder::Spin::hinge(ctx, id).wake(&r0, &r1),
         "PrismaticConstraint" | "CylindricalConstraint" => {
-            if cls == "PrismaticConstraint" && r0.iter().zip(r1).any(|(a,b)| (a-b).abs() > 1e-4) {
+            if cls == "PrismaticConstraint" && r0 != r1
+                && slider::rotation_error(&r0,&r1).is_some_and(|(_,angle)| angle > JOINT_REST_ANGLE)
+            {
                 return true;
             }
             if cls == "CylindricalConstraint" && cylinder::Spin::read(ctx, id).wake(&r0, &r1) {
@@ -2864,14 +3487,14 @@ fn mechanical_constraint_wants_wake(
             let axis0 = normalize3(col0(&r0));
             let s = dot3(delta, axis0);
             let perp = sub3(delta, scale3(axis0, s));
-            if len3(perp) > 1.0e-3 {
+            if len3(perp) > Rail::REST_DISTANCE {
                 return true;
             }
             let stop = if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
                 let a = read_number(ctx, id, "LowerLimit").unwrap_or(0.);
                 let b = read_number(ctx, id, "UpperLimit").unwrap_or(5.);
                 let (lo, hi) = (a.min(b), a.max(b));
-                if s < lo - 1.0e-3 || s > hi + 1.0e-3 {
+                if s < lo - Rail::REST_DISTANCE || s > hi + Rail::REST_DISTANCE {
                     return true;
                 }
                 slider::Stop::at(s, lo, hi)
@@ -2884,7 +3507,9 @@ fn mechanical_constraint_wants_wake(
                     .unwrap_or(0.0)
                     .max(0.0);
                 let vel = read_number(ctx, id, "Velocity").unwrap_or(0.0);
-                if max_f > 0.0 && vel.abs() > 1.0e-5 && stop.permits(vel)
+                // Velocity is a continuous command, not a positional residual.
+                // Even a slow reversal can move away from a hard stop.
+                if max_f > 0.0 && vel != 0. && stop.permits(vel)
                     && read_number_allow_inf(ctx, id, "MotorMaxAcceleration").unwrap_or(f64::INFINITY) > 0.
                 {
                     return true;
@@ -2894,9 +3519,10 @@ fn mechanical_constraint_wants_wake(
                     .unwrap_or(0.0)
                     .max(0.0);
                 let target = read_number(ctx, id, "TargetPosition").unwrap_or(0.0);
-                if max_f > 0.0 && (target - s).abs() > 1.0e-3 && stop.permits(target - s)
+                let error = Rail::servo_error(target, s);
+                if max_f > 0.0 && error != 0. && stop.permits(error)
                     && read_number_allow_inf(ctx, id, "Speed").unwrap_or(0.) > 0.
-                    && read_number(ctx, id, "LinearResponsiveness").unwrap_or(18.) > 0.
+                    && read_number(ctx, id, "LinearResponsiveness").unwrap_or(Rail::DEFAULT_RESPONSE) > 0.
                 {
                     return true;
                 }
@@ -2932,7 +3558,7 @@ fn attachment_owner<'a>(
         }
         if world::class_is_a_pub(class, "Attachment") {
             visit_parent(&id);
-        } else if class == "Camera" || world::class_is_a_pub(class, "PVInstance") {
+        } else if crate::rust_host::joint_graph::attachment_boundary(class) {
             return None;
         }
         id = parent?;
@@ -2940,7 +3566,7 @@ fn attachment_owner<'a>(
     None
 }
 
-fn resolve_attachment_part(ctx: &world::WorldRef, att_id: &str) -> Option<String> {
+pub(crate) fn resolve_attachment_part(ctx: &world::WorldRef, att_id: &str) -> Option<String> {
     Some(attachment_owner(&ctx.borrow(), att_id, |_| {})?.into_owned())
 }
 
@@ -3179,6 +3805,108 @@ struct MechanicalConstraintSpec {
     kind: ConstraintKind,
 }
 
+const SPRING_REST_DISTANCE: f64 = 1e-9;
+
+impl MechanicalConstraintSpec {
+    // Only a stationary, centered load has no remaining swing or torque.
+    fn supported_body(
+        &self, bodies: &[SimulatedAssembly], gravity: f64,
+    ) -> Option<usize> {
+        use ConstraintEndpoint::{Assembly, Static};
+        if !matches!(self.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { .. }
+            | ConstraintKind::Spring { .. } | ConstraintKind::Hinge(_) | ConstraintKind::Socket(_) | ConstraintKind::Plane
+            | ConstraintKind::Prismatic { .. }) {
+            return None;
+        }
+        let (anchor, endpoint) = match (&self.ep0, &self.ep1) {
+            (Static { world_pos, velocity, angular, .. }, end @ Assembly { .. })
+            | (end @ Assembly { .. }, Static { world_pos, velocity, angular, .. })
+                if !non_zero_vec3(*velocity) && !non_zero_vec3(*angular) => (*world_pos, end),
+            _ => return None,
+        };
+        let i = endpoint.body()?;
+        let body = &bodies[i];
+        if body.joint_count != 1 || body.humanoid_id.is_some() || body.grounded
+            || non_zero_vec3(body.lin_vel) || non_zero_vec3(body.ang_vel)
+        {
+            return None;
+        }
+        let (point, frame, ..) = eval_endpoint(endpoint, bodies);
+        let delta = sub3(point, anchor);
+        let arm = sub3(point, body.center());
+        if gravity == 0. {
+            let ConstraintKind::Spring { stiffness, damping, free_length, max_force,
+                limits_enabled, min_length, max_length } = self.kind else {
+                // No weight to support. The post-step wake check still
+                // rejects drive commands and unsatisfied joint limits.
+                return (len3(body.lin_vel) <= 1e-12 && len3(body.ang_vel) <= 1e-12).then_some(i);
+            };
+            if damping <= 0. || stiffness <= 0. || max_force <= 0. || len3(arm) > 1e-9 {
+                return None;
+            }
+            let target = if limits_enabled { free_length.clamp(min_length, max_length) } else { free_length };
+            // A spring damps only the radial component. Do not erase a
+            // slow orbit just because its distance is at equilibrium.
+            let distance = len3(delta);
+            return ((distance - target).abs() <= SPRING_REST_DISTANCE
+                && len3(cross3(delta, body.lin_vel)) <= distance * 1e-12
+                && len3(body.ang_vel) <= 1e-12).then_some(i);
+        }
+        // A pivot can oppose gravity at coincidence. A guide instead
+        // reacts through attachment 1, even when the rail is the moving end.
+        if matches!(self.kind, ConstraintKind::Hinge(_) | ConstraintKind::Socket(_)) {
+            return (len3(delta) <= 1e-6 && arm[0] == 0. && arm[2] == 0.).then_some(i);
+        }
+        if matches!(self.kind, ConstraintKind::Plane | ConstraintKind::Prismatic { .. }) {
+            let reversed = self.ep0.body().is_some();
+            let axis = col0(if reversed { &frame } else {
+                let Static { world_rot, .. } = &self.ep0 else { return None };
+                world_rot
+            });
+            let reaction = if reversed { sub3(anchor, body.center()) } else { arm };
+            if reaction[0] != 0. || reaction[2] != 0. { return None; }
+            let supported = match self.kind {
+                ConstraintKind::Plane => axis[0].hypot(axis[2]) <= JOINT_REST_ANGLE,
+                ConstraintKind::Prismatic { limits_enabled, lower_limit, upper_limit, .. } => {
+                    let sign = if reversed { -1. } else { 1. };
+                    let station = sign * dot3(delta, axis);
+                    axis[1].abs() <= JOINT_REST_ANGLE || (limits_enabled &&
+                        slider::Stop::at(station, lower_limit.min(upper_limit), lower_limit.max(upper_limit))
+                            .target(-sign * axis[1], 0.).is_some())
+                }
+                _ => false,
+            };
+            return supported.then_some(i);
+        }
+        let distance = delta[1].abs();
+        let held = match self.kind {
+            ConstraintKind::Spring { stiffness, free_length, max_force, limits_enabled,
+                min_length, max_length, .. } => {
+                let (lo, hi) = if limits_enabled { (min_length, max_length) } else { (0., f64::INFINITY) };
+                balanced_spring(distance, lo, hi, free_length, stiffness, max_force,
+                    -delta[1].signum() * gravity * body.mass)
+            }
+            ConstraintKind::Rod { length, .. } => distance == length,
+            ConstraintKind::Rope { length, winch, .. } =>
+                (delta[1] < 0. && distance == length)
+                    || winch.is_some_and(|motor| motor.holding_force(distance) >= gravity * body.mass),
+            _ => false,
+        };
+        (held && delta[0] == 0. && delta[2] == 0. && delta[1] != 0.
+            && arm[0] == 0. && arm[2] == 0.).then_some(i)
+    }
+
+    fn reacts(&self) -> bool {
+        !matches!(self.kind, ConstraintKind::Line(line) if !line.reaction)
+    }
+
+    // A one-way LineForce samples its second endpoint every substep, but
+    // cannot change that body's controller, integrator or sleep state.
+    fn recipients(&self) -> impl Iterator<Item = usize> {
+        [self.ep0.body(), self.ep1.body().filter(|_| self.reacts())].into_iter().flatten()
+    }
+}
+
 #[derive(Clone)]
 struct TouchCandidate<'a> {
     shape: u8,
@@ -3188,8 +3916,36 @@ struct TouchCandidate<'a> {
     bounds: Aabb3,
 }
 
+impl MoverSpec {
+    // At rest these drives cannot start motion. Keep vertical velocity
+    // servos active: a zero target can still counteract gravity.
+    fn resting_brake(&self) -> bool {
+        match self {
+            Self::BodyVelocity { velocity, max_force, .. } => {
+                max_force[1] <= 0. && [0, 2].into_iter().all(|i| max_force[i] <= 0. || velocity[i] == 0.)
+            }
+            Self::BodyAngularVelocity { ang_vel, .. } => *ang_vel == [0.; 3],
+            Self::BodyGyro { p, .. } => *p == 0.,
+            Self::LinearVelocity(drive) => drive.resting_brake(false),
+            Self::AngularVelocity(drive) => drive.resting_brake(true),
+            _ => false,
+        }
+    }
+
+    // Force and torque references only supply axes; they remain valid
+    // even when both attachments belong to the same rigid assembly.
+    fn relative_body(&self) -> Option<&str> {
+        match self {
+            Self::LinearVelocity(_) | Self::AngularVelocity(_) |
+            Self::AlignPosition(_) | Self::AlignOrientation(_) => self.frame()?.reference_part(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum MoverSpec {
+    Rocket(Box<rocket::Drive>),
     BodyVelocity {
         velocity: [f64; 3],
         max_force: [f64; 3],
@@ -3278,18 +4034,65 @@ struct MemberInit {
     can_collide: bool,
 }
 
-type ExclusionPairs = HashMap<String, HashSet<String>>;
+type ExclusionPairs = HashMap<Arc<str>, ExcludedPeers>;
 
-fn add_exclusion(ctx: &world::WorldRef, id: &str, pairs: &mut ExclusionPairs) {
+// A single rule needs no separate allocation. Promote only on the second
+// distinct peer, so duplicate constraints do not change sleep comparisons.
+#[derive(PartialEq, Eq)]
+enum ExcludedPeers {
+    One(Arc<str>),
+    Many(Box<HashSet<Arc<str>>>),
+}
+
+impl ExcludedPeers {
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::One(peer) => peer.as_ref() == id,
+            Self::Many(peers) => peers.contains(id),
+        }
+    }
+
+    fn link(pairs: &mut ExclusionPairs, part: Arc<str>, peer: Arc<str>) {
+        use std::collections::hash_map::Entry;
+        match pairs.entry(part) {
+            Entry::Vacant(slot) => { slot.insert(Self::One(peer)); }
+            Entry::Occupied(mut slot) => match slot.get_mut() {
+                Self::One(first) if *first != peer => {
+                    let peers = HashSet::from([first.clone(), peer]);
+                    slot.insert(Self::Many(Box::new(peers)));
+                }
+                Self::One(_) => {}
+                Self::Many(peers) => { peers.insert(peer); }
+            }
+        }
+    }
+}
+
+fn add_exclusion(ctx: &world::WorldRef, id: &str, root: &str, scan: Option<&WorkspaceScan>, pairs: &mut ExclusionPairs) {
     if read_bool(ctx, id, "Enabled") == Some(false) {
         return;
     }
-    let (Some(a), Some(b)) = (read_ref(ctx, id, "Part0"), read_ref(ctx, id, "Part1")) else {
+    let w = ctx.borrow();
+    let endpoint = |key| {
+        let value = joint_graph::property_in_world(&w, id, key).ok()?;
+        let part = value.get("$ref")?.as_str()?;
+        if let Some(scan) = scan {
+            return scan.parts.get(*scan.set.get(part)?).cloned();
+        }
+        // A hierarchy edit can invalidate the cached scan before sleepers refresh.
+        if !in_world_root(&w, part, root)
+            || !w.nodes.class_name(part).is_some_and(|cls| world::class_is_a_pub(cls, "BasePart"))
+        {
+            return None;
+        }
+        w.nodes.shared_id(part)
+    };
+    let (Some(a), Some(b)) = (endpoint("Part0"), endpoint("Part1")) else {
         return;
     };
     if a != b {
-        pairs.entry(a.clone()).or_default().insert(b.clone());
-        pairs.entry(b).or_default().insert(a);
+        ExcludedPeers::link(pairs, a.clone(), b.clone());
+        ExcludedPeers::link(pairs, b, a);
     }
 }
 
@@ -3303,7 +4106,7 @@ struct CollisionFilter {
 #[derive(Clone, Copy)]
 struct Excluded<'a> {
     id: &'a str,
-    pairs: Option<&'a HashSet<String>>,
+    pairs: Option<&'a ExcludedPeers>,
     groups: Option<&'a geometry::PhysicsGroups>,
 }
 
@@ -3315,10 +4118,29 @@ impl Excluded<'_> {
 }
 
 impl CollisionFilter {
+    // Exclusions between scenery or sleeping bodies cannot generate a
+    // crossing. Decide once per step, including welded child endpoints.
+    fn needs_moving_trace(&self, bodies: &[SimulatedAssembly]) -> bool {
+        if !self.filter_touches && self.groups.is_some() {
+            return true;
+        }
+        bodies.iter().any(|body| body.has_sensor() || (
+            !self.pairs.is_empty() && body.can_touch
+                && body.parts().any(|m| m.can_touch && self.pairs.contains_key(m.id))
+        ))
+    }
+
     fn read(ctx: &world::WorldRef, root: &str) -> Self {
         let groups = geometry::PhysicsGroups::read(ctx, root);
+        // WorldModels can have their own group matrix, but the switch
+        // controlling touch filtering belongs to the Workspace service.
+        let filter_touches = groups.is_some() && {
+            let w = ctx.borrow();
+            let workspace = w.services.get("Workspace").map_or(root, String::as_str);
+            read_bool(ctx, workspace, "TouchesUseCollisionGroups") == Some(true)
+        };
         Self {
-            filter_touches: groups.is_some() && read_bool(ctx, root, "TouchesUseCollisionGroups") == Some(true),
+            filter_touches,
             groups,
             ..Default::default()
         }
@@ -3348,6 +4170,9 @@ struct SimulatedAssembly {
     character_id: Option<CharacterId>,
     humanoid_id: Option<String>,
     step_start: [f64; 3],
+    // Catch impulses contribute to the frame's load even if the final
+    // substep is stationary. Refresh that reading before going to sleep.
+    incoming_vertical_motion: bool,
     // Vertical speed without support forces at the end of this substep.
     freefall_y: f64,
     arcs: Option<Box<Vec<spin::ArcStep>>>,
@@ -3381,6 +4206,8 @@ struct SimulatedAssembly {
     horizontal_drive: bool,
     split_gravity: bool,
     joint_count: u8,
+    // Valid only for this solver pass; edits are visible on the next step.
+    air_disabled: bool,
     movers: Vec<MoverSpec>,
     members: Vec<MemberInit>,
 }
@@ -3394,14 +4221,23 @@ fn run_simulation(
     dt: f64,
     explicit_call: bool,
     filter_parts: Option<&HashSet<String>>,
+    boards: Vec<String>,
+    mut selected_managers: Option<&mut HashSet<Arc<str>>>,
 ) -> mlua::Result<()> {
     let gravity = read_gravity(ctx, world_root_id);
-    let start_time = if ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace") {
+    let start_time = {
         let mut state = state_rc.borrow_mut();
-        let start = state.workspace_time;
-        state.workspace_time += dt;
+        let w = ctx.borrow();
+        let clock = if w.nodes.class_name(world_root_id) == Some("WorldModel") {
+            let key = w.nodes.shared_id(world_root_id).expect("live WorldModel");
+            state.model_times.entry(key).or_default()
+        } else {
+            &mut state.workspace_time
+        };
+        let start = *clock;
+        *clock += dt;
         start
-    } else { 0. };
+    };
     let full_gravity = explicit_call || state_rc.borrow().full_gravity_enabled;
     let excluded = if explicit_call {
         None
@@ -3423,6 +4259,23 @@ fn run_simulation(
 
     // Map Humanoids under `world_root_id` by their resolved character root part.
     let mut humanoid_by_root: HashMap<String, (String, String)> = HashMap::new();
+    // Manual filters select rigid assemblies. Resolve indirect membership
+    // only if a rig needs it, and walk each selected component at most once.
+    let mut selected_rig_members = None;
+    let mut rig_selected = |part: &str| {
+        filter_parts.is_none_or(|filter| {
+            if filter.contains(part) {
+                return true;
+            }
+            if filter.is_empty() || !graph.incident.contains_key(part) {
+                return false;
+            }
+            selected_rig_members.get_or_insert_with(|| {
+                graph.selected_rigid_parts(filter.iter().map(String::as_str)
+                    .filter(|id| root_set.contains_key(*id)))
+            }).contains(part)
+        })
+    };
     // Passive rigs use normal part physics, but their sleeping record still
     // watches the Humanoid so enabling evaluation wakes the controller.
     let mut passive_rigs = HashMap::new();
@@ -3448,7 +4301,7 @@ fn run_simulation(
             if water_wake && !state_rc.borrow().active_roots.contains(&hrp) {
                 continue;
             }
-            if filter_parts.is_none_or(|f| f.contains(&hrp)) {
+            if rig_selected(&hrp) {
                 // Without automatic evaluation the rig is an ordinary assembly:
                 // no hip clearance, floor sensors, forced collision or drive.
                 // A scripted state still produces local events.
@@ -3489,18 +4342,31 @@ fn run_simulation(
 
     // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
+    let mut rigid = WakePins::default();
+    rigid.graph = std::cell::OnceCell::from(Some(graph.clone()));
     let mut controllers = Vec::new();
     let mut drive_count = 0;
     let mut drive_references = 0;
     let mut joints = Vec::new();
     let mut no_collide = CollisionFilter::read(ctx, world_root_id);
     let mut mech_woken_parts = HashSet::<String>::new();
+    mech_woken_parts.extend(boards.iter().cloned());
     let mut has_positions = false;
+    let mut has_rockets = false;
     let mut readings = Vec::new();
 
     for (id, cls) in &scan.controls {
         let cls = *cls;
         if cls == "ControllerManager" {
+            // Drive::read samples sensors. Skip unselected managers before
+            // that read, and retain the same selection for Active events.
+            if let Some(managers) = selected_managers.as_deref_mut() {
+                let Some(part) = read_ref(ctx, id, "RootPart") else { continue };
+                if !root_set.contains_key(part.as_str()) || !rig_selected(&part) {
+                    continue;
+                }
+                managers.insert(id.clone());
+            }
             if explicit_call || controller::local(ctx, id) {
                 if let Some(drive) = controller::Drive::read(lua, ctx, id)? {
                     if excluded_root != Some(drive.root.as_str()) && root_set.contains_key(drive.root.as_str()) {
@@ -3522,6 +4388,9 @@ fn run_simulation(
         }
         if MOVER_CLASSES.contains(&cls) {
             if let Some((target_part, mut spec, sockets)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
+                if spec.relative_body().is_some_and(|other| rigid.same_body(ctx,&target_part,other)) {
+                    continue;
+                }
                 if !cls.starts_with("Body") {
                     if let Some(frame) = spec.frame_mut() {
                         frame.slot = readings.len();
@@ -3534,9 +4403,10 @@ fn run_simulation(
                     }
                 }
                 has_positions |= matches!(spec, MoverSpec::BodyPosition(_));
-                drive_count += usize::from(matches!(spec, MoverSpec::BodyVelocity { .. }
+                has_rockets |= matches!(spec, MoverSpec::Rocket(_));
+                drive_count += usize::from(matches!(&spec,MoverSpec::BodyPosition(s) if s.powered())
+                    || matches!(spec, MoverSpec::BodyVelocity { .. }
                     | MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. }
-                    | MoverSpec::BodyPosition(_)
                     | MoverSpec::LinearVelocity(_) | MoverSpec::AngularVelocity(_)
                     | MoverSpec::AlignPosition(_) | MoverSpec::AlignOrientation(_)));
                 if let Some(drive) = spec.frame() {
@@ -3548,11 +4418,15 @@ fn run_simulation(
                 movers_by_part.entry(target_part).or_default().push(spec);
             }
         } else if cls == "NoCollisionConstraint" {
-            add_exclusion(ctx, id, &mut no_collide.pairs);
+            add_exclusion(ctx, id, world_root_id, Some(&scan), &mut no_collide.pairs);
         } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls) {
             if read_bool(ctx, id, "Enabled") != Some(false) {
                 let Some(joint) = JointInputs::read(ctx, id, cls, &scan) else { continue };
-                if !full_gravity && mechanical_constraint_wants_wake(
+                if rigid.same_body(ctx,joint.part0,joint.part1) { continue; }
+                // The activity scan already checked the spring's net load.
+                // An unrelated awake part must not wake it from extension alone.
+                let balanced = cls == "SpringConstraint" && state_rc.borrow().suspended.contains_key(id);
+                if !full_gravity && !balanced && mechanical_constraint_wants_wake(
                     ctx, id, cls, &joint.att0, &joint.att1,
                 ) {
                     mech_woken_parts.insert(joint.part0.to_owned());
@@ -3568,6 +4442,7 @@ fn run_simulation(
     let scene = sample_scene(ctx, &scan, &mut state_rc.borrow_mut());
     let sampled_epoch = ctx.borrow().nodes.epoch();
     let mut touch_candidates = Vec::<TouchCandidate>::new();
+    drop(selected_rig_members);
     let mut unanchored_candidates = Vec::<&str>::new();
     let mut passive_parts = Vec::<&DynamicPart>::new();
     let mut sparse_terrain_ids = scene.sparse.clone();
@@ -3581,7 +4456,9 @@ fn run_simulation(
         let wants_step = filter_parts.is_none_or(|filter| filter.contains(id))
             && (full_gravity
                 || state_rc.borrow().active_roots.contains(id)
-                || movers_by_part.contains_key(id)
+                || movers_by_part.get(id).is_some_and(|movers| movers.iter().any(|m|
+                    !matches!(m,MoverSpec::BodyPosition(s) if !s.powered())
+                        && !(m.resting_brake() && state_rc.borrow().sleeping_part(id))))
                 || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
@@ -3704,6 +4581,7 @@ fn run_simulation(
     // A deferred body can have welded children already in passive_parts.
     let mut selected = HashSet::<&str, foldhash::fast::RandomState>::default();
     let mut deferred = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut connected = Vec::new();
     if !explicit_call && unanchored_candidates.len() > assembly_limit {
         let mut groups = 0;
         let mut deferred_active = 0;
@@ -3714,7 +4592,7 @@ fn run_simulation(
             }
             if groups < assembly_limit {
                 if graph.incident.contains_key(id) {
-                    let _ = graph.connected_ids(id, &mut selected);
+                    let _ = graph.connected_into(id, &mut selected, &mut connected);
                 }
                 groups += 1;
                 continue;
@@ -3724,7 +4602,7 @@ fn run_simulation(
                 deferred_active += 1;
             }
             if graph.incident.contains_key(id) {
-                let _ = graph.connected_ids(id, &mut deferred);
+                let _ = graph.connected_into(id, &mut deferred, &mut connected);
             }
             deferred.insert(id);
             if let Some(part) = scene.moving_part(root_set, id) {
@@ -3748,7 +4626,7 @@ fn run_simulation(
         if filter_parts.is_some() {
             for &id in &unanchored_candidates {
                 if graph.incident.contains_key(id) && !selected.contains(id) {
-                    let _ = graph.connected_ids(id, &mut selected);
+                    let _ = graph.connected_into(id, &mut selected, &mut connected);
                 }
             }
         }
@@ -3788,9 +4666,11 @@ fn run_simulation(
     let mut nearby = physics_walk::Nearby::default();
     nearby.water = water.as_ref().map(|w| w.terrain);
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
-    let mut visited_members = HashSet::<String>::new();
+    let mut visited_members = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut seen = HashSet::default();
     let mut goal_parts = Vec::new();
     let mut deadlines = Vec::new();
+    let mut passive_positions = position::Observers::new();
     let mut assemblies = if graph.incident.is_empty() {
         Vec::with_capacity(unanchored_candidates.len().min(assembly_limit))
     } else {
@@ -3804,13 +4684,13 @@ fn run_simulation(
         if assemblies.len() >= assembly_limit {
             break;
         }
-        let mut connected = graph.connected(cand_id, true).unwrap_or_default();
-        connected.retain(|m| root_set.contains_key(m.as_str()));
-        for m in &connected {
-            visited_members.insert(m.clone());
-        }
+        seen.clear();
+        // An incomplete joint leaves the output empty; solve the candidate alone.
+        let _ = graph.connected_into(cand_id, &mut seen, &mut connected);
+        connected.retain(|m| root_set.contains_key(*m));
+        visited_members.extend(connected.iter().copied());
         let count = connected.len() + 1;
-        let component = || std::iter::once(cand_id).chain(connected.iter().map(String::as_str));
+        let component = || std::iter::once(cand_id).chain(connected.iter().copied());
         // A loose candidate already passed the filter and Anchored check
         // in the current sample. A Humanoid callback may have edited it.
         if (count > 1 || ctx.borrow().nodes.epoch() != sampled_epoch)
@@ -3962,7 +4842,18 @@ fn run_simulation(
                 }
             }
         }
+        // Preserve the rebased attachment point for arrival events, but
+        // don't let an observer override walking or keep a body awake.
+        if has_positions {
+            for observer in combined_movers.extract_if(.., |m|
+                matches!(m,MoverSpec::BodyPosition(s) if !s.powered())) {
+                if let MoverSpec::BodyPosition(s) = observer {
+                    passive_positions.push((assemblies.len(),s));
+                }
+            }
+        }
         let mass = total_mass.max(1.0e-12);
+        let inertia = inertia.and_then(|acc| acc.finish().ok()).map(Box::new);
 
         let mut foot_clearance = 0.0;
         let mut character_id = None;
@@ -3993,10 +4884,36 @@ fn run_simulation(
             humanoid_physics_state = cur_state == 16;
             character_id = scan.characters.get(cid.as_str()).copied();
             let settings = physics_walk::Settings::read(ctx, &hid, cur_state, gravity);
+            let mut lift = VerticalLift::default();
+            let mut driven_facing = false;
             let walking = matches!(cur_state, 3 | 4 | 5 | 7 | 8 | 12)
-                && combined_movers.is_empty()
-                && settings.enabled && !settings.stopped;
-            let can_swim = walking && water.is_some() && read_humanoid_state_enabled(ctx, &hid, 4);
+                && combined_movers.iter().all(|m| match m {
+                    MoverSpec::AngularVelocity(_) | MoverSpec::AlignOrientation(_)
+                    | MoverSpec::BodyAngularVelocity { .. } | MoverSpec::BodyGyro { .. } => {
+                        driven_facing |= drives_yaw(m, root_pos, &root_rot);
+                        true
+                    }
+                    MoverSpec::BodyVelocity { .. } => true,
+                    MoverSpec::LinearVelocity(d) =>
+                        d.frame.reference_part().is_none_or(|part| !component().any(|m| m == part))
+                            && d.walker_drive(&root_rot, mass).is_some(),
+                    MoverSpec::Force { force, frame, location } => {
+                        let world_force = lift_force(frame, &root_rot, *force);
+                        let arm = if let Some(point) = location {
+                            let Some(tensor) = &inertia else { return false };
+                            mul_mat_vec(&root_rot, sub3(*point, tensor.center))
+                        } else { [0.; 3] };
+                        lift.add(world_force, arm);
+                        true
+                    }
+                    MoverSpec::Torque { torque, frame } => {
+                        lift.add_torque(mul_mat_vec(&frame.basis(&root_rot), *torque));
+                        true
+                    }
+                    _ => false,
+                })
+                && lift.balanced() && settings.enabled && !settings.stopped;
+            let can_swim = walking && water.is_some() && settings.enabled_states & (1 << 4) != 0;
             let move_finished: Option<(u64, bool)>;
             let jumped;
             {
@@ -4018,23 +4935,30 @@ fn run_simulation(
                     ctrl.grip = None;
                     ctrl.sliding = false;
                 }
+                let mut climbing = cur_state == 12;
                 let initially_grounded = if !ctrl.initialized || settings.jump {
                     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
-                    let floor = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
-                        character_id, &settings.params, |id| !no_collide.is_empty() && component().any(|m|
+                    let grip = (settings.jump && climbing && settings.enabled_states & (1 << 12) != 0)
+                        .then(|| ctrl.grip.unwrap_or([-root_rot[2], -root_rot[8]]));
+                    let (floor, holding) = nearby.standing(ctx, colliders, root_pos, root_half, foot_clearance,
+                        character_id, &settings.params, grip, |id| !no_collide.is_empty() && component().any(|m|
                             no_collide.get(m).is_some_and(|ids| ids.contains(id))));
+                    if settings.jump { climbing = holding; }
                     // The pair solver runs after takeoff. A platform may have
                     // changed motion, rotated out from under the feet, or
                     // disappeared since the previous pair was solved.
                     let mut loose = None;
-                    if let Some(previous) = ctrl.loose_support.as_deref().filter(|_| settings.jump) {
+                    // A first-frame jump or a newly arrived deck need not
+                    // have a previous pair. Probe the live footprint before
+                    // takeoff; static and frozen contacts already use standing.
+                    if settings.jump && (floor.is_none() || ctrl.loose_support.is_some()) {
                         if let Some((hit, point)) = floor_probe(ctx, &hid, cid.clone(), root_part, false)? {
-                            // A seam can change the supporting member without
-                            // changing the rigid assembly carrying the rider.
                             let contact: &str = hit.id.as_ref();
                             let feet = root_pos[1] - root_half[1] - foot_clearance;
-                            if point[1] - feet <= 0.25 && (previous == contact
-                                || graph.connected_ids(previous, &mut HashSet::default())?.contains(&contact))
+                            if point[1] - feet <= 0.25
+                                && scene.moving_part(root_set, contact).is_some()
+                                && !component().any(|m| m == contact ||
+                                    no_collide.get(m).is_some_and(|ids| ids.contains(contact)))
                             {
                                 loose = Some(support_velocity(ctx, contact, point));
                             }
@@ -4065,19 +4989,36 @@ fn run_simulation(
                     ctrl.grounded = initially_grounded;
                 }
                 was_grounded = ctrl.grounded;
-                let swim_goal = can_swim && ctrl.move_to.is_some() && water.as_ref().is_some_and(|w| {
-                    physics_water::deep_enough(cur_state, w.depth(ctx, root_pos, root_half))
-                });
+                // Share the current immersion sample with MoveTo. A stale
+                // Swimming state cannot launch a jump after a drain, and
+                // deep water still turns Jump into an upward swim stroke.
+                let swim_jump = settings.jump && cur_state == 4;
+                let depth = if can_swim && (ctrl.move_to.is_some() || swim_jump) {
+                    water.as_ref().map_or(0., |w| w.depth(ctx, root_pos, root_half))
+                } else { 0. };
+                let swimming = physics_water::deep_enough(cur_state, depth);
+                let swim_goal = ctrl.move_to.is_some() && swimming;
+                let surface_jump = swim_jump && swimming && !physics_water::deep_enough(3, depth);
                 let remaining = ctrl.move_to.as_ref().map_or(dt, |goal|
                     (MOVE_TO_TIMEOUT_SECONDS - goal.elapsed).clamp(0., dt));
+                // Resolve once per frame: scripts may move or re-anchor a
+                // platform between steps. Only simulated targets use the
+                // relative-motion crossing test instead of a fixed waypoint.
+                let moving_marker = ctrl.move_to.as_ref()
+                    .and_then(|goal| goal.part_id.as_deref())
+                    .and_then(|id| root_set.get_key_value(id))
+                    .filter(|(_, slot)| scene.moving_slot(**slot).is_some())
+                    .map(|(key, _)| key.as_ref());
                 let (walk_vel, jump_v, finished) = prepare_humanoid_controls(
                     ctx,
                     &hid,
                     ctrl,
                     root_pos,
+                    root_half[1] + foot_clearance,
                     gravity,
                     dt,
-                    initially_grounded || cur_state == 12,
+                    initially_grounded || climbing || surface_jump,
+                    climbing,
                     swim_goal,
                     walking && remaining > 0.,
                     &settings,
@@ -4086,7 +5027,7 @@ fn run_simulation(
                 jumped = jump_v.is_some();
                 if let Some(jv) = jump_v {
                     // Jump power is relative to the current supporting surface.
-                    // A climbing jump without a floor must not reuse an old lift.
+                    // Off-floor jumps must not reuse an old lift.
                     adj_lin_vel[1] = jv + if initially_grounded { ctrl.floor_velocity[1] } else { 0. };
                     ctrl.grounded = false;
                     was_grounded = false;
@@ -4094,8 +5035,11 @@ fn run_simulation(
                 if let Some(vel) = walk_vel.filter(|_| walking) {
                     let state = if jump_v.is_some() { 3 } else { cur_state };
                     let mut gait = physics_walk::Walk::new(
-                        settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.climbing,
+                        settings.params, vel, state, ctrl.sliding && jump_v.is_none(), settings.enabled_states & (1 << 12) != 0,
                     );
+                    gait.motion.state_enabled = settings.enabled_states;
+                    gait.vertical_accel = lift.force() / mass;
+                    gait.goal_feet = root_half[1] + foot_clearance;
                     if state == 12 { gait.grip = ctrl.grip; }
                     gait.base = ctrl.floor_velocity;
                     if let Some(goal) = ctrl.move_to.as_ref() {
@@ -4103,18 +5047,15 @@ fn run_simulation(
                             deadlines.push((assemblies.len(), remaining));
                         }
                         gait.goal_swimming = swim_goal;
+                        gait.climbing_goal = goal.climbing;
                         gait.destination = resolve_move_to_goal(ctx, &hid, goal);
-                        if let Some(part) = goal.part_id.as_deref().filter(|part|
-                            gait.destination.is_some() && read_bool(ctx, part, "Anchored") != Some(true))
-                        {
-                            if let Some((id, _)) = root_set.get_key_value(part) {
-                                goal_parts.push((assemblies.len(), id.as_ref(), goal.point));
-                            }
+                        if let Some(part) = moving_marker.filter(|_| gait.destination.is_some()) {
+                            goal_parts.push((assemblies.len(), part, goal.point));
                         }
                     }
                     gait.loose = ctrl.loose_support.is_some() && was_grounded;
                     if gait.loose { gait.turn = ctrl.loose_turn; }
-                    gait.rotate = settings.rotate;
+                    gait.rotate = settings.rotate && !driven_facing;
                     if can_swim {
                         gait.can_swim = true;
                         gait.swim_y = if settings.jump { 1. } else { ctrl.swim_y };
@@ -4165,11 +5106,12 @@ fn run_simulation(
             local_mesh: if humanoid_id.is_none() {
                 precise::MovingMeshes::collect(ctx, root_part, &members)
             } else { None },
-            inertia: inertia.and_then(|acc|acc.finish().ok()).map(Box::new),
+            inertia,
             root_id: root_id.clone(),
             character_id,
             humanoid_id,
             step_start: root_pos,
+            incoming_vertical_motion: adj_lin_vel[1].abs() > 1e-12,
             freefall_y: 0.,
             arcs: None,
             walk_target: false,
@@ -4198,11 +5140,14 @@ fn run_simulation(
             horizontal_drive: false,
             split_gravity: false,
             joint_count: 0,
+            air_disabled: false,
             movers: combined_movers,
             members,
         });
     }
 
+    drop(connected);
+    drop(seen);
     // Filtered steps select whole rigid assemblies. Expand fixed
     // components lazily, once for both mechanical joints and drives.
     let mut selected_pins = None;
@@ -4210,21 +5155,15 @@ fn run_simulation(
         let Some(filter) = filter_parts.filter(|f| !f.contains(part) && !visited_members.contains(part)) else { return true };
         if !graph.incident.contains_key(part) { return false; }
         let included = selected_pins.get_or_insert_with(|| {
-            let mut seen = HashSet::default();
-            let mut pins = HashSet::<&str, foldhash::fast::RandomState>::default();
-            for id in filter {
-                if !root_set.contains_key(id.as_str()) || scene.moving_part(root_set,id).is_some() {
-                    continue;
-                }
-                if let Ok(others) = graph.connected_ids(id,&mut seen) {
-                    pins.extend(others);
-                }
-            }
-            pins
+            graph.selected_rigid_parts(filter.iter().map(String::as_str).filter(|id| {
+                root_set.contains_key(*id) && scene.moving_part(root_set, id).is_none()
+            }))
         });
         included.contains(part)
     };
-    if !state_rc.borrow().loads.is_empty() || !state_rc.borrow().positions.is_empty() {
+    if !state_rc.borrow().loads.is_empty() || !state_rc.borrow().positions.is_empty()
+        || !state_rc.borrow().sleeping_brakes.is_empty()
+    {
         let w = ctx.borrow();
         let mut state = state_rc.borrow_mut();
         // A detached control is absent from scan.controls. Retire readings
@@ -4237,9 +5176,18 @@ fn run_simulation(
             }
             true
         });
-        state.loads.retain(|id, reading| {
+        let LocalPhysicsState { loads, suspended, sleeping_brakes, .. } = &mut *state;
+        loads.retain(|id, reading| {
             if !w.nodes.is_live(id) { return false; }
             if reading.root.as_ref() != world_root_id { return true; }
+            // An automatic pass for another assembly does not resample
+            // this joint. Keep its last measured reaction until the same
+            // binding is solved again, or the activity scan releases it.
+            if !full_gravity && reading.gravity == gravity && suspended.contains_key(id) && reading.matches(ctx, id)
+                && read_bool(ctx, id, "Enabled") != Some(false)
+            {
+                return true;
+            }
             if support_selected(&reading.first) { return false; }
             if reading.second.as_deref().is_some_and(&mut support_selected) {
                 // A drive cannot run without its primary body, unlike
@@ -4251,6 +5199,9 @@ fn run_simulation(
             }
             true
         });
+        // A manual step can replace a load before the automatic tick.
+        // Do not expire its replacement or accumulate duplicate entries.
+        sleeping_brakes.retain(|id| loads.contains_key(id));
     }
     if assemblies.is_empty() {
         if !explicit_call {
@@ -4278,10 +5229,13 @@ fn run_simulation(
 
     // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
+    let mut oscillators = Vec::new();
     let mut moving_pins = Vec::new();
-    let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty();
+    let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty()
+        || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint" | "SpringConstraint"
+            | "PrismaticConstraint" | "CylindricalConstraint"));
     let mut member_lookup = MemberLookup::default();
-    if !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
+    if has_rockets || !boards.is_empty() || !joints.is_empty() || drive_references > 3 || !goal_parts.is_empty() || !controllers.is_empty() {
         member_lookup.reserve(assemblies.len());
         for (asm_idx, asm) in assemblies.iter().enumerate() {
             for (index, member) in asm.parts().enumerate() {
@@ -4291,14 +5245,29 @@ fn run_simulation(
         }
         let vehicles = std::cell::OnceCell::new();
         let game_time = std::cell::OnceCell::new();
-        let clock = || *game_time.get_or_init(|| super::super::services::distributed_time(lua, ctx));
         for joint in joints {
             let parts = [joint.part0, joint.part1];
-            if let Some(mut spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies, &clock) {
+            let mut clock = |amplitude, frequency, base| {
+                let (end, pinned) = *game_time.get_or_init(|| {
+                    if let Some(t) = world::stored_property(ctx, world_root_id, "DistributedGameTime")
+                        .and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+                        (t, true)
+                    } else {
+                        // Manual steps also advance this root's physics clock.
+                        // Returning to frame time would replay past motion.
+                        (start_time + dt, false)
+                    }
+                });
+                if !pinned && may_substep && amplitude != 0. && frequency != 0. {
+                    oscillators.push((mech_constraints.len(), amplitude, frequency, base));
+                }
+                end
+            };
+            if let Some(mut spec) = build_mechanical_constraint_spec(ctx, joint, &member_lookup, &assemblies, &mut clock) {
                 if spec.class == "Rotate" {
                     if let ConstraintKind::Hinge(spin) = &mut spec.kind {
                         **spin = vehicles.get_or_init(|| vehicle::Vehicles::read(ctx, world_root_id))
-                            .motor(ctx, &spec.id, parts[0], parts[1]);
+                            .motor(ctx, &spec.id, parts[0], parts[1], Some((&member_lookup, &assemblies)));
                     }
                 }
                 if may_substep {
@@ -4349,6 +5318,15 @@ fn run_simulation(
             }
         }
     }
+    let mut rockets = if has_rockets {
+        rocket::bind(&mut assemblies, &member_lookup)
+    } else {
+        Vec::new()
+    };
+    if has_positions {
+        position::bind(&mut assemblies,&passive_positions,&state_rc.borrow());
+    }
+    let mut arrival_paths = rocket::Paths::default();
     let mut moving_goals = Vec::with_capacity(goal_parts.len());
     for (walker, part, point) in goal_parts {
         let Some(&(target, index)) = member_lookup.get(part) else { continue };
@@ -4357,12 +5335,16 @@ fn run_simulation(
             add3(m.rel_pos, mul_mat_vec(&m.rel_rot, point)));
         let start = add3(body.pos, mul_mat_vec(&body.rot, offset));
         if let Some(walk) = &mut assemblies[walker].walk {
+            // Binding a simulated target doesn't mean it crossed the rig.
+            // Wait for both poses to be solved before testing its trajectory.
             walk.destination = None;
+            walk.moving_point = Some(start);
             assemblies[target].walk_target = true;
             moving_goals.push((walker, target, offset, start, Vec::new()));
         }
     }
     let mut bound_controllers = Vec::with_capacity(controllers.len());
+    let mut board_drives = board::bind(ctx, boards, &mut assemblies, &member_lookup);
     for drive in controllers {
         if let Some(&(index, member)) = member_lookup.get(drive.root.as_str()) {
             let body = &mut assemblies[index];
@@ -4381,11 +5363,17 @@ fn run_simulation(
     // should not start allocating tensors just because a joint exists.
     let mut plane_steps = Vec::new();
     let mut pendulums = Vec::new();
+    let mut bouncing_rails = Vec::new();
+    let mut spring_stops = Vec::new();
+    let mut angular_limits = Vec::new();
     for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
-        for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+        for i in mc.recipients() {
             assemblies[i].walk = None;
             assemblies[i].joint_count = assemblies[i].joint_count.saturating_add(1);
+            if !matches!(mc.kind, ConstraintKind::Line(line) if line.centered) {
+                assemblies[i].ensure_inertia(ctx);
+            }
         }
         if gravity != 0. && matches!(mc.kind, ConstraintKind::Plane) {
             plane_steps.push(index);
@@ -4395,23 +5383,20 @@ fn run_simulation(
                     && !body.controller_driven && !body.humanoid_flying;
             }
         }
-        let both = match mc.kind {
-            ConstraintKind::Animation(_) | ConstraintKind::Prismatic { .. } | ConstraintKind::Rod { .. }
-            | ConstraintKind::Hinge(_) => true,
-            ConstraintKind::Plane | ConstraintKind::Socket(_) | ConstraintKind::Torsion(_)
-            | ConstraintKind::Rope { .. } | ConstraintKind::Spring { .. } => true,
-            ConstraintKind::Line(line) if !line.centered => line.reaction,
-            _ => continue,
-        };
-        for i in [mc.ep0.body(), mc.ep1.body().filter(|_| both)]
-            .into_iter()
-            .flatten()
-        {
-            assemblies[i].ensure_inertia(ctx);
-        }
         if matches!(mc.kind, ConstraintKind::Rod { limits: None, .. }
             | ConstraintKind::Rope { winch: None, .. }) {
             pendulums.push(index);
+        } else if matches!(mc.kind, ConstraintKind::Prismatic {
+            limits_enabled: true, ..
+        }) {
+            bouncing_rails.push(index);
+        } else if matches!(mc.kind, ConstraintKind::Spring {
+            limits_enabled: true, max_length, ..
+        } if max_length > 0.) {
+            spring_stops.push(index);
+        }
+        if cylinder::AngularImpact::enabled(&mc.kind) {
+            angular_limits.push(index);
         }
     }
 
@@ -4420,12 +5405,15 @@ fn run_simulation(
     if !plane_steps.is_empty() {
         for mc in &mech_constraints {
             if matches!(mc.kind, ConstraintKind::Plane) { continue; }
-            for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
+            for i in mc.recipients() {
                 assemblies[i].split_gravity = false;
             }
         }
     }
     pendulums.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    bouncing_rails.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    spring_stops.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
+    angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies));
     for &index in &pendulums {
         let mc = &mech_constraints[index];
         for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
@@ -4448,26 +5436,66 @@ fn run_simulation(
     let first_joint = readings.len() - mech_constraints.len();
     let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, drive_count);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
-    let regular_steps = substep_count(dt);
+    let mut regular_steps = substep_count(dt);
+    let mut boundaries = Vec::new();
+    if (!pendulums.is_empty() || !spring_stops.is_empty() || !bouncing_rails.is_empty())
+        && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
+        let sensors = signals::may_observe_touches(lua).then_some(&passive);
+        // Bound additional pair work by the same budget as automatic stepping.
+        let count = assemblies.len().max(1);
+        let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
+        let cap = (budget / count / count).min(regular_steps * 16);
+        for &index in pendulums.iter().chain(&spring_stops) {
+            if regular_steps + boundaries.len() >= cap { break; }
+            let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders,
+                sensors, dt, gravity, &mut boundaries);
+            regular_steps = regular_steps.max(required.min(cap - boundaries.len()));
+        }
+        for &index in &bouncing_rails {
+            if regular_steps + boundaries.len() >= cap { break; }
+            slider::crossings(&mech_constraints[index], &assemblies, dt, gravity, &mut boundaries,
+                cap - regular_steps, colliders, sensors);
+        }
+    }
     let regular_h = dt / regular_steps as f64;
     // Split only steps containing an actual deadline. Scaling walk input
     // alone would still count a belt or moving target's post-timeout travel.
     // Keep the common no-deadline path allocation-free and at constant dt.
     const TIME_EPS: f64 = 1e-9;
-    let mut boundaries = Vec::new();
-    if !deadlines.is_empty() {
-        deadlines.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        for &(_, time) in &deadlines {
-            let nearest = (time / regular_h).round() * regular_h;
-            if (time - nearest).abs() > TIME_EPS
-                && boundaries.last().is_none_or(|&last| time - last > TIME_EPS)
-            {
-                boundaries.push(time);
+    // Split a drive at the end of its ramp so both the character and
+    // moving obstacles use the same clock for impacts during the coast.
+    if drive_count != 0 {
+        let count = assemblies.len().max(1);
+        let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
+        let cap = (budget / count / count).min(regular_steps * 16);
+        for body in &assemblies {
+            if regular_steps + boundaries.len() >= cap { break; }
+            let Some(walk) = &body.walk else { continue };
+            if body.movers.is_empty() { continue; }
+            let drive_gravity = if walk.can_swim && water.as_ref().is_some_and(|w| {
+                physics_water::deep_enough(walk.motion.water_state(), w.depth(ctx, body.pos, body.half_size))
+            }) { 0. } else { gravity } - walk.vertical_accel;
+            for mover in &body.movers {
+                let MoverSpec::LinearVelocity(d) = mover else { continue };
+                d.ramp_times(body, &assemblies, drive_gravity, |time| {
+                    if time > TIME_EPS && time < dt - TIME_EPS && regular_steps + boundaries.len() < cap {
+                        boundaries.push(time);
+                    }
+                });
             }
         }
+    }
+    if !deadlines.is_empty() || !boundaries.is_empty() {
+        deadlines.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        boundaries.extend(deadlines.iter().map(|&(_, time)| time));
+        boundaries.retain(|&time| {
+            let nearest = (time / regular_h).round() * regular_h;
+            (time - nearest).abs() > TIME_EPS
+        });
         if !boundaries.is_empty() {
             boundaries.extend((1..=regular_steps).map(|i| i as f64 * regular_h));
             boundaries.sort_unstable_by(f64::total_cmp);
+            boundaries.dedup_by(|a,b| (*a - *b).abs() <= TIME_EPS);
         }
     }
     let substeps = regular_steps.max(boundaries.len());
@@ -4488,9 +5516,10 @@ fn run_simulation(
     }
 
     let mut flights = round::Sweep::default();
-    let touch_groups = if no_collide.filter_touches { None } else { no_collide.groups.as_ref() };
-    let moving_sensor = touch_groups.is_some() || assemblies.iter().any(SimulatedAssembly::has_sensor);
-    let trace = moving_sensor || colliders.has_triggers() || !passive.is_empty();
+    let mut limit_impacts = Vec::new();
+    let mut angular_impacts = Vec::new();
+    let moving_sensor = moving != 0 && no_collide.needs_moving_trace(&assemblies);
+    let trace = moving_sensor || (moving != 0 && (colliders.has_triggers() || !passive.is_empty()));
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
     let track_visits = trace && signals::may_observe_touches(lua);
     let mut previous_h = 0.;
@@ -4504,6 +5533,15 @@ fn run_simulation(
         // this substep. Sample gusts at that same instant, as sensors do.
         let air_time = start_time + elapsed;
         elapsed = end;
+        // Velocity and position drives sample the end of each solver step.
+        // Keep the authored base angle, not the previous sampled target.
+        for &(index, amplitude, frequency, base) in &oscillators {
+            let mc = &mut mech_constraints[index];
+            if let ConstraintKind::Hinge(spin) = &mut mc.kind {
+                let input = amplitude * ((start_time + end) * frequency).sin();
+                **spin = cylinder::Spin::surface_input(&mc.class, input, base);
+            }
+        }
         blocks.substep = h;
         if let Some(frame) = blocks.summaries.as_deref_mut() {
             frame.time = start_time + elapsed;
@@ -4528,6 +5566,13 @@ fn run_simulation(
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
             asm.freefall_y = asm.lin_vel[1] - gravity * h;
+            if !asm.movers.is_empty() {
+                if let Some(walk) = &mut asm.walk {
+                    walk.motion.velocity = asm.lin_vel;
+                    // Rebuild from the same refreshed frames as the impulses.
+                    walk.vertical_accel = 0.;
+                }
+            }
             if let Some(path) = &mut asm.arcs { path.clear(); }
             let acceleration = if asm.split_gravity { 0.5 * gravity } else { gravity };
             accumulate_forces(ctx, asm, acceleration, h, mover_loads);
@@ -4537,6 +5582,10 @@ fn run_simulation(
         }
         if let Some(water) = &mut water {
             water.step(ctx, &mut assemblies, gravity, h);
+        }
+        for drive in &rockets {drive.apply(&mut assemblies,h);}
+        for drive in &board_drives {
+            assemblies[drive.body].horizontal_drive = true;
         }
         if let Some(scene) = sensor_scene.as_mut().filter(|_| substep != 0) {
             let lookup = controller_lookup.as_ref().unwrap();
@@ -4576,7 +5625,7 @@ fn run_simulation(
             }
             if !matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Rope { .. }) {
                 loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
-                    |b| apply_constraint_actuators(mc, b, h));
+                    |b| apply_constraint_actuators(mc, b, h, gravity));
             }
         }
         if drive_count != 0 {
@@ -4598,7 +5647,7 @@ fn run_simulation(
                     |b| match &mc.kind {
                         ConstraintKind::Animation(drive) => drive.apply(mc, b, h),
                         ConstraintKind::Rope { winch: Some(motor), .. } => motor.apply(mc, b, h),
-                        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h, None),
+                        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h, gravity, None),
                         ConstraintKind::Prismatic { spin: Some(spin), limits_enabled,
                             lower_limit, upper_limit, .. } => {
                             let rail = if *limits_enabled && lower_limit == upper_limit {
@@ -4606,7 +5655,7 @@ fn run_simulation(
                             } else {
                                 slider::Stop::Free
                             };
-                            spin.fixed_drive(mc, b, h, Some(rail));
+                            spin.fixed_drive(mc, b, h, gravity, Some(rail));
                         }
                         _ => unreachable!(),
                     });
@@ -4614,8 +5663,37 @@ fn run_simulation(
         }
         for &index in &pendulums {
             let mc = &mech_constraints[index];
-            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+            let orbit = loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| rod::drift(mc, b, h, gravity));
+            if let Some(hit) = orbit.or_else(|| rod::impact(mc, &assemblies, h)) {
+                limit_impacts.push((index, hit));
+            }
+        }
+        for &index in &angular_limits {
+            let mc = &mech_constraints[index];
+            if let Some(hit) = cylinder::AngularImpact::predict(mc, &assemblies, h) {
+                angular_impacts.push((index, hit));
+            }
+        }
+        for &index in &spring_stops {
+            let mc = &mech_constraints[index];
+            // A stop at t=0 cannot create a shorter substep. Remove
+            // closing speed before sweeping against unrelated bodies.
+            if let Some((length, upper)) = springs::loaded_stop(mc, &assemblies) {
+                loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                    |b| project_distance_constraint(&mc.ep0, &mc.ep1, b, length, 0., upper, !upper));
+            }
+            if let Some(hit) = springs::impact(mc, &assemblies, h) {
+                limit_impacts.push((index, hit));
+            }
+        }
+        for &index in &bouncing_rails {
+            let mc = &mech_constraints[index];
+            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                |b| slider::release_stop(mc, b, gravity * h));
+            if let Some(hit) = slider::impact(mc, &assemblies, h) {
+                limit_impacts.push((index, hit));
+            }
         }
         // Enforce the normal velocity at the initial lever arm before
         // drifting. The final projection uses the rotated plane instead.
@@ -4672,6 +5750,16 @@ fn run_simulation(
             flights.advance(ctx, &mut assemblies, colliders, &surface_rows, &no_collide,
                 h, &mut substep_contacts, blocks.summaries.as_deref_mut(), &mut nearby, &mut blocks.shapes, trace);
         }
+        for (index, hit) in angular_impacts.drain(..) {
+            let mc = &mech_constraints[index];
+            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                |b| hit.resolve(mc, b));
+        }
+        for (index, hit) in limit_impacts.drain(..) {
+            let mc = &mech_constraints[index];
+            loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                |b| hit.resolve(mc, b));
+        }
         if !plane_steps.is_empty() || !pendulums.is_empty() || pivots.has_planes() {
             for asm in &mut assemblies {
                 if asm.split_gravity && !asm.grounded {
@@ -4714,11 +5802,12 @@ fn run_simulation(
         for (walker, target, offset, previous, arc) in &mut moving_goals {
             let body = &assemblies[*target];
             let current = add3(body.pos, mul_mat_vec(&body.rot, *offset));
-            spin::goal_breakpoints(body, *offset, *previous, current, h, arc);
+            spin::goal_breakpoints(body, *offset, *previous, current, h, MOVE_TO_ARRIVAL_RADIUS, arc);
+            let split = spin::split_flight(body, h);
             let rider = &mut assemblies[*walker];
             if let Some(walk) = &mut rider.walk {
                 if walk.outcome.is_none() {
-                    walk.check_moving_goal(sub3(*previous, rider.step_start), sub3(current, rider.pos), arc);
+                    walk.check_moving_goal(sub3(*previous, rider.step_start), sub3(current, rider.pos), arc, split);
                     walk.moving_point = Some(current);
                 }
             }
@@ -4730,9 +5819,10 @@ fn run_simulation(
             let body = &mut assemblies[index];
             if let Some(walk) = body.walk.as_mut().filter(|w| w.outcome.is_none()) {
                 let reached = walk.destination.or(walk.moving_point).is_some_and(|point| {
-                    let mut delta = sub3(point, body.pos);
-                    if walk.motion.state != 4 { delta[1] = 0.; }
-                    len3(delta) <= MOVE_TO_ARRIVAL_RADIUS
+                    let [x,y,z] = sub3(point, body.pos);
+                    if walk.motion.state == 4 { return len3([x,y,z]) <= MOVE_TO_ARRIVAL_RADIUS; }
+                    x.hypot(z) <= MOVE_TO_ARRIVAL_RADIUS
+                        && !walk_goal_pending(y, walk.goal_feet, walk.climbing_goal, body.grounded)
                 });
                 walk.finish_goal(reached);
             }
@@ -4743,15 +5833,23 @@ fn run_simulation(
             }
         }
         if has_positions {
-            position::observe(&assemblies);
+            position::observe(&assemblies,&passive_positions,h,&mut arrival_paths);
         }
-        let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
-        swept_trigger_contacts(
-            ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, touch_groups,
-            visits.check_resting, track_visits.then_some(&mut visits.runs),
-        );
-        if track_visits {
-            visits.finish(substep, &mut substep_contacts);
+        for drive in &mut rockets {
+            drive.observe(&assemblies, h, &mut arrival_paths);
+        }
+        for drive in &mut board_drives {
+            drive.step(ctx, &mut assemblies, colliders, h);
+        }
+        if trace {
+            let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
+            swept_trigger_contacts(
+                ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, &no_collide,
+                visits.check_resting, track_visits.then_some(&mut visits.runs),
+            );
+            if track_visits {
+                visits.finish(substep, &mut substep_contacts);
+            }
         }
     }
 
@@ -4760,8 +5858,41 @@ fn run_simulation(
             water.settle(&mut assemblies);
         }
     }
+    let mut suspended = HashMap::new();
+    if !explicit_call {
+        if gravity > 0. {
+            chains.resting(&mech_constraints, &assemblies, &mut suspended);
+        }
+        for mc in &mech_constraints {
+            let Some(i) = mc.supported_body(&assemblies, gravity) else { continue };
+            // A sleeping endpoint outside this pass looks static. When a
+            // slack rope catches, keep the load awake for a coupled solve
+            // before accepting that endpoint as a permanent support.
+            if matches!(mc.kind, ConstraintKind::Rope { .. }) {
+                if assemblies[i].incoming_vertical_motion { continue; }
+                let fixed = if mc.ep0.body().is_some() { &mc.att1_id } else { &mc.att0_id };
+                if resolve_attachment_part(ctx, fixed).is_some_and(|part| rigid.free(ctx, &part)) {
+                    continue;
+                }
+            }
+            let body = &mut assemblies[i];
+            if !body.movers.is_empty() || body.controller_driven { continue; }
+            let spring = matches!(mc.kind, ConstraintKind::Spring { .. });
+            // Publish a stopped load, not its last sub-threshold drift.
+            if !full_gravity && !body.shifted_by_contact {
+                if spring && gravity == 0. {
+                    body.lin_vel = [0.; 3];
+                } else if spring || (gravity > 0. && body.lin_vel[1].abs() <= 1e-12
+                    && matches!(mc.kind, ConstraintKind::Rope { .. } | ConstraintKind::Rod { .. }))
+                {
+                    body.lin_vel[1] = 0.;
+                }
+            }
+            suspended.insert(i, mc.id.as_str());
+        }
+    }
     let destroy_height = read_fallen_parts_destroy_height(ctx, world_root_id);
-    let mut fallen_to_destroy = Vec::<String>::new();
+    let mut fallen_parts = Vec::<String>::new();
 
     // Commit updated poses and velocities to the world (and sync live Actor VMs if any).
     let has_actors = actors::has_live_vms(lua);
@@ -4778,12 +5909,6 @@ fn run_simulation(
             } else {
                 compose_frame(asm.pos, asm.rot, *member.rel_pos, *member.rel_rot)
             };
-            if destroy_height.is_some_and(|dh| m_pos[1] <= dh)
-                && ctx.borrow().nodes.server_owned(member.id) != Some(true)
-            {
-                fallen_to_destroy.push(member.id.to_owned());
-                continue;
-            }
             let motion = physics_pose::Motion {
                 position: m_pos,
                 rotation: m_rot,
@@ -4797,6 +5922,14 @@ fn run_simulation(
             }
             if has_actors {
                 actor_sync_rows.push((member.id, motion));
+            }
+            // Detachment preserves script handles. Publish the crossing pose
+            // and velocity, but never register a new contact at that pose.
+            if destroy_height.is_some_and(|dh| m_pos[1] <= dh)
+                && ctx.borrow().nodes.server_owned(member.id) != Some(true)
+            {
+                fallen_parts.push(member.id.to_owned());
+                continue;
             }
             if member.can_touch {
                 touch_candidates.push(TouchCandidate {
@@ -4823,18 +5956,17 @@ fn run_simulation(
         }
     }
 
-    if !fallen_to_destroy.is_empty() {
-        for id in &fallen_to_destroy {
-            if ctx.borrow().nodes.is_live(id) {
-                world::destroy_instance(lua, ctx, id)?;
-            }
-        }
+    let mut fallen = ActiveRoots::default();
+    if !fallen_parts.is_empty() {
+        detach_fallen(lua, ctx, world_root_id, &fallen_parts)?;
         // A whole stack can fall together. Scan contact sets once per batch.
-        let fallen: ActiveRoots = fallen_to_destroy.into_iter().collect();
+        fallen.extend(fallen_parts);
         let mut st = state_rc.borrow_mut();
         for id in &fallen {
             st.active_roots.remove(id);
-            st.sleeping.remove(id);
+            if st.sleeping.remove(id).is_some() {
+                st.sleep_revision = st.sleep_revision.wrapping_add(1);
+            }
             st.sleeping_groups.forget(id);
         }
         if let Some(contacts) = st.active_touches.get_mut(world_root_id) {
@@ -4842,6 +5974,7 @@ fn run_simulation(
         }
         substep_contacts
             .retain(|(a, b)| !fallen.contains(a) && !fallen.contains(b));
+        visits.repeated.retain(|(a, b)| !fallen.contains(a) && !fallen.contains(b));
     }
 
     world::refresh_derived_properties(lua)?;
@@ -4858,17 +5991,15 @@ fn run_simulation(
 
     let mut constraint_awake_asm = HashSet::<usize>::new();
     for mc in &mech_constraints {
+        if matches!(mc.kind, ConstraintKind::Spring { .. })
+            && mc.ep0.body().or(mc.ep1.body()).and_then(|i| suspended.get(&i)).copied() == Some(mc.id.as_str())
+        {
+            continue;
+        }
         if ctx.borrow().nodes.is_live(&mc.id)
             && mechanical_constraint_wants_wake(ctx, &mc.id, &mc.class, &mc.att0_id, &mc.att1_id)
         {
-            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
-                constraint_awake_asm.insert(asm_idx);
-            }
-            if !matches!(mc.kind, ConstraintKind::Line(line) if !line.reaction) {
-                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
-                    constraint_awake_asm.insert(asm_idx);
-                }
-            }
+            constraint_awake_asm.extend(mc.recipients());
         }
     }
 
@@ -4876,7 +6007,7 @@ fn run_simulation(
     let workspace_step = ctx.borrow().nodes.class_name(world_root_id) == Some("Workspace");
     let mut last_floor = None;
     for (asm_idx, asm) in assemblies.iter().enumerate() {
-        if !ctx.borrow().nodes.is_live(&asm.root_id) {
+        if fallen.contains(asm.root_id.as_ref()) || !ctx.borrow().nodes.is_live(&asm.root_id) {
             let mut st = state_rc.borrow_mut();
             for m in asm.parts() {
                 st.active_roots.remove(m.id);
@@ -4893,14 +6024,24 @@ fn run_simulation(
             + asm.ang_vel[1] * asm.ang_vel[1]
             + asm.ang_vel[2] * asm.ang_vel[2];
         let afloat = water.as_ref().and_then(|w| w.support(asm_idx));
-        let awake = !asm.movers.is_empty()
+        let hanging = suspended.get(&asm_idx).copied();
+        // Preserve even sub-threshold drift in free space. Without contact
+        // friction it can persist indefinitely and must not be rounded away.
+        let weightless = workspace_step && gravity == 0. && !asm.grounded
+            && asm.lin_vel == [0.; 3] && asm.ang_vel == [0.; 3]
+            && asm.humanoid_id.is_none() && asm.movers.is_empty()
+            // Still air and water only damp motion at zero gravity. A joint
+            // elsewhere in the scene cannot apply an impulse to this body.
+            && asm.joint_count == 0
+            && (asm.air_disabled || !atmosphere.as_ref().is_some_and(air::Air::drives_resting));
+        let awake = asm.movers.iter().any(|m| !asm.grounded || !m.resting_brake())
             || asm.controller_driven
             // Opposing contacts in a tight gap can cancel. Only the net
             // displacement can bring a new sleeper into the next sweep.
             || (!explicit_call && asm.shifted_by_contact
                 && len3(sub3(asm.pos, asm.step_start)) > 1e-7)
             || constraint_awake_asm.contains(&asm_idx)
-            || (!asm.grounded && afloat.is_none())
+            || (!asm.grounded && !weightless && afloat.is_none() && hanging.is_none())
             || speed_sq > 1.0e-4
             || ang_sq > 1.0e-4;
 
@@ -4934,12 +6075,25 @@ fn run_simulation(
         if workspace_step {
             let mut st = state_rc.borrow_mut();
             st.sleeping_groups.forget(&asm.root_id);
-            let sleeping = (asm.grounded || afloat.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
+            let sleeping = (asm.grounded || weightless || afloat.is_some() || hanging.is_some()) && !st.active_roots.contains(asm.root_id.as_ref())
                 && asm.humanoid_id.as_ref().is_none_or(|id| !st.active_humanoids.contains_key(id));
             let floor_id = asm.resting_on.map(|(idx, member)| assemblies[idx].support_id(member).as_ref())
                 .or_else(|| asm.floor_index.map(|index| colliders.get(index).id.as_ref()))
-                .or(afloat);
+                .or(afloat).or(hanging).or(weightless.then_some(world_root_id));
             if let Some(support) = floor_id.filter(|_| sleeping) {
+                for mover in &asm.movers {
+                    if !mover.resting_brake() { continue; }
+                    if let Some((binding, sample)) = mover.frame().and_then(|f| readings.get(f.slot)) {
+                        if sample.applied {
+                            st.sleeping_brakes.push(binding.id.clone());
+                        }
+                    }
+                }
+                if hanging == Some(support) && !st.suspended.contains_key(support) {
+                    if let Some(id) = ctx.borrow().nodes.shared_id(support) {
+                        st.suspended.insert(id, asm.root_id.clone());
+                    }
+                }
                 let mut other_supports = asm.other_supports.clone();
                 if let Some((idx, _)) = asm.resting_on {
                     let root = &assemblies[idx].root_id;
@@ -4965,6 +6119,7 @@ fn run_simulation(
                     old.bounds = bounds;
                     old.other_supports = other_supports;
                 } else {
+                    st.sleep_revision = st.sleep_revision.wrapping_add(1);
                     st.sleeping.insert(asm.root_id.to_string(), SleepingBody {
                         support: support.into(),
                         other_supports,
@@ -4973,7 +6128,9 @@ fn run_simulation(
                     });
                 }
             } else {
-                st.sleeping.remove(asm.root_id.as_ref());
+                if st.sleeping.remove(asm.root_id.as_ref()).is_some() {
+                    st.sleep_revision = st.sleep_revision.wrapping_add(1);
+                }
             }
         }
     }
@@ -4999,7 +6156,8 @@ fn run_simulation(
     // same final moving-part bounds. Build the index once for both.
     blocks.rebuild(&touch_candidates, |c| c.bounds);
     for rider in &assemblies {
-        if rider.walk.is_some() && rider.can_touch && ctx.borrow().nodes.is_live(&rider.root_id) {
+        if rider.walk.is_some() && rider.can_touch && !fallen.contains(rider.root_id.as_ref())
+            && ctx.borrow().nodes.is_live(&rider.root_id) {
             physics_walk::controller_contacts(ctx, colliders, rider, &assemblies, &touch_candidates,
                 &blocks, &no_collide, &mut controller_pairs, &mut controller_contacts);
         }
@@ -5008,6 +6166,7 @@ fn run_simulation(
         let mut st = state_rc.borrow_mut();
         let w = ctx.borrow();
         st.sleep_cursor = Some(w.nodes.sync_cursor());
+        st.sleep_headers = Some(w.nodes.header_mark());
         st.sleep_rules = no_collide.rules();
         st.sleep_destroy_height = destroy_height;
         st.sleep_exclusions = std::mem::take(&mut no_collide.pairs);
@@ -5030,8 +6189,20 @@ fn run_simulation(
                 // Legacy JointInstances have no constraint debug-load API.
                 state_rc.borrow_mut().loads.extend(readings.into_iter().enumerate()
                     .filter(|(i, (_, s))| s.applied && (*i < first_joint || !legacy_axis(&mech_constraints[*i-first_joint].class)))
-                    .map(|(_, reading)| reading)
-                    .map(|(binding, sample)| (binding.id, loads::Reading {
+                    .filter(|(_, (binding, _))| fallen.is_empty() || (
+                        !fallen.contains(scan.parts[binding.first].as_ref())
+                        && binding.second.is_none_or(|i| !fallen.contains(scan.parts[i].as_ref()))
+                        && in_world_root(&ctx.borrow(), &binding.id, &root)
+                    ))
+                    .map(|(i, (binding, sample))| (binding.id, loads::Reading {
+                        mass: i.checked_sub(first_joint).and_then(|index| {
+                            let joint = &mech_constraints[index];
+                            match (joint.ep0.body(), joint.ep1.body()) {
+                                (Some(_), Some(b)) if suspended.get(&b).copied() == Some(joint.id.as_str()) => Some(b),
+                                (a, b) => a.or(b),
+                            }
+                        }).map_or(0., |index| assemblies[index].mass),
+                        gravity,
                         root: root.clone(),
                         first: scan.parts[binding.first].clone(),
                         second: binding.second.map(|i| scan.parts[i].clone()),
@@ -5040,9 +6211,13 @@ fn run_simulation(
                     })));
             }
             if has_positions || !state_rc.borrow().positions.is_empty() {
-                position::publish(lua, ctx, state_rc, &assemblies, &root)?;
+                position::publish(lua, ctx, state_rc, &assemblies, &passive_positions, &root, &fallen)?;
             }
         }
+    }
+    for drive in &rockets {drive.publish(lua,ctx,&assemblies)?;}
+    for drive in board_drives {
+        drive.publish(lua, ctx)?;
     }
     if let Some(frame) = blocks.summaries.take() {
         frame.flush(lua)?;
@@ -5104,7 +6279,7 @@ fn swept_trigger_contacts(
     blocks: &mut ContactBlocks,
     h: f64,
     triggers: bool,
-    touch_groups: Option<&geometry::PhysicsGroups>,
+    filter: &CollisionFilter,
     check_resting: bool,
     mut runs: Option<&mut HashMap<TouchPair,(usize,bool,bool)>>,
 ) {
@@ -5129,13 +6304,17 @@ fn swept_trigger_contacts(
         }
         let delta = sub3(body.pos, body.step_start);
         for member in body.parts().filter(|m| m.can_touch) {
-            if member.can_collide && touch_groups.is_none()
+            // Solid pairs skipped by the impulse solver can still touch.
+            // Only trace members with a relevant exclusion; the final
+            // contact pass still suppresses group-filtered events.
+            let excluded = filter.get(member.id).filter(|e| e.pairs.is_some() || !filter.filter_touches);
+            if member.can_collide && excluded.is_none()
                 && (!moved || (!colliders.has_triggers() && passive.is_empty())) {
                 continue;
             }
             let start = swept_member_bounds(body, member);
             let area=spin::sensor_bounds(body,member).unwrap_or_else(||start.swept(delta));
-            if (!member.can_collide || touch_groups.is_some()) && relative_motion {
+            if (!member.can_collide || excluded.is_some()) && relative_motion {
                 // Compare moving triggers in the other body's reference
                 // frame. Crossing the same spot at different times is a miss.
                 let first = if has_solids && !member.can_collide { 0 } else { index + 1 };
@@ -5144,9 +6323,9 @@ fn swept_trigger_contacts(
                         continue;
                     }
                     // Mixed pairs are initiated by the sensor. For two solids
-                    // the solver handles touches unless the matrix blocked it.
+                    // the solver handles touches unless a rule blocked it.
                     let targets = other.parts().filter(|m| m.can_touch && if member.can_collide {
-                        m.can_collide && touch_groups.is_some_and(|g| g.excludes(member.id,m.id))
+                        m.can_collide && excluded.is_some_and(|e| e.contains(m.id))
                     } else { m.can_collide || j > index });
                     let relative = sub3(delta, sub3(other.pos, other.step_start));
                     if rotating || spin::traced(other) {
@@ -5188,7 +6367,7 @@ fn swept_trigger_contacts(
             let mut test = |col: &StaticCollider, meshes: &RefCell<precise::MeshCache>,
                             contacts: &mut BTreeSet<TouchPair>| {
                 if member.can_collide && col.can_collide
-                    && !touch_groups.is_some_and(|g|g.excludes(member.id,&col.id)) {
+                    && !excluded.is_some_and(|e| e.contains(&col.id)) {
                     return;
                 }
                 if rotating && col.shape & precise::MESH != 0 {
@@ -5246,7 +6425,7 @@ fn swept_trigger_contacts(
                     insert_ordered_pair(contacts, &member.id, &col.id);
                 }
             };
-            if member.can_collide && touch_groups.is_none() {
+            if member.can_collide && excluded.is_none() {
                 scene.visit_triggers(area, |col| test(col,&scene.meshes,contacts));
                 if colliders.terrain_triggers {
                     for col in colliders.terrain.iter().filter(|c| !c.can_collide) {
@@ -5314,7 +6493,7 @@ impl<'a> SweepContacts<'a> {
 
 fn accumulate_forces(_ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravity: f64, h: f64, readings: &mut loads::Readings) {
     // The walking controller integrates gravity and horizontal speed itself.
-    if asm.walk.is_some() {
+    if asm.walk.is_some() && asm.movers.is_empty() {
         return;
     }
     let mut has_horiz_mover = false;
@@ -5331,6 +6510,7 @@ fn accumulate_forces(_ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravit
     // 2. Apply Legacy BodyMovers & Modern Constraints.
     for mover in &asm.movers {
         match mover {
+            MoverSpec::Rocket(_) => has_horiz_mover=true,
             MoverSpec::BodyVelocity { max_force, .. } => {
                 has_horiz_mover |= max_force[0] > 0. || max_force[2] > 0.;
             }
@@ -5343,6 +6523,9 @@ fn accumulate_forces(_ctx: &world::WorldRef, asm: &mut SimulatedAssembly, gravit
                 location,
             } => {
                 let force = mul_mat_vec(&frame.basis(&asm.rot), *force);
+                if let Some(walk) = &mut asm.walk {
+                    walk.vertical_accel += force[1] / asm.mass;
+                }
                 let impulse = scale3(force, h);
                 let mut torque = [0.; 3];
                 has_horiz_mover |= impulse[0] != 0. || impulse[2] != 0.;
@@ -5403,11 +6586,15 @@ fn integrate_rotation(asm: &mut SimulatedAssembly, h: f64) {
 }
 
 fn integrate_fixed_axis(asm: &mut SimulatedAssembly, h: f64, speed: f64) {
-    let axis = scale3(asm.ang_vel, 1. / speed);
-    let step_rot = axis_angle_matrix(axis, speed * h);
     let before = asm.rot;
-    asm.rot = orthonormalize(mul_mat(&step_rot, &asm.rot));
+    asm.rot = spin_rotation(before, asm.ang_vel, h, speed);
     asm.keep_center(before);
+}
+
+pub(crate) fn spin_rotation(rot: [f64; 9], omega: [f64; 3], h: f64, speed: f64) -> [f64; 9] {
+    if speed <= 1e-8 || h == 0. { return rot; }
+    let step_rot = axis_angle_matrix(scale3(omega, 1. / speed), speed * h);
+    orthonormalize(mul_mat(&step_rot, &rot))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5773,10 +6960,10 @@ fn solve_dynamic_collisions(
                     if deck.humanoid_id.is_some()
                         || !spin::walker_bounds(deck, blocks.shapes.bounds(d, deck)).overlaps(&path, 0.)
                         || resolved_walkers.contains(&(d, r))
-                        || blocks.shapes.landing(rider, deck, d, no_collide).is_some() {
+                        || blocks.shapes.landing(rider, deck, d, no_collide, blocks.substep).is_some() {
                         continue;
                     }
-                    let Some(hit) = blocks.shapes.body_hit_since(rider, deck, d, no_collide, row.since) else { continue };
+                    let Some(hit) = blocks.shapes.body_hit_since(rider, deck, d, no_collide, row.since, blocks.substep) else { continue };
                     if hit.time < elapsed || hit.time >= 1. { continue; }
                     if row.next.is_some_and(|(_, old)| (old.time - hit.time).abs() <= 1e-8) {
                         row.simultaneous.push((deck_rank, hit));
@@ -5804,7 +6991,7 @@ fn solve_dynamic_collisions(
                 false
             } else {
                 row.simultaneous.push((deck_rank, hit));
-                compound::BodyHit::coupled_side_impulses(&row.simultaneous, order, assemblies, r, ctx, &mut impulses)
+                compound::BodyHit::coupled_side_impulses(&row.simultaneous, order, assemblies, r, ctx, &mut impulses, blocks.substep)
             };
             let mut obstruction = compound::PushBlock::default();
             if coupled {
@@ -5885,22 +7072,22 @@ fn solve_dynamic_collisions(
             if let Some((r, d)) = walker {
                 if resolved_walkers.binary_search(&(d,r)).is_ok() { continue; }
                 let rider = &assemblies[r];
-                if let Some(hit) = blocks.shapes.landing(rider, &assemblies[d], d, no_collide) {
+                if let Some(hit) = blocks.shapes.landing(rider, &assemblies[d], d, no_collide, blocks.substep) {
                     if hit.time > 1e-7 && order.len() > 2 {
                         let path = rider.contact_bounds().swept(sub3(rider.step_start, rider.pos));
                         let earlier = blocks.nearby_from(order, path, 0).any(|(_, &k)| {
                             k != d && assemblies[k].humanoid_id.is_none()
-                                && blocks.shapes.landing(rider, &assemblies[k], k, no_collide)
+                                && blocks.shapes.landing(rider, &assemblies[k], k, no_collide, blocks.substep)
                                     .is_some_and(|other| other.time + 1e-7 < hit.time)
                         });
                         if earlier { continue; }
                     }
                     landing = Some(if r == i {
-                        (rider.contact_bounds(), hit.bounds, 0, hit.member, hit.depth, -1., hit.time)
+                        (rider.contact_bounds(), hit.bounds, 0, hit.member, hit, -1.)
                     } else {
-                        (hit.bounds, rider.contact_bounds(), hit.member, 0, hit.depth, 1., hit.time)
+                        (hit.bounds, rider.contact_bounds(), hit.member, 0, hit, 1.)
                     });
-                } else if let Some(hit) = blocks.shapes.moving_body_hit(rider, &assemblies[d], d, no_collide) {
+                } else if let Some(hit) = blocks.shapes.moving_body_hit(rider, &assemblies[d], d, no_collide, blocks.substep) {
                     // The root of a welded ceiling can sit above a later
                     // obstruction. Compare member impacts before dispatch.
                     if hit.time > 1e-7 && order.len() > 2 && rider.pos != rider.step_start {
@@ -5908,7 +7095,7 @@ fn solve_dynamic_collisions(
                             .swept(sub3(rider.step_start, rider.pos));
                         if blocks.nearby_from(order, path, 0).any(|(_, &k)| {
                             k != d && assemblies[k].humanoid_id.is_none()
-                                && blocks.shapes.moving_body_hit(rider, &assemblies[k], k, no_collide)
+                                && blocks.shapes.moving_body_hit(rider, &assemblies[k], k, no_collide, blocks.substep)
                                     .is_some_and(|other| other.time + 1e-7 < hit.time)
                         }) { continue; }
                     }
@@ -6005,18 +7192,38 @@ fn solve_dynamic_collisions(
                 axis = 2;
             }
             if landing.is_some() { axis = 1; }
-            let pen = landing.map_or(overlaps[axis], |hit| hit.4);
+            let pen = landing.map_or(overlaps[axis], |hit| hit.4.depth);
             let ca = 0.5 * (min_a[axis] + max_a[axis]);
             let cb = 0.5 * (min_b[axis] + max_b[axis]);
             let sign = landing.map_or(if cb >= ca { 1.0 } else { -1.0 }, |hit| hit.5);
-            if let Some((ba,bb,ma,mb,_,_,time)) = landing {
+            if let Some((ba,bb,ma,mb,hit,_)) = landing {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {
+                    let time = hit.time;
                     // Express B at impact relative to A's final frame;
                     // swept_pair translates both back to the hit instant.
-                    let shift = scale3(sub3(sub3(b.step_start,b.pos), sub3(a.step_start,a.pos)), 1.-time);
+                    let mut shift = scale3(sub3(sub3(b.step_start,b.pos), sub3(a.step_start,a.pos)), 1.-time);
+                    shift[1] -= b.walk.as_ref().map_or(0., |w| w.arc_bend) * time * (1.-time);
                     let other = Aabb3 { min: add3(bb.min,shift), max: add3(bb.max,shift) };
-                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,
-                        summaries::Face::between(ba, other, axis, -sign), None);
+                    let mut face = if hit.normal[1] < 1. - 1e-10 {
+                        // A tilted/curved surface touches the foot probe at a
+                        // point, not across the entire overlapping AABB face.
+                        summaries::Face {
+                            point: if sign < 0. { add3(hit.point, shift) } else { hit.point },
+                            normal: scale3(hit.normal, -sign),
+                            area: 0.,
+                            length: 0.,
+                        }
+                    } else {
+                        summaries::Face::between(ba, other, axis, -sign)
+                    };
+                    if hit.shared_fall {
+                        // Use the foot's chord for either body order. The
+                        // common curvature is added once in swept_pair.
+                        face.point[1] = if sign < 0. { ba.min[1] } else {
+                            bb.min[1] + (b.step_start[1] - b.pos[1] - (a.step_start[1] - a.pos[1])) * (1.-time)
+                        };
+                    }
+                    frame.swept_pair(a,b,a.contact_id(ma).0,b.contact_id(mb).0,time,face,None,hit.shared_fall);
                 }
             } else if !linked {
                 if let Some(frame) = blocks.summaries.as_deref_mut() {
@@ -6125,7 +7332,7 @@ fn build_mechanical_constraint_spec(
     joint: JointInputs<'_>,
     member_lookup: &MemberLookup<'_>,
     bodies: &[SimulatedAssembly],
-    clock: &dyn Fn() -> f64,
+    clock: &mut dyn FnMut(f64, f64, f64) -> f64,
 ) -> Option<MechanicalConstraintSpec> {
     let JointInputs { id, cls, att0: att0_id, att1: att1_id, part0, part1 } = joint;
     let legacy = legacy_axis(cls);
@@ -6142,7 +7349,14 @@ fn build_mechanical_constraint_spec(
 
     let kind = match cls {
         "AnimationConstraint" => ConstraintKind::Animation(Box::new(animation::Drive::read(ctx, id)?)),
-        "TorsionSpringConstraint" => ConstraintKind::Torsion(torsion::Spring::read(ctx, id)),
+        "TorsionSpringConstraint" => {
+            let spring = torsion::Spring::read(ctx, id);
+            if spring.limit.is_none() && (spring.cap == 0. ||
+                (spring.stiffness == 0. && spring.damping == 0.)) {
+                return None;
+            }
+            ConstraintKind::Torsion(spring)
+        }
         "PlaneConstraint" => ConstraintKind::Plane,
         "BallSocketConstraint" | "UniversalConstraint" =>
             ConstraintKind::Socket(physics_socket::Socket::read(ctx, id, cls)),
@@ -6174,6 +7388,11 @@ fn build_mechanical_constraint_spec(
                 .unwrap_or(f64::INFINITY)
                 .max(0.0);
             let limits_enabled = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
+            // A solver row takes over the walking controller even if its
+            // impulse is zero. Keep passive stops, but omit inert springs.
+            if !limits_enabled && (max_force == 0. || (stiffness == 0. && damping == 0.)) {
+                return None;
+            }
             let min_length = read_number(ctx, id, "MinLength").unwrap_or(0.0).max(0.0);
             let max_length = read_number(ctx, id, "MaxLength")
                 .unwrap_or(5.0)
@@ -6206,44 +7425,8 @@ fn build_mechanical_constraint_spec(
         "HingeConstraint" => ConstraintKind::Hinge(Box::new(cylinder::Spin::hinge(ctx, id))),
         "Rotate" | "RotateV" | "RotateP" =>
             ConstraintKind::Hinge(Box::new(cylinder::Spin::surface(ctx, id, cls, part0, Some(clock)))),
-        "PrismaticConstraint" | "CylindricalConstraint" => {
-            let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
-            let velocity = read_number(ctx, id, "Velocity").unwrap_or(0.0);
-            let speed = read_number_allow_inf(ctx, id, "Speed")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let motor_max_force = read_number_allow_inf(ctx, id, "MotorMaxForce")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let motor_max_accel = read_number_allow_inf(ctx, id, "MotorMaxAcceleration")
-                .unwrap_or(f64::INFINITY)
-                .max(0.0);
-            let servo_max_force = read_number_allow_inf(ctx, id, "ServoMaxForce")
-                .unwrap_or(0.0)
-                .max(0.0);
-            let target_position = read_number(ctx, id, "TargetPosition").unwrap_or(0.0);
-            let limits_enabled = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
-            let lower_limit = read_number(ctx, id, "LowerLimit").unwrap_or(0.0);
-            let upper_limit = read_number(ctx, id, "UpperLimit").unwrap_or(5.0);
-            let restitution = read_number(ctx, id, "Restitution")
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            ConstraintKind::Prismatic {
-                spin: (cls == "CylindricalConstraint").then(|| Box::new(cylinder::Spin::read(ctx, id))),
-                responsiveness: read_number(ctx, id, "LinearResponsiveness").unwrap_or(18.).max(0.),
-                actuator_type,
-                velocity,
-                speed,
-                motor_max_force,
-                motor_max_accel,
-                servo_max_force,
-                target_position,
-                limits_enabled,
-                lower_limit,
-                upper_limit,
-                restitution,
-            }
-        }
+        "PrismaticConstraint" | "CylindricalConstraint" =>
+            Rail::local(ctx, id, cls == "CylindricalConstraint").0,
         _ => return None,
     };
 
@@ -6377,10 +7560,25 @@ fn eval_endpoint(
     }
 }
 
+// At coincidence the forward direction of separation is the relative
+// point velocity. Only stationary, coincident points need a default axis.
+fn separation_axis(delta: [f64; 3], distance: f64, relative: [f64; 3]) -> [f64; 3] {
+    if distance > 0. {
+        return scale3(delta, distance.recip());
+    }
+    let speed = len3(relative);
+    if speed > 0. {
+        scale3(relative, speed.recip())
+    } else {
+        [0., 1., 0.]
+    }
+}
+
 fn apply_constraint_actuators(
     mc: &MechanicalConstraintSpec,
     assemblies: &mut [SimulatedAssembly],
     h: f64,
+    gravity: f64,
 ) {
     if let ConstraintKind::Torsion(spring) = mc.kind {
         spring.apply(mc, assemblies, h);
@@ -6410,12 +7608,9 @@ fn apply_constraint_actuators(
             }
             let delta = sub3(p1, p0);
             let dist = len3(delta);
-            let dir = if dist > 1.0e-6 {
-                scale3(delta, 1.0 / dist)
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            let rel_v = dot3(sub3(v1, v0), dir);
+            let relative = sub3(v1, v0);
+            let dir = separation_axis(delta, dist, relative);
+            let rel_v = dot3(relative, dir);
             // Solve force against the next extension and point velocity.
             // Both lever arms affect effective mass, even on a light spring.
             let inverse = mc.ep0.response(assemblies, p0, dir) + mc.ep1.response(assemblies, p1, dir);
@@ -6459,6 +7654,7 @@ fn apply_constraint_actuators(
                 }
                 return;
             };
+            let kick = slider::relative_gravity(mc, assemblies, axis[1], gravity * h);
             if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
                 if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
                     let pivot = spin.as_ref().map(|spin| {
@@ -6467,12 +7663,11 @@ fn apply_constraint_actuators(
                         let pivot = slider::Pivot { point: p1, axis, stop: spin.angular_stop(&r0, &r1) };
                         (pivot, spin.request(rate, h, &r0, &r1))
                     });
-                    slider::drive_pair(a, b, axis, p1, pivot, drive);
+                    slider::drive_pair(a, b, axis, p1, pivot, drive, kick);
                 }
                 return;
             }
-            let limit_dv = drive.max_impulse * inv_sum;
-            let applied_dv = drive.change(vs).clamp(-limit_dv, limit_dv);
+            let applied_dv = drive.applied_change(vs, inv_sum, kick);
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = sub3(
                     assemblies[asm_idx].lin_vel,
@@ -6509,17 +7704,14 @@ fn project_distance_constraint(
     let dist = len3(delta);
     // At the stop, relative speed can violate the limit even when the
     // position needs no correction. A zero lower bound cannot be crossed.
-    if only_when_greater && dist + 1e-12 < target_len {
+    if only_when_greater && dist + 1e-12_f64.min(target_len * 1e-6) < target_len {
         return false;
     }
     if only_when_less && (target_len == 0. || dist > target_len) {
         return false;
     }
-    let dir = if dist > 1.0e-6 {
-        scale3(delta, 1.0 / dist)
-    } else {
-        [0.0, 1.0, 0.0]
-    };
+    let relative = sub3(v1, v0);
+    let dir = separation_axis(delta, dist, relative);
     let err = dist - target_len;
     if let ConstraintEndpoint::Assembly { asm_idx, .. } = *ep0 {
         let corr = scale3(dir, err * (inv_m0 / inv_sum));
@@ -6536,7 +7728,7 @@ fn project_distance_constraint(
         }
     }
 
-    let vn = dot3(sub3(v1, v0), dir);
+    let vn = dot3(relative, dir);
     let violates_vel = if only_when_greater {
         vn > 0.0
     } else if only_when_less {
@@ -6584,7 +7776,7 @@ fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     // projected Attachment1, and exchange impulses at that same point.
     let speed = dot3(sub3(sub3(v1, v0), cross3(w0, offset)), normal);
     if speed == 0. {
-        return distance.abs() > 1e-8;
+        return distance.abs() > PLANE_REST_DISTANCE;
     }
     let point = sub3(p1, scale3(normal, distance * im1 / sum));
     let response = mc.ep0.response(bodies, point, normal) + mc.ep1.response(bodies, point, normal);
@@ -6593,7 +7785,7 @@ fn project_plane(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
         mc.ep0.push(bodies, point, impulse);
         mc.ep1.push(bodies, point, scale3(impulse, -1.));
     }
-    distance.abs() > 1e-8 || speed.abs() > 1e-8
+    distance.abs() > PLANE_REST_DISTANCE || speed.abs() > 1e-8
 }
 
 fn project_mechanical_constraint(
@@ -6843,18 +8035,49 @@ fn constraint_reading(
     Ok(Some(Value::Number(value)))
 }
 
+// Falling out of a simulation unparents objects rather than locking their
+// Parent property. Capture shared ancestry once before changing the tree.
+fn detach_fallen(lua: &Lua, ctx: &world::WorldRef, root: &str, parts: &[String]) -> mlua::Result<()> {
+    let mut models = Vec::new();
+    {
+        let w = ctx.borrow();
+        let mut seen = ActiveRoots::default();
+        for part in parts {
+            let mut parent = w.nodes.live_parent(part);
+            while let Some(id) = parent {
+                if id == root || !seen.insert(id.clone()) { break; }
+                parent = w.nodes.live_parent(&id);
+                if w.nodes.server_owned(&id) == Some(false)
+                    && w.nodes.class_name(&id).is_some_and(|class| world::class_is_a_pub(class, "Model"))
+                {
+                    models.push(id);
+                }
+            }
+        }
+    }
+    for id in parts {
+        if ctx.borrow().nodes.is_live(id) {
+            world::set_property(lua, ctx, id, "Parent", Json::Null)?;
+        }
+    }
+    for id in models {
+        if ctx.borrow().nodes.is_live(&id) && !ctx.borrow().has_part_descendant(&id) {
+            world::set_property(lua, ctx, &id, "Parent", Json::Null)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_fallen_parts_destroy_height(ctx: &world::WorldRef, world_root_id: &str) -> Option<f64> {
-    if read_bool(ctx, world_root_id, "FallHeightEnabled") == Some(false) {
+    // The threshold and its enable switch are both Workspace properties,
+    // including when stepping a detached WorldModel.
+    let w = ctx.borrow();
+    let workspace = w.services.get("Workspace").map_or(world_root_id, String::as_str);
+    if read_bool(ctx, workspace, "FallHeightEnabled") == Some(false) {
         return None;
     }
-    if let Ok(v) = world::get_property(ctx, world_root_id, "FallenPartsDestroyHeight") {
+    if let Ok(v) = world::get_property(ctx, workspace, "FallenPartsDestroyHeight") {
         return parse_number_json(&v).filter(|n| !n.is_nan());
-    }
-    let ws = ctx.borrow().services.get("Workspace").cloned();
-    if let Some(ws_id) = ws {
-        if let Ok(v) = world::get_property(ctx, &ws_id, "FallenPartsDestroyHeight") {
-            return parse_number_json(&v).filter(|n| !n.is_nan());
-        }
     }
     Some(DEFAULT_FALLEN_PARTS_DESTROY_HEIGHT)
 }
@@ -6979,9 +8202,11 @@ fn prepare_humanoid_controls(
     hid: &str,
     ctrl: &mut HumanoidController,
     root_pos: [f64; 3],
+    goal_feet: f64,
     gravity: f64,
     dt: f64,
     grounded: bool,
+    climbing: bool,
     swim_goal: bool,
     integrate_deadline: bool,
     settings: &physics_walk::Settings,
@@ -7017,13 +8242,16 @@ fn prepare_humanoid_controls(
             let dz = target[2] - root_pos[2];
             let dy = if swim_goal { target[1] - root_pos[1] } else { 0. };
             let dist = if swim_goal { dx.hypot(dz).hypot(dy) } else { dx.hypot(dz) };
-            if dist <= MOVE_TO_ARRIVAL_RADIUS {
+            // Defer any height exception until moving assemblies are bound.
+            let pending = !swim_goal
+                && walk_goal_pending(target[1]-root_pos[1], goal_feet, climbing || goal.climbing, grounded && !climbing);
+            if dist <= MOVE_TO_ARRIVAL_RADIUS && !pending {
                 finished = Some((goal.sequence, true));
                 ctrl.move_to = None;
                 walk_vel = Some([0.0, 0.0]);
             } else {
-                let ux = dx / dist;
-                let uz = dz / dist;
+                let ux = dx / dist.max(1e-9);
+                let uz = dz / dist.max(1e-9);
                 let _ = world::set_engine_property(
                     ctx, hid, "MoveDirection", json!({"$vector3": [ux, 0.0, uz]}), None,
                 );
@@ -7048,7 +8276,7 @@ fn prepare_humanoid_controls(
         walk_vel = Some([input[0] * walk_speed, input[2] * walk_speed]);
     }
 
-    let jump_v = if settings.jump && grounded && read_humanoid_state_enabled(ctx, hid, 3) {
+    let jump_v = if settings.jump && grounded && settings.enabled_states & (1 << 3) != 0 {
         let use_power = read_bool(ctx, hid, "UseJumpPower").unwrap_or(true);
         let speed = if use_power {
             read_number(ctx, hid, "JumpPower")
@@ -7092,7 +8320,9 @@ fn finalize_humanoid_step(
             ctrl.sample_position = asm.pos.map(|x| x as f32);
             ctrl.fixed_support = fixed_support.cloned();
             if ctrl.sampled_floor && asm.grounded {
-                ctrl.support_cursor = ctx.borrow().nodes.sync_cursor();
+                let world = ctx.borrow();
+                ctrl.support_cursor = world.nodes.sync_cursor();
+                ctrl.support_header_epoch = world.nodes.header_epoch();
             }
             if let Some(walk) = &asm.walk {
                 ctrl.sample_clearance = asm.foot_clearance as f32;
@@ -7101,11 +8331,17 @@ fn finalize_humanoid_step(
             } else if asm.grounded {
                 ctrl.floor_velocity = [0.; 3];
             }
-            if let Some(ref goal) = ctrl.move_to {
+            if let Some(ref mut goal) = ctrl.move_to {
+                goal.climbing = !swimming && asm.walk.as_ref().is_some_and(|w| w.climbing_goal);
                 let result = asm.walk.as_ref().and_then(|w| w.outcome);
                 let reached = result.or_else(|| {
                     let target = asm.walk.as_ref().and_then(|w| w.destination.or(w.moving_point))
                         .or_else(|| resolve_move_to_goal(ctx, hid, goal))?;
+                    if !swimming
+                        && walk_goal_pending(target[1]-asm.pos[1], asm.collision_half()[1] + asm.foot_clearance,
+                            goal.climbing, asm.grounded) {
+                        return None;
+                    }
                     let dist = if swimming {
                         len3(sub3(target, asm.pos))
                     } else {
@@ -7306,9 +8542,20 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         }
         if !ctrl.grounded { return false; }
         let Some(support) = ctrl.loose_support.as_deref().or(ctrl.fixed_support.as_deref()) else { return false };
+        // Reparenting an ancestor can move a conveyor out of this simulation
+        // without a single write to the supporting part itself.
+        if ctrl.support_header_epoch != w.nodes.header_epoch()
+            && !ctrl.floor_world.as_deref().is_some_and(|scene| valid_floor_parent(&w, support, scene, id))
+        {
+            return true;
+        }
         (support, ctrl.support_cursor, false)
     } else if let Some(body) = st.sleeping.get(root).filter(|b| b.humanoid_id() == Some(id)) {
         let Some(cursor) = st.sleep_cursor else { return true };
+        if st.sleep_headers != Some(w.nodes.header_mark()) {
+            let Some(scene) = joint_graph::world_root(ctx, root) else { return true };
+            if !valid_floor_parent(&w, &body.support, &scene, id) { return true; }
+        }
         (body.support.as_ref(), cursor, true)
     } else {
         return false;
@@ -7412,18 +8659,87 @@ pub(crate) fn moving_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &st
     active_part_count(lua, ctx, workspace, true)
 }
 
+// Keep only one root per VM. Stats reads must not initialize a solver scene
+// or pin the graph, parts or preview worlds that produced the counts.
+struct ActivityCounts {
+    root: Box<str>,
+    stamp: [u64; 5],
+    values: [Option<i64>; 2],
+    requested: u8,
+}
+
 fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_only: bool) -> i64 {
+    let slot = usize::from(moving_only);
+    let stamp = {
+        let w = ctx.borrow();
+        let mut sleep = 0;
+        if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
+            let Ok(st) = state.0.try_borrow() else {
+                drop(state);
+                drop(w);
+                return scan_active_parts(lua, ctx, workspace, 1 << slot)[slot];
+            };
+            if st.world_uid == w.uid {
+                sleep = st.sleep_revision;
+            }
+        }
+        [w.uid, w.nodes.epoch(), w.snapshot_revision, w.joint_topology_revision, sleep]
+    };
+    let request = 1 << slot;
+    let mut mask = request;
+    if let Some(mut cache) = lua.app_data_mut::<ActivityCounts>() {
+        if cache.root.as_ref() == workspace {
+            if cache.stamp == stamp {
+                cache.requested |= request;
+                if let Some(value) = cache.values[slot] { return value; }
+            } else if cache.requested == 3 {
+                // Paired stats readers can share a graph walk. Remember
+                // actual reads, not prefetched slots, for the next frame.
+                mask = 3;
+            }
+        }
+    }
+    let counts = scan_active_parts(lua, ctx, workspace, mask);
+    let values = [0, 1].map(|i| (mask & (1 << i) != 0).then_some(counts[i]));
+    if let Some(mut cache) = lua.app_data_mut::<ActivityCounts>() {
+        if cache.stamp != stamp || cache.root.as_ref() != workspace {
+            if cache.root.as_ref() != workspace { cache.root = workspace.into(); }
+            cache.stamp = stamp;
+            cache.values = values;
+            cache.requested = request;
+        } else {
+            cache.values[slot] = values[slot];
+        }
+        return counts[slot];
+    }
+    // A callback may already hold another VM data guard; caching is optional.
+    let _ = lua.try_set_app_data(ActivityCounts { root: workspace.into(), stamp, values, requested: request });
+    counts[slot]
+}
+
+fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8) -> [i64; 2] {
+    let moving_only = mask == 2;
+    let motion = mask & 2 != 0;
     let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok();
     let w = ctx.borrow();
     let state = lua.app_data_ref::<LocalPhysicsRef>();
     let state = state.as_ref().and_then(|s| s.0.try_borrow().ok())
         .filter(|s| s.world_uid == w.uid);
     let awake = |id: &str| {
-        !state.as_ref().is_some_and(|st| st.sleeping.contains_key(id))
+        // The sleep journal catches up on the next solver step. A local
+        // velocity write is already visible to scripts in the meantime.
+        (!state.as_ref().is_some_and(|st| st.sleeping.contains_key(id))
+            || part_has_active_local_velocity(ctx, id))
             && matches!(world::get_property_from_world(&w, id, "Anchored"), Ok(Json::Bool(false)))
     };
     // Snapshot velocities matter here even for parts we don't own locally.
     let moving = |id: &str| {
+        // Local parts default to zero velocity. Read both packed overrides
+        // and stored properties without constructing default JSON vectors.
+        // Projected parts can also have velocity in the shared snapshot.
+        if w.nodes.server_owned(id) == Some(false) && w.nodes.projected(id).is_none() {
+            return w.nodes.local_data_matches(id, |data, _| has_velocity(data, false));
+        }
         ["AssemblyLinearVelocity", "AssemblyAngularVelocity"].iter().any(|key|
             read_vec3_prop(ctx, id, key).is_some_and(non_zero_vec3))
     };
@@ -7438,29 +8754,50 @@ fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_o
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
     let mut component_count = |id: &str| {
         if covered.contains(id) {
-            return 0;
+            return [0; 2];
         }
         if let Some((key, graph)) = graph.as_ref().and_then(|g|
             g.incident.get_key_value(id).map(|(key, _)| (key.as_str(), g))) {
             if let Ok(parts) = graph.connected_ids(key, &mut covered) {
-                return if awake(id) && parts.iter().all(|p| member(p) && awake(p))
-                    && (!moving_only || moving(id) || parts.iter().any(|p| moving(p))) {
-                    1 + parts.len() as i64
-                } else { 0 };
+                if !awake(id) || !parts.iter().all(|p| member(p) && awake(p)) { return [0; 2]; }
+                let n = 1 + parts.len() as i64;
+                let moves = motion && (moving(id) || parts.iter().any(|p| moving(p)));
+                return [n, if moves { n } else { 0 }];
             }
         }
-        i64::from(awake(id) && (!moving_only || moving(id)))
+        // An independent local part needs only one node lookup. Check
+        // velocity first for motion queries so stationary parts never
+        // need an anchor or sleep lookup. Keep class defaults intact.
+        if let Some(node) = w.nodes.standalone_local(id) {
+            let sleeping = state.as_ref().is_some_and(|st| st.sleeping.contains_key(id));
+            let moves = (motion || sleeping) && has_velocity(node, false);
+            if (moving_only || sleeping) && !moves { return [0; 2]; }
+            if let Some(Json::Bool(anchored)) = node.local_overrides.get("Anchored")
+                .or_else(|| node.properties.get("Anchored"))
+            {
+                return [i64::from(!*anchored), i64::from(!*anchored && moves)];
+            }
+        }
+        if !awake(id) { return [0; 2]; }
+        [1, i64::from(motion && moving(id))]
+    };
+    let mut total = [0; 2];
+    let mut count = |id: &str| {
+        let [awake, moving] = component_count(id);
+        if !moving_only { total[0] += awake; }
+        if motion { total[1] += moving; }
     };
     if let Some(scan) = scan {
         let mut terrain = scan.terrain.iter().copied().peekable();
         scan.parts.iter().enumerate()
             .filter(|(i, _)| terrain.next_if_eq(i).is_none())
-            .map(|(_, id)| component_count(id)).sum()
+            .for_each(|(_, id)| count(id));
     } else {
         w.nodes.matching_class_ids(|cls| {
             cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
-        }).filter(|id| member(id)).map(component_count).sum()
+        }).filter(|id| member(id)).for_each(count);
     }
+    total
 }
 
 /// Retained solver storage, excluding temporary substep scratch and shared
@@ -7471,14 +8808,31 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     let Ok(st) = state.0.try_borrow() else { return (0, 0) };
     if st.world_uid != ctx.borrow().uid { return (0, 0); }
     let mut parts = st.positions.capacity() * size_of::<(String, position::Record)>()
+        + st.model_times.capacity() * size_of::<(Arc<str>, f64)>()
         + st.loads.capacity() * size_of::<(Arc<str>, loads::Reading)>()
+        + st.sleeping_brakes.capacity() * size_of::<Arc<str>>()
+        + st.active_roots.capacity() * size_of::<String>()
+        + st.active_humanoids.capacity() * size_of::<(String, HumanoidController)>()
+        + st.local_owned_humanoids.capacity() * size_of::<String>()
+        + (st.suspended.capacity() + st.chain_parents.capacity()) * size_of::<(Arc<str>, Arc<str>)>()
+        + st.sleeping_groups.storage_bytes()
         + st.sleeping.capacity() * size_of::<(String, SleepingBody)>();
     if let Some(scan) = &st.scan {
         parts += scan.parts.capacity() * size_of::<Arc<str>>()
+            + (scan.humanoids.capacity() + scan.ancestors.capacity()) * size_of::<Arc<str>>()
+            + scan.characters.capacity() * size_of::<(Arc<str>, CharacterId)>()
+            + scan.terrain.capacity() * size_of::<usize>()
             + scan.set.capacity() * size_of::<(Arc<str>, usize)>()
             + scan.controls.capacity() * size_of::<(Arc<str>, &str)>();
     }
     let mut collision = st.surfaces.rows.capacity() * size_of::<SurfaceProps>()
+        + st.pending_departures.capacity() * size_of::<TouchPair>()
+        + st.active_touches.capacity() * size_of::<(String, ContactSample)>()
+        + st.sleep_exclusions.capacity() * size_of::<(Arc<str>, ExcludedPeers)>()
+        + st.sleep_exclusions.values().map(|peers| match peers {
+            ExcludedPeers::One(_) => 0,
+            ExcludedPeers::Many(set) => size_of::<HashSet<Arc<str>>>() + set.capacity() * size_of::<Arc<str>>(),
+        }).sum::<usize>()
         + st.surfaces.index.capacity() * size_of::<([u64; 6], u32)>()
         + st.active_touches.values().map(|s| s.pairs.len() * size_of::<TouchPair>()
             + s.controller_contacts.capacity() * size_of::<physics_walk::ControllerContact>()).sum::<usize>();
@@ -7487,6 +8841,8 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
             + scene.slots.capacity() * size_of::<SlotIndex>()
             + scene.pinned.capacity() * size_of::<usize>();
         collision += scene.fixed.capacity() * size_of::<StaticCollider>()
+            + scene.sparse.capacity() * size_of::<Arc<str>>()
+            + scene.terrain_slots.capacity() * size_of::<(Arc<str>, u8, ColliderSurface)>()
             + scene.blocks.capacity() * size_of::<Aabb3>()
             + scene.triggers.capacity() * size_of::<(u32, u32)>()
             + scene.meshes.try_borrow().map_or(0, |m| m.storage_bytes())
@@ -7808,6 +9164,8 @@ fn process_touch_events(
     // Check after simulation and property callbacks: a listener can have
     // been installed during this very step. Keep tracking the final pairs
     // for GetTouchingParts and for listeners connected on subsequent frames.
+    let board_contacts = (ctx.borrow().nodes.static_class_count(&["SkateboardPlatform"]) != 0)
+        .then(|| board::contacts(ctx, &new_overlaps));
     let (began, ended) = if signals::may_observe_touches(lua) {
         let empty = BTreeSet::new();
         let previous = existing.unwrap_or(&empty);
@@ -7838,6 +9196,9 @@ fn process_touch_events(
     }
     drop(st);
 
+    if let Some(contacts) = board_contacts {
+        board::mount(lua, ctx, world_root_id, contacts)?;
+    }
     for (a, b) in began {
         fire_pair_touch(lua, ctx, &a, &b, "Touched")?;
     }
@@ -7881,13 +9242,165 @@ fn fire_pair_touch(
 
 // --- Mover & Constraint Parsing ---
 
+fn drives_yaw(spec: &MoverSpec, pos: [f64; 3], rot: &[f64; 9]) -> bool {
+    match spec {
+        MoverSpec::AngularVelocity(_) => true,
+        MoverSpec::AlignOrientation(d) => d.constrains_yaw(pos, rot),
+        MoverSpec::BodyAngularVelocity { max_torque, .. }
+        | MoverSpec::BodyGyro { max_torque, .. } => max_torque[1] > 0.,
+        _ => false,
+    }
+}
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum SpinRow {
+    Align { offset: [f64; 3], attachment: [f64; 9], goal: [f64; 9], support: [f64; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reaction: Option<(String, [[f64; 3]; 3])>,
+        kind: i64, look: Option<[f64; 3]>, gain: Option<f64>, speed_cap: Option<f64>, torque: Option<f64> },
+    Constraint([f64; 3], Option<f64>),
+    Local { local_spin: [f64;3], torque: Option<f64>, resolved: [f64;3], initial: [f64;3] },
+    Relative { relative: [f64;3], support: [f64;3], torque: Option<f64>,
+        reaction: Option<(String, [[f64;3];3])>, initial: [f64;3], resolved: [f64;3] },
+    Speed { speed: [f64; 3], gain: f64, limits: [Option<f64>; 3] },
+    Gyro { rotation: [f64; 9], gain: f64, damping: f64, limits: [Option<f64>; 3] },
+}
+
+pub(crate) fn character_spin_drive(ctx: &world::WorldRef, id: &str, class: &str, root: &str,
+    belongs: impl Fn(&str) -> bool) -> Option<(bool, Option<SpinRow>)> {
+    let workspace = ctx.borrow().services.get("Workspace")?.clone();
+    let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
+    if !in_scope(id) { return None; }
+    let (part, mut spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
+    if !belongs(&part) || spec.relative_body().is_some_and(belongs) { return None; }
+    let (pos, rot) = read_part_frame(ctx, &part)?;
+    let locks_yaw = drives_yaw(&spec, pos, &rot);
+    if matches!(&spec, MoverSpec::BodyGyro { max_torque, .. }
+        | MoverSpec::BodyAngularVelocity { max_torque, .. } if max_torque.iter().all(|v| *v <= 0.)) {
+        return None;
+    }
+    if part != root && matches!(spec, MoverSpec::BodyGyro { .. } | MoverSpec::AlignOrientation(_)) {
+        let (root_pos, root_rot) = read_part_frame(ctx, root)?;
+        let inv = transpose_mat(&root_rot);
+        spec.rebase(mul_mat_vec(&inv, sub3(pos, root_pos)), mul_mat(&inv, &rot));
+    }
+    let limits = |v: [f64; 3]| v.map(|x| x.is_finite().then_some(x.max(0.)));
+    Some((locks_yaw, match spec {
+        MoverSpec::AlignOrientation(d) => d.prediction_row(ctx),
+        MoverSpec::AngularVelocity(d) => d.predicted_spin(ctx, &part, &rot, root),
+        MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p } =>
+            Some(SpinRow::Speed { speed: ang_vel, gain: p, limits: limits(max_torque) }),
+        MoverSpec::BodyGyro { target_rot, max_torque, p, d } =>
+            Some(SpinRow::Gyro { rotation: target_rot, gain: p, damping: d, limits: limits(max_torque) }),
+        _ => None,
+    }))
+}
+
+// Store I / MaxTorque in root coordinates. Its product with a requested
+// angular velocity change gives the impulse cost in seconds of motor time.
+pub(crate) fn motor_cost(ctx: &world::WorldRef, root: &str, members: &[String], max: f64) -> Option<[[f64; 3]; 3]> {
+    let (_, rot) = read_part_frame(ctx, root)?;
+    let tensor = geometry::assembly_inertia::component(ctx, root, members, root).ok()?.1.tensor;
+    let inv = transpose_mat(&rot);
+    let cost: [[f64; 3]; 3] = std::array::from_fn(|i| {
+        let axis = [inv[i*3], inv[i*3+1], inv[i*3+2]];
+        scale3(mul_mat_vec(&inv, geometry::assembly_inertia::multiply(tensor, axis)), 1./max)
+    });
+    cost.iter().flatten().all(|v| v.is_finite()).then_some(cost)
+}
+
+pub(crate) fn limited_spin(rot: &[f64; 9], cost: [[f64; 3]; 3], current: [f64; 3],
+    target: [f64; 3], h: f64) -> [f64; 3] {
+    let delta = sub3(target, current);
+    let local = mul_mat_vec(&transpose_mat(rot), delta);
+    let time = len3(geometry::assembly_inertia::multiply(cost, local));
+    if time <= h { target } else { add3(current, scale3(delta, h/time)) }
+}
+
+fn lift_force(frame: &velocity::Frame, rot: &[f64; 9], force: [f64; 3]) -> [f64; 3] {
+    let [x, y, z] = mul_mat_vec(&frame.basis(rot), force);
+    // Quarter turns in an attachment's f32 CFrame leave a tiny horizontal component.
+    let tolerance = if frame.fixed_world() { 0. } else { y.abs() * 1e-6 };
+    if x.abs() <= tolerance && z.abs() <= tolerance { [0., y, 0.] } else { [x, y, z] }
+}
+
+#[derive(Default)]
+pub(crate) struct VerticalLift {
+    centered: f64,
+    offset: f64,
+    sideways: [f64; 2],
+    torque: [f64; 3],
+    tolerance: f64,
+    torque_tolerance: f64,
+}
+
+impl VerticalLift {
+    pub(crate) fn add(&mut self, force: [f64; 3], arm: [f64; 3]) {
+        let [x, y, z] = force;
+        // Keep through-center loads independent of unbalanced thrusters.
+        if x == 0. && z == 0. && arm[0].abs() <= 1e-6 && arm[2].abs() <= 1e-6 {
+            self.centered += y;
+        } else {
+            self.offset += y;
+            self.sideways[0] += x;
+            self.sideways[1] += z;
+            // Opposing sideways forces can still produce a yaw couple.
+            self.add_torque(cross3(arm, force));
+            self.tolerance += x.abs().max(y.abs()).max(z.abs()) * 1e-6;
+        }
+    }
+
+    fn add_torque(&mut self, [x, y, z]: [f64; 3]) {
+        self.torque = add3(self.torque, [x, y, z]);
+        // A long lever can amplify moment rounding without increasing
+        // the acceptable residual sideways force.
+        self.torque_tolerance += x.abs().max(y.abs()).max(z.abs()) * 1e-6;
+    }
+
+    fn balanced(&self) -> bool {
+        self.centered.is_finite() && self.offset.is_finite() && self.tolerance.is_finite()
+            && self.sideways.iter().all(|v| v.abs() <= self.tolerance)
+            && self.torque_tolerance.is_finite()
+            && self.torque.iter().all(|v| v.abs() <= self.torque_tolerance)
+    }
+
+    pub(crate) fn force(&self) -> f64 {
+        if self.balanced() { self.centered + self.offset } else { self.centered }
+    }
+}
+
+pub(crate) fn accumulate_character_load(lift: &mut VerticalLift, ctx: &world::WorldRef, id: &str, class: &str,
+    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<()> {
+    let workspace = ctx.borrow().services.get("Workspace")?.clone();
+    let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
+    if !in_scope(id) { return None; }
+    let (part, spec, _) = build_mover_spec(ctx, id, class, in_scope)?;
+    if !belongs(&part) { return None; }
+    if let MoverSpec::Torque { torque, frame } = &spec {
+        let rot = if frame.fixed_world() { IDENTITY_ROT } else { read_part_frame(ctx, &part)?.1 };
+        lift.add_torque(mul_mat_vec(&frame.basis(&rot), *torque));
+        return Some(());
+    }
+    let MoverSpec::Force { force, frame, location } = spec else { return None };
+    let (pos, rot) = if frame.fixed_world() && location.is_none() {
+        ([0.; 3], IDENTITY_ROT)
+    } else { read_part_frame(ctx, &part)? };
+    let world_force = lift_force(&frame, &rot, force);
+    let arm = if let Some(point) = location {
+        add3(sub3(pos, center()?), mul_mat_vec(&rot, point))
+    } else { [0.; 3] };
+    lift.add(world_force, arm);
+    Some(())
+}
+
 fn build_mover_spec(
     ctx: &world::WorldRef,
     id: &str,
     cls: &str,
     in_scope: impl Fn(&str) -> bool,
 ) -> Option<(String, MoverSpec, [Option<String>; 2])> {
-    if cls.starts_with("Body") {
+    if cls.starts_with("Body") || cls=="RocketPropulsion" {
         let part_id = ctx.borrow().nodes.live_parent(id)?;
         if !in_scope(&part_id)
             || !world::is_a(ctx, &part_id, "BasePart")
@@ -7896,6 +9409,7 @@ fn build_mover_spec(
             return None;
         }
         let spec = match cls {
+            "RocketPropulsion" => MoverSpec::Rocket(Box::new(rocket::Drive::read(ctx,id)?)),
             "BodyVelocity" => {
                 let velocity = read_vec3_prop(ctx, id, "Velocity").unwrap_or([0.0, 2.0, 0.0]);
                 let max_force =
@@ -7923,22 +9437,21 @@ fn build_mover_spec(
                 d: read_number(ctx, id, "D").unwrap_or(1250.).max(0.),
                 force: Cell::default(),
                 arrived: Cell::default(),
+                previous: Cell::default(),
             })),
             "BodyGyro" => {
-                let (_, target_rot) =
-                    read_cframe_prop(ctx, id, "CFrame").unwrap_or(([0.0; 3], IDENTITY_ROT));
+                let p = read_number(ctx, id, "P").unwrap_or(3_000.0).max(0.);
+                let d = read_number(ctx, id, "D").unwrap_or(500.).max(0.);
+                if p == 0. && d == 0. { return None; }
                 let max_torque = read_vec3_allow_inf(ctx, id, "MaxTorque")
                     .unwrap_or([400_000.0, 0.0, 400_000.0]);
                 if max_torque.iter().all(|t| *t <= 0.0) {
                     return None;
                 }
-                let p = read_number(ctx, id, "P").unwrap_or(3_000.0);
-                MoverSpec::BodyGyro {
-                    target_rot,
-                    max_torque,
-                    p: p.max(0.),
-                    d: read_number(ctx, id, "D").unwrap_or(500.).max(0.),
-                }
+                let target_rot = if p == 0. { IDENTITY_ROT } else {
+                    read_cframe_prop(ctx, id, "CFrame").map_or(IDENTITY_ROT, |frame| frame.1)
+                };
+                MoverSpec::BodyGyro { target_rot, max_torque, p, d }
             }
             "BodyForce" | "BodyThrust" => {
                 let force = read_vec3_prop(ctx, id, "Force").unwrap_or([0.0, 1.0, 0.0]);
@@ -7954,17 +9467,15 @@ fn build_mover_spec(
                 }
             }
             "BodyAngularVelocity" => {
-                let ang_vel = read_vec3_prop(ctx, id, "AngularVelocity").unwrap_or([0.0, 2.0, 0.0]);
+                let p = read_number(ctx, id, "P").unwrap_or(1250.).max(0.);
+                if p == 0. { return None; }
                 let max_torque =
                     read_vec3_allow_inf(ctx, id, "MaxTorque").unwrap_or([4000.0, 4000.0, 4000.0]);
                 if max_torque.iter().all(|t| *t <= 0.0) {
                     return None;
                 }
-                MoverSpec::BodyAngularVelocity {
-                    ang_vel,
-                    max_torque,
-                    p: read_number(ctx, id, "P").unwrap_or(1250.).max(0.),
-                }
+                let ang_vel = read_vec3_prop(ctx, id, "AngularVelocity").unwrap_or([0.0, 2.0, 0.0]);
+                MoverSpec::BodyAngularVelocity { ang_vel, max_torque, p }
             }
             _ => return None,
         };
@@ -8141,9 +9652,35 @@ fn collect_world_root_descendants(ctx: &world::WorldRef, world_root_id: &str, sc
     }
 }
 
+// Large moves can contain mostly non-physical nodes. Walk the part headers
+// once instead of waking every assembly or copying whole subtrees. Bound
+// ancestry work even for malformed cycles or deeply nested scenes.
+fn visit_moved_parts(w: &world::World, mark: world::HeaderMark, mut consider: impl FnMut(&str)) -> bool {
+    let mut moved = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
+    if w.nodes.header_changes_since(mark, |id| {
+        if let Some(key) = w.nodes.shared_id(id) { moved.insert(key); }
+        false
+    }).is_none() { return false; }
+    let mut budget = w.nodes.len().saturating_mul(16);
+    for part in w.nodes.matching_class_ids(|class| world::class_is_a_pub(class, "BasePart")) {
+        let mut parent = w.nodes.live_parent_str(part);
+        while let Some(id) = parent {
+            if budget == 0 { return false; }
+            budget -= 1;
+            if matches!(w.nodes.class_name(&id), Some("Workspace" | "WorldModel")) { break; }
+            if moved.contains(id.as_ref()) {
+                consider(part);
+                break;
+            }
+            parent = w.nodes.live_parent_str(&id);
+        }
+    }
+    true
+}
+
 // Reparenting only journals the moved object's header. Visit its descendants
 // as well, falling back to one world scan on large edits or a stale journal.
-fn fluid_subtrees_need_scan(
+fn subtrees_need_scan(
     w: &world::World,
     mark: world::HeaderMark,
     terrain_sensitive: bool,
@@ -8173,8 +9710,20 @@ fn fluid_subtrees_need_scan(
 }
 
 fn in_world_root(w: &world::World, start: &str, ancestor: &str) -> bool {
+    in_world_root_except(w, start, ancestor, None)
+}
+
+// Match floor_probe's character exclusion even when only a containing
+// folder moved. Check both boundaries in one walk up the support's parents.
+fn valid_floor_parent(w: &world::World, support: &str, scene: &str, humanoid: &str) -> bool {
+    let Some(character) = w.nodes.live_parent_str(humanoid) else { return false };
+    in_world_root_except(w, support, scene, Some(character.as_ref()))
+}
+
+fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
     let mut cur = std::borrow::Cow::Borrowed(start);
     for _ in 0..=w.nodes.len() {
+        if exclude == Some(cur.as_ref()) { return false; }
         if cur == ancestor {
             return true;
         }
@@ -8189,14 +9738,14 @@ fn in_world_root(w: &world::World, start: &str, ancestor: &str) -> bool {
     false
 }
 
-fn choose_assembly_root(ctx: &world::WorldRef, first: &str, members: &[String]) -> String {
+fn choose_assembly_root(ctx: &world::WorldRef, first: &str, members: &[&str]) -> String {
     if let Ok(root) = geometry::mass_assembly_root(ctx, members, first) {
         return root;
     }
     // A partial snapshot can lack RootPriority or Massless.
     let mut best_id = first.to_owned();
     let mut best_score = (i64::MIN, -1.0f64);
-    for id in std::iter::once(first).chain(members.iter().map(String::as_str)) {
+    for id in std::iter::once(first).chain(members.iter().copied()) {
         let prio = read_number(ctx, id, "RootPriority").unwrap_or(0.0) as i64;
         let vol = read_part_size(ctx, id)
             .map(|s| s[0] * s[1] * s[2])
@@ -8285,13 +9834,14 @@ fn floor_probe(
     filter.exclude_character(character);
     let mut cast = geometry::sensor_rays(ctx, &scene, &filter, reach, None)?;
     let down = [0., -1., 0.];
-    let center = cast(origin, down)?.filter(|hit| hit.normal[1] >= slope);
+    let center = cast(origin, down, false)?.filter(|hit| hit.normal[1] >= slope);
     let mut corner: Option<geometry::RayPick<i64>> = None;
+    let mut probe_origin = origin;
     // Match the controller's center-first probe, including a raised
     // ledge supporting a corner above a lower center hit.
     if center.as_ref().is_none_or(|hit| hit.distance > feet + 1e-6) {
         for (dx, dz) in motion::floor_corners(half) {
-            let Some(hit) = cast(add3(origin, [dx, 0., dz]), down)? else { continue };
+            let Some(hit) = cast(add3(origin, [dx, 0., dz]), down, true)? else { continue };
             if hit.normal[1] < slope || hit.distance < half[1] - motion::CORNER_FLOOR_SLACK {
                 continue;
             }
@@ -8300,11 +9850,12 @@ fn floor_probe(
             }
             if corner.as_ref().or(center.as_ref()).is_none_or(|prev| hit.distance < prev.distance) {
                 corner = Some(hit);
+                probe_origin = add3(origin, [dx, 0., dz]);
             }
         }
     }
     Ok(corner.or(center).map(|hit| {
-        let point = sub3(origin, [0., hit.distance, 0.]);
+        let point = sub3(probe_origin, [0., hit.distance, 0.]);
         (hit, point)
     }))
 }
@@ -8570,6 +10121,16 @@ fn read_enum_val(ctx: &world::WorldRef, id: &str, key: &str) -> Option<i64> {
                 .map(|(val, _)| val)
         })
     })?;
+    if matches!(key, "ActuatorType" | "AngularActuatorType") {
+        return Some(crate::rust_host::client_data::actuator_mode(&v));
+    }
+    if matches!(key, "RelativeTo" | "ForceRelativeTo" | "VelocityConstraintMode" | "ForceLimitMode") {
+        let kind = match key {
+            "RelativeTo" | "ForceRelativeTo" => "ActuatorRelativeTo",
+            _ => key,
+        };
+        return crate::rust_host::client_data::enum_code(kind, &v).map(i64::from);
+    }
     v.get("$enum")
         .and_then(|e| e.get("value"))
         .or(Some(&v))
@@ -8629,8 +10190,10 @@ pub(super) fn read_part_frame(ctx: &world::WorldRef, id: &str) -> Option<([f64; 
     {
         return Some(cf);
     }
-    if let Some(cf) = read_cframe_prop(ctx, id, "CFrame") {
-        return Some(cf);
+    if let Ok(value) = world::get_property(ctx, id, "CFrame") {
+        if !value.is_null() {
+            return parse_cframe_json(&value);
+        }
     }
     if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
         return Some(([0.; 3], IDENTITY_ROT));
@@ -8697,40 +10260,10 @@ fn parse_cframe_json(v: &Json) -> Option<([f64; 3], [f64; 9])> {
         }
         return Some((pos, rot));
     }
-    if let Some(rot_id) = raw.get("rotation_id").and_then(Json::as_u64) {
-        if let Ok(id_u8) = u8::try_from(rot_id) {
-            if let Some(rot) = orient_id_matrix(id_u8) {
-                return Some((pos, rot));
-            }
-        }
-        return Some((pos, IDENTITY_ROT));
-    }
-    Some((pos, IDENTITY_ROT))
-}
-
-fn orient_id_matrix(selector: u8) -> Option<[f64; 9]> {
-    if !(1..=36).contains(&selector) {
-        return None;
-    }
-    let code = usize::from(selector - 1);
-    let axes: [[f64; 3]; 6] = [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, -1.0, 0.0],
-        [0.0, 0.0, -1.0],
-    ];
-    let first = axes[code / 6];
-    let second = axes[code % 6];
-    if dot3(first, second) != 0.0 {
-        return None;
-    }
-    let third = cross3(first, second);
-    Some([
-        first[0], second[0], third[0], first[1], second[1], third[1], first[2], second[2],
-        third[2],
-    ])
+    // Match ray queries and camera geometry, including optional CFrames
+    // whose rotation is a compact selector or packed quaternion.
+    let rot = crate::rust_host::cframe::compact_or_position_only(raw.as_object()?)?;
+    Some((pos, rot))
 }
 
 // --- Linear Algebra & Pose Serialization ---
@@ -8980,6 +10513,45 @@ mod tests {
             wake_mutated_parts(&w, &rows, None, &mut active);
             assert_eq!(active.len(), 2);
             assert!(active.contains("moving") && active.contains("rotating"));
+        }
+    }
+
+    #[test]
+    fn invalid_part_rotation_cannot_fall_back_to_position() {
+        let (_lua, ctx, _) = setup_world(vec![json!({
+            "id":"body","class_name":"Part","parent":"ws","name":"Body",
+            "properties":{"Position":{"$vector3":[1,2,3]},
+                "CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":99}}}
+        })]);
+        assert!(read_part_frame(&ctx, "body").is_none());
+        let position = json!({"position":[1,2,3]});
+        assert_eq!(parse_cframe_json(&position), Some(([1.,2.,3.], IDENTITY_ROT)));
+    }
+
+    #[test]
+    fn compact_part_frames_rotate_physics_attachment_offsets() {
+        let (lua, ctx, _sched) = setup_world(vec![
+            json!({"id":"body","class_name":"Part","parent":"ws","name":"Body",
+                "properties":{"Anchored":true,"Size":{"$vector3":[2,8,2]}}}),
+            json!({"id":"socket","class_name":"Attachment","parent":"body","name":"Socket",
+                "properties":{"CFrame":{"$cframe":{"position":[0,3,0],"rotation_id":2}}}}),
+        ]);
+        for (raw, expected) in [
+            (json!({"position":[1,50,2],"rotation":3}), [1.,50.,5.]),
+            (json!({"position":[1,50,2],"rotation_id":3}), [1.,50.,5.]),
+            // Omitted X with zero Y, Z and W: half turn around X.
+            (json!({"position":[1,50,2],"rotation_id":0,"packed_rotation":"000000000000"}), [1.,47.,2.]),
+            (json!({"position":[1,50,2],"rotation":"000000000000"}), [1.,47.,2.]),
+        ] {
+            world::set_engine_property(&ctx, "body", "CFrame", json!({"$cframe":raw}), None).unwrap();
+            let (position, _) = read_attachment_world_frame(&ctx, "socket").unwrap();
+            assert_eq!(position, expected, "{raw}");
+            assert_eq!(parse_cframe_json(&raw), read_part_frame(&ctx, "body"));
+            lua.load(r#"
+                local body = workspace.Body
+                local expected = Vector3.new(...)
+                assert((body.Socket.WorldPosition - expected).Magnitude < .001)
+            "#).call::<()>((expected[0],expected[1],expected[2])).unwrap();
         }
     }
 
@@ -9400,7 +10972,11 @@ mod tests {
     }
 
     pub(super) fn hero_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
-        setup_world(vec![
+        hero_with_map(Vec::new())
+    }
+
+    fn hero_with_map(mut map: Vec<serde_json::Value>) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
+        map.extend([
             json!({"id":"char","class_name":"Model","name":"Hero","parent":"ws","properties":{"PrimaryPart":{"$ref":"hrp"}}}),
             json!({
                 "id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"char",
@@ -9415,7 +10991,8 @@ mod tests {
                     "AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]}
                 }
             }),
-        ])
+        ]);
+        setup_world(map)
     }
 
     #[test]
@@ -9515,6 +11092,74 @@ mod tests {
             assert((root.Position - Vector3.new(4.5,3,6)).Magnitude < 0.01)
             assert(workspace.Hero.Humanoid.MoveDirection.Magnitude == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn one_way_line_reference_keeps_character_collision_radius() {
+        for centered in [false,true] {
+            let (lua,_,_) = hero_world();
+            lua.globals().set("centered",centered).unwrap();
+            lua.load(r#"
+                local r = workspace.Hero.HumanoidRootPart
+                local wall = Instance.new("Part",workspace)
+                wall.Anchored = true
+                wall.Size = Vector3.new(1,12,10)
+                wall.Position = Vector3.new(5,5,0)
+                local box = Instance.new("Part",workspace)
+                box.CanCollide = false
+                box.Position = Vector3.new(-10,3,0)
+                local pull = Instance.new("LineForce",workspace)
+                pull.Attachment0 = Instance.new("Attachment",box)
+                pull.Attachment1 = Instance.new("Attachment",r)
+                pull.Magnitude = 100
+                pull.ApplyAtCenterOfMass = centered
+                pull.ReactionForceEnabled = false
+                workspace.Hero.Humanoid:Move(Vector3.xAxis)
+                workspace:StepPhysics(.25)
+                assert(box.AssemblyLinearVelocity.X > 0, "pull was lost")
+                assert(math.abs(r.Position.X-3.75)<.01, tostring(r.Position))
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn inert_springs_preserve_walking_and_attachment_readings() {
+        for class in ["None","SpringConstraint","TorsionSpringConstraint"] {
+            let (lua,_,_) = hero_world();
+            lua.globals().set("springClass",class).unwrap();
+            lua.load(r#"
+                local h = workspace.Hero.Humanoid
+                local r = workspace.Hero.HumanoidRootPart
+                local anchor = Instance.new("Part",workspace)
+                anchor.Anchored = true
+                anchor.Position = r.Position + Vector3.xAxis*10
+                local spring = Instance.new(if springClass=="None" then "SpringConstraint" else springClass,workspace)
+                spring.Enabled = springClass ~= "None"
+                spring.Attachment0 = Instance.new("Attachment",r)
+                spring.Attachment1 = Instance.new("Attachment",anchor)
+                spring.Stiffness, spring.Damping = 0,0
+                spring.LimitsEnabled = false
+                h:MoveTo(Vector3.new(10,3,0))
+                workspace:StepPhysics(.1,{r})
+                assert(math.abs(r.Position.X-2)<.01, springClass.." "..tostring(r.Position))
+                if springClass~="TorsionSpringConstraint" then
+                    assert(math.abs(spring.CurrentLength-8)<.01, spring.CurrentLength)
+                    spring.MaxForce = 0
+                else
+                    spring.MaxTorque = 0
+                end
+                spring.Stiffness = 5000
+                workspace:StepPhysics(.1,{r})
+                assert(math.abs(r.Position.X-4)<.01, springClass.." "..tostring(r.Position))
+                local wall = Instance.new("Part",workspace)
+                wall.Anchored = true
+                wall.Size = Vector3.new(1,12,10)
+                wall.Position = Vector3.new(7,5,0)
+                h:Move(Vector3.xAxis)
+                workspace:StepPhysics(.25)
+                assert(math.abs(r.Position.X-5.75)<.01, springClass.." wall "..tostring(r.Position))
+            "#).exec().unwrap();
+        }
     }
 
     #[test]
@@ -9706,6 +11351,7 @@ mod tests {
             local a=Instance.new("Part",workspace)
             a.Size=Vector3.one*2; a.CFrame=CFrame.new(0,30,0); a.CanCollide=false
             local b=a:Clone(); b.CFrame=CFrame.new(1.8,30,1.8); b.Anchored=true; b.Parent=workspace
+            a.Touched:Connect(function() end)
             local function check(expected)
                 workspace:StepPhysics(.01,{a})
                 assert(#a:GetTouchingParts()==expected,tostring(a.Shape))
@@ -9811,6 +11457,85 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual CPU benchmark"]
+    fn measure_local_motion_stats() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            for i = 1, 1000 do
+                local p = Instance.new("Part", workspace)
+                if i % 10 == 0 then p.AssemblyLinearVelocity = Vector3.xAxis end
+            end
+        "#).exec().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 100);
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                assert_eq!(moving_part_count(&lua, &ctx, "ws"), 100);
+            }
+            eprintln!("moving count, 1000 local parts: {:?}/query", start.elapsed() / 100);
+        }
+        for mode in ["moving", "awake", "both"] {
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                for _ in 0..30 {
+                    lua.app_data_mut::<ActivityCounts>().unwrap().stamp[1] = u64::MAX;
+                    if mode != "awake" { assert_eq!(moving_part_count(&lua, &ctx, "ws"), 100); }
+                    if mode != "moving" { assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1000); }
+                }
+                eprintln!("{mode} uncached, 1000 local parts: {:?}/sample", start.elapsed() / 30);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_stats_prefetch_tracks_reads_not_cached_slots() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        lua.load("p = Instance.new('Part', workspace)").exec().unwrap();
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1);
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
+        lua.load("p.AssemblyLinearVelocity = Vector3.xAxis").exec().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 1);
+        let cached = || lua.app_data_ref::<ActivityCounts>().unwrap().values;
+        assert_eq!(cached(), [Some(1), Some(1)]);
+        lua.load("p.Anchored = true").exec().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
+        assert_eq!(cached(), [None, Some(0)]);
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 0);
+        lua.load("p.Anchored = false; p.AssemblyLinearVelocity = Vector3.zero").exec().unwrap();
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1);
+        assert_eq!(cached(), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn motion_counts_follow_root_and_velocity_changes_without_stepping() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            preview = Instance.new("WorldModel", workspace)
+            p = Instance.new("Part", workspace)
+            p.AssemblyLinearVelocity = Vector3.xAxis
+            Instance.new("Part", preview)
+        "#).exec().unwrap();
+        let preview = ctx.borrow().nodes.matching_class_ids(|c| c == "WorldModel")
+            .next().unwrap().to_string();
+        lua.set_app_data(42_u32);
+        let guard = lua.app_data_ref::<u32>().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 1);
+        drop(guard);
+        for _ in 0..2 {
+            assert_eq!(moving_part_count(&lua, &ctx, "ws"), 1);
+            assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1);
+        }
+        assert_eq!(moving_part_count(&lua, &ctx, &preview), 0);
+        assert_eq!(awake_part_count(&lua, &ctx, &preview), 1);
+        lua.load("p.Parent = preview").exec().unwrap();
+        assert_eq!(awake_part_count(&lua, &ctx, &preview), 2);
+        assert_eq!(moving_part_count(&lua, &ctx, &preview), 1);
+        lua.load("p.AssemblyLinearVelocity = Vector3.zero").exec().unwrap();
+        assert_eq!(moving_part_count(&lua, &ctx, &preview), 0);
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 0);
+    }
+
+    #[test]
     fn stats_count_motion_and_live_workspace_contact_pairs() {
         let (lua, _ctx, _sched) = setup_world(vec![json!({
             "id":"remote","class_name":"Part","name":"Remote","parent":"ws","server_owned":true,
@@ -9820,6 +11545,17 @@ mod tests {
             local stats = game:GetService("Stats")
             assert(stats.MovingPrimitivesCount == 1, "missing snapshot motion")
             workspace.Remote:Destroy()
+            local solo = Instance.new("Part",workspace)
+            solo.AssemblyAngularVelocity = Vector3.xAxis
+            assert(stats.MovingPrimitivesCount == 1, "local angular motion")
+            solo.Anchored = true
+            assert(stats.MovingPrimitivesCount == 0 and workspace:GetNumAwakeParts() == 0, "anchor ignored")
+            solo.Anchored = false
+            solo.AssemblyAngularVelocity = Vector3.xAxis
+            assert(stats.MovingPrimitivesCount == 1 and workspace:GetNumAwakeParts() == 1, "unanchor ignored")
+            solo.AssemblyAngularVelocity = Vector3.zero
+            assert(stats.MovingPrimitivesCount == 0, "cleared local angular motion")
+            solo:Destroy()
             workspace.Gravity = 0
             local function box(parent,x)
                 local p = Instance.new("Part",parent)
@@ -9842,6 +11578,7 @@ mod tests {
             local x,y = box(preview,0),box(preview,0)
             assert(stats.PrimitivesCount==3, "preview primitives")
             x.CanCollide = false
+            x.Touched:Connect(function() end)
             y.Anchored = true
             x.AssemblyLinearVelocity = Vector3.xAxis
             preview:StepPhysics(.01,{x})
@@ -9850,12 +11587,51 @@ mod tests {
             local sensor = box(workspace,2)
             sensor.Size = Vector3.new(6,1,1)
             sensor.CanCollide = false
+            sensor.Touched:Connect(function() end)
             workspace:StepPhysics(.01,{sensor})
             assert(#sensor:GetTouchingParts()==2 and stats.ContactsCount==2, "two contacts")
             assert(stats.PrimitivesCount==4, "workspace primitives")
             sensor.Parent = preview
             assert(stats.ContactsCount==0, "stale contacts")
             assert(stats.PrimitivesCount==3, "stale primitives")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn welding_a_moving_part_wakes_the_combined_stats_before_stepping() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            sleeper = Instance.new("Part",workspace)
+            sleeper.Size = Vector3.one*2
+            sleeper.Position = Vector3.yAxis*3
+            sleeper.CustomPhysicalProperties = PhysicalProperties.new(1,.5,0)
+            sleeper.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        lua.load(r#"
+            local stats = game:GetService("Stats")
+            assert(workspace:GetNumAwakeParts()==0 and stats.MovingPrimitivesCount==0)
+            local driver = Instance.new("Part",workspace)
+            driver.Size = sleeper.Size
+            driver.CustomPhysicalProperties = sleeper.CustomPhysicalProperties
+            driver.Position = sleeper.Position + Vector3.xAxis*6
+            driver.RootPriority = 127
+            driver.AssemblyLinearVelocity = Vector3.yAxis*20
+            assert(workspace:GetNumAwakeParts()==1 and stats.MovingPrimitivesCount==1)
+            local weld = Instance.new("WeldConstraint",driver)
+            weld.Part0,weld.Part1 = driver,sleeper
+            assert(driver.AssemblyRootPart==driver and sleeper.AssemblyRootPart==driver)
+            assert(math.abs(driver.AssemblyLinearVelocity.Y-10)<.001,"merged momentum")
+            assert(workspace:GetNumAwakeParts()==2,"combined awake")
+            assert(stats.MovingPrimitivesCount==2,"combined moving")
+            local expected = driver:GetVelocityAtPosition(sleeper.Position)
+            weld.Enabled=false
+            assert((sleeper.AssemblyLinearVelocity-expected).Magnitude<.001,"split point velocity")
+            assert(workspace:GetNumAwakeParts()==2 and stats.MovingPrimitivesCount==2,"split motion")
+            sleeper.Anchored=true
+            assert(workspace:GetNumAwakeParts()==1 and stats.MovingPrimitivesCount==1,"independent anchor")
+            weld.Enabled=true
+            assert(workspace:GetNumAwakeParts()==0 and stats.MovingPrimitivesCount==0)
         "#).exec().unwrap();
     }
 
@@ -9886,10 +11662,126 @@ mod tests {
         assert_eq!(ensure_state(&lua).borrow().sleeping.len(),1);
         lua.load(r#"
             assert(workspace:GetNumAwakeParts()==0, "sleeping assembly still counted")
+            local stats = game:GetService("Stats")
+            assert(stats.MovingPrimitivesCount==0)
+            b.AssemblyAngularVelocity = Vector3.yAxis*2
+            assert(workspace:GetNumAwakeParts()==2, "spin on welded member left stale sleep count")
+            assert(stats.MovingPrimitivesCount==2, "spin not visible until frame end")
+            b.AssemblyAngularVelocity = Vector3.zero
             a.AssemblyLinearVelocity = Vector3.yAxis*40
+            assert(workspace:GetNumAwakeParts()==2, "velocity write left stale sleep count")
+            assert(stats.MovingPrimitivesCount==2, "motion not visible until frame end")
         "#).exec().unwrap();
         pump_frames(&lua,&ctx,&sched,2,1./60.);
         lua.load("assert(workspace:GetNumAwakeParts()==2, 'assembly did not wake')").exec().unwrap();
+    }
+
+    #[test]
+    fn incoming_folder_sensor_wakes_only_overlapping_sleepers() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local preview = Instance.new("WorldModel", workspace)
+            folder = Instance.new("Folder", preview)
+            sensor = Instance.new("Part", Instance.new("Model", folder))
+            sensor.Anchored = true
+            sensor.CanCollide = false
+            sensor.Size = Vector3.one * 4
+            sensor.Position = Vector3.yAxis
+            platform = Instance.new("Part", Instance.new("Folder", preview))
+            -- Exceed the short subtree walk without adding any colliders.
+            for i = 1, 300 do Instance.new("IntValue", platform.Parent) end
+            platform.Anchored = true
+            platform.CanTouch = false
+            platform.Size = Vector3.new(6,1,6)
+            platform.Position = Vector3.zero
+            local function box(x)
+                local p = Instance.new("Part", workspace)
+                p.Size = Vector3.one * 2
+                p.Position = Vector3.new(x,3,0)
+                p.CustomPhysicalProperties = PhysicalProperties.new(1,.5,0)
+                p.AssemblyLinearVelocity = -Vector3.yAxis
+                return p
+            end
+            nearBox, farBox = box(0), box(20)
+            hits = 0
+            sensor.Touched:Connect(function(p)
+                if p == nearBox then hits += 1 end
+            end)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(), 2);
+        lua.load("folder.Parent = workspace").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load(r#"
+            assert(hits == 1, "incoming sensor missed sleeping body: "..hits)
+            local contacts = sensor:GetTouchingParts()
+            assert(#contacts == 1 and contacts[1] == nearBox)
+            platform.Parent.Parent = workspace
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        {
+            let mut st = state.borrow_mut();
+            assert_eq!(st.sleeping.len(), 2);
+            refresh_sleepers(&ctx, &mut st, "ws");
+            assert_eq!(st.sleeping.len(), 1, "only the nearby box should wake");
+            assert!(st.sleeping.values().next().unwrap().bounds.min[0] > 15.);
+        }
+        pump_frames(&lua,&ctx,&sched,4,1./60.);
+        lua.load(r#"
+            assert(nearBox.Position.Y > 1.49, "box embedded in platform")
+            assert(math.abs(farBox.Position.Y - 1) < .01)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_box_releases_secondary_support_moved_with_its_folder() {
+        let (lua,ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            preview = Instance.new("WorldModel", workspace)
+            local function floor(name, x)
+                local folder = Instance.new("Folder", workspace)
+                local part = Instance.new("Part", folder)
+                part.Name = name
+                part.Anchored = true
+                part.CanTouch = false
+                part.Size = Vector3.new(20,2,20)
+                part.Position = Vector3.new(x,39,0)
+                return part
+            end
+            left, right = floor("Left",-10), floor("Right",10)
+            box = Instance.new("Part",workspace)
+            box.Size = Vector3.new(4,2,4)
+            box.CustomPhysicalProperties = PhysicalProperties.new(1,.5,0)
+            box.Position = Vector3.yAxis*43
+            box.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,45,1./60.);
+        let state = ensure_state(&lua);
+        let primary = {
+            let st = state.borrow();
+            let body = st.sleeping.values().next().unwrap();
+            assert_eq!(body.supports().count(), 2);
+            ctx.borrow().nodes.header_name(&body.support).unwrap().into_owned()
+        };
+        lua.globals().set("primary", primary).unwrap();
+        lua.load(r#"
+            kept = if primary == "Left" then left else right
+            removed = if kept == left then right else left
+            removed.Parent.Parent = preview
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,10,1./60.);
+        {
+            let st = state.borrow();
+            let body = st.sleeping.values().next().unwrap();
+            assert_eq!(body.supports().count(), 1, "stale secondary support");
+        }
+        let before = state.borrow().runs;
+        lua.load("removed.AssemblyLinearVelocity = Vector3.xAxis*10").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        assert_eq!(state.borrow().runs, before, "preview edits woke workspace");
+        lua.load("kept.Parent.Parent = preview").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,6,1./60.);
+        lua.load("assert(box.Position.Y < 40.5, 'box stayed asleep without a floor')").exec().unwrap();
     }
 
     #[test]
@@ -10564,7 +12456,7 @@ mod tests {
     fn rigid_socket_parent_changes_transfer_motion() {
         let (lua, _ctx, _sched) = setup_world(vec![]);
         lua.load(r#"
-            for i=1,4 do
+            for i=1,9 do
                 local function cube(x)
                     local p=Instance.new("Part",workspace)
                     p.Size=Vector3.one*2
@@ -10573,18 +12465,31 @@ mod tests {
                 end
                 local a,b,c=cube(-1),cube(1),cube(-1)
                 local s=Instance.new("Attachment",a)
+                local endpoint, destination = s, c
+                local link = s
+                if i >= 6 then
+                    link = Instance.new("Folder", a)
+                    s.Parent = link
+                end
+                if i == 5 then
+                    for _ = 1,270 do
+                        endpoint = Instance.new("Attachment", endpoint)
+                        destination = Instance.new("Attachment", destination)
+                    end
+                end
                 local t=Instance.new("Attachment",b)
                 t.Position=-Vector3.xAxis*2
                 local w=Instance.new("RigidConstraint",workspace)
-                w.Attachment0=s; w.Attachment1=t
+                w.Attachment0=endpoint; w.Attachment1=t
                 a.AssemblyAngularVelocity=Vector3.zAxis*4
                 a.AssemblyLinearVelocity=Vector3.xAxis*6
-                if i==1 then s:Destroy()
-                elseif i==2 then s.Parent=nil
-                elseif i==3 then s.Parent=c
-                else s.Parent=nil; s.Parent=c end
+                if i==1 or i==8 then link:Destroy()
+                elseif i==2 or i==9 then link.Parent=nil
+                elseif i==3 or i==5 then s.Parent=destination
+                elseif i==6 then link.Parent=c
+                else link.Parent=nil; link.Parent=c end
                 assert(a.AssemblyLinearVelocity==Vector3.new(6,-4,0),i..": "..tostring(a.AssemblyLinearVelocity))
-                if i<=2 then
+                if i<=2 or i>=8 then
                     assert(b.AssemblyLinearVelocity==Vector3.new(6,4,0))
                 else
                     for _,p in {b,c} do
@@ -11973,6 +13878,112 @@ mod tests {
     }
 
     #[test]
+    fn collision_summary_subscription_does_not_wake_a_sleeping_weld_member() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local function block(x)
+                local part = Instance.new("Part", workspace)
+                part.Size = Vector3.one * 2
+                part.Position = Vector3.new(x, 3, 0)
+                return part
+            end
+            root, child = block(0), block(4)
+            root.RootPriority = 100
+            local weld = Instance.new("WeldConstraint", root)
+            weld.Part0, weld.Part1 = root, child
+            root.AssemblyLinearVelocity = -Vector3.yAxis
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 50, 1./60.);
+        let id = world::instance_id(&lua.globals().get::<Value>("child").unwrap()).unwrap();
+        let state = ensure_state(&lua);
+        assert!(state.borrow().sleeping_groups.contains_member(&id));
+        let before = simulation_runs(&lua);
+        lua.load("child:BindToCollisionSummaries(function() hit = true end)").exec().unwrap();
+        assert!(!state.borrow().active_roots.contains(&id));
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        assert_eq!(simulation_runs(&lua), before);
+        lua.load("root.AssemblyLinearVelocity = -Vector3.yAxis * 3").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("assert(hit)").exec().unwrap();
+    }
+
+    #[test]
+    fn welded_platform_summary_uses_contact_member_and_root_motion() {
+        let (lua, _, sched) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            pin = Instance.new("Part", workspace)
+            pin.Anchored = true
+            pin.Position = v(10,10,0)
+            pin.AssemblyLinearVelocity = v(5,0,0)
+            pad = Instance.new("Part", workspace)
+            pad.Size = v(6,2,6)
+            pad.Position = v(0,10,0)
+            local link = Instance.new("WeldConstraint", pin)
+            link.Part0, link.Part1 = pin, pad
+            box = Instance.new("Part", workspace)
+            box.Size = v(2,2,2)
+            box.Position = v(0,12,0)
+            box.CanTouch = false
+            expected = pad:GetVelocityAtPosition(v(0,11,0))
+            assert(expected.X == 5, tostring(expected))
+            pin:BindToCollisionSummaries(function() error("pin did not collide") end)
+            pad:BindToCollisionSummaries(function(rows) reaction = rows[1] end)
+            box:BindToCollisionSummaries(function(rows) impact = rows[1] end)
+            workspace:StepPhysics(1/60, {box})
+        "#).exec().unwrap();
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        lua.load(r#"
+            assert(impact.Part1 == pad and reaction.Part1 == box)
+            assert(impact.RelativeVelocity == -reaction.RelativeVelocity)
+            assert(math.abs(impact.RelativeVelocity.X - expected.X) < .001, tostring(impact.RelativeVelocity))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn collision_summaries_follow_nested_world_membership_and_clock() {
+        let (lua, _, sched) = setup_world(vec![]);
+        lua.load(r#"
+            preview = Instance.new("WorldModel")
+            local floor = Instance.new("Part", preview)
+            floor.Anchored = true
+            floor.Size = Vector3.new(20,2,20)
+            floor.Position = -Vector3.yAxis
+            local box = Instance.new("Part", preview)
+            box.Size = Vector3.one*2
+            box.Position = Vector3.yAxis
+            box.CanTouch = false
+            hits = {}
+            local function report(rows)
+                assert(rows[1].Part0 == box and rows[1].Part1 == floor)
+                table.insert(hits, rows[1].Time)
+            end
+            assert(not pcall(function() box:BindToCollisionSummaries(report) end))
+            preview.Parent = Instance.new("Folder", workspace)
+            box:BindToCollisionSummaries(report)
+            workspace:StepPhysics(.5)
+            preview:StepPhysics(.01)
+            preview:StepPhysics(.01)
+            preview.Parent = nil
+            preview:StepPhysics(.01)
+            preview.Parent = workspace
+            preview:StepPhysics(.01)
+        "#).exec().unwrap();
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        lua.load(r#"
+            assert(#hits == 3, table.concat(hits, ","))
+            -- A resting face can be sampled at the start of the sweep.
+            -- Verify the elapsed clock, independent of that contact phase.
+            assert(hits[1] >= 0 and hits[1] <= .01)
+            for i, elapsed in {0,.01,.03} do
+                assert(math.abs(hits[i]-hits[1]-elapsed) < 1e-6, table.concat(hits, ","))
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn collision_summaries_batch_reciprocal_contacts_ignore_sensors_and_disconnect() {
         let (lua,_world,sched)=setup_world(vec![]);
         lua.load(r#"
@@ -12009,6 +14020,345 @@ mod tests {
         "#).exec().unwrap();
         poll();
         lua.load("assert(#calls==2)").exec().unwrap();
+    }
+
+    #[test]
+    fn automatic_step_resamples_a_stationary_probe_returned_by_parent_listener() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            preview = Instance.new("WorldModel", workspace)
+            sensor = Instance.new("Part", workspace)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.Position = Vector3.yAxis * 30
+            probe = Instance.new("Part", workspace)
+            probe.Position = sensor.Position
+            events = ""
+            sensor.Touched:Connect(function(p) if p == probe then events ..= "+" end end)
+            sensor.TouchEnded:Connect(function(p) if p == probe then events ..= "-" end end)
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 0.01);
+        lua.load(r#"
+            assert(events == "+", events)
+            local other = Instance.new("Part", workspace)
+            other.Position = sensor.Position + Vector3.xAxis * 1.5
+            other.CanCollide = false
+            workspace:StepPhysics(.01)
+            assert(#sensor:GetTouchingParts() == 2)
+            probe:GetPropertyChangedSignal("Parent"):Once(function()
+                probe.Parent = workspace
+            end)
+            probe.Parent = preview
+            local remaining = sensor:GetTouchingParts()
+            assert(#remaining == 1 and remaining[1] == other)
+            other:Destroy()
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 0.01);
+        lua.load(r#"
+            assert(probe.Parent == workspace)
+            assert(events == "+-+", "events: "..events)
+            assert(sensor:GetTouchingParts()[1] == probe)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn noncolliding_touch_query_requires_real_interest_without_dropping_contacts() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            local sensor = Instance.new("Part",workspace)
+            sensor.Position = Vector3.yAxis * 30
+            sensor.Anchored, sensor.CanCollide = true, false
+            Instance.new("Folder", sensor).Name = "TouchInterest"
+            local probe = Instance.new("Part",workspace)
+            probe.Position = sensor.Position
+            workspace:StepPhysics(.01)
+            assert(#sensor:GetTouchingParts() == 0)
+            assert(game:GetService("Stats").ContactsCount == 1)
+            sensor.TouchEnded:Connect(function() end)
+            assert(sensor:GetTouchingParts()[1] == probe)
+            sensor:FindFirstChildOfClass("TouchTransmitter"):Destroy()
+            assert(#sensor:GetTouchingParts() == 0)
+            sensor.CanCollide = true
+            assert(sensor:GetTouchingParts()[1] == probe)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn touch_interest_is_shared_by_listeners_and_recreated_after_disable() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            p = Instance.new("Part",workspace)
+            local decoy = Instance.new("Folder",p)
+            decoy.Name = "TouchInterest"
+            local saved = p.TouchEnded
+            assert(not p:FindFirstChildOfClass("TouchTransmitter"))
+            added, removed = 0, 0
+            p.ChildAdded:Connect(function(child)
+                assert(child.Name == "TouchInterest")
+                added += 1
+            end)
+            p.ChildRemoved:Connect(function(child)
+                assert(child:IsA("TouchTransmitter"))
+                removed += 1
+            end)
+            local ending = saved:Once(function() end)
+            local first = p:FindFirstChildOfClass("TouchTransmitter")
+            assert(first and first.Name == "TouchInterest", "missing touch interest")
+            local begin = p.Touched:Connect(function() end)
+            assert(#p:GetChildren() == 2)
+            ending:Disconnect()
+            assert(first.Parent == p)
+            p.CanTouch = false
+            assert(first.Parent == nil and not begin.Connected and decoy.Parent == p)
+            assert(not pcall(function() saved:Connect(function() end) end))
+            assert(#p:GetChildren() == 1)
+            p.CanTouch = true
+            assert(#p:GetChildren() == 1)
+            p.Touched:Connect(function() end)
+            local second = p:FindFirstChildOfClass("TouchTransmitter")
+            assert(second and second ~= first and #p:GetChildren() == 2)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load("assert(added == 2 and removed == 1)").exec().unwrap();
+    }
+
+    #[test]
+    fn disabling_touch_disconnects_only_that_part_and_resets_overlap() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            sensor = Instance.new("Part", workspace)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.Position = Vector3.yAxis * 30
+            probe = Instance.new("Part", workspace)
+            probe.Position = sensor.Position
+            hits = 0
+            other = probe.Touched:Connect(function() hits += 1 end)
+            saved = sensor.Touched
+            a = saved:Connect(function() end)
+            b = sensor.TouchEnded:Once(function() error("stale callback") end)
+            changes = sensor:GetPropertyChangedSignal("CanTouch"):Connect(function() end)
+            workspace:StepPhysics(.01)
+            assert(#probe:GetTouchingParts() == 1)
+            sensor.CanTouch = false
+            assert(not a.Connected and not b.Connected, "listeners survived")
+            assert(changes.Connected and other.Connected)
+            assert(not pcall(function() saved:Connect(function() end) end))
+            assert(not pcall(function() sensor.TouchEnded:Once(function() end) end))
+            assert(not coroutine.resume(coroutine.create(function() saved:Wait() end)))
+            assert(#probe:GetTouchingParts() == 0)
+            sensor.CanTouch = true
+            a = saved:Connect(function() end)
+            workspace:StepPhysics(.01)
+            assert(a.Connected and #probe:GetTouchingParts() == 1)
+        "#).exec().unwrap();
+        let id = world::instance_id(&lua.globals().get::<Value>("sensor").unwrap()).unwrap();
+        let start = ctx.borrow().sequence;
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":start+2,"actions":[
+                {"kind":"set","id":id,"sequence":start+1,"fields":{"CanTouch":false}},
+                {"kind":"set_property","id":id,"sequence":start+2,"property":"CanTouch","value":true}
+            ]
+        }), None).unwrap();
+        lua.load(r#"
+            assert(sensor.CanTouch and not a.Connected and changes.Connected)
+            assert(#probe:GetTouchingParts() == 0)
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load("assert(hits == 3, hits)").exec().unwrap();
+    }
+
+    #[test]
+    fn received_world_round_trip_ends_only_departing_contacts() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            preview = Instance.new("WorldModel", workspace)
+            sibling = Instance.new("Folder", workspace)
+            folder = Instance.new("Folder", workspace)
+            sensor = Instance.new("Part", workspace)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.Size = Vector3.one * 12
+            sensor.Position = Vector3.yAxis * 30
+            probe = Instance.new("Part", folder)
+            probe.Position = sensor.Position - Vector3.xAxis * 4
+            fixed = Instance.new("Part", workspace)
+            fixed.Position = sensor.Position + Vector3.xAxis * 4
+            events = {}
+            sensor.Touched:Connect(function(p)
+                if p == probe then table.insert(events, "+") end
+            end)
+            sensor.TouchEnded:Connect(function(p)
+                table.insert(events, if p == probe then "-" else "unexpected")
+            end)
+            workspace:StepPhysics(.01)
+            assert(#sensor:GetTouchingParts() == 2)
+        "#).exec().unwrap();
+        let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
+        let trip = |node: &str, away: &str, back: &str| {
+            let start = ctx.borrow().sequence;
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":start+2,"actions":[
+                    {"kind":"set","id":id(node),"sequence":start+1,"fields":{"Parent":id(away)}},
+                    {"kind":"set","id":id(node),"sequence":start+2,"fields":{"Parent":id(back)}}
+                ]
+            }), None).unwrap();
+        };
+        trip("folder","sibling","workspace");
+        lua.load("assert(#sensor:GetTouchingParts() == 2)").exec().unwrap();
+        for (node, back) in [("folder","workspace"), ("probe","folder")] {
+            trip(node,"preview",back);
+            lua.load(r#"
+                local parts = sensor:GetTouchingParts()
+                assert(#parts == 1 and parts[1] == fixed, "wrong contacts after transfer")
+                assert(#probe:GetTouchingParts() == 0)
+                workspace:StepPhysics(.01)
+                assert(#sensor:GetTouchingParts() == 2)
+            "#).exec().unwrap();
+        }
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"assert(table.concat(events) == "+-+-+", table.concat(events))"#).exec().unwrap();
+    }
+
+    #[test]
+    fn same_frame_world_round_trip_retires_contacts_before_reentry() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            local preview = Instance.new("WorldModel", workspace)
+            local folder = Instance.new("Folder", workspace)
+            local sensor = Instance.new("Part", workspace)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.Position = Vector3.yAxis * 30
+            local probe = Instance.new("Part", folder)
+            probe.Position = sensor.Position
+            events = {}
+            sensor.Touched:Connect(function(p)
+                if p == probe then table.insert(events, "+") end
+            end)
+            sensor.TouchEnded:Connect(function(p)
+                if p == probe then table.insert(events, "-") end
+            end)
+            workspace:StepPhysics(.01)
+            folder.Parent = Instance.new("Folder", workspace)
+            assert(#sensor:GetTouchingParts() == 1, "same world")
+            folder.Parent = preview
+            folder.Parent = workspace
+            assert(#sensor:GetTouchingParts() == 0, "stale folder contact")
+            assert(game:GetService("Stats").ContactsCount == 0)
+            workspace:StepPhysics(.01)
+            probe.Parent = nil
+            probe.Parent = folder
+            assert(#probe:GetTouchingParts() == 0, "stale detached contact")
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"assert(table.concat(events) == "+-+-+", table.concat(events))"#)
+            .exec().unwrap();
+    }
+
+    #[test]
+    fn manual_world_transfer_orders_departure_before_new_contact() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local preview = Instance.new("WorldModel", workspace)
+            local other = Instance.new("WorldModel", workspace)
+            local folder = Instance.new("Folder", workspace)
+            local sensor = Instance.new("Part", folder)
+            sensor.Anchored = true
+            sensor.CanCollide = false
+            sensor.Size = Vector3.one * 8
+            sensor.Position = Vector3.yAxis * 30
+            local probe = Instance.new("Part", folder)
+            probe.Position = sensor.Position
+            events = {}
+            sensor.Touched:Connect(function(p)
+                if p == probe then table.insert(events, "+") end
+            end)
+            sensor.TouchEnded:Connect(function(p)
+                if p == probe then table.insert(events, "-") end
+            end)
+            workspace:StepPhysics(.01)
+            for _, root in {preview, other, workspace} do
+                folder.Parent = root
+                root:StepPhysics(.01)
+                assert(#sensor:GetTouchingParts() == 1)
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"assert(table.concat(events) == "+-+-+-+", table.concat(events))"#)
+            .exec().unwrap();
+        assert_eq!(ensure_state(&lua).borrow().active_touches.len(), 1);
+    }
+
+    #[test]
+    fn crossing_world_boundaries_ends_each_live_contact_once() {
+        for from_preview in [false, true] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.globals().set("fromPreview", from_preview).unwrap();
+            lua.load(r#"
+                local preview = Instance.new("WorldModel", workspace)
+                origin = if fromPreview then preview else workspace
+                destination = if fromPreview then workspace else preview
+                sensor = Instance.new("Part", origin)
+                sensor.Anchored = true
+                sensor.CanCollide = false
+                sensor.Size = Vector3.one * 4
+                sensor.Position = Vector3.yAxis * 30
+                folder = Instance.new("Folder", origin)
+                probe = Instance.new("Part", folder)
+                probe.Position = sensor.Position
+                left, right = 0, 0
+                sensor.TouchEnded:Connect(function(other)
+                    if other == probe then left += 1 end
+                end)
+                probe.TouchEnded:Connect(function(other)
+                    if other == sensor then right += 1 end
+                end)
+                origin:StepPhysics(.01)
+                assert(#sensor:GetTouchingParts() == 1)
+                folder.Parent = destination
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 2, 0.01);
+            lua.load("origin:StepPhysics(.01)").exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 2, 0.01);
+            lua.load(r#"
+                assert(left == 1 and right == 1, origin.Name..": "..left.."/"..right)
+                assert(#sensor:GetTouchingParts() == 0 and #probe:GetTouchingParts() == 0)
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn inactive_preview_forgets_contacts_when_a_folder_leaves_its_world() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            preview = Instance.new("WorldModel", workspace)
+            folder = Instance.new("Folder", preview)
+            sensor = Instance.new("Part", preview)
+            sensor.Anchored = true
+            sensor.CanCollide = false
+            sensor.Size = Vector3.one * 4
+            sensor.Position = Vector3.yAxis * 30
+            probe = Instance.new("Part", folder)
+            probe.Position = sensor.Position
+            preview:StepPhysics(.01)
+            sensor.Touched:Connect(function() end)
+            assert(#sensor:GetTouchingParts() == 1, "no initial contact")
+            folder.Parent = workspace
+            probe.Position = Vector3.yAxis * 60
+            assert(#sensor:GetTouchingParts() == 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load(r#"
+            folder.Parent = preview
+            assert(#sensor:GetTouchingParts() == 0, "old preview contact resurfaced")
+            assert(#probe:GetTouchingParts() == 0)
+        "#).exec().unwrap();
+        assert!(ensure_state(&lua).borrow().active_touches.is_empty());
     }
 
     #[test]
@@ -12269,6 +14619,7 @@ mod tests {
             sensor.CanCollide = false
             sensor.Position = v(0,18,0)
             workspace.Gravity = 0
+            sensor.Touched:Connect(function() end)
             local function touches()
                 workspace:StepPhysics(.01, {sensor})
                 return sensor:GetTouchingParts()[1] == t
@@ -12281,6 +14632,7 @@ mod tests {
             sensor.CanTouch = false
             assert(not touches(), "disabled sensor still touching")
             sensor.CanTouch = true
+            sensor.Touched:Connect(function() end)
             t:Clear()
             t:FillBlock(center, size, Enum.Material.Water)
             assert(not touches(), "water counted as solid contact")
@@ -12350,6 +14702,7 @@ mod tests {
             pump_frames(&lua,&ctx,&sched,2,1./60.);
             lua.load(r#"
                 assert(starts==1,"starts "..starts.." fixed "..tostring(fixed))
+                a.Touched:Connect(function() end)
                 assert(b:GetTouchingParts()[1]==a and a:GetTouchingParts()[1]==b)
                 assert(a.AssemblyLinearVelocity==Vector3.zero and b.AssemblyLinearVelocity==Vector3.zero)
             "#).exec().unwrap();
@@ -12430,6 +14783,48 @@ mod tests {
             a:Destroy()
             assert(#floor:GetTouchingParts() == 0 and #a:GetTouchingParts() == 0)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn exclusion_storage_shares_single_peers_and_accounts_for_fanout() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            local function part(x)
+                local p=Instance.new("Part",workspace)
+                p.Position=Vector3.new(x,30,0)
+                return p
+            end
+            a,b,c=part(0),part(10),part(20)
+            local function rule(x,y)
+                local r=Instance.new("NoCollisionConstraint",workspace)
+                r.Part0=x; r.Part1=y
+                return r
+            end
+            ab=rule(a,b); duplicate=rule(b,a); ac=rule(a,c)
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        {
+            let st = state.borrow();
+            let pairs = &st.sleep_exclusions;
+            assert_eq!(pairs.len(), 3);
+            let (a, peers) = pairs.iter().find(|(_, p)| matches!(p, ExcludedPeers::Many(_))).unwrap();
+            assert!(matches!(peers, ExcludedPeers::Many(set) if set.len() == 2));
+            for (id, peer) in pairs.iter().filter(|(id, _)| *id != a) {
+                assert!(peers.contains(id));
+                assert!(matches!(peer, ExcludedPeers::One(key) if Arc::ptr_eq(key, a)));
+            }
+        }
+        let before = storage_bytes(&lua, &ctx).1;
+        lua.load("ac.Enabled=false; workspace:StepPhysics(.01)").exec().unwrap();
+        let st = state.borrow();
+        assert_eq!(st.sleep_exclusions.len(), 2);
+        assert!(st.sleep_exclusions.values().all(|p| matches!(p, ExcludedPeers::One(_))));
+        assert!(storage_bytes(&lua, &ctx).1 < before);
+        drop(st);
+        lua.load("b.Parent=nil; workspace:StepPhysics(.01)").exec().unwrap();
+        assert!(state.borrow().sleep_exclusions.is_empty());
     }
 
     #[test]
@@ -12583,6 +14978,7 @@ mod tests {
             box = part(0,4)
             probe = part(10,4)
             probe.CanCollide,probe.Massless = false,true
+            probe.Touched:Connect(function() end)
             local weld = Instance.new("WeldConstraint",workspace)
             weld.Part0,weld.Part1 = box,probe
             target = part(30,1)
@@ -12636,6 +15032,149 @@ mod tests {
     }
 
     #[test]
+    fn no_collision_pairs_report_transient_touches_without_impulses() {
+        for anchored in [true, false] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.globals().set("fixed", anchored).unwrap();
+            lua.load(r#"
+                workspace.Gravity = 0
+                local function part(x)
+                    local p = Instance.new("Part", workspace)
+                    p.Size = Vector3.one * .5
+                    p.Position = Vector3.new(x, 40, 0)
+                    return p
+                end
+                local a, b = part(-1), part(0)
+                b.Anchored = fixed
+                local ignore = Instance.new("NoCollisionConstraint", workspace)
+                ignore.Part0, ignore.Part1 = b, a
+                events = ""
+                a.Touched:Connect(function(p) if p == b then events ..= "+" end end)
+                a.TouchEnded:Connect(function(p) if p == b then events ..= "-" end end)
+                a.AssemblyLinearVelocity = Vector3.xAxis * 480
+                workspace:StepPhysics(1/240)
+                assert(math.abs(a.Position.X - 1) < .001)
+                assert(#a:GetTouchingParts() == 0)
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 2, 0.01);
+            let events: String = lua.globals().get("events").unwrap();
+            assert_eq!(events, "+-", "anchored={anchored}");
+        }
+    }
+
+    #[test]
+    fn world_model_contacts_follow_workspace_touch_group_policy() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
+        lua.load(r#"
+            workspace.Gravity = 0
+            preview = Instance.new("WorldModel", workspace)
+            local sensor = Instance.new("Part", preview)
+            sensor.Anchored, sensor.CanCollide = true, false
+            sensor.CollisionGroup = "Ghost"
+            sensor.Size = Vector3.one * 8
+            local probe = Instance.new("Part", preview)
+            events = ""
+            sensor.Touched:Connect(function(p) if p == probe then events ..= "+" end end)
+            sensor.TouchEnded:Connect(function(p) if p == probe then events ..= "-" end end)
+            function check(expected)
+                preview:StepPhysics(.01)
+                assert(#sensor:GetTouchingParts() == expected, "sensor "..expected)
+                assert(#probe:GetTouchingParts() == expected, "probe "..expected)
+            end
+        "#).exec().unwrap();
+        // The touch policy is global, but it filters against the active
+        // model matrix. Changing only the source must refresh existing pairs.
+        for (enabled, shared, expected) in [
+            (true, false, 1), (true, true, 0), (false, true, 1),
+            (true, true, 0), (true, false, 1),
+        ] {
+            world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(enabled),None).unwrap();
+            lua.load(format!("preview.UseWorkspaceCollisionGroups = {shared}; check({expected})")).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,1,0.01);
+        }
+        lua.load("assert(events == '+-+-+', events)").exec().unwrap();
+    }
+
+    #[test]
+    fn binary_collision_group_service_edits_reach_rays_and_saved_data() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        let data = json!({"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"});
+        world::set_engine_property(&ctx, "ws", "CollisionGroupData", data, None).unwrap();
+        let before = crate::rust_host::services::collision_group_data(&ctx);
+        lua.load(r#"
+            local phys = game:GetService("PhysicsService")
+            local floor = workspace.Baseplate
+            floor.CollisionGroup = "Ghost"
+            local function hit()
+                return workspace:Raycast(Vector3.yAxis * 3, -Vector3.yAxis * 6)
+            end
+            assert(not hit())
+            phys:CollisionGroupSetCollidable("Default", "Ghost", true)
+            assert(phys:CollisionGroupsAreCollidable("Default", "Ghost"))
+            assert(hit().Instance == floor)
+        "#).exec().unwrap();
+        let mut expected = before;
+        assert_eq!(expected.len(), 28);
+        expected[4] = 3;
+        expected[18] = 3;
+        assert_eq!(crate::rust_host::services::collision_group_data(&ctx), expected);
+    }
+
+    #[test]
+    fn host_group_patches_refresh_rays_and_sleeping_touch_pairs() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        let patch = |settings| ctx.borrow_mut().snapshot.patch_client_data(
+            [("workspaceSettings".to_owned(), settings)].into_iter().collect()
+        );
+        let blocked = "Default^0^1\\Ghost^1^2";
+        patch(json!({"CollisionGroups":blocked,"TouchesUseCollisionGroups":false}));
+        lua.load(r#"
+            phys=game:GetService("PhysicsService")
+            assert(not phys:CollisionGroupsAreCollidable("Default","Ghost"))
+            sensor=Instance.new("Part",workspace)
+            sensor.Anchored=true
+            sensor.CanCollide=false
+            sensor.CollisionGroup="Ghost"
+            sensor.Size=Vector3.one*4
+            sensor.Position=Vector3.yAxis
+            box=Instance.new("Part",workspace)
+            box.Size=Vector3.one*2
+            box.Position=Vector3.yAxis*4
+            box.AssemblyLinearVelocity=-Vector3.yAxis
+            events=""
+            sensor.Touched:Connect(function(p) if p==box then events..="+" end end)
+            sensor.TouchEnded:Connect(function(p) if p==box then events..="-" end end)
+            function hit()
+                local result=workspace:Raycast(Vector3.new(1.5,10,0),-Vector3.yAxis*12)
+                return result and result.Instance==sensor
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,40,1./60.);
+        lua.load("assert(events=='+' and not hit())").exec().unwrap();
+        patch(json!({"CollisionGroups":blocked,"TouchesUseCollisionGroups":true}));
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(events=='+-' and not hit())").exec().unwrap();
+        patch(json!({"CollisionGroups":"Default^0^3\\Ghost^1^3","TouchesUseCollisionGroups":true}));
+        lua.load("assert(hit(), 'stale ray filter')").exec().unwrap();
+        lua.load("assert(phys:CollisionGroupsAreCollidable('Default','Ghost'))").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(events=='+-+',events)").exec().unwrap();
+        patch(json!({
+            "CollisionGroupData":{"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"},
+            "CollisionGroups":"Default^0^3\\Ghost^1^3",
+            "TouchesUseCollisionGroups":true
+        }));
+        lua.load("assert(not hit(), 'binary matrix did not override legacy data')").exec().unwrap();
+        lua.load("assert(not phys:CollisionGroupsAreCollidable('Default','Ghost'))").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(events=='+-+-',events)").exec().unwrap();
+        world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();
+        patch(json!({"CollisionGroupData":{"$bytes_hex":"invalid"}}));
+        lua.load("assert(not hit(), 'received matrix lost priority')").exec().unwrap();
+    }
+
+    #[test]
     fn sleeping_sensor_pair_reacts_to_touch_filter_changes() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
@@ -12663,6 +15202,275 @@ mod tests {
         }
         let events:String=lua.load("return table.concat(events,',')").eval().unwrap();
         assert_eq!(events,"enter,exit,enter");
+    }
+
+    #[test]
+    fn large_load_cache_releases_storage_on_detach_and_world_replacement() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            group = Instance.new("Folder", workspace)
+            local function make(parent, i)
+                local p = Instance.new("Part", parent)
+                p.Position = Vector3.new(i*10,30,0)
+                local f = Instance.new("VectorForce", p)
+                f.RelativeTo = Enum.ActuatorRelativeTo.World
+                f.Attachment0 = Instance.new("Attachment", p)
+                f.Force = Vector3.xAxis * 5
+                return f
+            end
+            kept = make(workspace, 0)
+            for i = 1,128 do make(group, i) end
+            workspace:StepPhysics(.01)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        assert_eq!(state.borrow().loads.len(), 129);
+        let before = storage_bytes(&lua, &ctx).0;
+        lua.load("group.Parent = nil; assert(kept:GetDebugAppliedForce(0).X == 5)").exec().unwrap();
+        assert_eq!(state.borrow().loads.len(), 1);
+        assert!(state.borrow().loads.capacity() <= 16);
+        assert!(storage_bytes(&lua, &ctx).0 < before);
+        lua.load("group.Parent = workspace; workspace:StepPhysics(.01)").exec().unwrap();
+        let (_, replacement, _) = setup_world(Vec::new());
+        let mut st = state.borrow_mut();
+        assert_eq!(st.loads.len(), 129);
+        st.full_gravity_enabled = true;
+        st.ensure_world(&replacement);
+        assert!(st.full_gravity_enabled);
+        assert_eq!(st.loads.capacity(), 0);
+        assert_eq!(st.active_roots.capacity(), 0);
+        assert_eq!(st.surfaces.rows.capacity(), 0);
+    }
+
+    #[test]
+    fn detached_servos_release_unreached_samples_but_keep_arrivals() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            folder = Instance.new("Folder", workspace)
+            arrivals = 0
+            for i = 1, 128 do
+                local p = Instance.new("Part", folder)
+                p.Position = Vector3.new(i*10, 30, 0)
+                local m = Instance.new("BodyPosition", p)
+                m.Position = p.Position + Vector3.yAxis * (if i == 1 then 0 else 20)
+                if i == 1 then
+                    m.ReachedTarget:Connect(function() arrivals += 1 end)
+                else
+                    last = m
+                end
+            end
+            workspace:StepPhysics(.01)
+            assert(last:GetLastForce().Magnitude > 0)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        assert_eq!(state.borrow().positions.len(), 128);
+        lua.load("folder.Parent = nil").exec().unwrap();
+        assert_eq!(state.borrow().positions.len(), 1);
+        assert!(state.borrow().positions.capacity() <= 16);
+        lua.load(r#"
+            folder.Parent = workspace
+            assert(last:GetLastForce() == Vector3.zero)
+            workspace:StepPhysics(.01)
+            assert(last:GetLastForce().Magnitude > 0)
+            last.Parent = nil
+        "#).exec().unwrap();
+        assert_eq!(state.borrow().positions.len(), 127);
+        pump_frames(&lua, &ctx, &sched, 2, 0.01);
+        lua.load("assert(arrivals == 1, arrivals)").exec().unwrap();
+    }
+
+    #[test]
+    fn fallen_parts_keep_final_motion_but_not_solver_samples_on_reentry() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 10
+            workspace.FallenPartsDestroyHeight = -10
+            local p = Instance.new("Part", workspace)
+            p.Position = Vector3.new(100, -9.9, 0)
+            p.AssemblyLinearVelocity = -Vector3.yAxis * 20
+            local a = Instance.new("Attachment", p)
+            local force = Instance.new("VectorForce", p)
+            force.Attachment0 = a
+            force.RelativeTo = Enum.ActuatorRelativeTo.World
+            force.Force = Vector3.xAxis * 10
+            local servo = Instance.new("BodyPosition", p)
+            servo.Position = p.Position + Vector3.zAxis * 10
+            servo.MaxForce = Vector3.zAxis * 10
+            workspace:StepPhysics(.02)
+            assert(not p.Parent)
+            assert(p.Position.Y < -10 and p.CFrame.Position == p.Position, "pre-step pose")
+            assert(p.AssemblyLinearVelocity.Y < -20, "pre-step velocity")
+            p.Position = Vector3.yAxis * 40
+            p.Parent = workspace
+            assert(force:GetDebugAppliedForce(0) == Vector3.zero, "stale force")
+            assert(servo:GetLastForce() == Vector3.zero, "stale servo")
+            assert(#p:GetTouchingParts() == 0)
+            workspace:StepPhysics(.01)
+            assert(force:GetDebugAppliedForce(0).X == 10)
+            assert(servo:GetLastForce().Magnitude > 0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn falling_parts_detach_empty_model_ancestors_without_destroying_handles() {
+        let (lua, ctx, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            workspace.FallenPartsDestroyHeight = -10
+            local outer = Instance.new("Model", workspace)
+            local holder = Instance.new("Folder", outer)
+            local inner = Instance.new("Model", holder)
+            local metadata = Instance.new("StringValue", inner)
+            local function box(parent, x)
+                local p = Instance.new("Part", parent)
+                p.Position = Vector3.new(x,-20,0)
+                p.AssemblyLinearVelocity = -Vector3.yAxis
+                return p
+            end
+            local first, last = box(inner,0), box(inner,10)
+            local sibling = box(outer,20)
+            workspace:StepPhysics(.01,{first})
+            assert(not first.Parent and inner.Parent == holder and outer.Parent == workspace)
+            workspace:StepPhysics(.01,{last})
+            assert(not inner.Parent and not last.Parent, "empty inner model")
+            assert(metadata.Parent == inner and holder.Parent == outer and outer.Parent == workspace)
+            workspace:StepPhysics(.01,{sibling})
+            assert(not outer.Parent and not sibling.Parent, "empty outer model")
+            first.Position = Vector3.yAxis * 30
+            first.Parent = inner
+            inner.Parent = holder
+            outer.Parent = workspace
+            assert(first:IsDescendantOf(workspace))
+        "#).exec().unwrap();
+        assert!(ensure_state(&lua).borrow().active_roots.is_empty());
+        assert!(ctx.borrow().nodes.is_live("ws"));
+    }
+
+    #[test]
+    fn world_model_obeys_workspace_fall_height_switch_and_step_selection() {
+        let (lua, _, _) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity = 0
+            workspace.FallenPartsDestroyHeight = -10
+            workspace.FallHeightEnabled = false
+            local preview = Instance.new("WorldModel")
+            local function box(x, y)
+                local p = Instance.new("Part", preview)
+                p.Position = Vector3.new(x, y, 0)
+                p.AssemblyLinearVelocity = -Vector3.yAxis
+                return p
+            end
+            local low, other, high = box(0,-20), box(10,-20), box(20,10)
+            preview:StepPhysics(.01)
+            assert(low.Parent == preview and other.Parent == preview, "disabled cleanup")
+            assert(low.Position.Y < -20, "disabled cleanup stopped motion")
+            workspace.FallHeightEnabled = true
+            preview:StepPhysics(.01, {low})
+            assert(not low.Parent and other.Parent == preview, "filtered cleanup")
+            preview:StepPhysics(.01)
+            assert(not other.Parent and high.Parent == preview, "height threshold")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn weightless_sleep_is_local_to_each_assembly_in_still_fluids() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        world::set_engine_property(&ctx, "ws", "FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            workspace.Terrain:FillBlock(CFrame.new(0,48,0),Vector3.one*16,Enum.Material.Water)
+            local function part(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one*2
+                p.Position=Vector3.new(x,48,0)
+                return p
+            end
+            wet,dry=part(0),part(20)
+            local pivot=part(40)
+            pivot.Anchored=true
+            rotor=part(44)
+            local a=Instance.new("Attachment",pivot)
+            a.Position=Vector3.xAxis*4
+            local hinge=Instance.new("HingeConstraint",pivot)
+            hinge.Attachment0,hinge.Attachment1=a,Instance.new("Attachment",rotor)
+            hinge.ActuatorType=Enum.ActuatorType.Motor
+            hinge.AngularVelocity,hinge.MotorMaxTorque=2,10000
+            workspace:StepPhysics(1/60)
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,4,1./60.);
+        lua.load("assert(rotor.AssemblyAngularVelocity.Magnitude>1)").exec().unwrap();
+        let state=ensure_state(&lua);
+        assert_eq!(state.borrow().sleeping.len(),2);
+        lua.load("workspace.GlobalWind=Vector3.xAxis*100").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        lua.load("assert(wet.AssemblyLinearVelocity.X>0 and dry.AssemblyLinearVelocity.X>0)").exec().unwrap();
+    }
+
+    #[test]
+    fn stationary_free_body_sleeps_in_zero_gravity_and_wakes_on_gravity_restore() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            box=Instance.new("Part",workspace)
+            box.Position=Vector3.yAxis*50
+            box.AssemblyLinearVelocity=Vector3.xAxis
+        "#).exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("box.AssemblyLinearVelocity=Vector3.zero").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        let before=simulation_runs(&lua);
+        pump_frames(&lua,&ctx,&sched,12,1./60.);
+        assert_eq!(simulation_runs(&lua),before,"weightless idle solver");
+        lua.load("box.AssemblyLinearVelocity=Vector3.xAxis*.005; start=box.Position.X").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("assert(box.Position.X>start+.0003,'lost slow drift'); box.AssemblyLinearVelocity=Vector3.zero").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,3,1./60.);
+        assert_eq!(ensure_state(&lua).borrow().sleeping.len(),1);
+        lua.load("workspace.Gravity=60").exec().unwrap();
+        pump_frames(&lua,&ctx,&sched,2,1./60.);
+        lua.load("assert(box.Position.Y<50 and box.AssemblyLinearVelocity.Y<0,'gravity did not wake box')").exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_physics_observes_host_wind_and_fall_height_without_node_writes() {
+        for wind in [false, true] {
+            let (lua, ctx, sched) = setup_world(Vec::new());
+            lua.load(r#"
+                box=Instance.new("Part",workspace)
+                box.Size=Vector3.one*2
+                box.Position=Vector3.yAxis*4
+                box.AssemblyLinearVelocity=-Vector3.yAxis
+                box.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            "#).exec().unwrap();
+            pump_frames(&lua,&ctx,&sched,60,1./60.);
+            let state = ensure_state(&lua);
+            assert_eq!(state.borrow().sleeping.len(), 1);
+            let before = simulation_runs(&lua);
+            let epoch = ctx.borrow().nodes.epoch();
+            let patch = |key: &str, value| ctx.borrow_mut().snapshot.patch_client_data(
+                [(key.to_owned(), value)].into_iter().collect()
+            );
+            let revision = ctx.borrow().snapshot.workspace_revision;
+            patch("translations", json!({}));
+            assert_eq!(ctx.borrow().snapshot.workspace_revision, revision);
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            assert_eq!(simulation_runs(&lua), before);
+            patch("workspaceSettings", if wind {
+                json!({"FluidForces":"Experimental","GlobalWind":[200,0,0],"AirDensity":0.1})
+            } else {
+                json!({"FallenPartsDestroyHeight":2})
+            });
+            assert_eq!(ctx.borrow().nodes.epoch(), epoch);
+            pump_frames(&lua,&ctx,&sched,2,1./60.);
+            assert!(simulation_runs(&lua)>before);
+            lua.load(if wind {
+                "assert(box.AssemblyLinearVelocity.X>0,'wind did not wake box')"
+            } else {
+                "assert(not box.Parent,'missed raised cutoff')"
+            }).exec().unwrap();
+        }
     }
 
     #[test]
@@ -13016,6 +15824,322 @@ mod tests {
     }
 
     #[test]
+    fn internal_drives_sleep_until_weld_release() {
+        for class in ["LinearVelocity","AngularVelocity","AlignPosition","AlignOrientation","LineForce","RodConstraint"] {
+            let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("kind",class).unwrap();
+            lua.load(r#"
+                local function part(x)
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,3,0)
+                    return p
+                end
+                first,second=part(0),part(4)
+                weld=Instance.new("WeldConstraint",workspace)
+                weld.Part0,weld.Part1=first,second
+                local d=Instance.new(kind,workspace)
+                d.Attachment0=Instance.new("Attachment",first)
+                d.Attachment1=Instance.new("Attachment",second)
+                if kind=="LinearVelocity" then
+                    d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                    d.VectorVelocity=Vector3.yAxis*10
+                    d.ForceLimitsEnabled=false
+                elseif kind=="AngularVelocity" then
+                    d.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                    d.MaxTorque=10000
+                    d.AngularVelocity=Vector3.yAxis*10
+                elseif kind=="AlignOrientation" then
+                    d.Attachment1.CFrame=CFrame.Angles(0,1,0)
+                elseif kind=="RodConstraint" then
+                    d.Length=3
+                end
+                workspace:StepPhysics(.5)
+            "#).exec().unwrap();
+            for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            let before = simulation_runs(&lua);
+            for i in 0..8 {
+                lua.globals().set("tickNumber",i).unwrap();
+                lua.load("workspace:SetAttribute('tickNumber', tickNumber)").exec().unwrap();
+                step_auto(&lua,&ctx,1./60.).unwrap();
+            }
+            assert_eq!(simulation_runs(&lua),before,"{class} woke a rigid assembly");
+            lua.load("weld.Enabled=false").exec().unwrap();
+            step_auto(&lua,&ctx,1./60.).unwrap();
+            assert!(simulation_runs(&lua)>before,"{class} ignored weld release");
+        }
+    }
+
+    #[test]
+    fn passive_position_observers_sleep_rearm_and_restore_force() {
+        let (lua,ctx,sched) = setup_world(Vec::new());
+        lua.load(r#"
+            box = Instance.new("Part",workspace)
+            box.Size = Vector3.one*2
+            box.CFrame = CFrame.new(0,4,0)
+            monitor = Instance.new("BodyPosition",box)
+            monitor.MaxForce = Vector3.zero
+            monitor.Position = Vector3.new(0,20,0)
+            arrivals = 0
+            monitor.ReachedTarget:Connect(function() arrivals += 1 end)
+            workspace:StepPhysics(.5)
+        "#).exec().unwrap();
+        let state = ensure_state(&lua);
+        let idle = || {
+            pump_frames(&lua,&ctx,&sched,4,1./60.);
+            let before = state.borrow().runs;
+            for i in 0..12 {
+                lua.globals().set("tickNumber",i).unwrap();
+                lua.load("workspace:SetAttribute('tickNumber', tickNumber)").exec().unwrap();
+                step_auto(&lua,&ctx,1./60.).unwrap();
+            }
+            assert_eq!(state.borrow().runs,before,"passive servo woke a resting box");
+        };
+        idle();
+        lua.load("assert(arrivals==0); monitor.Position=box.Position").exec().unwrap();
+        idle();
+        lua.load(r#"
+            assert(arrivals==1,arrivals)
+            monitor.P, monitor.D = 0, 0
+            monitor.MaxForce = Vector3.one*40000
+            monitor.Position = box.Position + Vector3.yAxis*10
+        "#).exec().unwrap();
+        idle();
+        lua.load("monitor.Position = box.Position").exec().unwrap();
+        idle();
+        lua.load(r#"
+            assert(arrivals==2,arrivals)
+            assert(monitor:GetLastForce()==Vector3.zero)
+            monitor.Position = box.Position + Vector3.yAxis*10
+            monitor.P = 10000
+        "#).exec().unwrap();
+        step_auto(&lua,&ctx,1./60.).unwrap();
+        lua.load("assert(monitor:GetLastForce().Y>0 and box.AssemblyLinearVelocity.Y>0)").exec().unwrap();
+        lua.load("monitor.MaxForce = Vector3.zero").exec().unwrap();
+        step_auto(&lua,&ctx,1./60.).unwrap();
+        lua.load("assert(monitor:GetLastForce()==Vector3.zero)").exec().unwrap();
+    }
+
+    #[test]
+    fn sleeping_brake_releases_final_impulse_on_next_automatic_frame() {
+        let (lua,ctx,_) = setup_world(Vec::new());
+        lua.load(r#"
+            box=Instance.new("Part",workspace)
+            box.Size=Vector3.one*2
+            box.CFrame=CFrame.new(0,1,0)
+            brake=Instance.new("LinearVelocity",box)
+            brake.Attachment0=Instance.new("Attachment",box)
+            brake.RelativeTo=Enum.ActuatorRelativeTo.World
+            brake.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+            brake.LineDirection=Vector3.xAxis
+            brake.ForceLimitsEnabled=false
+            brake.LineVelocity=0
+            workspace:StepPhysics(.1)
+        "#).exec().unwrap();
+        for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+        lua.load("box.AssemblyLinearVelocity=Vector3.xAxis*3").exec().unwrap();
+        step_auto(&lua,&ctx,1./240.).unwrap();
+        lua.load(r#"
+            assert(brake:GetDebugAppliedForce(0).X < -1,"no braking impulse")
+            assert(box.AssemblyLinearVelocity.Magnitude < .001,"did not stop")
+        "#).exec().unwrap();
+        let before = simulation_runs(&lua);
+        step_auto(&lua,&ctx,1./60.).unwrap();
+        lua.load("assert(brake:GetDebugAppliedForce(0)==Vector3.zero,'stale braking impulse')").exec().unwrap();
+        assert_eq!(simulation_runs(&lua), before);
+    }
+
+    #[test]
+    fn stopped_drive_retires_last_force_and_off_center_torque() {
+        let (lua,ctx,_) = setup_world(Vec::new());
+        lua.load(r#"
+            local box=Instance.new("Part",workspace)
+            box.Size=Vector3.one*2
+            box.CFrame=CFrame.new(0,1,0)
+            force=Instance.new("VectorForce",box)
+            force.RelativeTo=Enum.ActuatorRelativeTo.World
+            force.Attachment0=Instance.new("Attachment",box)
+            force.Attachment0.Position=Vector3.xAxis*.5
+            force.Force=-Vector3.yAxis*8
+            workspace:StepPhysics(.1)
+            assert(force:GetDebugAppliedForce(0).Y < -7)
+            assert(force:GetDebugAppliedTorque(0).Z < -3)
+            force.Force=Vector3.zero
+        "#).exec().unwrap();
+        for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+        lua.load(r#"
+            assert(force:GetDebugAppliedForce(0)==Vector3.zero,"stale force")
+            assert(force:GetDebugAppliedTorque(0)==Vector3.zero,"stale torque")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn resting_velocity_brakes_sleep_and_wake_on_target_edits() {
+        for (welded, class) in [false, true].into_iter().flat_map(|welded|
+            ["BodyVelocity", "BodyAngularVelocity", "BodyGyro", "Line", "Plane", "Vector", "AngularVelocity"]
+                .map(|class| (welded, class)))
+        {
+            let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("welded",welded).unwrap();
+            lua.globals().set("motorClass",class).unwrap();
+            lua.load(r#"
+                box=Instance.new("Part",workspace)
+                box.Size=Vector3.one*2
+                box.CFrame=CFrame.new(0,4,0)
+                local mount=box
+                if welded then
+                    box.RootPriority=127
+                    mount=Instance.new("Part",workspace)
+                    mount.Size=Vector3.one
+                    mount.CFrame=box.CFrame
+                    mount.Massless=true
+                    mount.CanCollide=false
+                    local joint=Instance.new("WeldConstraint",box)
+                    joint.Part0,joint.Part1=box,mount
+                    assert(mount.AssemblyRootPart==box)
+                end
+                linear=motorClass=="Line" or motorClass=="Plane" or motorClass=="Vector"
+                motor=Instance.new(if linear then "LinearVelocity" else motorClass,mount)
+                if linear or motorClass=="AngularVelocity" then
+                    motor.Attachment0=Instance.new("Attachment",mount)
+                    motor.RelativeTo=Enum.ActuatorRelativeTo.World
+                end
+                if linear then
+                    motor.VelocityConstraintMode=Enum.VelocityConstraintMode[motorClass]
+                    motor.MaxForce=4000
+                    motor.LineDirection=Vector3.xAxis
+                    motor.PrimaryTangentAxis=Vector3.xAxis
+                    motor.SecondaryTangentAxis=Vector3.zAxis
+                    motor.LineVelocity=0
+                    motor.PlaneVelocity=Vector2.zero
+                    motor.VectorVelocity=Vector3.zero
+                    if motorClass=="Vector" then
+                        motor.ForceLimitsEnabled=true
+                        motor.ForceLimitMode=Enum.ForceLimitMode.PerAxis
+                        motor.MaxAxesForce=Vector3.new(4000,0,4000)
+                    end
+                elseif motorClass=="AngularVelocity" then
+                    motor.MaxTorque=4000
+                    motor.AngularVelocity=Vector3.zero
+                elseif motorClass=="BodyVelocity" then
+                    motor.maxForce=Vector3.new(4000,0,4000)
+                    motor.velocity=Vector3.zero
+                elseif motorClass=="BodyGyro" then
+                    motor.P=0
+                    motor.maxTorque=Vector3.one*4000
+                    motor.cframe=CFrame.Angles(0,1,0)
+                else
+                    motor.angularvelocity=Vector3.zero
+                end
+                workspace:StepPhysics(.5)
+            "#).exec().unwrap();
+            for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            let before = simulation_runs(&lua);
+            for tick in 0..12 {
+                lua.globals().set("tickNumber",tick).unwrap();
+                lua.load("workspace:SetAttribute('tickNumber',tickNumber)").exec().unwrap();
+                step_auto(&lua,&ctx,1./60.).unwrap();
+            }
+            assert_eq!(simulation_runs(&lua), before, "{class} welded={welded} kept a resting box awake");
+            lua.load(r#"
+                if motorClass=="BodyVelocity" then motor.velocity=Vector3.xAxis*8
+                elseif motorClass=="Line" then motor.LineVelocity=8
+                elseif motorClass=="Plane" then motor.PlaneVelocity=Vector2.new(8,0)
+                elseif motorClass=="Vector" then motor.VectorVelocity=Vector3.xAxis*8
+                elseif motorClass=="AngularVelocity" then motor.AngularVelocity=Vector3.yAxis*8
+                elseif motorClass=="BodyGyro" then motor.P=2000
+                else motor.angularvelocity=Vector3.yAxis*8 end
+            "#).exec().unwrap();
+            step_auto(&lua,&ctx,1./60.).unwrap();
+            lua.load(r#"
+                if linear or motorClass=="BodyVelocity" then assert(box.AssemblyLinearVelocity.X>0)
+                else assert(box.AssemblyAngularVelocity.Y>0) end
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn zero_target_velocity_drives_wake_for_gravity_and_moving_references() {
+        for angular in [false,true] {
+            let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("angular",angular).unwrap();
+            lua.load(r#"
+                box=Instance.new("Part",workspace)
+                box.Size=Vector3.one*2
+                box.CFrame=CFrame.new(0,4,0)
+                ref=Instance.new("Part",workspace)
+                ref.Anchored=true
+                ref.CFrame=CFrame.new(20,10,0)
+                motor=Instance.new(if angular then "AngularVelocity" else "LinearVelocity",box)
+                motor.Attachment0=Instance.new("Attachment",box)
+                motor.Attachment1=Instance.new("Attachment",ref)
+                motor.RelativeTo=Enum.ActuatorRelativeTo.World
+                if angular then
+                    motor.MaxTorque=4000
+                    motor.AngularVelocity=Vector3.zero
+                else
+                    motor.VelocityConstraintMode=Enum.VelocityConstraintMode.Line
+                    motor.LineDirection=Vector3.xAxis
+                    motor.LineVelocity=0
+                    motor.MaxForce=4000
+                end
+                workspace:StepPhysics(.5)
+            "#).exec().unwrap();
+            for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            if !angular {
+                let before = simulation_runs(&lua);
+                lua.load("motor.LineDirection=Vector3.yAxis").exec().unwrap();
+                step_auto(&lua,&ctx,1./60.).unwrap();
+                assert!(simulation_runs(&lua)>before, "vertical brake must sample gravity");
+                lua.load("motor.LineDirection=Vector3.xAxis").exec().unwrap();
+                for _ in 0..5 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            }
+            lua.load(r#"
+                motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+                if angular then ref.AssemblyAngularVelocity=Vector3.yAxis*5
+                else ref.AssemblyLinearVelocity=Vector3.xAxis*5 end
+            "#).exec().unwrap();
+            step_auto(&lua,&ctx,1./60.).unwrap();
+            lua.load(r#"
+                if angular then assert(box.AssemblyAngularVelocity.Y>0)
+                else assert(box.AssemblyLinearVelocity.X>0) end
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn idle_angular_motors_allow_sleep_and_wake_on_gain_changes() {
+        for class in ["BodyAngularVelocity","BodyGyro"] {
+            let (lua,ctx,_) = setup_world(Vec::new());
+            lua.globals().set("motorClass",class).unwrap();
+            lua.load(r#"
+                box = Instance.new("Part",workspace)
+                box.Size = Vector3.one*2
+                box.CFrame = CFrame.new(0,4,0)
+                motor = Instance.new(motorClass,box)
+                motor.P = 0
+                motor.MaxTorque = Vector3.one*4000
+                if motorClass=="BodyGyro" then
+                    motor.D = 0
+                    motor.CFrame = CFrame.Angles(0,1,0)
+                else
+                    motor.AngularVelocity = Vector3.yAxis*5
+                end
+                workspace:StepPhysics(.5)
+            "#).exec().unwrap();
+            let state = ensure_state(&lua);
+            for _ in 0..4 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            let before = state.borrow().runs;
+            for _ in 0..12 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+            assert_eq!(state.borrow().runs,before,"{class} kept a resting box awake");
+            lua.load("motor.P = 2000").exec().unwrap();
+            step_auto(&lua,&ctx,1./60.).unwrap();
+            assert!(state.borrow().runs>before,"{class} failed to wake");
+            lua.load("assert(math.abs(box.AssemblyAngularVelocity.Y) > .01, motorClass)").exec().unwrap();
+        }
+    }
+
+    #[test]
     fn animated_values_do_not_wake_resting_contacts() {
         let (lua, ctx, _) = setup_world(Vec::new());
         lua.load(r#"
@@ -13184,6 +16308,33 @@ mod tests {
     }
 
     #[test]
+    fn filtered_steps_keep_support_after_incomplete_weld_walk() {
+        let part = |id: &str, y: f64| json!({
+            "id":id,"class_name":"Part","name":id,"parent":"ws",
+            "properties":{"Anchored":false,"CanCollide":true,"CanTouch":true,
+                "Size":{"$vector3":[2,2,2]},
+                "Position":{"$vector3":[0,y,0]},
+                "CFrame":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}
+        });
+        let (lua, ctx, _) = setup_world(vec![
+            part("Box",26.), part("Support",20.), part("Other",5.),
+            json!({"id":"ab","class_name":"WeldConstraint","parent":"ws",
+                "properties":{"Part0":{"$ref":"Box"},"Part1":{"$ref":"Support"},"Enabled":true}}),
+            json!({"id":"bc","class_name":"WeldConstraint","parent":"ws",
+                "properties":{"Part0":{"$ref":"Support"},"Part1":{"$ref":"Other"},"Enabled":null}}),
+        ]);
+        let graph = joint_graph::Graph::build(&ctx, joint_graph::Scope::Rigid).unwrap();
+        assert!(graph.active("ab").unwrap());
+        assert!(graph.connected("Box",true).is_err());
+        lua.load(r#"
+            local box=workspace.Box
+            for i=1,5 do workspace:StepPhysics(.1,{box}) end
+            assert(math.abs(box.Position.Y-22)<.05,"lost support: "..box.Position.Y)
+            assert(workspace.Support.Position.Y==20)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn filtered_steps_collide_with_unselected_bodies_without_moving_them() {
         let (lua, _, _) = setup_world(Vec::new());
         lua.load(r#"
@@ -13218,6 +16369,7 @@ mod tests {
             local sensor = Instance.new("Part", workspace)
             sensor.CFrame = CFrame.new(5,12,3)
             sensor.CanCollide = false
+            sensor.Touched:Connect(function() end)
             local box = Instance.new("Part", workspace)
             box.CFrame = sensor.CFrame
             workspace:StepPhysics(0.01, {box})
@@ -13359,6 +16511,61 @@ mod tests {
             scene.trigger(i, true);
         }
         assert_eq!(nearby(&scene), [32, 60, 63]);
+    }
+
+    #[test]
+    fn humanoid_union_mesh_supports_platforms_but_not_gap() {
+        for x in [0, -8, 8] {
+            let (lua,ctx,sched) = hero_with_map(vec![json!({
+                "id":"platform","class_name":"UnionOperation","name":"Platform","parent":"ws",
+                "properties":{"Anchored":true,"CanCollide":true,
+                    "Size":{"$vector3":[24,2,8]},
+                    "CFrame":{"$cframe":{"position":[0,19,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                    "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
+            })]);
+            lua.globals().set("x", x).unwrap();
+            lua.load(r#"
+                root = workspace.Hero.HumanoidRootPart
+                root.CFrame = CFrame.new(x,28,0)
+                workspace.Hero.Humanoid.WalkSpeed = 1
+                workspace.Hero.Humanoid:Move(Vector3.zAxis)
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            lua.load(r#"
+                if x == 0 then assert(root.Position.Y < 15, root.Position.Y)
+                else assert(math.abs(root.Position.Y - 23) < .02, root.Position.Y) end
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn humanoid_baked_mesh_supports_platforms_but_not_gap() {
+        for x in [0, -8, 8] {
+            let (lua, ctx, sched) = hero_world();
+            lua.globals().set("x", x).unwrap();
+            lua.load(r#"
+                local model = Instance.new("Model")
+                for _,offset in {-8,8} do
+                    local p = Instance.new("Part",model)
+                    p.Size = Vector3.new(8,2,8)
+                    p.Anchored = true
+                    p.CFrame = CFrame.new(offset,19,0)
+                end
+                local platform = game:GetService("GeometryService"):BakeToMeshAsync(model)
+                platform.Anchored = true
+                platform.Parent = workspace
+                platform.CFrame = CFrame.new(30,19,0)*CFrame.Angles(0,math.pi/2,0)
+                root = workspace.Hero.HumanoidRootPart
+                root.CFrame = CFrame.new(30,28,x)
+                workspace.Hero.Humanoid.WalkSpeed = 1
+                workspace.Hero.Humanoid:Move(Vector3.xAxis)
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            lua.load(r#"
+                if x == 0 then assert(root.Position.Y < 15, root.Position.Y)
+                else assert(math.abs(root.Position.Y - 23) < .02, root.Position.Y) end
+            "#).exec().unwrap();
+        }
     }
 
     #[test]
@@ -14119,6 +17326,130 @@ mod tests {
                 end
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn moving_baked_channel_hits_fixed_and_moving_parts_while_sliding() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            reports={}
+            local angles={0,math.pi/2,.47}
+            for i=1,12 do
+                local angle=angles[(i-1)%3+1]
+                local fixed=i<=3
+                local model=Instance.new("Model")
+                local function tile(x,y,w,h)
+                    local p=Instance.new("Part",model)
+                    p.Size=Vector3.new(w,h,4)
+                    p.Position=Vector3.new(x,y,0)
+                end
+                tile(0,-1,12,1)
+                tile(0,1,12,1)
+                tile(.5,0,1,1)
+                local channel=g:BakeToMeshAsync(model)
+                local frame=CFrame.new(0,32,40*i)*CFrame.Angles(0,0,angle)
+                channel.CFrame=frame*channel.CFrame
+                channel.Anchored=false
+                channel.Parent=workspace
+                channel.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                local stop=Instance.new("Part")
+                stop.Size=Vector3.one
+                if i>6 then
+                    local cube=Instance.new("Model")
+                    stop.Parent=cube
+                    stop=g:BakeToMeshAsync(cube)
+                end
+                stop.Parent=workspace
+                stop.Anchored=fixed
+                stop.CFrame=frame*CFrame.new(-2.5,0,0)
+                stop.CustomPhysicalProperties=channel.CustomPhysicalProperties
+                channel:BindToCollisionSummaries(function(rows)
+                    for _,row in rows do
+                        if row.Part1==stop and row.Normal:Dot(frame.RightVector)>.999 then
+                            reports[i]=row.Area
+                        end
+                    end
+                end)
+                local start=channel.Position
+                local approach=fixed and 1200 or 400
+                channel.AssemblyLinearVelocity=-frame.RightVector*approach
+                if not fixed then stop.AssemblyLinearVelocity=frame.RightVector*800 end
+                local fraction=fixed and 1 or stop.AssemblyMass/(stop.AssemblyMass+channel.AssemblyMass)
+                local expected=2400*fraction-approach
+                local parts=fixed and {channel} or (i>9 and {stop,channel} or {channel,stop})
+                workspace:StepPhysics(1/240,parts)
+                local v=frame:VectorToObjectSpace(channel.AssemblyLinearVelocity)
+                local delta=frame:VectorToObjectSpace(channel.Position-start)
+                assert((v-Vector3.xAxis*expected).Magnitude<.1,i..": velocity "..tostring(v).." expected "..expected)
+                assert((delta-Vector3.xAxis*(expected/400-approach/600)).Magnitude<.001,i..": travel "..tostring(delta))
+                if not fixed then
+                    local relative=frame:VectorToObjectSpace(channel.AssemblyLinearVelocity-stop.AssemblyLinearVelocity)
+                    assert((relative-Vector3.xAxis*1200).Magnitude<.1,i..": relative "..tostring(relative))
+                    assert(stop.AssemblyAngularVelocity.Magnitude<.1)
+                end
+                assert(channel.AssemblyAngularVelocity.Magnitude<.1)
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,12 do assert(reports[i] and math.abs(reports[i]-1)<.001,i..': '..tostring(reports[i])) end").exec().unwrap();
+    }
+
+    #[test]
+    fn sliding_on_baked_floor_reports_wall_impact_in_same_mesh() {
+        let (lua, _world, sched) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local g=game:GetService("GeometryService")
+            reports={}
+            for i,angle in {0,.47,0,.47} do
+                local model=Instance.new("Model")
+                local function tile(position,size)
+                    local p=Instance.new("Part",model)
+                    p.Anchored=true
+                    p.Size=size
+                    p.Position=position
+                end
+                tile(Vector3.new(0,-.5,0),Vector3.new(20,1,8))
+                tile(Vector3.new(.5,2,0),Vector3.new(1,4,8))
+                local frame=CFrame.new(0,40*i,0)*CFrame.Angles(0,0,angle)
+                local wall=g:BakeToMeshAsync(model)
+                wall.CFrame=frame*wall.CFrame
+                wall.Anchored=true
+                wall.Parent=workspace
+                wall.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                local body=Instance.new("Part")
+                body.Size=Vector3.one
+                if i>2 then
+                    local cube=Instance.new("Model")
+                    body.Parent=cube
+                    body=g:BakeToMeshAsync(cube)
+                end
+                body.Anchored=false
+                body.Parent=workspace
+                body.CFrame=frame*CFrame.new(-2.5,.5,0)
+                body.CustomPhysicalProperties=wall.CustomPhysicalProperties
+                body:BindToCollisionSummaries(function(rows)
+                    for _,row in rows do
+                        if row.Part1==wall and row.Normal:Dot(-frame.RightVector)>.999 then
+                            reports[i]=row.Area
+                        end
+                    end
+                end)
+                body.AssemblyLinearVelocity=frame.RightVector*1200
+                workspace:StepPhysics(1/240,{body})
+                local v=frame:VectorToObjectSpace(body.AssemblyLinearVelocity)
+                local p=frame:PointToObjectSpace(body.Position)
+                assert((v+Vector3.xAxis*1200).Magnitude<.1,i..": velocity "..tostring(v))
+                assert((p-Vector3.new(-3.5,.5,0)).Magnitude<.001,i..": position "..tostring(p))
+                assert(body.AssemblyAngularVelocity.Magnitude<.1)
+            end
+        "#).exec().unwrap();
+        let result = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load("for i=1,4 do assert(reports[i] and math.abs(reports[i]-1)<.001,i..': '..tostring(reports[i])) end").exec().unwrap();
     }
 
     #[test]
@@ -16895,6 +20226,105 @@ mod tests {
             local updated=slide()
             for _,speed in updated do assert(math.abs(speed-s[2])<.01,"stale material") end
         "#).exec().unwrap();
+    }
+
+    fn terrain_platforms(material: i32) -> serde_json::Value {
+        json!({
+                "id":"land","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+                "properties":{"CanCollide":true,"CollisionGeometry":{
+                    "kind":"triangle_mesh","material":material,
+                    "vertices":[[-12,20,-4],[-12,20,4],[-4,20,4],[-4,20,-4],
+                                [4,18,-4],[4,18,4],[12,18,4],[12,18,-4]],
+                    "triangles":[[0,1,2],[0,2,3],[4,5,6],[4,6,7]]
+                }}
+        })
+    }
+
+    #[test]
+    fn floor_material_on_received_mesh_follows_hit_material_and_local_override() {
+        let (lua, ctx, sched) = hero_with_map(vec![json!({
+            "id":"panel","class_name":"MeshPart","name":"Panel","parent":"ws","server_owned":true,
+            "properties":{"Anchored":true,"CanCollide":true,"CanQuery":true,
+                "CFrame":{"$cframe":{"position":[0,19,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "Size":{"$vector3":[64,2,24]},
+                "Material":{"$enum":{"type":"Material","value":1088}},
+                "CollisionGeometry":{"kind":"triangle_mesh","material":1280,
+                    "vertices":[[-32,20,-12],[-32,20,12],[32,20,12],[32,20,-12]],
+                    "triangles":[[0,1,2],[0,2,3]]}}
+        })]);
+        lua.load(r#"
+            h = workspace.Hero.Humanoid
+            workspace.Hero.HumanoidRootPart.CFrame = CFrame.new(0,28,0)
+            h.WalkSpeed = 1
+            h:Move(Vector3.zAxis)
+            function check(expected)
+                local v = Vector3.new
+                local ray = workspace:Raycast(v(8,25,0),v(0,-10,0))
+                assert(ray.Material == expected, tostring(ray.Material))
+                assert(h.FloorMaterial == expected, tostring(h.FloorMaterial))
+                local path = game:GetService("PathfindingService"):CreatePath({
+                    AgentCanJump=false, Costs={Grass=math.huge}
+                })
+                path:ComputeAsync(v(-20,22,6),v(20,22,6))
+                assert(path.Status == (if expected == Enum.Material.Grass then Enum.PathStatus.NoPath else Enum.PathStatus.Success),
+                    tostring(path.Status))
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+        lua.load("check(Enum.Material.Grass); workspace.Panel.Material = Enum.Material.Wood").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 3, 1./60.);
+        lua.load("check(Enum.Material.Wood)").exec().unwrap();
+    }
+
+    #[test]
+    fn humanoid_terrain_mesh_lands_on_faces_and_falls_through_gap() {
+        for (x, floor) in [(-8, 20), (8, 18), (0, 0)] {
+            let (lua, ctx, sched) = hero_with_map(vec![terrain_platforms(896)]);
+            lua.globals().set("x", x).unwrap();
+            lua.globals().set("floor", floor).unwrap();
+            lua.load(r#"
+                root = workspace.Hero.HumanoidRootPart
+                root.CFrame = CFrame.new(x, 28, 0)
+                workspace.Hero.Humanoid:Move(Vector3.new(0, 0, .05))
+                workspace.Hero.Humanoid.WalkSpeed = 1
+            "#).exec().unwrap();
+            pump_frames(&lua, &ctx, &sched, 40, 1./60.);
+            lua.load(r#"
+                local y = root.Position.Y
+                if floor == 0 then assert(y < 15, y)
+                else assert(math.abs(y - floor - 3) < .02, y) end
+                local mat = workspace.Hero.Humanoid.FloorMaterial
+                -- The gap leads to the test world's plastic baseplate.
+                assert(mat == (if floor == 0 then Enum.Material.Plastic else Enum.Material.Rock), tostring(mat))
+            "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn terrain_mesh_platforms_support_bodies_without_filling_the_gap() {
+        for material in [896, 2048, 1792] {
+            let (lua, _ctx, _sched) = setup_world(vec![terrain_platforms(material)]);
+            lua.globals().set("solid", material == 896).unwrap();
+            lua.load(r#"
+                workspace.Gravity=100
+                local bodies={}
+                for i,x in {-8,0,8} do
+                    local p=Instance.new("Part",workspace)
+                    p.Size=Vector3.one*2
+                    p.Position=Vector3.new(x,28,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(10,0,0,100,100)
+                    bodies[i]=p
+                end
+                workspace:StepPhysics(.65,bodies)
+                for i,p in bodies do
+                    if solid and i~=2 then
+                        assert(math.abs(p.Position.Y-(i==1 and 21 or 19))<.02,tostring(p.Position))
+                    else
+                        assert(p.Position.Y<15,tostring(p.Position))
+                    end
+                end
+            "#).exec().unwrap();
+        }
     }
 
     #[test]

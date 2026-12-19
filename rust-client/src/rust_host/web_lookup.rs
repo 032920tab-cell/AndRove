@@ -315,11 +315,15 @@ type StateRef = Rc<RefCell<State>>;
 /// A closed task will never poll its token again. Keep only a numeric
 /// thread key so the lookup cannot keep a suspended Luau stack alive.
 pub(super) fn cancel_waiter(lua: &Lua, owner: usize) {
+    cancel_waiters(lua, |key| key == owner);
+}
+
+pub(super) fn cancel_waiters(lua: &Lua, cancelled: impl Fn(usize) -> bool) {
     let Some(state) = lua.app_data_ref::<StateRef>() else { return };
     let mut s = state.borrow_mut();
     if s.waiting.is_empty() { return; }
     let before = s.waiting.len();
-    s.waiting.retain(|_, p| p.owner != owner);
+    s.waiting.retain(|_, p| !cancelled(p.owner));
     if before != s.waiting.len() {
         s.prune_abandoned();
     }
@@ -543,6 +547,36 @@ struct AwaitingReply;
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+
+    #[test]
+    fn phase_reclaims_lookup_capacity_from_closed_sleepers() -> mlua::Result<()> {
+        use crate::rust_host::scheduler;
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler)?;
+        let state = state(&lua);
+        let request = avatar_request(72);
+        let worker = Arc::new(OnceLock::new());
+        state.borrow_mut().in_flight.insert(request.clone(), Arc::downgrade(&worker));
+        lua.globals().set("lookup", lua.create_function(move |lua, ()| {
+            begin(lua, start(&request), true, (0, 0))?;
+            Ok(())
+        })?)?;
+        lua.load("lookup()").exec()?;
+        lua.load(r#"
+            local t = task.spawn(function()
+                for i = 1, 255 do lookup() end
+                task.wait(60)
+            end)
+            assert(coroutine.close(t))
+        "#).exec()?;
+        assert_eq!(state.borrow().waiting.len(), 256);
+        scheduler::step_phase(&lua, &scheduler, Duration::from_millis(50), || {
+            lua.load("lookup()").exec()
+        })?;
+        assert_eq!(state.borrow().waiting.len(), 2);
+        Ok(())
+    }
 
     fn start(request: &Request) -> Start {
         Start::Fetch(request.clone(), Rc::new(|_, data| {

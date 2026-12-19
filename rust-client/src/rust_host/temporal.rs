@@ -71,8 +71,26 @@ struct DateTimeValue {
     local: i64,
 }
 #[derive(Clone, Copy)]
-struct RandomValue {
+pub(super) struct RandomValue {
     state: u64,
+}
+
+impl RandomValue {
+    pub(super) fn from_seed(value: f64) -> Result<Self> {
+        let value = if value == -1. {
+            let mut bytes = [0; 8];
+            rove_client_core::entropy::fill(&mut bytes)
+                .map_err(|_| error("unable to seed animation playback"))?;
+            (u64::from_ne_bytes(bytes) & MAX_SEED as u64) as f64
+        } else {
+            value
+        };
+        Ok(Self { state: seed(value)? })
+    }
+
+    pub(super) fn fraction(&mut self) -> f64 {
+        next_fraction(self)
+    }
 }
 
 fn error(s: impl Into<String>) -> mlua::Error {

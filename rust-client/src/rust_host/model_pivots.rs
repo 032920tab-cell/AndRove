@@ -98,6 +98,19 @@ impl Frame {
     fn relative_to(self, origin: [f64; 3]) -> Self {
         Self { p: std::array::from_fn(|i| self.p[i] - origin[i]), ..self }
     }
+
+    // Subtract the source anchor before float32 composition. Otherwise a
+    // large inverse translation can erase the spacing between nearby parts.
+    fn move_from(self, source: Self) -> mlua::Result<impl Fn(Frame) -> mlua::Result<Frame>> {
+        let delta = self.mul(Frame { p: [0.; 3], ..source }.inv())?;
+        Ok(move |member: Frame| delta.mul(member.relative_to(source.p)))
+    }
+
+    // Cache the inverse basis, not an inverse translation rounded in world space.
+    fn to_local(self) -> impl Fn(Frame) -> mlua::Result<Frame> {
+        let basis = Frame { p: [0.; 3], ..self }.inv();
+        move |member: Frame| basis.mul(member.relative_to(self.p))
+    }
 }
 fn frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
     Frame::decode_shorthand(&world::get_property(ctx, id, key)?)
@@ -355,6 +368,16 @@ fn bounds_impl(
     axes: Frame,
     tolerate_missing_size: bool,
 ) -> mlua::Result<(Frame, [f64; 3])> {
+    bounds_with(ctx, ids, axes, tolerate_missing_size, |id, key| world::get_property(ctx, id, key))
+}
+
+fn bounds_with(
+    ctx: &WorldRef,
+    ids: &[String],
+    axes: Frame,
+    tolerate_missing_size: bool,
+    read: impl Fn(&str, &str) -> mlua::Result<Json>,
+) -> mlua::Result<(Frame, [f64; 3])> {
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     // Measure relative to the first part, not the pivot or world origin:
@@ -367,14 +390,14 @@ fn bounds_impl(
         if !terrain && !world::is_a(ctx, id, "BasePart") {
             continue;
         }
-        let part = if terrain { Frame::identity() } else { frame(ctx, id, "CFrame")? };
+        let part = if terrain { Frame::identity() } else { Frame::decode_shorthand(&read(id, "CFrame")?)? };
         let part = part.relative_to(*origin.get_or_insert(part.p));
         let cf = if orientation == Frame::identity() {
             part
         } else {
             Frame::from_cf(&compose(&inv.value(), &part.value()))?
         };
-        let half = match world::get_property(ctx, id, "Size") {
+        let half = match read(id, "Size") {
             Ok(value) => {
                 if let Some(size) = value
                     .get("$vector3")
@@ -746,9 +769,18 @@ fn writes(records: &[Record]) -> Vec<world::PoseWrite> {
         })
         .collect()
 }
-pub(crate) fn bone_world_frame(ctx:&WorldRef,id:&str)->Option<CFrameValue>{
-    let raw=attachments::value(ctx,id,"TransformedWorldCFrame").ok()?;
-    Frame::decode(&raw).ok().map(Frame::value)
+/// Audio and visual sources follow the animated skeleton even through ordinary
+/// attachments. Keep script-visible WorldCFrame in its rest space.
+pub(crate) fn animated_spatial_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
+    if world::is_a(ctx, id, "Attachment") {
+        if !ctx.borrow().nodes.is_live(id) {
+            return None;
+        }
+        return attachments::animated_frame(ctx, id, |node| {
+            frame(ctx, node, "Transform").ok().map(Frame::value)
+        });
+    }
+    spatial_frame(ctx, id)
 }
 
 /// World-space pose for spatial objects. A part's PivotOffset moves its
@@ -757,7 +789,9 @@ pub(crate) fn spatial_frame(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
     if !ctx.borrow().nodes.is_live(id) || world::is_a(ctx, id, "WorldRoot") {
         return None;
     }
-    if world::is_a(ctx, id, "Attachment") {
+    if world::is_a(ctx, id, "Attachment")
+        || ctx.borrow().nodes.live_class_name(id) == Some("NavigationGenerator")
+    {
         let raw = attachments::value(ctx, id, "WorldCFrame").ok()?;
         return Frame::decode(&raw).ok().map(Frame::value);
     }
@@ -1015,7 +1049,7 @@ pub(super) fn move_model_parts_with_root(
 ) -> mlua::Result<()> {
     let target_frame = Frame::from_cf(target)?;
     let old_root = frame(ctx, anchor_id, "CFrame")?;
-    let delta = target_frame.mul(old_root.inv())?;
+    let relocate = target_frame.move_from(old_root)?;
     let ids = descendants(ctx, model_id)?;
     let mut batch_writes = Vec::new();
     for part_id in &ids {
@@ -1028,7 +1062,7 @@ pub(super) fn move_model_parts_with_root(
             let Ok(part_cf) = frame(ctx, part_id, "CFrame") else {
                 continue;
             };
-            delta.mul(part_cf)?
+            relocate(part_cf)?
         };
         let fields = part_fields(&next_frame.value())
             .into_iter()

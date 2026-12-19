@@ -455,7 +455,7 @@ pub(super) fn visit_unedited(
 ) -> mlua::Result<()> {
     let w = ctx.borrow();
     let Some(source) = Snapshot::read(&w, id) else {
-        return Ok(());
+        return water::visit_pools(ctx, id, grid, min, max, emit);
     };
     let Some([xs, ys, zs]) = checked_ranges(&source, min, max)? else {
         return Ok(());

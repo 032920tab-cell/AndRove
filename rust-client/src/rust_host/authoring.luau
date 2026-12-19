@@ -44,33 +44,29 @@ function M.Sit(seat,h)
     weld.C1=CFrame.new(0,-root.Size.Y/2,0)
     weld.Part0,weld.Part1=seat,root
     weld.Parent=seat
-    set(seat,"Occupant",h)
-    set(h,"SeatPart",seat)
-    set(h,"Sit",true)
+    -- Parenting the weld synchronizes both references and emits Seated.
     local listeners={}
-    local function release()
+    local function disconnect()
         if not table.isfrozen(listeners) then
             table.freeze(listeners)
             for _,c in listeners do c:Disconnect() end
-            if weld.Parent then weld:Destroy() end
-            pcall(function()
-                if seat.Occupant==h then set(seat,"Occupant",nil) end
-            end)
-            pcall(function()
-                if h.SeatPart==seat then
-                    set(h,"SeatPart",nil)
-                    set(h,"Sit",false)
-                    fire(h,"Seated",false,nil)
-                end
-            end)
         end
     end
-    table.insert(listeners,weld.Destroying:Connect(release))
-    table.insert(listeners,h.Destroying:Connect(release))
-    table.insert(listeners,h:GetPropertyChangedSignal("Sit"):Connect(function() if not h.Sit then release() end end))
-    table.insert(listeners,h:GetPropertyChangedSignal("Jump"):Connect(function() if h.Jump then release() end end))
-    table.insert(listeners,seat:GetPropertyChangedSignal("Disabled"):Connect(function() if seat.Disabled then release() end end))
-    fire(h,"Seated",true,seat)
+    local function originalWeld()
+        return weld.Parent==seat and weld.Name=="SeatWeld" and weld.Part0==seat and weld.Part1==root
+    end
+    local function stillAssigned()
+        return originalWeld() and seat.Occupant==h
+    end
+    table.insert(listeners,weld.Destroying:Connect(disconnect))
+    table.insert(listeners,weld.Changed:Connect(function(key)
+        if (key=="Parent" or key=="Name" or key=="Part0" or key=="Part1") and not stillAssigned() then disconnect() end
+    end))
+    table.insert(listeners,h.Destroying:Connect(function()
+        if table.isfrozen(listeners) then return end
+        disconnect()
+        if originalWeld() and not seat.Occupant then weld:Destroy() end
+    end))
 end
 
 local function label(d,l)
@@ -89,29 +85,63 @@ end
 function M.GetJoint(d,l) return d[label(d,l)] end
 function M.SetTposeAdjustment(d,l,cf) d[label(d,l).."TposeAdjustment"]=cf end
 
+-- Fold static attachments into the socket offset. Stop at a parent bone
+-- on the driving side so its animated transform is applied only once.
+local function socket(a,driven)
+    local offset=CFrame.identity
+    while a and is(a,"Attachment") do
+        if is(a,"Bone") then
+            if not driven then return a,offset end
+            offset=a.CFrame*a.Transform*offset
+        else
+            offset=a.CFrame*offset
+        end
+        a=a.Parent
+    end
+    if a and is(a,"BasePart") then return a,offset end
+end
+
 function M.LoadFromModel(rig,model)
     assert(is(model,"Model"),"Expected Model")
     local joints,parents,names,pre,post,transforms,labels={},{},{},{},{},{},{}
     local incoming={}
     for _,j in model:GetDescendants() do
-        if is(j,"Motor6D") and j.Part0 and j.Part1 and j.Part0:IsDescendantOf(model) and j.Part1:IsDescendantOf(model) then
-            if incoming[j.Part1] then return false end
-            incoming[j.Part1]=j
-            table.insert(joints,j)
+        local a,b,c0,c1
+        if is(j,"Motor6D") then
+            a,b,c0,c1=j.Part0,j.Part1,j.C0,j.C1
+        elseif is(j,"Bone") then
+            if j.Parent==model then
+                a,c0=model,CFrame.identity
+            else
+                a,c0=socket(j.Parent,false)
+            end
+            if a then
+                b,c0,c1=j,c0*j.CFrame,CFrame.identity
+            end
+        elseif is(j,"AnimationConstraint") then
+            a,c0=socket(j.Attachment0,false)
+            b,c1=socket(j.Attachment1,true)
+        end
+        if a and b and (a==model or a:IsDescendantOf(model)) and b:IsDescendantOf(model) then
+            if incoming[b] or #joints>=1024 then return false end
+            local edge={joint=j,parent=a,child=b,pre=c0,post=c1:Inverse()}
+            incoming[b]=edge
+            table.insert(joints,edge)
         end
     end
-    if #joints==0 or #joints>1024 then return false end
+    if #joints==0 then return false end
     local index={}
     local function visit(j)
         if not j then return 0 end
         if index[j] then return index[j] end
         index[j]=-1
-        local p=visit(incoming[j.Part0])
+        local p=visit(incoming[j.parent])
         if p<0 then return -1 end
         local i=#names+1
-        names[i],parents[i],pre[i],post[i],transforms[i]=j.Part1.Name,p,j.C0,j.C1:Inverse(),j.Transform
-        local ok,l=pcall(function() return Enum.RigLabel[(j.Name:gsub(" ",""))] end)
-        labels[i]=if ok then l else Enum.RigLabel.Invalid
+        names[i],parents[i],pre[i],post[i],transforms[i]=j.child.Name,p,j.pre,j.post,j.joint.Transform
+        -- Indexing the enum directly can return a method instead of a label.
+        local labelName=j.joint.Name:gsub(" ","")
+        labels[i]=Enum.RigLabel:FromName(labelName) or Enum.RigLabel.Invalid
         index[j]=i
         return i
     end
@@ -123,14 +153,35 @@ for _,name in {"GetNames","GetParents","GetPreTransforms","GetPostTransforms","G
     M[name]=function(d) local rig=internal(d).rig; return if rig then table.clone(rig[name]) else {} end
 end
 
-local defaults={GraphOutput={"Pose"},SpeedNode={"Pose"},MaskNode={"Pose"},OverNode={"Base","Overlay"},AddNode={"Base","Additive"},SubtractNode={"Base","Subtractive"}}
+local defaults={
+    GraphOutput={"Pose"},SpeedNode={"Pose"},MaskNode={"Pose"},
+    OverNode={"Base","Over"},AddNode={"Base","Additive"},SubtractNode={"A","B"},
+    OneShotNode={"Base","OneShot"},CompositeNode={"Base"},
+}
+function M.resetPins(node,previous)
+    local s=internal(node)
+    local old=if s.pins then s.pins.names else (previous and defaults[previous.Name]) or {}
+    local kind=node.NodeType
+    local names=defaults[kind.Name] or {}
+    s.pins={kind=kind,names=names}
+    if #old==#names then
+        local same=true
+        for i,name in names do
+            if old[i]~=name then same=false; break end
+        end
+        if same then return end
+    end
+    fire(node,"InputPinsChanged")
+end
 local function pins(node)
     local s=internal(node)
-    if s.kind~=node.NodeType then
-        s.kind=node.NodeType
-        s.pins=table.clone(defaults[s.kind.Name] or {})
+    local kind=node.NodeType
+    -- Clones share authored snapshots. Replace the entire snapshot on edit
+    -- so a node type change cannot reset another node's ordered inputs.
+    if not s.pins or s.pins.kind~=kind then
+        s.pins={kind=kind,names=defaults[kind.Name] or {}}
     end
-    return s.pins
+    return s.pins.names
 end
 function M.GetOrderedInputPinNames(node) return table.clone(pins(node)) end
 function M.SetOrderedInputPinNames(node,list)
@@ -144,7 +195,10 @@ function M.SetOrderedInputPinNames(node,list)
         nextPins[i],seen[name]=name,true
         changed=changed or old[i]~=name
     end
-    if changed then internal(node).pins=nextPins; fire(node,"InputPinsChanged") end
+    if changed then
+        internal(node).pins={kind=node.NodeType,names=nextPins}
+        fire(node,"InputPinsChanged")
+    end
 end
 function M.AddInputPin(node,pin)
     local list=M.GetOrderedInputPinNames(node)

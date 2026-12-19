@@ -15,9 +15,15 @@ return function(self,a,b)
     if name=="ComposeDecalAsync" then
         assert(type(b)=="table","Missing layers")
         local n=rawlen(b)
-        assert(n>=1 and n<=32,"Expected 1 to 32 layers")
+        assert(n>=1 and n<=8,"Expected 1 to 8 layers")
         local layers=table.create(n)
-        for i=1,n do layers[i]=maps(rawget(b,i)) end
+        for i=1,n do
+            local layer=rawget(b,i)
+            layers[i]=maps(layer)
+            layers[i].UVScale=rawget(layer,"UVScale")
+            layers[i].UVOffset=rawget(layer,"UVOffset")
+            layers[i].EmissiveMap=rawget(layer,"EmissiveMap")
+        end
         b=layers
     elseif name=="CreateSurfaceAppearanceAsync" then
         a=maps(a)

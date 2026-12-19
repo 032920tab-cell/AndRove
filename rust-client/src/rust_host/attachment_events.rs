@@ -4,7 +4,8 @@ use crate::rust_host::signals;
 type Key = (usize, String, String);
 struct Watch {
     world: Weak<RefCell<world::World>>,
-    last: Option<Json>,
+    epoch: u64,
+    last: Option<Observed>,
 }
 #[derive(Default)]
 struct Watches {
@@ -15,20 +16,25 @@ struct Watches {
 struct Registry(Rc<RefCell<Watches>>);
 const MAX_WATCHES: usize = 4096;
 
-// Wire integers and VM floats can represent the same pose.
-fn same_value(a: &Json, b: &Json) -> bool {
-    match (a, b) {
-        (Json::Number(a), Json::Number(b)) => a.as_f64() == b.as_f64(),
-        (Json::Array(a), Json::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b))
+// Store the components a listener can actually read. Changing the wire
+// representation or sub-f32 rounding alone is not a property change.
+#[derive(PartialEq)]
+enum Observed {
+    Vector([f32; 3]),
+    Frame([f32; 3], [f32; 9]),
+    Partial(Box<Json>),
+}
+
+fn observe(ctx: &WorldRef, id: &str, key: &str) -> Option<Observed> {
+    let raw = value(ctx, id, key).ok()?;
+    if raw.get("$vector3").is_some() {
+        if let Ok(v) = vector_json(&raw) {
+            return Some(Observed::Vector(v.map(|x| x as f32)));
         }
-        (Json::Object(a), Json::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, a)| b.get(k).is_some_and(|b| same_value(a, b)))
-        }
-        _ => a == b,
+    } else if let Ok(cf) = crate::rust_host::movement::cframe_from_json(&raw) {
+        return Some(Observed::Frame(cf.position.map(|x| x as f32), cf.rotation.map(|x| x as f32)));
     }
+    Some(Observed::Partial(Box::new(raw)))
 }
 
 fn registry(lua: &Lua) -> Registry {
@@ -44,10 +50,12 @@ fn interested(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<bo
         || signals::has_listeners(lua, ctx, id, &format!("property:{key}"))?)
 }
 pub(crate) fn watch_signal(lua: &Lua, ctx: &WorldRef, id: &str, signal: &str) -> mlua::Result<()> {
-    if !attachment(ctx, id) {
+    if !attachment(ctx, id) && !generator(ctx, id) {
         return Ok(());
     }
-    let keys = if signal == "Changed" {
+    let keys = if signal == "Changed" && generator(ctx, id) {
+        GENERATOR_FRAMES.to_vec()
+    } else if signal == "Changed" {
         let mut keys = LOCAL.into_iter().chain(WORLD).collect::<Vec<_>>();
         if world::is_a(ctx, id, "Bone") {
             keys.extend(TRANSFORMED);
@@ -81,11 +89,12 @@ pub(crate) fn watch_signal(lua: &Lua, ctx: &WorldRef, id: &str, signal: &str) ->
     for key in keys {
         let token = (namespace, id.into(), key.into());
         if !registry.0.borrow().entries.contains_key(&token) || !interested(lua, ctx, id, key)? {
-            let last = value(ctx, id, key).ok();
+            let last = observe(ctx, id, key);
             registry.0.borrow_mut().entries.insert(
                 token,
                 Watch {
                     world: Rc::downgrade(ctx),
+                    epoch: ctx.borrow().nodes.epoch(),
                     last,
                 },
             );
@@ -106,32 +115,34 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
         state
             .entries
             .iter()
-            .map(|(key, w)| (key.clone(), w.world.clone()))
+            .map(|(key, w)| (key.clone(), w.world.clone(), w.epoch))
             .collect::<Vec<_>>()
     };
     let result = (|| {
         let mut changes = Vec::new();
-        for (key, weak) in entries {
+        for (key, weak, previous_epoch) in entries {
             let Some(ctx) = weak.upgrade() else {
                 registry.0.borrow_mut().entries.remove(&key);
                 continue;
             };
-            if ctx.borrow().nodes.get(&key.1).is_none_or(|n| n.destroyed)
+            if !ctx.borrow().nodes.is_live(&key.1)
                 || !interested(lua, &ctx, &key.1, &key.2)?
             {
                 registry.0.borrow_mut().entries.remove(&key);
                 continue;
             }
-            let next = value(&ctx, &key.1, &key.2).ok();
+            // Connections can change without a world write, so prune them
+            // above even if we can skip the entire parent-frame walk.
+            let epoch = ctx.borrow().nodes.epoch();
+            if previous_epoch == epoch {
+                continue;
+            }
+            let next = observe(&ctx, &key.1, &key.2);
             let changed = {
                 let mut state = registry.0.borrow_mut();
                 let watch = state.entries.get_mut(&key).unwrap();
-                let same = match (&watch.last, &next) {
-                    (Some(a), Some(b)) => same_value(a, b),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !same {
+                watch.epoch = epoch;
+                if watch.last != next {
                     watch.last = next;
                     true
                 } else {

@@ -958,8 +958,16 @@ fn install_vector3(lua: &Lua) -> Result<()> {
 
     // Roblox hands out a fresh function on every index
     // (Vector3.one.Dot ~= Vector3.one.Dot).
-    let clone = super::closures::clone_function(lua)?;
-    let fresh = move |f: &mlua::Function| -> Result<Value> { clone.call::<Value>(f) };
+    let methods = lua.create_table_with_capacity(0, 13)?;
+    for (name, method) in [
+        ("Dot", fn_dot), ("Cross", fn_cross), ("Lerp", fn_lerp), ("lerp", fn_lerp_lower),
+        ("Angle", fn_angle), ("Abs", fn_abs), ("Floor", fn_floor), ("Ceil", fn_ceil),
+        ("Sign", fn_sign), ("Min", fn_min), ("Max", fn_max),
+        ("isClose", fn_fuzzy_eq.clone()), ("FuzzyEq", fn_fuzzy_eq),
+    ] {
+        methods.raw_set(name, method)?;
+    }
+    methods.set_readonly(true);
     let mt = lua.create_table()?;
     mt.set("__type", "Vector3")?;
     mt.set("__metatable", "The metatable is locked")?;
@@ -988,18 +996,6 @@ fn install_vector3(lua: &Lua) -> Result<()> {
                         v.z() * inv,
                     )))
                 }
-                b"Dot" => fresh(&fn_dot),
-                b"Cross" => fresh(&fn_cross),
-                b"Lerp" => fresh(&fn_lerp),
-                b"lerp" => fresh(&fn_lerp_lower),
-                b"Angle" => fresh(&fn_angle),
-                b"Abs" => fresh(&fn_abs),
-                b"Floor" => fresh(&fn_floor),
-                b"Ceil" => fresh(&fn_ceil),
-                b"Sign" => fresh(&fn_sign),
-                b"Min" => fresh(&fn_min),
-                b"Max" => fresh(&fn_max),
-                b"FuzzyEq" | b"isClose" => fresh(&fn_fuzzy_eq),
                 _ => Err(mlua::Error::RuntimeError(format!(
                     "{} is not a valid member of Vector3",
                     s.to_string_lossy()
@@ -1007,7 +1003,10 @@ fn install_vector3(lua: &Lua) -> Result<()> {
             }
         })?;
     // Native fast paths around the function above (see vm_closures.cpp).
-    mt.set("__index", native_vector_wrap(lua, index, rove_vm_wrap_vector_index)?)?;
+    let index = unsafe {
+        lua.exec_raw::<mlua::Function>((index, methods), |state| rove_vm_wrap_vector_index(state))?
+    };
+    mt.set("__index", index)?;
     mt.set(
         "__newindex",
         lua.create_function(|lua, (_a, key, _c): (Value, Value, Value)| {
@@ -1377,6 +1376,14 @@ mod tests {
             local z = Vector3.zero.Unit
             assert(z.X ~= z.X and z.Y ~= z.Y and z.Z ~= z.Z)
             local v = Vector3.new(3, 4, 12)
+            for _,key in {"Dot","Cross","Lerp","lerp","Angle","Abs","Floor","Ceil","Sign","Min","Max","FuzzyEq","isClose"} do
+                assert(type(v[key]) == "function" and v[key] ~= v[key], key)
+            end
+            assert(v.Dot(v,v) == 169 and v:Dot(v) == 169)
+            assert(v:isClose(v) and v:Cross(v) == Vector3.zero)
+            assert(not pcall(function() return v.dot end))
+            local ok, message = pcall(v.Dot, v, 5)
+            assert(not ok and string.find(message, "Vector3 expected", 1, true), tostring(message))
             assert(v.Magnitude == 13 and v.magnitude == 13)
             assert(v.Unit:FuzzyEq(Vector3.new(3/13, 4/13, 12/13)))
             assert(not pcall(function() return v.UnknownField end))

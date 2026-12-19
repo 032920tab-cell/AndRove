@@ -1,5 +1,6 @@
 import { noteError, useReport } from "./report";
 import { logStore } from "./logs";
+import { joinWatch } from "./joinWatch";
 import { keepHwid } from "./hwid";
 import { create } from "zustand";
 import { tourEmit } from "../tour/bus";
@@ -189,14 +190,27 @@ export const useStore = create<State>((set, get) => ({
       if (document.hidden) return;
       if (heldInstances) applyInstances(heldInstances);
       heldInstances = null;
+      if (inWeb) void watch.check();
     });
-    await on<Instance[]>("rove://instances", (list) => {
+    const receive = (list: Instance[]) => {
       if (soundsReady) clientSounds(heard, list);
       heard = list;
       // With nothing running the host still checks in every 2 s.
       if (!list.length && !get().instances.length && !heldInstances) return;
       if (document.hidden) heldInstances = list;
       else applyInstances(list);
+    };
+    const watch = joinWatch<Instance>(
+      async () => (await import("./web")).joinSnapshot(),
+      receive,
+      () => get().instances.some(i => !i.ended_at && !i.luau_ready && !i.sandbox),
+      () => performance.now(),
+      () => !document.hidden,
+    );
+    if (inWeb) await on("rove://launch-accepted", () => watch.launched());
+    await on<Instance[]>("rove://instances", (list) => {
+      watch.pushed();
+      receive(list);
     });
     // A script's setclipboard (Rove on the web: clients run on the server,
     // so this browser does the copying).
@@ -230,8 +244,15 @@ export const useStore = create<State>((set, get) => ({
     });
     // The server dropped events this browser was too slow to take (rove-web),
     // or the event socket reconnected: fetch what was missed.
-    await on<{ events: number }>("rove://logs-gap", () => void catchUp(true));
-    await on<null>("rove://reconnected", () => void catchUp(false));
+    await on<{ events: number }>("rove://logs-gap", () => {
+      void catchUp(true);
+      if (inWeb) watch.gap();
+    });
+    await on<null>("rove://reconnected", () => {
+      void catchUp(false);
+      watch.reconnected();
+      void watch.check();
+    });
     await on<Batch>("rove://batch", (batch) => {
       set({ batch });
       if (batch.done) {
@@ -242,16 +263,20 @@ export const useStore = create<State>((set, get) => ({
         if (batch.cancelled) get().toast("info", `Launch stopped after ${batch.launched} of ${batch.total}`, "Clients already launched keep running.");
       }
     });
-    const [info, settings, instances, logs] = await Promise.all([
+    const revision = watch.revision();
+    const [info, settings, snapshot, logs] = await Promise.all([
       call<AppInfo>("app_info"),
       call<Settings>("settings_get"),
       call<Instance[]>("instances_list"),
       call<LogLine[]>("logs_get", { limit: 1500 }),
     ]);
+    const instances = watch.revision() === revision ? snapshot : heard;
     heard = instances;
+    heldInstances = null;
     logStore.merge(logs, true);
     set({ info, settings, instances, targets: instances.filter((i) => !i.ended_at).map((i) => i.id) });
     soundsReady = true;
+    if (inWeb) window.setInterval(() => void watch.check(), 2000);
     applyAppearance(settings);
     keepHwid(settings.identity?.hwid);
     void get().refreshAccounts();

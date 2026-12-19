@@ -1,5 +1,6 @@
 //! Snapshot-backed pages. Only public scalar fields enter Luau.
 use super::*;
+use super::product_info::page_field;
 const PAGE: usize = 50;
 pub(super) struct LocalPages {
     class_name: &'static str,
@@ -132,9 +133,15 @@ pub(super) fn session_owner(lua: &Lua, ctx: &WorldRef, id: i64) -> bool {
             .is_some_and(|s| s.user == id as u64)
 }
 
+struct FriendRow {
+    id: i64,
+    username: Option<Box<str>>,
+    display: Option<Box<str>>,
+}
+
 struct FriendList {
     known: bool,
-    rows: Vec<(i64, Option<Json>)>,
+    rows: Vec<FriendRow>,
     profiles: HashMap<i64, client_data::UserInfo>,
     missing: HashSet<i64>,
 }
@@ -143,16 +150,22 @@ fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64, fallback: Opti
     // Project each chunk before releasing it. Do not retain private fields
     // or duplicate the entire host list while resolving missing profiles.
     let mut rows = Vec::new();
+    let mut positions = HashMap::new();
     let mut collect = |row: &Json| {
         if let Some(uid) = friend_id(row).filter(|&uid| uid != id) {
-            let name = row.get("Username").or_else(|| row.get("name"))
-                .and_then(Json::as_str).filter(|s| !s.is_empty());
-            let direct = name.map(|name| {
-                let display = row.get("DisplayName").or_else(|| row.get("displayName")).or_else(|| row.get("display_name"))
-                    .and_then(Json::as_str).filter(|s| !s.is_empty()).unwrap_or(name);
-                json!({"Id":uid,"Username":name,"DisplayName":display})
+            // A later page can supply a profile for an earlier ID-only row.
+            let index = *positions.entry(uid).or_insert_with(|| {
+                rows.push(FriendRow { id: uid, username: None, display: None });
+                rows.len() - 1
             });
-            rows.push((uid, direct));
+            let item = &mut rows[index];
+            if let Some((name, display, _)) = client_data::partial_profile(row, uid) {
+                if item.username.as_deref().zip(name).is_some_and(|(a,b)| a != b) {
+                    return Ok(true);
+                }
+                if item.username.is_none() { item.username = name.map(Into::into); }
+                if item.display.is_none() { item.display = display.map(Into::into); }
+            }
         }
         Ok(true)
     };
@@ -172,19 +185,13 @@ fn friend_list(lua: &Lua, ctx: &WorldRef, players: &str, id: i64, fallback: Opti
     if !known {
         for row in fallback.into_iter().flatten() { collect(row)?; }
     }
-    let mut direct = HashMap::new();
-    for (uid, item) in &mut rows {
-        if let Some(profile) = item.take() {
-            direct.entry(*uid).or_insert(profile);
-        }
+    drop(positions);
+    let ids = rows.iter().filter(|r| r.username.is_none() || r.display.is_none()).map(|r| r.id);
+    let (profiles, mut missing) = client_data::resolve_profiles(lua, ctx, ids, Some(players));
+    // Only unresolved usernames need a public batch, never just a display name.
+    for row in &rows {
+        if row.username.is_some() { missing.remove(&row.id); }
     }
-    let mut seen = HashSet::new();
-    rows.retain_mut(|(uid, item)| {
-        *item = direct.remove(uid);
-        seen.insert(*uid)
-    });
-    let ids = rows.iter().filter_map(|(uid, item)| item.is_none().then_some(*uid));
-    let (profiles, missing) = client_data::resolve_profiles(lua, ctx, ids, Some(players));
     Ok(FriendList { known, rows, profiles, missing })
 }
 
@@ -192,18 +199,20 @@ impl FriendList {
     fn pages(self, lua: &Lua, data: &Json) -> mlua::Result<MultiValue> {
         let mut pages = LocalPages::empty("FriendPages");
         let public = data.as_array().map_or(&[][..], Vec::as_slice);
-        for (uid, direct) in self.rows {
-            let item = if let Some(item) = direct {
-                item
-            } else if let Some(profile) = self.profiles.get(&uid) {
-                json!({"Id":uid,"Username":profile.username,"DisplayName":profile.display})
-            } else {
-                if !self.missing.contains(&uid) { continue; }
-                let Ok(i) = public.binary_search_by_key(&uid, |row| row["id"].as_i64().unwrap_or(0)) else { continue };
-                let row = &public[i];
-                json!({"Id":uid,"Username":row["name"],"DisplayName":row["displayName"]})
-            };
-            pages.rows.push(item);
+        for row in self.rows {
+            let uid = row.id;
+            let mut name = row.username.as_deref();
+            let mut display = row.display.as_deref();
+            if let Some(profile) = self.profiles.get(&uid) {
+                name = name.or(Some(&profile.username));
+                display = display.or(Some(&profile.display));
+            } else if self.missing.contains(&uid) {
+                let Ok(i) = public.binary_search_by_key(&uid, |r| r["id"].as_i64().unwrap_or(0)) else { continue };
+                name = public[i]["name"].as_str();
+                display = display.or_else(|| public[i]["displayName"].as_str());
+            }
+            let Some(name) = name else { continue };
+            pages.rows.push(json!({"Id":uid,"Username":name,"DisplayName":display.unwrap_or(name)}));
         }
         Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(pages)?)]))
     }
@@ -213,46 +222,53 @@ pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result
     let game = scoped_user::experience(ctx);
     let mut pages = LocalPages::empty("StandardPages");
     let place = topic == "gamePlaces";
-    let (field, kind) = if place {
-        ("PlaceId", "Asset")
+    let (field, alias, kind) = if place {
+        ("PlaceId", "placeId", "Asset")
     } else {
-        ("ProductId", "Product")
+        ("ProductId", "productId", "Product")
     };
     let mut seen = std::collections::HashSet::new();
     client_data::visit_list(lua, ctx, game, topic, |source| {
-        let Some(id) = source.as_i64().or_else(|| source[field].as_i64()) else {
+        let Some(id) = source.as_i64().or_else(|| page_field(source, field, alias)?.as_i64()) else {
             return Ok(true);
         };
         let valid = |row: &Json| product_info::valid_experience_row(row, kind, id, game);
         if seen.contains(&id) || !valid(source) {
             return Ok(true);
         }
-        let project = |row: &Json| {
-            let name = row["Name"].as_str().filter(|s| !s.is_empty())?;
+        let numbers = [("PriceInRobux","priceInRobux"), ("IconImageAssetId","iconImageAssetId"),
+            ("DeveloperProductId","developerProductId")];
+        let project = |record: &Json| {
+            let get = |key, alias| page_field(source, key, alias).or_else(|| page_field(record, key, alias));
+            let name = get("Name", "name")?.as_str().filter(|s| !s.is_empty())?;
             if place {
                 return Some(json!({"PlaceId":id,"Name":name}));
             }
             let mut item = json!({"ProductId":id,"Name":name});
-            for key in ["PriceInRobux", "IconImageAssetId", "DeveloperProductId"] {
-                if let Some(n) = row[key].as_u64().filter(|n| *n <= 9_007_199_254_740_991) {
+            for (key, alias) in numbers {
+                if let Some(n) = get(key, alias).and_then(Json::as_u64).filter(|n| *n <= 9_007_199_254_740_991) {
                     item[key] = json!(n);
                 }
             }
-            if let Some(s) = row["Description"].as_str() {
+            if let Some(s) = get("Description", "description").and_then(Json::as_str) {
                 item["Description"] = json!(s);
             }
             Some(item)
         };
-        let entry = if source.get("Name").is_some() {
-            project(source)
+        let complete = page_field(source, "Name", "name").is_some()
+            && (place || (page_field(source, "Description", "description").is_some()
+                && numbers.iter().all(|&(k,a)| page_field(source,k,a).is_some())));
+        let entry = if complete {
+            project(&Json::Null)
         } else {
             product_info::metadata(lua, ctx, kind, id, |record| {
-                if !valid(record) || (place && record["AssetTypeId"].as_i64() != Some(9)) {
+                if !valid(record) || (place && page_field(record, "AssetTypeId", "assetTypeId").and_then(Json::as_i64) != Some(9)) {
                     return None;
                 }
                 project(record)
             })
             .flatten()
+            .or_else(|| project(&Json::Null))
         };
         if let Some(item) = entry {
             seen.insert(id);

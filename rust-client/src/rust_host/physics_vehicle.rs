@@ -72,6 +72,7 @@ impl Vehicles {
         joint: &str,
         a: &str,
         b: &str,
+        bodies: Option<(&MemberLookup<'_>, &[SimulatedAssembly])>,
     ) -> cylinder::Spin {
         let passive = cylinder::Spin::passive_hinge;
         let (index, wheel, sign) = match (self.chassis.get(a), self.chassis.get(b)) {
@@ -80,8 +81,15 @@ impl Vehicles {
             _ => return passive(),
         };
         let control = self.controls[index];
-        let Some(((pivot, axle), _)) = physics_joints::rotate_frames(ctx, joint, a, b) else {
+        let Some((frame_a, frame_b)) = physics_joints::rotate_frames(ctx, joint, a, b) else {
             return passive();
+        };
+        // Before the hinge settles its two frames can disagree. Steering
+        // follows the chassis mount; tire geometry follows the moving hub.
+        let ((pivot, axle), (hub, spindle)) = if wheel == b {
+            (frame_a, frame_b)
+        } else {
+            (frame_b, frame_a)
         };
         let alignment = dot3(col0(&axle), control.right);
         if alignment.abs() < 1e-5 {
@@ -95,13 +103,56 @@ impl Vehicles {
         else {
             return passive();
         };
-        // Project each local diameter perpendicular to the axle so a wide
-        // wheel's thickness does not set its rolling radius.
+        // Drive the physical rim, not the visual bounds of a stretched
+        // sphere or cylinder. Axle thickness does not set rolling speed.
+        let shape = geometry::simulation_shape(&ctx.borrow(), wheel);
+        let half = geometry::collision_half(scale3(size, 0.5), shape.into());
         let axis = col0(&local);
-        let radius = (0..3)
-            .map(|i| size[i] * (1. - axis[i] * axis[i]).max(0.).sqrt())
-            .fold(0., f64::max)
-            * 0.5;
+        let mut radius = match shape {
+            0 => half[0],
+            2 => half[1].max(half[0] * axis[1].hypot(axis[2])),
+            _ => (0..3)
+                .map(|i| half[i] * axis[(i+1)%3].hypot(axis[(i+2)%3]))
+                .fold(0., f64::max),
+        };
+        // The Rotate endpoint can be a small hub. Use the solver's rigid
+        // component so suspension links and adjacent wheels stay separate.
+        // The wake check has no bodies yet and only needs a nonzero drive.
+        if let Some(body) = bodies.and_then(|(lookup, bodies)| {
+            lookup.get(wheel).map(|&(i, _)| &bodies[i])
+        }).filter(|body| !body.members.is_empty()) {
+            let direction = col0(&spindle);
+            // Keep the endpoint as a fallback for visual-only wheels, but
+            // don't let a decorative hub override a smaller physical tire.
+            let mut physical_radius = 0_f64;
+            for part in body.parts() {
+                if !part.can_collide {
+                    continue;
+                }
+                if part.id == wheel {
+                    physical_radius = physical_radius.max(radius);
+                    continue;
+                }
+                if !matches!(part.shape, 0 | 2) {
+                    continue;
+                }
+                let center = add3(body.pos, mul_mat_vec(&body.rot, *part.rel_pos));
+                let half = geometry::collision_half(part.half_size, part.shape.into());
+                // Only coaxial round members are tires. Ignore counterweights,
+                // crossbars and decorative parts attached to the wheel.
+                if len3(cross3(sub3(center, hub), direction)) > half[1] * 1e-4 {
+                    continue;
+                }
+                if part.shape == 2 {
+                    let axis = mul_mat_vec(&body.rot, col0(part.rel_rot));
+                    if len3(cross3(axis, direction)) > 1e-4 { continue; }
+                }
+                physical_radius = physical_radius.max(half[1]);
+            }
+            if physical_radius > 0. {
+                radius = physical_radius;
+            }
+        }
         if radius < 1e-5 {
             return passive();
         }

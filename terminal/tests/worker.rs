@@ -117,6 +117,8 @@ fn closing_terminal_input_stops_its_worker() {
     let (mut child, rx) = spawn(&["--offline", "--seconds", "20"]);
     until(&rx, |e| e["data"]["luau_ready"] == true);
     child.0.stdin.take();
+    until(&rx, |e| e["kind"] == "telemetry" && e["data"]["phase"] == "ended"
+        && e["data"]["luau_ready"] == false);
     let end = until(&rx, |e| e["kind"] == "finished");
     assert_eq!(end["report"]["stopped_by_user"], true);
     assert!(child.0.wait().unwrap().success());
@@ -149,8 +151,14 @@ fn missing_cookie_is_a_reported_failure_not_a_fake_connection() {
         "--credential-file",
         "missing-dashboard-test-cookie.txt",
     ]);
+    until(&rx, |e| e["kind"] == "telemetry" && e["data"]["phase"] == "error"
+        && e["data"]["luau_ready"] == false);
     let end = until(&rx, |e| e["kind"] == "finished");
     assert_eq!(end["report"]["ok"], false);
+    assert_eq!(end["report"]["stage"], "account_unavailable");
+    assert_eq!(end["report"]["connect_retryable"], false);
+    assert_eq!(end["report"]["game_authentication_attempted"], false);
+    assert_eq!(end["report"]["player_spawned"], false);
     assert!(end["report"]["error"].is_string());
     assert!(end["report"]["connected_seconds"].is_null());
     assert!(child.0.wait().unwrap().success());

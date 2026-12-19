@@ -229,7 +229,6 @@ struct ActorVm {
     jobs: HashMap<u64, ScriptJob>,
     next_job: u64,
     started: Instant,
-    last_step: Instant,
     last_synced_root_mutation_cursor: usize,
     output: String,
     task_errors: Vec<String>,
@@ -237,6 +236,7 @@ struct ActorVm {
 
 #[derive(Default)]
 pub struct ActorRuntime {
+    last_frame: Option<Instant>,
     stage_timings: std::collections::BTreeMap<&'static str, crate::stage_timing::StageTiming>,
     actors: HashMap<String, Rc<RefCell<ActorVm>>>,
     actor_order: Vec<String>,
@@ -1204,11 +1204,12 @@ fn cached_runnable_actor_ids<'a>(
 }
 
 fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
-    if world
+    let loading = world
         .snapshot
         .get("initial_replication_complete")
         .and_then(Json::as_bool)
-        == Some(false)
+        == Some(false);
+    if (loading && !super::lifecycle::replicated_first_ready(world))
         || world.nodes.first_live_id_of_class("Actor").is_none()
     {
         return HashSet::new();
@@ -1293,6 +1294,15 @@ fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
             cursor = world.nodes.parent(&parent_id).flatten();
         }
         if let Some(actor_id) = nearest_actor {
+            // Match lifecycle::eligible_in: ReplicatedFirst LocalScripts
+            // belong to the main VM, client-context Scripts to their Actor.
+            let local = world.nodes.class_name(&script_id) == Some("LocalScript");
+            if loading || local {
+                let early = super::lifecycle::in_replicated_first(world, &script_id);
+                if (loading && !early) || (local && early) {
+                    continue;
+                }
+            }
             runnable.insert(actor_id);
         }
     }
@@ -1365,7 +1375,6 @@ impl ActorVm {
             jobs: HashMap::new(),
             next_job: 1,
             started,
-            last_step: started,
             last_synced_root_mutation_cursor: initial_cursor,
             output: String::new(),
             task_errors: Vec::new(),
@@ -1435,10 +1444,8 @@ impl ActorVm {
         Ok(true)
     }
 
-    fn advance(&mut self, budget: Duration) -> Result<Json> {
+    fn advance(&mut self, budget: Duration, elapsed: f64) -> Result<Json> {
         let now = Instant::now();
-        let elapsed = now.duration_since(self.last_step).as_secs_f64();
-        self.last_step = now;
         super::services::tick(&self.lua, &self.world)?;
         super::service_requests::tick(&self.lua, &self.world)?;
         super::input::step(&self.lua, &self.world, now, self.started)?;
@@ -1524,7 +1531,7 @@ impl ActorVm {
         } else {
             "ready"
         };
-        let effects = Json::Object(std::mem::take(&mut self.world.borrow_mut().effects));
+        let effects = Json::Object(self.world.borrow_mut().take_all_effects());
         let mutations = effects
             .get("mutations")
             .cloned()
@@ -1622,7 +1629,7 @@ fn merge_actor_world_effects(
 ) -> Result<()> {
     let (actor_world, effects) = {
         let actor = actor_vm.borrow();
-        let effects = std::mem::take(&mut actor.world.borrow_mut().effects);
+        let effects = actor.world.borrow_mut().take_all_effects();
         (actor.world.clone(), effects)
     };
     let has_movement = effects
@@ -2073,6 +2080,17 @@ pub(super) fn has_live_vms(root_lua: &Lua) -> bool {
     runtime_ref(root_lua).is_ok_and(|runtime| !runtime.borrow().actors.is_empty())
 }
 
+/// Inspect only existing schedulers. A removed Actor may remain in the
+/// runtime map until the next frame, but cannot run its timers anymore.
+pub(super) fn next_timer_wake(root_lua: &Lua, world: &world::World, cutoff: Instant) -> Option<Instant> {
+    let runtime = root_lua.app_data_ref::<RuntimeRef>()?;
+    let runtime = runtime.borrow();
+    runtime.actors.iter().filter_map(|(id, actor)| {
+        let due = scheduler::next_wake_at(&actor.borrow().scheduler, cutoff)?;
+        world.nodes.is_live(id).then_some(due)
+    }).min()
+}
+
 /// Total bytes currently used by isolated Actor Lua states.
 pub fn memory_used(root_lua: &Lua) -> usize {
     runtime_ref(root_lua)
@@ -2199,7 +2217,7 @@ pub fn step(
     shared_tables: &SharedTableRegistry,
     budget: Duration,
 ) -> Result<Json> {
-    step_with_received(root_lua, root_world, shared_tables, budget, &[])
+    step_with_received(root_lua, root_world, shared_tables, budget, &[], None)
 }
 
 pub(super) fn step_with_received(
@@ -2208,8 +2226,16 @@ pub(super) fn step_with_received(
     shared_tables: &SharedTableRegistry,
     budget: Duration,
     received_changes: &[&Json],
+    frame_elapsed: Option<f64>,
 ) -> Result<Json> {
     let runtime = runtime_ref(root_lua)?;
+    // A rotating slice order changes when each VM runs, not how much
+    // simulation time it should observe. Standalone pumps share one clock.
+    let now = Instant::now();
+    let previous = runtime.borrow_mut().last_frame.replace(now);
+    let elapsed = frame_elapsed.unwrap_or_else(|| {
+        previous.map_or(0., |last| now.duration_since(last).as_secs_f64())
+    });
     {
         let world = root_world.borrow();
         let mut guard = runtime.borrow_mut();
@@ -2482,7 +2508,7 @@ pub(super) fn step_with_received(
             super::movement::remaining_intents(root_lua,root_world));
         let slice = per_vm_slice.saturating_add(carry);
         let advance_started = Instant::now();
-        let mut status = actor.borrow_mut().advance(slice)?;
+        let mut status = actor.borrow_mut().advance(slice, elapsed)?;
         carry = slice.saturating_sub(advance_started.elapsed());
         let has_movement=status["movement_intents"].as_array().is_some_and(|rows|!rows.is_empty());
         let mut movement_trace=super::actor_shadow::MergeReport::default();
@@ -2785,6 +2811,63 @@ mod fast_path_tests {
         assert!(runtime_ref(&root).unwrap().borrow().actors.is_empty());
         assert!(world::in_data_model(&world.borrow(), "workspace"));
         assert!(!world::in_data_model(&world.borrow(), "loose_ls"));
+    }
+
+    #[test]
+    fn replicated_first_actor_starts_only_its_client_script_before_world_load() {
+        let snapshot = json!({
+            "version":1,"sequence":1,"initial_replication_complete":false,
+            "services":{"Workspace":"ws","ReplicatedFirst":"rf","Players":"players"},
+            "nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game"},
+                {"id":"user","class_name":"Player","name":"Player","parent":"players"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","attributes_known":true,"attributes":{}},
+                {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"game"},
+                {"id":"early","class_name":"Actor","parent":"rf","name":"Early"},
+                {"id":"main","class_name":"Actor","parent":"rf","name":"Main"},
+                {"id":"late","class_name":"Actor","parent":"ws","name":"Late"},
+                {"id":"early_script","class_name":"Script","parent":"early","name":"Client",
+                 "properties":{"RunContext":2,"Source":r#"
+                    workspace:SetAttribute('Early',not game:IsLoaded())
+                    local players=game:GetService('Players')
+                    players:GetPropertyChangedSignal('LocalPlayer'):Connect(function()
+                        workspace:SetAttribute('Bound',players.LocalPlayer ~= nil)
+                    end)
+                    game.Loaded:Wait()
+                    workspace:SetAttribute('Resumed',true)
+                 "#}},
+                {"id":"local","class_name":"LocalScript","parent":"main","name":"Local",
+                 "properties":{"Source":"return 1"}},
+                {"id":"late_script","class_name":"Script","parent":"late","name":"Client",
+                 "properties":{"RunContext":2,"Source":"workspace:SetAttribute('Late',game:IsLoaded())"}}
+            ]
+        });
+        let world = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let root = Lua::new();
+        scheduler::install(&root, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+        super::super::install_bindings(&root, &world).unwrap();
+        let pool = SharedTableRegistry::default();
+        shared_tables::install(&root, &world, pool.clone()).unwrap();
+        install(&root, &world, pool.clone()).unwrap();
+        let receive = |seq, key: &str| {
+            let mut delta = json!({"version":1,"sequence":seq,"delta":true,"actions":[]});
+            delta[key] = json!(true);
+            if seq == 3 {
+                delta["local_player"] = json!("user");
+            }
+            world::apply_delta_with_lua(&root, &world, &delta, None).unwrap();
+            for _ in 0..3 {
+                step(&root, &world, &pool, Duration::from_millis(30)).unwrap();
+            }
+        };
+        assert!(!has_planned_vm(&root, &world));
+        receive(2, "replicated_first_complete");
+        assert_eq!(runnable_actor_ids_in(&world.borrow()), HashSet::from(["early".to_owned()]));
+        root.load("assert(workspace:GetAttribute('Early') and not workspace:GetAttribute('Late'))").exec().unwrap();
+        receive(3, "initial_replication_complete");
+        assert_eq!(runnable_actor_ids_in(&world.borrow()), HashSet::from(["early".to_owned(), "late".to_owned()]));
+        root.load("assert(workspace:GetAttribute('Late'),'late'); assert(workspace:GetAttribute('Resumed'),'resume'); assert(workspace:GetAttribute('Bound'),'player')").exec().unwrap();
     }
 
     #[test]

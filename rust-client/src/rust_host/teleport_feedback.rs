@@ -1,6 +1,7 @@
-//! Offline host feedback. Keep only local retry metadata, never server access codes.
+//! Teleport feedback. Keep only local retry metadata, never server access codes.
 use super::*;
 use crate::{
+    live_runtime::TeleportPayload,
     runtime_owner::Runtime,
     rust_host::{enums, signals},
 };
@@ -28,7 +29,16 @@ struct Pending {
 
 #[derive(Default)]
 pub(super) struct Feedback(VecDeque<Pending>);
-struct Failure(Pending, String, String);
+struct Failure {
+    player: String,
+    user: i64,
+    place: i64,
+    spawn: String,
+    instance: Option<String>,
+    data: Option<Json>,
+    result: String,
+    message: String,
+}
 #[derive(Default)]
 struct Reports(VecDeque<Failure>);
 
@@ -81,7 +91,47 @@ pub(super) fn track(
     });
 }
 
+impl TeleportServiceState {
+    pub(super) fn merge_handoff(&mut self, payload: TeleportPayload) {
+        self.arrival_data.get_or_insert(Json::Null);
+        if self.arriving_gui.is_none() && self.arriving_screen.is_none() {
+            if let Some(bytes) = payload.screen {
+                self.arriving_screen = serde_json::from_slice(&bytes).ok();
+            }
+        }
+        let target = Rc::make_mut(&mut self.settings);
+        for (key, value) in payload.settings {
+            if target.len() >= MAX_TELEPORT_SETTINGS { break; }
+            target.entry(key).or_insert_with(|| Rc::new(value));
+        }
+    }
+}
+
 impl Runtime {
+    pub(crate) fn export_teleport_settings(&mut self) -> Result<Option<TeleportPayload>, String> {
+        self.with_host_world(|lua, ctx| {
+            let (settings, gui) = with_teleport_service_state(lua, ctx, |state| {
+                (state.settings.clone(), state.teleport_gui.clone())
+            });
+            let screen = gui.as_deref().and_then(|id| teleport_screen::capture(ctx, id));
+            // An empty handoff still represents an arrival, unlike a fresh join.
+            Ok(TeleportPayload {
+                screen,
+                settings: settings.iter()
+                    .map(|(key, value)| (key.clone(), value.as_ref().clone())).collect(),
+            })
+        })
+    }
+
+    pub(crate) fn import_teleport_settings(&mut self, payload: TeleportPayload) -> Result<(), String> {
+        self.with_host_world(|lua, ctx| {
+            // The owner installs the destination provider after VM creation.
+            // Don't consume its one-shot arrival lookup during handoff.
+            with_teleport_slot(lua, ctx, |slot| slot.pending = Some(payload));
+            Ok(())
+        })?.ok_or_else(|| "Client closed".to_owned())
+    }
+
     /// Consume an accepted local request. Pass the returned record to the
     /// destination's client_api.teleportArrival before initializing its VM.
     /// The owner supplies the destination's actual GameId and local UserId.
@@ -167,11 +217,41 @@ impl Runtime {
             let mut reports = lua.remove_app_data::<Reports>().unwrap_or_default();
             reports
                 .0
-                .push_back(Failure(item, result.into(), message.into()));
+                .push_back(Failure {
+                    player: item.player, user: item.user, place: item.place,
+                    spawn: item.spawn, instance: item.instance, data: item.data,
+                    result: result.into(), message: message.into(),
+                });
             lua.set_app_data(reports);
             Ok(true)
         })?
         .ok_or_else(|| "Client closed".into())
+    }
+}
+
+impl Runtime {
+    pub(crate) fn drain_server_teleport_failures(
+        &mut self, rx: &mut tokio::sync::mpsc::Receiver<crate::session_control::TeleportFailure>,
+    ) -> Result<bool, String> {
+        self.with_host_world(|lua, ctx| {
+            let Some(player) = resolve_teleport_local_player_id(ctx) else { return Ok(false) };
+            let user = player_user_id(ctx, &player);
+            let mut reports = lua.remove_app_data::<Reports>().unwrap_or_default();
+            // Leave excess events in the bounded channel until the next world tick.
+            let before = reports.0.len();
+            while reports.0.len() < MAX_TELEPORT_REQUESTS {
+                let Ok(failure) = rx.try_recv() else { break };
+                let Ok(place) = i64::try_from(failure.place) else { continue };
+                reports.0.push_back(Failure {
+                    user, player: player.clone(), place,
+                    spawn: String::new(), instance: None, data: None,
+                    result: failure.result.into(), message: failure.message,
+                });
+            }
+            let added = reports.0.len() > before;
+            lua.set_app_data(reports);
+            Ok(added)
+        }).map(|added| added.unwrap_or(false))
     }
 }
 
@@ -182,10 +262,8 @@ pub(super) fn deliver(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let Some(player) = resolve_teleport_local_player_id(ctx) else {
         return Ok(());
     };
-    let Some(service) = ctx.borrow().services.get("TeleportService").cloned() else {
-        return Ok(());
-    };
-    for Failure(item, result, message) in reports.0 {
+    let service = ctx.borrow().services.get("TeleportService").cloned();
+    for item in reports.0 {
         if item.player != player || player_user_id(ctx, &player) != item.user {
             continue;
         }
@@ -204,7 +282,8 @@ pub(super) fn deliver(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             )?;
         }
         const EVENT: &str = "TeleportInitFailed";
-        if !signals::has_receivers(lua, ctx, &service, EVENT)? {
+        let Some(service) = service.as_deref() else { continue };
+        if !signals::has_receivers(lua, ctx, service, EVENT)? {
             continue;
         }
         let options = world::create_instance(lua, ctx, "TeleportOptions", None)?;
@@ -224,16 +303,16 @@ pub(super) fn deliver(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 }
             });
         }
-        let result = enums::enum_item(lua, "TeleportResult", &result)?;
+        let result = enums::enum_item(lua, "TeleportResult", &item.result)?;
         signals::fire(
             lua,
             ctx,
-            &service,
+            service,
             EVENT,
             MultiValue::from_vec(vec![
                 world::instance(lua, ctx, &player)?,
                 Value::UserData(result),
-                Value::String(lua.create_string(message)?),
+                Value::String(lua.create_string(item.message)?),
                 Value::Integer(item.place),
                 options,
             ]),

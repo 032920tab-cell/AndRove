@@ -4,6 +4,96 @@
 //! corrections do not invalidate the cache. No scratch for loose parts.
 use super::*;
 
+#[test]
+fn crossed_mesh_edges_separate_along_their_common_normal() {
+    let bar = geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        if i & 1 == 0 { -4. } else { 4. },
+        if i & 2 == 0 { -0.5 } else { 0.5 },
+        if i & 4 == 0 { -0.5 } else { 0.5 },
+    ]).collect()]);
+    let fixed = geometry::PosedPrimitive {
+        position:[0.;3], rotation:IDENTITY_ROT, size:[8.,1.,1.], shape:1,
+    };
+    let n = [0.,-0.6,0.8];
+    // Both bars project to a half-width of 0.7 on the edge cross product.
+    for offset in [1.2,1.4,1.5] {
+        let tilted = geometry::PosedPrimitive {
+            position:scale3(n,offset), rotation:[0.,0.8,0.6,0.8,-0.36,0.48,0.6,0.48,-0.64], ..fixed
+        };
+        for (a,b,sign) in [(&tilted,&fixed,1.),(&fixed,&tilted,-1.)] {
+            let hit = mesh_pair_contact(a,b,&bar,&bar);
+            if offset >= 1.4 {
+                assert!(hit.is_none_or(|(_,depth)| depth <= 1e-7));
+                continue;
+            }
+            let (face,depth) = hit.expect("missing edge contact");
+            assert!((depth-0.2).abs()<1e-6, "wrong edge separation {depth}");
+            assert!(len3(sub3(face.normal,scale3(n,sign)))<1e-6);
+            assert!(len3(sub3(face.point,[-0.1,-0.44,0.42]))<1e-5, "{:?}", face.point);
+        }
+    }
+}
+
+#[test]
+fn moving_mesh_pair_uses_shorter_rotated_face_in_either_order() {
+    let cube = || geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect()]);
+    let (left,right) = (cube(),cube());
+    let fixed = geometry::PosedPrimitive {
+        position:[10.,12.,5.], rotation:IDENTITY_ROT, size:[2.;3], shape:1,
+    };
+    let tilted = geometry::PosedPrimitive {
+        position:[11.6,13.2,5.], rotation:[0.8,-0.6,0.,0.6,0.8,0.,0.,0.,1.], ..fixed
+    };
+    // Along (0.8,0.6,0), the projected radii are 1 and 1.4, centers 2 apart.
+    for (a,b,sign) in [(&tilted,&fixed,1.),(&fixed,&tilted,-1.)] {
+        let (face,depth) = mesh_pair_contact(a,b,&left,&right).unwrap();
+        assert!((depth-0.4).abs()<1e-6, "wrong separation {depth}");
+        assert!(len3(sub3(face.normal,scale3([0.8,0.6,0.],sign)))<1e-6);
+        assert!((face.point[0]-10.84).abs()<2e-6 && (face.point[1]-12.88).abs()<2e-6);
+    }
+}
+
+#[test]
+fn moving_mesh_pair_uses_actual_overlap_and_world_patch_midpoint() {
+    let cube = |x: f64, r: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -r } else { r },
+        if i & 2 == 0 { -r } else { r },
+        if i & 4 == 0 { -r } else { r },
+    ]).collect::<Vec<_>>();
+    let left = geometry::FixedGeometry::from_hulls(vec![cube(0.2,0.4)]);
+    let right = geometry::FixedGeometry::from_hulls(vec![cube(0.,1.)]);
+    let q = geometry::PosedPrimitive {
+        position:[10.,12.,5.], rotation:[0.,-1.,0.,1.,0.,0.,0.,0.,1.], size:[2.;3], shape:1,
+    };
+    let p = geometry::PosedPrimitive { position:[9.7,12.6,5.], size:[1.2;3], ..q };
+    for (a,b,ma,mb,sign) in [(&p,&q,&left,&right,1.),(&q,&p,&right,&left,-1.)] {
+        let (face,depth) = mesh_pair_contact(a,b,ma,mb).expect("missing deep mesh pair");
+        assert!((depth-0.6).abs()<1e-6,"{depth}");
+        assert!((face.area-0.64).abs()<1e-6);
+        assert!(len3(sub3(face.point,[9.7,12.7,5.]))<1e-6,"{:?}",face.point);
+        assert!(len3(sub3(face.normal,[0.,sign,0.]))<1e-6);
+    }
+    let gap = geometry::FixedGeometry::from_hulls(vec![cube(-2.,1.),cube(2.,1.)]);
+    let centered = geometry::PosedPrimitive { position:[10.,11.8,5.], ..p };
+    assert!(mesh_pair_contact(&centered,&q,&left,&gap).is_none());
+}
+
+fn mesh_pair_contact(
+    a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive,
+    source: &geometry::FixedGeometry, target: &geometry::FixedGeometry,
+) -> Option<(summaries::Face, f64)> {
+    let relative = precise::relative_to(b,a);
+    let (mut face,depth) = spin::mesh_pair_contact(&relative,source,target)?;
+    let mid = sub3(face.point, scale3(face.normal, depth * 0.5));
+    face.point = add3(b.position, mul_mat_vec(&b.rotation,mid));
+    face.normal = mul_mat_vec(&b.rotation,face.normal);
+    Some((face,depth))
+}
+
 fn mesh_contact(
     primitive: &geometry::PosedPrimitive,
     part: &geometry::PosedPrimitive,
@@ -48,10 +138,15 @@ pub(super) struct Shapes {
 
 #[derive(Clone, Copy)]
 pub(super) struct Landing {
+    pub shared_fall: bool,
     pub bounds: Aabb3,
     pub member: usize,
     pub depth: f64,
     pub time: f64,
+    // Foot-ray intersection in the deck's end-of-step frame. The vertical
+    // support probe below is at a different point on a moving slope.
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +154,7 @@ pub(super) struct BodyHit {
     rotating: Option<([f64; 3], [f64; 3])>,
     pub time: f64,
     sphere_y: f64,
+    arc_bend: f64,
     normal: [f64; 3],
     depth: f64,
     member: usize,
@@ -80,13 +176,28 @@ impl PushBlock {
     }
 }
 
+fn shared_fall(object: &SimulatedAssembly) -> bool {
+    !object.grounded && !spin::traced(object) && (object.lin_vel[1] - object.freefall_y).abs() < 1e-7
+}
+
 impl BodyHit {
+    fn relative_arm(
+        rider: &SimulatedAssembly, object: &SimulatedAssembly, point: [f64; 3], time: f64, substep: f64,
+    ) -> [f64; 3] {
+        let travel = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
+        let mut arm = sub3(sub3(point, object.center()), scale3(travel, 1. - time));
+        if shared_fall(object) && rider.walk.as_ref().is_some_and(|w| w.gravity_arc()) {
+            arm[1] += ((rider.lin_vel[1] - object.lin_vel[1]) * substep - travel[1]) * time;
+        }
+        arm
+    }
+
     // Each panel responds independently to the shared change in walker
     // velocity. Eliminate panel impulses to solve just the two horizontal
     // components, regardless of the number of simultaneous contacts.
     pub(super) fn coupled_side_impulses(
         hits: &[(usize, Self)], order: &[usize], bodies: &mut [SimulatedAssembly],
-        r: usize, ctx: &world::WorldRef, impulses: &mut Vec<(f64, f64)>,
+        r: usize, ctx: &world::WorldRef, impulses: &mut Vec<(f64, f64)>, substep: f64,
     ) -> bool {
         impulses.clear();
         let mass = bodies[r].mass;
@@ -100,8 +211,7 @@ impl BodyHit {
             let closing = dot3(sub3(body.lin_vel, rider.lin_vel), hit.normal);
             if closing <= 0. { return false; }
             let center = [rider.pos[0], hit.sphere_y, rider.pos[2]];
-            let travel = sub3(sub3(rider.pos, rider.step_start), sub3(body.pos, body.step_start));
-            let arm = sub3(sub3(center, body.center()), scale3(travel, 1. - hit.time));
+            let arm = Self::relative_arm(rider, body, center, hit.time, substep);
             let torque = cross3(arm, hit.normal);
             if dot3(torque, torque) > 1e-16 { body.ensure_inertia(ctx); }
             let weight = 1. / (1. / body.mass + dot3(torque, body.spin(torque)).max(0.));
@@ -232,7 +342,7 @@ impl BodyHit {
         substep: f64,
         coupled: Option<(f64, &PushBlock)>,
     ) {
-        let Self { normal, depth, member, time, sphere_y, rotating } = self;
+        let Self { normal, depth, member, time, sphere_y, rotating, arc_bend } = self;
         let (id, touch) = object.contact_id(member);
         let (_, radius) = physics_walk::head_sphere(rider);
         let center = [rider.pos[0], sphere_y, rider.pos[2]];
@@ -240,7 +350,8 @@ impl BodyHit {
         if let Some(frame) = frame {
             frame.swept_pair(rider, object, &rider.root_id, id, time, summaries::Face {
                 point, normal, area: 0., length: 0.,
-            }, rotating.map(|(_, velocity)| velocity));
+            }, rotating.map(|(_, velocity)| velocity), shared_fall(object)
+                && rider.walk.as_ref().is_some_and(|w| w.gravity_arc()));
         }
         if touch && rider.can_touch { insert_ordered_pair(contacts, &rider.root_id, id); }
         if matches!(coupled, Some((0., _))) { return; }
@@ -253,8 +364,7 @@ impl BodyHit {
             if rider.grounded && normal[1] < -0.9999 {
                 return ([0.; 3], object.lin_vel);
             }
-            let travel = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
-            let arm = sub3(sub3(point, object.center()), scale3(travel, 1. - time));
+            let arm = Self::relative_arm(rider, object, point, time, substep);
             (arm, add3(object.lin_vel, cross3(object.ang_vel, arm)))
         });
         // A grounded walker can move sideways but not down through its floor.
@@ -262,7 +372,12 @@ impl BodyHit {
         if rider.grounded { response[1] = 0.; }
         let inverse = 1. / object.mass + dot3(normal, response);
         let push = scale3(normal, -1. / object.mass);
-        let speed = dot3(sub3(rider.lin_vel, surface), normal);
+        let ballistic = arc_bend != 0. && substep > 0.;
+        let mut incoming = rider.lin_vel;
+        if ballistic {
+            incoming[1] -= 2. * arc_bend * (1. - time) / substep;
+        }
+        let speed = dot3(sub3(incoming, surface), normal);
         let torque = cross3(arm, normal);
         if speed < 0. && dot3(torque, torque) > 1e-16 {
             if let Some((ctx, _, _)) = limits { object.ensure_inertia(ctx); }
@@ -274,7 +389,7 @@ impl BodyHit {
         // A straight flight was integrated through the contact. Only the
         // remaining interval picks up the new linear and angular velocities.
         // Keep any initial penetration correction independent of the impulse.
-        let remaining = if split {
+        let remaining = if split || (ballistic && speed < 0.) {
             substep * (1. - time)
         } else if rotating.is_none() && object.ang_vel == [0.; 3]
             && speed < 0. && effective > inverse {
@@ -283,8 +398,8 @@ impl BodyHit {
         let impulse = coupled.map_or(-speed / effective, |(j, _)| j);
         let separation = if coupled.is_some() {
             impulse * substep * (1. - time)
-        } else if split {
-            -speed * remaining / effective
+        } else if split || ballistic {
+            (-speed).max(0.) * remaining / effective
         } else {
             (depth + speed * remaining) / inverse - speed * remaining / effective
         };
@@ -479,22 +594,36 @@ impl Shapes {
     // Cast the same footprint as the floor probe in the deck's frame.
     pub(super) fn landing(
         &self, rider: &SimulatedAssembly, deck: &SimulatedAssembly, index: usize,
-        ignore: &CollisionFilter,
+        ignore: &CollisionFilter, substep: f64,
     ) -> Option<Landing> {
         use crate::collision_world::{Collider, ShapeKind};
-        let dy = rider.pos[1] - rider.step_start[1] - (deck.pos[1] - deck.step_start[1]);
-        if dy >= -TOUCH_MARGIN { return None; }
+        let walk = rider.walk.as_ref()?;
+        let shared_fall = walk.gravity_arc() && shared_fall(deck) && substep > 0.;
         let half = rider.collision_half();
         let mut end = rider.pos;
         end[1] -= half[1] + rider.foot_clearance;
-        let mut delta = sub3(sub3(rider.pos, rider.step_start), sub3(deck.pos, deck.step_start));
-        delta[1] -= TOUCH_MARGIN;
-        let start = sub3(end, delta);
+        // Back up along the relative trajectory, not just vertically. A
+        // vertical-only margin skews the ray when the deck moves sideways.
+        let travel = sub3(sub3(rider.pos, rider.step_start), sub3(deck.pos, deck.step_start));
+        // Rigid bodies advance using the end velocity, whereas a walker
+        // integrates the parabola. For shared gravity, cast from the real
+        // initial gap at constant relative velocity. Keep the actual final
+        // gap for penetration correction, not the extrapolated one.
+        let mut relative = travel;
+        if shared_fall { relative[1] = (rider.lin_vel[1] - deck.lin_vel[1]) * substep; }
+        let dy = relative[1];
+        if dy >= -TOUCH_MARGIN { return None; }
+        let margin = scale3(relative, TOUCH_MARGIN / -dy);
+        let delta = add3(relative, margin);
+        let start = sub3(sub3(end, travel), margin);
         let path = Aabb3::from_center_extents(start, [half[0], 0., half[2]]).swept(delta);
         if !path.overlaps(&self.bounds(index, deck), TOUCH_MARGIN) { return None; }
         let length = len3(delta);
         let dir = scale3(delta, 1. / length);
-        let slope = rider.walk.as_ref()?.params.max_slope_cos;
+        let slope = walk.params.max_slope_cos;
+        let bend = if shared_fall { 0. } else { walk.arc_bend };
+        let mut linear = travel;
+        linear[1] -= bend;
         let mut best = None;
         for p in self.pieces(index, deck) {
             if !path.overlaps(&p.bounds, TOUCH_MARGIN)
@@ -504,20 +633,40 @@ impl Shapes {
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
             for (x,z) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)) {
                 let offset = [x,0.,z];
-                let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                let (time, point, n) = if bend != 0. {
+                    let origin = add3(sub3(end, travel), offset);
+                    if let Some((time, hit)) = crate::collision_world::CollisionWorld::moving_foot(
+                        &c, origin, linear, bend, slope,
+                    ) {
+                        (time, hit.position, hit.normal)
+                    } else {
+                        // Retain the initial overlap tolerance for resting feet.
+                        let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                        if distance * -dir[1] > TOUCH_MARGIN { continue; }
+                        (0., add3(add3(start, offset), scale3(dir, distance)), n)
+                    }
+                } else {
+                    let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                    let time = ((distance / length * -delta[1] - TOUCH_MARGIN) / -dy).clamp(0., 1.);
+                    (time, add3(add3(start, offset), scale3(dir, distance)), n)
+                };
                 if n[1] < slope { continue; }
                 // The contact must still be under the rider at the endpoint.
                 let origin = [end[0]+x, start[1], end[2]+z];
-                let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], -delta[1]) else { continue };
-                let depth = -delta[1] - t;
-                let time = ((distance / length * -delta[1] - TOUCH_MARGIN) / -dy).clamp(0., 1.);
-                if normal[1] >= slope && depth > 0. && best.is_none_or(|old: Landing|
+                let probe = TOUCH_MARGIN - travel[1];
+                let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], probe) else { continue };
+                let depth = probe - t;
+                if normal[1] < slope || depth <= 0. { continue; }
+                if best.is_none_or(|old: Landing|
                     time < old.time || (time == old.time && depth > old.depth)) {
                     let mut bounds = p.bounds;
                     bounds.max[1] = end[1] + depth;
-                    best = Some(Landing { bounds, member: p.index, depth, time });
+                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n, shared_fall });
                 }
-                break;
+                // A valid center support takes precedence on this piece.
+                // Otherwise the first corner in probe order may be downhill
+                // from another one that the rider crossed earlier.
+                if x == 0. && z == 0. { break; }
             }
         }
         best
@@ -526,25 +675,54 @@ impl Shapes {
     // Sweep the controller's capsule in the other body's frame.
     pub(super) fn moving_body_hit(
         &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
-        object_index: usize, ignore: &CollisionFilter,
+        object_index: usize, ignore: &CollisionFilter, substep: f64,
     ) -> Option<BodyHit> {
-        self.body_hit_since(rider, object, object_index, ignore, 0.)
+        self.body_hit_since(rider, object, object_index, ignore, 0., substep)
     }
 
     pub(super) fn body_hit_since(
         &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
-        object_index: usize, ignore: &CollisionFilter, since: f64,
+        object_index: usize, ignore: &CollisionFilter, since: f64, substep: f64,
     ) -> Option<BodyHit> {
         use crate::collision_world::{Collider, ShapeKind};
         let (center, radius) = physics_walk::head_sphere(rider);
         // Trace the head relative to the object's final frame. A thin panel
         // may have crossed the entire sphere before the endpoint check.
-        let relative = scale3(sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start)), 1. - since);
+        let displacement = sub3(sub3(rider.pos, rider.step_start), sub3(object.pos, object.step_start));
+        let relative = scale3(displacement, 1. - since);
         let sideways = relative[0].abs().max(relative[2].abs()) > TOUCH_MARGIN;
         let sweep = relative[1] > 1e-7 || sideways;
         let mut area = Aabb3::from_center_extents(center, [radius; 3]);
         if sideways { area.min[1] = rider.pos[1] - rider.collision_half()[1]; }
         if sweep { area = area.swept(scale3(relative, -1.)); }
+        // Gravity cancels in the relative frame when both bodies fall
+        // freely. A driven roof, on the other hand, can hold its speed.
+        let walk = rider.walk.as_ref()?;
+        let free = walk.gravity_arc() && shared_fall(object) && substep > 0.;
+        let mut head_end = center;
+        let mut head_path = relative;
+        if free {
+            let rise = (rider.lin_vel[1] - object.lin_vel[1]) * substep;
+            head_end[1] += rise - displacement[1];
+            head_path[1] = rise * (1. - since);
+            let mut capsule = Aabb3::from_center_extents(head_end, [radius; 3]);
+            if sideways { capsule.min[1] = rider.pos[1] - rider.collision_half()[1] + rise - displacement[1]; }
+            area.include(capsule.swept(scale3(head_path, -1.)));
+        }
+        let bend = if free { 0. } else { walk.arc_bend };
+        let mut start = sub3(center, relative);
+        start[1] -= bend * since * (1. - since);
+        let curve = bend * (1. - since).powi(2);
+        let mut linear = sub3(center, start);
+        linear[1] -= curve;
+        if curve < 0. && linear[1] > 0. {
+            let peak = (-linear[1] / (2. * curve)).min(1.);
+            area.max[1] = area.max[1].max(start[1] + radius + peak * (linear[1] + curve * peak));
+        } else if curve > 0. {
+            let low = (-linear[1] / (2. * curve)).clamp(0., 1.);
+            let height = if sideways { center[1] - rider.pos[1] + rider.collision_half()[1] } else { radius };
+            area.min[1] = area.min[1].min(start[1] - height + low * (linear[1] + curve * low));
+        }
         if spin::traced(object) && object.walk_target {
             let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
             let height = (center[1] - bottom).max(0.);
@@ -559,7 +737,7 @@ impl Shapes {
                     if earliest.is_none_or(|old: BodyHit| hit.fraction < old.time) {
                         earliest = Some(BodyHit {
                             time: hit.fraction, normal: hit.normal, depth: hit.depth,
-                            member: index, sphere_y: hit.height, rotating: Some((hit.arm, hit.velocity)),
+                            member: index, sphere_y: hit.height, arc_bend: 0., rotating: Some((hit.arm, hit.velocity)),
                         });
                     }
                 }
@@ -567,7 +745,7 @@ impl Shapes {
             if earliest.is_some() { return earliest; }
         }
         if !area.overlaps(&self.bounds(object_index, object), 0.) { return None; }
-        let travel = if sweep { len3(relative) } else { 0. };
+        let head_length = if sweep || free { len3(head_path) } else { 0. };
         let mut best = None;
         for piece in self.pieces(object_index, object) {
             if !piece.bounds.overlaps(&area, 0.) { continue; }
@@ -576,34 +754,70 @@ impl Shapes {
             let pose = precise::piece(object, piece.index);
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
-            if sideways {
-                let dir = scale3(relative, 1. / travel);
+            if sideways && curve != 0. && !spin::traced(object) {
                 let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
-                let start = sub3([center[0], bottom, center[2]], relative);
                 let height = (center[1] - bottom).max(0.);
-                if let Some((distance, normal, y)) = c.capsule_impact(start, height, dir, radius, travel) {
+                let mut origin = start;
+                origin[1] -= height;
+                if let Some((t, normal, y)) = c.arc_side(origin, height, linear, curve, radius) {
+                    let time = since + (1. - since) * t;
+                    if best.is_none_or(|old: BodyHit| time < old.time) {
+                        let sphere_y = y + relative[1] * (1. - t);
+                        let depth = -dot3(relative, normal) * (1. - t);
+                        best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, arc_bend: 0., rotating: None });
+                    }
+                    // A supporting vertical plane separates the entire
+                    // capsule from this piece before the side impact.
+                    continue;
+                }
+            } else if sideways {
+                let dir = scale3(head_path, 1. / head_length);
+                let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
+                let height = (center[1] - bottom).max(0.);
+                let mut start = sub3(head_end, head_path);
+                start[1] -= height;
+                if let Some((distance, normal, y)) = c.capsule_impact(start, height, dir, radius, head_length) {
                     if normal[1].abs() <= 1e-6 {
-                        let time = since + (1. - since) * (distance / travel);
-                        let depth = (travel - distance).max(0.) * -dot3(dir, normal);
+                        let time = since + (1. - since) * (distance / head_length);
+                        let depth = (head_length - distance).max(0.) * -dot3(dir, normal);
                         if best.is_none_or(|old: BodyHit| time < old.time) {
                             // swept_pair expects the endpoint frame, before it
                             // rewinds both bodies to the contact fraction.
-                            let sphere_y = y + relative[1];
-                            best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, rotating: None });
+                            let sphere_y = center[1] + (y - start[1]) - height;
+                            best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, arc_bend: 0., rotating: None });
                         }
                     }
                 }
             }
-            let swept = if sweep {
-                let dir = scale3(relative, 1. / travel);
-                c.head_impact(sub3(center, relative), dir, radius, travel)
-                    .map(|(distance, normal)| (since + (1. - since) * (distance / travel), normal, (travel - distance).max(0.) * -dot3(dir, normal)))
+            if curve != 0. && !spin::traced(object) {
+                if let Some((t, hit)) = crate::collision_world::CollisionWorld::moving_head(&c, start, linear, curve, radius) {
+                    let time = since + (1. - since) * t;
+                    if best.is_none_or(|old: BodyHit| time < old.time) {
+                        let sphere_y = center[1] - bend * time * (1. - time);
+                        best = Some(BodyHit { time, normal: hit.normal, depth: 0., member: piece.index, sphere_y, arc_bend: bend, rotating: None });
+                    }
+                    continue;
+                }
+            }
+            // The rigid body advanced at its final velocity, the head at
+            // its average velocity. Only the start gap and closing speed
+            // determine impact; retain the integrated gap for separation.
+            let swept = if head_length > 1e-7 {
+                let dir = scale3(head_path, 1. / head_length);
+                c.head_impact(sub3(head_end, head_path), dir, radius, head_length)
+                    .map(|(distance, normal)| {
+                        let time = since + (1. - since) * (distance / head_length);
+                        let depth = (head_length - distance).max(0.) * -dot3(dir, normal)
+                            + (head_end[1] - center[1]) * normal[1];
+                        (time, normal, depth.max(0.))
+                    })
             } else { None };
             let Some((time, normal, depth)) = swept.or_else(||
-                c.sphere_contact(center, radius).map(|(n,d)| (1.,n,d))) else { continue };
+                c.sphere_contact(head_end, radius)
+                    .map(|(n,d)| (1.,n,d))) else { continue };
             if normal[1] >= -1e-6 { continue; }
             if best.is_none_or(|old: BodyHit| time < old.time || (time == old.time && depth > old.depth)) {
-                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1], rotating: None });
+                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1], arc_bend: 0., rotating: None });
             }
         }
         best
@@ -658,14 +872,7 @@ impl Shapes {
                     // enclosing boxes deeply intersect. Never turn a missing
                     // primitive contact into an outer-box correction.
                     let surface = if let (Some((_, left)), Some((_, right))) = (ma, mb) {
-                        if left
-                            .at_pose(&precise::relative_to(&q, &p))
-                            .intersects_mesh(right)
-                            == Some(false)
-                        {
-                            continue;
-                        }
-                        round::member_contact(&p, &q, sub3(a.lin_vel, b.lin_vel))
+                        mesh_pair_contact(&p, &q, left, right)
                     } else if let Some((_, mesh)) = ma {
                         mesh_contact(&q, &p, mesh, true)
                     } else if let Some((_, mesh)) = mb {
@@ -1027,7 +1234,8 @@ impl Shapes {
                         (None, None) => round::member_contact(&moving, &target_piece, v),
                         (Some((_, m)), None) => mesh_contact(&target_piece, &moving, m, true),
                         (None, Some((_, m))) => mesh_contact(&moving, &target_piece, m, false),
-                        _ => None,
+                        (Some((_, left)), Some((_, right))) =>
+                            mesh_pair_contact(&moving, &target_piece, left, right),
                     }
                     // A separating contact must not suppress the rest of
                     // the rotation: another face may swing back into it.
@@ -1420,11 +1628,20 @@ impl TerrainSweep<'_> {
 #[derive(Default)]
 pub(super) struct SleepingGroups {
     members: HashMap<Arc<str>, Box<[Arc<str>]>>,
+    // Build only when a passive mover needs a non-root membership check.
+    mounts: std::cell::OnceCell<HashSet<Arc<str>, foldhash::fast::RandomState>>,
     topology: u64,
     cursor: Option<(u64, u64)>,
 }
 
 impl SleepingGroups {
+    pub(super) fn storage_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.members.capacity() * size_of::<(Arc<str>, Box<[Arc<str>]>)>()
+            + (self.members.values().map(|parts| parts.len()).sum::<usize>()
+                + self.mounts.get().map_or(0, |mounts| mounts.capacity())) * size_of::<Arc<str>>()
+    }
+
     pub(super) fn disturb(
         &mut self,
         ctx: &world::WorldRef,
@@ -1484,7 +1701,19 @@ impl SleepingGroups {
     }
 
     pub(super) fn forget(&mut self, id: &str) {
-        self.members.remove(id);
+        if let Some(children) = self.members.remove(id) {
+            if let Some(mounts) = self.mounts.get_mut() {
+                for child in children.iter() {
+                    mounts.remove(child);
+                }
+            }
+        }
+    }
+
+    pub(super) fn contains_member(&self, id: &str) -> bool {
+        !self.members.is_empty() && self.mounts.get_or_init(|| {
+            self.members.values().flat_map(|ids| ids.iter().cloned()).collect()
+        }).contains(id)
     }
 
     pub(super) fn record(
@@ -1505,6 +1734,9 @@ impl SleepingGroups {
                 bounds.include(part.relative_box(body.rot).offset(body.pos));
             }
             children.push(part.id.clone());
+        }
+        if let Some(mounts) = self.mounts.get_mut() {
+            mounts.extend(children.iter().cloned());
         }
         self.members
             .insert(body.root_id.clone(), children.into_boxed_slice());

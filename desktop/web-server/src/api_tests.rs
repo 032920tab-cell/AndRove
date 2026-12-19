@@ -170,6 +170,21 @@ async fn sandbox(app: &Arc<App>, s: &Arc<Session>) -> u32 {
     panic!("the stand-in sandbox didn't start");
 }
 
+#[test]
+fn rejected_connection_is_terminal_unless_a_retry_is_scheduled() {
+    let app = test_app();
+    let mut v = json!({"ended_at":123,"failed":true,"connect_http_status":403,
+        "luau_ready":true,"end_reason":"Connection rejected"});
+    let client = public_client(&app, None, &v);
+    assert_eq!(client["state"], "failed");
+    assert_eq!(client["luau_ready"], false);
+    assert_eq!(client["connect_http_status"], 403);
+    v["rejoin_at"] = json!(456);
+    assert_eq!(public_client(&app, None, &v)["state"], "rejoining");
+    v["connect_http_status"] = json!("untrusted");
+    assert!(public_client(&app, None, &v)["connect_http_status"].is_null());
+}
+
 // ---------- keys ----------
 
 #[test]

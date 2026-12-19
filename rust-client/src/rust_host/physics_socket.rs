@@ -232,6 +232,18 @@ fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6],
 }
 
 impl Socket {
+    pub(super) fn swing_limits(self) -> Option<(f64, f64, f64)> {
+        let max = self.cone?;
+        (max > 0. && max < std::f64::consts::PI).then_some((-max, max, self.restitution))
+    }
+
+    pub(super) fn planar(self, a: &[f64; 9], b: &[f64; 9], axis: [f64; 3]) -> bool {
+        // A universal joint must keep its secondary axes perpendicular
+        // throughout the motion, not just at the initial position.
+        !self.universal || (dot3(col1(a), col1(b)).abs() < 1e-6
+            && (len3(cross3(axis, col1(a))) < 1e-6 || len3(cross3(axis, col1(b))) < 1e-6))
+    }
+
     pub(super) fn torsion_stop(mut a:End,mut b:End,spring:torsion::Spring) {
         let Some(limit) = spring.limit else { return };
         let (ra,rb) = (a.frame(),b.frame());
@@ -403,6 +415,19 @@ pub(crate) struct Socket {
 }
 
 impl Socket {
+    pub(super) fn twist_limits(self) -> Option<(f64, f64, f64)> {
+        self.twist.map(|(lo, hi)| (lo, hi, self.restitution))
+    }
+
+    // Transport the first frame to the second axis without adding twist.
+    // An active cone correction or antipodal axes need the coupled solver.
+    pub(super) fn twist_reference(self, a: &[f64; 9], b: &[f64; 9]) -> Option<[f64; 9]> {
+        let (axis, angle) = swing(a, b);
+        if angle >= std::f64::consts::PI - 1e-7
+            || self.cone.is_some_and(|max| angle > max + 1e-7) { return None; }
+        Some(mul_mat(&axis_angle_matrix(axis, angle), a))
+    }
+
     pub(super) fn has_stops(self) -> bool {
         self.universal || self.cone.is_some() || self.twist.is_some()
     }
@@ -413,10 +438,8 @@ impl Socket {
     }
 
     pub(crate) fn received(class:&str, field:impl Fn(&str)->Option<serde_json::Value>) -> Self {
-        Self::settings(class, |key| field(key).and_then(|v|v.as_bool())==Some(true), |key| {
-            let value = field(key)?;
-            if value["$number"]=="inf" { Some(f64::INFINITY) } else { value.as_f64() }
-        })
+        Self::settings(class, |key| field(key).and_then(|v|v.as_bool())==Some(true),
+            |key| parse_number_json(&field(key)?))
     }
 
     fn settings(class:&str, enabled:impl Fn(&str)->bool, number:impl Fn(&str)->Option<f64>) -> Self {
@@ -455,11 +478,11 @@ impl Socket {
     }
 
     pub(super) fn wants_wake(self, r0: &[f64; 9], r1: &[f64; 9]) -> bool {
-        (self.universal && dot3(col1(r0), col1(r1)).abs() > 1e-5)
-            || self.cone.is_some_and(|max| swing(r0, r1).1 > max + 1e-5)
+        (self.universal && dot3(col1(r0), col1(r1)).abs() > JOINT_REST_ANGLE)
+            || self.cone.is_some_and(|max| swing(r0, r1).1 > max + JOINT_REST_ANGLE)
             || self.twist.is_some_and(|(lo, hi)| {
                 let angle = twist(r0, r1);
-                angle < lo - 1e-5 || angle > hi + 1e-5
+                angle < lo - JOINT_REST_ANGLE || angle > hi + JOINT_REST_ANGLE
             })
     }
 
@@ -479,7 +502,7 @@ impl Socket {
         }
         if let Some(max) = self.cone {
             if max == 0. {
-                return !self.universal && dot3(torque, primary).abs() > 1e-4;
+                return !self.universal && dot3(torque, primary).abs() > GRAVITY_ARM_EPS;
             }
             let (axis, angle) = swing(a, b);
             if max < std::f64::consts::PI && angle >= max - 1e-7 {
@@ -488,7 +511,7 @@ impl Socket {
                 torque = sub3(torque, scale3(axis, dot3(torque, axis).max(0.)));
             }
         }
-        len3(torque) > 1e-4
+        len3(torque) > GRAVITY_ARM_EPS
     }
 
     pub(super) fn spin_load(self, a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> bool {
@@ -754,7 +777,8 @@ pub(super) fn pin(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly
     }
     let diff = sub3(p1, p0);
     let relative = sub3(v1, v0);
-    let changed = dot3(diff, diff) > 1e-14 || dot3(relative, relative) > 1e-10;
+    let changed = dot3(diff, diff) > PIN_REST_DISTANCE * PIN_REST_DISTANCE
+        || dot3(relative, relative) > 1e-10;
     let mut shift = |ep: &ConstraintEndpoint, amount: f64| {
         if let Some(i) = ep.body() {
             let b = &mut bodies[i];
@@ -858,7 +882,7 @@ pub(super) fn settle(
                     // even when the distance between its attachments is exact.
                     ConstraintKind::Rod { length, limits: Some(angles) } =>
                         rod::project(mc, b, length, Some(angles)),
-                    ConstraintKind::Rod { length, .. } if length <= 1e-9 => pin(mc, b),
+                    ConstraintKind::Rod { length: 0., .. } => pin(mc, b),
                     ConstraintKind::Rod { length, .. } =>
                         project_distance_constraint(&mc.ep0, &mc.ep1, b, length, 0., false, false),
                     ConstraintKind::Rope { length: 0., .. }

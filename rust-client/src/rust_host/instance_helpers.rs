@@ -177,7 +177,7 @@ fn described_hidden_value(
         }
         // The place version, stored on Workspace so that a saved place carries it.
         "DataModelPlaceVersion" => {
-            let game = ctx.borrow().nodes.first_live_id_of_class("DataModel");
+            let game = world::preferred_game(&ctx.borrow());
             if let Some(game) = game {
                 if let Value::UserData(game) = world::instance(lua, ctx, &game)? {
                     return Ok(Some(game.get::<Value>("PlaceVersion")?));

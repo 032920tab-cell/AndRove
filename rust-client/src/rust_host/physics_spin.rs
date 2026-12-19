@@ -90,14 +90,24 @@ pub(super) fn waypoint(b: &mut SimulatedAssembly, time: f64) {
         .push(step);
 }
 
+// Intermediate solver endpoints split the physical flight. Samples used
+// only to approximate a rotating offset do not count as impacts.
+pub(super) fn split_flight(body: &SimulatedAssembly, h: f64) -> bool {
+    body.arcs.as_ref().and_then(|path| path.first())
+        .is_some_and(|step| step.start + step.duration < h * (1. - 1e-12))
+}
+
 // Replay the solver's individual flights. A contact can change both
 // translation and spin, including on a sphere with no rotating geometry.
 pub(super) fn goal_breakpoints(
     body: &SimulatedAssembly, offset: [f64; 3], from: [f64; 3], to: [f64; 3],
-    h: f64, arc: &mut Vec<(f64, [f64; 3])>,
+    h: f64, radius: f64, arc: &mut Vec<(f64, [f64; 3])>,
 ) {
     arc.clear();
     let Some(path) = body.arcs.as_ref() else { return };
+    // Both endpoints can curve independently. Allow each a quarter of
+    // the arrival radius, retaining the usual resolution for large goals.
+    let tolerance = (radius * 0.25).clamp(1e-9, 0.005);
     let chord = sub3(to, from);
     for step in path.iter() {
         let position = add3(step.pos, mul_mat_vec(&step.rot, offset));
@@ -110,7 +120,7 @@ pub(super) fn goal_breakpoints(
             angular: step.angular,
         };
         let arm = sub3(position, step.center);
-        // Bound curvature error to .005 studs, with a work cap for
+        // Bound curvature error, with a work cap for
         // extreme angular velocities and very distant offsets.
         let acceleration = flight.tumble.as_ref().map_or_else(
             || len3(step.angular) * len3(cross3(step.angular, arm)),
@@ -119,7 +129,7 @@ pub(super) fn goal_breakpoints(
                 (rate * rate + change) * len3(arm)
             },
         );
-        let count = ((step.duration * (acceleration / (8. * 0.005)).sqrt()).ceil() as usize).clamp(1, 512);
+        let count = ((step.duration * (acceleration / (8. * tolerance)).sqrt()).ceil() as usize).clamp(1, 512);
         let mut cursor = SpinCursor::default();
         for i in 1..=count {
             let elapsed = step.duration * i as f64 / count as f64;
@@ -189,8 +199,8 @@ impl ArcStep {
 
 pub(super) fn walker_bounds(body: &SimulatedAssembly, bounds: Aabb3) -> Aabb3 {
     let mut area = bounds.swept(sub3(body.step_start, body.pos));
-    if body.walk.is_some() {
-        area.max[1] += crate::humanoid_motion::HEAD_ABOVE_ROOT;
+    if let Some(walk) = &body.walk {
+        area.max[1] += crate::humanoid_motion::HEAD_ABOVE_ROOT - walk.arc_bend.min(0.) * 0.25;
     } else if traced(body) {
         for m in body.parts().filter(|m| m.can_collide) {
             if let Some(path) = sensor_bounds(body, m) { area.include(path); }
@@ -613,7 +623,11 @@ pub(super) fn sensor_pair(
     trace.runs>0
 }
 
-fn owned_inertia(part:&Solid,offset:[f64;3]) -> ([f64;3],[[f64;3];3]) {
+type SpinGeometry<'a> = ([f64;3], Option<&'a [[f64;3];3]>);
+fn owned_inertia(part:&Solid,(offset,mesh):SpinGeometry<'_>) -> ([f64;3],[[f64;3];3]) {
+    if let Some(tensor) = mesh {
+        return (add3(part.position,mul_mat_vec(&part.rotation,offset)),*tensor);
+    }
     if matches!(part.shape,3|4) {
         if let Some((offset,tensor)) = unit_primitive(part.size,part.shape) {
             return (add3(part.position,mul_mat_vec(&part.rotation,offset)),tensor);
@@ -624,7 +638,7 @@ fn owned_inertia(part:&Solid,offset:[f64;3]) -> ([f64;3],[[f64;3];3]) {
     (center,std::array::from_fn(|i| std::array::from_fn(|j| if i==j {moments[i]} else {0.})))
 }
 
-fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64, shape: i64,offset:[f64;3]) -> Flight {
+fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64, shape: i64,offset:SpinGeometry<'_>) -> Flight {
     let part = Solid { position: start.position, rotation: start.rotation, size, shape };
     let delta = sub3(end, start.position);
     if shape==0 {
@@ -642,15 +656,24 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
         let sampled = flight.sample(dt,&mut SpinCursor::default()).0;
         flight.linear = add3(flight.linear,scale3(sub3(end,sampled.position),dt.recip()));
     }
+    // After impact a remaining segment may last only nanoseconds. Dividing
+    // world-coordinate roundoff by dt invents a second closing velocity
+    // even when the impulse has already balanced the contact.
+    for i in 0..3 {
+        let scale = start.position[i].abs()+end[i].abs()+center[i].abs();
+        if (flight.linear[i]-start.linear[i]).abs()*dt <= 8.*f64::EPSILON*scale {
+            flight.linear[i] = start.linear[i];
+        }
+    }
     flight
 }
 
-type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64,[f64;3],Option<&'a geometry::FixedGeometry>);
+type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64,SpinGeometry<'a>,Option<&'a geometry::FixedGeometry>);
 pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
     -> Option<(f64,[f64;3],[f64;3])> {
     // Merge the two timelines. A wall bounce can reverse either trajectory
     // midway through a flight of the other body, including its free spin.
-    let radius = (len3(a.1)+len3(b.1))*0.5+2.*(len3(a.3)+len3(b.3))+1e-5;
+    let radius = (len3(a.1)+len3(b.1))*0.5+2.*(len3(a.3.0)+len3(b.3.0))+1e-5;
     let (mut ta,mut tb) = (0_f64,0_f64);
     let (mut left,mut right) = (a.0.iter(),b.0.iter());
     let (mut pa,mut pb) = (left.next()?,right.next()?);
@@ -691,8 +714,8 @@ pub(crate) struct PairImpulse {
 
 impl PairImpulse {
     pub(crate) fn new(a:&crate::owned_part_poses::PartFrame,b:&crate::owned_part_poses::PartFrame,
-        point:[f64;3], n:[f64;3], elasticity:f64, parts:[Solid;2], offsets:[[f64;3];2]) -> Self {
-        let wedges = std::array::from_fn(|i| (matches!(parts[i].shape,3|4) || offsets[i]!=[0.;3])
+        point:[f64;3], n:[f64;3], elasticity:f64, parts:[Solid;2], offsets:[SpinGeometry<'_>;2]) -> Self {
+        let wedges = std::array::from_fn(|i| (matches!(parts[i].shape,3|4) || offsets[i].0!=[0.;3] || offsets[i].1.is_some())
             .then(||Box::new(owned_inertia(&parts[i],offsets[i]))));
         let velocity = |p:&crate::owned_part_poses::PartFrame,i:usize| {
             let pivot = wedges[i].as_ref().map_or(p.position,|w|w.0);
@@ -815,14 +838,14 @@ fn arc_flips(flight:Flight, dt:f64, target:&crate::owned_part_scene::Item,
 }
 
 pub(crate) fn owned_arc_flips(start:&crate::owned_part_poses::PartFrame,end:[f64;3],
-    size:[f64;3],dt:f64,target:&crate::owned_part_scene::Item,shape:i64,offset:[f64;3],
+    size:[f64;3],dt:f64,target:&crate::owned_part_scene::Item,shape:i64,offset:SpinGeometry<'_>,
     source:Option<&geometry::FixedGeometry>,inside:bool,next:bool)->usize {
     arc_flips(owned_flight(start,end,size,dt,shape,offset),dt,target,source,inside,next)
 }
 
 pub(crate) fn owned_sensor_separates(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item, shape: i64, offset:[f64;3], source:Option<&geometry::FixedGeometry>,
+    target: &crate::owned_part_scene::Item, shape: i64, offset:SpinGeometry<'_>, source:Option<&geometry::FixedGeometry>,
 ) -> bool {
     // The overlap interval for two translating convex shapes is convex.
     // Rotation and disconnected hulls can instead leave and re-enter.
@@ -845,10 +868,10 @@ fn flight_separates(flight: Flight, target: &crate::owned_part_scene::Item, dt: 
 
 pub(crate) fn owned_sensor_crosses(
     start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: [f64;3], dt: f64,
-    target: &crate::owned_part_scene::Item, moving_shape: i64, offset:[f64;3],source:Option<&geometry::FixedGeometry>,
+    target: &crate::owned_part_scene::Item, moving_shape: i64, offset:SpinGeometry<'_>,source:Option<&geometry::FixedGeometry>,
 ) -> bool {
     let (Some(bounds), Some(shape)) = (target.bounds, target.shape) else { return false };
-    let reach = len3(size)*0.5 + 2.*len3(offset) + len3(bounds.half_size) + 1e-6;
+    let reach = len3(size)*0.5 + 2.*len3(offset.0) + len3(bounds.half_size) + 1e-6;
     if (0..3).any(|i| bounds.center[i] < start.position[i].min(end[i]) - reach
         || bounds.center[i] > start.position[i].max(end[i]) + reach) { return false; }
     let post = Solid { position: bounds.center, rotation: bounds.rotation,
@@ -979,6 +1002,14 @@ impl Flight {
             return spin.tip_bound(offset, &self.part.rotation, self.part.size);
         }
         len3(self.angular) * (len3(offset) + len3(self.part.size) * 0.5)
+    }
+    // Along a fixed separating axis n, a point's rotational velocity
+    // projects to (n x omega) dot r. Only use this tighter bound when
+    // the angular axis stays fixed for the entire flight.
+    fn projected_tip_bound(&self, axis: [f64;3]) -> f64 {
+        if self.tumble.is_some() { return self.speed_bound(); }
+        let radius = len3(sub3(self.part.position,self.center)) + 0.5*len3(self.part.size);
+        len3(cross3(axis,self.angular))*radius
     }
     fn pivot(&self, time: f64) -> [f64; 3] {
         add3(self.center, scale3(self.linear, time + self.offset))
@@ -1241,17 +1272,26 @@ impl OwnedTwist {
 
 pub(super) fn mesh_pair_contact(p:&Solid,source:&geometry::FixedGeometry,target:&geometry::FixedGeometry)
     ->Option<(summaries::Face,f64)> {
+    if let Some(hit) = box_contact::mesh_boxes(p,source,target) {
+        return Some(hit);
+    }
     let axis=target.surface_from(p.position,&mut 0).map_or([0.,1.,0.],|v|v.0);
     for retreat in [1e-4,0.05] {
         let probe=Solid{position:add3(p.position,scale3(axis,retreat)),..*p};
-        let (travel,point,n)=source.at_pose(&probe).sweep_mesh(target,scale3(axis,-retreat-2e-6)).ok()??;
+        let posed = source.at_pose(&probe);
+        let Some((travel,point,n))=posed
+            .sweep_mesh(target,scale3(axis,-retreat-2e-6)).ok()? else { break };
         let cosine=dot3(axis,n);
         if cosine<=1e-7 {continue;}
         let depth=(retreat-travel)*cosine;
-        let corrected=Solid{position:add3(p.position,scale3(n,depth)),..*p};
-        return Some((box_contact::mesh_pair_face(&source.at_pose(&corrected),target,point,n),depth));
+        let shift = sub3(scale3(n,depth),scale3(axis,retreat));
+        return Some((box_contact::translated_mesh_pair_face(&posed,target,point,n,shift),depth));
     }
-    None
+    // A short probe can start inside the other hull or miss an
+    // off-center contact. Recover the actual separating face instead.
+    let posed = source.at_pose(p);
+    let (point,n,depth) = posed.hull_exit(target)?;
+    Some((box_contact::translated_mesh_pair_face(&posed,target,point,n,scale3(n,depth)),depth))
 }
 
 pub(super) fn moving_mesh_contact(p:&Solid,mesh:&geometry::FixedGeometry,other:&Solid)
@@ -1290,7 +1330,7 @@ pub(crate) fn owned_box_flight(
 ) -> Result<f64, &'static str> {
     let shape = loads.primitive.unwrap_or(1);
     let part = Solid { position: frame.position, rotation: frame.rotation, size, shape };
-    let (center,tensor) = owned_inertia(&part,loads.center_offset());
+    let (center,tensor) = owned_inertia(&part,(loads.center_offset(),loads.mesh_tensor.as_deref()));
     let moments:[f64;3] = std::array::from_fn(|i|tensor[i][i]);
     // Match the midpoint angular velocity used by the swept sensor path.
     let kick = mul_mat_vec(&frame.rotation, local_angular_accel);
@@ -1501,7 +1541,17 @@ pub(crate) fn owned_box_flight(
             let width = size.into_iter().chain(fixed.part.size).fold(f64::INFINITY, f64::min);
             let travel = (body.speed_bound() + len3(body.linear)) * elapsed;
             let count = (travel * 8. / width).ceil().max(1.) as usize;
-            if count > 256 { return Err("rotation_cast_unresolved"); }
+            // Preserve the sampling density on fast, thin contacts. Advance
+            // only the checked prefix; the bounded flight loop will cast
+            // the remainder again. A later hit on a previous surface no
+            // longer belongs to this shortened interval.
+            let count = if count > 256 {
+                let prefix = elapsed * (256. / count as f64);
+                if prefix <= 1e-12 { return Err("rotation_cast_unresolved"); }
+                elapsed = prefix;
+                contact = None;
+                256
+            } else { count };
             let mut cursor = SpinCursor::default();
             for i in 1..=count {
                 let time = elapsed * (i as f64 / count as f64);
@@ -1760,7 +1810,7 @@ pub(crate) fn owned_box_flight(
             let local = mul_mat_vec(&transpose_mat(&frame.rotation), torque);
             // Normal and tangential impulses must use the same inverse
             // inertia, including cross-axis terms for asymmetric solids.
-            let inverse = if matches!(shape,3|4) {
+            let inverse = if matches!(shape,3|4) || loads.mesh_tensor.is_some() {
                 Some(inverse_wedge_tensor(tensor,1.)?)
             } else { None };
             let angular_response = |v:[f64;3]| match inverse {
@@ -1780,13 +1830,63 @@ pub(crate) fn owned_box_flight(
     Ok(elapsed)
 }
 
+#[test]
+fn spinning_glancing_pairs_keep_axial_roll_and_closing_corners_distinct() {
+    let h = 1./240.;
+    let flight = |position,size,linear,angular| Flight {
+        part:Solid {position,size,shape:1,rotation:IDENTITY_ROT},
+        center:position,linear,angular,offset:0.,tumble:None,
+    };
+    let platform = flight([0.;3],[20.,1.,8.],[-500.,2.,0.],[0.;3]);
+    for (axis,vertical) in [([0.,150.,0.],-4.),([0.,150.,0.],4.),([0.,0.,10.],0.)] {
+        let slider = flight([-2.,1.01,0.],[1.;3],[700.,2.+vertical,0.],axis);
+        for (a,b,up) in [(slider,platform,1.),(platform,slider,-1.)] {
+            let hit = cast_contact(a,b,h,true,true)
+                .unwrap_or_else(|_| panic!("unresolved spin={axis:?} vertical={vertical} order={up}"));
+            if vertical>0. { assert!(hit.is_none()); continue; }
+            let (time,face) = hit.expect("expected contact");
+            // The lowest corner drops by (sin(theta)+cos(theta)-1)/2.
+            let expected = if vertical==0. {
+                (std::f64::consts::FRAC_PI_4 - (1.02_f64/std::f64::consts::SQRT_2).acos())/10.
+            } else { 0.0025 };
+            assert!((time-expected).abs()<1e-7,"{axis:?}: {time} vs {expected}");
+            assert!((face.normal[1]-up).abs()<1e-6);
+        }
+    }
+}
+
+#[test]
+fn glancing_pair_cast_uses_closing_speed_in_both_orders() {
+    // At 1200 studs/s of relative lateral motion, advancing by gap / total
+    // speed cannot reach the top face within the iteration budget.
+    let h = 1./240.;
+    let flight = |position,size,linear| Flight {
+        part:Solid {position,size,shape:1,rotation:IDENTITY_ROT},
+        center:position,linear,angular:[0.;3],offset:0.,tumble:None,
+    };
+    let platform = flight([0.;3],[20.,1.,4.],[-500.,2.,0.]);
+    for sign in [-1.,1.] {
+        let slider = flight([-2.,1.01,0.],[1.;3],[700.,2.+sign*4.,0.]);
+        for (a,b,up) in [(slider,platform,1.),(platform,slider,-1.)] {
+            let hit = cast_contact(a,b,h,true,true).expect("resolved glancing approach");
+            if sign>0. { assert!(hit.is_none()); continue; }
+            let (time,face) = hit.expect("contact before the end of the step");
+            assert!((time-0.0025).abs()<1e-7,"{time}");
+            assert!((face.normal[1]-up).abs()<1e-7);
+            assert!((face.point[1]-0.505).abs()<1e-6);
+        }
+    }
+}
+
 fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f64, summaries::Face)>, ()> {
     cast_contact(a,b,limit,check_edges,false)
 }
 
 fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edge: bool)
     -> Result<Option<(f64, summaries::Face)>, ()> {
-    let bound = a.speed_bound() + b.speed_bound() + len3(sub3(a.linear, b.linear));
+    let translation = sub3(a.linear, b.linear);
+    let angular = a.speed_bound() + b.speed_bound();
+    let bound = angular + len3(translation);
     if bound < 1e-10 {
         return Ok(None);
     }
@@ -1794,10 +1894,12 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
     let mut release = 1e-6 / bound;
     let mut ca = SpinCursor::default();
     let mut cb = SpinCursor::default();
+    let mut started_clear = false;
     for _ in 0..96 {
         let (p, wa) = a.sample(time, &mut ca);
         let (q, wb) = b.sample(time, &mut cb);
-        let gap = p.separating_gap(&q).ok_or(())?;
+        let (gap,axis) = p.separating_plane(&q).ok_or(())?;
+        if time == 0. { started_clear = gap >= 1e-6; }
         if gap < 1e-6 {
             if let Some((face, _)) = round::member_contact(&p, &q, [0.; 3]) {
                 let relative = sub3(
@@ -1857,13 +1959,23 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
                 return Ok(Some((time, face)));
             }
         }
-        // Relative translation plus both tip speeds bounds the closing rate.
-        // A face can be accepted within 1e-7 of tangency. When a previous
-        // tile shortened the cast, still test its exact endpoint.
-        if time >= limit || gap > bound * (limit - time) + 1e-7 {
+        // A glancing approach can exhaust the cast budget on lateral
+        // travel alone. Keep the original release path for rotating
+        // contacts that began inside tolerance after a rebound.
+        let glancing = started_clear && angular > 0. && dot3(translation,axis).abs() < 0.5*bound;
+        let (gap,axis) = if glancing { p.refine_box_gap(&q,(gap,axis)) } else { (gap,axis) };
+        let closing = if gap > 1e-7 && angular == 0. {
+            (-dot3(translation,axis)).max(0.)
+        } else if gap > 1e-8 && glancing {
+            // For head-on impacts keep the same approach on adjacent
+            // faces so rounding at the step boundary cannot split a seam.
+            (a.projected_tip_bound(axis) + b.projected_tip_bound(axis)
+                - dot3(translation,axis)).max(0.)
+        } else { bound };
+        if time >= limit || gap > closing * (limit - time) + 1e-7 || closing == 0. {
             return Ok(None);
         }
-        time = (time + gap.max(1e-8) / bound).min(limit);
+        time = (time + gap.max(1e-8) / closing).min(limit);
     }
     Err(())
 }
@@ -1994,6 +2106,148 @@ pub(super) fn mesh_pair(
         .flatten()
 }
 
+#[test]
+fn moving_mesh_glancing_contacts_choose_the_first_closing_piece() {
+    let h = 1./240.;
+    let flight = |position,size,linear,angular| Flight {
+        part:Solid {position,size,shape:1,rotation:IDENTITY_ROT},
+        center:position,linear,angular,offset:0.,tumble:None,
+    };
+    let block = |center:[f64;3],size:[f64;3]| (0..8).map(|i| std::array::from_fn(|k|
+        center[k]+if i & (1<<k)==0 { -size[k]*0.5 } else { size[k]*0.5 })).collect::<Vec<_>>();
+    let platform = flight([0.;3],[20.,1.,8.],[-500.,2.,0.],[0.;3]);
+    let body = geometry::FixedGeometry::from_hulls(vec![block([0.;3],[1.;3])]);
+    let wide = geometry::FixedGeometry::from_hulls(vec![block([0.;3],[100.,1.,8.])]);
+    // Two coincident sheets have no unique outward side. The incoming
+    // direction must still be recovered by the reverse probe.
+    let sheet = geometry::FixedGeometry::test_triangles(
+        vec![[-1.,0.,-1.],[1.,0.,-1.],[0.,0.,1.]],vec![[0,1,2]]);
+    for vy in [-10.,10.] {
+        let falling = flight([0.;3],[2.,0.01,2.],[0.,vy,0.],[0.;3]);
+        let (time,face) = cast_mesh(falling,&sheet,h,None,Some(&sheet))
+            .unwrap().expect("incoming sheet");
+        assert_eq!(time,0.);
+        assert!(face.normal[1]*vy < -9.99);
+    }
+    // A rapid turn around the floor normal leaves the vertical extent
+    // unchanged, even when the initial gap is very small.
+    for vy in [0.,-0.4] {
+        let slider = flight([-20.,1.001,0.],[1.;3],[12000.,vy,0.],[0.,600.,0.]);
+        let hit = cast_mesh(slider,&wide,h,None,None)
+            .unwrap_or_else(|_| panic!("unresolved close skim vy={vy}"));
+        if vy == 0. {
+            assert!(hit.is_none());
+        } else {
+            let (time,face) = hit.expect("close floor impact");
+            assert!((time-0.0025).abs()<1e-6,"time={time}");
+            assert!(face.normal[1]>0.999);
+        }
+    }
+    for spin in [0.,30.] {
+        for sign in [-1.,1.] {
+            let slider = flight([-20.,1.08,0.],[1.;3],[12000.,sign*32.,0.],[0.,spin,0.]);
+            let hit = cast_mesh(slider,&wide,h,None,None)
+                .unwrap_or_else(|_| panic!("unresolved fixed mesh spin={spin} sign={sign}"));
+            if sign > 0. {
+                assert!(hit.is_none());
+            } else {
+                let (time,face) = hit.expect("fixed floor impact");
+                assert!((time-0.0025).abs()<1e-7);
+                assert!(face.normal[1]>0.999);
+            }
+        }
+    }
+    for side in [false,true] {
+        let mut pieces = vec![block([0.;3],platform.part.size)];
+        // The much farther vertical face is reached before the floor.
+        if side { pieces.push(block([1.,1.,0.],[1.,1.,4.])); }
+        let mesh = geometry::FixedGeometry::from_hulls(pieces);
+        let expected = if side {2./1200.} else {0.0025};
+        // Remaining exactly tangent to the floor must not mask the wall.
+        for source in [None,Some(&body)] {
+            let slider = flight([-2.,1.,0.],[1.;3],[1200.,0.,0.],[0.;3]);
+            let hit = cast_mesh(slider,&mesh,h,None,source).expect("tangent floor");
+            let tilt = axis_angle_matrix([0.,0.,1.],0.47);
+            let mut ramp = platform.part;
+            ramp.rotation = tilt;
+            let uphill = Flight {
+                part: Solid {rotation:tilt,position:mul_mat_vec(&tilt,slider.part.position),..slider.part},
+                center:mul_mat_vec(&tilt,slider.center),
+                linear:mul_mat_vec(&tilt,slider.linear),..slider
+            };
+            let inclined = cast_mesh(uphill,&mesh.at_pose(&ramp),h,None,source)
+                .unwrap_or_else(|_| panic!("unresolved ramp mesh={}",source.is_some()));
+            if side {
+                let (t,face) = inclined.expect("wall on ramp");
+                assert!((t-expected).abs()<1e-7);
+                assert!(dot3(face.normal,mul_mat_vec(&tilt,[-1.,0.,0.]))>0.999);
+            } else {
+                assert!(inclined.is_none());
+            }
+            let moving = Flight {linear:add3(slider.linear,platform.linear),..slider};
+            let relative = cast_mesh(platform,&mesh,h,Some(moving),source).expect("moving tangent floor");
+            if side {
+                let (t,face) = hit.expect("wall after floor");
+                assert!((t-expected).abs()<1e-7 && face.normal[0]< -0.999);
+                let (t,face) = relative.expect("moving wall after floor");
+                assert!((t-expected).abs()<1e-7 && face.normal[0]>0.999);
+                let touching = flight([0.,1.,0.],[1.;3],slider.linear,[0.;3]);
+                let (t,face) = cast_mesh(touching,&mesh,h,None,source)
+                    .expect("tangent floor at wall").expect("immediate wall impact");
+                assert_eq!(t,0.);
+                assert!(face.normal[0]< -0.999);
+            } else {
+                assert!(hit.is_none() && relative.is_none());
+            }
+        }
+        for spin in [0.,30.] {
+            if side && spin!=0. { continue; }
+            let slider = flight([-2.,1.01,0.],[1.;3],[700.,-2.,0.],[0.,spin,0.]);
+            for source in [None,Some(&body)] {
+                let (time,face) = cast_mesh(platform,&mesh,h,Some(slider),source)
+                    .unwrap_or_else(|_| panic!("unresolved side={side} spin={spin} mesh={}",source.is_some()))
+                    .expect("expected a moving mesh impact");
+                assert!((time-expected).abs()<1e-7,"side={side} spin={spin} time={time}");
+                assert!(if side {face.normal[0]>0.999} else {face.normal[1]< -0.999});
+                let turn = axis_angle_matrix([0.,0.,1.],std::f64::consts::FRAC_PI_2);
+                let rotated = |mut f:Flight| {
+                    f.part.rotation = turn;
+                    f.part.position = mul_mat_vec(&turn,f.part.position);
+                    f.center = f.part.position;
+                    f.linear = mul_mat_vec(&turn,f.linear);
+                    f.angular = mul_mat_vec(&turn,f.angular);
+                    f
+                };
+                let (t,rot_face) = cast_mesh(rotated(platform),&mesh,h,Some(rotated(slider)),source)
+                    .unwrap().expect("rotated impact");
+                assert!((t-expected).abs()<1e-7);
+                assert!(dot3(rot_face.normal,mul_mat_vec(&turn,face.normal))>0.999);
+            }
+            let relative = Flight {linear:sub3(slider.linear,platform.linear),..slider};
+            for source in [None,Some(&body)] {
+                let (time,face) = cast_mesh(relative,&mesh,h,None,source).unwrap().expect("fixed mesh impact");
+                assert!((time-expected).abs()<1e-7);
+                assert!(if side {face.normal[0]< -0.999} else {face.normal[1]>0.999});
+            }
+        }
+        let away = flight([-2.,1.01,0.],[1.;3],[-1700.,6.,0.],[0.,30.,0.]);
+        assert!(cast_mesh(platform,&mesh,h,Some(away),Some(&body)).unwrap().is_none());
+    }
+}
+
+// For a straight sweep at unit speed the flight time is travel distance.
+// Resolve tangent supports before retrying from behind the contact.
+// An unresolved penetration still needs the caller's retreat probes.
+pub(super) fn sliding_mesh(
+    part: &Solid, mesh: &geometry::FixedGeometry, source: Option<&geometry::FixedGeometry>,
+    dir: [f64;3], distance: f64,
+) -> Result<Option<(f64,summaries::Face,f64)>,()> {
+    let flight = Flight {
+        part:*part, center:part.position, linear:dir, angular:[0.;3], offset:0., tumble:None,
+    };
+    Ok(cast_mesh(flight,mesh,distance,None,source)?.map(|(d,face)| (d,face,0.)))
+}
+
 fn cast_mesh(
     flight: Flight,
     mesh: &geometry::FixedGeometry,
@@ -2048,9 +2302,29 @@ fn cast_mesh(
             other
                 .is_none()
                 .then_some((flight.pivot(time), flight.linear, angular, bound, rates));
+        // Each piece has its own separating plane. Compare safe times
+        // (expressed in units of bound * time) before picking a witness:
+        // a farther piece can close much faster than the nearest one.
+        let closing_speed = |normal:[f64;3]| {
+            let (axis,linear,tip) = if let Some(b) = other {
+                let axis = mul_mat_vec(&pose.rotation,normal);
+                (axis,sub3(flight.linear,b.linear),b.projected_tip_bound(axis))
+            } else {
+                (scale3(normal,-1.),flight.linear,0.)
+            };
+            dot3(linear,axis) + flight.projected_tip_bound(axis) + tip
+        };
+        let travel = |gap:f64, normal:[f64;3]| {
+            let closing = closing_speed(normal);
+            if closing <= 0. || (gap == 0. && closing <= 1e-9) { return f64::INFINITY; }
+            if gap <= 1e-7 || closing >= bound*0.5 { return gap; }
+            // Stop just shy of contact to preserve the incoming normal.
+            ((gap-5e-8)*bound/closing).max(gap)
+        };
+        let budget = Some(&travel as &dyn Fn(f64,[f64;3])->f64);
         let query = match source {
-            Some(m) => mesh.mesh_gap(&m.at_pose(&part), reach, &mut work),
-            None => mesh.motion_gap(&part, reach, &mut work, spin),
+            Some(m) => mesh.mesh_gap(&m.at_pose(&part), part.rotation, reach, &mut work, budget),
+            None => mesh.motion_gap(&part, reach, &mut work, spin, budget),
         };
         let Some((gap, distance, point, normal)) = query.map_err(|_| ())? else {
             return Ok(None);
@@ -2085,9 +2359,14 @@ fn cast_mesh(
                     }
                     _ => before,
                 };
+                // Recover the nearest incoming face in distance units. A
+                // tangent support must not hide it during the reverse probe.
+                let incoming = |gap:f64, normal:[f64;3]| {
+                    if closing_speed(normal) <= 1e-9 { f64::INFINITY } else { gap }
+                };
                 let query = match source {
-                    Some(m) => mesh.mesh_gap(&m.at_pose(&before), 2. * bound * probe, &mut work),
-                    None => mesh.motion_gap(&before, 2. * bound * probe, &mut work, None),
+                    Some(m) => mesh.mesh_gap(&m.at_pose(&before), before.rotation, 2. * bound * probe, &mut work, Some(&incoming)),
+                    None => mesh.motion_gap(&before, 2. * bound * probe, &mut work, None, Some(&incoming)),
                 };
                 if let Some((_, _, point, normal)) = query.map_err(|_| ())? {
                     if normal != [0.; 3] {

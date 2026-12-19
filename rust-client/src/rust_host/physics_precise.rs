@@ -30,7 +30,7 @@ impl MeshCache {
 
     pub(super) fn forget(&mut self, id: &str) {
         if let Some(Some(old)) = self.entries.remove(id) {
-            self.bytes -= old.bytes();
+            self.bytes -= old.cache_reservation();
         }
     }
 }
@@ -57,20 +57,29 @@ impl MeshCache {
         if let Some(found) = meshes.borrow().entries.get(&col.id) {
             return found.clone();
         }
-        const BUDGET: usize = 2 * 1024 * 1024;
-        let item = geometry::FixedGeometry::load(ctx, &col.id).map(Rc::new);
-        let bytes = item.as_ref().map_or(0, |m| m.bytes());
-        if bytes > BUDGET {
-            return item;
+        let item = geometry::FixedGeometry::load(ctx, &col.id).map(|mut mesh| {
+            mesh.index_triangles(Self::BUDGET);
+            Rc::new(mesh)
+        });
+        Self::remember(meshes, col, item.clone());
+        item
+    }
+
+    pub(super) const BUDGET: usize = 2 * 1024 * 1024;
+
+    pub(super) fn remember(meshes: &RefCell<Self>, col: &StaticCollider,
+        item: Option<Rc<geometry::FixedGeometry>>) {
+        let bytes = item.as_ref().map_or(0, |m| m.cache_reservation());
+        if bytes > Self::BUDGET {
+            return;
         }
         let mut cache = meshes.borrow_mut();
-        if cache.entries.len() >= 256 || cache.bytes + bytes > BUDGET {
+        if cache.entries.len() >= 256 || cache.bytes + bytes > Self::BUDGET {
             cache.entries.clear();
             cache.bytes = 0;
         }
         cache.bytes += bytes;
-        cache.entries.insert(col.id.clone(), item.clone());
-        item
+        cache.entries.insert(col.id.clone(), item);
     }
 }
 
@@ -416,6 +425,88 @@ pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
     geometry::primitives_overlap(&moving(a), &moving(b)).unwrap_or(true)
 }
 
+#[test]
+fn compound_mesh_landing_clips_both_feet_at_impact_and_recovery() {
+    let rect = |lo:f64,hi:f64,y:f64| (0..8).map(|i| [
+        if i&1==0 {lo} else {hi}, if i&2==0 {0.} else {y},
+        if i&4==0 {-1.} else {1.}
+    ]).collect::<Vec<_>>();
+    let feet = geometry::FixedGeometry::from_hulls(vec![rect(-4.,-2.,1.),rect(1.,4.,1.)]);
+    let deck = geometry::FixedGeometry::from_hulls(vec![rect(-3.,3.,-1.)]);
+    for (height,dir) in [(6.,[0.,-1.,0.]),(-0.2,[0.;3]),(-0.2,[0.,-1.,0.])] {
+        let pose = Solid { position:[0.,height,0.],rotation:IDENTITY_ROT,size:[8.,1.,2.],shape:1 };
+        let (travel,face,depth) = mesh_cast(&feet,&pose,&deck,dir,8.).unwrap();
+        assert!((travel-height.max(0.)).abs()<1e-6);
+        assert!((depth-(-height).max(0.)).abs()<1e-6);
+        assert!((face.area-6.).abs()<1e-6,"area {} at {height}",face.area);
+        assert!(len3(sub3(face.point,[0.5,0.,0.]))<1e-6,"{:?}",face.point);
+        assert!(len3(sub3(face.normal,[0.,1.,0.]))<1e-6);
+    }
+}
+
+#[test]
+fn swept_box_mesh_reports_clipped_patch_at_impact() {
+    let cube = |offset: f64| geometry::FixedGeometry::from_hulls(vec![(0..8).map(|i| [
+        offset + if i & 1 == 0 { -1. } else { 1. },
+        if i & 2 == 0 { -1. } else { 1. },
+        if i & 4 == 0 { -1. } else { 1. },
+    ]).collect()]);
+    let moving = cube(2.);
+    let target = cube(0.);
+    let pose = Solid {
+        position:[0.5,6.,0.25], rotation:[0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+        size:[6.;3], shape:1,
+    };
+    let cast = |pose: &Solid, distance| mesh_cast(&moving,pose,&target,[0.,-1.,0.],distance);
+    assert!(cast(&pose,5.99).is_none());
+    let (travel,face,depth) = cast(&pose,6.).unwrap();
+    assert!((travel-6.).abs()<1e-7 && depth.abs()<1e-7);
+    assert!((face.area-1.5*1.75).abs()<1e-7, "area {}",face.area);
+    assert!(len3(sub3(face.point,[0.25,1.,0.125]))<1e-7);
+    assert!(len3(sub3(face.normal,[0.,1.,0.]))<1e-7);
+    for x in [2.,2.1] {
+        assert!(cast(&Solid { position:[x,6.,0.25],..pose },20.).is_none());
+    }
+}
+
+#[test]
+fn mesh_cast_recovers_deep_hull_overlap_at_rest_and_in_motion() {
+    let cube = |x: f64, half: f64| (0..8).map(|i| [
+        x + if i & 1 == 0 { -half } else { half },
+        if i & 2 == 0 { -half } else { half },
+        if i & 4 == 0 { -half } else { half },
+    ]).collect::<Vec<_>>();
+    let local = geometry::FixedGeometry::from_hulls(vec![cube(0.2,0.4)]);
+    let pose = Solid { position:[0.6,0.3,0.], rotation:IDENTITY_ROT, size:[1.2;3], shape:1 };
+    let single = geometry::FixedGeometry::from_hulls(vec![cube(0.,1.)]);
+    let compound = geometry::FixedGeometry::from_hulls(vec![cube(0.,1.),cube(2.,1.)]);
+    for (target, axis, depth) in [(&single,0,0.6),(&compound,1,1.1)] {
+        for dir in [[0.;3],[-1.,0.,0.]] {
+            let (d,face,correction) = mesh_cast(&local,&pose,target,dir,len3(dir)).unwrap();
+            assert_eq!(d,0.);
+            assert!((face.normal[axis]-1.).abs()<1e-6);
+            assert!((face.point[axis]-1.).abs()<1e-6);
+            assert!((depth-correction).abs()<1e-6);
+            for (extra,hit) in [(-1e-4,true),(1e-4,false)] {
+                let position = add3(pose.position,scale3(face.normal,correction+extra));
+                let shifted = local.at_pose(&Solid { position,..pose });
+                assert_eq!(shifted.intersects_mesh(target),Some(hit));
+            }
+        }
+    }
+    let gap = geometry::FixedGeometry::from_hulls(vec![cube(-2.,1.),cube(2.,1.)]);
+    let centered = Solid { position: [-0.2,0.,0.], ..pose };
+    assert!(mesh_cast(&local,&centered,&gap,[0.;3],0.).is_none());
+    let (d,_,depth) = mesh_cast(&local,&centered,&gap,[1.,0.,0.],2.).unwrap();
+    assert!((d-0.6).abs()<1e-6 && depth==0.);
+}
+
+// Relative motion transformed into mesh space can carry float rounding
+// across a tangent seam. Only suppress it below the full sweep tolerance.
+fn local_slide_direction(dir: [f64;3], distance: f64) -> [f64;3] {
+    dir.map(|v| if v.abs() < 1e-7 && v.abs()*distance < 1e-6 { 0. } else { v })
+}
+
 pub(super) fn mesh_cast(
     local: &geometry::FixedGeometry,
     pose: &Solid,
@@ -423,14 +514,36 @@ pub(super) fn mesh_cast(
     dir: [f64; 3],
     distance: f64,
 ) -> Option<(f64, summaries::Face, f64)> {
+    if let (Some(source),Some(fixed)) = (local.box_hull(),target.box_hull()) {
+        return box_contact::sweep_mesh_boxes(pose,&source,&fixed,dir,distance);
+    }
     for retreat in [0., 1e-3, 0.05, 0.35] {
         let mut start = *pose;
         start.position = sub3(start.position, scale3(dir, retreat));
         let source = local.at_pose(&start);
+        let recovery = || {
+            let (point,normal,depth) = source.hull_exit(target)?;
+            let face = box_contact::translated_mesh_pair_face(
+                &source,target,point,normal,scale3(normal,depth),
+            );
+            Some((0.,face,depth))
+        };
+        if dir == [0.; 3] {
+            return recovery();
+        }
         let (d, point, normal) = source
             .sweep_mesh(target, scale3(dir, distance + retreat))
             .ok()??;
         if normal == [0.; 3] {
+            if retreat == 0. {
+                if let Some(hit) = recovery() {
+                    return Some(hit);
+                }
+                let slide = local_slide_direction(dir,distance);
+                if let Ok(hit) = spin::sliding_mesh(pose,target,Some(local),slide,distance) {
+                    return hit;
+                }
+            }
             continue;
         }
         let closing = -dot3(normal, dir);
@@ -438,12 +551,9 @@ pub(super) fn mesh_cast(
             return None;
         }
         let travel = d - retreat;
-        let face = summaries::Face {
-            point,
-            normal,
-            area: 0.,
-            length: 0.,
-        };
+        let face = box_contact::translated_mesh_pair_face(
+            &source,target,point,normal,scale3(dir,d),
+        );
         return Some((travel.max(0.), face, (-travel).max(0.) * closing));
     }
     None
@@ -475,9 +585,6 @@ pub(super) fn fixed_cast(
     let mut solid = *body;
     let mesh = scene.mesh(ctx, col);
     if let (Some(target), Some((_, local))) = (&mesh, assembly.local_geometry(ctx, member)) {
-        if dir == [0.; 3] {
-            return None;
-        }
         return mesh_cast(local, body, target, dir, distance);
     }
     if let Some(target) = &mesh {
@@ -573,7 +680,12 @@ pub(super) fn fixed_cast(
         if let Some((_, local)) = local_mesh {
             // Reverse the translation in the moving mesh's frame. Transform
             // the contact back at impact, not at the start of the flight.
-            let mut source = relative_to(body, other);
+            // Near quarter turns the broad phase rounds a box to its
+            // world bounds. Recover its authored pose for a close fit.
+            let exact = if col.shape == 1 {
+                posed(ctx,&col.id,col.shape | ROTATED,col.bounds)
+            } else { None };
+            let mut source = relative_to(body, exact.as_ref().unwrap_or(other));
             if other.shape != 0 {
                 if let Some((mut face, depth)) = overlap_face(&source, local) {
                     face.normal = scale3(mul_mat_vec(&body.rotation, face.normal), -1.);
@@ -589,6 +701,14 @@ pub(super) fn fixed_cast(
             }
             let reverse = scale3(mul_mat_vec(&transpose_mat(&body.rotation), dir), -1.);
             let start = source.position;
+            let world_hit = |travel:f64, mut face:summaries::Face, depth:f64| {
+                face.normal = scale3(mul_mat_vec(&body.rotation, face.normal), -1.);
+                face.point = add3(
+                    add3(body.position, scale3(dir, travel)),
+                    mul_mat_vec(&body.rotation, face.point),
+                );
+                (travel.max(0.), face, depth)
+            };
             for retreat in [0., 1e-3, 0.05, 0.35] {
                 source.position = sub3(start, scale3(reverse, retreat));
                 match local.cast(&source, scale3(reverse, distance + retreat)) {
@@ -600,13 +720,14 @@ pub(super) fn fixed_cast(
                         }
                         let travel = d - retreat;
                         source.position = add3(start, scale3(reverse, travel));
-                        let mut face = box_contact::mesh_face(&source, local, point, n);
-                        face.normal = scale3(mul_mat_vec(&body.rotation, face.normal), -1.);
-                        face.point = add3(
-                            add3(body.position, scale3(dir, travel)),
-                            mul_mat_vec(&body.rotation, face.point),
-                        );
-                        return Some((travel.max(0.), face, (-travel).max(0.) * closing));
+                        let face = box_contact::mesh_face(&source, local, point, n);
+                        return Some(world_hit(travel, face, (-travel).max(0.) * closing));
+                    }
+                    Ok(Some(_)) if retreat == 0. => {
+                        let slide = local_slide_direction(reverse,distance);
+                        if let Ok(hit) = spin::sliding_mesh(&source,local,None,slide,distance) {
+                            return hit.map(|(d,face,depth)| world_hit(d,face,depth));
+                        }
                     }
                     _ => continue,
                 }
@@ -707,6 +828,11 @@ pub(super) fn fixed_cast(
                 return Some((travel.max(0.), face, depth));
             }
             Ok(None) => return None,
+            Ok(Some(_)) if retreat == 0. && mesh.is_some() => {
+                if let Ok(hit) = spin::sliding_mesh(body,mesh.as_deref()?,None,dir,distance) {
+                    return hit;
+                }
+            }
             _ => {}
         }
     }

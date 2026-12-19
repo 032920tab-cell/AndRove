@@ -2,6 +2,104 @@
 //! constrained degree of freedom and a plane has two, never three.
 use super::*;
 
+/// Prediction takes a world-space target. Use the solver's attachment frames,
+/// orthonormal plane and support velocity instead of treating local axes as world axes.
+pub(crate) fn character_target(ctx: &world::WorldRef, id: &str, part: &str,
+    same_body: impl Fn(&str) -> bool, mass: impl FnOnce() -> Option<f64>)
+    -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
+    let workspace = ctx.borrow().services.get("Workspace")?.clone();
+    let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
+    if !in_scope(id) || !in_scope(part) { return None; }
+    let (rotation, local, other) = match read_enum_val(ctx, id, "RelativeTo").unwrap_or(2) {
+        0 => {
+            let att = read_ref(ctx, id, "Attachment0")?;
+            let (_, (_, local)) = attachment_on_body(ctx, &ctx.borrow(), &att)?;
+            (read_part_frame(ctx, part)?.1, local, None)
+        }
+        1 => (IDENTITY_ROT, IDENTITY_ROT, Some(read_ref(ctx, id, "Attachment1")?)),
+        2 => (IDENTITY_ROT, IDENTITY_ROT, None),
+        _ => return None,
+    };
+    // A relative velocity between welded parts cannot drive their shared
+    // assembly. Reject it before it can take precedence over another drive.
+    let drive = Drive::read(ctx, id, local, other.as_deref(), &|p| in_scope(p) && !same_body(p))?;
+    let basis = drive.frame.basis(&rotation);
+    drive.motion_target(basis, mass)
+}
+
+fn reaction_tensor(ctx: &world::WorldRef, part: &str, members: &[String]) -> Option<[[f64; 3]; 3]> {
+    let root = geometry::mass_assembly_root(ctx, members, part).ok()?;
+    Some(geometry::assembly_inertia::component(ctx, part, members, &root).ok()?.1.tensor)
+}
+
+impl Drive {
+    pub(super) fn predicted_spin(&self, ctx: &world::WorldRef, driven: &str, rot: &[f64; 9], root: &str) -> Option<SpinRow> {
+        let Limit::Magnitude(max) = self.limit else { return None };
+        let torque = max.is_finite().then_some(max);
+        let relative = mul_mat_vec(&self.frame.basis(rot), self.target);
+        let support = self.frame.support_velocity();
+        let target = add3(relative, support);
+        if !target.iter().all(|v| v.abs() <= 1e6) { return None; }
+        if self.frame.follows_self {
+            // Attachment0 can sit on a welded member. Preserve its axis in
+            // root space so a corrected root pose also turns the motor.
+            let local_spin = if driven == root {
+                mul_mat_vec(&self.frame.axes, self.target)
+            } else {
+                let (_, root_rot) = read_part_frame(ctx, root)?;
+                mul_mat_vec(&transpose_mat(&root_rot), target)
+            };
+            let initial = read_vec3_prop(ctx, root, "AssemblyAngularVelocity").unwrap_or_default();
+            return Some(SpinRow::Local { local_spin, torque, resolved: target, initial });
+        }
+        let reaction = self.frame.prediction_reaction(ctx)?;
+        if reaction.is_none() && cross3(relative, support) == [0.;3] {
+            return Some(SpinRow::Constraint(target, torque));
+        }
+        let initial = read_vec3_prop(ctx, driven, "AssemblyAngularVelocity").unwrap_or_default();
+        // Keep the initial absolute target for consumers without group support.
+        let resolved = if let Some((_, b)) = &reaction {
+            use geometry::assembly_inertia::{multiply, solve};
+            let own = geometry::mass_assembly_members(ctx, driven).ok()?;
+            let a = reaction_tensor(ctx, driven, &own)?;
+            let total = std::array::from_fn(|i| add3(a[i], b[i]));
+            solve(total, add3(multiply(a, initial), multiply(*b, target))).ok()?
+        } else { target };
+        resolved.iter().all(|v| v.abs() <= 1e6).then_some(SpinRow::Relative {
+            relative, support, torque, reaction, initial, resolved,
+        })
+    }
+
+    fn motion_target(&self, basis: [f64; 9], mass: impl FnOnce() -> Option<f64>)
+        -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
+        use crate::humanoid_motion::{MoverAxes, MoverLimit};
+        let target = add3(self.frame.support_velocity(), mul_mat_vec(&basis, self.target));
+        let mut directions = (0..self.dimensions)
+            .filter(|&i| !matches!(self.limit, Limit::Axes(f) if f[i] <= 0.))
+            .map(|i| [basis[i], basis[i+3], basis[i+6]]);
+        let axes = match (directions.next(), directions.next(), directions.next()) {
+            (Some(a), None, _) => MoverAxes::Line(a),
+            (Some(a), Some(b), None) => MoverAxes::Plane(cross3(a, b)),
+            (Some(_), Some(_), Some(_)) => MoverAxes::Full,
+            _ => return None,
+        };
+        let max_accel = match self.limit {
+            Limit::Magnitude(force) if force.is_finite() => mass()
+                .map(|m| force / m).filter(|a| a.is_finite()).map(MoverLimit::Magnitude),
+            Limit::Axes(forces) if forces.iter().any(|f| *f > 0. && f.is_finite()) => {
+                mass().map(|m| MoverLimit::Axes {
+                    gains: None,
+                    basis: std::array::from_fn(|i| [basis[i], basis[i+3], basis[i+6]]),
+                    caps: forces.map(|f| (f/m).is_finite().then_some(f/m)),
+                })
+            }
+            _ => None,
+        };
+        target.iter().all(|x| x.is_finite() && x.abs() <= 1e6)
+            .then_some(((target, axes.normalized()?), max_accel))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Limit {
     Magnitude(f64),
@@ -24,6 +122,16 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    pub(super) fn prediction_reaction(&self, ctx: &world::WorldRef) -> Option<Option<(String, [[f64;3];3])>> {
+        let Some(part) = self.reaction_part() else { return Some(None) };
+        let anchored = |id: &str| read_bool(ctx, id, "Anchored") == Some(true);
+        if anchored(part) { return Some(None); }
+        let members = geometry::mass_assembly_members(ctx, part).ok()?;
+        if members.iter().any(|member| anchored(member)) { return Some(None); }
+        let root = geometry::mass_assembly_root(ctx, &members, part).ok()?;
+        let tensor = geometry::assembly_inertia::component(ctx, part, &members, &root).ok()?.1.tensor;
+        Some(Some((root, tensor)))
+    }
     pub(super) fn simple(local: bool) -> Self {
         Self {
             axes: IDENTITY_ROT,
@@ -92,6 +200,9 @@ impl Frame {
     }
     pub(super) fn has_reference(&self) -> bool {
         self.reference.is_some()
+    }
+    pub(super) fn fixed_world(&self) -> bool {
+        !self.follows_self && !self.has_reference()
     }
     pub(super) fn reference_part(&self) -> Option<&str> {
         self.reference.as_ref().map(|r| r.part.as_str())
@@ -212,6 +323,11 @@ impl OwnedLinear {
             if dimensions == 2 && normal == [0.;3] { return None; }
             mul_mat(&basis,&axes(primary,cross3(normal,primary),normal))
         } else { basis };
+        // Projection uses the transpose as the inverse. Remove packed
+        // attachment scale drift once, before accumulating any impulses.
+        if frame.axes != IDENTITY_ROT {
+            frame.axes = orthonormalize(frame.axes);
+        }
         let limit = caps.map_or(Limit::Magnitude(cap), Limit::Axes);
         Some(Self { drive: Drive { frame, dimensions, target, limit }, support, reference_spin:[0.;3] })
     }
@@ -243,6 +359,61 @@ impl OwnedLinear {
 }
 
 impl Drive {
+    pub(super) fn walker_drive(&self, rotation: &[f64; 9], mass: f64)
+        -> Option<(([f64; 3], crate::humanoid_motion::MoverAxes), Option<crate::humanoid_motion::MoverLimit>)> {
+        self.motion_target(self.frame.basis(rotation), || Some(mass))
+    }
+
+    pub(super) fn ramp_times(&self, body: &SimulatedAssembly, bodies: &[SimulatedAssembly],
+        gravity: f64, mut emit: impl FnMut(f64)) {
+        // A two-way drive reaches its relative target through both bodies'
+        // velocity changes. A one-way reference contributes only motion.
+        let reference = self.frame.bound_body().map(|j| &bodies[j]);
+        let reaction = reference.filter(|_| self.frame.reaction_part().is_some());
+        let mass = reaction.map_or(body.mass, |other| (body.mass.recip() + other.mass.recip()).recip());
+        let gravity = if reference.is_some_and(|other| !other.grounded && !other.humanoid_flying) {
+            0.
+        } else { gravity };
+        let basis = self.frame.basis(&body.rot);
+        let relative = sub3(body.lin_vel, reference.map_or_else(|| self.frame.support_velocity(), |other| other.lin_vel));
+        let mut delta = sub3(self.target, mul_mat_vec(&transpose_mat(&basis), relative));
+        let mut bias = [0.; 3];
+        for i in 0..3 {
+            if i < self.dimensions { bias[i] = gravity * basis[3+i]; }
+            else { delta[i] = 0.; }
+        }
+        match self.limit {
+            Limit::Axes(forces) => {
+                for i in 0..self.dimensions {
+                    if forces[i] > 0. {
+                        emit(delta[i] / ((forces[i] / mass).copysign(delta[i]) - bias[i]));
+                    }
+                }
+            }
+            Limit::Magnitude(force) if force.is_finite() => {
+                // All driven axes share one budget: |delta/t + bias| = force/mass.
+                if let Some(time) = crate::humanoid_motion::ramp_time(delta, bias, force / mass) {
+                    emit(time);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn resting_brake(&self, angular: bool) -> bool {
+        // Attachment1 adds its own motion even at a zero target. A rotating
+        // Attachment0 can tilt a linear brake into the gravity axis.
+        if self.frame.has_reference() || (!angular && self.frame.follows_self) {
+            return false;
+        }
+        (0..self.dimensions).all(|i| {
+            if matches!(self.limit, Limit::Axes(f) if f[i] <= 0.) {
+                return true;
+            }
+            self.target[i] == 0. && (angular || self.frame.axes[3 + i] == 0.)
+        })
+    }
+
     pub(super) fn read(
         ctx: &world::WorldRef,
         id: &str,
@@ -1294,6 +1465,7 @@ pub(super) fn solve(
         for k in 0..bodies[i].movers.len() {
             let body = &bodies[i];
             let (d, angular) = match &body.movers[k] {
+                MoverSpec::Rocket(_) => continue,
                 MoverSpec::BodyVelocity { .. } | MoverSpec::BodyPosition(_)
                 | MoverSpec::AlignPosition(_) | MoverSpec::LinearVelocity(_)
                     if pending.next_if(|row| (row.body, row.mover) == (i, k)).is_some() =>
@@ -1384,7 +1556,20 @@ pub(super) fn solve(
             let inv0 = 1. / body.mass;
             let inv1 = other.map_or(0., |j| 1. / bodies[j].mass);
             let sum = inv0 + inv1;
-            let (delta, horizontal) = d.correction(&basis, sub3(body.lin_vel, reference), h * sum);
+            let (mut delta, horizontal) = d.correction(&basis, sub3(body.lin_vel, reference), h * sum);
+            if let Some(walk) = body.walk.as_ref().filter(|_| other.is_none() && h > 0. && d.dimensions > 1) {
+                if let Some(((target, axes), Some(limit @ crate::humanoid_motion::MoverLimit::Magnitude(_)))) = d.walker_drive(&body.rot, body.mass) {
+                    let mut initial = walk.motion.velocity;
+                    let mut accel = scale3(sub3(body.lin_vel, initial), 1. / h);
+                    // A bound reference can have changed velocity since the
+                    // scene snapshot. Use the same sample as the rigid solve.
+                    let live = add3(target, sub3(reference, d.frame.support_velocity()));
+                    let driven = axes.apply(initial, live);
+                    let free = axes.apply(accel, [0.; 3]);
+                    limit.drive(&mut initial, &mut accel, driven, free, h);
+                    delta = sub3(add3(initial, scale3(accel, h)), body.lin_vel);
+                }
+            }
             sample.record(scale3(delta, 1./(sum*h)), [0.; 3], other.is_some());
             bodies[i].lin_vel = add3(body.lin_vel, scale3(delta, inv0 / sum));
             bodies[i].horizontal_drive |= horizontal;

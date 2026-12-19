@@ -4286,6 +4286,16 @@ fn gui_service_select(
     Ok(mlua::MultiValue::new())
 }
 
+pub(super) fn touch_hits_gui(ctx:&WorldRef,point:[f64;2])->bool {
+    let roots=display_roots(ctx);
+    if roots.is_empty() {return false;}
+    let display=DisplayInfo::from_world(&ctx.borrow());
+    with_layout_scratch(|scratch|{
+        collect_layers(ctx,&roots,display,Some(point),scratch);
+        !scratch.hits.is_empty()
+    })
+}
+
 /// Overlapping GUI objects at a screen point, topmost first (by display order,
 /// ZIndexBehavior, and creation/layout order).
 fn gui_objects_at_position(
@@ -5619,6 +5629,7 @@ fn textbox_capture_focus(
         world.focused_cursor = text.len().saturating_add(1).min(4097) as i32;
         world.focused_anchor = -1;
     }
+    super::input::suspend_driving(lua, ctx)?;
     super::signals::fire(lua, ctx, id, "Focused", mlua::MultiValue::new())?;
     fire_textbox_service_signal(lua, ctx, "TextBoxFocused", id)?;
     Ok(mlua::MultiValue::new())
@@ -6188,6 +6199,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
     // GUI has its own byte budget: a large 3D world must not crowd the
     // screen's GUI out of the frame.
     let mut bytes = 512usize;
+    let mut has_video = false;
     with_layout_scratch(|scratch| {
         collect_layers(ctx, &display_roots(ctx), disp, None, scratch);
         // MAX_GUI limits only the render transport, never selection or hit testing.
@@ -6270,6 +6282,17 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                         gui["richRuns"] = runs;
                     } else {
                         gui["richTextUnavailable"] = json!(true);
+                    }
+                }
+            }
+            if cls == "VideoFrame" {
+                gui["imageTransparency"] = prop(ctx, &id, "Transparency", json!(0));
+            }
+            if cls == "ImageLabel" && !ctx.borrow().animated_frames.is_empty() {
+                for child in world::children(ctx, &id) {
+                    if let Some(uri) = ctx.borrow().animated_frames.get(&child) {
+                        gui["image"] = json!(uri);
+                        break;
                     }
                 }
             }
@@ -6416,6 +6439,7 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                 continue;
             };
             bytes += size;
+            has_video |= cls == "VideoFrame";
             frame["gui"].as_array_mut().unwrap().push(gui);
         }
         frame["gui"].as_array_mut().unwrap().reverse();
@@ -6428,7 +6452,10 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
         }
     }
     super::visual_effects::project(ctx, &mut frame, parts);
-    if ctx.borrow().assets.active() {
+    if !has_video {
+        ctx.borrow().assets.clear_video_preview();
+    }
+    if ctx.borrow().assets.active() || has_video {
         super::editable::project(ctx, &mut frame);
     }
     Ok(frame)

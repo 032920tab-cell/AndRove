@@ -373,7 +373,8 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
         local error, isfunction, istable, clone, isnamecall = ...
         -- Roblox makes a fresh function each time one of these datatypes'
         -- methods is indexed (Vector2.one.Dot ~= Vector2.one.Dot).
-        local FRESH = { Vector2 = true, Color3 = true, UDim2 = true, Random = true, DateTime = true, CFrame = true }
+        local FRESH = { Vector2 = true, Color3 = true, UDim2 = true, Random = true, DateTime = true, CFrame = true,
+            RBXScriptSignal = true, RBXScriptConnection = true }
         local function method_value(fresh, value)
             if fresh and isfunction(value) then
                 return clone(value)

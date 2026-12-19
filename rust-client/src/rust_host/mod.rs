@@ -27,6 +27,7 @@ mod encoding_service;
 pub(crate) mod property_events;
 pub mod camera;
 pub mod capture_host;
+pub mod rating_host;
 pub mod client_data;
 pub mod cframe;
 pub(crate) mod client_0751;

@@ -1,6 +1,6 @@
 //! Integrate circular sections normal to a tilted cylinder's axis.
 use super::*;
-use crate::rust_host::frame_phases::local_physics::disc_patch;
+use crate::rust_host::frame_phases::local_physics::{disc_integral, disc_patch};
 type V = [f64; 3];
 
 // In plan view the cylinder is an ellipse swept along the projected axis.
@@ -72,7 +72,7 @@ pub(super) fn overhead(
     total > 0. && covered >= total * (1. - 1e-9)
 }
 
-fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64) -> Option<(V, f64, f64)> {
+fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64, omega: Option<V>) -> Option<(V, f64, f64, V)> {
     let [axis, u, v] = body.axes;
     let r = body.half[1];
     let center = scale3(axis, t);
@@ -102,7 +102,7 @@ fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64) -> Option<(V, f64, f64)>
                         if let Some(first) = start {
                             let edge = sub3(point, first);
                             let len = length3(edge);
-                            let radial = (1. - axis[1] * axis[1]).max(0.).sqrt();
+                            let radial = (axis[0]*axis[0] + axis[2]*axis[2]).sqrt();
                             if len > 1e-12 && radial > 1e-9 {
                                 let offset = sub3(center, first);
                                 let mid = dot3(offset, edge) / len;
@@ -129,8 +129,8 @@ fn section(body: box_cut::Bounds, lo: V, hi: V, t: f64) -> Option<(V, f64, f64)>
             }
         }
     }
-    let (centroid, area) = disc_patch(center, r, axis, &poly[..n])?;
-    Some((centroid, area, slope))
+    let (centroid, area, load) = disc_integral(center, r, axis, &poly[..n], omega)?;
+    Some((centroid, area, slope, load))
 }
 
 pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign: f64) {
@@ -146,7 +146,7 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
     // Split at disk tangencies and projected cell corners. This keeps
     // narrow wet intervals from disappearing between integration nodes.
     for i in 0..3 {
-        let span = r * (1. - axis[i] * axis[i]).max(0.).sqrt();
+        let span = r * axis[(i+1)%3].hypot(axis[(i+2)%3]);
         if axis[i].abs() < 1e-12 {
             if hi[i] <= -span || lo[i] >= span {
                 return;
@@ -206,14 +206,23 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
         }
         let half = (stop - start) * 0.5;
         let mid = start + half;
-        for (node, w) in [
-            (0.238619186083197, 0.467913934572691),
-            (0.661209386466265, 0.360761573048139),
-            (0.932469514203152, 0.171324492379170),
+        // Chords grow like sqrt(distance) at tangencies. A cubic map
+        // with zero derivative at both endpoints removes that singularity
+        // before Gauss integration, even across wide, thin water layers.
+        for (u, w) in [
+            (0.1488743389816312, 0.2955242247147529),
+            (0.4333953941292472, 0.2692667193099963),
+            (0.6794095682990244, 0.2190863625159820),
+            (0.8650633666889845, 0.1494513491505806),
+            (0.9739065285171717, 0.0666713443086881),
         ] {
-            let weight = w * half * scale;
+            let node = u * (1.5 - 0.5*u*u);
+            let weight = w * half * scale * 1.5 * (1. - u*u);
             for t in [mid - half * node, mid + half * node] {
-                if let Some((p, area, slope)) = section(body, lo, hi, t) {
+                if let Some((p, area, slope, load)) = section(body, lo, hi, t, cut.omega) {
+                    if cut.omega.is_some() {
+                        cut.load = add3(cut.load, scale3(load, weight));
+                    }
                     cut.fraction += weight * area;
                     cut.moment = add3(cut.moment, scale3(p, weight * area));
                     cut.slope += weight * slope;
@@ -222,6 +231,20 @@ pub(super) fn add(cut: &mut CylinderCut, body: box_cut::Bounds, a: V, b: V, sign
         }
         start = stop;
     }
+}
+
+#[test]
+fn upright_rounded_axis_keeps_waterline_gradient() {
+    let body = box_cut::Bounds {
+        axes: [[0.0001, 1., 0.], [-1., 0.0001, 0.], [0., 0., 1.]],
+        center: [0.; 3],
+        half: [1., 1., 1.],
+        shape: 2,
+    };
+    let mut cut = CylinderCut::default();
+    add(&mut cut, body, [-2.; 3], [2., 0., 2.], 1.);
+    assert!((cut.fraction - 0.5).abs() < 1e-6);
+    assert!((cut.slope - 0.5).abs() < 1e-4, "{}", cut.slope);
 }
 
 #[test]
@@ -264,6 +287,8 @@ fn partition_of_inclined_cylinder_preserves_volume_and_center() {
             shape: 2,
         };
         let mut cut = CylinderCut::default();
+        let w = [-0.7, 1.2, 0.3];
+        cut.omega = Some(w);
         for k in 0..8 {
             let a = std::array::from_fn(|i| if k & (1 << i) == 0 { -3. } else { 0. });
             add(&mut cut, body, a, a.map(|x| x + 3.), 1.);
@@ -271,5 +296,10 @@ fn partition_of_inclined_cylinder_preserves_volume_and_center() {
         assert!((cut.fraction - 1.).abs() < 1e-4, "{i}: {}", cut.fraction);
         assert!(length3(cut.moment) < 1e-4, "{i}: {:?}", cut.moment);
         assert!(cut.slope.abs() < 0.005, "{i}: {}", cut.slope);
+        let side = body.half[0].powi(2)/3. + body.half[1].powi(2)/4.;
+        let axial = body.half[1].powi(2)/2.;
+        let axis = body.axes[0];
+        let expected = add3(scale3(w, side), scale3(axis, (axial-side)*dot3(axis,w)));
+        assert!(length3(sub3(cut.load, expected)) < 0.0003, "{i}: {:?} vs {expected:?}", cut.load);
     }
 }

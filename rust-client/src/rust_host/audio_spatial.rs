@@ -2,7 +2,7 @@
 //! These queries need no sound samples or audio device.
 use super::{curve_points, Curve};
 use crate::rust_host::{
-    cframe::CFrameValue,
+    cframe::{self, CFrameValue},
     movement,
     world::{self, WorldRef},
 };
@@ -39,6 +39,10 @@ fn enum_value(ctx: &WorldRef, id: &str, key: &str) -> i64 {
 }
 
 fn pose(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
+    movement::animated_spatial_frame(ctx, &position_target(ctx, id)?)
+}
+
+pub(in crate::rust_host) fn position_target(ctx: &WorldRef, id: &str) -> Option<String> {
     if !ctx.borrow().nodes.is_live(id) {
         return None;
     }
@@ -47,7 +51,7 @@ fn pose(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
     } else {
         ctx.borrow().nodes.parent(id).flatten()?
     };
-    movement::spatial_frame(ctx, &target)
+    Some(target)
 }
 
 // Extend both ends at constant gain. The serialized keys are sorted.
@@ -122,8 +126,12 @@ fn angle_gain(
     sample(&points, angle).unwrap_or(1.)
 }
 
-fn gain(ctx: &WorldRef, emitter: &str, listener: &str) -> f64 {
-    if group(ctx, emitter) != group(ctx, listener) {
+pub(in crate::rust_host) fn same_group(ctx: &WorldRef, emitter: &str, listener: &str) -> bool {
+    group(ctx, emitter) == group(ctx, listener)
+}
+
+pub(in crate::rust_host) fn gain(ctx: &WorldRef, emitter: &str, listener: &str) -> f64 {
+    if !same_group(ctx, emitter, listener) {
         return 0.;
     }
     let (Some(from), Some(to)) = (pose(ctx, emitter), pose(ctx, listener)) else {
@@ -215,6 +223,13 @@ pub(super) fn install(ctx: &WorldRef) {
         ("AudioEmitter", "AudioListener", "GetInteractingListeners"),
         ("AudioListener", "AudioEmitter", "GetInteractingEmitters"),
     ] {
+        world::register_method(ctx, class, "GetWorldCFrame", |lua, ctx, id, _| {
+            let value = match pose(ctx, id) {
+                Some(frame) => Value::UserData(cframe::new_userdata(lua, frame)?),
+                None => Value::Nil,
+            };
+            Ok(MultiValue::from_vec(vec![value]))
+        });
         world::register_method_closure(ctx, class, method, move |lua, ctx, id, _| {
             interacting(lua, ctx, id, opposite)
         });

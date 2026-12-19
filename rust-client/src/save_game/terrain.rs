@@ -639,6 +639,7 @@ fn cluster_entries(packet:&[u8], physics:bool) -> Result<(Vec<ClusterEntry>,Vec<
 // occupancy bytes per 8^3 tile; partial shorelines expand on demand.
 #[derive(Debug,Default)]
 pub(crate) struct Liquid {
+    pub(crate) revision: u64,
     tiles:std::collections::HashMap<[i32;3],WetTile>,
     slots:Vec<[i32;3]>,
     free:Vec<u16>,
@@ -846,6 +847,7 @@ impl Liquid {
 
     pub(crate) fn receive(&mut self,packet:&[u8]) {
         let Ok((entries,data))=cluster_entries(packet,true) else {return};
+        self.revision = self.revision.wrapping_add(1);
         // Runs advance X, Z, Y. Buffer only eight Y layers, arranged
         // in tile order, so each completed tile is committed once.
         let mut slab=Vec::new();
@@ -1155,6 +1157,195 @@ mod tests {
     }
 
     #[test]
+    fn layered_water_preserves_wedge_mesh_beyond_face_budget() {
+        use crate::rust_host::geometry::{FixedGeometry, terrain_voxels::water};
+        let mesh = FixedGeometry::from_hulls(vec![[0,1,4,5,6,7].map(|i|
+            std::array::from_fn(|axis| if i & (1<<axis) == 0 { -128. } else { 128. })
+        ).to_vec()]);
+        let mut lake = Liquid::default();
+        for x in 0..8 { for y in 0..6 { for z in 0..8 {
+            lake.insert_tile([x,y,z],Layer::Uniform([17,142]));
+        }}}
+        assert!(!lake.visit([0;3],[63;3],2048,|_,_,_|{}));
+        let spin = Some([1.,-2.,3.]);
+        for rot in [rove_client_core::physics::IDENTITY_ROTATION, [0.,0.,1.,0.,1.,0.,-1.,0.,0.]] {
+            let exact = water::received_with_limits(&lake,3,[128.;3],&rot,[256.;3],512,8192,spin);
+            let wet = water::received_mesh(&lake,&mesh,[128.;3],&rot,[256.;3],spin).unwrap();
+            assert!((wet.fraction-exact.fraction).abs()<1e-8,"{wet:?} vs {exact:?}");
+            assert!((wet.gradient-exact.gradient).abs()<1e-8);
+            for i in 0..3 {
+                assert!((wet.center[i]-exact.center[i]).abs()<1e-6);
+                assert!((wet.spin_load.unwrap()[i]-exact.spin_load.unwrap()[i]).abs()<1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn layered_water_matches_full_cuts_for_rotated_solids() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_limits;
+        let mut lake = Liquid::default();
+        for x in 0..8 { for y in 0..6 { for z in 0..8 {
+            lake.insert_tile([x,y,z], Layer::Uniform([17,142]));
+        }}}
+        let rot = [0.8,-0.6,0.,0.6,0.8,0.,0.,0.,1.];
+        for shape in [1,3,4,2] {
+            let sample = |limit| received_with_limits(&lake,shape,[128.;3],&rot,
+                [176.,176.,176.],512,limit,Some([1.,-2.,3.]));
+            let exact = sample(8192);
+            let wet = sample(512);
+            assert!((wet.fraction-exact.fraction).abs()<1e-6,"shape {shape}: {wet:?} vs {exact:?}");
+            assert!((wet.gradient-exact.gradient).abs()<1e-6,"gradient {shape}");
+            for i in 0..3 {
+                assert!((wet.center[i]-exact.center[i]).abs()<1e-4,"center {shape}");
+                assert!((wet.spin_load.unwrap()[i]-exact.spin_load.unwrap()[i]).abs()<0.02,"spin {shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn flooded_sphere_keeps_separate_disk_layers_after_cut_budget() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
+        let mut lake = Liquid::default();
+        for x in 0..8 { for y in 0..5 { for z in 0..8 {
+            lake.insert_tile([x,y,z],Layer::Uniform([0,128]));
+        }}}
+        assert!(!lake.visit([0;3],[63;3],512,|_,_,_|{}));
+        let rot = rove_client_core::physics::IDENTITY_ROTATION;
+        let wet = received_with_budget(&lake,0,[128.;3],&rot,[256.;3],512,Some([1.;3]));
+        // Integrate horizontal disks in unit sphere coordinates, omitting
+        // the common pi factor from volume and moments.
+        let (mut volume,mut first,mut second,mut side,mut slope) = (0.,0.,0.,0.,0.);
+        for i in 0..40 {
+            let a = i as f64 / 32. - 1.;
+            let b = a + 128./(255.*32.);
+            let d = |n| b.powi(n)-a.powi(n);
+            volume += d(1)-d(3)/3.;
+            first += d(2)/2.-d(4)/4.;
+            second += d(3)/3.-d(5)/5.;
+            side += (d(1)-2.*d(3)/3.+d(5)/5.)/4.;
+            slope -= d(2);
+        }
+        assert!((wet.fraction-0.75*volume).abs()<1e-9,"{wet:?}");
+        assert!((wet.gradient-0.75*slope/128.).abs()<1e-9);
+        assert!((wet.center[1]-128.*(1.+first/volume)).abs()<1e-8);
+        let axial = second/volume-(first/volume).powi(2);
+        let radial = side/volume;
+        for (actual,expected) in wet.spin_load.unwrap().into_iter().zip([axial+radial,2.*radial,axial+radial]) {
+            assert!((actual-128.*128.*expected).abs()<1e-6);
+        }
+        // A shoreline through the center halves every disk. Test both
+        // sides without spin so the dry columns cannot contribute twice.
+        for start in [0,4] {
+            let mut shore = Liquid::default();
+            for x in start..start+4 { for y in 0..5 { for z in 0..8 {
+                shore.insert_tile([x,y,z],Layer::Uniform([0,128]));
+            }}}
+            assert!(!shore.visit([0;3],[63;3],512,|_,_,_|{}));
+            let half = received_with_budget(&shore,0,[128.;3],&rot,[256.;3],512,None);
+            assert!((half.fraction-wet.fraction/2.).abs()<1e-9);
+            assert!((half.gradient-wet.gradient/2.).abs()<1e-9);
+            assert!((half.center[1]-wet.center[1]).abs()<1e-8);
+            assert_eq!(half.center[0]<128.,start==0);
+            assert!(half.spin_load.is_none());
+        }
+    }
+
+    #[test]
+    fn horizontal_drum_keeps_separated_wet_bands_and_one_sided_loads() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
+        let w = [1.,-2.,3.];
+        for (axis, rot) in [(0,rove_client_core::physics::IDENTITY_ROTATION),
+                            (2,[0.,0.,1.,0.,1.,0.,-1.,0.,0.])] {
+            for bands in [[0,1,2,3],[0,2,4,6]] {
+                let mut lake = Liquid::default();
+                for tile in bands { for y in 0..7 { for side in 0..8 {
+                    let mut key = [side,y,side];
+                    key[axis] = tile;
+                    lake.insert_tile(key, Layer::Uniform([0,128]));
+                }}}
+                assert!(!lake.visit([0;3],[63;3],512,|_,_,_|{}));
+                let mut center = [128.;3];
+                center[axis] = 16.;
+                let one = received_with_budget(&lake,2,center,&rot,[31.,256.,256.],512,Some(w));
+                let all = received_with_budget(&lake,2,[128.;3],&rot,[256.;3],512,Some(w));
+                assert!((all.fraction - one.fraction/2.).abs() < 1e-9, "{all:?} vs {one:?}");
+                assert!((all.gradient - one.gradient/2.).abs() < 1e-9);
+                let locations = bands.map(|i| i as f64 * 32. + 16.);
+                let mean = locations.iter().sum::<f64>() / 4.;
+                let variance = locations.iter().map(|x| (x-mean).powi(2)).sum::<f64>() / 4.;
+                for i in 0..3 {
+                    let expected = if i == axis { mean } else { one.center[i] };
+                    assert!((all.center[i]-expected).abs() < 1e-8);
+                    let extra = if i == axis { 0. } else { w[i]*(variance + (32.*32.-31.*31.)/12.) };
+                    assert!((all.spin_load.unwrap()[i]-one.spin_load.unwrap()[i]-extra).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_drum_layers_match_short_exact_sections() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
+        let mut lake = Liquid::default();
+        for x in 1..7 { for y in 1..6 { for z in 1..7 {
+            lake.insert_tile([x,y,z],Layer::Uniform([0,128]));
+        }}}
+        assert!(!lake.visit([8;3],[55;3],512,|_,_,_|{}));
+        let w = [1., -2., 3.];
+        for (axis, rot) in [
+            (0, rove_client_core::physics::IDENTITY_ROTATION),
+            (0, [1.,0.,0.,0.,0.8,-0.6,0.,0.6,0.8]),
+            (2, [0.,0.,1.,0.,1.,0.,-1.,0.,0.]),
+        ] {
+            let sample = |length| received_with_budget(
+                &lake,2,[128.;3],&rot,[length,192.,192.],512,Some(w));
+            // Same disk, but only two tiles along the axis: 2*6*40 < 512.
+            let exact = sample(32.);
+            let wet = sample(192.);
+            assert!((wet.fraction - exact.fraction).abs() < 1e-9, "{wet:?} vs {exact:?}");
+            assert!((wet.gradient - exact.gradient).abs() < 1e-9);
+            for i in 0..3 {
+                assert!((wet.center[i] - exact.center[i]).abs() < 1e-8);
+                let extra = if i == axis { 0. } else { w[i]*(192.*192.-32.*32.)/12. };
+                assert!((wet.spin_load.unwrap()[i] - exact.spin_load.unwrap()[i] - extra).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn upright_drum_preserves_layer_spacing_and_end_pressure_while_rolling() {
+        use crate::rust_host::geometry::terrain_voxels::water::received_with_budget;
+        let mut lake = Liquid::default();
+        for x in 0..8 { for y in 0..8 { for z in 0..8 {
+            lake.insert_tile([x,y,z],Layer::Uniform([0,128]));
+        }}}
+        assert!(!lake.visit([8;3],[55;3],512,|_,_,_|{}));
+        let height = 192.;
+        let radius = 96.;
+        let depth = 4. * 128. / 255.;
+        let radial = radius * radius / 4.;
+        let axial = (16. * (48.*48. - 1.) + depth * depth) / 12.;
+        for rot in [
+            [0.,-1.,0.,1.,0.,0.,0.,0.,1.],
+            [0.,-0.8,0.6,1.,0.,0.,0.,0.6,0.8],
+            [0.,1.,0.,-1.,0.,0.,0.,0.,1.],
+        ] {
+            for omega in [None, Some([1.,2.,-3.])] {
+                let wet = received_with_budget(&lake,2,[128.;3],&rot,[height;3],512,omega);
+                assert!((wet.fraction - depth/4.).abs() < 1e-9, "{wet:?}");
+                assert!((wet.center[1] - (126. + depth/2.)).abs() < 1e-8, "{wet:?}");
+                assert!((wet.gradient - 1./height).abs() < 1e-10, "{wet:?}");
+                assert_eq!(wet.spin_load.is_some(), omega.is_some());
+                if let Some(load) = wet.spin_load {
+                    for (v, expected) in load.into_iter().zip([radial+axial,4.*radial,-3.*(radial+axial)]) {
+                        assert!((v-expected).abs() < 1e-6, "{wet:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn received_water_narrow_channels_displace_aligned_boxes() {
         use crate::rust_host::geometry::terrain_voxels::water::received;
         let mut lake=Liquid::default();
@@ -1201,7 +1392,7 @@ mod tests {
         // the fallback even with the faster aligned box integrator.
         let sample=|lake:&Liquid,center,size|
             crate::rust_host::geometry::terrain_voxels::water::received_with_budget(
-                lake,1,center,&rot,size,512);
+                lake,1,center,&rot,size,512,None);
         // More than 512 separate slabs: the bounded sampler should
         // still see the correct waterline and not count any slab twice.
         let mut raw=vec![6,255,0,0,0];
@@ -1217,6 +1408,18 @@ mod tests {
         let wet=sample(&lake,[0.,64.,128.],[512.,128.,256.]);
         assert!((wet.fraction-128./255.).abs()<1e-7,"{wet:?}");
         assert!((wet.center[1]-(62.+2.*128./255.)).abs()<1e-7,"{wet:?}");
+        // The bottom face is wet and the top face is dry. Separate liquid
+        // layers also resist spin more than one slab at their mean height.
+        let spinning = crate::rust_host::geometry::terrain_voxels::water::received_with_budget(
+            &lake, 1, [0.,64.,128.], &rot, [512.,128.,256.], 512, Some([1.,2.,3.]));
+        assert!((wet.gradient - 1./128.).abs() < 1e-10, "{wet:?}");
+        assert!((spinning.gradient - wet.gradient).abs() < 1e-10);
+        let x = 512_f64.powi(2) / 12.;
+        let y = (16. * (32.*32. - 1.) + (4_f64 * 128. / 255.).powi(2)) / 12.;
+        let z = 256_f64.powi(2) / 12.;
+        for (value, expected) in spinning.spin_load.unwrap().into_iter().zip([y+z, 2.*(x+z), 3.*(x+y)]) {
+            assert!((value-expected).abs() < 1e-6, "{value} != {expected}");
+        }
         // Separate shallow bands between the old vertical sample points.
         for x in [-1i8,0] {
             let mut raw=vec![6,x as u8,0,0,0];

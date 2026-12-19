@@ -749,8 +749,7 @@ fn nested_coroutine_preemption_resumes_transparently_and_preserves_results() {
 
 #[test]
 fn wrapped_coroutine_called_from_a_metamethod_runs_through_slice_ends() {
-    // coroutine.wrap's function zeroes the C-call depth before resuming. It
-    // used to decide only after that whether its own thread could pass a
+    // coroutine.wrap used to reset C-call depth before checking whether it could pass a
     // preemption up, so inside __index (not yieldable) it yielded anyway: the
     // metamethod returned as if the call had finished and the task went on
     // with garbage. Roblox doesn't preempt; the call must just complete.

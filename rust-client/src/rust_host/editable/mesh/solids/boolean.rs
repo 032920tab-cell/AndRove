@@ -451,17 +451,62 @@ fn async_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option
 }
 
 // Received collision pieces retain points but not face connectivity.
-pub(in crate::rust_host) fn water_faces(pieces: &[Vec<V>]) -> Option<Box<[[V;3]]>> {
+pub(in crate::rust_host) fn water_faces(
+    pieces: &[Vec<V>],
+    mut candidates: impl FnMut(V, V, f64, &mut Vec<usize>) -> Option<()>,
+) -> Option<Box<[[V;3]]>> {
     let mut budget = Budget(250_000);
-    let mut faces = Vec::new();
+    let mut solids = Vec::new();
     for points in pieces {
         if points.len() > 4096 { return None; }
-        for face in hull(points, &mut budget).ok()? {
-            if faces.len() >= 16384 { return None; }
-            faces.push(face.try_into().ok()?);
+        let surface = hull(points, &mut budget).ok()?;
+        solids.push((bounds(&surface), surface, std::cell::OnceCell::new()));
+    }
+    // Clip each convex skin against its neighbors. Opposing shared faces
+    // disappear; coincident exterior patches belong to the earlier piece.
+    // Keep disjoint pieces intact and never rebuild a growing union tree.
+    let mut faces = Vec::new();
+    let mut nearby = Vec::new();
+    for (i, &((lo, hi), ref surface, _)) in solids.iter().enumerate() {
+        candidates(lo, hi, EPS, &mut nearby)?;
+        budget.spend(nearby.len()).ok()?;
+        let mut skin = None;
+        for &j in &nearby {
+            let ((min, max), other, tree) = &solids[j];
+            if i == j || (0..3).any(|k| hi[k] < min[k]-EPS || max[k] < lo[k]-EPS) {
+                continue;
+            }
+            if tree.get().is_none() {
+                tree.set(Tree::insert(other, &mut budget).ok()?).ok()?;
+            }
+            let mut visible = Vec::new();
+            tree.get()?.clip(skin.take().unwrap_or_else(|| surface.clone()),
+                Op::Union, i > j, &mut budget, &mut visible).ok()?;
+            let hidden = visible.is_empty();
+            skin = Some(visible);
+            if hidden { break; }
+        }
+        for face in skin.as_ref().unwrap_or(surface) {
+            for edge in face[1..].windows(2) {
+                if faces.len() >= 16384 { return None; }
+                faces.push([face[0],edge[0],edge[1]]);
+            }
         }
     }
     Some(faces.into_boxed_slice())
+}
+
+// Convex hulls only select existing points. Reuse the collider's vertices.
+pub(in crate::rust_host::editable::mesh) fn air_hull(points: &[V]) -> Option<Vec<[usize;3]>> {
+    let faces = hull(points, &mut Budget(250_000)).ok()?;
+    if faces.is_empty() || faces.len() > MAX_TRIANGLES { return None; }
+    let indices: HashMap<_,_> = points.iter().enumerate()
+        .map(|(i,p)| (p.map(f64::to_bits),i)).collect();
+    let index = |v: V| indices.get(&v.map(f64::to_bits)).copied();
+    faces.into_iter().map(|face| {
+        let [a,b,c]: [V;3] = face.try_into().ok()?;
+        Some([index(a)?,index(b)?,index(c)?])
+    }).collect()
 }
 
 // Incremental convex envelope of two adjacent poses. Horizon edges are
@@ -571,6 +616,8 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
         "VertexCount",
         "__EditableMeshCenter",
         "__MeshCovariance",
+        "__AeroGeometry",
+        "__AeroHull",
         "PhysicsData",
         "PhysicalConfigData",
         "UnscaledVolume",

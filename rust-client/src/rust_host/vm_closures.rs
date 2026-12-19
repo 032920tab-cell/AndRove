@@ -17,16 +17,6 @@ unsafe extern "C" {
     fn rove_vm_coroutines_wrap(state: *mut mlua::ffi::lua_State);
 }
 
-unsafe extern "C-unwind" {
-    fn rove_vm_clone_cfunction(state: *mut mlua::ffi::lua_State) -> std::os::raw::c_int;
-}
-
-/// The C function that returns a fresh copy of a C function (same body,
-/// name and upvalues), for methods Roblox hands out anew on every index.
-pub(super) fn clone_function(lua: &Lua) -> mlua::Result<Function> {
-    unsafe { lua.create_c_function(rove_vm_clone_cfunction) }
-}
-
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     unsafe {
         lua.exec_raw::<()>((), |state| rove_vm_closures_install(state))?;

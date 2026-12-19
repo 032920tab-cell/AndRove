@@ -355,7 +355,7 @@ fn run_inner(
         response["task_errors"] = json!(task_errors);
     }
     if snapshot.is_some() {
-        let effects = std::mem::take(&mut ctx.borrow_mut().effects);
+        let effects = ctx.borrow_mut().take_all_effects();
         response.as_object_mut().unwrap().extend(effects);
     }
     add_integrity(&lua, &mut response, snapshot.is_some());

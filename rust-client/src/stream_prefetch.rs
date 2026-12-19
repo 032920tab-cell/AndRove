@@ -14,6 +14,7 @@ pub(crate) struct Prefetch {
 #[derive(Default)]
 struct State {
     queued: Vec<Entry>,
+    closed: bool,
     next_send: Option<Instant>,
     next_check: Option<Instant>,
 }
@@ -68,6 +69,9 @@ impl Prefetch {
             return None;
         }
         let mut state = self.state.lock().ok()?;
+        if state.closed {
+            return None;
+        }
         state
             .queued
             .retain(|e| e.ticket.upgrade().is_some_and(|t| !t.done(now)));
@@ -101,6 +105,48 @@ impl Prefetch {
     }
     pub(crate) fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        self.drain(false);
+    }
+
+    /// The VM can still run queued receipts after the receive owner stops.
+    /// Do not let those callbacks enqueue work nobody can service.
+    pub(crate) fn close(&self) {
+        self.drain(true);
+    }
+
+    fn drain(&self, close: bool) {
+        let Ok(mut state) = self.state.lock() else { return };
+        state.closed |= close;
+        for entry in state.queued.drain(..) {
+            if let Some(ticket) = entry.ticket.upgrade() {
+                ticket.done.store(true, Ordering::Release);
+            }
+        }
+        state.next_check = None;
+        self.active.store(false, Ordering::Release);
+    }
+
+    /// Apply a settings replacement without extending any caller's deadline
+    /// or bypassing the receive owner's existing send interval.
+    pub(crate) fn refresh_settings(&self, enabled: Option<bool>, radius: f64) {
+        if enabled == Some(false) {
+            return self.cancel_all();
+        }
+        let Ok(mut state) = self.state.lock() else { return };
+        state.queued.retain_mut(|entry| {
+            if entry.ticket.strong_count() == 0 { return false; }
+            entry.enabled_at_request = enabled == Some(true);
+            if entry.radius != radius {
+                entry.radius = radius;
+                entry.sent = Coverage::Pending;
+            }
+            true
+        });
+        state.next_check = None;
+        self.active.store(!state.queued.is_empty(), Ordering::Release);
     }
 
     /// Only the existing region history decides arrival. No new region map

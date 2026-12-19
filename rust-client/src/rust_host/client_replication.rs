@@ -73,6 +73,7 @@ fn queue(ctx: &WorldRef, humanoid: &str, property: &str, value: Json) {
         return;
     }
     let mut world = ctx.borrow_mut();
+    world.remote_bytes.events = (0, 0);
     let rows = world.effects.entry(QUEUE).or_insert_with(|| Json::Array(vec![]));
     let Json::Array(rows) = rows else { return };
     // Every Humanoid state change is sent, in order (a frame can pass through
@@ -139,6 +140,7 @@ pub(super) fn tool_parent(ctx: &WorldRef, tool: &str, parent: &str) {
         return;
     }
     let mut world = ctx.borrow_mut();
+    world.remote_bytes.events = (0, 0);
     let rows = world.effects.entry(QUEUE).or_insert_with(|| Json::Array(vec![]));
     let Json::Array(rows) = rows else { return };
     if let Some(row) = rows.iter_mut().find(|row| row["property"] == "Parent" && row["node"] == tool) {
@@ -169,6 +171,7 @@ pub(super) fn new_instance(
         return;
     }
     let mut world = ctx.borrow_mut();
+    world.remote_bytes.events = (0, 0);
     let rows = world.effects.entry(QUEUE).or_insert_with(|| Json::Array(vec![]));
     let Json::Array(rows) = rows else { return };
     if rows.len() >= QUEUE_ROWS {
@@ -182,6 +185,7 @@ pub(super) fn new_instance(
 /// The local client destroyed an instance it replicated with `new_instance`.
 pub(super) fn remove_instance(ctx: &WorldRef, node: &str) {
     let mut world = ctx.borrow_mut();
+    world.remote_bytes.events = (0, 0);
     let rows = world.effects.entry(QUEUE).or_insert_with(|| Json::Array(vec![]));
     let Json::Array(rows) = rows else { return };
     // Made and destroyed within one frame: neither is sent.
@@ -226,6 +230,7 @@ fn in_local_character(ctx: &WorldRef, id: &str) -> bool {
 
 fn event(ctx: &WorldRef, node: &str, event: &str, types: Vec<Json>, args: Vec<Json>) -> bool {
     let mut world = ctx.borrow_mut();
+    world.remote_bytes.events = (0, 0);
     let rows = world.effects.entry(QUEUE).or_insert_with(|| Json::Array(vec![]));
     let Json::Array(rows) = rows else { return false };
     if rows.len() >= QUEUE_ROWS {

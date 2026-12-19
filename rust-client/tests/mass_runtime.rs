@@ -203,6 +203,76 @@ fn received_primitives_derive_mass_and_follow_received_size_and_density() {
     }
 }
 #[test]
+fn received_mesh_inertia_scales_before_torque_and_impulse() {
+    for shared in [false, true] {
+        let mut p = part("p", 0.);
+        p["class_name"] = json!("MeshPart");
+        p["properties"]["Size"] = json!({"$vector3":[4,2,2]});
+        p["properties"]["InitialSize"] = json!({"$vector3":[2,2,2]});
+        p["properties"]["UnscaledVolume"] = json!(4.);
+        p["properties"]["UnscaledVolInertiaDiags"] = json!({"$vector3":[1.6,1.6,1.6]});
+        p["properties"]["UnscaledVolInertiaOffDiags"] = json!({"$vector3":[0,0,0]});
+        p["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,0]});
+        let mut h = Harness::new(shared, vec![p]);
+        let sample = "local t=workspace.p:AngularAccelerationToTorque(Vector3.one);return math.round(t.X*10),math.round(t.Y*10),math.round(t.Z*10)";
+        assert_eq!(h.run(sample), json!([32.,80.,80.]));
+        h.update("p", json!({"UnscaledVolInertiaOffDiags":{"$vector3":[0.1,0.1,0.1]}}));
+        assert_eq!(h.run(sample), json!([40.,86.,86.]));
+        h.update("p", json!({"UnscaledVolInertiaDiags":{"$vector3":[1,1,10]}}));
+        assert_eq!(h.run(sample), json!([53.,133.,133.]));
+        // Apply the impulse last: subsequent updates can advance the orientation.
+        h.update("p", json!({"UnscaledVolInertiaDiags":{"$vector3":[1.6,1.6,1.6]},
+            "UnscaledVolInertiaOffDiags":{"$vector3":[0,0,0]}}));
+        assert_eq!(h.run("local p=workspace.p;p:ApplyAngularImpulse(Vector3.new(0,8,0));return math.round(p.AssemblyAngularVelocity.Y*100)"),json!([100.]));
+    }
+}
+
+#[test]
+fn applying_mesh_expires_received_mass_and_pivot() {
+    for shared in [false, true] {
+        let mut p = part("p", 4.);
+        p["class_name"] = json!("MeshPart");
+        p["properties"]["AssemblyMass"] = json!(8.);
+        p["properties"]["CenterOfMass"] = json!({"$vector3":[0,0,0]});
+        p["properties"]["AssemblyCenterOfMass"] = json!({"$vector3":[4,0,0]});
+        let mut q = part("q", 0.);
+        q["class_name"] = json!("MeshPart");
+        q["properties"]["InitialSize"] = json!({"$vector3":[2,2,2]});
+        q["properties"]["UnscaledVolume"] = json!(4.);
+        q["properties"]["UnscaledCofm"] = json!({"$vector3":[0.5,0,0]});
+        let mut h = Harness::new(shared, vec![p, q]);
+        assert_eq!(h.run("local p=workspace.p;p:ApplyMesh(workspace.q);return p.Mass,p.AssemblyMass,p.CenterOfMass.X,p.AssemblyCenterOfMass.X"),
+            json!([4.,4.,0.5,4.5]));
+    }
+}
+
+#[test]
+fn late_mesh_centroid_updates_local_and_welded_point_velocity() {
+    for shared in [false, true] {
+        let mut p = part("p", 0.);
+        p["properties"]["RootPriority"] = json!(10);
+        p["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,2]});
+        p["properties"]["AssemblyLinearVelocity"] = json!({"$vector3":[0,0,0]});
+        p["properties"]["AssemblyCenterOfMass"] = json!({"$vector3":[2,0,0]});
+        let mut mesh = part("q", 4.);
+        mesh["class_name"] = json!("MeshPart");
+        mesh["properties"]["InitialSize"] = json!({"$vector3":[2,2,2]});
+        mesh["properties"]["UnscaledVolume"] = json!(8.);
+        mesh["properties"]["CenterOfMass"] = json!({"$vector3":[0,0,0]});
+        let mut h = Harness::new(shared, vec![
+            p, mesh,
+            json!({"id":"j","class_name":"WeldConstraint","name":"j","parent":"ws","properties":{"Enabled":true,"Part0":{"$ref":"p"},"Part1":{"$ref":"q"}}}),
+        ]);
+        let sample = "local p=workspace.p;return workspace.q.CenterOfMass.X,p.AssemblyCenterOfMass.X,p:GetVelocityAtPosition(Vector3.zero).Y";
+        assert_eq!(h.run(sample), json!([0.,2.,-4.]));
+        h.update("q", json!({"UnscaledCofm":{"$vector3":[0.5,0,0]}}));
+        assert_eq!(h.run(sample), json!([0.5,2.25,-4.5]));
+        h.update("q", json!({"CenterOfMass":{"$vector3":[0.25,0,0]}}));
+        assert_eq!(h.run(sample), json!([0.25,2.125,-4.25]));
+    }
+}
+
+#[test]
 fn mesh_centroid_offsets_shift_welded_inertia_and_impulses() {
     for shared in [false, true] {
         let mut mesh = part("q", 4.);
@@ -370,6 +440,57 @@ fn actor_mass_queries_follow_received_and_actor_authored_size_changes() {
         assert_eq!(h.run("return workspace.p.Mass,workspace.Worker.Reader:GetAttribute('Mass'),workspace.Worker.Reader:GetAttribute('AssemblyMass')"),json!([32.,32.,32.]));
     }
 }
+#[test]
+fn shape_signals_compare_part_types_not_enum_encodings() {
+    for shared in [false, true] {
+        let mut h = Harness::new(shared, vec![part("p", 0.)]);
+        h.run("changes=0;workspace.p:GetPropertyChangedSignal('Shape'):Connect(function() changes+=1 end)");
+        h.updates("p", vec![
+            json!({"shape":1}),
+            json!({"Shape":1}),
+            json!({"shape":0}),
+            json!({"Shape":{"$enum":{"type":"PartType","value":0}}}),
+            json!({"Shape":2}),
+            json!({"shape":2}),
+        ]);
+        assert_eq!(h.run("return workspace.p.Shape.Value,changes"), json!([2.,2.]));
+    }
+}
+
+#[test]
+fn inherited_part_shapes_drive_mass_and_inertia_after_receipts() {
+    for shared in [false, true] {
+        for class in ["Part","Seat","SpawnLocation","Platform","SkateboardPlatform","FlagStand"] {
+            let mut p = part("p", 0.);
+            p["class_name"] = json!(class);
+            let mut h = Harness::new(shared, vec![p]);
+            h.run("count=0;workspace.p:GetPropertyChangedSignal('Mass'):Connect(function() count+=1 end)");
+            h.update("p", json!({"shape":0}));
+            let sample = r#"
+                local p=workspace.p
+                local t=p:AngularAccelerationToTorque(Vector3.one)
+                return p.Shape.Value,p:GetMass(),p.AssemblyMass,t.X,count
+            "#;
+            let v = h.run(sample);
+            let mass = 4. * std::f64::consts::PI / 3.;
+            for (i, expected) in [0.,mass,mass,0.4*mass,1.].into_iter().enumerate() {
+                assert!((v[i].as_f64().unwrap()-expected).abs()<1e-5, "{class} shared={shared} index={i} {v}");
+            }
+            h.update("p", json!({"Shape":{"$enum":{"type":"PartType","value":1}}}));
+            let v = h.run(sample);
+            assert_eq!(v[1], json!(8.), "{class} shared={shared} {v}");
+            assert_eq!(v[4], json!(2.), "{class} shared={shared} {v}");
+            h.updates("p", vec![json!({"Shape":0}), json!({"Shape":0}), json!({"Shape":1})]);
+            let v = h.run(sample);
+            assert_eq!(v[4], json!(4.), "numeric shape events: {class} shared={shared} {v}");
+            h.update("p", json!({"Shape":2}));
+            let v = h.run(sample);
+            assert!((v[1].as_f64().unwrap() - 2. * std::f64::consts::PI).abs() < 1e-5);
+            assert_eq!(v[4], json!(5.), "{class} shared={shared} {v}");
+        }
+    }
+}
+
 #[test]
 fn primitive_mass_and_centers_use_shape_geometry() {
     for (class, shape, size, expected, center) in [
@@ -973,6 +1094,33 @@ fn local_material_physics_follow_override_priority_and_catalog_edits() {
     assert_eq!(h.run("return count"), json!([2.]));
     h.run("named.CustomPhysicalProperties=PhysicalProperties.new(5,.3,.5);assert(p.Mass==40);named.Parent=workspace;assert(p.CurrentPhysicalProperties==PhysicalProperties.new(Enum.Material.Wood))");
     assert_eq!(h.run("return count"), json!([4.]));
+}
+
+#[test]
+fn material_variant_switches_between_public_and_serialized_receipts() {
+    for shared in [false, true] {
+        let mut nodes = material_world_nodes(false);
+        let p = &mut nodes[0];
+        p["server_owned"] = json!(true);
+        p["properties"].as_object_mut().unwrap().remove("CurrentPhysicalProperties");
+        p["properties"]["MaterialVariant"] = json!("Dense");
+        nodes.push(json!({"id":"light","class_name":"MaterialVariant","name":"Light","parent":"materials","properties":{"BaseMaterial":{"$enum":{"type":"Material","value":512}},"CustomPhysicalProperties":{"$physical_properties":[1,0.5,0.2,1,1,0]}}}));
+        let mut h = Harness::new(shared, nodes);
+        h.run(r#"
+            p=workspace.p
+            count,variants=0,0
+            p:GetPropertyChangedSignal('Mass'):Connect(function() count+=1 end)
+            p:GetPropertyChangedSignal('MaterialVariant'):Connect(function() variants+=1 end)
+            assert(p.Mass==16)
+        "#);
+        let sample = "local c=p:Clone();return p.MaterialVariant,p.CurrentPhysicalProperties.Density,p.Mass,c.MaterialVariant,c.Mass,count,variants";
+        h.update("p", json!({"MaterialVariantSerialized":"Light"}));
+        assert_eq!(h.run(sample), json!(["Light",1.,8.,"Light",8.,1.,1.]));
+        h.update("p", json!({"MaterialVariant":"Dense"}));
+        assert_eq!(h.run(sample), json!(["Dense",2.,16.,"Dense",16.,2.,2.]));
+        h.update("p", json!({"MaterialVariantSerialized":"Dense"}));
+        assert_eq!(h.run(sample), json!(["Dense",2.,16.,"Dense",16.,2.,2.]));
+    }
 }
 
 #[test]

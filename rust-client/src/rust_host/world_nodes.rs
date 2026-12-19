@@ -74,6 +74,9 @@ type TrackedClasses = std::collections::HashMap<
 pub struct NodeMap {
     /// Changes on every mutation (see `NEXT_EPOCH`); copied by `clone`.
     epoch: u64,
+    /// Last write not certified as purely visual. Unlike a journal cursor
+    /// this stays constant through arbitrarily long recolor batches.
+    nonvisual_epoch: u64,
     /// Both received terrain and sparse edits can wake loose bodies.
     terrain_epoch: u64,
     /// Player records used by pending identity lookups, independent of pose writes.
@@ -82,6 +85,9 @@ pub struct NodeMap {
     /// records changes; property-only writes (`data_mut`, pruning) keep it. Drawn
     /// from `NEXT_EPOCH` too, so it is never shared by two maps.
     header_epoch: std::cell::Cell<u64>,
+    // Stats counts live records including unparented instances, not only
+    // descendants of the DataModel. No instance references are retained.
+    live_count_cache: std::cell::Cell<Option<(u64, usize)>>,
     /// Records handed out for a write that may or may not touch the header
     /// (`get_mut` and friends), with a hash of the header they had before. Most
     /// such writes change only properties, so `header_epoch` compares them when
@@ -114,6 +120,9 @@ pub struct NodeMap {
     /// its answer: the joint graph checks a hundred leaf classes on every
     /// CFrame write to see whether its cache still holds.
     tracked_version: std::cell::Cell<u64>,
+    /// Playback discovery only needs new Sounds, not unrelated scene edits
+    /// or writes to already running clocks.
+    pub(crate) sound_arrivals: u64,
     /// Only static groups may be keyed by slice address.
     class_count_memo: std::cell::Cell<(usize, usize, u64, usize)>,
     // Parent -> child positions in the caller's order slice. Built only after
@@ -326,10 +335,35 @@ struct NamedChildren {
     epoch: u64,
     /// (parent, name, first child of that name).
     found: HashTable<(Box<str>, Box<str>, Option<Box<str>>)>,
+    string_bytes: usize,
+    // Keep expensive recursive hits and misses separate from direct names.
+    recursive: std::collections::VecDeque<(Box<str>, DescendantQuery, Box<str>, Option<Box<str>>)>,
+    order: (u64, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DescendantQuery { Name, IsA }
+
+impl NamedChildren {
+    fn refresh(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            // Don't keep a large table from a previous hierarchy alive
+            // for the rest of the session. Reuse small, common tables.
+            if self.found.capacity() > MAX_CACHED_CHILDREN {
+                self.found = HashTable::new();
+            } else {
+                self.found.clear();
+            }
+            self.string_bytes = 0;
+            self.recursive.clear();
+            self.epoch = epoch;
+        }
+    }
 }
 
 /// Remembered `child_named` answers; all are dropped when one more would not fit.
 const MAX_NAMED_CHILDREN: usize = 8192;
+const MAX_NAMED_STRING_BYTES: usize = 256 * 1024;
 
 /// Full child scans after which `children` builds a `ChildIndex`.
 const CHILD_INDEX_AFTER_SCANS: u32 = 4;
@@ -437,6 +471,7 @@ impl Clone for NodeMap {
     fn clone(&self) -> Self {
         Self {
             epoch: self.epoch,
+            nonvisual_epoch: self.nonvisual_epoch,
             terrain_epoch: self.terrain_epoch,
             roster_epoch: self.roster_epoch,
             header_epoch: std::cell::Cell::new(NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
@@ -453,6 +488,9 @@ impl NodeMap {
     /// value is the same (copies share it until either side mutates).
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+    pub(crate) fn nonvisual_epoch(&self) -> u64 {
+        self.nonvisual_epoch
     }
     /// See `header_epoch`: equal values mean no header or membership change between.
     pub(crate) fn header_epoch(&self) -> u64 {
@@ -560,6 +598,7 @@ impl NodeMap {
     }
     fn bump_epoch(&mut self) {
         self.epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.nonvisual_epoch = self.epoch;
     }
     /// A mutation of one node: also noted in the change log.
     fn bump_epoch_for(&mut self, id: &str) {
@@ -959,6 +998,7 @@ impl NodeMap {
             self.terrain_epoch = self.epoch;
         }
         self.tracked_classes.get_mut().clear();
+        self.sound_arrivals = self.sound_arrivals.wrapping_add(1);
         self.tracked_version.set(self.tracked_version.get() + 1);
         self.invalidate_child_index();
         self.orphan_cache.get_mut().take();
@@ -1193,6 +1233,13 @@ impl NodeMap {
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)
             .and_then(|entry| entry.peek_node())
     }
+    /// Borrow only standalone local storage. Unlike peek, never expands
+    /// an overlay or treats a projected record as a complete local node.
+    pub(crate) fn standalone_local(&self, id: &str) -> Option<&Node> {
+        let entry = self.entry(id)?;
+        let node = entry.full_node()?;
+        (!node.server_owned && entry.projected().is_none()).then_some(node)
+    }
     pub(crate) fn projected(
         &self,
         id: &str,
@@ -1226,7 +1273,7 @@ impl NodeMap {
     }
     /// Visual part edits synchronize normally but leave spatial caches intact.
     fn note_visual_write(&mut self, id: &str) {
-        self.bump_epoch();
+        self.epoch = NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(log) = self.sync_log.get_mut() {
             // A pending pose or general edit must stay visible to physics.
             if log.end() <= log.handed_out || log.ids.last() != Some(id) {
@@ -1339,6 +1386,9 @@ impl NodeMap {
         }
         if let Some(set) = new.and_then(|class| tracked.get_mut(class)) {
             set.insert(id.into());
+            if new == Some("Sound") {
+                self.sound_arrivals = self.sound_arrivals.wrapping_add(1);
+            }
         }
     }
     /// Changes whenever a tracked class gains or loses an entry (or tracking restarts):
@@ -1385,6 +1435,18 @@ impl NodeMap {
         }
         out
     }
+    /// Borrow live IDs from records, releasing the class index before
+    /// callers resolve properties or perform nested class queries.
+    pub(in crate::rust_host) fn live_class_ids(&self, class: &str) -> Vec<&str> {
+        let mut tracked = self.tracked_classes.borrow_mut();
+        self.track_classes(&mut tracked, &[class]);
+        tracked[class].iter().filter_map(|key| {
+            let id: &str = key.as_ref();
+            let entry = self.records.find(self.hashes.hash_one(id), |e| e.id() == id)?;
+            (!entry.destroyed()).then(|| entry.id())
+        }).collect()
+    }
+
     /// Inspect retained data, including destroyed nodes still held by scripts.
     /// A plain function cannot reenter the map and expand the borrowed overlay.
     pub(in crate::rust_host) fn visit_resident_data<T: 'static>(
@@ -1749,7 +1811,7 @@ impl NodeMap {
             .tagged
             .iter()
             .filter_map(|id| find(id))
-            .filter(|entry| !entry.destroyed() && entry.has_tag(tag))
+            .filter(|entry| !entry.destroyed() && entry.collection_tags_known() && entry.has_tag(tag))
             .map(|entry| entry.id())
             .collect::<Vec<_>>();
         ids.into_iter()
@@ -1829,6 +1891,18 @@ impl NodeMap {
     pub(crate) fn live_class_name(&self, id: &str) -> Option<&str> {
         self.entry(id).filter(|e| !e.destroyed()).map(NodeEntry::class_name)
     }
+    pub(crate) fn live_count(&self) -> usize {
+        let epoch = self.header_epoch();
+        if let Some((stamp, count)) = self.live_count_cache.get() {
+            if stamp == epoch {
+                return count;
+            }
+        }
+        let count = self.records.iter().filter(|entry| !entry.destroyed()).count();
+        self.live_count_cache.set(Some((epoch, count)));
+        count
+    }
+
     pub(crate) fn is_live(&self, id: &str) -> bool {
         self.records
             .find(self.hashes.hash_one(id), |entry| entry.id() == id)
@@ -1869,23 +1943,30 @@ impl NodeMap {
         order: &[S],
     ) -> Option<String> {
         let epoch = self.header_epoch();
+        let lookup = || self.first_matching_child(parent, order, |entry| entry.matches_child_name(parent, name));
+        if parent.len() > MAX_CACHED_ID_BYTES || name.len() > MAX_CACHED_ID_BYTES {
+            return lookup();
+        }
         let hash = self.hashes.hash_one((parent, name));
         {
             let mut known = self.named_children.borrow_mut();
-            if known.epoch != epoch {
-                known.found.clear();
-                known.epoch = epoch;
-            } else if let Some((_, _, found)) =
+            known.refresh(epoch);
+            if let Some((_, _, found)) =
                 known.found.find(hash, |(p, n, _)| &**p == parent && &**n == name)
             {
                 return found.as_deref().map(str::to_owned);
             }
         }
-        let found = self.first_matching_child(parent, order, |entry| entry.matches_child_name(parent, name));
+        let found = lookup();
+        let id_bytes = found.as_ref().map_or(0, String::len);
+        if id_bytes > MAX_CACHED_ID_BYTES { return found; }
+        let bytes = parent.len() + name.len() + id_bytes;
         let mut known = self.named_children.borrow_mut();
-        if known.found.len() >= MAX_NAMED_CHILDREN {
+        if known.found.len() >= MAX_NAMED_CHILDREN || known.string_bytes + bytes > MAX_NAMED_STRING_BYTES {
             known.found.clear();
+            known.string_bytes = 0;
         }
+        known.string_bytes += bytes;
         let hashes = &self.hashes;
         known.found.insert_unique(
             hash,
@@ -1927,46 +2008,17 @@ impl NodeMap {
         let index = self.child_index.borrow();
         let index_ref = index.as_ref()?;
         let positions = index_ref.parents.get(parent).map_or(&[][..], |positions| &positions[..]);
-        let is_dirty = |id: &str| index_ref.is_dirty(self.hashes.hash_one(id), id);
-        let mut best: Option<(usize, &str)> = None;
+        // Reconciliation has already inserted moved children in order.
         for &position in positions {
             let id = order.get(position as usize)?.as_ref();
-            let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-            match entry.filter(|entry| entry.is_child(parent)) {
-                Some(entry) => {
-                    if best.is_none() && matches(entry) {
-                        best = Some((position as usize, entry.id()));
-                    }
-                }
-                None if is_dirty(id) => {}
-                None => {
-                    drop(index);
-                    self.drop_child_index();
-                    return None;
-                }
-            }
-        }
-        for (dirty, _) in &index_ref.dirty {
-            let dirty = dirty.as_ref();
-            let Some(entry) = self.records.find(self.hashes.hash_one(dirty), |entry| entry.id() == dirty) else {
-                continue;
-            };
-            if !entry.is_child(parent) || !matches(entry) {
-                continue;
-            }
-            if positions.iter().any(|&position| order.get(position as usize).is_some_and(|id| id.as_ref() == dirty)) {
-                continue;
-            }
-            let Some(position) = order.iter().position(|id| id.as_ref() == dirty) else {
+            let Some(entry) = self.entry(id).filter(|e| e.is_child(parent)) else {
                 drop(index);
                 self.drop_child_index();
                 return None;
             };
-            if best.is_none_or(|(at, _)| position < at) {
-                best = Some((position, entry.id()));
-            }
+            if matches(entry) { return Some(Some(id.to_owned())); }
         }
-        Some(best.map(|(_, id)| id.to_owned()))
+        Some(None)
     }
     pub fn first_live_id_of_class(&self, class: &str) -> Option<String> {
         {
@@ -2083,23 +2135,30 @@ impl NodeMap {
     /// Every live record with known, nonempty tags (in no particular order), read
     /// through the tag index instead of every record.
     pub fn live_local_tags(&self) -> Vec<(String, Vec<String>)> {
+        let mut tags = Vec::new();
+        self.visit_live_tags(|id, items| tags.push((id.to_owned(), items.to_vec())));
+        tags
+    }
+    pub fn tags_of(&self, id: &str) -> Option<Vec<String>> {
+        let entry = self.entry(id)?;
+        Some(if entry.collection_tags_known() { entry.tags().into_owned() } else { Vec::new() })
+    }
+    pub fn known_has_tag(&self, id: &str, tag: &str) -> Option<bool> {
+        let entry = self.entry(id)?;
+        Some(entry.collection_tags_known() && entry.has_tag(tag))
+    }
+    pub fn visit_live_tags(&self, mut visit: impl FnMut(&str, &[String])) {
         let mut slot = self.tag_index.borrow_mut();
         let index = self.refreshed_tag_index(&mut slot);
         let find = |id: &str| self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-        index
-            .tagged
-            .iter()
-            .filter_map(|id| find(id))
-            .filter_map(|entry| {
-                let tags = if let Some(node) = entry.full_node() {
-                    &node.collection_tags
-                } else {
-                    &entry.overlay_data()?.collection_tags
-                };
-                (!entry.destroyed() && entry.collection_tags_known() && !tags.is_empty())
-                    .then(|| (entry.id().to_owned(), tags.clone()))
-            })
-            .collect()
+        for entry in index.tagged.iter().filter_map(|id| find(id)) {
+            if !entry.destroyed() && entry.collection_tags_known() {
+                let tags = entry.tags();
+                if !tags.is_empty() {
+                    visit(entry.id(), &tags);
+                }
+            }
+        }
     }
     pub fn materialized_values(&self) -> impl Iterator<Item = &Node> {
         self.records.iter().filter_map(|entry| entry.peek_node())
@@ -2118,6 +2177,7 @@ impl NodeMap {
         self.bump_header();
         self.bump_epoch_all();
         self.tracked_classes.get_mut().clear();
+        self.sound_arrivals = self.sound_arrivals.wrapping_add(1);
         self.tracked_version.set(self.tracked_version.get() + 1);
         self.invalidate_child_index();
         self.orphan_cache.get_mut().take();
@@ -2346,55 +2406,45 @@ impl NodeMap {
     /// Children from the lazily built index, in `order` order. Returns None
     /// (scan instead) while the index is not warranted or cannot be trusted.
     fn indexed_children<S: AsRef<str>>(&self, parent: &str, order: &[S]) -> Option<Vec<String>> {
+        self.map_indexed_children(parent, order, |id| id.as_ref().to_owned())
+    }
+
+    // Do not advance the scan counter here: on a cold index the ordinary
+    // children path handles small cached lists and decides when to build.
+    pub(super) fn shared_children<S: AsRef<str> + Clone>(
+        &self, parent: &str, order: &[S],
+    ) -> Option<Vec<S>> {
+        if self.child_index.borrow().is_none() { return None; }
+        self.map_indexed_children(parent, order, Clone::clone)
+    }
+
+    fn map_indexed_children<S: AsRef<str>, T>(
+        &self, parent: &str, order: &[S], map: impl Fn(&S) -> T,
+    ) -> Option<Vec<T>> {
         if !self.ensure_child_index(order, false) {
             return None;
         }
+        // Reconciliation consumes the entire journal and inserts moved
+        // children in order. No second pass or position buffer is needed.
         if !self.reconcile_child_index_in(order) {
             self.drop_child_index();
             return None;
         }
         let index = self.child_index.borrow();
-        let index_ref = index.as_ref()?;
-        let positions = index_ref.parents.get(parent).map_or(&[][..], |positions| &positions[..]);
-        let is_dirty = |id: &str| index_ref.is_dirty(self.hashes.hash_one(id), id);
-        let mut result: Vec<(usize, String)> = Vec::with_capacity(positions.len());
+        let positions = index.as_ref()?.parents.get(parent).map_or(&[][..], Vec::as_slice);
+        let mut result = Vec::with_capacity(positions.len());
         for &position in positions {
-            let id = order.get(position as usize)?.as_ref();
+            let key = order.get(position as usize)?;
+            let id = key.as_ref();
             let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-            match entry.filter(|entry| entry.is_child(parent)) {
-                Some(entry) => result.push((position as usize, entry.id().to_owned())),
-                // A mutated record that left this parent (or was destroyed).
-                None if is_dirty(id) => {}
-                None => {
-                    // The order slice changed without a map mutation.
-                    drop(index);
-                    self.drop_child_index();
-                    return None;
-                }
-            }
-        }
-        // Mutated records that became children of `parent` since the build.
-        for (dirty, _) in &index_ref.dirty {
-            let dirty = dirty.as_ref();
-            if result.iter().any(|(_, id)| id == dirty) {
-                continue;
-            }
-            let Some(entry) = self.records.find(self.hashes.hash_one(dirty), |entry| entry.id() == dirty) else {
-                continue;
-            };
-            if !entry.is_child(parent) {
-                continue;
-            }
-            // Rare (a reparent into `parent`): place it by its order position.
-            let Some(position) = order.iter().position(|id| id.as_ref() == dirty) else {
+            if !entry.is_some_and(|entry| entry.is_child(parent)) {
                 drop(index);
                 self.drop_child_index();
                 return None;
-            };
-            let at = result.partition_point(|(existing, _)| *existing < position);
-            result.insert(at, (position, entry.id().to_owned()));
+            }
+            result.push(map(key));
         }
-        Some(result.into_iter().map(|(_, id)| id).collect())
+        Some(result)
     }
 
     /// Breadth-first descendants of `root`: each level in `order` order, no ID
@@ -2409,6 +2459,76 @@ impl NodeMap {
         skip: impl Fn(&str) -> bool,
         limit: usize,
     ) -> Option<Vec<String>> {
+        self.map_descendants(root, order, skip, limit, |s| s.as_ref().to_owned())
+    }
+
+    pub(super) fn map_descendants<S: AsRef<str>, T>(
+        &self,
+        root: &str,
+        order: &[S],
+        skip: impl Fn(&str) -> bool,
+        limit: usize,
+        map: impl Fn(&S) -> T,
+    ) -> Option<Vec<T>> {
+        let mut result = Vec::new();
+        self.visit_descendants(root, order, skip, limit, |key, _| {
+            result.push(map(key));
+            result.len() > limit
+        })?;
+        Some(result)
+    }
+
+    pub(super) fn cached_descendant(
+        &self, root: &str, kind: DescendantQuery, query: &str, order: (u64, usize),
+        search: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        if root.len() > MAX_CACHED_ID_BYTES || query.len() > MAX_CACHED_ID_BYTES {
+            return search();
+        }
+        let epoch = self.header_epoch();
+        {
+            let mut cache = self.named_children.borrow_mut();
+            cache.refresh(epoch);
+            if cache.order != order {
+                cache.recursive.clear();
+                cache.order = order;
+            }
+            if let Some((_, _, _, result)) = cache.recursive.iter().rev().find(|(r, k, q, _)|
+                *k == kind && r.as_ref() == root && q.as_ref() == query)
+            {
+                return result.as_deref().map(str::to_owned);
+            }
+        }
+        let result = search();
+        if result.as_ref().is_none_or(|id| id.len() <= MAX_CACHED_ID_BYTES) {
+            let mut cache = self.named_children.borrow_mut();
+            if cache.recursive.len() == 16 { cache.recursive.pop_front(); }
+            cache.recursive.push_back((root.into(), kind, query.into(), result.as_deref().map(Into::into)));
+        }
+        result
+    }
+
+    pub(super) fn first_descendant<S: AsRef<str>>(
+        &self, root: &str, order: &[S], matches: &impl Fn(&NodeEntry) -> bool,
+    ) -> Option<Option<String>> {
+        let mut result = None;
+        let mut count = 0;
+        self.visit_descendants(root, order, |_| false, 16, |key, entry| {
+            if matches(entry) {
+                result = Some(key.as_ref().to_owned());
+                return true;
+            }
+            count += 1;
+            count > 400_000
+        })?;
+        Some(result)
+    }
+
+    // A visitor may stop early without allocating a full list of IDs.
+    fn visit_descendants<S: AsRef<str>>(
+        &self, root: &str, order: &[S], skip: impl Fn(&str) -> bool,
+        reserve: usize, mut stop: impl FnMut(&S, &NodeEntry) -> bool,
+    ) -> Option<()> {
         if !self.ensure_child_index(order, true) {
             return None;
         }
@@ -2423,55 +2543,77 @@ impl NodeMap {
         }
         let index = self.child_index.borrow();
         let parents = &index.as_ref()?.parents;
-        // Queue entries: (child position, parent position), ROOT for `root`.
-        const ROOT: u32 = u32::MAX;
         let Some(positions) = parents.get(root) else {
-            return Some(Vec::new());
+            return Some(());
         };
-        let mut queue: Vec<(u32, u32)> = positions.iter()
-            .map(|&position| (position, ROOT)).collect();
+        // Borrow sibling lists from the index instead of copying one queue
+        // entry per child. A bounded walk may stop midway through a list;
+        // skipped children don't consume its budget.
+        let mut queue = std::collections::VecDeque::new();
+        let mut siblings = (root, positions.iter());
         // A cycle guard only (the index is a tree); the fast hasher and a
         // presized set were a third of GetDescendants with SipHash growth.
         let mut seen = std::collections::HashSet::<&str, foldhash::fast::RandomState>::with_capacity_and_hasher(
-            queue.len() * 4 + 16,
+            (positions.len() * 4 + 16).min(reserve.saturating_add(2)).min(order.len().saturating_add(1)),
             Default::default(),
         );
         seen.insert(root);
-        let mut result = Vec::new();
-        let mut cursor = 0;
-        while cursor < queue.len() {
-            let (position, parent_position) = queue[cursor];
-            cursor += 1;
-            let id = order.get(position as usize)?.as_ref();
-            let parent = if parent_position == ROOT {
-                root
-            } else {
-                order.get(parent_position as usize)?.as_ref()
+        loop {
+            let Some(&position) = siblings.1.next() else {
+                let Some(next) = queue.pop_front() else { break };
+                siblings = next;
+                continue;
             };
-            let entry = self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-            if !entry.is_some_and(|entry| entry.is_child(parent)) {
+            let key = order.get(position as usize)?;
+            let id = key.as_ref();
+            let parent = siblings.0;
+            let Some(entry) = self.entry(id).filter(|e| e.is_child(parent)) else {
                 drop(index);
                 self.drop_child_index();
                 return None;
-            }
+            };
             if skip(id) || !seen.insert(id) {
                 continue;
             }
-            result.push(id.to_owned());
-            if result.len() > limit {
+            if stop(key, entry) {
                 break;
             }
             if let Some(positions) = parents.get(id) {
-                queue.extend(positions.iter().map(|&child| (child, position)));
+                queue.push_back((id, positions.iter()));
             }
         }
-        Some(result)
+        Some(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_count_tracks_destruction_replacement_and_actor_sync() {
+        let mut map = NodeMap::default();
+        assert_eq!(map.live_count(), 0);
+        map.insert("a".into(), node("a", "ws"));
+        map.insert("b".into(), node("b", "ws"));
+        assert_eq!(map.live_count(), 2);
+        map.get_mut("a").unwrap().parent = None;
+        assert_eq!(map.live_count(), 2);
+        let mut fork = map.clone();
+        let saved = map.save_entry("a");
+        map.get_mut("a").unwrap().destroyed = true;
+        assert_eq!(map.live_count(), 1);
+        assert_eq!(fork.live_count(), 2);
+        fork.adopt_entry("a", &map);
+        assert_eq!(fork.live_count(), 1);
+        map.restore_entry("a", saved);
+        assert_eq!(map.live_count(), 2);
+        fork.insert("a".into(), node("a", "ws"));
+        assert_eq!(fork.live_count(), 2);
+        fork.remove("b");
+        assert_eq!(fork.live_count(), 1);
+        assert_eq!(map.live_count(), 2);
+    }
 
     #[test]
     fn roster_epoch_tracks_player_edits_and_actor_sync_but_not_parts() {
@@ -2544,14 +2686,22 @@ mod tests {
         let stale = map.sync_cursor();
         map.note_terrain_region("old", [[2; 3]; 2]);
         let current = map.sync_cursor();
+        let physical = map.nonvisual_epoch();
         for i in 0..SYNC_LOG_LIMIT * 2 {
             map.note_visual_write(if i % 2 == 0 { "red" } else { "blue" });
         }
+        assert_ne!(map.epoch(),physical);
+        assert_eq!(map.nonvisual_epoch(),physical);
+        assert_eq!(map.clone().nonvisual_epoch(),physical);
         assert!(!map.changes_since(current, |_| panic!("actor history was lost")));
         assert!(!map.physics_changes_since(stale, |_, _| panic!("lost terrain edit")));
         assert!(map.physics_changes_since(current, |_, _| panic!("visual wake")));
         map.note_terrain_region("new", [[3; 3]; 2]);
+        let terrain = map.nonvisual_epoch();
+        assert_ne!(terrain,physical);
         map.record_write("box", true);
+        let moved = map.nonvisual_epoch();
+        assert_ne!(moved,terrain);
         let mut edits = Vec::new();
         assert!(map.physics_changes_since(current, |id, bounds| edits.push((id.to_owned(), bounds))));
         assert_eq!(edits, [("new".into(), Some([[3; 3]; 2])), ("box".into(), None)]);
@@ -2559,6 +2709,7 @@ mod tests {
         assert!(map.physics_changes_with_pose_since(current, |_, pose| poses.push(pose)));
         assert_eq!(poses, [false, true]);
         map.bump_epoch_all();
+        assert_ne!(map.nonvisual_epoch(),moved);
         assert!(!map.physics_changes_since(current, |_, _| panic!("bulk reset")));
     }
 
@@ -2902,6 +3053,47 @@ mod tests {
             root.get_mut(&format!("absent-{i}"));
         }
         assert!(root.orphan_ids().is_empty());
+    }
+
+    #[test]
+    fn named_lookup_storage_stays_bounded_and_releases_burst_capacity() {
+        let mut nodes = NodeMap::default();
+        nodes.insert("a".into(), node("a", "root"));
+        let order = ["a"];
+        for i in 0..8192 {
+            let name = format!("{i:0200}");
+            assert!(nodes.child_named("root", &name, &order).is_none());
+        }
+        let bytes = |nodes: &NodeMap| {
+            let cache = nodes.named_children.borrow();
+            let strings = cache.found.iter().map(|(p,n,id)|
+                p.len() + n.len() + id.as_ref().map_or(0, |s| s.len())).sum::<usize>();
+            (strings, cache.found.capacity())
+        };
+        let (strings, capacity) = bytes(&nodes);
+        eprintln!("name cache: {strings} string bytes, {capacity} slots");
+        assert!(strings <= 256 * 1024);
+        nodes.get_mut("a").unwrap().name = "new".into();
+        assert_eq!(nodes.child_named("root", "new", &order).as_deref(), Some("a"));
+        assert_eq!(bytes(&nodes).0, 8);
+        assert!(bytes(&nodes).1 <= 256);
+    }
+
+    #[test]
+    fn oversized_names_and_ids_are_searchable_without_retaining_them() {
+        let mut nodes = NodeMap::default();
+        let long = "x".repeat(8192);
+        let order = ["a", "b", long.as_str()];
+        nodes.insert("a".into(), node("a", "root"));
+        nodes.get_mut("a").unwrap().name = long.as_str().into();
+        nodes.insert("b".into(), node("b", &long));
+        nodes.insert(long.clone(), node(&long, "root"));
+        nodes.get_mut(&long).unwrap().name = "large".into();
+        assert_eq!(nodes.child_named("root", &long, &order).as_deref(), Some("a"));
+        assert_eq!(nodes.child_named(&long, "b", &order).as_deref(), Some("b"));
+        assert_eq!(nodes.child_named("root", "large", &order).as_deref(), Some(long.as_str()));
+        assert!(nodes.child_named("missing", &long, &order).is_none());
+        assert!(nodes.named_children.borrow().found.is_empty());
     }
 
     #[test]
@@ -3342,6 +3534,47 @@ mod tests {
 
     /// `indexed_descendants` must equal the whole-world grouping it replaces.
     #[test]
+    fn wide_subtrees_keep_breadth_first_order_after_skipping_a_prefix() {
+        let mut nodes = NodeMap::default();
+        let mut order = vec!["nested".to_owned()];
+        nodes.insert("nested".into(), node("nested", "root"));
+        for i in 0..2048 {
+            let id = format!("child{i}");
+            nodes.insert(id.clone(), node(&id, "nested"));
+            order.push(id);
+        }
+        for (id, parent) in [("tail", "root"), ("leaf", "tail")] {
+            nodes.insert(id.into(), node(id, parent));
+            order.push(id.into());
+        }
+        let skip = |id: &str| id.starts_with("child") && id != "child2047";
+        assert_eq!(nodes.indexed_descendants("root", &order, skip, 2).unwrap(),
+            ["nested", "tail", "child2047"]);
+        assert_eq!(nodes.indexed_descendants("root", &order, skip, usize::MAX).unwrap(),
+            ["nested", "tail", "child2047", "leaf"]);
+        assert_eq!(nodes.indexed_descendants("nested", &order, |_| false, 0).unwrap(), ["child0"]);
+    }
+
+    #[test]
+    #[ignore = "manual bounded hierarchy traversal benchmark"]
+    fn measure_wide_subtree_limit() {
+        let mut nodes = NodeMap::default();
+        let mut order = Vec::new();
+        for i in 0..16384 {
+            let id = format!("child{i}");
+            nodes.insert(id.clone(), node(&id, "root"));
+            order.push(id);
+        }
+        let query = || nodes.indexed_descendants("root", &order, |_| false, 256).unwrap();
+        assert_eq!(query().len(), 257);
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            for _ in 0..200 { assert_eq!(query().len(), 257); }
+            eprintln!("wide query: {:?}", start.elapsed()/200);
+        }
+    }
+
+    #[test]
     fn indexed_descendants_match_the_grouping_traversal() {
         fn reference(nodes: &NodeMap, root: &str, order: &[String], skip: &dyn Fn(&str) -> bool, limit: usize) -> Vec<String> {
             let mut by_parent = std::collections::HashMap::<String, Vec<&str>>::new();
@@ -3478,14 +3711,13 @@ fn is_prunable_part(node: &super::Node) -> bool {
     if !node.attributes.is_empty() || !node.local_overrides.is_empty() {
         return false;
     }
-    let has = |key: &str| {
-        node.properties.contains_key(key)
-            || node
-                .projected
-                .as_ref()
-                .is_some_and(|p| p.property(key).ok().flatten().is_some())
-    };
-    has("Size") && has("CFrame")
+    let projected = node.projected.as_ref().unwrap();
+    // Presence checks must not rebuild every candidate's vectors and matrices.
+    // A PV-only record still needs normalization to establish a usable frame.
+    (node.properties.contains_key("Size") || projected.size_key().ok().flatten().is_some())
+        && (node.properties.contains_key("CFrame")
+            || projected.raw().has_property("CFrame")
+            || projected.property("CFrame").ok().flatten().is_some())
 }
 
 /// Pristine server-owned decorative/constraint leaf instances whose parent part
@@ -3538,7 +3770,7 @@ fn node_position(node: &super::Node) -> Option<[f64; 3]> {
         ]);
     }
     let projected = node.projected.as_ref()?;
-    if let Some((pos, _)) = projected.raw().property_cframe("CFrame") {
+    if let Some(pos) = projected.projected_position_vec3() {
         return Some(pos);
     }
     let cframe = projected.property("CFrame").ok().flatten()?;

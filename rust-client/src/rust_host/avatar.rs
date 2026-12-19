@@ -1,7 +1,7 @@
 //! Local appearance authoring. Fetch and validate catalog data before
 //! changing a rig. All Instance work stays on the owning VM thread.
 use super::{
-    playback, signals, values,
+    enums, playback, signals, values,
     world::{self, WorldRef},
 };
 use mlua::{Function, Lua, MultiValue, Value};
@@ -197,7 +197,41 @@ fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option
     Ok(Some(Value::Function(library.get(name)?)))
 }
 
+const LAYERED_MODE: &str = "LoadCharacterLayeredClothing";
+
+fn layered_mode(ctx: &WorldRef, id: &str) -> mlua::Result<i32> {
+    let Some(raw) = world::stored_property(ctx, id, LAYERED_MODE) else { return Ok(0) };
+    let item = &raw["$enum"];
+    if item.get("type").is_some_and(|kind| kind != LAYERED_MODE) {
+        return Err(mlua::Error::runtime("Expected LoadCharacterLayeredClothing"));
+    }
+    let value = item["value"].as_i64().or_else(|| raw.as_i64());
+    let name = item["name"].as_str().or_else(|| raw.as_str());
+    enums::catalog_iter(LAYERED_MODE)
+        .and_then(|mut modes| modes.find(|&(key, n)| {
+            value.map_or(name == Some(key), |v| v == i64::from(n))
+        }))
+        .map(|(_, n)| n)
+        .ok_or_else(|| mlua::Error::runtime("Invalid layered clothing mode"))
+}
+
 pub(super) fn install(ctx: &WorldRef) {
+    world::register_method(ctx, "StarterPlayer", "GetLoadCharacterLayeredClothing", |lua, ctx, id, _| {
+        let mode = enums::enum_item_by_value(lua, LAYERED_MODE, layered_mode(ctx, id)?)?
+            .ok_or_else(|| mlua::Error::runtime("Invalid layered clothing mode"))?;
+        Ok(MultiValue::from_vec(vec![Value::UserData(mode)]))
+    });
+    world::register_method(ctx, "StarterPlayer", "SetLoadCharacterLayeredClothing", |lua, ctx, id, args| {
+        let mode = enums::cast_enum_arg(lua, LAYERED_MODE, args.front(), 1)?;
+        if layered_mode(ctx, id)? != mode {
+            let name = enums::catalog_name(LAYERED_MODE, i64::from(mode))
+                .ok_or_else(|| mlua::Error::runtime("Invalid layered clothing mode"))?;
+            let encoded = serde_json::json!({"$enum":{"type":LAYERED_MODE,"name":name,"value":mode}});
+            world::set_engine_property(ctx, id, LAYERED_MODE, encoded, None)?;
+            world::emit_property_changed_direct(lua, ctx, id, LAYERED_MODE)?;
+        }
+        Ok(MultiValue::new())
+    });
     world::register_method(
         ctx,
         "MakeupDescription",

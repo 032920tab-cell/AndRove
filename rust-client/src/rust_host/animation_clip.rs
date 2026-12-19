@@ -17,6 +17,11 @@ pub(super) struct Clip {
     /// (about 50 KB as JSON), so a VM keeps one copy (`shared_rig_data`).
     rig_data: Option<Rc<[Json]>>,
     keyframes: Vec<KeyframeMeta>,
+    // Sparse timelines skip pose-only frames during marker replay.
+    event_indices: Option<Box<[u32]>>,
+    // Playback samples only the last key at a time. Keep displaced keys from
+    // distinct frames for preview reconstruction, sorted by channel and frame.
+    preview_keys: Box<[(u32, Key)]>,
     /// The keyframe times, shared by the narrow key columns.
     times: Rc<[f64]>,
     /// The pose channels: as columns while the clip is in use, else packed
@@ -54,8 +59,16 @@ pub(super) struct KeyframeMeta {
     empty_markers: bool,
 }
 impl KeyframeMeta {
-    fn new(frame: &serde_json::Map<String, Json>, time: f64, names: &mut HashMap<String, Rc<str>>) -> Self {
-        let mut meta = Self { time, name: None, rest: None, numbers: None, empty_numbers: false, empty_markers: false };
+    pub fn emits_event(&self) -> bool {
+        self.name.as_deref().is_some_and(|name| name != "Keyframe") || !self.markers().is_empty()
+    }
+    fn new(
+        frame: &serde_json::Map<String, Json>,
+        time: f64,
+        names: &mut HashMap<String, Rc<str>>,
+        numbers: Option<Rc<[u32]>>,
+    ) -> Self {
+        let mut meta = Self { time, name: None, rest: None, numbers, empty_numbers: false, empty_markers: false };
         let mut rest = serde_json::Map::new();
         for (key, value) in frame {
             match (key.as_str(), value) {
@@ -63,6 +76,7 @@ impl KeyframeMeta {
                 ("name", Json::String(name)) => {
                     meta.name = Some(names.entry(name.clone()).or_insert_with(|| name.as_str().into()).clone())
                 }
+                ("number_poses", _) if meta.numbers.is_some() => {}
                 ("number_poses", Json::Array(rows)) if rows.is_empty() => meta.empty_numbers = true,
                 ("markers", Json::Array(rows)) if rows.is_empty() => meta.empty_markers = true,
                 _ => {
@@ -80,24 +94,46 @@ impl KeyframeMeta {
     pub fn markers(&self) -> &[Json] {
         self.field("markers").and_then(Json::as_array).map_or(&[], Vec::as_slice)
     }
+    /// Compilation already checked paths, values, easing and weights. Duplicate
+    /// keys at the same time force raw storage, so only raw rows can contain
+    /// the same channel twice within one frame.
+    pub fn preview_number_count(&self) -> mlua::Result<usize> {
+        if let Some(channels) = &self.numbers {
+            return Ok(channels.len());
+        }
+        let Some(rows) = self.field("number_poses") else { return Ok(0) };
+        let rows = rows.as_array().ok_or_else(|| err("invalid animation number_poses"))?;
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            if !seen.insert(&row["path"]) {
+                return Err(err("unsupported or duplicate number pose path"));
+            }
+        }
+        Ok(rows.len())
+    }
+    /// The tree builder advances one node per step. Decode just its current row.
+    pub fn number_row(&self, numbers: &[NumberChannel], row: usize) -> Option<Json> {
+        let Some(channels) = &self.numbers else {
+            return self.field("number_poses")?.as_array()?.get(row).cloned();
+        };
+        let channel = numbers.get(*channels.get(row)? as usize)?;
+        let key = channel.key_at(self.time)?;
+        let mut out = serde_json::Map::new();
+        out.insert("path".into(), Json::Array(channel.path.iter()
+            .map(|name| Json::String(name.to_string())).collect()));
+        out.insert("value".into(), Json::from(key.value));
+        out.insert("weight".into(), Json::from(key.weight));
+        out.insert("easing_style".into(), Json::from(key.style));
+        out.insert("easing_direction".into(), Json::from(key.direction));
+        Some(Json::Object(out))
+    }
     /// The keyframe as its clip JSON had it, without `poses`.
+    #[cfg(test)]
     fn json(&self, numbers: &[NumberChannel]) -> Json {
         let mut out = self.rest.as_deref().cloned().unwrap_or_default();
         if let Some(channels) = &self.numbers {
-            let rows = channels
-                .iter()
-                .filter_map(|&index| {
-                    let channel = numbers.get(index as usize)?;
-                    let key = channel.key_at(self.time)?;
-                    let mut row = serde_json::Map::new();
-                    row.insert("path".into(), Json::Array(channel.path.iter()
-                        .map(|name| Json::String(name.to_string())).collect()));
-                    row.insert("value".into(), Json::from(key.value));
-                    row.insert("weight".into(), Json::from(key.weight));
-                    row.insert("easing_style".into(), Json::from(key.style));
-                    row.insert("easing_direction".into(), Json::from(key.direction));
-                    Some(Json::Object(row))
-                })
+            let rows = (0..channels.len())
+                .filter_map(|row| self.number_row(numbers, row))
                 .collect();
             out.insert("number_poses".into(), Json::Array(rows));
         }
@@ -379,11 +415,15 @@ pub(super) struct NumberChannel {
     // A channel's property name is shared with the mix and ownership
     // tables on every frame, even when the control value is constant.
     pub path: Box<[Rc<str>]>,
+    pub binds_face_float: bool,
     keys: NumberKeys,
 }
 impl NumberChannel {
     fn new(path: Vec<String>, keys: NumberKeys) -> Self {
-        Self { path: path.into_iter().map(Rc::from).collect(), keys }
+        // Keep unknown channels editable, but never use their names as
+        // arbitrary instance properties. Cold clips use this constructor too.
+        let binds_face_float = path.last().is_some_and(|key| crate::rust_host::world::face_channel(key));
+        Self { path: path.into_iter().map(Rc::from).collect(), binds_face_float, keys }
     }
 }
 struct NumberKey {
@@ -394,11 +434,10 @@ struct NumberKey {
     style: i32,
     direction: i32,
 }
-/// A number channel's keys by column (12 to 21 bytes a key instead of 40),
-/// with times from the clip's keyframes as for pose keys.
+/// Facial channels share the timeline and store constant columns once.
 struct NumberKeys {
     times: Rc<[f64]>,
-    frames: Box<[u32]>,
+    frames: Frames,
     values: Box<[f64]>,
     /// `None`: every weight is 1.
     weights: Option<Box<[f64]>>,
@@ -409,33 +448,44 @@ impl NumberKeys {
     /// Keys whose time is their keyframe's and whose easing is a Pose enum
     /// value (`compile` makes no others).
     fn pack(keys: &[NumberKey], times: &Rc<[f64]>) -> Self {
-        let easing: Vec<u8> = keys
-            .iter()
-            .map(|key| {
-                debug_assert_eq!(times[key.frame as usize].to_bits(), key.time.to_bits());
-                debug_assert!((0..16).contains(&key.style) && (0..16).contains(&key.direction));
-                key.style as u8 | (key.direction as u8) << 4
-            })
-            .collect();
+        // Check for a constant before allocating, then fill the final slice directly.
+        fn pack_column<T: Copy, B: PartialEq>(
+            keys: &[NumberKey],
+            read: impl Fn(&NumberKey) -> T,
+            bits: impl Fn(T) -> B,
+            default: Option<B>,
+        ) -> Option<Box<[T]>> {
+            let first = read(keys.first()?);
+            let initial = bits(first);
+            if keys[1..].iter().any(|k| bits(read(k)) != initial) {
+                Some(keys.iter().map(read).collect())
+            } else if default.as_ref() == Some(&initial) {
+                None
+            } else {
+                Some(Box::new([first]))
+            }
+        }
+        let easing = |key: &NumberKey| {
+            debug_assert_eq!(times[key.frame as usize].to_bits(), key.time.to_bits());
+            debug_assert!((0..16).contains(&key.style) && (0..16).contains(&key.direction));
+            key.style as u8 | (key.direction as u8) << 4
+        };
         Self {
             times: times.clone(),
-            frames: keys.iter().map(|k| k.frame).collect(),
-            values: keys.iter().map(|k| k.value).collect(),
-            weights: keys
-                .iter()
-                .any(|k| k.weight.to_bits() != 1f64.to_bits())
-                .then(|| keys.iter().map(|k| k.weight).collect()),
-            easing: easing.iter().any(|e| *e != 0).then(|| easing.into()),
+            frames: Frames::new(&keys.iter().map(|k| k.frame).collect::<Vec<_>>()),
+            values: pack_column(keys, |k| k.value, f64::to_bits, None).unwrap_or_default(),
+            weights: pack_column(keys, |k| k.weight, f64::to_bits, Some(1f64.to_bits())),
+            easing: pack_column(keys, easing, |e| e, Some(0)),
         }
     }
     fn get(&self, index: usize) -> Option<NumberKey> {
-        let frame = *self.frames.get(index)?;
-        let easing = self.easing.as_ref().map_or(0, |e| e[index]);
+        let frame = self.frames.get(index)?;
+        let easing = self.easing.as_ref().map_or(0, |e| at(e, index));
         Some(NumberKey {
             time: self.times[frame as usize],
             frame,
-            value: self.values[index],
-            weight: self.weights.as_ref().map_or(1., |w| w[index]),
+            value: at(&self.values, index),
+            weight: self.weights.as_ref().map_or(1., |w| at(w, index)),
             style: i32::from(easing & 15),
             direction: i32::from(easing >> 4),
         })
@@ -543,10 +593,16 @@ impl Clip {
             Some(Json::Array(paths)) => Some(paths),
             Some(_) => return Err(err("invalid animation pose paths")),
         };
-        let mut channels: BTreeMap<Vec<String>, Vec<(Key, [f64; 9])>> = BTreeMap::new();
-        let mut numbers: BTreeMap<Vec<String>, Vec<NumberKey>> = BTreeMap::new();
-        let mut number_paths: Vec<Vec<Vec<String>>> = Vec::new();
-        let mut numbers_replaced = false;
+        #[derive(Default)]
+        struct BodyKeys {
+            samples: Vec<(Key, [f64; 9])>,
+            displaced: Vec<Key>,
+        }
+        let mut channels: BTreeMap<Vec<String>, BodyKeys> = BTreeMap::new();
+        // Store one path per channel, not one owned copy per facial sample.
+        let mut numbers: BTreeMap<Vec<String>, (usize, Vec<NumberKey>)> = BTreeMap::new();
+        let mut number_paths = Vec::new();
+        let mut replaced = Vec::new();
         let mut count = 0usize;
         let mut times = Vec::new();
         for (frame_index, frame) in input["keyframes"]
@@ -605,16 +661,23 @@ impl Clip {
                     style: enumeration(&pose["easing_style"], 0, 5)? as u8,
                     direction: enumeration(&pose["easing_direction"], 0, 2)? as u8,
                 };
-                let keys = channels.entry(path).or_default();
+                let body = channels.entry(path).or_default();
+                let keys = &mut body.samples;
                 // Roblox keeps the later of two keys at the same time and
                 // orders keyframes by time.
                 match keys.binary_search_by(|(k, _)| k.time.partial_cmp(&time).unwrap_or(std::cmp::Ordering::Less)) {
-                    Ok(index) => keys[index] = (key, authored),
+                    Ok(index) => {
+                        let (old, _) = std::mem::replace(&mut keys[index], (key, authored));
+                        if old.frame_index != frame_index as u32 {
+                            body.displaced.push(old);
+                        }
+                    }
                     Err(index) => keys.insert(index, (key, authored)),
                 }
                 Ok(())
             })?;
             let mut frame_numbers = Vec::new();
+            replaced.push(false);
             each_row(frame, "number_poses", table, |number_pose| {
                 count += 1;
                 if count > 65_536 {
@@ -653,12 +716,14 @@ impl Clip {
                     style: enumeration(&number_pose["easing_style"], 0, 5)?,
                     direction: enumeration(&number_pose["easing_direction"], 0, 2)?,
                 };
-                frame_numbers.push(path.clone());
-                let keys = numbers.entry(path).or_default();
+                let next = numbers.len();
+                let (id, keys) = numbers.entry(path).or_insert_with(|| (next, Vec::new()));
+                frame_numbers.push(*id as u32);
                 match keys.binary_search_by(|k| k.time.partial_cmp(&time).unwrap_or(std::cmp::Ordering::Less)) {
                     Ok(index) => {
+                        replaced[keys[index].frame as usize] = true;
+                        replaced[frame_index] = true;
                         keys[index] = key;
-                        numbers_replaced = true;
                     }
                     Err(index) => keys.insert(index, key),
                 }
@@ -685,50 +750,30 @@ impl Clip {
             Some(Json::Array(rigs)) => Some(shared_rig_data(rigs)),
             _ => None,
         };
+        // Remap first-seen IDs to the sorted channel order used by PoseData.
+        let mut sorted = vec![0u32; numbers.len()];
+        for (index, (id, _)) in numbers.values().enumerate() {
+            sorted[*id] = index as u32;
+        }
         let mut names = HashMap::new();
-        let mut keyframes = input["keyframes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|frame| {
-                let fields = frame.as_object().ok_or_else(|| err("invalid animation keyframe"))?;
-                let time = frame["time"].as_f64().ok_or_else(|| err("invalid animation time"))?;
-                Ok(KeyframeMeta::new(fields, time, &mut names))
-            })
-            .collect::<mlua::Result<Vec<_>>>()?;
-        // Facial animation repeats ~50 number poses in every keyframe; as JSON they
-        // were most of a dense clip's memory. The number channels already hold each
-        // value, so a keyframe keeps only which channels it had, in order, unless a
-        // key was replaced (two at one time): then the channels no longer say what
-        // each keyframe held and the JSON stays.
-        if !numbers_replaced {
-            let index: HashMap<&Vec<String>, u32> =
-                numbers.keys().enumerate().map(|(i, path)| (path, i as u32)).collect();
-            let mut lists: HashMap<Vec<u32>, Rc<[u32]>> = HashMap::new();
-            for (meta, paths) in keyframes.iter_mut().zip(&number_paths) {
-                if paths.is_empty() {
-                    continue;
+        let mut lists: HashMap<Vec<u32>, Rc<[u32]>> = HashMap::new();
+        let mut keyframes = Vec::with_capacity(times.len());
+        for (i, mut ids) in number_paths.into_iter().enumerate() {
+            let fields = input["keyframes"][i].as_object().ok_or_else(|| err("invalid animation keyframe"))?;
+            // Only frames sharing a replaced key need the original rows.
+            let channels = if replaced[i] || ids.is_empty() {
+                None
+            } else {
+                for id in &mut ids {
+                    *id = sorted[*id as usize];
                 }
-                let Some(rest) = meta.rest.as_mut() else { continue };
-                if !matches!(rest.get("number_poses"), Some(Json::Array(_)))
-                    && !(table.is_some() && matches!(rest.get("number_poses"), Some(Json::String(_))))
-                {
-                    continue;
-                }
-                rest.remove("number_poses");
-                let list: Vec<u32> = paths.iter().map(|path| index[path]).collect();
-                meta.numbers = Some(match lists.get(&list) {
+                Some(match lists.get(&ids) {
                     Some(shared) => shared.clone(),
-                    None => lists.entry(list.clone()).or_insert_with(|| list.into()).clone(),
-                });
-                if rest.is_empty() {
-                    meta.rest = None;
-                }
-            }
-        } else if let Some(table) = table {
-            // The JSON stays: as the rows it was, not packed text.
-            for meta in &mut keyframes {
-                let Some(rest) = meta.rest.as_mut() else { continue };
+                    None => lists.entry(ids.clone()).or_insert_with(|| ids.into()).clone(),
+                })
+            };
+            let mut meta = KeyframeMeta::new(fields, times[i], &mut names, channels);
+            if let (Some(table), Some(rest)) = (table, meta.rest.as_mut()) {
                 if let Some(Json::String(text)) = rest.get("number_poses") {
                     let rows = animation_codec::packed::expand_numbers(text, table)
                         .and_then(|rows| rows.collect::<Option<Vec<_>>>())
@@ -736,22 +781,39 @@ impl Clip {
                     rest.insert("number_poses".into(), Json::Array(rows));
                 }
             }
+            keyframes.push(meta);
         }
+        let emits = KeyframeMeta::emits_event;
+        let events = keyframes.iter().filter(|f| emits(f)).count();
+        let event_indices = (events <= keyframes.len() / 2).then(|| {
+            let mut indices = Vec::with_capacity(events);
+            for (i, f) in keyframes.iter().enumerate() {
+                if emits(f) { indices.push(i as u32); }
+            }
+            indices.into_boxed_slice()
+        });
         let times: Rc<[f64]> = times.into();
+        let mut preview_keys = Vec::new();
         let poses = PoseData {
             channels: channels
                 .into_iter()
-                .map(|(path, keys)| Channel { path, keys: Keys::pack(keys, &times) })
+                .enumerate()
+                .map(|(index, (path, body))| {
+                    preview_keys.extend(body.displaced.into_iter().map(|key| (index as u32, key)));
+                    Channel { path, keys: Keys::pack(body.samples, &times) }
+                })
                 .collect(),
             numbers: numbers
                 .into_iter()
-                .map(|(path, keys)| NumberChannel::new(path, NumberKeys::pack(&keys, &times)))
+                .map(|(path, (_, keys))| NumberChannel::new(path, NumberKeys::pack(&keys, &times)))
                 .collect(),
         };
         Ok(Self {
             timeline,
             rig_data,
             keyframes,
+            event_indices,
+            preview_keys: preview_keys.into_boxed_slice(),
             times,
             poses: RefCell::new(Poses::Hot(poses)),
             last_used: Cell::new(f64::NEG_INFINITY),
@@ -764,7 +826,18 @@ impl Clip {
     pub fn keyframes(&self) -> &[KeyframeMeta] {
         &self.keyframes
     }
+    pub fn event_indices(&self) -> Option<&[u32]> {
+        self.event_indices.as_deref()
+    }
+    pub fn displaced_key(&self, channel: usize, frame: usize) -> Option<Key> {
+        let index = self.preview_keys.binary_search_by_key(
+            &(channel, frame),
+            |(id, key)| (*id as usize, key.frame_index as usize),
+        ).ok()?;
+        Some(self.preview_keys[index].1.clone())
+    }
     /// Keyframe `index` as the clip JSON had it, without `poses`.
+    #[cfg(test)]
     pub fn keyframe_json(&self, index: usize) -> Option<Json> {
         let frame = self.keyframes.get(index)?;
         Some(match frame.numbers {
@@ -865,10 +938,8 @@ impl Clip {
 impl NumberChannel {
     fn key_at(&self, time: f64) -> Option<NumberKey> {
         let keys = &self.keys;
-        keys.frames
-            .binary_search_by(|f| keys.times[*f as usize].partial_cmp(&time).unwrap_or(std::cmp::Ordering::Less))
-            .ok()
-            .and_then(|index| keys.get(index))
+        let index = keys.frames.partition_point(|f| keys.times[f as usize] < time);
+        keys.get(index).filter(|key| key.time == time)
     }
 }
 
@@ -906,7 +977,7 @@ impl Channel {
 impl NumberChannel {
     pub fn sample(&self, time: f64) -> mlua::Result<(f64, f64)> {
         let keys = &self.keys;
-        let end = keys.frames.partition_point(|f| keys.times[*f as usize] <= time);
+        let end = keys.frames.partition_point(|f| keys.times[f as usize] <= time);
         let a = keys.get(end.saturating_sub(1)).ok_or_else(|| err("animation channel has no keys"))?;
         let Some(b) = keys.get(end).filter(|_| end > 0) else {
             return Ok((a.value.clamp(0., 1.), a.weight));

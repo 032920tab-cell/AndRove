@@ -76,7 +76,7 @@ TAG_FLAGS = {"NotScriptable": "n", "Hidden": "h", "ReadOnly": "r", "Deprecated":
 CATEGORY = {"Primitive": "P", "DataType": "D", "Enum": "E", "Class": "C", "Group": "D"}
 REFLECTION = OUT.with_name("reflection.tsv")
 # Types whose default the dump prints in a form reflection.rs reads back.
-DEFAULT_TYPES = {"bool", "int", "int64", "float", "double", "string", "Vector3"}
+DEFAULT_TYPES = {"bool", "int", "int64", "float", "double", "string", "Vector3", "NumberSequence"}
 
 def plain(text):
     return not any(c in text for c in "\t\n|")
@@ -140,7 +140,7 @@ for cls in sorted(dump["Classes"], key=lambda c: c["Name"]):
             default = member.get("Default")
             if ("l" in flags and "s" in flags and isinstance(default, str) and plain(default)
                     and not default.startswith("__api_dump") and (vt["Category"] == "Enum" or vt["Name"] in DEFAULT_TYPES)):
-                field += "|" + default
+                field += "|" + (default.strip() if vt["Name"] == "NumberSequence" else default)
                 defaults += 1
             fields.append(field)
             properties += 1

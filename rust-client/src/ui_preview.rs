@@ -44,6 +44,7 @@ struct Request {
 
 #[derive(Default)]
 struct Images {
+    generation: u64,
     /// Image ids referenced by the most recently rendered frame.
     allowed: HashSet<u64>,
     cache: VecDeque<(u64, Arc<Value>, usize)>,
@@ -86,7 +87,11 @@ impl UiPreview {
     }
 
     /// Accept one request line (any thread). Every request gets exactly one reply.
-    pub fn submit(self: &Arc<Self>, op: &str, mut request: Value, ready: bool) {
+    pub fn submit(self: &Arc<Self>, op: &str, request: Value, ready: bool) {
+        self.submit_checked(op, request, || ready);
+    }
+
+    pub(crate) fn submit_checked(self: &Arc<Self>, op: &str, mut request: Value, ready: impl Fn() -> bool) {
         let id = match request.get_mut("id").map(Value::take) {
             Some(id) if id.is_u64() || id.as_str().is_some_and(|s| s.len() <= 64) => id,
             _ => return self.reply(Value::Null, Err("UI request needs an id".into())),
@@ -121,6 +126,8 @@ impl UiPreview {
                 };
                 if preview {
                     validate_request("/api/runtime/render-asset", body)
+                } else if !ready() {
+                    return self.reply(id, Err(WAITING.into()));
                 } else {
                     return self.asset(id, body);
                 }
@@ -131,12 +138,15 @@ impl UiPreview {
             Ok(checked) => checked,
             Err(error) => return self.reply(id, Err(error)),
         };
-        if !ready {
-            return self.reply(id, Err(WAITING.into()));
-        }
         let Ok(mut queue) = self.queue.lock() else {
             return self.reply(id, Err("UI preview queue unavailable".into()));
         };
+        // Check under the same lock used by end_session so validation cannot
+        // race a teleport and enqueue input for the next VM.
+        if !ready() {
+            drop(queue);
+            return self.reply(id, Err(WAITING.into()));
+        }
         if queue.len() >= MAX_QUEUED {
             drop(queue);
             return self.reply(
@@ -151,6 +161,24 @@ impl UiPreview {
             parts,
         });
         self.queued.store(queue.len(), Ordering::Release);
+    }
+
+    pub(crate) fn end_session(&self) {
+        let pending = {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            self.queued.store(0, Ordering::Release);
+            std::mem::take(&mut *queue)
+        };
+        self.observed_sample.store(0, Ordering::Release);
+        if let Ok(mut images) = self.images.lock() {
+            *images = Images { generation: images.generation.wrapping_add(1), ..Images::default() };
+        }
+        if let Some(assets) = &self.assets {
+            assets.end_session();
+        }
+        for request in pending {
+            self.reply(request.id, Err("Session ended before the preview request ran".into()));
+        }
     }
 
     /// Answer queued render / GUI / display requests. VM owner thread only.
@@ -261,12 +289,12 @@ impl UiPreview {
                 Ok(image) => image,
                 Err(error) => return self.reply(id, Err(error)),
             };
-            match self.cached_image(image) {
-                Ok(Some(value)) => return self.reply_shared(id, &value),
-                Ok(None) => {}
+            let generation = match self.cached_image(image) {
+                Ok((_, Some(value))) => return self.reply_shared(id, &value),
+                Ok((generation, None)) => generation,
                 Err(error) => return self.reply(id, Err(error)),
-            }
-            return self.spawn_fetch(id, move |this| this.fetch_image(image));
+            };
+            return self.spawn_fetch(id, move |this| this.fetch_image(image, generation));
         }
         let (_, body) = match validate_request("/api/runtime/render-asset", body) {
             Ok(checked) => checked,
@@ -319,7 +347,7 @@ impl UiPreview {
         }
     }
 
-    fn cached_image(&self, image: u64) -> Result<Option<Arc<Value>>, String> {
+    fn cached_image(&self, image: u64) -> Result<(u64, Option<Arc<Value>>), String> {
         let mut images = self.images.lock().map_err(|_| "Image cache unavailable")?;
         if !images.allowed.contains(&image) {
             return Err("asset is not referenced by the displayed frame".into());
@@ -331,15 +359,15 @@ impl UiPreview {
             images.failures.remove(&image);
         }
         let Some(index) = images.cache.iter().position(|(id, _, _)| *id == image) else {
-            return Ok(None);
+            return Ok((images.generation, None));
         };
         let entry = images.cache.remove(index).unwrap();
         let value = Arc::clone(&entry.1);
         images.cache.push_back(entry);
-        Ok(Some(value))
+        Ok((images.generation, Some(value)))
     }
 
-    fn fetch_image(&self, image: u64) -> Result<Arc<Value>, String> {
+    fn fetch_image(&self, image: u64, generation: u64) -> Result<Arc<Value>, String> {
         let backend = self
             .image_backend
             .get()
@@ -356,7 +384,14 @@ impl UiPreview {
                 let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 Ok(json!({"ok":true,"mime":mime,"data":data,"width":width,"height":height}))
             });
+        self.finish_image(image, generation, result)
+    }
+
+    fn finish_image(&self, image: u64, generation: u64, result: Result<Value, String>) -> Result<Arc<Value>, String> {
         let mut images = self.images.lock().map_err(|_| "Image cache unavailable")?;
+        if generation != images.generation {
+            return Err("Session ended during the image request".into());
+        }
         match result {
             Ok(value) => {
                 let size = value["data"].as_str().map_or(0, str::len);
@@ -484,6 +519,25 @@ mod tests {
                 .push(serde_json::from_slice(bytes).unwrap());
         });
         (UiPreview::new(sink, None), lines)
+    }
+
+    #[test]
+    fn stale_fetch_cannot_repopulate_image_cache_after_teleport() {
+        let (ui, _) = preview();
+        let frame = json!({"gui":[{"image":"rbxassetid://7"}]});
+        ui.allow_images(&frame);
+        let (old, _) = ui.cached_image(7).unwrap();
+        ui.observed_sample.store(1, Ordering::Release);
+        ui.end_session();
+        assert!(ui.cached_image(7).is_err());
+        assert_eq!(ui.observed_sample.load(Ordering::Acquire), 0);
+        ui.allow_images(&frame);
+        assert!(ui.finish_image(7, old, Ok(json!({"data":"old"}))).is_err());
+        assert!(ui.finish_image(7, old, Err("old failure".into())).is_err());
+        let (new, cached) = ui.cached_image(7).unwrap();
+        assert!(cached.is_none());
+        ui.finish_image(7, new, Ok(json!({"data":"new"}))).unwrap();
+        assert_eq!(ui.cached_image(7).unwrap().1.unwrap()["data"], "new");
     }
 
     #[test]
@@ -632,14 +686,14 @@ mod tests {
         }
         let events = vm.events(before);
         assert!(events.to_string().contains("preview clicked"), "{events}");
-        ui.submit("ui_render", json!({"id":4,"parts":false,"metrics":{"backend":"webgl","cpuFrameMs":4.5,"gpuFrameMs":2.25,"drawCalls":19,"triangles":345}}), true);
+        ui.submit("ui_render", json!({"id":4,"parts":false,"metrics":{"backend":"webgl","cpuFrameMs":4.5,"gpuFrameMs":2.25,"drawCalls":19,"triangles":345,"shadowDrawCalls":7,"shadowTriangles":128}}), true);
         ui.poll(&mut vm, true);
         let stats = vm.execute_control("local s=game:GetService('Stats'); return s.RenderCPUFrameTime,s.RenderGPUFrameTime,s.SceneDrawcallCount,s.SceneTriangleCount".into(), 100).unwrap();
         assert_eq!(stats["values"], json!([4.5,2.25,19.0,345.0]));
         let sequence = vm.with_host_world(|_, world| Ok(world.borrow().sequence)).unwrap().unwrap();
         successful(&vm.call(json!({"op":"update","timeout_ms":100,"delta":{"version":1,"delta":true,"sequence":sequence,"actions":[],"session_stats":{"network_rtt_ms":27.5}}})).unwrap()).unwrap();
-        let merged = vm.execute_control("local s=game:GetService('Stats'); return s.RenderCPUFrameTime,s.SceneDrawcallCount,s.Network.ServerStatsItem['Data Ping']:GetValue()".into(), 100).unwrap();
-        assert_eq!(merged["values"], json!([4.5,19.0,27.5]));
+        let merged = vm.execute_control("local s=game:GetService('Stats'); return s.RenderCPUFrameTime,s.SceneDrawcallCount,s.Network.ServerStatsItem['Data Ping']:GetValue(),s.ShadowsDrawcallCount,s.ShadowsTriangleCount".into(), 100).unwrap();
+        assert_eq!(merged["values"], json!([4.5,19.0,27.5,7.0,128.0]));
 
         let capture_id = vm.with_host_world(|lua, world| {
             use crate::rust_host::lua_api::{MultiValue, Value};
@@ -657,6 +711,7 @@ mod tests {
         ui.submit("ui_render", json!({"id":5,"parts":false}), true);
         ui.poll(&mut vm, true);
         assert!(lines.lock().unwrap()[0]["data"].get("screenshotRequests").is_none());
+        assert_eq!(lines.lock().unwrap()[0]["data"]["shadowMetrics"], true);
         ui.submit("ui_render", json!({"id":6,"parts":true}), true);
         ui.poll(&mut vm, true);
         assert_eq!(lines.lock().unwrap()[1]["data"]["screenshotRequests"], json!([{"id":capture_id}]));

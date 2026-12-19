@@ -524,13 +524,14 @@ fn route(
             let valid_metrics = data.get("metrics").is_none_or(|value| {
                 value.as_object().is_some_and(|metrics| {
                     metrics.keys().all(|key| {
-                        matches!(key.as_str(), "backend" | "cpuFrameMs" | "gpuFrameMs" | "drawCalls" | "triangles")
+                        matches!(key.as_str(), "backend" | "cpuFrameMs" | "gpuFrameMs" | "drawCalls" | "triangles"
+                            | "shadowDrawCalls" | "shadowTriangles")
                     })
                         && metrics.get("backend").is_none_or(|value| matches!(value.as_str(), Some("webgl" | "software")))
                         && ["cpuFrameMs", "gpuFrameMs"].into_iter().all(|key| {
                             metrics.get(key).is_none_or(|value| value.as_f64().is_some_and(|value| value.is_finite() && (0.0..=1000.0).contains(&value)))
                         })
-                        && ["drawCalls", "triangles"].into_iter().all(|key| {
+                        && ["drawCalls", "triangles", "shadowDrawCalls", "shadowTriangles"].into_iter().all(|key| {
                             metrics.get(key).is_none_or(|value| value.as_u64().is_some_and(|value| value <= 1_000_000_000))
                         })
                 })
@@ -1222,6 +1223,8 @@ mod tests {
             ("/api/runtime/render", json!({"after":true})),
             ("/api/runtime/render", json!({"metrics":{"cpuFrameMs":-1}})),
             ("/api/runtime/render", json!({"metrics":{"drawCalls":1.5}})),
+            ("/api/runtime/render", json!({"metrics":{"shadowDrawCalls":-1}})),
+            ("/api/runtime/render", json!({"metrics":{"shadowTriangles":1000000001}})),
             ("/api/runtime/render", json!({"metrics":{"backend":"custom"}})),
             ("/api/runtime/render", json!({"metrics":{"extra":1}})),
             (

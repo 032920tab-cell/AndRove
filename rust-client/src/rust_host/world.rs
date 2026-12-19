@@ -58,6 +58,7 @@ mod world_data;
 pub use world_data::NodeData;
 #[path = "world_globals.rs"]
 mod world_globals;
+pub(super) use world_globals::{preferred_game, SNAPSHOT_ROOT};
 
 pub type WorldRef = Rc<RefCell<World>>;
 type InstanceHandleWaiters = Rc<RefCell<InstanceHandleWaitState>>;
@@ -305,30 +306,233 @@ impl CatalogEntry {
     }
 }
 
+/// No observer can see intermediate writes before an instance exists.
+/// Keep one value per field, ordered by its most recent receipt for eviction.
+#[derive(Clone, Default)]
+struct PendingSets {
+    by_id: HashMap<Arc<str>, HashMap<Arc<str>, PendingValue>>,
+    order: std::collections::BTreeSet<(u64, Arc<str>, Arc<str>)>,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+struct PendingValue {
+    sequence: u64,
+    value: Arc<Json>,
+    cost: usize,
+}
+
+impl PendingSets {
+    const LIMIT: usize = 8 * 1024 * 1024;
+
+    fn remove(&mut self, id: &str) {
+        if let Some((id, fields)) = self.by_id.remove_entry(id) {
+            for (key, saved) in fields {
+                self.order.remove(&(saved.sequence, id.clone(), key));
+                self.bytes -= saved.cost;
+            }
+        }
+    }
+
+    fn replace_fields(&mut self, staged: HashMap<&str, HashMap<&str, (u64, &Json)>>) {
+        // Credit every replaced field before charging any new one. Otherwise
+        // hash iteration order could evict unrelated fields during a shrink.
+        for (&id, fields) in &staged {
+            let Some((owned, _)) = self.by_id.get_key_value(id) else { continue };
+            let owned = owned.clone();
+            let saved = self.by_id.get_mut(id).unwrap();
+            for &key in fields.keys() {
+                if let Some((key, old)) = saved.remove_entry(key) {
+                    self.order.remove(&(old.sequence, owned.clone(), key));
+                    self.bytes -= old.cost;
+                }
+            }
+            if saved.is_empty() {
+                self.by_id.remove(id);
+            }
+        }
+        for (id, fields) in staged {
+            for (key, (seq, value)) in fields {
+                self.insert_new(id, key, seq, value);
+            }
+        }
+    }
+
+    fn insert_new(&mut self, id: &str, key: &str, sequence: u64, value: &Json) {
+        // Estimate the retained tree, not its wire encoding: strings aren't
+        // escaped in memory, and each array element occupies a whole Value.
+        fn retained(value: &Json) -> usize {
+            std::mem::size_of::<Json>() + match value {
+                Json::String(s) => s.len(),
+                Json::Array(items) => items.iter().map(retained).sum(),
+                Json::Object(map) => map.iter().map(|(k, v)| k.len() + 64 + retained(v)).sum(),
+                _ => 0,
+            }
+        }
+        let cost = retained(value) + id.len() + key.len() + 192;
+        if cost > Self::LIMIT { return; }
+        let id = self.by_id.get_key_value(id).map(|(id, _)| id.clone()).unwrap_or_else(|| Arc::from(id));
+        let key = Arc::<str>::from(key);
+        self.order.insert((sequence, id.clone(), key.clone()));
+        self.by_id.entry(id).or_default().insert(key, PendingValue {
+            sequence, value: Arc::new(value.clone()), cost,
+        });
+        self.bytes += cost;
+        while self.order.len() > 20_000 || self.bytes > Self::LIMIT {
+            self.evict_oldest();
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let (_, id, key) = self.order.pop_first().unwrap();
+        let fields = self.by_id.get_mut(&id).unwrap();
+        self.bytes -= fields.remove(&key).unwrap().cost;
+        if fields.is_empty() {
+            self.by_id.remove(&id);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EarlyFields {
+    pub parents: HashMap<usize, String>,
+    pub players: HashMap<usize, JsonMap<String, Json>>,
+    pub humanoids: HashMap<usize, JsonMap<String, Json>>,
+}
+
+/// Only the latest write to each lifecycle field can affect creation events.
+/// Borrow the values until creation, including explicitly supplied nil.
+#[derive(Default)]
+pub(super) struct EarlyPlanner<'a> {
+    pending: HashMap<&'a str, [Option<&'a Json>; 13]>,
+    consumed: std::collections::HashSet<String>,
+}
+
+impl<'a> EarlyPlanner<'a> {
+    pub(super) fn observe(&mut self, world: &World, i: usize, row: &'a Json,
+        live: impl Fn(&str) -> bool, result: &mut EarlyFields) {
+        const FIELDS: [&str; 13] = ["Parent", "Character", "InternalCharacterAppearanceLoaded", "AppearanceDidLoad",
+            "Health", "Health_XML", "MaxHealth", "HumanoidStateType", "EvaluateStateMachine", "BreakJointsOnDeath",
+            "UsesAvatarCollider", "BodyPartsCollidableOnDeath", "RigType"];
+        let Self { pending, consumed } = self;
+        match row["kind"].as_str() {
+            Some("set" | "set_property") => {
+                let Some(id) = row["id"].as_str() else { return };
+                let fields = row["fields"].as_object().into_iter().flatten()
+                    .map(|(key, value)| (key.as_str(), value));
+                let single = row["property"].as_str().or_else(|| row["key"].as_str())
+                    .map(|key| (key, &row["value"]));
+                for (key, value) in fields.chain(single) {
+                    let Some(slot) = FIELDS.iter().position(|&name| name == key) else { continue };
+                    if live(id) { break; }
+                    pending.entry(id).or_default()[slot] = Some(value);
+                }
+            }
+            Some("remove" | "destroy") => {
+                for id in row["id"].as_str().into_iter()
+                    .chain(row["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+                {
+                    pending.remove(id);
+                    consumed.insert(id.to_owned());
+                }
+            }
+            Some("create") => {
+                let node = &row["node"];
+                let Some(id) = node["id"].as_str() else { return };
+                if live(id) { return; }
+                let current = pending.remove(id);
+                let prior = world.pending_sets.by_id.get(id).filter(|_| !consumed.contains(id));
+                if prior.is_some() { consumed.insert(id.to_owned()); }
+                if prior.is_none() && current.is_none() { return; }
+                let lookup = |slot: usize| {
+                    current.as_ref().and_then(|values| values[slot])
+                        .or_else(|| Some(prior?.get(FIELDS[slot])?.value.as_ref()))
+                };
+                if node.get("parent").is_none() {
+                    if let Some(parent) = lookup(0).and_then(ref_id) {
+                        result.parents.insert(i, parent);
+                    }
+                }
+                let (slots, output) = match node["class_name"].as_str() {
+                    Some("Player") => (1..4, &mut result.players),
+                    Some("Humanoid") => (4..FIELDS.len(), &mut result.humanoids),
+                    _ => return,
+                };
+                for slot in slots {
+                    let key = FIELDS[slot];
+                    if node["properties"].get(key).is_none() {
+                        if let Some(value) = lookup(slot) {
+                            output.entry(i).or_default().insert(key.into(), value.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+fn early_fields(ctx: &WorldRef, actions: &[Json], previous: u64) -> EarlyFields {
+    let mut result = EarlyFields::default();
+    let mut planner = EarlyPlanner::default();
+    let world = ctx.borrow();
+    let mut created = std::collections::HashSet::new();
+    for (i, row) in actions.iter().enumerate() {
+        if row["sequence"].as_u64().unwrap_or(0) <= previous { continue; }
+        planner.observe(&world, i, row, |id| created.contains(id) || world.nodes.is_live(id), &mut result);
+        if let Some(id) = row["node"]["id"].as_str() { created.insert(id); }
+    }
+    result
+}
+
+#[derive(Clone, Default)]
+pub(super) struct FrameClock {
+    pub number: std::cell::Cell<i64>,
+    pub seconds: std::cell::Cell<f64>,
+    pub startup_time: std::cell::Cell<f64>,
+}
+
 pub struct World {
     pub nodes: NodeMap,
     /// Live reception tolerates updates for nodes skipped on the wire.
     pub tolerate_unknown_sets: bool,
     /// Sets that arrived before their node; replayed once it exists.
-    pending_sets: Vec<Json>,
+    pending_sets: PendingSets,
+    // Tag lists replace one another as a unit, independently of property names.
+    pending_tags: PendingSets,
+    pending_attributes: PendingSets,
+    pending_attribute_maps: PendingSets,
     pub services: HashMap<String, String>,
     /// Snapshot metadata; large catalogs are shared with Actor forks.
     pub snapshot: SnapshotMeta,
+    pub(super) loading_screen: super::services::LoadingScreen,
+    pub(super) debris: super::services::Debris,
     pub(crate) camera_state: super::camera::CameraState,
     pub(crate) scale_state: super::movement::ScaleState,
     pub(crate) material_history: super::material_history::MaterialHistory,
     pub(crate) assembly_history: super::assembly_history::AssemblyHistory,
     pub(crate) curve_state: super::curves::CurveState,
     pub(super) assets: super::editable::Assets,
+    // Per-VM capture history owns the frames. Projection stores only weak
+    // registry keys and timestamps, never a second copy of the image.
+    pub(super) recorded_frames: HashMap<String, Vec<(f64, String)>>,
     pub(super) visuals: super::visual_effects::Preview,
     pub(super) scrolling: super::gui::momentum::State,
     pub(super) pointer: super::gui::interaction::Pointer,
     pub(super) fingers: super::playback::finger_controls::State,
+    pub(super) animated_frames: HashMap<String, String>,
+    pub(super) motion_actions: HashMap<String, i64>,
+    pub(super) rocket_arrivals: std::collections::HashSet<String>,
+    pub(super) pointer_impulses: HashMap<String, (i64,bool)>,
+    pub(super) pressed_triggers: std::collections::HashSet<String>,
     /// Per-world only. An Actor fork can have a different receipt order.
     pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
     /// StyleRule values, rule lists and the styles applied to GuiObjects.
     pub(crate) styling: super::styling::StyleStore,
     pub sequence: u64,
+    /// Root frame admission drives this clock, not receipt order or Actor slices.
+    pub(super) frame_clock: Rc<FrameClock>,
     /// Advances only when joint connectivity inputs change. Pose receipts can
     /// advance `sequence` many times without invalidating the rigid graph.
     pub(crate) joint_topology_revision: u64,
@@ -369,6 +573,7 @@ pub struct World {
     actor_root_joint_cursor: Option<(u64, u64)>,
     lightweight_assets: bool,
     pub effects: JsonMap<String, Json>,
+    pub(super) remote_bytes: super::remotes::QueueBytes,
     /// Present only for a root frame with no observer of its mutation reply.
     frame_poses: Option<world_frame_poses::Journal>,
     pub focused_textbox: Option<String>,
@@ -402,25 +607,22 @@ pub struct World {
 /// their own name, matching Instance:GetFullName().
 pub(super) fn instance_full_name(world: &World, instance_id: &str) -> mlua::Result<String> {
     let mut names: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(8);
-    let mut current: Option<std::borrow::Cow<'_, str>> = Some(std::borrow::Cow::Borrowed(instance_id));
-    let mut seen = 0usize;
-
-    while let Some(id) = current {
-        let Some(entry) = world.nodes.entry(id.as_ref()) else {
+    let mut path = ParentPath::new(world, instance_id);
+    while let Some(id) = path.current {
+        let Some(entry) = world.nodes.entry(id) else {
             break;
         };
         let class_name = entry.class_name();
         // game is the container, not part of a descendant's full name.
-        if class_name == "DataModel" && id.as_ref() != instance_id {
+        if class_name == "DataModel" && id != instance_id {
             break;
         }
         names.push(entry.header_name());
         if class_name == "DataModel" {
             break;
         }
-        current = entry.parent_str();
-        seen += 1;
-        if seen > 400_000 {
+        path.follow(entry.parent_ref());
+        if path.cycle {
             return Err(mlua::Error::RuntimeError(
                 "parent cycle detected".into(),
             ));
@@ -576,13 +778,32 @@ impl World {
     pub(crate) fn first_child_of_class(&self, parent: &str, class: &str) -> Option<String> {
         self.nodes.first_matching_child(parent, &self.node_order, |entry| entry.class_name() == class)
     }
+    pub(crate) fn has_live_children(&self, parent: &str) -> bool {
+        self.nodes.first_matching_child(parent, &self.node_order, |_| true).is_some()
+    }
+    pub(crate) fn has_part_descendant(&self, id: &str) -> bool {
+        self.first_descendant(id, world_nodes::DescendantQuery::IsA, "BasePart").is_some()
+    }
+
+    fn first_descendant(&self, root: &str, kind: world_nodes::DescendantQuery, query: &str) -> Option<String> {
+        self.nodes.cached_descendant(root, kind, query, (self.order_epoch, self.node_order.len()), || {
+            let matches = |entry: &world_nodes::NodeEntry| match kind {
+                world_nodes::DescendantQuery::Name => entry.name_matches(query),
+                world_nodes::DescendantQuery::IsA => class_is_a(entry.class_name(), query),
+            };
+            self.nodes.first_descendant(root, &self.node_order, &matches).unwrap_or_else(|| {
+                world_descendants(self, root).into_iter()
+                    .find(|id| self.nodes.entry(id).is_some_and(&matches))
+            })
+        })
+    }
     pub(crate) fn header_order_from(&self, start: usize) -> impl Iterator<Item = &str> {
         self.node_order[start.min(self.node_order.len())..].iter().map(AsRef::as_ref)
     }
     pub(crate) fn header_order_shared_from(&self, start: usize) -> impl Iterator<Item = &Arc<str>> {
         self.node_order[start.min(self.node_order.len())..].iter()
     }
-    pub(crate) fn header_order(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn header_order(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.node_order.iter().map(AsRef::as_ref)
     }
     /// Live children of `parent` in receipt order (`NodeMap::children` over
@@ -634,21 +855,33 @@ impl World {
             nodes: self.nodes.clone(),
             tolerate_unknown_sets: self.tolerate_unknown_sets,
             pending_sets: self.pending_sets.clone(),
+            pending_tags: self.pending_tags.clone(),
+            pending_attributes: self.pending_attributes.clone(),
+            pending_attribute_maps: self.pending_attribute_maps.clone(),
             services: self.services.clone(),
             snapshot: self.snapshot.clone(),
+            loading_screen: self.loading_screen.fork(),
+            debris: Default::default(),
             camera_state: self.camera_state.fork_for_vm(),
             scale_state: self.scale_state.clone(),
             material_history: self.material_history.clone(),
             assembly_history: self.assembly_history.clone(),
             curve_state: self.curve_state.clone(),
             assets: self.assets.clone(),
+            recorded_frames: Default::default(),
             visuals: self.visuals.clone(),
             scrolling: Default::default(),
             pointer: Default::default(),
             fingers: self.fingers.clone(),
+            animated_frames: self.animated_frames.clone(),
+            motion_actions: self.motion_actions.clone(),
+            rocket_arrivals: self.rocket_arrivals.clone(),
+            pointer_impulses: self.pointer_impulses.clone(),
+            pressed_triggers: self.pressed_triggers.clone(),
             preview_parts: Default::default(),
             styling: self.styling.clone(),
             sequence: self.sequence,
+            frame_clock: Rc::new((*self.frame_clock).clone()),
             joint_topology_revision: self.joint_topology_revision,
             joint_dirty: Default::default(),
             actor_runnable_revision: self.actor_runnable_revision,
@@ -666,6 +899,7 @@ impl World {
             actor_root_joint_cursor: None,
             lightweight_assets: self.lightweight_assets,
             effects: JsonMap::new(),
+            remote_bytes: Default::default(),
             frame_poses: None,
             focused_textbox: self.focused_textbox.clone(),
             focused_text: self.focused_text.clone(),
@@ -696,6 +930,8 @@ impl World {
 
     pub fn fork_for_actor(&self, actor_id: &str) -> World {
         let mut fork = self.fork_for_vm();
+        fork.frame_clock = self.frame_clock.clone();
+        fork.debris = self.debris.fork_for_actor();
         fork.actor_last_root_topology_revision = Some(self.joint_topology_revision);
         fork.actor_root_joint_cursor = Some(super::joint_graph::topology_cursor(self));
         let mut encoded = String::with_capacity(actor_id.len() * 2);
@@ -1116,22 +1352,34 @@ impl World {
         let mut world = World {
             nodes: NodeMap::with_capacity(node_count),
             tolerate_unknown_sets,
-            pending_sets: Vec::new(),
+            pending_sets: PendingSets::default(),
+            pending_tags: PendingSets::default(),
+            pending_attributes: PendingSets::default(),
+            pending_attribute_maps: PendingSets::default(),
             services: HashMap::new(),
             snapshot: SnapshotMeta::default(),
+            loading_screen: Default::default(),
+            debris: Default::default(),
             camera_state: super::camera::CameraState::default(),
             scale_state: super::movement::ScaleState::default(),
             material_history: super::material_history::MaterialHistory::default(),
             assembly_history: super::assembly_history::AssemblyHistory::default(),
             curve_state: super::curves::CurveState::default(),
             assets: Default::default(),
+            recorded_frames: Default::default(),
             visuals: Default::default(),
             scrolling: Default::default(),
             pointer: Default::default(),
             fingers: Default::default(),
+            animated_frames: Default::default(),
+            motion_actions: Default::default(),
+            rocket_arrivals: Default::default(),
+            pointer_impulses: Default::default(),
+            pressed_triggers: Default::default(),
             preview_parts: Default::default(),
             styling: Default::default(),
             sequence,
+            frame_clock: Rc::default(),
             joint_topology_revision: 0,
             joint_dirty: Default::default(),
             actor_runnable_revision: 0,
@@ -1152,6 +1400,7 @@ impl World {
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
             effects: JsonMap::new(),
+            remote_bytes: Default::default(),
             frame_poses: None,
             focused_textbox: None,
             focused_text: String::new(),
@@ -1209,15 +1458,11 @@ impl World {
                 .get("server_owned")
                 .and_then(Json::as_bool)
                 .unwrap_or(true);
-            let attributes_known = obj
-                .get("attributes_known")
-                .and_then(Json::as_bool)
+            let attributes_known = create_attributes_known(record, projected.as_ref())
                 .unwrap_or(obj.contains_key("attributes"));
-            let attributes = obj
-                .get("attributes")
-                .and_then(Json::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let attributes = create_attributes(record, projected.as_ref());
+            let cleared_attributes = clears_shared_attributes(record, projected.as_ref());
+            let cleared_tags = clears_shared_tags(record, projected.as_ref());
             let revisions = revisions_from_json(obj.get("property_revisions"));
             let mut properties = if projected.is_some() {
                 JsonMap::new()
@@ -1230,20 +1475,10 @@ impl World {
             if projected.is_none() {
                 received_complete_create_defaults(obj, &class_name, &mut properties);
             }
-            let collection_tags = obj
-                .get("collection_tags")
-                .and_then(Json::as_array)
-                .map(|v| {
-                    v.iter()
-                        .filter_map(Json::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let collection_tags_known = obj
-                .get("collection_tags_known")
-                .and_then(Json::as_bool)
-                .unwrap_or(obj.contains_key("collection_tags"));
+            let collection_tags = create_tags(record, projected.as_ref());
+            let collection_tags_known = obj.get("collection_tags_known").and_then(Json::as_bool)
+                .unwrap_or_else(|| obj.contains_key("collection_tags")
+                    || create_tags_known(record, projected.as_ref()));
             let node = Node {
                 id: id.clone(),
                 class_name: class_name.clone(),
@@ -1264,7 +1499,8 @@ impl World {
                     local_revision: 0,
                     collection_tags,
                 }
-                .pack(),
+                .pack()
+                .or_else(|| (cleared_attributes || cleared_tags).then(Box::default)),
             };
             if let Some(projected) = &node.projected {
                 for wire_key in ["Color3uint8", "CollisionGroupReplicate"] {
@@ -1444,7 +1680,7 @@ impl World {
             // projected view this root is the live client's `game`, which a
             // real client names "Ugc" (MacSploit captures, 5 and 9 Dec 2026).
             // Roblox servers and offline snapshots keep "Game".
-            let id = "__world_snapshot_datamodel__".to_owned();
+            let id = world_globals::SNAPSHOT_ROOT.to_owned();
             if world.nodes.contains_key(&id) {
                 return Err("reserved local DataModel identity is occupied".into());
             }
@@ -1475,11 +1711,7 @@ impl World {
                 },
             );
         }
-        let game_id = world
-            .nodes
-            .matching_class_ids(|class| class == "DataModel")
-            .next()
-            .map(str::to_owned)
+        let game_id = world_globals::preferred_game(&world)
             .ok_or("snapshot DataModel could not be initialized")?;
         for id in world.services.values() {
             if id == &game_id || !world.nodes.contains_key(id) {
@@ -1503,6 +1735,11 @@ impl World {
         if let Some(display) = display {
             world.snapshot["display"] = display;
         }
+        if let Some(run) = world.services.get("RunService") {
+            let initial = get_property_from_world(&world, run, "FrameNumber").ok()
+                .and_then(|v| v.as_i64()).unwrap_or(0);
+            world.frame_clock.number.set(initial);
+        }
         Ok(world)
     }
 
@@ -1510,6 +1747,15 @@ impl World {
         &mut self,
         delta: &Json,
         shared: Option<&SharedProjectedWorldView>,
+    ) -> Result<(), String> {
+        self.apply_delta_collecting_services(delta, shared, &mut Vec::new())
+    }
+
+    fn apply_delta_collecting_services(
+        &mut self,
+        delta: &Json,
+        shared: Option<&SharedProjectedWorldView>,
+        adopted: &mut Vec<String>,
     ) -> Result<(), String> {
         // Keep one before-image per modified node. Cloning the complete graph
         // for every receipt doubled its storage even for a one-property update.
@@ -1576,6 +1822,11 @@ impl World {
             }
         }
         let mut before_metadata = Vec::new();
+        let load_changed = ["initial_replication_complete", "replicated_first_complete"]
+            .iter()
+            .any(|&key| delta.get(key).is_some_and(|value| {
+                self.snapshot.get(key).is_none_or(|old| old != true && old != value)
+            }));
         let before_catalog = self.script_catalog.clone();
         if let Some(root) = delta.as_object() {
             for key in root.keys() {
@@ -1585,7 +1836,7 @@ impl World {
             }
         }
         if let Err(error) =
-            self.apply_delta_in_place(delta, shared, &mut before_nodes, &mut before_services)
+            self.apply_delta_in_place(delta, shared, &mut before_nodes, &mut before_services, adopted)
         {
             for (id, saved) in before_nodes {
                 self.nodes.restore_entry(&id, saved);
@@ -1665,8 +1916,7 @@ impl World {
             }
         }
         let runnable_changed = delta.get("script_sources").is_some()
-            || delta.get("initial_replication_complete").is_some()
-            || delta.get("replicated_first_complete").is_some()
+            || load_changed
             || delta["actions"].as_array().is_some_and(|actions| {
                 actions.iter().any(|action| {
                     action["sequence"].as_u64().unwrap_or(0) > before_sequence
@@ -1680,13 +1930,30 @@ impl World {
         if delta.get("script_sources").is_some() {
             self.script_catalog_generation = Arc::new(());
         }
-        for id in before_nodes.keys() {
-            if self.assets.active() {
-                super::editable::Assets::reconcile(self, id);
+        // Only release per-instance storage after the entire receipt
+        // commits. Before-images include children removed with a parent.
+        let removed = delta["actions"].as_array().is_some_and(|a| a.iter().any(removals));
+        let mut gone = std::collections::HashSet::new();
+        for id in before_nodes.into_keys() {
+            self.nodes.compact_destroyed(&id);
+            if removed && !self.nodes.is_live(&id) {
+                self.release_instance_storage(&id);
+                if !self.scale_state.is_empty() || self.curve_state.contains(&id) { gone.insert(id); }
+            } else if self.assets.active() {
+                super::editable::Assets::reconcile(self, &id);
             }
-            self.nodes.compact_destroyed(id);
         }
+        self.scale_state.remove_destroyed(&gone);
+        self.curve_state.remove_destroyed(&gone);
         Ok(())
+    }
+
+    fn release_instance_storage(&mut self, id: &str) {
+        self.assets.remove(id);
+        self.visuals.remove(id);
+        self.scrolling.remove(id);
+        self.styling.remove(id);
+        self.fingers.remove(id);
     }
 
     /// Whether this client simulates the part itself: part of its own
@@ -1731,37 +1998,18 @@ impl World {
         shared: Option<&SharedProjectedWorldView>,
         before_nodes: &mut HashMap<String, world_nodes::SavedEntry>,
         before_services: &mut Option<HashMap<String, String>>,
+        adopted: &mut Vec<String>,
     ) -> Result<(), String> {
         let root = delta.as_object().ok_or("world delta must be an object")?;
         let display = super::camera::display_update(root)?;
-        // Replay sets whose node has since arrived.
-        if self.tolerate_unknown_sets && !self.pending_sets.is_empty() {
-            let pending = std::mem::take(&mut self.pending_sets);
-            let mut still_missing = Vec::new();
-            for action in pending {
-                let Some(id) = action.get("id").and_then(Json::as_str) else { continue };
-                if self.nodes.contains_key(id) {
-                    let fields = action.get("fields").and_then(Json::as_object).cloned()
-                        .unwrap_or_default();
-                    if let Some(node) = self.nodes.get_mut(id) {
-                        for (key, value) in fields {
-                            if key == "Parent" {
-                                node.parent = ref_id(&value);
-                            } else if key == "Name" {
-                                if let Some(name) = value.as_str() {
-                                    node.name = name.to_owned();
-                                }
-                            } else {
-                                node.properties.insert(key, value);
-                            }
-                        }
-                    }
-                } else {
-                    still_missing.push(action);
-                }
-            }
-            self.pending_sets = still_missing;
-        }
+        // Stage changes until even the service references have been validated.
+        let mut staged = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
+        let mut rearm_rockets = Vec::new();
+        // None cancels a prior queued tag list without declaring an empty known list.
+        let mut staged_tags = HashMap::<&str, Option<(u64, &Json)>>::new();
+        let mut staged_attrs = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
+        let mut staged_maps = HashMap::<&str, (u64, &Json)>::new();
+        let mut consumed = std::collections::HashSet::<String>::new();
         if !super::session::json_fits(delta, 32 * 1024 * 1024) {
             return Err("world delta exceeds 8 MiB".into());
         }
@@ -1830,6 +2078,7 @@ impl World {
             }
         }
         let mut services_might_change = root.contains_key("services");
+        let mut received_game = false;
         let mut last_action_sequence = self.sequence;
         for action in actions {
             let a = action
@@ -1868,24 +2117,73 @@ impl World {
                         .get("class_name")
                         .and_then(Json::as_str)
                         .ok_or_else(|| "node class_name must be a string".to_owned())?;
+                    received_game |= class_str == "DataModel";
+                    let mut early = staged.remove(id_str).unwrap_or_default();
+                    let mut pending_attrs = staged_attrs.remove(id_str).unwrap_or_default();
+                    let fresh_map = staged_maps.remove(id_str).map(|(_, map)| map);
+                    let attr_map = fresh_map.or_else(|| {
+                        if consumed.contains(id_str) { return None; }
+                        Some(self.pending_attribute_maps.by_id.get(id_str)?.get("")?.value.as_ref())
+                    });
+                    if fresh_map.is_none() && !consumed.contains(id_str) {
+                        if let Some(saved) = self.pending_attributes.by_id.get(id_str) {
+                            for (key, update) in saved {
+                                pending_attrs.entry(key.as_ref())
+                                    .or_insert((update.sequence, update.value.as_ref()));
+                            }
+                        }
+                    }
+                    let saved_tags = self.queued_tags(id_str).filter(|_| !consumed.contains(id_str));
+                    let queued_tags = staged_tags.remove(id_str)
+                        .map(|update| update.map(|(_, v)| v)).unwrap_or(saved_tags);
+                    let inherit_tags = queued_tags.is_some() && !record.contains_key("collection_tags")
+                        && record.get("collection_tags_known").and_then(Json::as_bool) != Some(false);
+                    let prior = self.pending_sets.by_id.get(id_str)
+                        .filter(|_| !consumed.contains(id_str));
+                    if prior.is_some() || saved_tags.is_some() || !pending_attrs.is_empty() || attr_map.is_some() {
+                        consumed.insert(id_str.to_owned());
+                    }
+                    if let Some(fields) = prior {
+                        for (key, saved) in fields {
+                            early.entry(key.as_ref()).or_insert((saved.sequence, saved.value.as_ref()));
+                        }
+                    }
+                    let early_name = early.remove("Name");
+                    let early_parent = early.remove("Parent");
                     let name_str = record
                         .get("name")
                         .and_then(Json::as_str)
+                        .or_else(|| early_name.as_ref()?.1.as_str())
                         .unwrap_or(class_str);
-                    let parent_str = record.get("parent").and_then(Json::as_str);
+                    let parent_str = record.get("parent")
+                        .or_else(|| early_parent.map(|(_, value)| value))
+                        .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
-                    let attributes_known = record
-                        .get("attributes_known")
-                        .and_then(Json::as_bool)
-                        .unwrap_or(false);
-                    let collection_tags_known = record
-                        .get("collection_tags_known")
-                        .and_then(Json::as_bool)
-                        .unwrap_or(false);
+                    // A projected create can omit fields sent before its record
+                    // existed. Keep only those gaps, never shadow explicit nil.
+                    early.retain(|key, _| {
+                        a["node"]["properties"].get(*key).is_none()
+                            && !projected.as_ref().is_some_and(|p| p.has_property(key))
+                    });
+                    let known_flag = create_attributes_known(&a["node"], projected.as_ref());
+                    let mut attributes_known = known_flag.unwrap_or(false);
+                    // A complete map supersedes all previous values, including
+                    // keys absent from it. Partial maps only supersede named keys.
+                    let attr_map = attr_map.filter(|_| !attributes_known);
+                    if attributes_known {
+                        pending_attrs.clear();
+                    }
+                    let collection_tags_known = inherit_tags || create_tags_known(&a["node"], projected.as_ref());
+                    let inherited = if inherit_tags && !projected.as_ref().is_some_and(|p|
+                        p.raw().record_field("collection_tags_known") == Some(Json::Bool(true))
+                    ) {
+                        Some(validate_tags(queued_tags.and_then(Json::as_array).unwrap(), true)?)
+                    } else { None };
                     let attrs_empty = record
                         .get("attributes")
                         .and_then(Json::as_object)
                         .is_none_or(JsonMap::is_empty);
+                    let cleared_attributes = clears_shared_attributes(&a["node"], projected.as_ref());
                     let revs_empty = record
                         .get("property_revisions")
                         .and_then(Json::as_object)
@@ -1894,14 +2192,21 @@ impl World {
                         .get("collection_tags")
                         .and_then(Json::as_array)
                         .is_none_or(Vec::is_empty);
+                    let cleared_shared_tags = clears_shared_tags(&a["node"], projected.as_ref());
 
                     let is_new = !self.nodes.contains_key(id_str);
                     remember_node(&self.nodes, before_nodes, id_str);
 
                     if let Some(projected_node) = projected.as_ref().filter(|p| {
                         attrs_empty
+                            && pending_attrs.is_empty()
+                            && attr_map.is_none()
+                            && early.is_empty()
+                            && !cleared_attributes
                             && revs_empty
                             && tags_empty
+                            && inherited.is_none()
+                            && !cleared_shared_tags
                             && p.id() == id_str
                             && p.class_name() == class_str
                             && world_nodes::projected_name_matches(p, name_str)
@@ -1920,7 +2225,7 @@ impl World {
                     let id = id_str.to_owned();
                     let class_name = class_str.to_owned();
                     let name = name_str.to_owned();
-                    let parent = parent_str.map(ToOwned::to_owned);
+                    let parent = parent_str.map(str::to_owned);
                     let mut properties = if projected.is_some() {
                         JsonMap::new()
                     } else {
@@ -1930,20 +2235,21 @@ impl World {
                             .cloned()
                             .unwrap_or_default()
                     };
+                    let mut revisions = revisions_from_json(record.get("property_revisions"));
+                    for (key, (seq, value)) in early {
+                        revisions.insert(key.to_owned(), seq);
+                        properties.insert(key.to_owned(), value.clone());
+                    }
                     if projected.is_none() {
                         received_complete_create_defaults(record, &class_name, &mut properties);
                     }
-                    let revisions = revisions_from_json(record.get("property_revisions"));
-                    let collection_tags = record
-                        .get("collection_tags")
-                        .and_then(Json::as_array)
-                        .map(|v| {
-                            v.iter()
-                                .filter_map(Json::as_str)
-                                .map(ToOwned::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let collection_tags = inherited.unwrap_or_else(|| create_tags(&a["node"], projected.as_ref()));
+                    let mut attributes = create_attributes(&a["node"], projected.as_ref());
+                    if attr_map.is_some() || !pending_attrs.is_empty() {
+                        attributes_known = merge_early_attributes(&mut attributes, known_flag, attr_map,
+                            pending_attrs.iter().map(|(&k, &(_, v))| (k, v)));
+                        if attributes.len() > 1024 { return Err("attribute count limit exceeded".into()); }
+                    }
                     let node = Node {
                         id: id.clone(),
                         class_name,
@@ -1960,17 +2266,13 @@ impl World {
                         data: crate::rust_host::world::NodeData {
                             properties: properties.into(),
                             local_overrides: Default::default(),
-                            attributes: record
-                                .get("attributes")
-                                .and_then(Json::as_object)
-                                .cloned()
-                                .unwrap_or_default()
-                                .into(),
+                            attributes: attributes.into(),
                             revisions,
                             local_revision: 0,
                             collection_tags,
                         }
-                        .pack(),
+                        .pack()
+                        .or_else(|| (cleared_shared_tags || cleared_attributes).then(Box::default)),
                     };
                     self.nodes.insert(id, node);
                     if is_new {
@@ -1990,12 +2292,27 @@ impl World {
                     };
                     let set_fields = a.get("fields").and_then(Json::as_object);
 
-                    if !self.nodes.contains_key(&id) {
+                    if !self.received_update_target(&id) {
                         if self.tolerate_unknown_sets {
-                            if self.pending_sets.len() >= 20_000 {
-                                self.pending_sets.remove(0);
+                            let target_id = a["id"].as_str().unwrap();
+                            if let Some(snapshot) = a.get("attribute_snapshot") {
+                                validate_attribute_snapshot(snapshot)?;
+                                staged_attrs.remove(target_id);
+                                staged_maps.insert(target_id, (action_sequence, snapshot));
                             }
-                            self.pending_sets.push(Json::Object(a.clone()));
+                            if let Some(snapshot) = a.get("tag_snapshot") {
+                                let (known, _) = validate_tag_snapshot(snapshot)?;
+                                staged_tags.insert(target_id, known.then_some((action_sequence, &snapshot["collection_tags"])));
+                            }
+                            let fields = staged.entry(target_id).or_default();
+                            if let Some(map) = set_fields {
+                                for (key, value) in map {
+                                    fields.insert(key, (action_sequence, value));
+                                }
+                            }
+                            if let (Some(key), Some(value)) = (single_key, single_val) {
+                                fields.insert(key, (action_sequence, value));
+                            }
                             continue;
                         }
                         return Err("set references unknown node".to_string());
@@ -2114,6 +2431,18 @@ impl World {
                         action_sequence,
                     )?;
                     super::movement::remember_received_motor(node, fields, action_sequence);
+                    if node.class_name == "RocketPropulsion" && self.rocket_arrivals.contains(&id)
+                        && fields.iter().any(|(key,value)| rocket_rearm_key(key)
+                            && !node_property(node,key).map_or_else(
+                                || match key.as_str() {
+                                    "Target" => value.is_null(),
+                                    "TargetOffset" => attribute_value_eq(value,&json!({"$vector3":[0,0,0]})),
+                                    _ => value.as_bool() == Some(false),
+                                },
+                                |old| attribute_value_eq(&old,value)))
+                    {
+                        rearm_rockets.push(a["id"].as_str().unwrap());
+                    }
                     if let Some(ref projected) = projected {
                         node.projected = Some(projected.clone());
                     }
@@ -2134,6 +2463,9 @@ impl World {
                         }
                         if projected.is_some() {
                             if node.data.is_some() {
+                                if node.revisions.contains_key(key) {
+                                    node.properties.remove(key);
+                                }
                                 node.revisions.remove(key);
                             }
                             compact_node_data(node);
@@ -2143,17 +2475,7 @@ impl World {
                         }
                     }
                     if let Some(snapshot) = a.get("attribute_snapshot") {
-                        let attrs = snapshot
-                            .get("attributes")
-                            .and_then(Json::as_object)
-                            .ok_or("attribute snapshot values must be an object")?;
-                        if attrs.len() > 1024 {
-                            return Err("attribute count limit exceeded".into());
-                        }
-                        let known = snapshot
-                            .get("attributes_known")
-                            .and_then(Json::as_bool)
-                            .ok_or("attribute snapshot known flag is missing")?;
+                        let (attrs, known) = validate_attribute_snapshot(snapshot)?;
                         if !attrs.is_empty()
                             || node.data.is_some()
                             || projected_has_non_empty_metadata(node.projected.as_ref())
@@ -2163,15 +2485,7 @@ impl World {
                         node.attributes_known = known;
                     }
                     if let Some(snapshot) = a.get("tag_snapshot") {
-                        let tags = snapshot
-                            .get("collection_tags")
-                            .and_then(Json::as_array)
-                            .ok_or("collection tag snapshot values must be an array")?;
-                        let known = snapshot
-                            .get("collection_tags_known")
-                            .and_then(Json::as_bool)
-                            .unwrap_or(true);
-                        let validated = validate_tags(tags, known)?;
+                        let (known, validated) = validate_tag_snapshot(snapshot)?;
                         if !validated.is_empty()
                             || node.data.is_some()
                             || projected_has_non_empty_metadata(node.projected.as_ref())
@@ -2189,10 +2503,17 @@ impl World {
                         .and_then(Json::as_object)
                         .ok_or("attribute update is missing")?;
                     let key = required_string(update.get("name"), "attribute name")?;
-                    if !self.nodes.contains_key(&id) {
-                        // Like a property set: live reception skips updates for instances
-                        // it was never sent, instead of ending the whole session.
+                    if !self.received_update_target(&id) {
                         if self.tolerate_unknown_sets {
+                            if update.get("known").and_then(Json::as_bool) == Some(true)
+                                && !update.contains_key("value")
+                            {
+                                return Err("known attribute update value is missing".into());
+                            }
+                            // Retain unknown updates too: they cancel a previously
+                            // known value, unlike an explicit, known nil.
+                            staged_attrs.entry(a["id"].as_str().unwrap()).or_default()
+                                .insert(update["name"].as_str().unwrap(), (action_sequence, &a["attribute_update"]));
                             continue;
                         }
                         return Err("attribute update references unknown node".into());
@@ -2236,7 +2557,16 @@ impl World {
                         {
                             return Err("attribute count limit exceeded".into());
                         }
-                        node.attributes.insert(key, value);
+                        if value.is_null() && node.attributes_known {
+                            // A complete map represents nil by absence. Only
+                            // partial maps need an explicit known-nil entry.
+                            if node.attributes.contains_key(&key) {
+                                node.attributes.remove(&key);
+                                compact_node_data(node);
+                            }
+                        } else {
+                            node.attributes.insert(key, value);
+                        }
                     } else {
                         if node.data.is_some() {
                             node.attributes.remove(&key);
@@ -2254,7 +2584,10 @@ impl World {
                         .and_then(Json::as_array)
                         .ok_or("tag update list is missing")?;
                     let validated = validate_tags(tags, true)?;
-                    if !self.nodes.contains_key(&id) {
+                    if !self.received_update_target(&id) {
+                        if self.tolerate_unknown_sets {
+                            staged_tags.insert(a["id"].as_str().unwrap(), Some((action_sequence, &a["tags"])));
+                        }
                         continue;
                     }
                     remember_node(&self.nodes, before_nodes, &id);
@@ -2285,7 +2618,39 @@ impl World {
                     } else {
                         return Err("destroy action ids are missing".into());
                     };
+                    // The provisional root survives a received root teardown.
+                    // Move engine services out before collecting descendants;
+                    // explicitly removed services still follow normal destruction.
+                    if roots.iter().any(|id| self.nodes.class_name(id) == Some("DataModel"))
+                        && self.nodes.is_live(SNAPSHOT_ROOT)
+                        && !roots.iter().any(|id| id == SNAPSHOT_ROOT)
+                    {
+                        for id in self.services.values() {
+                            if self.nodes.server_owned(id) != Some(false) || roots.contains(id) {
+                                continue;
+                            }
+                            if self.nodes.live_parent_str(id).is_some_and(|parent|
+                                self.nodes.class_name(&parent) == Some("DataModel")
+                                && roots.iter().any(|root| root == &*parent))
+                            {
+                                remember_node(&self.nodes, before_nodes, id);
+                                self.nodes.get_mut(id).unwrap().parent = Some(SNAPSHOT_ROOT.into());
+                            }
+                        }
+                    }
                     let mut pending = roots;
+                    for id in &pending {
+                        staged.remove(id.as_str());
+                        staged_tags.remove(id.as_str());
+                        staged_attrs.remove(id.as_str());
+                        staged_maps.remove(id.as_str());
+                        if self.pending_sets.by_id.contains_key(id.as_str()) || self.queued_tags(id).is_some()
+                            || self.queued_attribute_map(id).is_some()
+                            || self.pending_attributes.by_id.contains_key(id.as_str())
+                        {
+                            consumed.insert(id.clone());
+                        }
+                    }
                     let mut selected: Vec<String> = Vec::with_capacity(pending.len());
                     let mut seen: Option<std::collections::HashSet<String>> =
                         (pending.len() > 1).then(std::collections::HashSet::new);
@@ -2353,6 +2718,13 @@ impl World {
             if matches!(key.as_str(), "actions" | "sequence" | "version" | "delta") {
                 continue;
             }
+            // Both load milestones are one-way within this world. Teleports
+            // start a fresh snapshot; an update cannot unload this one.
+            if matches!(key.as_str(), "initial_replication_complete" | "replicated_first_complete")
+                && self.snapshot.get(key).is_some_and(|old| old == true)
+            {
+                continue;
+            }
             if key == "services" {
                 before_services.get_or_insert_with(|| self.services.clone());
                 if let Some(services) = value.as_object() {
@@ -2364,11 +2736,7 @@ impl World {
                         let id = value
                             .as_str()
                             .ok_or("delta service reference must be a node ID or null")?;
-                        let game_id = self
-                            .nodes
-                            .matching_class_ids(|class| class == "DataModel")
-                            .next()
-                            .map(str::to_owned)
+                        let game_id = world_globals::preferred_game(self)
                             .ok_or("delta DataModel is unavailable")?;
                         if !self.nodes.contains_key(id) {
                             return Err("delta service reference is invalid".into());
@@ -2405,6 +2773,24 @@ impl World {
             }
             self.snapshot.insert(key.clone(), value.clone());
         }
+        // Keep early engine services and their listeners when a projected
+        // snapshot gains its real root. Do not override explicit server parents.
+        if received_game && self.nodes.is_live(world_globals::SNAPSHOT_ROOT) {
+            if let Some(game) = world_globals::preferred_game(self)
+                .filter(|id| id != world_globals::SNAPSHOT_ROOT)
+            {
+                for id in self.services.values() {
+                    if self.nodes.server_owned(id) == Some(false)
+                        && self.nodes.live_parent_str(id).as_deref() == Some(world_globals::SNAPSHOT_ROOT)
+                    {
+                        if let Some(node) = self.nodes.get_mut(id) {
+                            node.parent = Some(game.clone());
+                            adopted.push(id.clone());
+                        }
+                    }
+                }
+            }
+        }
         if services_might_change && !self.services.is_empty() {
             let nodes = &self.nodes;
             self.services.retain(|name, id| {
@@ -2415,7 +2801,63 @@ impl World {
             self.note_snapshot_write();
             self.snapshot["display"] = display;
         }
+        for id in consumed {
+            self.pending_sets.remove(&id);
+            self.pending_tags.remove(&id);
+            self.pending_attributes.remove(&id);
+            self.pending_attribute_maps.remove(&id);
+        }
+        for (id, update) in staged_tags {
+            self.pending_tags.remove(id);
+            if let Some((seq, tags)) = update {
+                self.pending_tags.insert_new(id, "", seq, tags);
+            }
+        }
+        self.pending_sets.replace_fields(staged);
+        for (id, (seq, map)) in staged_maps {
+            self.pending_attributes.remove(id);
+            self.pending_attribute_maps.remove(id);
+            self.pending_attribute_maps.insert_new(id, "", seq, map);
+        }
+        self.pending_attributes.replace_fields(staged_attrs);
+        let mut queues = [&mut self.pending_sets, &mut self.pending_tags, &mut self.pending_attributes,
+            &mut self.pending_attribute_maps];
+        while queues.iter().map(|q| q.bytes).sum::<usize>() > PendingSets::LIMIT
+            || queues.iter().map(|q| q.order.len()).sum::<usize>() > 20_000 {
+            queues.iter_mut().filter(|q| !q.order.is_empty())
+                .min_by_key(|q| q.order.first().unwrap().0).unwrap().evict_oldest();
+        }
+        // A rejected batch must not rearm an already delivered arrival.
+        for id in rearm_rockets { self.rocket_arrivals.remove(id); }
         Ok(())
+    }
+
+    // Streaming retains tombstones for outstanding handles. An update for
+    // a removed ID must not mutate that record or depend on GC timing.
+    fn received_update_target(&self, id: &str) -> bool {
+        if self.tolerate_unknown_sets { self.nodes.is_live(id) } else { self.nodes.contains_key(id) }
+    }
+
+    pub(super) fn queued_properties(&self, id: &str) -> impl Iterator<Item = (&str, &Json)> {
+        self.pending_sets.by_id.get(id).into_iter().flatten()
+            .map(|(name, update)| (name.as_ref(), update.value.as_ref()))
+    }
+
+    pub(super) fn queued_tags(&self, id: &str) -> Option<&Json> {
+        Some(self.pending_tags.by_id.get(id)?.get("")?.value.as_ref())
+    }
+
+    pub(super) fn queued_attribute_map(&self, id: &str) -> Option<&Json> {
+        Some(self.pending_attribute_maps.by_id.get(id)?.get("")?.value.as_ref())
+    }
+
+    pub(super) fn queued_attribute(&self, id: &str, key: &str) -> Option<&Json> {
+        Some(self.pending_attributes.by_id.get(id)?.get(key)?.value.as_ref())
+    }
+
+    pub(super) fn queued_attributes(&self, id: &str) -> impl Iterator<Item = (&str, &Json)> {
+        self.pending_attributes.by_id.get(id).into_iter().flatten()
+            .map(|(name, update)| (name.as_ref(), update.value.as_ref()))
     }
 }
 
@@ -2484,6 +2926,52 @@ pub(super) fn ref_id(value: &Json) -> Option<String> {
     })
 }
 
+fn validate_attribute_snapshot(snapshot: &Json) -> Result<(&JsonMap<String, Json>, bool), String> {
+    let attrs = snapshot.get("attributes").and_then(Json::as_object)
+        .ok_or("attribute snapshot values must be an object")?;
+    if attrs.len() > 1024 { return Err("attribute count limit exceeded".into()); }
+    let known = snapshot.get("attributes_known").and_then(Json::as_bool)
+        .ok_or("attribute snapshot known flag is missing")?;
+    Ok((attrs, known))
+}
+
+// A complete create wins outright. A partial create wins by key, followed
+// by individual edits since the last snapshot, then the snapshot itself.
+pub(super) fn merge_early_attributes<'a>(
+    values: &mut JsonMap<String, Json>, flag: Option<bool>, snapshot: Option<&Json>,
+    edits: impl Iterator<Item = (&'a str, &'a Json)>,
+) -> bool {
+    if flag == Some(true) { return true; }
+    let mut known = flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true));
+    let base = snapshot.and_then(|s| s["attributes"].as_object());
+    let mut removed = std::collections::HashSet::new();
+    for (key, update) in edits {
+        if values.contains_key(key) { continue; }
+        if update["known"] == true {
+            values.insert(key.to_owned(), update["value"].clone());
+        } else {
+            known = false;
+            if base.is_some() { removed.insert(key); }
+        }
+    }
+    if let Some(base) = base {
+        for (key, value) in base {
+            if !removed.contains(key.as_str()) && !values.contains_key(key) {
+                values.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if known { values.retain(|_, value| !value.is_null()); }
+    known
+}
+
+fn validate_tag_snapshot(snapshot: &Json) -> Result<(bool, Vec<String>), String> {
+    let tags = snapshot.get("collection_tags").and_then(Json::as_array)
+        .ok_or("collection tag snapshot values must be an array")?;
+    let known = snapshot.get("collection_tags_known").and_then(Json::as_bool).unwrap_or(true);
+    Ok((known, validate_tags(tags, known)?))
+}
+
 fn validate_tags(values: &[Json], known: bool) -> Result<Vec<String>, String> {
     if values.len() > 256 {
         return Err("instance tag limit exceeded".into());
@@ -2544,7 +3032,9 @@ pub(crate) fn node_property(node: &Node, key: &str) -> Option<Json> {
         _ => {}
     }
     if let Some(projected) = &node.projected {
-        return projected.property(key).ok().flatten();
+        return projected.property(key).ok().flatten().or_else(|| {
+            (!projected.has_property(key)).then(|| node.properties.local(key).cloned()).flatten()
+        });
     }
     node.properties.get(key).cloned()
 }
@@ -2580,45 +3070,54 @@ pub fn apply_delta_with_lua(
         .ok_or_else(|| mlua::Error::RuntimeError("world delta actions must be an array".into()))?;
     let starting_sequence = ctx.borrow().sequence;
     let camera_before = super::camera::observe_delta(ctx, delta);
-    let (previous_player, previously_loaded) = {
+    let (previous_player, previously_loaded, first_ready) = {
         let world = ctx.borrow();
         (
-            world
-                .snapshot
-                .get("local_player")
-                .cloned()
-                .unwrap_or(Json::Null),
+            super::services::live_local_player(&world).map(str::to_owned),
             world.snapshot["initial_replication_complete"]
                 .as_bool()
                 .unwrap_or(false),
+            super::lifecycle::replicated_first_ready(&world),
         )
     };
-    let mut state_events = super::humanoid_state::prepare(ctx, actions, Some(starting_sequence))?;
-    let mut health_events = super::humanoid_health::prepare(ctx, actions, Some(starting_sequence));
-    let mut property_events =
-        super::property_events::prepare(lua, ctx, actions, Some(starting_sequence));
     let joint_registration =
         super::movement::before_received_joint_poses(lua, ctx, actions, starting_sequence)?;
-    let mut player_events =
-        super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared);
-    let mut collection_events =
-        super::collection_events::prepare(ctx, actions, Some(starting_sequence));
-    let mut attribute_events =
-        super::attribute_events::prepare(ctx, actions, Some(starting_sequence));
+    let mut early = EarlyFields::default();
     let mut hierarchy_events =
-        super::hierarchy_events::prepare(lua, ctx, actions, Some(starting_sequence))?;
-    let seats = super::seats::prepare(ctx, actions, starting_sequence);
+        super::hierarchy_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &mut early)?;
+    let mut health_events = super::humanoid_health::prepare(ctx, actions, Some(starting_sequence), &early, &hierarchy_events);
+    let mut state_events = super::humanoid_state::prepare(ctx, actions, Some(starting_sequence), &early, &hierarchy_events, &mut health_events)?;
+    let mut property_events =
+        super::property_events::prepare_received(lua, ctx, actions, Some(starting_sequence), &hierarchy_events);
+    let binding = delta.get("local_player").map_or(previous_player.as_deref(), Json::as_str);
+    let defaults = binding_defaults(lua, ctx, binding, property_events.changed_session_ids());
+    let mut player_events =
+        super::player_lifecycle::prepare(lua, ctx, actions, Some(starting_sequence), shared, &early,
+            delta["services"]["Players"].as_str());
+    let mut collection_events =
+        super::collection_events::prepare_received(ctx, actions, Some(starting_sequence), shared, &early.parents, &hierarchy_events);
+    let mut attribute_events =
+        super::attribute_events::prepare_received(ctx, actions, Some(starting_sequence), &hierarchy_events);
+    drop(early);
+    let seats = super::seats::prepare(lua, ctx, actions, starting_sequence, &hierarchy_events);
     let wiring = super::audio_wiring::before_delta(lua, ctx, actions, starting_sequence);
     let mut custom = super::custom_events::Replay::prepare(lua, ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
     let collision = super::avatar_collision::prepare(lua,ctx,actions,starting_sequence);
+    let mut adopted = Vec::new();
     ctx.borrow_mut()
-        .apply_delta(delta, shared)
+        .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
+    super::services::player_stream::received_settings(
+        lua, ctx, delta, actions, starting_sequence, previous_player.as_deref(),
+    );
+    adopted.retain(|id| !ctx.borrow().nodes.live_parent_str(id)
+        .is_some_and(|p| hierarchy_events.finish_service_move(id, &p)));
+    super::frame_phases::local_physics::received_bindings(lua, ctx, actions, starting_sequence, &hierarchy_events);
     if let Some(receipt) = collision {
         receipt.commit(lua,ctx,&mut property_events)?;
     }
-    player_events.commit();
+    player_events.commit(ctx, actions);
     live_collections::refresh(lua, ctx)?;
     super::geometry::mass_events::synchronize(lua, ctx, &property_events)?;
     super::curves::cleanup_received(ctx);
@@ -2636,28 +3135,28 @@ pub fn apply_delta_with_lua(
                 )
         }),
     )?;
-    let (player, loaded, players_service) = {
+    let (player_changed, loaded) = {
         let world = ctx.borrow();
         (
-            world
-                .snapshot
-                .get("local_player")
-                .cloned()
-                .unwrap_or(Json::Null),
+            super::services::live_local_player(&world) != previous_player.as_deref(),
             world.snapshot["initial_replication_complete"]
                 .as_bool()
                 .unwrap_or(false),
-            world.services.get("Players").cloned(),
         )
     };
-    if player != previous_player {
-        if let Some(id) = players_service {
-            emit_property_changed_direct(lua, ctx, &id, "LocalPlayer")?;
-        }
+    if player_changed {
+        fire_local_player_changed(lua, ctx)?;
+    }
+    publish_binding_defaults(lua, ctx, defaults)?;
+    if loaded && (!previously_loaded || player_changed) {
+        notify_inferred_presence(lua, ctx, previous_player.as_deref(), previously_loaded)?;
+    }
+    if !first_ready {
+        fire_replicated_first(lua, ctx)?;
     }
     if loaded && !previously_loaded {
         if let Some(id) = game {
-            super::signals::fire(lua, ctx, &id, "Loaded", MultiValue::new())?;
+            fire_loaded(lua, ctx, &id)?;
         }
     }
 
@@ -2686,6 +3185,7 @@ pub fn apply_delta_with_lua(
         }
         destroyed_nodes.extend(destroyed);
     }
+    publish_service_adoptions(lua, ctx, adopted)?;
     super::movement::received_joint_poses(
         lua,
         ctx,
@@ -2898,6 +3398,62 @@ fn joint_topology_property(key: &str) -> bool {
     )
 }
 
+fn create_attributes_known(record: &Json, projected: Option<&ProjectedNode>) -> Option<bool> {
+    record["attributes_known"].as_bool().or_else(|| {
+        projected?.raw().record_field("attributes_known").and_then(|v| v.as_bool())
+    })
+}
+
+// An omitted map lives in the shared store. An explicit empty map instead
+// shadows that store, even if there are no other local fields to pack.
+fn clears_shared_attributes(record: &Json, projected: Option<&ProjectedNode>) -> bool {
+    record["attributes"].as_object().is_some_and(JsonMap::is_empty)
+        && projected.is_some_and(|p| matches!(
+            p.raw().metadata_section("attributes"),
+            ReadOnlyField::Value(Json::Object(map)) if !map.is_empty()
+        ))
+}
+
+fn clears_shared_tags(record: &Json, projected: Option<&ProjectedNode>) -> bool {
+    record["collection_tags"].as_array().is_some_and(Vec::is_empty)
+        && projected.is_some_and(|p| matches!(
+            p.raw().metadata_section("collection_tags"),
+            ReadOnlyField::Value(Json::Array(items)) if !items.is_empty()
+        ))
+}
+
+fn create_attributes(record: &Json, projected: Option<&ProjectedNode>) -> JsonMap<String, Json> {
+    if let Some(attrs) = record.get("attributes") {
+        return attrs.as_object().cloned().unwrap_or_default();
+    }
+    match projected.map(|p| p.raw().metadata_section("attributes")) {
+        Some(ReadOnlyField::Value(Json::Object(map))) => map,
+        _ => JsonMap::new(),
+    }
+}
+
+pub(super) fn create_tags_known(record: &Json, projected: Option<&ProjectedNode>) -> bool {
+    record["collection_tags_known"].as_bool().or_else(|| {
+        projected?.raw().record_field("collection_tags_known").and_then(|v| v.as_bool())
+    }).unwrap_or(false)
+}
+
+pub(super) fn create_tags(record: &Json, projected: Option<&ProjectedNode>) -> Vec<String> {
+    if let Some(tags) = record.get("collection_tags") {
+        return tags.as_array().into_iter().flatten().filter_map(Json::as_str).map(str::to_owned).collect();
+    }
+    if !create_tags_known(record, projected) {
+        return Vec::new();
+    }
+    match projected.map(|p| p.raw().metadata_section("collection_tags")) {
+        Some(ReadOnlyField::Value(Json::Array(items))) => items.into_iter().filter_map(|v| match v {
+            Json::String(tag) => Some(tag),
+            _ => None,
+        }).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn projected_has_non_empty_metadata(projected: Option<&ProjectedNode>) -> bool {
     let Some(projected) = projected else {
         return false;
@@ -2972,10 +3528,169 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
         node.local_overrides.remove("__HumanoidStateFeedback");
     }
     node.local_overrides.remove(key);
+    if matches!(key, "CollisionGroup" | "CollisionGroupReplicate") {
+        node.local_overrides.remove("CollisionGroupId");
+    }
     if let Some(canonical) = super::world_aliases::canonical_key(&node.class_name, key) {
         node.local_overrides.remove(canonical);
     }
     compact_node_data(node);
+}
+
+// The getter resolves the same live player on every Players handle, even
+// when a script kept a handle from before a service remap.
+fn fire_local_player_changed(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let ids = ctx.borrow().nodes.class_ids("Players");
+    for id in ids {
+        if ctx.borrow().nodes.is_live(&id) {
+            emit_property_changed_direct(lua, ctx, &id, "LocalPlayer")?;
+        }
+    }
+    Ok(())
+}
+
+const SESSION_PLAYER_KEYS: &[&str] = &[
+    "AccountAge", "CharacterAppearanceId", "FollowUserId", "HasVerifiedBadge",
+    "MembershipType", "HasRobloxSubscription", "AgeChecked",
+];
+
+// An identity change can switch session defaults without a set action for
+// those properties. Compare once per affected Player or DataModel.
+type BindingDefault = (String, &'static str, Option<Json>);
+
+pub(super) fn visible_creator(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    if let Some((owner, kind)) = super::services::product_info::place_creator(lua, ctx, id) {
+        return if key == "CreatorId" { Some(owner.into()) }
+            else { enum_item_json("CreatorType", i64::from(kind == "Group")) };
+    }
+    get_property(ctx, id, key).ok()
+}
+
+fn player_host_property(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    match key {
+        "PartyId" => Some(Json::String(super::client_data::party_id(lua, ctx, id))),
+        "LocaleId" => super::services::host_locale(lua, ctx, id, key).map(Json::String)
+            .or_else(|| get_property(ctx, id, key).ok()),
+        _ => None,
+    }
+}
+
+fn binding_defaults(lua: &Lua, ctx: &WorldRef, next: Option<&str>, changed: &[&str]) -> Vec<BindingDefault> {
+    let world = &*ctx.borrow();
+    let mut before = Vec::new();
+    let current = super::services::live_local_player(world);
+    if current == next && changed.is_empty() { return before; }
+    let properties = world.snapshot.get("session_player").and_then(|s| s.get("properties"));
+    let mut ids = changed.to_vec();
+    if current != next || changed.iter().any(|id| world.nodes.class_name(id) == Some("LocalizationService")) {
+        ids.extend([current, next].into_iter().flatten());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        match world.nodes.live_class_name(id) {
+            Some("DataModel") => {
+                if let Some(place) = world.snapshot.get("session_place") {
+                    for key in ["GameId", "PlaceVersion"] {
+                        if place.get(key).is_some() {
+                            before.push((id.to_owned(), key, get_property_from_world(world, id, key).ok()));
+                        }
+                    }
+                }
+                for key in ["CreatorId", "CreatorType"] {
+                    before.push((id.to_owned(), key, visible_creator(lua, ctx, id, key)));
+                }
+                continue;
+            }
+            Some("Player") => {}
+            _ => continue,
+        }
+        let session = Some(id) == current || Some(id) == next;
+        for key in ["LocaleId", "PartyId"] {
+            before.push((id.to_owned(), key, player_host_property(lua, ctx, id, key)));
+        }
+        for &key in SESSION_PLAYER_KEYS {
+            if key == "CharacterAppearanceId" || (session && properties.is_some_and(|p| p.get(key).is_some())) {
+                before.push((id.to_owned(), key, get_property_from_world(world, id, key).ok()));
+            }
+        }
+    }
+    before
+}
+
+fn publish_binding_defaults(lua: &Lua, ctx: &WorldRef, before: Vec<BindingDefault>) -> mlua::Result<()> {
+    for (id, key, old) in before {
+        {
+            let world = ctx.borrow();
+            // Received fields (including wire aliases) have their own ordered events.
+            let present = |name| !matches!(stored_parts(&world, &id, name), (None, None));
+            let Some(class) = world.nodes.live_class_name(&id) else { continue };
+            let host_player = class == "Player" && matches!(key, "LocaleId" | "PartyId");
+            if !host_player && (present(key) || super::world_aliases::wire_key(class, key).is_some_and(present))
+            { continue; }
+            let new = if host_player {
+                player_host_property(lua, ctx, &id, key)
+            } else if matches!(key, "CreatorId" | "CreatorType") {
+                visible_creator(lua, ctx, &id, key)
+            } else {
+                get_property_from_world(&world, &id, key).ok()
+            };
+            if match (&old, &new) {
+                (Some(a), Some(b)) => super::property_events::property_equal(key, a, b),
+                _ => old == new,
+            } { continue; }
+        }
+        emit_property_changed_direct(lua, ctx, &id, key)?;
+    }
+    Ok(())
+}
+
+// A received Presence is authoritative and its notifications already come
+// from property_events. Only infer readiness for this client's own player.
+fn notify_inferred_presence(lua: &Lua, ctx: &WorldRef, previous: Option<&str>, was_loaded: bool) -> mlua::Result<()> {
+    let current = super::services::live_local_player(&ctx.borrow()).map(str::to_owned);
+    let old = previous.filter(|_| was_loaded);
+    if old == current.as_deref() { return Ok(()); }
+    for id in [old, current.as_deref()].into_iter().flatten() {
+        let inferred = {
+            let world = ctx.borrow();
+            world.nodes.is_live(id) && world.nodes.class_name(id) == Some("Player")
+                && matches!(stored_parts(&world, id, "Presence"), (None, None))
+        };
+        if inferred { emit_property_changed_direct(lua, ctx, id, "Presence")?; }
+    }
+    Ok(())
+}
+
+fn fire_replicated_first(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    if super::lifecycle::replicated_first_ready(&ctx.borrow()) {
+        super::services::fire_loading_event(lua, ctx, "FinishedReplicating")?;
+    }
+    Ok(())
+}
+
+// Implicit moves happen after the explicit action list. Collection membership
+// was planned separately; only replay the hierarchy and Parent notifications.
+fn publish_service_adoptions(lua: &Lua, ctx: &WorldRef, mut ids: Vec<String>) -> mlua::Result<()> {
+    ids.sort_unstable();
+    for id in ids {
+        let parent = ctx.borrow().nodes.live_parent(&id);
+        super::hierarchy_events::local_parent(lua, ctx, &id, Some(SNAPSHOT_ROOT.into()), parent)?;
+    }
+    Ok(())
+}
+
+fn fire_loaded(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    super::signals::fire(lua, ctx, id, "Loaded", MultiValue::new())?;
+    // Early scripts can wait on the provisional game before the received
+    // DataModel becomes the global root. Both handles share this transition.
+    let fallback = world_globals::SNAPSHOT_ROOT;
+    if id != fallback && ctx.borrow().nodes.is_live(fallback)
+        && ctx.borrow().nodes.class_name(fallback) == Some("DataModel")
+    {
+        super::signals::fire(lua, ctx, fallback, "Loaded", MultiValue::new())?;
+    }
+    Ok(())
 }
 
 /// Refresh an Actor fork from the root after another VM committed local state,
@@ -2990,7 +3705,8 @@ pub fn sync_actor_fork_with_lua(
     // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
-    let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None);
+    let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
+        &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
     let mut collection_events = if collection_service.is_some_and(|id| listened.contains(id.as_str())) {
         super::collection_events::prepare(actor_world, journal, None)
@@ -3000,13 +3716,49 @@ pub fn sync_actor_fork_with_lua(
     let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
     let mut custom = super::custom_events::Replay::prepare(lua, actor_world, journal, actor_world.borrow().sequence);
-    let mut state_events = super::humanoid_state::prepare(actor_world, journal, None)?;
-    let mut health_events = super::humanoid_health::prepare(actor_world, journal, None);
+    let mut health_events = super::humanoid_health::prepare(actor_world, journal, None, &Default::default(), &Default::default());
+    let mut state_events = super::humanoid_state::prepare(actor_world, journal, None, &Default::default(), &Default::default(), &mut health_events)?;
     let mut property_events =
         super::property_events::prepare_for_actor(lua, actor_world, journal, &listened);
+    let loaded;
+    let first_ready;
+    let player_changed;
+    let previous_presence;
+    let defaults;
+    let workspace_changed;
+    let sequence_changed;
+    let mut service_moves = Vec::new();
     {
         let root = root_world.borrow();
+        defaults = binding_defaults(lua, actor_world, super::services::live_local_player(&root),
+            property_events.changed_session_ids());
         let mut actor = actor_world.borrow_mut();
+        workspace_changed = actor.services.get("Workspace") != root.services.get("Workspace");
+        sequence_changed = actor.sequence != root.sequence;
+        if sequence_changed && actor.nodes.is_live(SNAPSHOT_ROOT)
+            && (root.nodes.class_count(&["DataModel"]) > 1 || actor.nodes.class_count(&["DataModel"]) > 1)
+            && world_globals::preferred_game(&actor) != world_globals::preferred_game(&root)
+        {
+            for id in root.services.values() {
+                if root.nodes.server_owned(id) != Some(false) { continue; }
+                let Some(old) = actor.nodes.live_parent(id) else { continue };
+                let Some(new) = root.nodes.live_parent(id) else { continue };
+                if old == new || actor.nodes.class_name(&old) != Some("DataModel")
+                    || root.nodes.class_name(&new) != Some("DataModel") { continue; }
+                if new != SNAPSHOT_ROOT && hierarchy_events.finish_service_move(id, &new) {
+                    continue;
+                }
+                if !hierarchy_events.parent_edits().any(|(_, moved, _)| moved == id) {
+                    service_moves.push((id.clone(), old, new));
+                }
+            }
+        }
+        loaded = actor.snapshot["initial_replication_complete"] != true
+            && root.snapshot["initial_replication_complete"] == true;
+        first_ready = super::lifecycle::replicated_first_ready(&actor);
+        player_changed = super::services::live_local_player(&actor) != super::services::live_local_player(&root);
+        previous_presence = (player_changed && actor.snapshot["initial_replication_complete"] == true)
+            .then(|| super::services::live_local_player(&actor).map(str::to_owned)).flatten();
         // Prepare notifications against the old values above, then discard only
         // overlays superseded by accepted receipts. Local journals have no
         // sequence; stale receipts must not undo subsequent script writes.
@@ -3037,6 +3789,11 @@ pub fn sync_actor_fork_with_lua(
         }
         actor.sync_actor_fork(&root);
     }
+    let game = if loaded || workspace_changed || (sequence_changed && world_globals::root_changed(lua, actor_world)) {
+        world_globals::refresh(lua, actor_world, None, true)?
+    } else {
+        None
+    };
     // Actor sync may merge topology at the same replicated sequence. Mark the
     // instances of the journal's connectivity mutations, so the Actor's joint
     // graphs update just those (rebuilding them for every created part made a
@@ -3065,10 +3822,25 @@ pub fn sync_actor_fork_with_lua(
     } else if !topology_ids.is_empty() {
         super::joint_graph::note_topology_ids(&mut actor_world.borrow_mut(), topology_ids);
     }
-    player_events.commit();
+    player_events.commit(actor_world, journal);
     super::geometry::mass_events::synchronize(lua, actor_world, &property_events)?;
     resolve_instance_handle_waiters(lua, actor_world)?;
     super::camera::refresh_after_actor_sync(lua, actor_world, camera_before, journal)?;
+    if player_changed {
+        fire_local_player_changed(lua, actor_world)?;
+    }
+    publish_binding_defaults(lua, actor_world, defaults)?;
+    if loaded || (player_changed && actor_world.borrow().snapshot["initial_replication_complete"] == true) {
+        notify_inferred_presence(lua, actor_world, previous_presence.as_deref(), !loaded)?;
+    }
+    if !first_ready {
+        fire_replicated_first(lua, actor_world)?;
+    }
+    if loaded {
+        if let Some(id) = game {
+            fire_loaded(lua, actor_world, &id)?;
+        }
+    }
     for (row_index, row) in journal.iter().enumerate() {
         player_events.publish(lua, actor_world, row_index)?;
         collection_events.publish(lua, actor_world, row_index)?;
@@ -3086,6 +3858,10 @@ pub fn sync_actor_fork_with_lua(
         if row["kind"] == "curve_keys" {
             super::curves::replay_events(lua, actor_world, row)?;
         }
+    }
+    service_moves.sort_unstable();
+    for (id, old, new) in service_moves {
+        super::hierarchy_events::local_parent(lua, actor_world, &id, Some(old), Some(new))?;
     }
     refresh_derived_properties(lua)
 }
@@ -3276,6 +4052,10 @@ fn interned_or_owned_class(class: &str) -> std::borrow::Cow<'static, str> {
     std::borrow::Cow::Owned(class.to_owned())
 }
 
+fn mover_property<'a>(class: &str, key: &'a str) -> &'a str {
+    super::world_aliases::mover_public(class, key).unwrap_or(key)
+}
+
 fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
     match key {
         "workspace" if class == "DataModel" => "Workspace",
@@ -3305,7 +4085,7 @@ fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
         "GetModelSize" => "GetExtentsSize",
         "GetModelCFrame" => "GetBoundingBox",
         "TextWrap" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => "TextWrapped",
-        _ => key,
+        _ => mover_property(class, key),
     }
 }
 
@@ -3429,7 +4209,7 @@ fn instance_from_parts(
 /// An array of the instances `ids` (GetChildren, GetDescendants). Handles that
 /// already exist are placed by one native call; only the rest go through
 /// `instance_from_parts`.
-fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlua::Table> {
+fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[impl AsRef<str>]) -> mlua::Result<mlua::Table> {
     unsafe extern "C-unwind" {
         fn rove_vm_fill_cached_instances(
             state: *mut mlua::ffi::lua_State,
@@ -3446,8 +4226,8 @@ fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlu
         return Ok(table);
     }
     let cache = instance_cache_table(lua, ctx)?;
-    let pointers: Vec<*const std::os::raw::c_char> = ids.iter().map(|id| id.as_ptr().cast()).collect();
-    let lens: Vec<usize> = ids.iter().map(String::len).collect();
+    let pointers: Vec<*const std::os::raw::c_char> = ids.iter().map(|id| id.as_ref().as_ptr().cast()).collect();
+    let lens: Vec<usize> = ids.iter().map(|id| id.as_ref().len()).collect();
     let mut missing = vec![0usize; ids.len()];
     let count: usize = unsafe {
         lua.exec_raw::<usize>((cache.clone(), table.clone()), |state| {
@@ -3469,7 +4249,7 @@ fn instance_array(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> mlua::Result<mlu
         let world = ctx.borrow();
         let weak = Rc::downgrade(ctx);
         for &i in &missing[..count.min(ids.len())] {
-            table.raw_set(i + 1, instance_from_parts(lua, &cache, &world, &weak, &ids[i])?)?;
+            table.raw_set(i + 1, instance_from_parts(lua, &cache, &world, &weak, ids[i].as_ref())?)?;
         }
     }
     Ok(table)
@@ -4229,7 +5009,7 @@ pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     get_property_from_world(&ctx.borrow(), id, key)
 }
 
-fn face_channel(key: &str) -> bool {
+pub(super) fn face_channel(key: &str) -> bool {
     super::reflection::property("FaceControls", key)
         .is_some_and(|(class, property)| class.name == "FaceControls" && property.type_name == "float")
 }
@@ -4237,7 +5017,7 @@ fn face_channel(key: &str) -> bool {
 /// Only playback's own numeric writes are pose changes. Script and
 /// receipt writes must keep invalidating the next plan's ownership check.
 pub(crate) fn set_animated_face(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: f64) -> mlua::Result<()> {
-    if ctx.borrow().nodes.class_name(id) == Some("FaceControls") && face_channel(key) {
+    if is_a(ctx, id, "FaceControls") && face_channel(key) {
         let mut w = ctx.borrow_mut();
         let data = w.nodes.animation_data_mut(id).unwrap();
         data.local_overrides.insert(key.into(), json!(value));
@@ -4259,7 +5039,7 @@ pub(crate) fn set_animated_face(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, 
 /// Keep projected, missing and non-channel reads on the normal path.
 pub(crate) fn face_number(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<f64>> {
     let w = ctx.borrow();
-    if let Some(entry) = w.nodes.entry(id).filter(|e| e.class_name() == "FaceControls") {
+    if let Some(entry) = w.nodes.entry(id).filter(|e| class_is_a(e.class_name(), "FaceControls")) {
         if face_channel(key) {
             let value = if let Some(node) = entry.full_node() {
                 node.local_overrides.get(key).or_else(|| {
@@ -4458,6 +5238,15 @@ fn get_property_from_entry(
     key: &str,
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
+    if key == "Presence" && entry.class_name() == "Player"
+        && matches!(stored_parts(world, id, key), (None, None))
+    {
+        let connected = world.snapshot["initial_replication_complete"] == true
+            && super::services::live_local_player(world) == Some(id);
+        if let Some(value) = enum_item_for("Player", key, i64::from(connected)) {
+            return Ok(value);
+        }
+    }
     if matches!(key, "PlaceId" | "GameId" | "PlaceVersion" | "CreatorType" | "CreatorId")
         && entry.class_name() == "DataModel"
         && matches!(stored_parts(world, id, key), (None, None))
@@ -4476,18 +5265,29 @@ fn get_property_from_entry(
                 "PlaceVersion" => number(key).filter(|v| *v <= i32::MAX as u64).map(Json::from),
                 "CreatorType" | "CreatorId" => number("CreatorId").filter(|id| *id > 0)
                     .zip(number("CreatorType").filter(|k| *k <= 1))
-                    .and_then(|(id, kind)| if key == "CreatorType" {
-                        enum_item_for("DataModel", key, kind as i64)
-                    } else { Some(id.into()) }),
+                    .and_then(|(owner, kind)| {
+                        // A partial override may describe a different owner.
+                        // Only complete the pair if the supplied half agrees.
+                        let other = if key == "CreatorType" { "CreatorId" } else { "CreatorType" };
+                        let (local, received) = stored_parts(world, id, other);
+                        if let Some(value) = local.or(received) {
+                            if other == "CreatorId" {
+                                if value.as_f64() != Some(owner as f64) { return None; }
+                            } else if value.as_u64() != Some(kind)
+                                && value != enum_item_for("DataModel", other, kind as i64)? {
+                                return None;
+                            }
+                        }
+                        if key == "CreatorType" {
+                            enum_item_for("DataModel", key, kind as i64)
+                        } else { Some(owner.into()) }
+                    }),
                 _ => number(key).map(Json::from),
             };
             if let Some(value) = value { return Ok(value); }
         }
     }
-    if matches!(key,
-        "AccountAge" | "CharacterAppearanceId" | "FollowUserId" | "HasVerifiedBadge"
-            | "MembershipType" | "HasRobloxSubscription" | "AgeChecked"
-    ) && entry.class_name() == "Player" {
+    if entry.class_name() == "Player" && SESSION_PLAYER_KEYS.contains(&key) {
         if let Some(value) = session_player_default(world, id, key) {
             return Ok(value);
         }
@@ -4533,6 +5333,21 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
     Some(value.clone())
 }
 
+pub(super) fn newer_group_wire(node: &Node) -> bool {
+    newer_wire(node, "CollisionGroup", "CollisionGroupReplicate")
+}
+
+pub(super) fn newer_wire(node: &Node, public: &str, wire: &str) -> bool {
+    if node.local_overrides.contains_key(public) { return false; }
+    if let Some(p) = &node.projected {
+        return crate::physics_properties::latest_key(p.raw(),public,wire)
+            == wire;
+    }
+    node.properties.contains_key(wire) &&
+        (!node.properties.contains_key(public) ||
+            node.revisions.get(wire) > node.revisions.get(public))
+}
+
 fn read_entry_property(
     world: &World,
     id: &str,
@@ -4540,6 +5355,22 @@ fn read_entry_property(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     let class_name = entry.class_name();
+    if let Some(wire) = latest_wire_alias(key, class_name) {
+        let use_wire = if let Some(node) = entry.full_node() {
+            newer_wire(node, key, wire)
+        } else {
+            !entry_local_data(entry).is_some_and(|d| d.local_overrides.contains_key(key))
+                && entry.projected().is_some_and(|p|
+                    crate::physics_properties::latest_key(p.raw(),key,wire) == wire)
+        };
+        if use_wire {
+            let raw = read_entry_property(world,id,wire,entry)?;
+            if let Some(value) = super::world_aliases::from_wire(class_name,wire,&raw)
+                .map_err(mlua::Error::RuntimeError)? {
+                return Ok(value);
+            }
+        }
+    }
     if key == "IsLoaded" && matches!(class_name, "ImageLabel" | "ImageButton") && world.assets.image_loaded(id) {
         return Ok(Json::Bool(true));
     }
@@ -4649,6 +5480,7 @@ fn read_entry_property(
     }
     if key == "Character"
         && class_name == "Player"
+        && !projected.has_property(key)
         && overlay.is_none_or(|d| {
             d.properties.get("Character").is_none() && d.local_overrides.get("Character").is_none()
         })
@@ -4764,11 +5596,13 @@ fn session_property(world: &World, class_name: &str, key: &str) -> Option<Json> 
                 "RenderGPUFrameTime" => Some("gpuFrameMs"),
                 "SceneDrawcallCount" => Some("drawCalls"),
                 "SceneTriangleCount" => Some("triangles"),
+                "ShadowsDrawcallCount" => Some("shadowDrawCalls"),
+                "ShadowsTriangleCount" => Some("shadowTriangles"),
                 _ => None,
             };
             if let Some(field) = render_field {
                 let observed = world.snapshot.get("session_stats")?.get("render_observed")?.get(field)?;
-                return if matches!(field, "drawCalls" | "triangles") {
+                return if matches!(field, "drawCalls" | "triangles" | "shadowDrawCalls" | "shadowTriangles") {
                     observed.as_u64().map(Json::from)
                 } else {
                     observed.as_f64().filter(|x| x.is_finite() && *x >= 0.).map(Json::from)
@@ -4827,6 +5661,7 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
     // prediction pipeline see the character as soon as it exists.
     if key == "Character"
         && node.class_name == "Player"
+        && !node.projected.as_ref().is_some_and(|p| p.has_property(key))
         && node.properties.get("Character").is_none()
         && node.local_overrides.get("Character").is_none()
     {
@@ -4887,6 +5722,11 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
                         node.class_name, node.class_name
                     ))
                 });
+        }
+    }
+    if node.class_name == "Workspace" {
+        if let Some(value) = workspace_physics_setting(world, key) {
+            return Ok(value);
         }
     }
     // AnimationContent is the modern content property; AnimationId is the
@@ -5189,6 +6029,32 @@ fn computed_physics_property(key: &str) -> bool {
     )
 }
 
+// Physics reads the world without a Lua state. Resolve host snapshot values
+// after explicit properties and before constructor defaults in both stores.
+fn workspace_physics_setting(world: &World, key: &str) -> Option<Json> {
+    let raw = world.snapshot.get("client_api")?.get("workspaceSettings")?.get(key)?;
+    let finite = |v: &Json| v.as_f64().map(|v| v as f32).filter(|v| v.is_finite());
+    match key {
+        "FallHeightEnabled" | "TouchesUseCollisionGroups" => raw.as_bool().map(Json::Bool),
+        "FluidForces" => {
+            let code = super::client_data::enum_code(key, raw)?;
+            enum_item_json(key, i64::from(code))
+        }
+        "FallenPartsDestroyHeight" => Some(json!(finite(raw)? as f64)),
+        "Gravity" | "AirDensity" | "AirTurbulenceIntensity" => {
+            let value = finite(raw)?;
+            (value >= 0.).then(|| json!(value as f64))
+        }
+        "GlobalWind" => {
+            let [x, y, z] = raw.get("$vector3").unwrap_or(raw).as_array()?.as_slice() else {
+                return None;
+            };
+            Some(json!({"$vector3":[finite(x)? as f64, finite(y)? as f64, finite(z)? as f64]}))
+        }
+        _ => None,
+    }
+}
+
 fn get_property_from_projected(
     world: &World,
     class_name: &str,
@@ -5198,6 +6064,11 @@ fn get_property_from_projected(
     key: &str,
 ) -> mlua::Result<Json> {
     let received = projected.property(key).map_err(mlua::Error::RuntimeError)?;
+    if received.is_none() && !projected.has_property(key) {
+        if let Some(value) = local_properties.and_then(|props| props.local(key)) {
+            return Ok(value.clone());
+        }
+    }
     let received = received
         .filter(|value| !value.is_null() || value_object_default(class_name, key).is_none());
     if let Some(value) = received {
@@ -5238,6 +6109,11 @@ fn get_property_from_projected(
                         "property '{key}' unavailable in snapshot for {class_name} ({class_name})"
                     ))
                 });
+        }
+    }
+    if class_name == "Workspace" {
+        if let Some(value) = workspace_physics_setting(world, key) {
+            return Ok(value);
         }
     }
     if projected_complete {
@@ -5297,6 +6173,11 @@ fn get_property_from_projected(
 
 /// Engine defaults for client-side properties that replication omits.
 fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -> Option<Json> {
+    // Facial weights are client-only, even on incomplete received heads.
+    // CustomFaceControls inherits them but has no constructor defaults of its own.
+    if matches!(class, "FaceControls" | "CustomFaceControls") && face_channel(key) {
+        return instance_new_default("FaceControls", key);
+    }
     // Value objects always answer their typed empty `Value`.
     if let Some(default) = value_object_default(class, key) {
         return Some(default);
@@ -5459,10 +6340,10 @@ fn input_binding_default(key: &str) -> Option<Json> {
         "Vector2Scale" => json!({"$vector2":[1,1]}),
         "Vector3Scale" => json!({"$vector3":[1,1,1]}),
         "PressedThreshold" => json!(0.5),
-        "ReleasedThreshold" => json!(0.1),
+        "ReleasedThreshold" => json!(0.20000000298023224),
         "ResponseCurve" => json!(1),
         "Scale" => json!(1),
-        "PointerIndex" => json!(1),
+        "PointerIndex" => json!(0),
         "ClampMagnitudeToOne" => json!(true),
         "DisplayName" => json!(""),
         "Type" => json!({"$enum":{"type":"InputBindingType","name":"Automatic","value":0}}),
@@ -5632,10 +6513,24 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
     )
 }
 
+pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> {
+    match key {
+        "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
+        "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
+        "Shape" if class_is_a(class, "Part") => Some("shape"),
+        _ => super::world_aliases::mover_wire(class, key),
+    }
+}
+
 pub fn get_property_revision(ctx: &WorldRef, id: &str, key: &str) -> Option<u64> {
     let world = ctx.borrow();
     let entry = world.nodes.entry(id)?;
     let data = entry_local_data(entry);
+    if let Some(wire) = latest_wire_alias(key, entry.class_name()) {
+        let revision = |name: &str| data.and_then(|d| d.revisions.get(name).copied())
+            .or_else(|| entry.projected()?.revision(name).ok().flatten()?.as_u64());
+        return revision(key).max(revision(wire));
+    }
     if let Some(revision) = data.and_then(|node| {
         super::movement::received_joint_revision(node, key)
             .or_else(|| node.revisions.get(key).copied())
@@ -5817,6 +6712,25 @@ pub(crate) fn emit_property_changed_value(
     key: &str,
     value: Option<&Json>,
 ) -> mlua::Result<()> {
+    if key == "CanTouch" && is_a(ctx, id, "BasePart")
+        && value.and_then(Json::as_bool).or_else(|| get_property(ctx, id, key).ok()?.as_bool()) == Some(false)
+    {
+        super::frame_phases::local_physics::disable_touches(lua, ctx, id);
+        super::frame_phases::character_touch::disable_touches(lua, ctx, id);
+        super::signals::disable_touches(lua, ctx, id)?;
+        let transmitter = ctx.borrow().first_child_of_class(id, "TouchTransmitter");
+        if let Some(child) = transmitter {
+            // A received transmitter belongs to the server's hierarchy.
+            if ctx.borrow().nodes.server_owned(&child) == Some(false) {
+                destroy_instance(lua, ctx, &child)?;
+            }
+        }
+    }
+    if matches!(key, "Playing" | "Video" | "VideoContent")
+        && ctx.borrow().nodes.class_name(id) == Some("VideoFrame")
+    {
+        super::engine_methods::sync_video_frame(lua, ctx, id)?;
+    }
     // A BasePart pose is not a joint/socket edit, a ValueBase payload or
     // a derived property. Avoid repeated class walks and formatting the
     // signal key for each alias. The same two signals still fire in order.
@@ -5886,10 +6800,12 @@ fn hierarchy_changed(
     super::player_lifecycle::local_parent(lua, ctx, id, old.clone(), new.clone())?;
     super::collection_events::parent_changed(lua, ctx, id, old.clone(), new.clone())?;
     super::styling::parent_changed(lua, ctx, id, old.as_deref(), new.as_deref())?;
+    super::seats::local_edit(lua, ctx, id, old.as_deref())?;
     super::hierarchy_events::local_parent(lua, ctx, id, old, new)
 }
 
 fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
+    ctx.borrow().debris.forget(id);
     super::engine_methods::forget(lua,id);
     super::player_lifecycle::forget(lua, ctx, id);
     super::gui::forget_selection(lua, ctx, id);
@@ -5899,8 +6815,31 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
         let _ = super::remotes::cleanup_instance(lua, ctx, id);
     } else if ctx.borrow().nodes.class_name(id) == Some("Path") {
         super::pathfinding::forget(lua, ctx, id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("Path2D") {
+        let _ = super::compat_members::forget_path(lua, id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("NavigationPathFollower") {
+        super::client_0751::forget_follower(lua, id);
+    } else if matches!(ctx.borrow().nodes.class_name(id), Some("NavigationGenerator" | "NavigationMeshConfiguration")) {
+        super::client_0751::forget_navigation_object(lua, id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("AnimationPlayer") {
+        super::playback::forget_player(lua, id);
+        ctx.borrow_mut().animated_frames.remove(id);
+    } else if matches!(ctx.borrow().nodes.class_name(id), Some("HumanoidController" | "SkateboardController" | "VehicleController")) {
+        super::input::forget_controller(lua, id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("RocketPropulsion") {
+        ctx.borrow_mut().rocket_arrivals.remove(id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("InputBinding") {
+        super::input_actions::motion::forget(lua, id);
+        ctx.borrow_mut().pressed_triggers.remove(id);
+    } else if ctx.borrow().nodes.class_name(id) == Some("InputAction") {
+        ctx.borrow_mut().motion_actions.remove(id);
+        ctx.borrow_mut().pointer_impulses.remove(id);
     }
     let _ = super::signals::cleanup_instance(lua, ctx, id);
+}
+
+fn rocket_rearm_key(key: &str) -> bool {
+    matches!(key, "Target" | "TargetOffset" | "Active")
 }
 
 pub fn set_property(
@@ -5923,6 +6862,14 @@ pub fn set_property(
         _ => None,
     };
     set_property_value(lua, ctx, id, key, value)?;
+    if key == "Enabled" && matches!(ctx.borrow().nodes.class_name(id), Some("InputAction" | "InputContext")) {
+        super::input_actions::reset_disabled(lua,ctx,id)?;
+    }
+    if matches!(key, "Texture" | "TextureContent" | "ColorMap" | "ColorMapContent"
+        | "NormalMap" | "NormalMapContent" | "RoughnessMap" | "RoughnessMapContent"
+        | "MetalnessMap" | "MetalnessMapContent" | "EmissiveMaskContent") {
+        ctx.borrow_mut().assets.clear_composition(id);
+    }
     super::humanoid_health::check_neck(lua, ctx, neck)?;
     release_address_twin(ctx, id, key);
     if previous_load.is_some_and(|was| ctx.borrow().assets.image_loaded(id) != was) {
@@ -6028,9 +6975,10 @@ fn socket_report_parts(ctx: &WorldRef, sockets: &std::collections::HashSet<Strin
     graph.add_socket_targets(ctx, sockets, &mut joints);
     let w = ctx.borrow();
     let mut covered = std::collections::HashSet::default();
+    let mut members = Vec::new();
     for id in joints {
         if let Some(part) = graph.edge(&id).and_then(|e| e.a.as_deref()) {
-            let _ = graph.connected_ids(part, &mut covered);
+            let _ = graph.connected_into(part, &mut covered, &mut members);
         }
     }
     covered.into_iter()
@@ -6047,6 +6995,14 @@ fn set_property_value_watched(
     value: Json,
     watch_derived: bool,
 ) -> mlua::Result<()> {
+    let value = if key == "CollisionGroupId" && is_a(ctx,id,"BasePart") {
+        let number = value.as_f64().filter(|v| v.is_finite())
+            .ok_or_else(|| mlua::Error::RuntimeError("CollisionGroupId must be numeric".into()))? as i32;
+        if let Some(name) = super::geometry::group_name_for_id(ctx,id,number.into())? {
+            return set_property(lua,ctx,id,"CollisionGroup",Json::String(name));
+        }
+        json!(number)
+    } else { value };
     if key == "BrickColor" && is_a(ctx, id, "BasePart") {
         return set_property(
             lua,
@@ -6129,7 +7085,13 @@ fn set_property_value_watched(
             .then(|| super::material_history::capture(&w, None))
     };
     let wiring = super::audio_wiring::before_edit(lua, ctx, class.as_deref(), key);
-    let old_value = get_property(ctx, id, key).ok();
+    // A first script write still installs an override if it matches the host.
+    // Compare against what the getter exposed, not the constructor fallback.
+    let old_value = if class.as_deref() == Some("UserGameSettings") && super::services::is_game_preference(key) {
+        super::services::game_preference(lua, ctx, id, key)
+    } else {
+        get_property(ctx, id, key).ok()
+    };
     let anchor_change = key == "Anchored" && old_value.as_ref() != Some(&value)
         && value.is_boolean() && ctx.borrow().nodes.server_owned(id) == Some(false)
         && class.as_deref().is_some_and(|c| class_is_a_pub(c, "BasePart"));
@@ -6277,7 +7239,11 @@ fn set_property_value_watched(
     } else {
         // Header fields are unchanged: an untouched received record keeps its
         // shared form and gains only this data.
-        world.nodes.data_mut(id).unwrap().local_overrides.insert_ref(key, &value);
+        let data = world.nodes.data_mut(id).unwrap();
+        if key == "CollisionGroup" {
+            data.local_overrides.remove("CollisionGroupId");
+        }
+        data.local_overrides.insert_ref(key, &value);
     }
     // Capturing split/join motion can cache the pre-write graph again.
     // Observers, including live mass selectors, need the new components.
@@ -6326,7 +7292,7 @@ fn set_property_value_watched(
     }
     let changed = !old_value
         .as_ref()
-        .is_some_and(|old| attribute_value_eq(old, &value));
+        .is_some_and(|old| super::property_events::property_equal(key, old, &value));
     if key == "CurrentCamera" {
         super::camera::refresh(lua, ctx)?;
     }
@@ -6341,6 +7307,23 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if class.as_deref() == Some("RocketPropulsion") && rocket_rearm_key(key) {
+            ctx.borrow_mut().rocket_arrivals.remove(id);
+        }
+        if matches!(key, "Attachment0" | "Attachment1" | "Enabled" | "Mode" | "RelativeTo"
+            | "ReactionForceEnabled" | "ReactionTorqueEnabled")
+        {
+            super::frame_phases::local_physics::binding_changed(lua, ctx, id, key);
+        }
+        if key == "Name" && (class.as_deref() == Some("Player")
+            || (class.as_deref() == Some("Model") && ctx.borrow().nodes.parent(id).flatten()
+                .is_some_and(|parent| ctx.borrow().nodes.class_name(&parent) == Some("Workspace"))))
+        {
+            super::player_lifecycle::local_named(lua, ctx)?;
+        }
+        if key == "NodeType" && class.as_deref() == Some("AnimationNodeDefinition") {
+            super::engine_methods::reset_animation_pins(lua, ctx, id, old_value.as_ref())?;
+        }
         if (key == "Value" && class.as_deref() == Some("NumberValue"))
             || (key == "AutomaticScalingEnabled" && class.as_deref() == Some("Humanoid") && value == true)
         {
@@ -6367,6 +7350,9 @@ fn set_property_value_watched(
         derived_changed(lua, true)?;
         if key == "Source" && class.as_deref() == Some("CustomEventReceiver") {
             super::custom_events::changed(lua, ctx, id, old_value.as_ref(), &value)?;
+        }
+        if class.as_deref() == Some("Weld") && matches!(key, "Part0" | "Part1" | "Name") {
+            super::seats::local_edit(lua, ctx, id, None)?;
         }
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
@@ -6400,6 +7386,9 @@ fn set_property_value_watched(
         }
     }
     if key == "Parent" && old_parent != new_parent {
+        if let Some(previous) = old_parent.as_deref() {
+            super::frame_phases::local_physics::parent_changed(lua, ctx, id, previous);
+        }
         hierarchy_changed(lua, ctx, id, old_parent, new_parent)?;
         refresh_derived_properties(lua)?;
     }
@@ -6417,6 +7406,15 @@ fn set_property_value_watched(
     }
     if changed && key == "Generator" && class.as_deref() == Some("ProceduralModel") {
         super::engine_methods::watch_generator(lua, ctx, id)?;
+    }
+    if changed {
+        match (class.as_deref(), key, value.as_bool()) {
+            (Some("Humanoid"), "Jump", Some(true)) | (Some("Humanoid"), "Sit", Some(false)) =>
+                super::seats::local_release(lua, ctx, id, false, true)?,
+            (Some("Seat" | "VehicleSeat"), "Disabled", Some(true)) =>
+                super::seats::local_release(lua, ctx, id, true, true)?,
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -6556,10 +7554,24 @@ pub(crate) fn watch_property_signal(
     id: &str,
     key: &str,
 ) -> mlua::Result<()> {
+    if matches!(key, "Touched" | "TouchEnded") && is_a(ctx, id, "BasePart") {
+        if get_property(ctx, id, "CanTouch").is_ok_and(|v| v.as_bool() == Some(false)) {
+            return Err(mlua::Error::RuntimeError(format!("Cannot connect {key} when CanTouch is false")));
+        }
+        // Both events share one child. Give it its public name before
+        // publishing ChildAdded, without exposing an Instance.new constructor.
+        if ctx.borrow().nodes.is_live(id)
+            && ctx.borrow().first_child_of_class(id, "TouchTransmitter").is_none()
+        {
+            create_described(lua, ctx, "TouchTransmitter", Some(id),
+                Some(("TouchInterest", JsonMap::new())), None, &[], &Json::Null)?;
+        }
+    }
     super::movement::watch_attachment_signal(lua, ctx, id, key)?;
     super::styling::query::watch(lua, ctx, id, key)?;
     super::styling::events::watch(lua, ctx, id, key)?;
     super::audio_wiring::watch_signal(lua, ctx, id, key);
+    super::playback::watch_sound_load(lua, ctx, id, key)?;
     super::custom_events::watch(lua, key);
     super::joint_graph::watch_signal(lua, ctx, id, key)?;
     super::geometry::mass_events::watch_signal(lua, ctx, id, key)
@@ -7357,7 +8369,7 @@ pub(crate) fn prefers_replicated_service(class: &str) -> bool {
 
 /// The server's live instance of service `class` under the DataModel, if any.
 pub(crate) fn replicated_service_id(world: &World, class: &str) -> Option<String> {
-    let game_id = world.nodes.first_live_id_of_class("DataModel")?;
+    let game_id = world_globals::preferred_game(world)?;
     world
         .nodes
         .matching_class_ids(|node_class| node_class == class)
@@ -7452,7 +8464,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         let mut world = ctx.borrow_mut();
         // Prefer the replicated service (a real client sees the server's
         // StarterPlayer, not a copy); fall back to one made locally.
-        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let game_id = world_globals::preferred_game(&world);
         // The service this function chose before, while it is still the kind
         // it would choose: indexing `game.RunService` and the like every frame
         // otherwise listed every record of the class by a pass over the world.
@@ -7503,9 +8515,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         let mut world = ctx.borrow_mut();
         // No node cap here: services are a small fixed set, and a huge world
         // (Grow a Garden) still gets its GetService answer like on Roblox.
-        let game_id = world
-            .nodes
-            .first_live_id_of_class("DataModel")
+        let game_id = world_globals::preferred_game(&world)
             .ok_or_else(|| {
                 mlua::Error::RuntimeError(
                     "DataModel is unavailable for local service creation".into(),
@@ -7550,6 +8560,9 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         }}),
     );
     hierarchy_changed(lua, ctx, &id, None, Some(game_id))?;
+    if class == "ControllerService" {
+        super::input::ensure_humanoid_controller(lua, ctx, &id)?;
+    }
     instance(lua, ctx, &id)
 }
 
@@ -7690,7 +8703,7 @@ pub(crate) fn apply_actor_create_for_replay(
             }
         }
         if local_service_supported(&source.class_name) {
-            let expected_parent = world.nodes.first_live_id_of_class("DataModel");
+            let expected_parent = world_globals::preferred_game(&world);
             if parent.as_deref() != expected_parent.as_deref()
                 || name != source.class_name
                 || !attributes.is_empty()
@@ -7953,6 +8966,8 @@ pub fn clone_instance_tree(
         }
     }
     let mut clones = Vec::with_capacity(selected.len());
+    let mut path_copies = Vec::new();
+    let mut path2d_copies = Vec::new();
     for source_id in &selected {
         // A copy of the source, without expanding an untouched received
         // template into a cached full node: templates (StarterGui,
@@ -7991,6 +9006,29 @@ pub fn clone_instance_tree(
             None => original.properties.shared().cloned(),
         };
         properties.extend(original.local_overrides.snapshots());
+        let keys: &[&str] = match original.class_name.as_ref() {
+            "BodyForce" => &["Force"],
+            "BodyThrust" => &["Force", "Location"],
+            "BodyGyro" => &["CFrame", "MaxTorque"],
+            "BodyAngularVelocity" => &["AngularVelocity", "MaxTorque"],
+            "BodyPosition" => &["Position", "MaxForce"],
+            "BodyVelocity" => &["Velocity", "MaxForce"],
+            _ => &["CollisionGroup", "Shape", "MaterialVariant"],
+        };
+        for &key in keys {
+            if latest_wire_alias(key, &original.class_name)
+                .is_some_and(|wire| newer_wire(&original, key, wire))
+            {
+                properties.insert(key.into(), get_property(ctx, source_id, key)?);
+            }
+        }
+        // A cloned numeric group is superseded by a later named assignment.
+        // Do not resurrect it when the next clone flattens that assignment.
+        if original.local_overrides.contains_key("CollisionGroup")
+            && !original.local_overrides.contains_key("CollisionGroupId")
+        {
+            properties.remove("CollisionGroupId");
+        }
         // Flattening overrides discards the source pose and dimensions
         // needed to interpret world-space triangle vertices.
         if let Some(geometry) = properties.get_mut("CollisionGeometry") {
@@ -8026,6 +9064,15 @@ pub fn clone_instance_tree(
                 .and_then(|parent| id_map.get(parent))
                 .cloned()
         };
+        if original.class_name == "Path" {
+            path_copies.push((source_id.as_str(),id_map[source_id].as_str()));
+        } else if original.class_name == "Path2D" {
+            path2d_copies.push((source_id.as_str(), id_map[source_id].as_str()));
+        } else if original.class_name == "NavigationPathFollower" {
+            properties.insert("Status".into(), json!({"$enum":{
+                "type":"NavigationPathFollowerStatus", "name":"Ready", "value":0
+            }}));
+        }
         let clone_id = id_map[source_id].clone();
         let collection_tags = original
             .data
@@ -8075,6 +9122,8 @@ pub fn clone_instance_tree(
     let scale_state = super::movement::clone_scale_state(ctx, &id_map)?;
     let curve_state = super::curves::clone_state(ctx, &id_map)?;
     world_model_scale::check_actor_clone_journal(ctx, &clones, &scale_state, &curve_state)?;
+    super::pathfinding::clone_paths(lua,ctx,&path_copies)?;
+    super::compat_members::clone_paths(lua, &path2d_copies)?;
     // Journal creation must see the pre-style state. Share each inserted
     // entry until export, so only entries changed during registration
     // need a second Node (via the map's existing copy-on-write path).
@@ -8097,9 +9146,19 @@ pub fn clone_instance_tree(
     }
     for (source_id, clone_id) in &id_map {
         let key = match ctx.borrow().nodes.class_name(source_id) {
+            Some("NavigationPathFollower") => {
+                super::client_0751::clone_navigation_follower(lua, source_id, clone_id, &id_map);
+                continue;
+            }
+            Some("NavigationGenerator") => {
+                super::client_0751::clone_navigation_generator(lua, source_id, clone_id, &id_map);
+                continue;
+            }
             Some("Script" | "LocalScript" | "ModuleScript") => None,
             Some("HapticEffect") => Some("waveform"),
             Some("FeatureMatchingTable") => Some("features"),
+            Some("AnimationRigData") => Some("rig"),
+            Some("AnimationNodeDefinition") => Some("pins"),
             _ => continue,
         };
         if let Some(key) = key {
@@ -8158,8 +9217,8 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         }
     }
     super::custom_events::destroying(lua, ctx, &seen)?;
-    let character_candidates = removes_model.then_some(seen);
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
+    let seats = super::seats::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = journal && uses_actor_namespace(ctx);
     let base_revisions = if actor_internal_revision {
         let world = ctx.borrow();
@@ -8185,8 +9244,8 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     )?;
     super::avatar_collision::destroying(lua,ctx,&selected)?;
     super::collection_events::destroying(lua, ctx, root_id)?;
-    if let Some(ids) = character_candidates {
-        super::player_lifecycle::local_destroy(lua, ctx, &ids)?;
+    if removes_model {
+        super::player_lifecycle::local_destroy(lua, ctx, &seen)?;
     }
     for id in &selected {
         let old_parent = {
@@ -8214,8 +9273,10 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     let mut sockets = std::collections::HashSet::new();
     let mut received_sockets = std::collections::HashSet::new();
     let mut rigid_graph = None;
+    let mut removes_mover = false;
     for id in &selected {
         let w = ctx.borrow();
+        removes_mover |= matches!(w.nodes.class_name(id), Some("LinearVelocity" | "BodyVelocity"));
         if matches!(w.nodes.class_name(id), Some("Attachment"|"Bone")) {
             if w.nodes.server_owned(id) == Some(true) {
                 received_sockets.insert(id.clone());
@@ -8272,7 +9333,11 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         cleanup_destroyed_bindings(lua, ctx, id);
         ctx.borrow_mut().nodes.destroy_by_script(id);
     }
+    if removes_model {
+        super::player_lifecycle::local_named(lua, ctx)?;
+    }
     super::gc_pacing::note_removed(lua, selected.len());
+    super::seats::sync_changed(lua, ctx, seats)?;
     {
         // Only a subtree holding a script or an Actor changes which scripts run (games
         // that create and destroy parts every frame made every runnable cache rescan).
@@ -8291,18 +9356,15 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         w.material_history
             .record(material_before, after, false, sequence);
     }
-    for id in &selected {
-        ctx.borrow_mut().scale_state.remove(id);
-    }
-    for id in &selected {
+    {
         let mut w = ctx.borrow_mut();
-        w.curve_state.remove(id);
-        w.assets.remove(id);
-        w.visuals.remove(id);
-        w.scrolling.remove(id);
-        w.styling.remove(id);
-        w.fingers.remove(id);
+        w.scale_state.remove_destroyed(&seen);
+        w.curve_state.remove_destroyed(&seen);
+        for id in &selected {
+            w.release_instance_storage(id);
+        }
     }
+    drop(seen);
     if journal {
         let mut mutation = json!({"kind":"destroy","ids":selected});
         if actor_internal_revision {
@@ -8312,6 +9374,10 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     }
     resolve_instance_handle_waiters(lua, ctx)?;
     super::movement::joint_pose_changed(lua, ctx, root_id, "Parent")?;
+    // The old parent is no longer reachable by a character ancestry check.
+    if removes_mover || !sockets.is_empty() || !received_sockets.is_empty() {
+        super::movement::refresh_movers(lua, ctx)?;
+    }
     for motion in splits {
         motion.apply(lua, ctx)?;
     }
@@ -8578,57 +9644,74 @@ fn try_luau_property_from_stub(
     None
 }
 
+// Borrow headers directly. Brent's doubling checkpoints detect malformed
+// parent cycles in constant space without a second lookup per level.
+struct ParentPath<'a> {
+    world: &'a World,
+    start: &'a str,
+    current: Option<&'a str>,
+    checkpoint: &'a str,
+    steps: usize,
+    cycle: bool,
+}
+
+impl<'a> ParentPath<'a> {
+    fn new(world: &'a World, start: &'a str) -> Self {
+        Self { world, start, current: Some(start), checkpoint: start, steps: 0, cycle: false }
+    }
+
+    fn advance(&mut self) {
+        self.follow(self.current.and_then(|id| self.world.nodes.entry(id)?.parent_ref()));
+    }
+
+    fn follow(&mut self, parent: Option<&'a str>) {
+        self.current = parent;
+        let Some(id) = parent else { return };
+        self.steps += 1;
+        if id == self.start || id == self.checkpoint || self.steps > 400_000 {
+            self.cycle = true;
+            self.current = None;
+        } else if self.steps.is_power_of_two() {
+            self.checkpoint = id;
+        }
+    }
+}
+
+/// Self followed by parents, stopping at a missing or destroyed record.
+/// Joint consumers use the same ancestry budget as attachment transforms.
+pub(super) fn live_attachment_path<'a>(world: &'a World, start: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut path = ParentPath::new(world, start);
+    std::iter::from_fn(move || {
+        let id = path.current?;
+        let entry = world.nodes.entry(id)?;
+        if entry.destroyed() { return None; }
+        path.follow(entry.parent_ref());
+        Some(id)
+    }).take(100_000)
+}
+
+pub(super) fn input_context(ctx:&WorldRef, id:&str)->Option<String> {
+    find_ancestor_matching(&ctx.borrow(), id, false, |_, entry| {
+        if entry.destroyed() { Some(false) }
+        else { (entry.class_name()=="InputContext").then_some(true) }
+    })
+}
+
 fn find_ancestor_matching(
     world: &World,
     start_id: &str,
     include_self: bool,
     pred: impl Fn(&str, &world_nodes::NodeEntry) -> Option<bool>,
 ) -> Option<String> {
-    let mut current: Option<std::borrow::Cow<'_, str>> = if include_self {
-        Some(std::borrow::Cow::Borrowed(start_id))
-    } else {
-        world.nodes.parent_str(start_id).flatten()
-    };
-    let mut inline_seen = [""; 16];
-    let mut inline_len = 0usize;
-    let mut overflow_seen: Option<std::collections::HashSet<String>> = None;
-    while let Some(id) = current {
-        if let Some(ref mut set) = overflow_seen {
-            if !set.insert(id.as_ref().to_owned()) {
-                break;
-            }
-        } else if let std::borrow::Cow::Borrowed(borrowed) = id {
-            if inline_seen[..inline_len].contains(&borrowed) {
-                break;
-            }
-            if inline_len < inline_seen.len() {
-                inline_seen[inline_len] = borrowed;
-                inline_len += 1;
-            } else {
-                let mut set = std::collections::HashSet::with_capacity(32);
-                for &item in &inline_seen {
-                    set.insert(item.to_owned());
-                }
-                set.insert(borrowed.to_owned());
-                overflow_seen = Some(set);
-            }
-        } else {
-            let mut set = std::collections::HashSet::with_capacity(32);
-            for &item in &inline_seen[..inline_len] {
-                set.insert(item.to_owned());
-            }
-            set.insert(id.as_ref().to_owned());
-            overflow_seen = Some(set);
-        }
-        let Some(entry) = world.nodes.entry(id.as_ref()) else {
-            break;
-        };
-        match pred(id.as_ref(), entry) {
-            Some(true) => return Some(id.into_owned()),
+    let mut path = ParentPath::new(world, start_id);
+    if !include_self { path.advance(); }
+    while let Some(id) = path.current {
+        let entry = world.nodes.entry(id)?;
+        match pred(id, entry) {
+            Some(true) => return Some(id.to_owned()),
             Some(false) => break,
-            None => {}
+            None => path.follow(entry.parent_ref()),
         }
-        current = entry.parent_str();
     }
     None
 }
@@ -9321,12 +10404,25 @@ impl UserData for InstanceHandle {
         });
         methods.add_method("GetChildren", |lua, this, ()| {
             let ctx = this.ctx()?;
+            let shared = {
+                let w = ctx.borrow();
+                w.nodes.shared_children(&this.id, &w.node_order)
+            };
+            if let Some(ids) = shared {
+                return instance_array(lua, &ctx, &ids);
+            }
             let ids = children(&ctx, &this.id);
             instance_array(lua, &ctx, &ids)
         });
         methods.add_method("GetDescendants", |lua, this, ()| {
             let ctx = this.ctx()?;
-            let out = descendants(&ctx, &this.id);
+            // Hold shared IDs across Lua allocations without keeping the
+            // world borrowed or copying every descendant's string.
+            let out = {
+                let w = ctx.borrow();
+                w.nodes.map_descendants(&this.id, &w.node_order, |_| false, 400_000, Arc::clone)
+                    .unwrap_or_else(|| world_descendants(&w, &this.id).into_iter().map(Arc::from).collect())
+            };
             if out.len() > 400_000 {
                 return Err(mlua::Error::RuntimeError(
                     "descendant limit exceeded".into(),
@@ -9476,13 +10572,7 @@ impl UserData for InstanceHandle {
                         None => Ok(Value::Nil),
                     };
                 }
-                let id = {
-                    let candidates = descendants(&ctx, &this.id);
-                    let world = ctx.borrow();
-                    candidates
-                        .into_iter()
-                        .find(|id| world.nodes.name_matches(id, &name))
-                };
+                let id = ctx.borrow().first_descendant(&this.id, world_nodes::DescendantQuery::Name, &name);
                 match id {
                     Some(id) => instance(lua, &ctx, &id),
                     None => Ok(Value::Nil),
@@ -9495,19 +10585,8 @@ impl UserData for InstanceHandle {
                 // Roblox's FindFirstChildOfClass has one parameter: a second
                 // argument is ignored and only children are searched.
                 let class = class.text(lua, 1)?;
-                let recursive = false;
                 let ctx = this.ctx()?;
-                let candidates = if recursive {
-                    descendants(&ctx, &this.id)
-                } else {
-                    children(&ctx, &this.id)
-                };
-                let id = {
-                    let world = ctx.borrow();
-                    candidates
-                        .into_iter()
-                        .find(|id| world.nodes.class_name(id) == Some(class.as_str()))
-                };
+                let id = ctx.borrow().first_child_of_class(&this.id, &class);
                 match id {
                     Some(id) => instance(lua, &ctx, &id),
                     None => Ok(Value::Nil),
@@ -9520,19 +10599,14 @@ impl UserData for InstanceHandle {
                 let class = class.text(lua, 1)?;
                 let recursive = recursive.get(lua)?;
                 let ctx = this.ctx()?;
-                let candidates = if recursive {
-                    descendants(&ctx, &this.id)
-                } else {
-                    children(&ctx, &this.id)
-                };
                 let id = {
                     let world = ctx.borrow();
-                    candidates.into_iter().find(|id| {
-                        world
-                            .nodes
-                            .class_name(id)
-                            .is_some_and(|node_class| class_is_a(node_class, &class))
-                    })
+                    if recursive {
+                        world.first_descendant(&this.id, world_nodes::DescendantQuery::IsA, &class)
+                    } else {
+                        world.nodes.first_matching_child(&this.id, &world.node_order,
+                            |entry| class_is_a(entry.class_name(), &class))
+                    }
                 };
                 match id {
                     Some(id) => instance(lua, &ctx, &id),
@@ -9573,20 +10647,7 @@ impl UserData for InstanceHandle {
                 .map_err(|_| mlua::Error::RuntimeError("expected Instance".into()))?
                 .id
                 .clone();
-            let world = ctx.borrow();
-            let mut current = world.nodes.parent_str(&this.id).flatten();
-            let mut seen = 0;
-            while let Some(id) = current {
-                if id.as_ref() == &*parent {
-                    return Ok(true);
-                }
-                current = world.nodes.parent_str(id.as_ref()).flatten();
-                seen += 1;
-                if seen > 400_000 {
-                    break;
-                }
-            }
-            Ok(false)
+            Ok(is_inside(&ctx, &this.id, &parent))
         });
         methods.add_method("IsAncestorOf", |lua, this, args: MultiValue| {
             // Roblox (checked): no argument is "Argument 1 missing or nil",
@@ -9610,20 +10671,7 @@ impl UserData for InstanceHandle {
                 .map_err(|_| mlua::Error::RuntimeError("expected Instance".into()))?
                 .id
                 .clone();
-            let world = ctx.borrow();
-            let mut current = world.nodes.parent_str(&descendant).flatten();
-            let mut seen = 0;
-            while let Some(id) = current {
-                if id.as_ref() == &*this.id {
-                    return Ok(true);
-                }
-                current = world.nodes.parent_str(id.as_ref()).flatten();
-                seen += 1;
-                if seen > 400_000 {
-                    break;
-                }
-            }
-            Ok(false)
+            Ok(is_inside(&ctx, &descendant, &this.id))
         });
         methods.add_method("Destroy", |lua, this, ()| {
             let ctx = this.ctx()?;
@@ -9758,15 +10806,16 @@ impl UserData for InstanceHandle {
             // Roblox (checked): an unknown property name errors.
             let ctx = this.ctx()?;
             let class = ctx.borrow().nodes.class_name(&this.id).map(str::to_owned);
-            if let Some(class) = class {
-                if super::reflection::class(&class).is_some()
-                    && super::reflection::property(&class, &property).is_none()
+            if let Some(class) = class.as_deref() {
+                if super::reflection::class(class).is_some()
+                    && super::reflection::property(class, &property).is_none()
                 {
                     return Err(mlua::Error::RuntimeError(format!(
                         "{property} is not a valid property name."
                     )));
                 }
             }
+            let property = mover_property(class.as_deref().unwrap_or_default(), &property);
             super::signals::signal(lua, &ctx, &this.id, &format!("property:{property}"))
         });
         methods.add_method(
@@ -9795,17 +10844,14 @@ impl UserData for InstanceHandle {
                     )));
                 }
                 if let Some(node) = entry.full_node() {
-                    Some(node.attributes.clone())
+                    node.attributes.clone()
                 } else if let Some(data) = entry.overlay_data() {
-                    Some(data.attributes.clone())
+                    data.attributes.clone()
                 } else {
-                    None
+                    entry.projected_attributes()
                 }
             };
-            let Some(attributes) = attributes else {
-                return lua.create_table();
-            };
-            let table = lua.create_table_with_capacity(attributes.len(), 0)?;
+            let table = lua.create_table_with_capacity(0, attributes.len())?;
             for (key, value) in &attributes {
                 table.set(key.as_str(), value_from_json(lua, &ctx, value)?)?;
             }
@@ -9816,114 +10862,35 @@ impl UserData for InstanceHandle {
             |lua, this, (name, value): (RString, Value)| {
                 require_serial(lua, &this.ctx()?, "SetAttribute")?;
                 let name = name.text(lua, 1)?;
-                // Roblox (checked): clearing an attribute (nil, or a value
-                // read as nil) under a name no attribute can have is a no-op;
-                // only the RBX prefix still errors.
-                let clears = match &value {
-                    Value::Nil | Value::Thread(_) => true,
-                    Value::UserData(_) | Value::LightUserData(_) => {
-                        matches!(luau_typeof(lua, &value).as_str(), "Enum" | "Enums" | "userdata")
-                    }
-                    _ => false,
-                };
-                if clears
-                    && !name.starts_with("RBX")
-                    && (name.is_empty()
-                        || name.len() > 100
-                        || name.chars().any(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(c))))
-                {
+                let Some((value, json)) = checked_attribute(lua, &name, value)? else {
                     return Ok(());
-                }
-                // Roblox's own messages (checked on a live server).
-                if name.is_empty() {
-                    return Err(mlua::Error::RuntimeError("Attribute name cannot be empty (\"\")".into()));
-                }
-                if name.len() > 100 {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Attribute name exceeds 100 character limit (\"{name}\")"
-                    )));
-                }
-                if let Some(bad) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(*c))) {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Attribute name contains illegal character '{bad}' (\"{name}\")"
-                    )));
-                }
-                if name.starts_with("RBX") {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Attempt to assign attribute {name}. CoreScript permission required"
-                    )));
-                }
-                // Roblox (checked on a server, every datatype): these types
-                // are stored; a thread, the Enum/Enums objects and a newproxy
-                // clear the attribute like nil; anything else is "<T> is not a
-                // supported attribute type".
-                let mut value = value;
-                let unsupported = match &value {
-                    Value::Table(_) => Some(super::arg_cast::cast_source_name(lua, &value)),
-                    Value::Function(_) => Some("Function".to_owned()),
-                    Value::Buffer(_) => Some("buffer".to_owned()),
-                    Value::Thread(_) => {
-                        value = Value::Nil;
-                        None
-                    }
-                    Value::UserData(_) | Value::LightUserData(_) => match luau_typeof(lua, &value).as_str() {
-                        "Instance" | "Vector3" | "Vector2" | "CFrame" | "Color3" | "BrickColor" | "UDim"
-                        | "UDim2" | "Rect" | "NumberRange" | "NumberSequence" | "ColorSequence" | "Font"
-                        | "EnumItem" | "TweenInfo" => None,
-                        "Enum" | "Enums" | "userdata" => {
-                            value = Value::Nil;
-                            None
-                        }
-                        "RBXScriptSignal" => Some("EventInstance".to_owned()),
-                        "RBXScriptConnection" => Some("Connection".to_owned()),
-                        other => Some(other.to_owned()),
-                    },
-                    _ => None,
                 };
-                if let Some(kind) = unsupported {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "{kind} is not a supported attribute type"
-                    )));
-                }
                 let ctx = this.ctx()?;
-                let mut json = super::values::to_json(lua, &value)?;
-                if let Some(id) = instance_id(&value) {
-                    json = json!({"$instance_handle":id});
-                }
                 let mut world = ctx.borrow_mut();
                 let actor_internal_revision = world.local_namespace.starts_with("local:actor:");
                 let node = world.nodes.get_mut(&this.id).ok_or_else(|| {
                     mlua::Error::RuntimeError("instance is not in this world".into())
                 })?;
                 let base_local_revision = node.local_revision;
-                let mut attributes = crate::engine_attributes::AttributeStore::from_snapshot(
-                    Json::Object(node.attributes.to_map()),
-                    node.attributes_known,
-                )
-                .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
-                let changed = attributes
-                    .set(
-                        &name,
-                        if matches!(value, Value::Nil) {
-                            None
-                        } else {
-                            Some(json.clone())
-                        },
-                    )
-                    .map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
-                if changed || node.attributes_known != attributes.is_known() {
-                    let next_attrs = attributes
-                        .snapshot()
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                    if !next_attrs.is_empty()
-                        || node.data.is_some()
-                        || projected_has_non_empty_metadata(node.projected.as_ref())
-                    {
-                        node.attributes = next_attrs.into();
+                // Update only this key. Unknown snapshots keep an explicit
+                // nil tombstone to distinguish a clear from missing data.
+                let next = (!matches!(value, Value::Nil)).then_some(&json);
+                let old = node.attributes.get(&name);
+                crate::engine_attributes::validate_local_write(
+                    &name, next, old.is_some(), node.attributes_known, node.attributes.len(),
+                ).map_err(|error| mlua::Error::RuntimeError(error.to_string()))?;
+                let changed = match (old, next) {
+                    (Some(old), Some(next)) => !super::property_events::property_equal("Value", old, next),
+                    (None, Some(_)) => true,
+                    (Some(old), None) => !old.is_null(),
+                    (None, None) => !node.attributes_known,
+                };
+                if next.is_none() && node.attributes_known {
+                    if old.is_some() {
+                        node.attributes.remove(&name);
                     }
-                    node.attributes_known = attributes.is_known();
+                } else if changed {
+                    node.attributes.insert(name.clone(), json.clone());
                 }
                 if changed {
                     world.local_revision = world.local_revision.wrapping_add(1).max(1);
@@ -9949,6 +10916,85 @@ impl UserData for InstanceHandle {
             },
         );
     }
+}
+
+/// Shared by world instances and engine-owned playback objects. None means
+/// a no-op clear; a nil value in the returned pair means remove the key.
+pub(super) fn checked_attribute(lua: &Lua, name: &str, value: Value) -> mlua::Result<Option<(Value, Json)>> {
+    // Roblox (checked): clearing an attribute (nil, or a value
+    // read as nil) under a name no attribute can have is a no-op;
+    // only the RBX prefix still errors.
+    let clears = match &value {
+        Value::Nil | Value::Thread(_) => true,
+        Value::UserData(_) | Value::LightUserData(_) => {
+            matches!(luau_typeof(lua, &value).as_str(), "Enum" | "Enums" | "userdata")
+        }
+        _ => false,
+    };
+    if clears
+        && !name.starts_with("RBX")
+        && (name.is_empty()
+            || name.len() > 100
+            || name.chars().any(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(c))))
+    {
+        return Ok(None);
+    }
+    // Roblox's own messages (checked on a live server).
+    if name.is_empty() {
+        return Err(mlua::Error::RuntimeError("Attribute name cannot be empty (\"\")".into()));
+    }
+    if name.len() > 100 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Attribute name exceeds 100 character limit (\"{name}\")"
+        )));
+    }
+    if let Some(bad) = name.chars().find(|c| !(c.is_ascii_alphanumeric() || "_./-".contains(*c))) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Attribute name contains illegal character '{bad}' (\"{name}\")"
+        )));
+    }
+    if name.starts_with("RBX") {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Attempt to assign attribute {name}. CoreScript permission required"
+        )));
+    }
+    // Roblox (checked on a server, every datatype): these types
+    // are stored; a thread, the Enum/Enums objects and a newproxy
+    // clear the attribute like nil; anything else is "<T> is not a
+    // supported attribute type".
+    let mut value = value;
+    let unsupported = match &value {
+        Value::Table(_) => Some(super::arg_cast::cast_source_name(lua, &value)),
+        Value::Function(_) => Some("Function".to_owned()),
+        Value::Buffer(_) => Some("buffer".to_owned()),
+        Value::Thread(_) => {
+            value = Value::Nil;
+            None
+        }
+        Value::UserData(_) | Value::LightUserData(_) => match luau_typeof(lua, &value).as_str() {
+            "Instance" | "Vector3" | "Vector2" | "CFrame" | "Color3" | "BrickColor" | "UDim"
+            | "UDim2" | "Rect" | "NumberRange" | "NumberSequence" | "ColorSequence" | "Font"
+            | "EnumItem" | "TweenInfo" => None,
+            "Enum" | "Enums" | "userdata" => {
+                value = Value::Nil;
+                None
+            }
+            "RBXScriptSignal" => Some("EventInstance".to_owned()),
+            "RBXScriptConnection" => Some("Connection".to_owned()),
+            other => Some(other.to_owned()),
+        },
+        _ => None,
+    };
+    if let Some(kind) = unsupported {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{kind} is not a supported attribute type"
+        )));
+    }
+    let mut json = super::values::to_json(lua, &value)?;
+    if let Some(id) = instance_id(&value) {
+        json = json!({"$instance_handle":id});
+    }
+    Ok(Some((value, json)))
 }
 
 /// True when the class declares this property as an Enum in the schema.
@@ -10129,18 +11175,13 @@ fn body_part_arg(ctx: &WorldRef, method: &str, args: MultiValue) -> mlua::Result
 }
 
 pub(super) fn is_inside(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
+    if id == ancestor { return false; }
     let world = ctx.borrow();
-    let mut current = world.nodes.parent(id).flatten();
-    let mut hops = 0;
-    while let Some(parent) = current {
-        if parent == ancestor {
-            return true;
-        }
-        hops += 1;
-        if hops > 256 {
-            return false;
-        }
-        current = world.nodes.parent(&parent).flatten();
+    let mut path = ParentPath::new(&world, id);
+    path.advance();
+    while let Some(parent) = path.current {
+        if parent == ancestor { return true; }
+        path.advance();
     }
     false
 }
@@ -10612,6 +11653,87 @@ mod nodemap_fast_path_tests {
     use rove_client_core::{schema::Schema, world::WorldStore};
 
     #[test]
+    fn early_fields_obey_nil_remove_and_duplicate_create_boundaries() {
+        let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+        w.tolerate_unknown_sets = true;
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"set","id":"p","sequence":1,"fields":{"Character":"old","Parent":"old"}},
+            {"kind":"set","id":"q","sequence":2,"fields":{"Character":"old","Parent":"old"}}
+        ]}), None).unwrap();
+        let ctx = Rc::new(RefCell::new(w));
+        let rows = json!([
+            {"kind":"set","id":"p","sequence":3,"fields":{"Character":"stale","Parent":"new"},"key":"Character","value":null},
+            {"kind":"remove","ids":["q"],"sequence":4},
+            {"kind":"set_property","id":"q","sequence":5,"property":"Character","value":"new"},
+            {"kind":"create","sequence":6,"node":{"id":"p","class_name":"Player"}},
+            {"kind":"create","sequence":7,"node":{"id":"q","class_name":"Player"}},
+            {"kind":"create","sequence":8,"node":{"id":"p","class_name":"Player"}}
+        ]);
+        let fields = early_fields(&ctx, rows.as_array().unwrap(), 2);
+        assert_eq!(fields.parents, HashMap::from([(3, "new".to_owned())]));
+        assert_eq!(fields.players[&3].get("Character"), Some(&Json::Null));
+        assert_eq!(fields.players[&4]["Character"], "new");
+        assert_eq!(fields.players.len(), 2);
+    }
+
+    #[test]
+    #[ignore = "manual event planning benchmark"]
+    fn bench_early_fields() {
+        let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+        w.tolerate_unknown_sets = true;
+        let ctx = Rc::new(RefCell::new(w));
+        let mut rows = (1..=10000).map(|seq| json!({
+            "kind":"set","sequence":seq,"id":"p","fields":{"Transparency":0.5}
+        })).collect::<Vec<_>>();
+        rows.push(json!({"kind":"create","sequence":10001,"node":{"id":"p","class_name":"Player"}}));
+        let start = Instant::now();
+        for _ in 0..25 {
+            std::hint::black_box(early_fields(&ctx, &rows, 0));
+        }
+        eprintln!("25 batches of 10000 updates: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn pending_sets_budget_evicts_oldest_and_releases_on_remove() {
+        let mut queue = PendingSets::default();
+        let payload = json!("x".repeat(PendingSets::LIMIT / 2));
+        queue.insert_new("older", "Value", 1, &payload);
+        assert!(queue.by_id.contains_key("older"));
+        queue.insert_new("newer", "Value", 2, &payload);
+        assert!(!queue.by_id.contains_key("older"));
+        assert!(queue.by_id.contains_key("newer"));
+        assert!(queue.bytes <= PendingSets::LIMIT);
+        let fork = queue.clone();
+        assert!(Arc::ptr_eq(&queue.by_id["newer"]["Value"].value, &fork.by_id["newer"]["Value"].value));
+        queue.remove("newer");
+        assert_eq!(queue.bytes, 0);
+        assert!(queue.order.is_empty());
+        assert_eq!(fork.by_id["newer"]["Value"].sequence, 2);
+    }
+
+    #[test]
+    fn pending_sets_coalesce_repeated_updates_before_creation() {
+        let mut world = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]}), None).unwrap();
+        world.tolerate_unknown_sets = true;
+        for batch in 0..4 {
+            let actions = (1..=500).map(|i| {
+                let seq = batch * 500 + i;
+                json!({"kind":"set","id":"late","sequence":seq,"fields":{"Value":seq},
+                    "property":"Value","value":seq + 1})
+            }).collect::<Vec<_>>();
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":(batch+1)*500,"actions":actions}), None).unwrap();
+            assert_eq!(world.pending_sets.by_id["late"].len(), 1);
+            assert_eq!(world.pending_sets.order.len(), 1);
+        }
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":2001,"actions":[
+            {"kind":"create","sequence":2001,"node":{"id":"late","class_name":"IntValue"}}
+        ]}), None).unwrap();
+        assert_eq!(world.nodes["late"].properties.get("Value"), Some(&json!(2001)));
+        assert_eq!(world.nodes["late"].revisions.get("Value"), Some(&2000));
+        assert!(world.pending_sets.order.is_empty());
+    }
+
+    #[test]
     fn plain_part_templates_match_the_full_clone_path() -> mlua::Result<()> {
         use crate::rust_host::property_map::PropertyMap;
         let ctx = Rc::new(RefCell::new(World::from_snapshot(&json!({"version":1,"nodes":[
@@ -10785,8 +11907,21 @@ mod nodemap_fast_path_tests {
         assert!(!world.borrow().nodes.is_materialized("p1"));
         assert!(!world.borrow().nodes.is_materialized("p2"));
 
-        let remove_delta = json!({"version":1,"delta":true,"sequence":4,"actions":[
-            {"kind":"remove","sequence":4,"id":"p2"}
+        let attr_delta = json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"attribute","sequence":4,"id":"p1","attribute_update":{"name":"Score","known":true,"value":42}}
+        ]});
+        store.apply_delta(&attr_delta).unwrap();
+        let attr_view = SharedWorldView::projected(store.view(), context.clone());
+        apply_delta_with_lua(&lua, &world, &attr_delta, Some(&attr_view)).unwrap();
+        lua.load(r#"
+            local p = workspace.Group.Wall1
+            assert(p:GetAttribute("Score") == 42, "single")
+            assert(p:GetAttributes().Score == 42, "all")
+        "#).exec().unwrap();
+        assert!(!world.borrow().nodes.is_materialized("p1"));
+
+        let remove_delta = json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"remove","sequence":5,"id":"p2"}
         ]});
         store.apply_delta(&remove_delta).unwrap();
         let view3 = SharedWorldView::projected(store.view(), context);
@@ -10794,6 +11929,11 @@ mod nodemap_fast_path_tests {
         assert!(!world.borrow().nodes.is_materialized("p1"));
         assert!(!world.borrow().nodes.is_materialized("p2"));
         assert!(!world.borrow().nodes.is_live("p2"));
+        lua.load(r#"
+            local p = workspace.Group.Wall1
+            p:SetAttribute("Extra", true)
+            assert(p:GetAttribute("Score") == 42 and p:GetAttributes().Extra, "local edit")
+        "#).exec().unwrap();
 
         let updated: f64 = lua
             .load("return workspace.Group.Wall1.Transparency")
@@ -11013,7 +12153,7 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
             .ok_or_else(|| {
                 mlua::Error::RuntimeError("instance is not in this world".into())
             })?;
-        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let game_id = world_globals::preferred_game(&world);
         let is_settings = receiver_class == "UserSettings";
         (
             receiver_class,
@@ -11102,7 +12242,7 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
             mlua::Error::RuntimeError("instance is not in this world".into())
         })?;
         let is_settings = receiver_class == "UserSettings";
-        let game_id = world.nodes.first_live_id_of_class("DataModel");
+        let game_id = world_globals::preferred_game(&world);
         let mapped = if prefers_replicated_service(&name) {
             replicated_service_id(&world, &name).or_else(|| world.services.get(&name).cloned())
         } else {

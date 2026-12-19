@@ -71,12 +71,121 @@ const CORE_GUI_ALL_KNOWN_TYPES: &[&str] = &[
     "ExperienceShop",
 ];
 
+#[derive(Clone)]
+enum DebrisTarget {
+    Node(String),
+    // Keep the handle until expiry, but never keep an Actor VM alive.
+    Playback(mlua::WeakLua, mlua::AnyUserData, usize),
+}
+
+impl DebrisTarget {
+    fn live(&self, world: &world::World) -> bool {
+        match self {
+            Self::Node(id) => world.nodes.is_live(id),
+            Self::Playback(owner, handle, _) => owner.try_upgrade()
+                .is_some_and(|_vm| super::playback::playback_key(handle, None).is_some()),
+        }
+    }
+
+    fn destroy(self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        match self {
+            Self::Node(id) => world::destroy_instance(lua, ctx, &id),
+            Self::Playback(owner, handle, _) => match owner.try_upgrade() {
+                Some(vm) => super::playback::destroy_playback(&vm, &handle),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
 struct ScheduledDebris {
-    instance_id: String,
+    target: DebrisTarget,
     deadline: Instant,
 }
 
-type DebrisQueues = Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, VecDeque<ScheduledDebris>)>>>;
+#[derive(Default)]
+struct DebrisQueue {
+    items: VecDeque<ScheduledDebris>,
+    // Actor overflow can evict objects absent from its private graph.
+    // The root consumes these in FIFO order even if the Actor exits.
+    evicted: Vec<DebrisTarget>,
+    next: Option<Instant>,
+    idle_deadline: super::scheduler::IdleDeadline,
+}
+
+// Registered at service installation, before script callbacks. World instances
+// outlive Actor shutdown; only playback handles are local to that VM.
+struct PlaybackTimers {
+    owner: mlua::WeakLua,
+    queue: Weak<RefCell<DebrisQueue>>,
+}
+
+impl Drop for PlaybackTimers {
+    fn drop(&mut self) {
+        let Some(queue) = self.queue.upgrade() else { return };
+        let Ok(mut queue) = queue.try_borrow_mut() else { return };
+        queue.remove_matching(|target| matches!(target, DebrisTarget::Playback(vm, _, _)
+            if vm == &self.owner));
+    }
+}
+
+// Actor VMs can disappear before the deadline. Only the root drains the
+// shared queue, after the Actor's mutations have reached the root graph.
+#[derive(Default)]
+pub(super) struct Debris {
+    queue: Rc<RefCell<DebrisQueue>>,
+    actor: bool,
+}
+
+impl Debris {
+    pub(super) fn next_deadline(&self, cutoff: Instant) -> Option<Instant> {
+        let queue = self.queue.borrow();
+        queue.idle_deadline.eligible(queue.next, cutoff,
+            queue.items.iter().map(|item| item.deadline))
+    }
+
+    pub(super) fn fork_for_actor(&self) -> Self {
+        Self { queue: self.queue.clone(), actor: true }
+    }
+
+    pub(super) fn forget(&self, id: &str) {
+        if self.actor { return; }
+        self.queue.borrow_mut().remove_matching(|target| matches!(target, DebrisTarget::Node(key) if key == id));
+    }
+
+    // Playback IDs are VM-local. Match the owning VM and the underlying
+    // state, without borrowing userdata during a destruction callback.
+    pub(super) fn forget_playback(&self, lua: &Lua, key: usize) {
+        let owner = lua.weak();
+        self.queue.borrow_mut().remove_matching(|target| matches!(target, DebrisTarget::Playback(vm, _, k)
+            if *k == key && vm == &owner));
+    }
+}
+
+impl DebrisQueue {
+    fn remove_matching(&mut self, matches_target: impl Fn(&DebrisTarget) -> bool) {
+        let queue = self;
+        if queue.items.is_empty() && queue.evicted.is_empty() { return; }
+        let mut removed_first = false;
+        let old_len = queue.items.len();
+        let first = queue.next;
+        queue.items.retain(|item| {
+            if !matches_target(&item.target) { return true; }
+            removed_first |= Some(item.deadline) == first;
+            false
+        });
+        if queue.items.len() != old_len {
+            queue.idle_deadline.reset();
+        }
+        if removed_first {
+            queue.next = queue.items.iter().map(|item| item.deadline).min();
+        }
+        queue.evicted.retain(|pending| !matches_target(pending));
+        if queue.items.is_empty() && queue.evicted.is_empty() {
+            *queue = DebrisQueue::default();
+        }
+    }
+}
 type PlayerMouseCache = Rc<RefCell<HashMap<(usize, String), String>>>;
 
 struct RunServiceState {
@@ -241,8 +350,14 @@ struct TeleportServiceState {
     options_data: HashMap<String, Json>,
 }
 
+#[derive(Default)]
+struct TeleportSlot {
+    state: Option<TeleportServiceState>,
+    pending: Option<crate::live_runtime::TeleportPayload>,
+}
+
 type TeleportServiceStates =
-    Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, TeleportServiceState)>>>;
+    Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, TeleportSlot)>>>;
 
 struct WorkspaceRuntimeState {
     base_instant: Instant,
@@ -278,22 +393,15 @@ struct DataModelRuntimeState {
 type DataModelRuntimeStates =
     Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, DataModelRuntimeState)>>>;
 
-#[derive(Clone)]
-struct PhysicsCollisionGroupRow {
-    id: u8,
-    mask: u32,
-    name: String,
-}
+use super::geometry::GroupRow as PhysicsCollisionGroupRow;
 
 struct PhysicsServiceState {
-    initialized: bool,
     rows: Vec<PhysicsCollisionGroupRow>,
 }
 
 impl Default for PhysicsServiceState {
     fn default() -> Self {
         Self {
-            initialized: false,
             rows: vec![PhysicsCollisionGroupRow {
                 id: 0,
                 mask: u32::MAX,
@@ -571,6 +679,20 @@ fn with_teleport_service_state<R>(
     ctx: &WorldRef,
     f: impl FnOnce(&mut TeleportServiceState) -> R,
 ) -> R {
+    with_teleport_slot(lua, ctx, |slot| {
+        let state = slot.state.get_or_insert_with(|| TeleportServiceState::from_arrival(lua, ctx));
+        if let Some(payload) = slot.pending.take() {
+            state.merge_handoff(payload);
+        }
+        f(state)
+    })
+}
+
+fn with_teleport_slot<R>(
+    lua: &Lua,
+    ctx: &WorldRef,
+    f: impl FnOnce(&mut TeleportSlot) -> R,
+) -> R {
     if lua.app_data_ref::<TeleportServiceStates>().is_none() {
         lua.set_app_data(TeleportServiceStates::default());
     }
@@ -590,7 +712,7 @@ fn with_teleport_service_state<R>(
     }
     let (_, state) = states
         .entry(key)
-        .or_insert_with(|| (weak, TeleportServiceState::from_arrival(lua, ctx)));
+        .or_insert_with(|| (weak, TeleportSlot::default()));
     f(state)
 }
 
@@ -630,61 +752,102 @@ fn with_workspace_runtime_state<R>(
     f(state)
 }
 
-fn debris_queues(lua: &Lua) -> DebrisQueues {
-    if lua.app_data_ref::<DebrisQueues>().is_none() {
-        lua.set_app_data(DebrisQueues::default());
-    }
-    lua.app_data_ref::<DebrisQueues>()
-        .expect("debris queue installed")
-        .clone()
-}
-
 fn world_key(ctx: &WorldRef) -> usize {
     Rc::as_ptr(ctx) as usize
 }
 
-/// Pump delayed local Debris destruction from the host's world tick.
+/// Session-wide dismissal with a per-VM notification cursor. A VM created
+/// after dismissal inherits the state without replaying old events.
+#[derive(Default)]
+pub(super) struct LoadingScreen {
+    state: std::rc::Rc<std::cell::Cell<u8>>,
+    seen: u8,
+}
+
+// Early loading scripts may still be waiting on the local service that
+// GetService returned before the server's container was available.
+pub(super) fn fire_loading_event(lua: &Lua, ctx: &WorldRef, event: &str) -> mlua::Result<()> {
+    let ids = {
+        let world = ctx.borrow();
+        let current = world.services.get("ReplicatedFirst");
+        let received = world::replicated_service_id(&world, "ReplicatedFirst");
+        let mut ids = world.nodes.class_ids("ReplicatedFirst");
+        ids.retain(|id| world.nodes.is_live(id) &&
+            (Some(id) == current || Some(id) == received.as_ref() || world.nodes.server_owned(id) == Some(false)));
+        ids
+    };
+    for id in ids {
+        super::signals::fire(lua, ctx, &id, event, MultiValue::new())?;
+    }
+    Ok(())
+}
+
+impl LoadingScreen {
+    const REQUESTED: u8 = 1;
+    const REMOVED: u8 = 2;
+
+    pub(super) fn fork(&self) -> Self {
+        Self { state: self.state.clone(), seen: self.state.get() }
+    }
+
+    fn publish(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        let pending = {
+            let world = ctx.borrow();
+            let screen = &world.loading_screen;
+            screen.state.get() & !screen.seen
+        };
+        if pending == 0 {
+            return Ok(());
+        }
+        ctx.borrow_mut().loading_screen.seen |= pending;
+        for (flag, event) in [(Self::REQUESTED, "RemoveDefaultLoadingGuiSignal"),
+                              (Self::REMOVED, "DefaultLoadingGuiRemoved")] {
+            if pending & flag != 0 {
+                fire_loading_event(lua, ctx, event)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pump service events and delayed Debris destruction from the world tick.
 pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    LoadingScreen::publish(lua, ctx)?;
     teleport_feedback::deliver(lua, ctx)?;
     super::client_0751::tick(lua, ctx)?;
     let _ = ensure_log_listener(lua, ctx);
-    let Some(queues) = lua.app_data_ref::<DebrisQueues>().map(|queues| queues.clone()) else {
-        return Ok(());
-    };
     let due = {
-        let mut queues = queues.borrow_mut();
-        queues.retain(|_, (world, _)| world.strong_count() > 0);
-        let key = world_key(ctx);
-        let weak_ctx = Rc::downgrade(ctx);
-        let Some((stored_world, queue)) = queues.get_mut(&key) else {
-            return Ok(());
-        };
-        if !Weak::ptr_eq(stored_world, &weak_ctx) {
-            queues.remove(&key);
-            return Ok(());
-        }
-        let now = Instant::now();
         let world_ref = ctx.borrow();
-        let mut due = Vec::new();
-        queue.retain(|item| {
-            if !world_ref.nodes.is_live(&item.instance_id) {
-                false
-            } else if item.deadline <= now {
-                due.push(item.instance_id.clone());
-                false
-            } else {
-                true
+        if world_ref.debris.actor { return Ok(()); }
+        let mut queue = world_ref.debris.queue.borrow_mut();
+        let mut due = std::mem::take(&mut queue.evicted);
+        if let Some(deadline) = queue.next {
+            let now = Instant::now();
+            if deadline <= now {
+                let mut next = None;
+                queue.items.retain(|item| {
+                    if !item.target.live(&world_ref) {
+                        false
+                    } else if item.deadline <= now {
+                        due.push(item.target.clone());
+                        false
+                    } else {
+                        next = Some(item.deadline.min(next.unwrap_or(item.deadline)));
+                        true
+                    }
+                });
+                queue.next = next;
+                queue.idle_deadline.reset();
+                if queue.items.is_empty() {
+                    *queue = DebrisQueue::default();
+                }
             }
-        });
-        drop(world_ref);
-        if queue.is_empty() {
-            queues.remove(&key);
         }
         due
     };
     let mut first_error = None;
-    for id in due {
-        if let Err(error) = world::destroy_instance(lua, ctx, &id) {
+    for target in due {
+        if let Err(error) = target.destroy(lua, ctx) {
             first_error.get_or_insert(error);
         }
     }
@@ -702,7 +865,7 @@ fn expected(class: &str, method: &str) -> mlua::Error {
 /// A tag argument the way Roblox reads one (checked on a server): strings
 /// as they are (even ""), nil is "Argument N missing or nil", and anything else
 /// is read as `reflected_string_arg` does.
-fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> mlua::Result<String> {
+pub(super) fn tag_arg(lua: &Lua, value: &Value, position: usize, nil_position: usize) -> mlua::Result<String> {
     match value {
         Value::Nil => Err(mlua::Error::RuntimeError(format!(
             "Argument {nil_position} missing or nil"
@@ -797,78 +960,20 @@ fn is_in_datamodel_with_root(world: &world::World, id: &str, root: &str) -> bool
 
 fn is_in_datamodel(ctx: &WorldRef, id: &str) -> bool {
     let world = ctx.borrow();
-    let Some(root) = world.nodes.first_live_id_of_class("DataModel") else {
+    let Some(root) = world::preferred_game(&world) else {
         return false;
     };
     is_in_datamodel_with_root(&world, id, &root)
 }
 
-fn projected_tags(projected: &crate::engine_world_projection::ProjectedNode) -> Vec<String> {
-    use rove_client_core::world::ReadOnlyField;
-    match projected.raw().metadata_section("collection_tags") {
-        ReadOnlyField::Value(Json::Array(items)) => items
-            .iter()
-            .filter_map(Json::as_str)
-            .map(ToOwned::to_owned)
-            .collect(),
-        _ => match projected.section("collection_tags") {
-            Ok(ReadOnlyField::Value(Json::Array(items))) => items
-                .iter()
-                .filter_map(Json::as_str)
-                .map(ToOwned::to_owned)
-                .collect(),
-            _ => Vec::new(),
-        },
-    }
-}
-
-fn node_tags_known(world: &world::World, id: &str) -> bool {
-    if let Some(node) = world.nodes.peek(id) {
-        return node.collection_tags_known;
-    }
-    let Some(projected) = world.nodes.projected(id) else {
-        return false;
-    };
-    projected
-        .raw()
-        .record_field("collection_tags_known")
-        .and_then(|value| value.as_bool())
-        .unwrap_or_else(|| {
-            matches!(
-                projected.raw().metadata_section("collection_tags"),
-                rove_client_core::world::ReadOnlyField::Value(Json::Array(_))
-            )
-        })
-}
-
 pub(super) fn read_tags(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
-    let world = ctx.borrow();
-    if !world.nodes.contains_key(id) {
-        return Err(mlua::Error::RuntimeError(
-            "tag target is not in this world".into(),
-        ));
-    }
-    // Roblox (checked): tags still work on a destroyed instance (AddTag,
-    // HasTag, RemoveTag, GetTags all succeed), so no "destroyed" error here.
-    // Tags the server never sent for this instance are almost always none;
-    // Roblox scripts reading them never see an error.
-    if !node_tags_known(&world, id) {
-        return Ok(Vec::new());
-    }
-    if let Some(node) = world.nodes.peek(id) {
-        if !node.collection_tags.is_empty() || node.local_revision != 0 || node.data.is_some() {
-            return Ok(node.collection_tags.clone());
-        }
-        if let Some(projected) = &node.projected {
-            return Ok(projected_tags(projected));
-        }
-        return Ok(Vec::new());
-    }
-    Ok(world
-        .nodes
-        .projected(id)
-        .map(projected_tags)
-        .unwrap_or_default())
+    ctx.borrow().nodes.tags_of(id)
+        .ok_or_else(|| mlua::Error::RuntimeError("tag target is not in this world".into()))
+}
+
+fn has_tag(ctx: &WorldRef, id: &str, tag: &str) -> mlua::Result<bool> {
+    ctx.borrow().nodes.known_has_tag(id, tag)
+        .ok_or_else(|| mlua::Error::RuntimeError("tag target is not in this world".into()))
 }
 
 fn fire_tag(lua: &Lua, ctx: &WorldRef, id: &str, tag: &str, added: bool) -> mlua::Result<()> {
@@ -951,6 +1056,11 @@ fn collection_method(
     if ctx.borrow().nodes.class_name(id) != Some("CollectionService") {
         return Err(expected("CollectionService", method));
     }
+    if matches!(method, "AddTag" | "RemoveTag" | "HasTag" | "GetTags") {
+        if let Some(result) = super::playback::collection_tags(lua, ctx, method, &values)? {
+            return Ok(result);
+        }
+    }
     let mut out = MultiValue::new();
     // Roblox (checked on a live server): CollectionService:HasTag answers
     // false for anything but an Instance and a tag; only no arguments, or nil
@@ -1016,7 +1126,7 @@ fn collection_method(
                         "AddTag" => change_tag(lua, ctx, &target, &tag, true)?,
                         "RemoveTag" => change_tag(lua, ctx, &target, &tag, false)?,
                         "HasTag" => out.push_back(Value::Boolean(
-                            read_tags(ctx, &target)?.iter().any(|t| t == &tag),
+                            has_tag(ctx, &target, &tag)?,
                         )),
                         _ => unreachable!(),
                     }
@@ -1040,13 +1150,12 @@ fn collection_method(
                 match cached {
                     Some(ids) => ids,
                     None => {
-                        let ids: Rc<[String]> = if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
+                        let ids: Rc<[String]> = if let Some(root) = world::preferred_game(&world) {
                             world
                                 .nodes
                                 .live_ids_with_tag(&tag)
                                 .filter(|node_id| {
-                                    node_tags_known(&world, node_id)
-                                        && is_in_datamodel_with_root(&world, node_id, &root)
+                                    is_in_datamodel_with_root(&world, node_id, &root)
                                 })
                                 .map(str::to_owned)
                                 .collect()
@@ -1077,47 +1186,14 @@ fn collection_method(
                 ));
             }
             let tags: BTreeSet<String> = {
-                use rove_client_core::world::ReadOnlyField;
                 let world = ctx.borrow();
                 let mut collected = BTreeSet::new();
-                if let Some(root) = world.nodes.first_live_id_of_class("DataModel") {
-                    for node_id in world.nodes.ids() {
-                        if !world.nodes.is_live(node_id) {
-                            continue;
+                if let Some(root) = world::preferred_game(&world) {
+                    world.nodes.visit_live_tags(|id, tags| {
+                        if is_in_datamodel_with_root(&world, id, &root) {
+                            collected.extend(tags.iter().cloned());
                         }
-                        if let Some(node) = world.nodes.peek(node_id) {
-                            if !node.collection_tags_known {
-                                continue;
-                            }
-                            if !node.collection_tags.is_empty() {
-                                if is_in_datamodel_with_root(&world, node_id, &root) {
-                                    for tag in &node.collection_tags {
-                                        collected.insert(tag.clone());
-                                    }
-                                }
-                            } else if node.local_revision == 0 && node.data.is_none() {
-                                if let Some(projected) = &node.projected {
-                                    let items = projected_tags(projected);
-                                    if !items.is_empty()
-                                        && is_in_datamodel_with_root(&world, node_id, &root)
-                                    {
-                                        collected.extend(items);
-                                    }
-                                }
-                            }
-                        } else if let Some(projected) = world.nodes.projected(node_id) {
-                            let has_non_empty = match projected.raw().metadata_section("collection_tags") {
-                                ReadOnlyField::Value(Json::Array(ref items)) => !items.is_empty(),
-                                _ => false,
-                            };
-                            if has_non_empty
-                                && node_tags_known(&world, node_id)
-                                && is_in_datamodel_with_root(&world, node_id, &root)
-                            {
-                                collected.extend(projected_tags(projected));
-                            }
-                        }
-                    }
+                    });
                 }
                 collected
             };
@@ -1175,7 +1251,7 @@ fn instance_tag_method(
                 "AddTag" => change_tag(lua, ctx, id, &tag, true)?,
                 "RemoveTag" => change_tag(lua, ctx, id, &tag, false)?,
                 "HasTag" => out.push_back(Value::Boolean(
-                    read_tags(ctx, id)?.iter().any(|t| t == &tag),
+                    has_tag(ctx, id, &tag)?,
                 )),
                 _ => unreachable!(),
             }
@@ -1224,50 +1300,62 @@ fn debris_add_item(
     if matches!(item, Value::Nil) {
         return Ok(MultiValue::new());
     }
-    let item_id = world::instance_id(item)
-        .ok_or_else(|| mlua::Error::RuntimeError("Debris:AddItem expects an Instance".into()))?;
-    if !world::instance_belongs_to(item, ctx) || !ctx.borrow().nodes.contains_key(&item_id) {
-        return Err(mlua::Error::RuntimeError(
-            "item belongs to a different world".into(),
-        ));
-    }
-    if !ctx.borrow().nodes.is_live(&item_id) {
-        return Ok(MultiValue::new());
-    }
-    let queues = debris_queues(lua);
+    let target = match item {
+        Value::UserData(handle) if super::playback::is_playback_instance(handle) => {
+            let Some(key) = super::playback::playback_key(handle, Some(ctx)) else {
+                return Ok(MultiValue::new());
+            };
+            DebrisTarget::Playback(lua.weak(), handle.clone(), key)
+        }
+        _ => {
+            let item_id = world::instance_id(item)
+                .ok_or_else(|| mlua::Error::RuntimeError("Debris:AddItem expects an Instance".into()))?;
+            if !world::instance_belongs_to(item, ctx) || !ctx.borrow().nodes.contains_key(&item_id) {
+                return Err(mlua::Error::RuntimeError("item belongs to a different world".into()));
+            }
+            if !ctx.borrow().nodes.is_live(&item_id) {
+                return Ok(MultiValue::new());
+            }
+            DebrisTarget::Node(item_id)
+        }
+    };
     // Very large finite lifetimes are bounded to avoid Duration overflow.
     let delay = Duration::from_secs_f64(seconds.clamp(0.0, 1.0e9));
     let evicted = {
-        let mut queues = queues.borrow_mut();
-        queues.retain(|_, (world, _)| world.strong_count() > 0);
-        let key = world_key(ctx);
-        let weak_ctx = Rc::downgrade(ctx);
-        let replace = queues
-            .get(&key)
-            .is_some_and(|(stored, _)| !Weak::ptr_eq(stored, &weak_ctx));
-        if replace {
-            queues.remove(&key);
+        let world_ref = ctx.borrow();
+        let mut queue = world_ref.debris.queue.borrow_mut();
+        let was_full = queue.items.len() >= MAX_DEBRIS_ITEMS;
+        if !world_ref.debris.actor && was_full {
+            queue.items.retain(|queued| queued.target.live(&world_ref));
         }
-        let (_, queue) = queues
-            .entry(key)
-            .or_insert_with(|| (weak_ctx, VecDeque::new()));
-        {
-            let world_ref = ctx.borrow();
-            queue.retain(|queued| world_ref.nodes.is_live(&queued.instance_id));
-        }
-        let evicted = if queue.len() >= MAX_DEBRIS_ITEMS {
-            queue.pop_front()
+        let evicted = if queue.items.len() >= MAX_DEBRIS_ITEMS {
+            if world_ref.debris.actor && queue.evicted.len() >= MAX_DEBRIS_ITEMS {
+                return Err(mlua::Error::RuntimeError("Debris overflow pending root cleanup".into()));
+            }
+            let oldest = queue.items.pop_front().unwrap();
+            if world_ref.debris.actor {
+                queue.evicted.push(oldest.target);
+                None
+            } else {
+                Some(oldest)
+            }
         } else {
             None
         };
-        queue.push_back(ScheduledDebris {
-            instance_id: item_id,
-            deadline: Instant::now() + delay,
+        let deadline = Instant::now() + delay;
+        queue.idle_deadline.reset();
+        if was_full {
+            queue.next = queue.items.iter().map(|item| item.deadline).min();
+        }
+        queue.next = Some(deadline.min(queue.next.unwrap_or(deadline)));
+        queue.items.push_back(ScheduledDebris {
+            target,
+            deadline,
         });
         evicted
     };
     if let Some(oldest) = evicted {
-        world::destroy_instance(lua, ctx, &oldest.instance_id)?;
+        oldest.target.destroy(lua, ctx)?;
     }
     Ok(MultiValue::new())
 }
@@ -3069,10 +3157,16 @@ run_info_wrapper!(run_script_time, "GetTotalScriptPlusExecutionTime");
 run_info_wrapper!(run_noop, "Pause");
 
 fn run_bind_simulation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    run_bind(lua, ctx, id, "BindToSimulation", "PreSimulation", args)
+    run_bind(lua, ctx, id, "BindToSimulation", "fixed:simulation", args)
 }
 fn run_bind_animation(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    run_bind(lua, ctx, id, "BindToAnimation", "PreAnimation", args)
+    run_bind(lua, ctx, id, "BindToAnimation", "fixed:animation", args)
+}
+fn run_bind_simulation_parallel(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    run_bind(lua, ctx, id, "BindToSimulationParallel", "fixed:simulation", args)
+}
+fn run_bind_animation_parallel(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    run_bind(lua, ctx, id, "BindToAnimationParallel", "fixed:animation", args)
 }
 /// RunService:BindToSimulation / BindToAnimation(callback, frequency?, priority?):
 /// calls `callback(deltaTime)` every simulation (or animation) step at the
@@ -3101,46 +3195,27 @@ fn run_bind(
             )));
         }
     };
-    let hz = match args.next() {
-        None | Some(Value::Nil) => 60.,
-        Some(value) => {
-            let item = match &value {
-                Value::UserData(ud) => ud.get::<i64>("Value").ok(),
-                Value::Integer(n) => Some(*n),
-                Value::Number(n) => Some(*n as i64),
-                _ => None,
-            };
-            match item {
-                Some(0) => 60.,
-                Some(1) => 30.,
-                Some(2) => 15.,
-                Some(3) => 10.,
-                Some(4) => 5.,
-                Some(5) => 1.,
-                _ => {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "invalid argument #2 to '{method}' (Enum.StepFrequency expected)"
-                    )))
-                }
-            }
-        }
+    let item = match args.next() {
+        None | Some(Value::Nil) => Some(0),
+        Some(Value::UserData(ud)) if super::enums::enum_item_matches(&ud, "StepFrequency")? =>
+            ud.get::<i64>("Value").ok(),
+        Some(Value::Integer(n)) => Some(n),
+        Some(Value::Number(n)) if n.fract() == 0. => Some(n as i64),
+        _ => None,
     };
-    let interval: f64 = 1. / hz;
-    let pending = std::cell::Cell::new(0f64);
-    let wrapper = lua.create_function(move |_, delta: Option<f64>| {
-        let total = pending.get() + delta.unwrap_or(1. / 60.).max(0.);
-        // A little slack so 60 Hz binds fire on every 60 Hz frame.
-        if total + 1e-4 < interval {
-            pending.set(total);
-            return Ok(());
-        }
-        pending.set(0.);
-        callback.call::<()>(total)
-    })?;
-    let Value::UserData(signal) = super::signals::signal(lua, ctx, id, event)? else {
-        return Err(mlua::Error::RuntimeError(format!("{method} is unavailable")));
+    let period = item.and_then(|n| [1, 2, 4, 6, 12, 60].get(n as usize).copied())
+        .ok_or_else(|| mlua::Error::RuntimeError(format!(
+            "invalid argument #2 to '{method}' (Enum.StepFrequency expected)"
+        )))?;
+    let priority = match args.next() {
+        None | Some(Value::Nil) => 2000,
+        Some(value) => lua.coerce_integer(value)?.and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| mlua::Error::RuntimeError(format!(
+                "invalid argument #3 to '{method}' (integer expected)"
+            )))?,
     };
-    let connection: Value = signal.call_method("Connect", wrapper)?;
+    let connection = super::signals::bind_fixed(lua, ctx, id, event, callback,
+        period, priority, method.ends_with("Parallel"))?;
     Ok(MultiValue::from_vec(vec![connection]))
 }
 
@@ -3157,14 +3232,7 @@ fn run_service_getter(
         }
     }
     match key {
-        "FrameNumber" => {
-            if let Ok(val) = world::get_property(ctx, id, "FrameNumber") {
-                return values::from_json(lua, &val).map(Some);
-            }
-            Ok(Some(Value::Integer(
-                ctx.borrow().sequence.min(i64::MAX as u64) as i64,
-            )))
-        }
+        "FrameNumber" => Ok(Some(Value::Integer(ctx.borrow().frame_clock.number.get()))),
         "RunState" => {
             if let Ok(val) = world::get_property(ctx, id, "RunState") {
                 return values::from_json(lua, &val).map(Some);
@@ -3679,7 +3747,7 @@ fn ensure_local_service_node(ctx: &WorldRef, class: &str) -> Option<String> {
         world.services.insert(class.to_owned(), existing.clone());
         return Some(existing);
     }
-    let game_id = world.nodes.first_live_id_of_class("DataModel")?;
+    let game_id = world::preferred_game(&world)?;
     let id = format!("local:service:{class}");
     let properties = serde_json::Map::from_iter([("Archivable".to_owned(), json!(true))]);
     let node = world::Node {
@@ -5687,17 +5755,27 @@ fn misc_service(lua: &Lua, ctx: &WorldRef, id: &str, method: &str, args: MultiVa
             out.push_back(Value::Table(table));
         }
         ("Teams", "RebalanceTeams") => {}
-        ("ReplicatedFirst", "IsDefaultLoadingGuiRemoved") => out.push_back(Value::Boolean(false)),
+        ("ReplicatedFirst", "IsDefaultLoadingGuiRemoved") => {
+            out.push_back(Value::Boolean(ctx.borrow().loading_screen.state.get() & LoadingScreen::REMOVED != 0));
+        }
         ("ReplicatedFirst", "IsFinishedReplicating") => {
             // Replication tag 12 (or the whole initial world, which follows it).
             let world = ctx.borrow();
-            let finished = ["replicated_first_complete", "initial_replication_complete"]
-                .iter()
-                .any(|key| world.snapshot.get(*key).and_then(Json::as_bool) == Some(true));
+            let finished = super::lifecycle::replicated_first_ready(&world);
             out.push_back(Value::Boolean(finished))
         }
-        ("ReplicatedFirst", "RemoveDefaultLoadingScreen" | "SetDefaultLoadingGuiRemoved") => {}
-        ("ContentProvider", "Preload" | "PreloadAsync") => {}
+        ("ReplicatedFirst", "RemoveDefaultLoadingScreen" | "SetDefaultLoadingGuiRemoved") => {
+            {
+                let world = ctx.borrow();
+                let state = &world.loading_screen.state;
+                if state.get() & LoadingScreen::REMOVED == 0 {
+                    // The headless host has no separate loading GUI thread.
+                    let request = if method == "RemoveDefaultLoadingScreen" { LoadingScreen::REQUESTED } else { 0 };
+                    state.set(request | LoadingScreen::REMOVED);
+                }
+            }
+            LoadingScreen::publish(lua, ctx)?;
+        }
         ("ContentProvider", "ListEncryptedAssets") => {
             let table = lua.create_table()?;
             for (index, id) in crate::asset_crypto::encrypted_assets().into_iter().enumerate() {
@@ -5806,8 +5884,6 @@ misc_wrapper!(replicated_first_removed, "IsDefaultLoadingGuiRemoved");
 misc_wrapper!(replicated_first_finished, "IsFinishedReplicating");
 misc_wrapper!(replicated_first_remove_loading, "RemoveDefaultLoadingScreen");
 misc_wrapper!(replicated_first_set_removed, "SetDefaultLoadingGuiRemoved");
-misc_wrapper!(content_preload, "Preload");
-misc_wrapper!(content_preload_async, "PreloadAsync");
 misc_wrapper!(content_failed, "GetFailedRequests");
 misc_wrapper!(content_failed_detailed, "GetDetailedFailedRequests");
 misc_wrapper!(content_register_default, "RegisterDefaultEncryptionKey");
@@ -5881,6 +5957,11 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
     Ok(settings_id)
 }
 
+pub(super) fn is_game_preference(key: &str) -> bool {
+    matches!(key, "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity"
+        | "SavedQualityLevel" | "Fullscreen" | "MasterVolume")
+}
+
 /// Script writes take priority over host preferences, which take priority
 /// over local constructor values. Keep method and property reads consistent.
 pub(super) fn game_preference(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
@@ -5889,6 +5970,8 @@ pub(super) fn game_preference(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) ->
     let raw = super::client_data::keyed_record(lua, ctx, "clientSettings", key);
     let preference = raw.and_then(|v| match key {
         "CameraYInverted" | "Fullscreen" => v.as_bool().map(Json::Bool),
+        "MasterVolume" => v.as_f64().filter(|n| (0.0..=1.0).contains(n))
+            .map(|n| json!(n as f32 as f64)),
         "MouseSensitivity" | "GamepadCameraSensitivity" => v.as_f64()
             .filter(|n| *n >= 0. && *n <= if key == "MouseSensitivity" { 4. } else { f32::MAX as f64 })
             .map(|n| json!(n as f32 as f64)),
@@ -5909,10 +5992,10 @@ fn client_setting_getter(
     key: &str,
 ) -> mlua::Result<Option<Value>> {
     if ctx.borrow().nodes.class_name(id) != Some("UserGameSettings") { return Ok(None); }
-    let value = match key {
-        "CameraYInverted" | "MouseSensitivity" | "GamepadCameraSensitivity" | "SavedQualityLevel" | "Fullscreen" =>
-            game_preference(lua, ctx, id, key),
-        _ => world::stored_property(ctx, id, key),
+    let value = if is_game_preference(key) {
+        game_preference(lua, ctx, id, key)
+    } else {
+        world::stored_property(ctx, id, key)
     };
     match value {
         Some(value) => values::from_json(lua, &value).map(Some),
@@ -7236,11 +7319,7 @@ fn stats_count_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
         return Ok(None);
     }
     let count = match key {
-        "InstanceCount" => world
-            .nodes
-            .matching_class_ids(|_| true)
-            .filter(|node| world.nodes.is_live(node))
-            .count() as i64,
+        "InstanceCount" => world.nodes.live_count() as i64,
         "PrimitivesCount" | "MovingPrimitivesCount" | "ContactsCount" => {
             use super::frame_phases::local_physics;
             let Some(workspace) = world.services.get("Workspace") else {
@@ -7303,18 +7382,28 @@ fn workspace_method(
     Ok(out)
 }
 
-pub(super) fn distributed_time(lua: &Lua, ctx: &WorldRef) -> f64 {
-    let workspace = {
-        let w = ctx.borrow();
-        w.services.get("Workspace").cloned().or_else(|| w.nodes.first_live_id_of_class("Workspace"))
-    };
-    workspace_time(lua, ctx, workspace.as_deref())
-}
-
-fn workspace_time(lua: &Lua, ctx: &WorldRef, workspace: Option<&str>) -> f64 {
-    workspace.and_then(|id| world::get_property(ctx, id, "DistributedGameTime").ok()?.as_f64())
-        .filter(|n| n.is_finite())
-        .unwrap_or_else(|| with_workspace_runtime_state(lua, ctx, |s| s.base_instant.elapsed().as_secs_f64()))
+fn workspace_time(lua: &Lua, ctx: &WorldRef, workspace: &str) -> f64 {
+    // Explicit clocks pin legacy surface motors. A class default is not an
+    // override: the normal clock follows simulation time, including in Actors.
+    if let Some(value) = world::stored_property(ctx, workspace, "DistributedGameTime")
+        .and_then(|value| value.as_f64())
+        .filter(|value| value.is_finite())
+    {
+        return value;
+    }
+    let world = ctx.borrow();
+    let clock = &world.frame_clock;
+    if clock.seconds.get() > 0. {
+        return clock.seconds.get().max(clock.startup_time.get());
+    }
+    let clock = clock.clone();
+    drop(world);
+    // Standalone VMs can read uptime without ever pumping a frame. Do not
+    // move backwards if the first frame is shorter than the startup wait.
+    let uptime = with_workspace_runtime_state(lua, ctx, |s| s.base_instant.elapsed().as_secs_f64());
+    let observed = uptime.max(clock.startup_time.get());
+    clock.startup_time.set(observed);
+    observed
 }
 
 fn workspace_property_getter(
@@ -7327,7 +7416,7 @@ fn workspace_property_getter(
         return Ok(None);
     }
     match key {
-        "DistributedGameTime" => Ok(Some(Value::Number(workspace_time(lua, ctx, Some(id))))),
+        "DistributedGameTime" => Ok(Some(Value::Number(workspace_time(lua, ctx, id)))),
         "FallenPartsDestroyHeight" => {
             if let Ok(val) = world::get_property(ctx, id, "FallenPartsDestroyHeight") {
                 if let Some(num) = val.as_f64().filter(|n| n.is_finite()) {
@@ -8762,140 +8851,24 @@ fn avatar_editor_service_method(
     }
 }
 
-fn parse_legacy_collision_groups(raw: &str) -> Option<Vec<PhysicsCollisionGroupRow>> {
-    if raw.is_empty() {
-        return Some(vec![PhysicsCollisionGroupRow {
-            id: 0,
-            mask: u32::MAX,
-            name: "Default".into(),
-        }]);
-    }
-    let mut rows = Vec::new();
-    let mut seen_ids = 0u32;
-    let mut seen_names = HashSet::new();
-    for entry in raw.split('\\') {
-        let mut parts = entry.split('^');
-        let name = parts.next()?;
-        let id = parts.next()?.parse::<u8>().ok()?;
-        let mask = parts.next()?.parse::<i64>().ok()?;
-        if parts.next().is_some()
-            || id >= 32
-            || mask < (i32::MIN as i64)
-            || mask > (u32::MAX as i64)
-            || (seen_ids & (1u32 << id)) != 0
-            || !seen_names.insert(name.to_owned())
-            || (id == 0) != (name == "Default")
-        {
-            return None;
-        }
-        seen_ids |= 1u32 << id;
-        rows.push(PhysicsCollisionGroupRow {
-            id,
-            mask: mask as u32,
-            name: name.to_owned(),
-        });
-    }
-    if (seen_ids & 1) == 0 {
-        return None;
-    }
-    rows.sort_by_key(|r| r.id);
-    Some(rows)
-}
-
-fn parse_binary_collision_group_data(bytes: &[u8]) -> Option<Vec<PhysicsCollisionGroupRow>> {
-    fn next_u8(bytes: &[u8], pos: &mut usize) -> Option<u8> {
-        let b = *bytes.get(*pos)?;
-        *pos += 1;
-        Some(b)
-    }
-    if bytes.is_empty() {
-        return Some(vec![PhysicsCollisionGroupRow {
-            id: 0,
-            mask: u32::MAX,
-            name: "Default".into(),
-        }]);
-    }
-    let mut p = 0usize;
-    if next_u8(bytes, &mut p)? != 1 {
-        return None;
-    }
-    let count = next_u8(bytes, &mut p)? as usize;
-    if count == 0 || count > MAX_COLLISION_GROUPS {
-        return None;
-    }
-    let mut rows = Vec::with_capacity(count);
-    let mut seen_ids = 0u32;
-    let mut seen_names = HashSet::with_capacity(count);
-    for _ in 0..count {
-        let id = next_u8(bytes, &mut p)?;
-        if next_u8(bytes, &mut p)? != 4 {
-            return None;
-        }
-        let mut mask = 0u32;
-        for shift in (0..32).step_by(8) {
-            mask |= (next_u8(bytes, &mut p)? as u32) << shift;
-        }
-        let len = next_u8(bytes, &mut p)? as usize;
-        let end = p.checked_add(len)?;
-        let name = std::str::from_utf8(bytes.get(p..end)?).ok()?.to_owned();
-        p = end;
-        if id >= 32
-            || (seen_ids & (1u32 << id)) != 0
-            || !seen_names.insert(name.clone())
-            || (id == 0) != (name == "Default")
-        {
-            return None;
-        }
-        seen_ids |= 1u32 << id;
-        rows.push(PhysicsCollisionGroupRow { id, mask, name });
-    }
-    if p != bytes.len() || (seen_ids & 1) == 0 {
-        return None;
-    }
-    rows.sort_by_key(|r| r.id);
-    Some(rows)
-}
-
-fn load_workspace_collision_groups(ctx: &WorldRef) -> Option<Vec<PhysicsCollisionGroupRow>> {
+fn load_workspace_collision_groups(ctx: &WorldRef) -> Option<Rc<super::geometry::GroupTable>> {
     let world = ctx.borrow();
-    let ws_id = world
-        .services
-        .get("Workspace")
-        .cloned()
+    let ws_id = world.services.get("Workspace").cloned()
         .or_else(|| world.nodes.first_live_id_of_class("Workspace"))?;
-    if let Ok(raw_data) = world::get_property_from_world(&world, &ws_id, "CollisionGroupData") {
-        if let Some(s) = raw_data.as_str() {
-            if s.len() <= 4096 {
-                return parse_binary_collision_group_data(s.as_bytes());
-            }
-        } else if let Some(hex) = raw_data.get("$bytes_hex").and_then(Json::as_str) {
-            if hex.len() % 2 == 0 && hex.len() <= 8192 {
-                let decoded: Option<Vec<u8>> = hex
-                    .as_bytes()
-                    .chunks_exact(2)
-                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-                    .collect();
-                if let Some(bytes) = decoded {
-                    return parse_binary_collision_group_data(&bytes);
-                }
-            }
-        }
-    }
-    if let Ok(Json::String(legacy)) =
-        world::get_property_from_world(&world, &ws_id, "CollisionGroups")
-    {
-        return parse_legacy_collision_groups(&legacy);
-    }
-    None
+    super::geometry::query_groups(&world, &ws_id).ok()
 }
 
 /// Workspace's collision groups in the binary form a place file stores
 /// (`CollisionGroupData`): version 1, a count, then per group its id, mask width 4, the
 /// mask (little-endian) and its length-prefixed name. Only Default when none are known.
 pub(super) fn collision_group_data(ctx: &WorldRef) -> Vec<u8> {
-    let rows = load_workspace_collision_groups(ctx).unwrap_or_else(|| {
-        vec![PhysicsCollisionGroupRow { id: 0, mask: u32::MAX, name: "Default".into() }]
-    });
+    match load_workspace_collision_groups(ctx) {
+        Some(table) => encode_group_rows(&table.rows),
+        None => encode_group_rows(&PhysicsServiceState::default().rows),
+    }
+}
+
+fn encode_group_rows(rows: &[PhysicsCollisionGroupRow]) -> Vec<u8> {
     let mut out = vec![1, rows.len() as u8];
     for row in rows {
         out.extend_from_slice(&[row.id, 4]);
@@ -8920,9 +8893,17 @@ fn sync_workspace_collision_groups(ctx: &WorldRef, rows: &[PhysicsCollisionGroup
             (wid, has_binary)
         })
     };
-    let Some((ws_id, false)) = ws_info else {
+    let Some((ws_id, binary)) = ws_info else { return };
+    if binary {
+        use std::fmt::Write;
+        let bytes = encode_group_rows(rows);
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(hex, "{byte:02x}").unwrap();
+        }
+        let _ = world::set_engine_property(ctx, &ws_id, "CollisionGroupData", json!({"$bytes_hex":hex}), None);
         return;
-    };
+    }
     let serialized = rows
         .iter()
         .map(|row| format!("{}^{}^{}", row.name, row.id, row.mask as i32))
@@ -8951,21 +8932,6 @@ fn validate_collision_group_name(value: Option<&Value>, method: &str) -> mlua::R
     Ok(raw.to_str()?.to_string())
 }
 
-fn ensure_physics_groups_initialized(lua: &Lua, ctx: &WorldRef) {
-    let needs_init = with_physics_service_state(lua, ctx, |state| !state.initialized);
-    if needs_init {
-        let loaded = load_workspace_collision_groups(ctx);
-        with_physics_service_state(lua, ctx, |state| {
-            if !state.initialized {
-                if let Some(rows) = loaded {
-                    state.rows = rows;
-                }
-                state.initialized = true;
-            }
-        });
-    }
-}
-
 fn physics_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -8987,7 +8953,13 @@ fn physics_service_method(
             MAX_COLLISION_GROUPS as i64,
         )]));
     }
-    ensure_physics_groups_initialized(lua, ctx);
+    if let Some(table) = load_workspace_collision_groups(ctx) {
+        with_physics_service_state(lua, ctx, |state| {
+            if state.rows != table.rows {
+                state.rows.clone_from(&table.rows);
+            }
+        });
+    }
     let mut out = MultiValue::new();
     match method {
         "RegisterCollisionGroup" => {
@@ -9073,20 +9045,20 @@ fn physics_service_method(
             }
             let snapshot_rows =
                 with_physics_service_state(lua, ctx, |state| -> mlua::Result<_> {
+                    let Some(index) = state.rows.iter().position(|r| r.name == from) else {
+                        return Ok(None);
+                    };
                     if from != to && state.rows.iter().any(|r| r.name == to) {
                         return Err(mlua::Error::RuntimeError(format!(
                             "collision group '{to}' is already registered"
                         )));
                     }
-                    let Some(row) = state.rows.iter_mut().find(|r| r.name == from) else {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "collision group '{from}' is not registered"
-                        )));
-                    };
-                    row.name = to;
-                    Ok(state.rows.clone())
+                    state.rows[index].name = to;
+                    Ok(Some(state.rows.clone()))
                 })?;
-            sync_workspace_collision_groups(ctx, &snapshot_rows);
+            if let Some(rows) = snapshot_rows {
+                sync_workspace_collision_groups(ctx, &rows);
+            }
         }
         "IsCollisionGroupRegistered" => {
             if values.len() != 1 {
@@ -9179,29 +9151,9 @@ fn physics_service_method(
             }
             let name1 = validate_collision_group_name(values.first(), method)?;
             let name2 = validate_collision_group_name(values.get(1), method)?;
-            let collidable =
-                with_physics_service_state(lua, ctx, |state| -> mlua::Result<bool> {
-                    let row1 = state
-                        .rows
-                        .iter()
-                        .find(|r| r.name == name1)
-                        .ok_or_else(|| {
-                            mlua::Error::RuntimeError(format!(
-                                "collision group '{name1}' is not registered"
-                            ))
-                        })?;
-                    let row2 = state
-                        .rows
-                        .iter()
-                        .find(|r| r.name == name2)
-                        .ok_or_else(|| {
-                            mlua::Error::RuntimeError(format!(
-                                "collision group '{name2}' is not registered"
-                            ))
-                        })?;
-                    Ok((row1.mask & (1u32 << row2.id)) != 0
-                        && (row2.mask & (1u32 << row1.id)) != 0)
-                })?;
+            let collidable = with_physics_service_state(lua, ctx, |state| {
+                super::geometry::named_groups_collidable(&state.rows, &name1, &name2)
+            });
             out.push_back(Value::Boolean(collidable));
         }
         _ => return Err(expected("PhysicsService", method)),
@@ -9321,9 +9273,15 @@ fn player_local_player(
 }
 
 #[path = "player_stream.rs"]
-mod player_stream;
+pub(super) mod player_stream;
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let queue = Rc::downgrade(&ctx.borrow().debris.queue);
+    let registered = lua.app_data_ref::<PlaybackTimers>()
+        .is_some_and(|timers| timers.queue.ptr_eq(&queue));
+    if !registered {
+        lua.set_app_data(PlaybackTimers { owner: lua.weak(), queue });
+    }
     world::register_getter(ctx, "RequestStreamAroundAsync", player_stream::getter);
     player_stream::install_settings(ctx);
     for key in ["CreatorId", "CreatorType"] {
@@ -9776,9 +9734,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("Reset", run_noop),
         ("SetPredictionMode", run_noop),
         ("BindToSimulation", run_bind_simulation),
-        ("BindToSimulationParallel", run_bind_simulation),
+        ("BindToSimulationParallel", run_bind_simulation_parallel),
         ("BindToAnimation", run_bind_animation),
-        ("BindToAnimationParallel", run_bind_animation),
+        ("BindToAnimationParallel", run_bind_animation_parallel),
     ] {
         world::register_method(ctx, "RunService", name, method);
     }
@@ -9806,10 +9764,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_class_keyed_getter(
         ctx, "ContentProvider", "RequestQueueSize", super::playback::content_status::queue_size,
     );
+    for key in ["Preload", "PreloadAsync"] {
+        world::register_class_keyed_getter(ctx, "ContentProvider", key, super::playback::content_preload::getter);
+    }
     for (name, method) in [
-        ("Preload", content_preload as world::Method),
-        ("PreloadAsync", content_preload_async),
-        ("GetFailedRequests", content_failed),
+        ("GetFailedRequests", content_failed as world::Method),
         ("GetDetailedFailedRequests", content_failed_detailed),
         ("GetAssetFetchStatus", super::playback::content_status::query),
         ("GetAssetFetchStatusChangedSignal", super::playback::content_status::changed),

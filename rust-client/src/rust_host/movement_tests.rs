@@ -42,6 +42,562 @@ fn runtime() -> (Lua, WorldRef) {
 }
 
 #[test]
+fn orientation_prediction_rebases_welded_attachment_and_switches_reference() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        local side=Instance.new("Part",workspace)
+        side.CFrame=CFrame.new(4,0,0)*CFrame.Angles(0,math.pi/2,0)
+        local weld=Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1=root,side
+        hold=Instance.new("AlignOrientation",side)
+        hold.Attachment0=Instance.new("Attachment",side)
+        hold.Attachment0.Position=Vector3.yAxis
+        hold.Mode=Enum.OrientationAlignmentMode.OneAttachment
+        hold.MaxTorque=75
+        hold.MaxAngularVelocity=3
+        hold.Responsiveness=20
+        local support=Instance.new("Part",workspace)
+        support.Anchored=true
+        support.AssemblyAngularVelocity=Vector3.yAxis*2
+        hold.Attachment1=Instance.new("Attachment",support)
+    "#).exec().unwrap();
+    for (edit, rate) in [("",0.),("hold.Mode=Enum.OrientationAlignmentMode.TwoAttachment",2.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua,&world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        let row=&last["motor_group"][0];
+        assert_eq!(row["offset"],json!([4.,1.,0.]));
+        assert!((row["attachment"][2].as_f64().unwrap()-1.).abs()<1e-6);
+        assert_eq!(row["support"],json!([0.,rate,0.]));
+        assert_eq!(row["gain"],10.);
+        assert_eq!(row["speed_cap"],3.);
+        assert_eq!(row["torque"],75.);
+        assert!(row.get("reaction").is_none());
+    }
+    lua.load("hold.Attachment1.Parent.Anchored=false; hold.ReactionTorqueEnabled=true").exec().unwrap();
+    super::refresh_movers(&lua,&world).unwrap();
+    let w=world.borrow();
+    let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+    let reaction=&last["motor_group"][0]["reaction"];
+    assert!(reaction[0].is_string(),"{last}");
+    assert!(reaction[1][1][1].as_f64().unwrap()>0.);
+}
+
+#[test]
+fn legacy_motor_intents_rebase_welded_gyro_and_keep_speed_limits() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        local side=Instance.new("Part",workspace)
+        side.CFrame=CFrame.Angles(0,math.pi/2,0)
+        local weld=Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1=root,side
+        local gyro=Instance.new("BodyGyro",side)
+        gyro.CFrame=side.CFrame
+        gyro.P,gyro.D=800,40
+        gyro.MaxTorque=Vector3.new(0,math.huge,0)
+        local speed=Instance.new("BodyAngularVelocity",root)
+        speed.P=1000
+        speed.AngularVelocity=Vector3.yAxis*10
+        speed.MaxTorque=Vector3.yAxis*60
+    "#).exec().unwrap();
+    super::refresh_movers(&lua,&world).unwrap();
+    let w=world.borrow();
+    let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+    let rows=last["motor_group"].as_array().unwrap();
+    assert_eq!(rows.len(),2);
+    assert_eq!(rows[0]["speed"],json!([0.,10.,0.]));
+    assert_eq!(rows[0]["limits"],json!([0.,60.,0.]));
+    assert_eq!(rows[1]["limits"],json!([0.,null,0.]));
+    assert_eq!(rows[1]["damping"],40.);
+    for i in 0..9 {
+        let expected=if i%4==0 { 1. } else { 0. };
+        assert!((rows[1]["rotation"][i].as_f64().unwrap()-expected).abs()<1e-6);
+    }
+}
+
+#[test]
+fn competing_motor_intents_preserve_independent_caps_and_release() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        local function drive(speed,cap)
+            local motor=Instance.new("AngularVelocity",root)
+            motor.Attachment0=Instance.new("Attachment",root)
+            motor.RelativeTo=Enum.ActuatorRelativeTo.World
+            motor.AngularVelocity=Vector3.yAxis*speed
+            motor.MaxTorque=cap
+            return motor
+        end
+        first=drive(12,60)
+        second=drive(-12,20)
+    "#).exec().unwrap();
+    for edit in ["","second.Enabled=false"] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua,&world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        if edit.is_empty() {
+            let rows=last["motor_group"].as_array().unwrap();
+            assert_eq!(rows.len(),2);
+            assert!(rows.contains(&json!([[0.,12.,0.],60.])));
+            assert!(rows.contains(&json!([[0.,-12.,0.],20.])));
+        } else {
+            assert!(last["motor_group"].is_null());
+            assert_eq!(last["motor_spin"],json!([0.,12.,0.]));
+        }
+    }
+}
+
+#[test]
+fn free_reaction_spin_shares_momentum_and_preserves_torque_budget() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        root.Size=Vector3.one*2
+        other=Instance.new("Part",workspace)
+        other.Size=root.Size
+        other.Position=Vector3.xAxis*10
+        motor=Instance.new("AngularVelocity",root)
+        motor.Attachment0=Instance.new("Attachment",root)
+        motor.Attachment1=Instance.new("Attachment",other)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        motor.ReactionTorqueEnabled=true
+        motor.AngularVelocity=Vector3.yAxis*6
+        motor.MaxTorque=math.huge
+    "#).exec().unwrap();
+    for (edit, speed) in [("",3.), ("other.AssemblyAngularVelocity=Vector3.yAxis*2",4.),
+        ("root.AssemblyAngularVelocity=-Vector3.yAxis*2",3.),
+        ("other.Size=Vector3.new(2,4,2); motor.MaxTorque=root.AssemblyMass",14./3.),
+        ("other.Anchored=true",8.), ("other.Anchored=false; motor.ReactionTorqueEnabled=false",8.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert!((last["motor_spin"][1].as_f64().unwrap()-speed).abs()<1e-5,"{edit}: {last}");
+        if edit.starts_with("other.Size") {
+            let row=&last["motor_group"][0];
+            assert_eq!(row["relative"],json!([0.,6.,0.]));
+            assert_eq!(row["initial"],json!([0.,-2.,0.]));
+            let torque=row["torque"].as_f64().unwrap();
+            assert!((last["motor_cost"][1][1].as_f64().unwrap()/torque-2./3.).abs()<1e-5);
+            assert!((row["reaction"][1][1][1].as_f64().unwrap()/torque-4./3.).abs()<1e-5);
+        }
+    }
+}
+
+#[test]
+fn reaction_spin_follows_fixed_support_and_weld_release() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local root=game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+        support=Instance.new("Part",workspace)
+        support.Anchored=true
+        local wall=Instance.new("Part",workspace)
+        wall.Anchored=true
+        pin=Instance.new("WeldConstraint",wall)
+        pin.Enabled=false
+        pin.Part0,pin.Part1=wall,support
+        motor=Instance.new("AngularVelocity",root)
+        motor.Attachment0=Instance.new("Attachment",root)
+        motor.Attachment1=Instance.new("Attachment",support)
+        motor.Attachment1.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        motor.ReactionTorqueEnabled=true
+        motor.AngularVelocity=Vector3.xAxis*6
+        motor.MaxTorque=math.huge
+    "#).exec().unwrap();
+    for (edit, speed) in [("",6.), ("support.AssemblyAngularVelocity=Vector3.yAxis*2",8.),
+        ("support.AssemblyAngularVelocity=Vector3.zero; support.Anchored=false",0.),
+        ("pin.Enabled=true",6.), ("pin:Destroy()",0.), ("motor.ReactionTorqueEnabled=false",6.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["motor_spin"],json!([0.,speed,0.]),"{edit}: {last}");
+    }
+}
+
+#[test]
+fn finite_motor_cost_tracks_welded_mass_and_torque() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        root.Size=Vector3.one*2
+        root.CFrame=CFrame.Angles(0,math.pi/2,0)
+        local mass=root.AssemblyMass
+        motor=Instance.new("AngularVelocity",root)
+        motor.Attachment0=Instance.new("Attachment",root)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.World
+        motor.AngularVelocity=Vector3.yAxis*6
+        motor.MaxTorque=mass
+        local side=Instance.new("Part",workspace)
+        side.Size=root.Size
+        side.CFrame=root.CFrame*CFrame.new(4,0,0)
+        weld=Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1=root,side
+    "#).exec().unwrap();
+    for (edit, x, y) in [("",4./3.,28./3.),("motor.MaxTorque*=2",2./3.,14./3.),
+        ("weld:Destroy()",1./3.,1./3.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["motor_spin"],json!([0.,6.,0.]));
+        let cost=&last["motor_cost"];
+        assert!((cost[0][0].as_f64().unwrap()-x).abs()<1e-5,"{edit}: {cost}");
+        assert!((cost[1][1].as_f64().unwrap()-y).abs()<1e-5,"{edit}: {cost}");
+    }
+}
+
+#[test]
+fn local_motor_spin_rebases_welded_mount_into_root_frame() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        root.CFrame=CFrame.Angles(0,math.pi/2,0)
+        local side=Instance.new("Part",workspace)
+        side.CFrame=root.CFrame*CFrame.new(3,0,0)*CFrame.Angles(0,math.pi/2,0)
+        local weld=Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1=root,side
+        local motor=Instance.new("AngularVelocity",side)
+        motor.Attachment0=Instance.new("Attachment",side)
+        motor.Attachment0.CFrame=CFrame.Angles(0,0,math.pi/2)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+        motor.AngularVelocity=Vector3.yAxis*6
+        motor.MaxTorque=12
+    "#).exec().unwrap();
+    super::refresh_movers(&lua,&world).unwrap();
+    let w=world.borrow();
+    let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+    let row=&last["motor_group"][0];
+    assert!((row["local_spin"][2].as_f64().unwrap()-6.).abs()<1e-5,"{last}");
+    assert!((last["motor_spin"][0].as_f64().unwrap()-6.).abs()<1e-5);
+    assert_eq!(row["torque"],12.);
+}
+
+#[test]
+fn motor_spin_intent_resolves_attachment_and_torque_limit() {
+    let (lua, world) = runtime();
+    lua.load(r#"
+        local root=game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+        motor=Instance.new("AngularVelocity",root)
+        motor.Attachment0=Instance.new("Attachment",root)
+        motor.Attachment0.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        motor.RelativeTo=Enum.ActuatorRelativeTo.Attachment0
+        motor.AngularVelocity=Vector3.xAxis*6
+        motor.MaxTorque=math.huge
+    "#).exec().unwrap();
+    for (edit, expected) in [("",json!([0.,6.,0.])),
+        ("motor.RelativeTo=Enum.ActuatorRelativeTo.World",json!([6.,0.,0.])),
+        ("motor.MaxTorque=5",json!([0.,0.,0.])), ("motor.Enabled=false",json!(null))] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["motor_spin"],expected,"{edit}");
+    }
+}
+
+#[test]
+fn tilt_only_motor_is_forwarded_without_claiming_yaw() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char=game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root=Instance.new("Part",char)
+        root.Name="HumanoidRootPart"
+        char.PrimaryPart=root
+        motor=Instance.new("BodyAngularVelocity",root)
+        motor.AngularVelocity=Vector3.zAxis*3
+        motor.MaxTorque=Vector3.zAxis*60
+        gyro=Instance.new("BodyGyro",root)
+        gyro.MaxTorque=Vector3.xAxis*80
+    "#).exec().unwrap();
+    for (edit,locked,count) in [("",false,2),("gyro.MaxTorque=Vector3.yAxis*30",true,2),
+        ("gyro:Destroy()",false,1),("motor:Destroy()",false,0)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua,&world).unwrap();
+        let w=world.borrow();
+        let last=w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["yaw_driven"],locked,"{edit}: {last}");
+        assert_eq!(last["motor_group"].as_array().map_or(0,Vec::len),count,"{edit}: {last}");
+    }
+}
+
+#[test]
+fn yaw_drive_prediction_respects_free_twist_and_disabled_motors() {
+    let (lua, world) = runtime();
+    lua.load(r#"
+        local root=game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
+        hold=Instance.new("AlignOrientation",root)
+        hold.Mode=Enum.OrientationAlignmentMode.OneAttachment
+        hold.Attachment0=Instance.new("Attachment",root)
+        hold.Attachment0.CFrame=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis)
+        hold.CFrame=hold.Attachment0.CFrame
+    "#).exec().unwrap();
+    for (edit, expected) in [("", true), ("hold.AlignType=Enum.AlignType.PrimaryAxisParallel",false),
+        ("hold.Attachment0.CFrame=CFrame.identity",true), ("hold.Enabled=false",false),
+        ("gyro=Instance.new('BodyGyro',hold.Parent); gyro.MaxTorque=Vector3.yAxis*100",true),
+        ("gyro.MaxTorque=Vector3.xAxis*100",false)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["yaw_driven"],expected,"{edit}");
+    }
+}
+
+#[test]
+fn counter_torque_prediction_tracks_reference_and_enabled_state() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        local push = Instance.new("BodyThrust",root)
+        push.Location = Vector3.xAxis
+        push.Force = Vector3.yAxis*root.AssemblyMass*100
+        t = Instance.new("Torque",root)
+        t.Attachment0 = Instance.new("Attachment",root)
+        t.Attachment1 = Instance.new("Attachment",workspace.Loose)
+        t.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        t.Torque = -Vector3.zAxis*push.Force.Y
+    "#).exec().unwrap();
+    for (edit, expected) in [("",100.), ("t.Enabled=false",0.), ("t.Enabled=true",100.),
+        ("t.Attachment1.CFrame=CFrame.Angles(0,math.pi,0)",0.),
+        ("t.RelativeTo=Enum.ActuatorRelativeTo.World",100.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects.get("movement_intents").and_then(|v| v.as_array()?.last()).expect("missing lift");
+        assert!((last["vertical_accel"].as_f64().unwrap()-expected).abs()<1e-4,"{edit}: {last}");
+    }
+}
+
+#[test]
+fn attachment_lift_tracks_welded_center_of_mass() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        local side = Instance.new("Part",workspace)
+        side.CFrame = root.CFrame + Vector3.xAxis*4
+        local weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root,side
+        lift = Instance.new("VectorForce",side)
+        socket = Instance.new("Attachment",side)
+        socket.Position = Vector3.new(-2,3,0)
+        lift.Attachment0 = socket
+        lift.Force = Vector3.yAxis*root.AssemblyMass*100
+        thrust = Instance.new("BodyThrust")
+        thrust.Location = Vector3.new(2,-1,0)
+        thrust.Force = Vector3.yAxis*root.AssemblyMass*50
+        target = root
+    "#).exec().unwrap();
+    for (edit, expected) in [("",100.), ("socket.Position=Vector3.zero",0.),
+        ("thrust.Parent=target",50.), ("socket.Position=-Vector3.xAxis*2",150.),
+        ("thrust.Location=Vector3.zero",100.),
+        ("socket.Position=-Vector3.xAxis",150.),
+        ("socket.Position=Vector3.new(-1,0,1)",0.),
+        ("thrust.Location=Vector3.new(0,0,-2)",150.),
+        ("lift.Force+=Vector3.xAxis*30; thrust.Force-=Vector3.xAxis*30",0.),
+        ("lift.Force+=Vector3.zAxis*30; thrust.Force-=Vector3.zAxis*30",150.),
+        ("thrust.Force+=Vector3.zAxis",0.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects.get("movement_intents").and_then(|v| v.as_array()?.last()).expect("missing lift");
+        assert!((last["vertical_accel"].as_f64().unwrap()-expected).abs()<1e-4,"{edit}: {last}");
+    }
+}
+
+#[test]
+fn internal_velocity_reference_does_not_mask_drive_or_disable_lift() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        local reference = Instance.new("Part",workspace)
+        reference.Massless = true
+        local a = Instance.new("Attachment",root)
+        local b = Instance.new("Attachment",reference)
+        local older = Instance.new("LinearVelocity",root)
+        older.ForceLimitsEnabled = false
+        older.VectorVelocity = Vector3.xAxis*4
+        older.Attachment0 = a
+        drive = Instance.new("LinearVelocity",root)
+        drive.ForceLimitsEnabled = false
+        drive.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        drive.VectorVelocity = Vector3.xAxis*9
+        drive.Attachment0,drive.Attachment1 = a,b
+        local lift = Instance.new("VectorForce",root)
+        lift.ApplyAtCenterOfMass = true
+        lift.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+        lift.Attachment0,lift.Attachment1 = a,b
+        lift.Force = Vector3.yAxis*root.AssemblyMass*100
+        weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root,reference
+    "#).exec().unwrap();
+    for (edit, speed) in [("",4.), ("weld.Enabled=false",9.), ("weld.Enabled=true",4.),
+        ("drive.RelativeTo=Enum.ActuatorRelativeTo.World",9.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["velocity"],json!([speed,0.,0.]),"{edit}");
+        assert!((last["vertical_accel"].as_f64().unwrap()-100.).abs()<1e-4,"{edit}: {last}");
+    }
+}
+
+#[test]
+fn velocity_prediction_uses_rigid_connections_not_character_parentage() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        local part = Instance.new("Part",workspace)
+        local drive = Instance.new("BodyVelocity",part)
+        drive.MaxForce = Vector3.xAxis * 100
+        drive.Velocity = Vector3.xAxis * 4
+        local lift = Instance.new("LinearVelocity",workspace)
+        lift.Attachment0 = Instance.new("Attachment",part)
+        lift.ForceLimitsEnabled = false
+        lift.VelocityConstraintMode = Enum.VelocityConstraintMode.Line
+        lift.LineDirection = Vector3.yAxis
+        lift.LineVelocity = 9
+        weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root,part
+        member = part
+    "#).exec().unwrap();
+    for (edit, expected) in [("",json!([4.,9.,0.])),
+        ("member.Parent=weld.Parent.Parent; weld.Enabled=false",json!(null)),
+        ("weld.Enabled=true",json!([4.,9.,0.])), ("weld:Destroy()",json!(null))] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects.get("movement_intents").and_then(|v| v.as_array()?.last()).expect("missing velocity");
+        assert_eq!(last["velocity"],expected,"{edit}");
+    }
+}
+
+#[test]
+fn welded_lift_tracks_member_rotation_mass_and_disconnect() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        root.Size = Vector3.new(2,2,1)
+        member = Instance.new("Part", workspace)
+        member.Size = root.Size
+        member.CFrame = CFrame.Angles(0,0,math.pi/2)
+        local base = root.AssemblyMass * 100
+        local lift = Instance.new("VectorForce", workspace)
+        lift.ApplyAtCenterOfMass = true
+        lift.Attachment0 = Instance.new("Attachment",member)
+        lift.Force = Vector3.xAxis * base
+        local extra = Instance.new("BodyForce",member)
+        extra.Force = Vector3.yAxis * base
+        weld = Instance.new("WeldConstraint",root)
+        weld.Part0,weld.Part1 = root, member
+    "#).exec().unwrap();
+    for (edit, expected) in [("",100.), ("member.Massless=true",200.),
+        ("weld.Enabled=false",0.), ("weld.Enabled=true",200.), ("weld:Destroy()",0.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().expect("missing lift");
+        assert!((last["vertical_accel"].as_f64().unwrap()-expected).abs()<1e-4, "{edit}: {last}");
+    }
+}
+
+#[test]
+fn vertical_force_intents_follow_attachment_edits_and_removal() {
+    let (lua, world) = runtime();
+    crate::rust_host::geometry::install(&lua, &world).unwrap();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        char.HumanoidRootPart:Destroy()
+        local root = Instance.new("Part",char)
+        root.Name = "HumanoidRootPart"
+        char.PrimaryPart = root
+        root.Size = Vector3.new(2,2,1)
+        local weight = root.AssemblyMass * 100
+        local legacy = Instance.new("BodyForce")
+        legacy.Force = Vector3.yAxis * weight
+        legacy.Parent = root
+        lift = Instance.new("VectorForce")
+        lift.ApplyAtCenterOfMass = true
+        lift.Attachment0 = Instance.new("Attachment",root)
+        lift.Attachment0.CFrame = CFrame.Angles(0,0,math.pi/2)
+        lift.Force = Vector3.xAxis * (weight/2)
+        lift.Parent = root
+    "#).exec().unwrap();
+    for (edit, expected) in [("",150.), ("lift.Attachment0.CFrame=CFrame.identity",100.),
+        ("lift.Parent.BodyForce:Destroy()",0.)] {
+        lua.load(edit).exec().unwrap();
+        super::refresh_movers(&lua, &world).unwrap();
+        let w = world.borrow();
+        let last = w.effects["movement_intents"].as_array().unwrap().last().unwrap();
+        assert!(last["velocity"].is_null());
+        assert!((last["vertical_accel"].as_f64().unwrap()-expected).abs()<1e-4, "{last}");
+    }
+}
+
+#[test]
 fn humanoid_move_and_move_to_preserve_local_intent_shapes() {
     let (lua, world) = runtime();
     let mutation_cursor = world.borrow().effects["mutations"]
@@ -656,6 +1212,232 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
 }
 
 #[test]
+fn attribute_capacity_and_unknown_removals_are_transactional() {
+    let (lua, ctx) = runtime();
+    lua.load("target = Instance.new('Folder', workspace)").exec().unwrap();
+    let id = ctx.borrow().first_child_of_class("ws", "Folder").unwrap();
+    let limit = crate::engine_attributes::MAX_ATTRIBUTES;
+    {
+        let mut w = ctx.borrow_mut();
+        let node = w.nodes.get_mut(&id).unwrap();
+        node.attributes_known = false;
+        for i in 0..limit-1 {
+            node.attributes.insert(format!("Key{i}"), json!(i));
+        }
+    }
+    lua.load("target:SetAttribute('Missing', nil)").exec().unwrap();
+    let revision = ctx.borrow().nodes[&id].local_revision;
+    lua.load(r#"
+        target:SetAttribute("Missing", nil)
+        assert(not pcall(function() target:SetAttribute("Overflow", 1) end))
+        assert(not pcall(function() target:SetAttribute("Overflow", nil) end))
+    "#).exec().unwrap();
+    {
+        let mut w = ctx.borrow_mut();
+        let node = w.nodes.get_mut(&id).unwrap();
+        assert_eq!(node.local_revision, revision);
+        assert_eq!(node.attributes.len(), limit);
+        assert_eq!(node.attributes.get("Missing"), Some(&serde_json::Value::Null));
+        assert!(node.attributes.get("Overflow").is_none());
+        node.attributes_known = true;
+    }
+    lua.load(r#"
+        target:SetAttribute("Key0", 42)
+        target:SetAttribute("Overflow", nil)
+        target:SetAttribute("Missing", nil)
+        target:SetAttribute("Overflow", 9)
+        assert(target:GetAttribute("Overflow") == 9 and target:GetAttribute("Key0") == 42)
+    "#).exec().unwrap();
+    assert_eq!(ctx.borrow().nodes[&id].attributes.len(), limit);
+}
+
+#[test]
+fn attribute_writes_preserve_unrelated_storage_and_notify_visible_changes() {
+    let (lua, ctx) = runtime();
+    lua.load(r#"
+        target = Instance.new("Folder", workspace)
+        target:SetAttribute("Payload", string.rep("a", 8192))
+        target:SetAttribute("Counter", 0)
+    "#).exec().unwrap();
+    let id = ctx.borrow().first_child_of_class("ws", "Folder").unwrap();
+    let payload = || ctx.borrow().nodes[&id].attributes.get("Payload").unwrap().as_str().unwrap().as_ptr();
+    let before = payload();
+    lua.load("target:SetAttribute('Counter', 1)").exec().unwrap();
+    assert_eq!(payload(), before, "unrelated payload copied");
+    {
+        let mut w = ctx.borrow_mut();
+        let node = w.nodes.get_mut(&id).unwrap();
+        node.attributes.insert("Pose".into(), json!({"$cframe":{"position":[8,0,0],"rotation_id":2}}));
+        node.attributes.insert("Offset".into(), json!({"$vector3":[8.00000001,0,0]}));
+    }
+    lua.load(r#"
+        names, poses = {}, 0
+        target.AttributeChanged:Connect(function(key) table.insert(names,key) end)
+        target:GetAttributeChangedSignal("Pose"):Connect(function() poses+=1 end)
+        target:SetAttribute("Pose", CFrame.new(8,0,0))
+        target:SetAttribute("Offset", Vector3.new(8,0,0))
+        target:SetAttribute("Pose", CFrame.new(9,0,0))
+        target:SetAttribute("Offset", nil)
+        target:SetAttribute("Offset", nil)
+        target:SetAttribute("Counter", 1.00000001)
+    "#).exec().unwrap();
+    let sched = lua.app_data_ref::<super::super::scheduler::SchedulerRef>().unwrap().clone();
+    let report = super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    assert!(report.errors.is_empty(), "{report:?}");
+    lua.load(r#"
+        assert(table.concat(names,",") == "Pose,Offset,Counter", table.concat(names,","))
+        assert(poses == 1 and target:GetAttribute("Offset") == nil)
+        assert(target:GetAttribute("Pose") == CFrame.new(9,0,0))
+    "#).exec().unwrap();
+}
+
+#[test]
+fn value_objects_notify_only_for_luau_visible_changes() {
+    let (lua, ctx) = runtime();
+    lua.load(r#"
+        cf = Instance.new("CFrameValue", workspace)
+        vec = Instance.new("Vector3Value", workspace)
+        num = Instance.new("NumberValue", workspace)
+    "#).exec().unwrap();
+    for (class, raw) in [
+        ("CFrameValue", json!({"$cframe":{"position":[8,0,0],"rotation_id":2}})),
+        ("Vector3Value", json!({"$vector3":[8.00000001,0,0]})),
+        ("NumberValue", json!(8.00000001)),
+    ] {
+        let id = ctx.borrow().first_child_of_class("ws", class).unwrap();
+        world::set_engine_property(&ctx, &id, "Value", raw, None).unwrap();
+    }
+    lua.load(r#"
+        changes, props = {}, {}
+        for _, obj in {cf, vec, num} do
+            local key = obj.ClassName
+            changes[key], props[key] = {}, 0
+            obj.Changed:Connect(function(v) table.insert(changes[key], v) end)
+            obj:GetPropertyChangedSignal("Value"):Connect(function() props[key]+=1 end)
+        end
+        cf.Value = CFrame.new(8,0,0)
+        vec.Value = Vector3.new(8,0,0)
+        num.Value = 8
+        cf.Value = CFrame.new(9,0,0)
+        vec.Value = Vector3.new(9,0,0)
+    "#).exec().unwrap();
+    let sched = lua.app_data_ref::<super::super::scheduler::SchedulerRef>().unwrap().clone();
+    let report = super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    assert!(report.errors.is_empty(), "{report:?}");
+    lua.load(r#"
+        for key, expected in {CFrameValue=CFrame.new(9,0,0), Vector3Value=Vector3.new(9,0,0), NumberValue=8} do
+            assert(#changes[key] == 1 and props[key] == 1, key..":"..#changes[key]..":"..props[key])
+            assert(changes[key][1] == expected, key)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
+fn attachment_signals_compare_visible_frames_not_storage() {
+    let (lua, ctx) = runtime();
+    lua.load(r#"
+        body = Instance.new("Part", workspace)
+        tip = Instance.new("Bone", body)
+    "#).exec().unwrap();
+    let id = ctx.borrow().first_child_named("ws", "Part").unwrap();
+    let tip = ctx.borrow().first_child_named(&id, "Bone").unwrap();
+    for key in ["CFrame", "Transform"] {
+        world::set_engine_property(&ctx, &tip, key,
+            json!({"$cframe":{"position":[0,1.000000001,0],"rotation_id":2}}), None).unwrap();
+    }
+    lua.load(r#"
+        counts = {CFrame=0, Transform=0, WorldPosition=0, TransformedWorldCFrame=0}
+        for k in counts do
+            tip:GetPropertyChangedSignal(k):Connect(function() counts[k]+=1 end)
+        end
+        tip.CFrame = CFrame.new(0,1,0)
+        tip.Transform = CFrame.new(0,1,0)
+        body.CFrame = CFrame.new(3,0,0)
+    "#).exec().unwrap();
+    for _ in 0..10 {
+        super::refresh_attachments(&lua).unwrap();
+    }
+    let sched = lua.app_data_ref::<super::super::scheduler::SchedulerRef>().unwrap().clone();
+    let pump = || {
+        let report = super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_secs(1));
+        assert!(report.errors.is_empty(), "{report:?}");
+    };
+    pump();
+    lua.load(r#"
+        assert(counts.CFrame == 0 and counts.Transform == 0, counts.CFrame..":"..counts.Transform)
+        assert(counts.WorldPosition == 1 and counts.TransformedWorldCFrame == 1)
+        tip.CFrame = CFrame.new(0,2,0)
+        tip.Transform = CFrame.new(0,3,0)
+    "#).exec().unwrap();
+    pump();
+    lua.load(r#"
+        assert(counts.CFrame == 1 and counts.Transform == 1)
+        assert(counts.WorldPosition == 2 and counts.TransformedWorldCFrame == 3)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn attachment_constraints_follow_edits_and_keep_world_order() {
+    let (lua, _world) = runtime();
+    lua.load(r#"
+        local a = Instance.new("Attachment", workspace)
+        local b = Instance.new("Bone", workspace)
+        assert(#a:GetConstraints() == 0)
+        local first = Instance.new("RopeConstraint", workspace)
+        local second = Instance.new("RigidConstraint", workspace)
+        first.Attachment0, first.Attachment1 = a, a
+        second.Attachment1 = a
+        first.Enabled = false
+        local list = a:GetConstraints()
+        assert(#list == 2 and list[1] == first and list[2] == second)
+        list[1] = nil
+        assert(a:GetConstraints()[1] == first)
+        first.Attachment0 = b
+        assert(#a:GetConstraints() == 2 and b:GetConstraints()[1] == first)
+        first.Attachment1 = nil
+        assert(#a:GetConstraints() == 1 and a:GetConstraints()[1] == second)
+        local force = Instance.new("VectorForce")
+        force.Attachment0 = b
+        assert(b:GetConstraints()[2] == force)
+        first:Destroy()
+        assert(#b:GetConstraints() == 1 and b:GetConstraints()[1] == force)
+        second:Destroy()
+        assert(#a:GetConstraints() == 0)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn accessory_weld_follows_deep_attachment_chains_on_both_sides() {
+    let (lua, _world) = runtime();
+    lua.load(r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        local head = Instance.new("Part", char)
+        head.Name = "Head"
+        head.CFrame = CFrame.new(4,5,6)
+        local hat = Instance.new("Accessory")
+        local handle = Instance.new("Part", hat)
+        handle.Name = "Handle"
+        local function socket(parent, prefix, delta)
+            for i = 1, 270 do
+                parent = Instance.new("Attachment", parent)
+                parent.Name = prefix..i
+                parent.Position = delta
+            end
+            parent.Name = "CrownPin"
+            return parent
+        end
+        local target = socket(head, "head", Vector3.yAxis/128)
+        local pin = socket(handle, "hat", Vector3.xAxis/128)
+        char.Humanoid:AddAccessory(hat)
+        local weld = assert(handle:FindFirstChild("AccessoryWeld"), "deep weld missing")
+        assert(weld.Part0 == handle and weld.Part1 == head)
+        assert(weld.C0.Position == Vector3.xAxis*(270/128))
+        assert(weld.C1.Position == Vector3.yAxis*(270/128))
+        assert((pin.WorldPosition-target.WorldPosition).Magnitude < 1e-4)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn accessory_weld_resolves_nested_bone_and_handle_offsets() {
     let (lua, _world) = runtime();
     lua.load(r#"
@@ -1017,6 +1799,78 @@ fn real_move_input_ends_a_move_to_for_move_direction() {
         h:MoveTo(Vector3.new(0, 0, -50))
         h:Move(Vector3.new(0, 0, 1)) assert(h.MoveDirection == Vector3.new(0, 0, 1))
         h:Move(Vector3.zero) assert(h.MoveDirection == Vector3.zero)").exec().unwrap();
+}
+
+#[test]
+fn physics_feedback_publishes_floor_material_only_on_change() {
+    let (lua, world) = runtime();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    lua.load(r#"
+        h = game:GetService("Players").LocalPlayer.Character.Humanoid
+        changes = 0
+        h:GetPropertyChangedSignal("FloorMaterial"):Connect(function() changes += 1 end)
+    "#).exec().unwrap();
+    for (material, name, count) in [(848,"Brick",1),(848,"Brick",1),(1792,"Air",2),(896,"Rock",3)] {
+        let frame = json!({"humanoid_id":"hum","floor_material":material});
+        super::apply_physics_feedback(&lua,&world,&frame).unwrap();
+        super::super::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        let observed: (String,i32) = lua.load("return h.FloorMaterial.Name, changes").eval().unwrap();
+        assert_eq!(observed,(name.to_owned(),count));
+    }
+    let bad = json!({"humanoid_id":"hum","floor_material":-1,"running_speed":11});
+    assert!(super::apply_physics_feedback(&lua,&world,&bad).is_err());
+    assert!(world::stored_property(&world,"hum","__HumanoidRunningFeedback").is_none());
+}
+
+#[test]
+fn physics_feedback_swimming_and_climbing_speeds_follow_root_motion() {
+    let lua = Lua::new();
+    let world = fixture();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    signals::install(&lua, &world).unwrap();
+    world::install(&lua, &world).unwrap();
+    numeric::install(&lua).unwrap();
+    enums::install(&lua).unwrap();
+    cframe::install(&lua).unwrap();
+    install(&lua, &world).unwrap();
+    lua.load(r#"
+        seen = {}
+        local h = game:GetService("Players").LocalPlayer.Character.Humanoid
+        h.Swimming:Connect(function(v) table.insert(seen, "swim:" .. v) end)
+        h.Climbing:Connect(function(v) table.insert(seen, "climb:" .. v) end)
+        h.Running:Connect(function(v) table.insert(seen, "run:" .. v) end)
+    "#).exec().unwrap();
+    let send = |state, name: &str, x: f64, y: f64| {
+        let frame = json!({"humanoid_id":"hum", "state":{"name":name,"value":state},
+            "running_speed":x,"motion":{"root_id":"root","linear_velocity":[x,y,0.]}});
+        super::apply_physics_feedback(&lua,&world,&frame).unwrap();
+        super::super::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    };
+    send(4,"Swimming",3.,4.);
+    send(4,"Swimming",0.,5.);
+    send(4,"Swimming",0.,5.0005);
+    send(4,"Swimming",0.,0.);
+    send(12,"Climbing",3.,-2.);
+    send(12,"Climbing",0.,-2.);
+    send(12,"Climbing",0.,0.);
+    send(4,"Swimming",0.,0.);
+    send(8,"Running",0.,0.);
+    let events: String = lua.load("return table.concat(seen, ',')").eval().unwrap();
+    assert_eq!(events,"swim:5,swim:0,climb:-2,climb:0,swim:0,run:0");
+    lua.load("seen = {}").exec().unwrap();
+    let mut batch = json!({"humanoid_id":"hum","state":{"name":"Running","value":8},
+        "state_transitions":[[1,4,7.5],[2,12,-3.],[3,8]],"running_speed":0.,
+        "motion":{"root_id":"root","linear_velocity":[0.,0.,0.]}});
+    for _ in 0..2 {
+        super::apply_physics_feedback(&lua,&world,&batch).unwrap();
+    }
+    batch["state_transitions"] = json!([[4,4,-2.]]);
+    assert!(super::apply_physics_feedback(&lua,&world,&batch).is_err());
+    super::super::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    let events: String = lua.load("return table.concat(seen, ',')").eval().unwrap();
+    assert_eq!(events,"swim:7.5,climb:-3,run:0");
 }
 
 #[test]

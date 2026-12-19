@@ -145,8 +145,16 @@ pub(super) fn socket_change(ctx: &WorldRef, id: &str, key: &str) -> bool {
         return false;
     }
     let w = ctx.borrow();
-    matches!(w.nodes.class_name(id), Some("Attachment" | "Bone"))
-        && w.nodes.class_count(&["AnimationConstraint", "RigidConstraint"]) != 0
+    let socket = matches!(w.nodes.class_name(id), Some("Attachment" | "Bone"));
+    if !socket && key != "Parent" {
+        return false;
+    }
+    // Reparenting an intermediate container can change the socket's
+    // offset without changing either endpoint part. The reverse index
+    // filters unrelated containers when poses flush.
+    w.nodes.class_count(&["AnimationConstraint", "RigidConstraint"]) != 0
+        && (socket || (!world::is_a(ctx, id, "BasePart")
+            && !crate::rust_host::joint_graph::leaf_instance(&w, id)))
 }
 
 pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<()> {
@@ -231,27 +239,20 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
                 return answer;
             }
             let mut path = Vec::new();
-            let mut current = Some(node.to_owned());
             let mut answer = false;
-            for _ in 0..256 {
-                match current {
-                    Some(ref n) if n == id => {
-                        answer = true;
-                        break;
-                    }
-                    Some(n) => {
-                        if let Some(&seen) = known.get(&n) {
-                            answer = seen;
-                            break;
-                        }
-                        current = world.nodes.parent(&n).flatten();
-                        path.push(n);
-                    }
-                    None => break,
+            for n in world::live_attachment_path(&world, node) {
+                if n == id {
+                    answer = true;
+                    break;
                 }
+                if let Some(&seen) = known.get(n) {
+                    answer = seen;
+                    break;
+                }
+                path.push(n);
             }
             for n in path {
-                known.insert(n, answer);
+                known.insert(n.to_owned(), answer);
             }
             answer
         };

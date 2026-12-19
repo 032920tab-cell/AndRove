@@ -182,6 +182,38 @@ impl CurveState {
         }
         *self = merged;
     }
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    pub(crate) fn remove_destroyed(&mut self, ids: &std::collections::HashSet<String>) {
+        if self.entries.is_empty() || ids.is_empty() { return; }
+        if ids.len() * 2 >= self.entries.len() && Arc::strong_count(&self.entries) > 1 {
+            // Don't detach a worker's shared map for unrelated removals,
+            // or copy the removed keys just to discard them immediately.
+            if !self.entries.keys().any(|id| ids.contains(id)) { return; }
+            let mut kept = HashMap::new();
+            let mut bytes = 0;
+            for (id, entry) in self.entries.iter() {
+                if !ids.contains(id) {
+                    bytes += id.len() + entry.data.bytes();
+                    kept.insert(id.clone(), entry.clone());
+                }
+            }
+            self.entries = Arc::new(kept);
+            self.bytes = bytes;
+            return;
+        }
+        for id in ids {
+            self.remove(id);
+            if self.entries.is_empty() { break; }
+        }
+        let Some(map) = Arc::get_mut(&mut self.entries) else { return };
+        if map.is_empty() || (map.capacity() >= 32 && map.len() * 4 < map.capacity()) {
+            map.shrink_to(map.len() * 2);
+        }
+    }
+
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(entry) = self.entries.get(id) {
             self.bytes -= id.len() + entry.data.bytes();
@@ -597,8 +629,7 @@ fn insert(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
     if matches!(*current, Data::Variant(_)) {
         return variant::insert_key(lua, ctx, id, &current, variant::Key::from_lua(&args[0])?);
     }
-    let mut next = (*current).clone();
-    let (added, index) = match &mut next {
+    let (next, added, index) = match current.as_ref() {
         Data::Variant(_) => unreachable!(),
         Data::Marker(keys) => {
             let time = number(args.front())? as f32;
@@ -611,15 +642,15 @@ fn insert(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
                 time,
                 value: value.as_ref().into(),
             };
-            insert_sorted(keys, marker, |k| k.time as f64)?
+            insert_sorted(keys, marker, |k| k.time as f64, Data::Marker)?
         }
         Data::Float(keys) => {
             let key = float_key(&args[0])?;
-            insert_sorted(keys, key, |k| k.time)?
+            insert_sorted(keys, key, |k| k.time, Data::Float)?
         }
         Data::Rotation(keys) => {
             let key = rotation_key(&args[0])?;
-            insert_sorted(keys, key, |k| k.time)?
+            insert_sorted(keys, key, |k| k.time, Data::Rotation)?
         }
         Data::Unknown => return Err(err("curve key data is unavailable in this snapshot")),
     };
@@ -632,22 +663,27 @@ fn insertion_result(lua: &Lua, added: bool, index: i64) -> mlua::Result<MultiVal
     result.raw_set(2, index)?;
     Ok(one(Value::Table(result)))
 }
-fn insert_sorted<T>(
-    keys: &mut Vec<T>,
+// Committed keys are immutable and may be shared by clones and actors.
+// Copy only the retained spans, with no spare capacity for future edits.
+fn edited<T: Clone>(keys: &[T], start: usize, end: usize, key: Option<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(keys.len() - (end - start) + usize::from(key.is_some()));
+    out.extend_from_slice(&keys[..start]);
+    if let Some(key) = key { out.push(key); }
+    out.extend_from_slice(&keys[end..]);
+    out
+}
+fn insert_sorted<T: Clone>(
+    keys: &[T],
     key: T,
     time: impl Fn(&T) -> f64,
-) -> mlua::Result<(bool, usize)> {
+    wrap: impl FnOnce(Vec<T>) -> Data,
+) -> mlua::Result<(Data, bool, usize)> {
     let at = keys.partition_point(|k| time(k) < time(&key));
     let added = keys.get(at).is_none_or(|k| time(k) != time(&key));
-    if added {
-        if keys.len() >= MAX_KEYS {
-            return Err(err("curve key limit exceeded"));
-        }
-        keys.insert(at, key);
-    } else {
-        keys[at] = key;
+    if added && keys.len() >= MAX_KEYS {
+        return Err(err("curve key limit exceeded"));
     }
-    Ok((added, at))
+    Ok((wrap(edited(keys, at, at + usize::from(!added), Some(key))), added, at))
 }
 fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     args_count(&args, 1)?;
@@ -699,6 +735,7 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
             }
             keys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
             keys.dedup_by(|a, b| a.time == b.time);
+            if keys.len() < len { keys.shrink_to_fit(); }
             Data::Variant(keys)
         }
         "FloatCurve" => {
@@ -707,6 +744,7 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
                 .collect::<mlua::Result<Vec<_>>>()?;
             keys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
             keys.dedup_by(|a, b| a.time == b.time);
+            if keys.len() < len { keys.shrink_to_fit(); }
             Data::Float(keys)
         }
         "RotationCurve" => {
@@ -715,6 +753,7 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
                 .collect::<mlua::Result<Vec<_>>>()?;
             keys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
             keys.dedup_by(|a, b| a.time == b.time);
+            if keys.len() < len { keys.shrink_to_fit(); }
             Data::Rotation(keys)
         }
         _ => return Err(err("FloatCurve, RotationCurve or ValueCurve expected")),
@@ -743,22 +782,13 @@ fn remove(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
     if start == end {
         return Ok(one(Value::Integer(0)));
     }
-    let mut next = (*current).clone();
-    match &mut next {
-        Data::Variant(k) => {
-            k.drain(start..end);
-        }
-        Data::Marker(k) => {
-            k.drain(start..end);
-        }
-        Data::Float(k) => {
-            k.drain(start..end);
-        }
-        Data::Rotation(k) => {
-            k.drain(start..end);
-        }
+    let next = match current.as_ref() {
+        Data::Variant(k) => Data::Variant(edited(k, start, end, None)),
+        Data::Marker(k) => Data::Marker(edited(k, start, end, None)),
+        Data::Float(k) => Data::Float(edited(k, start, end, None)),
+        Data::Rotation(k) => Data::Rotation(edited(k, start, end, None)),
         Data::Unknown => unreachable!(),
-    }
+    };
     commit(lua, ctx, id, next)?;
     Ok(one(Value::Integer((end - start) as i64)))
 }

@@ -43,6 +43,50 @@ fn reject(world: &WorldStore, command: Value, reason: &str) {
 }
 
 #[test]
+fn partial_motion_requires_only_the_unsupplied_component() {
+    let mut store = world();
+    for (seq, fields, expected) in [
+        (11, json!({"ReplicationPV":{"packed_velocities":[[32,0x7ff00000u32],[0,12]]}}), None),
+        (12, json!({"AssemblyAngularVelocity":[0,4,0]}), Some((2.,4.))),
+        (13, json!({"ReplicationPV":{"packed_velocities":[[0,12],[16,0x7ff00]]}}), None),
+        (14, json!({"AssemblyLinearVelocity":[5,0,0]}), Some((5.,1.))),
+        (15, json!({"ReplicationPV":{"decoded_velocities":[[6,0,0]]}}), None),
+        (16, json!({"RotVelocity":[0,7,0]}), Some((6.,7.))),
+        (17, json!({"ReplicationPV":{"decoded_velocities":[[6,0,0],[0,7,0],[8,0,0]]}}), None),
+    ] {
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"1:7","fields":fields}
+        ]})).unwrap();
+        let view = store.view();
+        let node = view.read_only_node("1:7").unwrap();
+        let result = velocities(&view, &node).map(|(v,w,_)| (v[0],w[1]));
+        assert_eq!(result, expected.ok_or("received_velocity_invalid"), "sequence {seq}");
+    }
+}
+
+#[test]
+fn motion_components_follow_independent_receipts() {
+    let mut store = world();
+    for (seq, fields, speed, spin) in [
+        (11, json!({"AssemblyLinearVelocity":[2,0,0]}), 2., 0.),
+        (12, json!({"ReplicationPV":{"decoded_velocities":[[4,0,0],[0,5,0]]}}), 4., 5.),
+        (13, json!({"AssemblyAngularVelocity":{"$vector3":[0,6,0]}}), 4., 6.),
+        (14, json!({"AssemblyLinearVelocity":[7,0,0]}), 7., 6.),
+        (15, json!({"ReplicationPV":{"packed_velocities":[null,[16,0x80100]]},
+            "AssemblyLinearVelocity":[8,0,0]}), 8., -1.),
+    ] {
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":"1:7","fields":fields}
+        ]})).unwrap();
+        let view = store.view();
+        let node = view.read_only_node("1:7").unwrap();
+        let (linear, angular, _) = velocities(&view, &node).unwrap();
+        assert_eq!(linear, [speed,0.,0.], "{seq}");
+        assert_eq!(angular, [0.,spin,0.], "{seq}");
+    }
+}
+
+#[test]
 fn owned_part_frames_preserve_local_pose_and_received_world() {
     let store = world();
     let before = store.to_snapshot();
@@ -132,13 +176,16 @@ fn owned_touch_groups_follow_matrix_edits_in_both_motion_models() {
             model.advance(&store.view(), &parents(), 9, true, 1.02)
         };
         assert_eq!(began.contacts.len(), 1, "submitted={submitted}");
-        for (seq, fields, active) in [
-            (18,json!({"CollisionGroups":"Default^0^-1\\Crates^1^-1\\Sensor^2^-3"}),false),
-            (19,json!({"TouchesUseCollisionGroups":false}),true),
-            (20,json!({"TouchesUseCollisionGroups":true}),false),
+        for (seq, id, fields, active) in [
+            (18,"workspace",json!({"CollisionGroups":"Default^0^-1\\Crates^1^-1\\Sensor^2^-3"}),false),
+            (19,"workspace",json!({"TouchesUseCollisionGroups":false}),true),
+            (20,"workspace",json!({"TouchesUseCollisionGroups":true}),false),
+            (21,"1:8",json!({"CollisionGroupId":0}),true),
+            (22,"1:8",json!({"CollisionGroupReplicate":"\u{2}Sensor"}),false),
+            (23,"1:8",json!({"CollisionGroup":"Default"}),true),
         ] {
             let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
-                {"kind":"set","sequence":seq,"id":"workspace","fields":fields}
+                {"kind":"set","sequence":seq,"id":id,"fields":fields}
             ]});
             store.apply_delta(&delta).unwrap();
             model.observe_replication(&SessionRecord {
@@ -362,10 +409,49 @@ fn rigid_links_follow_container_membership_and_ignore_self_connections() {
 }
 
 #[test]
-fn inactive_hinges_do_not_freeze_independent_parts() {
-    for (parent,other) in [("workspace","bone"),("workspace","other_world_part"),("other_world","1:8")] {
+fn rigid_attachment_links_distinguish_missing_ancestry_from_inactive_endpoints() {
+    let mut schema = parents();
+    schema.insert("RigidConstraint".into(),"Constraint".into());
+    for class in ["RigidConstraint","AnimationConstraint"] {
         let mut store = world();
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":17,"actions":[
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[
+            {"sequence":11,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace"}},
+            {"sequence":12,"kind":"create","node":{"id":"model","class_name":"Model","parent":"1:8"}},
+            {"sequence":13,"kind":"create","node":{"id":"a","class_name":"Attachment","parent":"1:7"}},
+            {"sequence":14,"kind":"create","node":{"id":"folder","class_name":"Folder","parent":"model"}},
+            {"sequence":15,"kind":"create","node":{"id":"joint","class_name":class,"parent":"workspace",
+                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}}
+        ]})).unwrap();
+        let mut model = OwnedPartPoses::default();
+        model.ensure_topology(&store.view(),&schema);
+        assert!(model.topology.borrow().connected.contains("1:7"),"{class}: missing attachment");
+        for (seq,action,count) in [
+            (16,json!({"kind":"create","node":{"id":"b","class_name":"Bone","parent":"folder"}}),0),
+            (17,json!({"kind":"set","id":"folder","fields":{"Parent":{"$ref":"1:8"}}}),2),
+            (18,json!({"kind":"set","id":"folder","fields":{"Parent":{"$ref":"model"}}}),0),
+            (19,json!({"kind":"set","id":"joint","fields":{"Attachment1":{"$ref":"folder"}}}),0),
+            (20,json!({"kind":"set","id":"joint","fields":{"Attachment1":{"$ref":"late"}}}),1),
+        ] {
+            let mut action = action;
+            action["sequence"] = json!(seq);
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[action]});
+            store.apply_delta(&delta).unwrap();
+            model.observe_replication(&SessionRecord {
+                packet_kind:131,world_sequence:seq,world_delta:delta.into(),events:vec![],
+                pings:vec![],tags:vec![],regions:vec![],metadata:vec![],property_changes:vec![],
+            });
+            model.ensure_topology(&store.view(),&schema);
+            assert_eq!(model.topology.borrow().connected.len(),count,"{class} {seq}");
+        }
+    }
+}
+
+#[test]
+fn inactive_hinges_do_not_freeze_independent_parts() {
+    for (parent,other) in [("workspace","bone"),("workspace","other_world_part"),("other_world","1:8"),
+        ("workspace","model"),("workspace","camera")] {
+        let mut store = world();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":19,"actions":[
             {"sequence":11,"kind":"create","node":{"id":"other_world","class_name":"Workspace","properties":{}}},
             {"sequence":12,"kind":"create","node":{"id":"other_world_part","class_name":"Part","parent":"other_world","properties":{}}},
             {"sequence":13,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace","properties":{}}},
@@ -373,7 +459,9 @@ fn inactive_hinges_do_not_freeze_independent_parts() {
             {"sequence":15,"kind":"create","node":{"id":"a","class_name":"Attachment","parent":"1:7","properties":{}}},
             {"sequence":16,"kind":"create","node":{"id":"b","class_name":"Attachment","parent":other,"properties":{}}},
             {"sequence":17,"kind":"create","node":{"id":"joint","class_name":"HingeConstraint","parent":parent,
-                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}}
+                "properties":{"Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"}}}},
+            {"sequence":18,"kind":"create","node":{"id":"model","class_name":"Model","parent":"1:8","properties":{}}},
+            {"sequence":19,"kind":"create","node":{"id":"camera","class_name":"Camera","parent":"1:8","properties":{}}}
         ]})).unwrap();
         let mut model = OwnedPartPoses::default();
         model.observe(&[intent()]);
@@ -386,15 +474,16 @@ fn inactive_hinges_do_not_freeze_independent_parts() {
 #[test]
 fn hinge_membership_tracks_late_nested_attachment_frames() {
     let mut store = world();
-    store.apply_delta(&json!({"version":1,"delta":true,"sequence":15,"actions":[
+    store.apply_delta(&json!({"version":1,"delta":true,"sequence":16,"actions":[
         {"sequence":11,"kind":"create","node":{"id":"1:8","class_name":"Part","parent":"workspace","properties":{}}},
         {"sequence":12,"kind":"create","node":{"id":"bone","class_name":"Bone","parent":"1:7","properties":{}}},
-        {"sequence":13,"kind":"create","node":{"id":"socket","class_name":"Attachment","parent":"bone",
+        {"sequence":13,"kind":"create","node":{"id":"socket","class_name":"Attachment","parent":"folder",
             "properties":{"CFrame":{"position":[0,0,0],"rotation_id":2}}}},
         {"sequence":14,"kind":"create","node":{"id":"other","class_name":"Attachment","parent":"1:8",
             "properties":{"CFrame":{"position":[0,0,0],"rotation_id":2}}}},
         {"sequence":15,"kind":"create","node":{"id":"hinge","class_name":"HingeConstraint","parent":"workspace",
-            "properties":{"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"other"}}}}
+            "properties":{"Attachment0":{"$ref":"socket"},"Attachment1":{"$ref":"other"}}}},
+        {"sequence":16,"kind":"create","node":{"id":"folder","class_name":"Folder","parent":"bone","properties":{}}}
     ]})).unwrap();
     let mut model = OwnedPartPoses::default();
     let schema = parents();
@@ -402,7 +491,6 @@ fn hinge_membership_tracks_late_nested_attachment_frames() {
     assert!(model.topology.borrow().connected.contains("1:7"));
     let pose = json!({"position":[0,1,0],"rotation_id":2});
     for (seq,id,fields,ready) in [
-        (16,"1:8",json!({"CFrame":pose}),false),
         (17,"bone",json!({"CFrame":pose}),true),
         (18,"bone",json!({"Transform":{}}),false),
         (19,"bone",json!({"Transform":pose}),true),
@@ -451,6 +539,10 @@ fn nested_constraint_and_internal_weld_endpoints_follow_rebinding() {
         (17,"weld",json!({"Part0Internal":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
         (18,"weld",json!({"Part0Internal":null}),vec!["1:8"]),
         (19,"weld",json!({"Part1Internal":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
+        (20,"weld",json!({"Part1":null}),vec!["1:8"]),
+        (21,"weld",json!({"Part0":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
+        (22,"weld",json!({"Part0Internal":null}),vec!["1:8"]),
+        (23,"weld",json!({"Part1Internal":{"$ref":"1:7"}}),vec!["1:7","1:8"]),
     ] {
         let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
             {"kind":"set","sequence":seq,"id":id,"fields":fields}

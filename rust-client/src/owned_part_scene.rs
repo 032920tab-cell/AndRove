@@ -23,8 +23,8 @@ fn constructors() -> &'static Value {
 }
 
 pub(crate) fn air_enabled(view:&WorldView,root:&str) -> bool {
-    view.get_property(root,"FluidForces").is_some_and(|v|
-        v.as_i64().or_else(||v["$enum"]["value"].as_i64()).or_else(||v["$enum"].as_i64())==Some(1))
+    view.get_property(root, "FluidForces")
+        .and_then(|v| crate::rust_host::client_data::enum_code("FluidForces", &v)) == Some(1)
 }
 
 fn atmosphere(view:&WorldView,id:&str,start:f64) -> Option<(crate::rust_host::frame_phases::local_physics::OwnedAir,f64)> {
@@ -43,11 +43,17 @@ pub(crate) fn gravity(view:&WorldView, root:&str) -> Option<f64> {
 }
 
 pub(crate) fn field(view: &WorldView, id: &str, name: &str) -> Option<Value> {
-    if let Some(v) = view.get_property(id, name).or_else(|| match name {
-        "Size" => view.get_property(id, "size"),
-        "Shape" => view.get_property(id, "shape"),
+    let wire = match name {
+        "Size" => Some("size"),
+        "Shape" => Some("shape"),
+        "MaxFrictionTorque" => crate::rust_host::world_aliases::wire_key(view.class_name(id)?, name),
         _ => None,
-    }) {
+    };
+    let key = match wire {
+        Some(alias) => received::latest_key(&view.read_only_node(id)?, name, alias),
+        None => name,
+    };
+    if let Some(v) = view.get_property(id, key) {
         return Some(v);
     }
     if let Some(v) = received::property(view, id, name) {
@@ -73,18 +79,94 @@ pub(crate) fn field(view: &WorldView, id: &str, name: &str) -> Option<Value> {
 }
 fn enum_field(view: &WorldView, id: &str, key: &str, default: i64) -> Option<i64> {
     match view.get_property(id,key) {
+        Some(v) if matches!(key, "ActuatorType" | "AngularActuatorType") =>
+            Some(crate::rust_host::client_data::actuator_mode(&v)),
         Some(v) => v.as_i64().or_else(|| v["$enum"]["value"].as_i64()),
         None => received::constructor_known(view,id).then_some(default),
     }
 }
-// Positive infinity removes a drive limit, but is never a velocity or pose.
-fn drive_limit(v: &Value) -> Option<f64> {
-    if v["$number"] == "inf" { Some(f64::INFINITY) } else { v.as_f64() }
+// Signed infinity is valid for caps only. A negative cap disables its
+// drive, not the passive stops or the other axes of the assembly.
+pub(crate) fn drive_limit(v: &Value) -> Option<f64> {
+    match v.get("$number").and_then(Value::as_str) {
+        Some("inf") => Some(f64::INFINITY),
+        Some("-inf") => Some(0.),
+        _ => v.as_f64(),
+    }
 }
 
 fn drive_limits(v: &Value) -> Option<[f64;3]> {
     let [x,y,z] = v.get("$vector3").unwrap_or(v).as_array()?.as_slice() else { return None };
     Some([drive_limit(x)?,drive_limit(y)?,drive_limit(z)?])
+}
+
+// Only a known zero actuator budget makes the pose irrelevant. A zero
+// velocity target can still brake, and rigid drives ignore their caps.
+fn powerless_drive(view:&WorldView,id:&str,class:&str) -> bool {
+    let Some(node) = view.read_only_node(id) else { return false };
+    let zero = |key| node.property(key).as_ref().and_then(drive_limit).is_some_and(|v|v<=0.);
+    let axes = || node.property("MaxAxesForce").as_ref().and_then(drive_limits)
+        .is_some_and(|v|v.iter().all(|x|*x<=0.));
+    let flexible = || field(view,id,"RigidityEnabled")==Some(json!(false));
+    match class {
+        "VectorForce"|"Torque" => field(view,id,if class=="VectorForce" {"Force"} else {"Torque"})
+            .as_ref().and_then(vec3_ref)==Some([0.;3]),
+        "LineForce" => node.property("Magnitude").and_then(|v|v.as_f64())==Some(0.)
+            || (zero("MaxForce") && node.property_bool("InverseSquareLaw")==Some(true)),
+        "SpringConstraint"|"TorsionSpringConstraint" => {
+            let torsion = class=="TorsionSpringConstraint";
+            // The owned-physics constructor catalog omits both spring classes.
+            let off = |key| match node.property(key) {
+                Some(v) => v.as_f64().is_some_and(|n|n<=0.),
+                None => !torsion && received::constructor_known(view,id),
+            };
+            let disabled = |key| match node.property(key) {
+                Some(v) => v.as_bool()==Some(false),
+                None => received::constructor_known(view,id),
+            };
+            // Limit stops can supply impulses even with no spring torque or force.
+            (zero(if torsion {"MaxTorque"} else {"MaxForce"}) || (off("Stiffness") && off("Damping")))
+                && disabled("LimitsEnabled") && (!torsion || disabled("LimitEnabled"))
+        }
+        "AngularVelocity" => zero("MaxTorque"),
+        "AlignOrientation" => zero("MaxTorque") && flexible(),
+        "AlignPosition" => match enum_field(view,id,"ForceLimitMode",0) {
+            Some(0) => zero("MaxForce") && flexible(),
+            Some(1) => axes() && flexible(),
+            _ => false,
+        },
+        "LinearVelocity" => {
+            if field(view,id,"ForceLimitsEnabled")!=Some(json!(true)) { return false; }
+            match (enum_field(view,id,"VelocityConstraintMode",2),enum_field(view,id,"ForceLimitMode",0)) {
+                (Some(0),_) | (Some(1|2),Some(0)) => zero("MaxForce"),
+                (Some(2),Some(1)) => axes(),
+                (Some(1),Some(1)) => node.property("MaxPlanarAxesForce").is_some_and(|v|
+                    v.get("$vector2").unwrap_or(&v).as_array().is_some_and(|a|
+                        a.len()==2 && a.iter().all(|x|drive_limit(x).is_some_and(|n|n<=0.)))),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn inactive_rocket(n: &ReadOnlyNode) -> bool {
+    n.property_bool("Active") == Some(false) || !n.has_property("Active")
+        || (n.property_f64("MaxThrust") == Some(0.)
+            && (n.property_f64("CartoonFactor") == Some(0.)
+                || n.property_f64("TurnP") == Some(0.)
+                || n.property_vec3("MaxTorque") == Some([0.;3])))
+}
+
+fn inactive_body_motor(view:&WorldView,id:&str,class:&str) -> bool {
+    let Some(node) = view.read_only_node(id) else { return false };
+    // Damping is independent of proportional gain for pose controllers.
+    if node.property_f64("P")==Some(0.) &&
+        (!matches!(class,"BodyGyro"|"BodyPosition") || node.property_f64("D")==Some(0.)) {
+        return true;
+    }
+    let key = if matches!(class,"BodyGyro"|"BodyAngularVelocity") {"MaxTorque"} else {"MaxForce"};
+    node.property_vec3(key)==Some([0.;3])
 }
 
 fn vec3_ref(value: &Value) -> Option<[f64; 3]> {
@@ -141,7 +223,7 @@ fn node_workspace(view: &WorldView, node: &ReadOnlyNode) -> Option<Arc<str>> {
 }
 
 fn size_node(view: &WorldView, node: &ReadOnlyNode) -> Option<[f64; 3]> {
-    let raw = if let Some(v) = node.property("Size").or_else(|| node.property("size")) {
+    let raw = if let Some(v) = node.property(received::latest_key(node,"Size","size")) {
         vec3_ref(&v)
     } else if node.class_name() == "Part" && received::constructor_known(view, node.id()) {
         constructors()["classes"]["Part"]["properties"]["Size"]
@@ -200,7 +282,8 @@ fn block_marker(node:&ReadOnlyNode)->bool {
 
 fn primitive_node(view:&WorldView,node:&ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
-        "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" | "VehicleSeat" |
+        class if crate::collision_world::ShapeKind::has_shape(class) => touch_shape_node(view,node),
+        "VehicleSeat" |
         "TrussPart" | "WedgePart" | "CornerWedgePart" => touch_shape_node(view,node),
         class if mesh_class(class) && (explicit_box(node) || block_marker(node) ||
             (node.property_bool("Anchored")!=Some(true) && node.has_property("PhysicalConfigData"))) => Some(1),
@@ -242,9 +325,8 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
     match node.class_name() {
         "WedgePart" => Some(3),
         "CornerWedgePart" => Some(4),
-        "Part" | "Seat" | "SpawnLocation" | "SkateboardPlatform" => match node.property("Shape").or_else(|| node.property("shape")) {
-            Some(v) => v.as_i64().or_else(|| v["$enum"].as_i64())
-                .or_else(|| v["$enum"]["value"].as_i64()).filter(|v| (0..=4).contains(v)),
+        class if crate::collision_world::ShapeKind::has_shape(class) => match node.property(received::latest_key(node,"Shape","shape")) {
+            Some(v) => crate::collision_world::ShapeKind::part_type(&v),
             None => received::constructor_known(view, node.id()).then_some(1),
         },
         _ => Some(1),
@@ -330,7 +412,11 @@ fn with_collision_rows<T>(
     read: impl FnOnce(&[(u8, &str, u32)]) -> T,
 ) -> Option<T> {
     const DEFAULT: &[(u8, &str, u32)] = &[(0, "Default", u32::MAX)];
-    if let Some(v) = view.get_property(root, "CollisionGroupData") {
+    let binary = view.read_only_node(root).and_then(|node| {
+        let key = received::latest_key(&node, "CollisionGroupData", "CollisionGroups");
+        if key == "CollisionGroupData" { node.property(key) } else { None }
+    });
+    if let Some(v) = binary {
         let raw = bytes(&v)?;
         if raw.is_empty() {
             return Some(read(DEFAULT));
@@ -448,16 +534,18 @@ impl ReceivedGroups {
     }
 
     pub(crate) fn id(&self, node: &ReadOnlyNode) -> Option<u8> {
-        for (key, prefix) in [("CollisionGroup", 0), ("CollisionGroupReplicate", 1)] {
-            if let Some(value) = node.property(key) {
-                return bytes(&value).and_then(|raw| {
-                    let name = raw.get(prefix..)?;
-                    if prefix == 1 && name.is_empty() { return Some(0); }
-                    self.names.get(std::str::from_utf8(name).ok()?).copied()
-                });
-            }
+        // Preserve the original name > encoded name > id tie-break for
+        // snapshots, but honor newer membership changes in any format.
+        let name = received::latest_key(node, "CollisionGroup", "CollisionGroupReplicate");
+        let key = received::latest_key(node, name, "CollisionGroupId");
+        let Some(value) = node.property(key) else { return Some(0) };
+        if key != "CollisionGroupId" {
+            let raw = bytes(&value)?;
+            let encoded = key == "CollisionGroupReplicate";
+            let name = raw.get(usize::from(encoded)..)?;
+            if encoded && name.is_empty() { return Some(0); }
+            return self.names.get(std::str::from_utf8(name).ok()?).copied();
         }
-        let Some(value) = node.property("CollisionGroupId") else { return Some(0) };
         let id = value.as_u64()?;
         (id < 32 && self.registered & (1 << id) != 0).then_some(id as u8)
     }
@@ -485,7 +573,7 @@ fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String
 }
 // Relative to the parent half extents. Signed one-based axis indices
 // preserve the slope after a nonuniform resize or parent pose update.
-struct MeshPiece {
+pub(crate) struct MeshPiece {
     center:[f64;3],
     half:[f64;3],
     primitive:Option<(u8,[i8;3])>,
@@ -535,8 +623,16 @@ impl MeshPiece {
         None
     }
 
-    fn decode(node:&ReadOnlyNode)->Option<Vec<Self>> {
-        let hulls=collision_hulls(node)?;
+    pub(crate) fn decode(node:&ReadOnlyNode)->Option<Vec<Self>> {
+        Self::from_hulls(Self::source(node)?.as_ref())
+    }
+
+    pub(crate) fn source(node:&ReadOnlyNode)->Option<Arc<crate::physical_config::Hulls>> {
+        if !mesh_class(node.class_name()) { return None; }
+        collision_hulls(node)
+    }
+
+    pub(crate) fn from_hulls(hulls:&crate::physical_config::Hulls)->Option<Vec<Self>> {
         let extent:[f64;3]=std::array::from_fn(|i|hulls.max[i]-hulls.min[i]);
         if extent.iter().any(|&v|v<=1e-9) {return None;}
         hulls.hulls.iter().map(|points|{
@@ -569,6 +665,25 @@ impl MeshPiece {
                 half:std::array::from_fn(|i|(hi[i]-lo[i])/extent[i]),
             })
         }).collect()
+    }
+
+    pub(crate) fn walk(&self, parent: &crate::collision_world::Collider,
+        mut emit: impl FnMut(crate::collision_world::Collider)) -> Option<()> {
+        use crate::collision_world::{Collider,ShapeKind};
+        let frame = OrientedBox::new(parent.center,parent.half,parent.rotation).ok()?;
+        if let Some((shape,_)) = self.primitive {
+            let b = self.placed(frame)?;
+            emit(Collider::from_half(ShapeKind::of("Part", Some(shape.into())),
+                b.center,b.rotation,b.half_size,false));
+        } else {
+            let points = self.vertices.iter().map(|p| std::array::from_fn(|i|
+                frame.center[i]+(0..3).map(|j|frame.rotation[3*i+j]*frame.half_size[j]*p[j]).sum::<f64>()
+            )).collect();
+            let hull = crate::rust_host::geometry::FixedGeometry::from_hulls(vec![points]);
+            hull.walk_faces(parent.minimum,parent.maximum,1e-6,|face|
+                crate::rust_host::frame_phases::local_physics::walk_triangle(face,&mut emit)).then_some(())?;
+        }
+        Some(())
     }
 
     fn placed(&self,parent:OrientedBox)->Option<OrientedBox> {
@@ -824,12 +939,28 @@ impl ListenerIndex {
 }
 
 pub(crate) fn attachment_part<'a>(view: &'a WorldView, id: &'a str) -> Option<&'a str> {
+    attachment_owner(view, id, |_| {}).flatten()
+}
+
+// Containers without a frame contribute no transform. Use the same boundary
+// rules for scene indexing, hinge readiness, and live pose composition.
+// None means incomplete ancestry; Some(None) is a known inactive endpoint.
+pub(crate) fn attachment_owner<'a>(
+    view: &'a WorldView, id: &'a str, mut visit: impl FnMut(&'a str),
+) -> Option<Option<&'a str>> {
     let mut cursor = id;
     for depth in 0..256 {
-        match view.class_name(cursor)? {
-            "Attachment" | "Bone" => cursor = view.parent(cursor)?,
-            _ => return (depth > 0).then_some(cursor),
+        let class = view.class_name(cursor)?;
+        if matches!(class, "Attachment" | "Bone") {
+            visit(cursor);
+        } else if depth == 0 {
+            return Some(None);
+        } else if crate::rust_host::world::class_is_a_pub(class, "BasePart") {
+            return Some(Some(cursor));
+        } else if crate::rust_host::joint_graph::attachment_boundary(class) {
+            return Some(None);
         }
+        cursor = view.parent(cursor)?;
     }
     None
 }
@@ -843,20 +974,18 @@ pub(crate) fn attachment_frame_ready(view:&WorldView,id:&str) -> bool {
 
 fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::character_contacts::Frame> {
     use crate::character_contacts::{mul, parse_frame};
-    let mut pose = ([0.;3], rove_client_core::physics::IDENTITY_ROTATION);
-    let mut cursor = id;
-    for _ in 0..256 {
-        if cursor == part { return Some(pose); }
-        if view.class_name(cursor) == Some("Bone") {
-            if let Some(v) = view.get_property(cursor,"Transform") {
-                pose = mul(&parse_frame(&v)?, &pose);
+    let mut pose = Some(([0.;3], rove_client_core::physics::IDENTITY_ROTATION));
+    let owner = attachment_owner(view, id, |cursor| {
+        pose = pose.and_then(|mut p| {
+            if view.class_name(cursor) == Some("Bone") {
+                if let Some(v) = view.get_property(cursor,"Transform") {
+                    p = mul(&parse_frame(&v)?, &p);
+                }
             }
-        }
-        let rest = field(view,cursor,"CFrame")?;
-        pose = mul(&parse_frame(&rest)?, &pose);
-        cursor = view.parent(cursor)?;
-    }
-    None
+            Some(mul(&parse_frame(&field(view,cursor,"CFrame")?)?, &p))
+        });
+    })?;
+    if owner == Some(part) { pose } else { None }
 }
 
 pub(crate) fn kinematic(view:&WorldView,id:&str) -> bool {
@@ -872,6 +1001,41 @@ pub(crate) fn two_end_drive(class:&str) -> bool {
 }
 
 type DistanceEnd = (String,crate::character_contacts::Frame);
+
+// Terrain attachments are relative to world space. Sparse terrain records
+// have neither a part pose nor a dynamic body to couple to.
+fn support_frame(view: &WorldView, id: &str) -> Option<crate::character_contacts::Frame> {
+    if view.class_name(id) == Some("Terrain") {
+        return Some(([0.;3], rove_client_core::physics::IDENTITY_ROTATION));
+    }
+    crate::character_contacts::received_frame(view, id)
+}
+
+fn fixed_support(view: &WorldView, id: &str) -> bool {
+    view.class_name(id) == Some("Terrain") || field(view,id,"Anchored") == Some(json!(true))
+}
+
+fn support_center(view: &WorldView, node: &ReadOnlyNode, base: crate::character_contacts::Frame) -> [f64;3] {
+    if node.class_name() == "Terrain" { return base.0; }
+    if let Some(center) = node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref) {
+        return center;
+    }
+    shape_center(view,node,base.0,Some(base))
+}
+
+pub(crate) fn shape_center(view: &WorldView, node: &ReadOnlyNode, origin: [f64;3],
+    frame: Option<crate::character_contacts::Frame>) -> [f64;3] {
+    let offset = if mesh_class(node.class_name()) {
+        size_node(view,node).map(|size| mesh_offset(view,node.id(),size))
+    } else if let Some(shape @ (3|4)) = primitive_node(view,node) {
+        size_node(view,node).and_then(|size|
+            crate::rust_host::frame_phases::local_physics::unit_primitive(size,shape).map(|p|p.0))
+    } else { None };
+    let Some(offset) = offset.filter(|p| *p != [0.;3]) else { return origin };
+    let Some((_,rotation)) = frame.or_else(|| support_frame(view,node.id())) else { return origin };
+    crate::character_contacts::mul(&(origin,rotation),
+        &(offset,rove_client_core::physics::IDENTITY_ROTATION)).0
+}
 use crate::rust_host::frame_phases::local_physics::AnimationSpring;
 
 struct AnimationSettings {
@@ -906,6 +1070,9 @@ fn animation_settings(view:&WorldView,id:&str) -> Option<AnimationSettings> {
 fn distance_ends(view:&WorldView,id:&str,first_only:Option<&str>)
     -> Option<Result<(DistanceEnd,DistanceEnd,Option<AnimationSettings>),&'static str>> {
     if field(view,id,"Enabled")==Some(json!(false)) { return None; }
+    if let Some(class @ ("LineForce"|"SpringConstraint"|"TorsionSpringConstraint")) = view.class_name(id) {
+        if powerless_drive(view,id,class) { return None; }
+    }
     let animation = view.class_name(id)==Some("AnimationConstraint");
     if animation && kinematic(view,id) { return None; }
     if view.class_name(id).is_some_and(legacy_axis) {
@@ -972,7 +1139,7 @@ fn distance_drive(view:&WorldView,id:&str,(offset,axes):crate::character_contact
     -> Option<crate::rust_host::frame_phases::local_physics::OwnedPosition> {
     use crate::rust_host::frame_phases::local_physics::{DistanceDrive,Winch,JointStops,Socket,TorsionSpring};
     let number = |key,default:f64| match field(view,id,key) {
-        Some(v) if matches!(key,"MaxForce"|"WinchForce") && v["$number"]=="inf" => Some(f64::INFINITY),
+        Some(v) if matches!(key,"MaxForce"|"WinchForce") => Some(drive_limit(&v)?.max(0.)),
         Some(v) => Some(v.as_f64()?.max(0.)),
         None => received::constructor_known(view,id).then_some(default),
     };
@@ -1097,6 +1264,18 @@ pub(crate) struct ReactionDrive {
 }
 
 #[derive(Default)]
+struct MovingMesh {
+    geometry: OnceLock<Option<Arc<crate::rust_host::geometry::FixedGeometry>>>,
+    moments: OnceLock<Option<Box<SolidMoments>>>,
+}
+
+struct SolidMoments {
+    volume: f64,
+    center: [f64;3],
+    tensor: Option<[[f64;3];3]>,
+}
+
+#[derive(Default)]
 pub(crate) struct Scene {
     pub water: Option<Arc<crate::save_game::terrain::Liquid>>,
     pub disjoint_flight: bool,
@@ -1107,7 +1286,7 @@ pub(crate) struct Scene {
     variants: Vec<Arc<str>>,
     pub colliders: Vec<Item>,
     mesh_pieces: HashMap<Arc<str>,OnceLock<Option<Vec<MeshPiece>>>>,
-    moving_meshes: HashMap<Arc<str>,OnceLock<Option<Arc<crate::rust_host::geometry::FixedGeometry>>>>,
+    moving_meshes: HashMap<Arc<str>,MovingMesh>,
     pub listeners: Vec<Item>,
     pub forces: HashMap<Arc<str>, Vec<Arc<str>>>,
     pub unsupported_forces: HashSet<Arc<str>>,
@@ -1252,7 +1431,7 @@ impl Scene {
                 if let ReadOnlyField::Value(p) = n.parent() {
                     let parent_id = shared_node_id(view, p);
                     if matches!(n.class_name(), "BodyVelocity" | "BodyPosition" | "BodyForce"
-                        | "BodyThrust" | "BodyAngularVelocity" | "BodyGyro")
+                        | "BodyThrust" | "BodyAngularVelocity" | "BodyGyro" | "RocketPropulsion")
                         || isa(n.class_name(),"Constraint",parents) {
                         out.forces.entry(parent_id).or_default().push(n.shared_id());
                     } else {
@@ -1284,7 +1463,7 @@ impl Scene {
             let bounds = node_bounds(view, &n);
             if !anchored && mesh_class(n.class_name()) && n.has_property("PhysicalConfigData")
                 && !explicit_box(&n) && !block_marker(&n) {
-                out.moving_meshes.insert(n.shared_id(),OnceLock::new());
+                out.moving_meshes.insert(n.shared_id(),MovingMesh::default());
             }
             let supported = if anchored && mesh_class(n.class_name()) {
                 explicit_box(&n) || block_marker(&n)
@@ -1469,6 +1648,19 @@ impl Scene {
             .flat_map(|(first,drives)| drives.iter().map(move |drive| (first,drive)));
         for (first,drive) in candidates {
             let class = view.class_name(drive);
+            if class == Some("RocketPropulsion") {
+                let Some(n) = view.read_only_node(drive) else { continue };
+                if inactive_rocket(&n) { continue; }
+                let Some(target) = n.property("Target") else { continue };
+                let Some(second) = target["$ref"].as_str() else { continue };
+                if second != first.as_ref() && active(second) && workspace(view,first)==workspace(view,second)
+                    && !fixed_support(view,second) {
+                    // A pose dependency only: no reaction force or contact.
+                    rows.push(Reaction { contact:None, reacts:false, drive:None,
+                        first:first.clone(), second:shared_node_id(view,second) });
+                }
+                continue;
+            }
             if class.is_some_and(two_end_drive) {
                 let Some(Ok((a,b,settings))) = distance_ends(view,drive,Some(first)) else { continue };
                 if !active(&b.0) { continue; }
@@ -1487,7 +1679,7 @@ impl Scene {
             let mode = if align { enum_field(view,drive,"Mode",1) } else { enum_field(view,drive,"RelativeTo",2) };
             if !(align || matches!(class,Some("AngularVelocity"|"LinearVelocity")))
                 || field(view,drive,"Enabled") != Some(json!(true))
-                || mode != Some(1) { continue; }
+                || mode != Some(1) || class.is_some_and(|c|powerless_drive(view,drive,c)) { continue; }
             let spin = matches!(class,Some("AngularVelocity"|"AlignOrientation"));
             let key = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
             let Some(reacts) = field(view,drive,key).and_then(|v| v.as_bool()) else { continue };
@@ -1535,32 +1727,67 @@ impl Scene {
         self.independent_loads(view,id,size,&[],0.)
     }
 
+    fn moving_geometry<'a>(cache: &'a MovingMesh, view: &WorldView, id: &str, size: [f64;3])
+        -> Option<&'a Arc<crate::rust_host::geometry::FixedGeometry>> {
+        cache.geometry.get_or_init(|| {
+            let hulls=collision_hulls(&view.read_only_node(id)?)?;
+            if (0..3).any(|i|hulls.max[i]-hulls.min[i]<=1e-9) ||
+                hulls.hulls.iter().any(|h|h.len()<4 || h.iter().any(|p|
+                    (0..3).any(|i|p[i]<hulls.min[i] || p[i]>hulls.max[i]))) {
+                return None;
+            }
+            Some(Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(hulls.scaled_to(size))))
+        }).as_ref()
+    }
+
+    fn solid_moments(&self, view: &WorldView, id: &str, size: [f64;3]) -> Option<&SolidMoments> {
+        let cache = self.moving_meshes.get(id)?;
+        cache.moments.get_or_init(|| {
+            let (volume,center,covariance) = Self::moving_geometry(cache,view,id,size)?.solid_moments()?;
+            let tensor = crate::rust_host::frame_phases::local_physics::unit_tensor(covariance);
+            Some(Box::new(SolidMoments { volume, center, tensor }))
+        }).as_deref()
+    }
+
+    fn displacement_volume(&self, view: &WorldView, id: &str, size: [f64;3]) -> Option<f64> {
+        mesh_volume(view,id,size).or_else(|| self.solid_moments(view,id,size).map(|m| m.volume))
+    }
+
+    pub(crate) fn moving_offset(&self, view: &WorldView, id: &str, size: [f64;3]) -> [f64;3] {
+        if self.moving_meshes.contains_key(id) && (mesh_volume(view,id,size).is_none()
+            || view.read_only_node(id).and_then(|n| n.property_vec3("UnscaledCofm")).is_none())
+        {
+            return self.solid_moments(view,id,size).map_or([0.;3],|m| m.center);
+        }
+        mesh_offset(view,id,size)
+    }
+
     pub fn independent_loads(&self, view: &WorldView, id: &str, size: [f64;3],
         coupled: &[Reaction],start:f64) -> Result<Loads,&'static str> {
         if self.unsupported_forces.contains(id) {
             return Err("force_class_unsupported");
         }
         let shape = moving_shape(view,id).unwrap_or(1);
-        let moving_mesh=if let Some(cache)=self.moving_meshes.get(id) {
-            Some(cache.get_or_init(||{
-                let hulls=collision_hulls(&view.read_only_node(id)?)?;
-                if (0..3).any(|i|hulls.max[i]-hulls.min[i]<=1e-9) ||
-                    hulls.hulls.iter().any(|h|h.len()<4 || h.iter().any(|p|
-                        (0..3).any(|i|p[i]<hulls.min[i] || p[i]>hulls.max[i]))) {
-                    return None;
-                }
-                Some(Arc::new(crate::rust_host::geometry::FixedGeometry::from_hulls(hulls.scaled_to(size))))
-            }).clone().ok_or("moving_mesh_geometry_unavailable")?)
-        } else {None};
+        let moving_mesh = self.moving_meshes.get(id).map(|cache|
+            Self::moving_geometry(cache,view,id,size).cloned().ok_or("moving_mesh_geometry_unavailable")
+        ).transpose()?;
         let primitive = (shape!=1).then_some(shape);
         let air = atmosphere(view,id,start);
         let forces = self.forces.get(id).map(Vec::as_slice).unwrap_or_default();
         let water=self.water.as_ref().filter(|w|!self.disjoint_flight && !w.empty()).cloned();
-        let offset=mesh_offset(view,id,size);
-        if offset==[0.;3] && water.is_none() && air.is_none() && forces.is_empty() {
+        let offset=self.moving_offset(view,id,size);
+        let mesh_tensor = view.class_name(id).filter(|class| mesh_class(class)).and_then(|_| {
+            crate::rust_host::geometry::part_mass_properties::received_mesh_covariance(
+                size, |key| view.get_property(id,key),
+            ).and_then(crate::rust_host::frame_phases::local_physics::unit_tensor)
+                .or_else(|| self.solid_moments(view,id,size)?.tensor)
+        });
+        if mesh_tensor.is_none() && offset==[0.;3] && water.is_none() && air.is_none() && forces.is_empty() {
             return Ok(Loads { primitive, moving_mesh, ..Default::default() });
         }
-        let wedge = if offset!=[0.;3] {
+        let wedge = if let Some(tensor) = mesh_tensor {
+            Some((offset, tensor))
+        } else if offset!=[0.;3] {
             let (_,tensor)=crate::rust_host::frame_phases::local_physics::unit_primitive(size,1)
                 .ok_or("invalid_mesh_inertia")?;
             Some((offset,tensor))
@@ -1581,6 +1808,7 @@ impl Scene {
         let mut velocity_drives = Vec::new();
         let mut orientations = Vec::new();
         let mut positions = Vec::new();
+        let mut rockets = Vec::new();
         for force in forces {
             if coupled.iter().any(|r| r.drive.as_ref().is_some_and(|d| d.id == *force)) { continue; }
             match view.class_name(force) {
@@ -1590,20 +1818,27 @@ impl Scene {
                     let (mut a,mut b,settings) = ends?;
                     let reversed = a.0!=id;
                     if reversed { std::mem::swap(&mut a,&mut b); }
-                    if !one_way && field(view,&b.0,"Anchored")!=Some(json!(true)) {
+                    if !one_way && !fixed_support(view,&b.0) {
                         return Err("distance_requires_coupled_body");
                     }
                     let missing = "distance_reference_unavailable";
-                    let base = crate::character_contacts::received_frame(view,&b.0).ok_or(missing)?;
+                    let base = support_frame(view,&b.0).ok_or(missing)?;
                     let goal = crate::character_contacts::mul(&base,&b.1);
                     let drives = joint_drives(view,force,a.1,goal,reversed,settings,start).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
-                    let motion = crate::live_physics::SurfaceMotion::received(view,&node,base.0);
+                    let center = drives.iter().flatten().any(|d| d.centered)
+                        .then(|| support_center(view,&node,base));
+                    let motion = crate::live_physics::SurfaceMotion::received_with_center(view,&node,base.0,center);
                     for mut d in drives.into_iter().flatten() {
-                        if d.centered {
-                            d.target = node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref).unwrap_or(base.0);
+                        if let Some(center) = center.filter(|_| d.centered) {
+                            d.target = center;
                         }
-                        if let Some(m) = &motion {
+                        if let Some(m) = motion.filter(|_| d.centered) {
+                            // Legacy Velocity is measured at the member origin.
+                            // Translate it to the COM once; the center itself
+                            // does not orbit the origin during integration.
+                            d.support = m.at(d.target);
+                        } else if let Some(m) = &motion {
                             d.support = m.linear;
                             if m.spin != [0.;3] { d.pivot = Some((m.center,m.spin)); }
                         }
@@ -1615,6 +1850,7 @@ impl Scene {
                     if !field(view,force,"Enabled").and_then(|v| v.as_bool()).ok_or(missing)? {
                         continue;
                     }
+                    if powerless_drive(view,force,class) { continue; }
                     let reference = view.get_property(force,"Attachment0").ok_or(missing)?;
                     let a = reference["$ref"].as_str().ok_or(missing)?;
                     let is_force = class == "VectorForce";
@@ -1657,9 +1893,9 @@ impl Scene {
                         1 => {
                             let (b,part) = second.ok_or(missing)?;
                             let (offset,axes) = attachment_pose(view,b,part).ok_or(missing)?;
-                            let frame = if part != id { Some(received::frame(view,part).ok_or(missing)?) } else { None };
+                            let frame = if part != id { Some(support_frame(view,part).ok_or(missing)?) } else { None };
                             if spin || linear {
-                                let anchored = field(view,part,"Anchored") == Some(json!(true));
+                                let anchored = fixed_support(view,part);
                                 let reaction = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
                                 if !anchored && field(view,force,reaction)
                                     .and_then(|v| v.as_bool()).ok_or(missing)? {
@@ -1667,7 +1903,7 @@ impl Scene {
                                         else { "linear_reaction_requires_coupled_body" });
                                 }
                                 let node = view.read_only_node(part).ok_or(missing)?;
-                                let origin = vec3_ref(&frame.as_ref().ok_or(missing)?["position"]).ok_or(missing)?;
+                                let origin = frame.ok_or(missing)?.0;
                                 let motion = crate::live_physics::SurfaceMotion::received(view,&node,origin);
                                 if !anchored {
                                     let has_linear = node.has_property("AssemblyLinearVelocity") || node.has_property("Velocity");
@@ -1690,10 +1926,8 @@ impl Scene {
                                 }
                             }
                             if part == id { (axes,true) } else {
-                                let frame = frame.ok_or(missing)?;
-                                let r = received_rotation(&frame).ok_or(missing)?;
+                                let (center, r) = frame.ok_or(missing)?;
                                 if position {
-                                    let center = vec3_ref(&frame["position"]).ok_or(missing)?;
                                     let delta = crate::character_contacts::mul(&([0.;3],r),&(offset,axes)).0;
                                     reference_point = Some(std::array::from_fn(|i| center[i]+delta[i]));
                                 }
@@ -1765,15 +1999,24 @@ impl Scene {
                         }
                     }
                 }
-                Some("BodyAngularVelocity" | "BodyGyro") => {
+                Some(class @ ("BodyAngularVelocity" | "BodyGyro")) => {
+                    if inactive_body_motor(view,force,class) { continue; }
                     if let Some(previous) = angular_motor.replace(force.as_ref()) {
                         others.push(previous);
                     }
+                }
+                Some("RocketPropulsion") => {
+                    // Fire/Abort can change Active without rebuilding the scene.
+                    // Zero thrust alone still allows steering torque.
+                    let n = view.read_only_node(force).ok_or("force_class_unsupported")?;
+                    if inactive_rocket(&n) { continue; }
+                    rockets.push(Self::read_rocket(view,force,id,coupled)?);
                 }
                 Some("BodyThrust") => {
                     let vector = |name| field(view, force, name).as_ref()
                         .and_then(vec3_ref).ok_or("body_thrust_unavailable");
                     let f = vector("Force")?;
+                    if f == [0.;3] { continue; }
                     let mut r = vector("Location")?;
                     for i in 0..3 { r[i] -= center[i]; }
                     for i in 0..3 {
@@ -1789,7 +2032,8 @@ impl Scene {
                         total[i] += value[i];
                     }
                 }
-                Some("BodyVelocity" | "BodyPosition") => {
+                Some(class @ ("BodyVelocity" | "BodyPosition")) => {
+                    if inactive_body_motor(view,force,class) { continue; }
                     if let Some(previous) = motor.replace(force.as_ref()) {
                         other_linear.push(previous);
                     }
@@ -1798,15 +2042,16 @@ impl Scene {
                 _ => return Err("force_class_unsupported"),
             }
         }
-        if offset==[0.;3] && water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
-            && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty()
+        if mesh_tensor.is_none() && offset==[0.;3] && water.is_none() && air.is_none() && motor.is_none() && angular_motor.is_none() && world_moments.is_empty() && spin_targets.is_empty()
+            && velocity_drives.is_empty() && orientations.is_empty() && positions.is_empty() && rockets.is_empty()
             && total == [0.; 3] && thrust == [0.; 3] && torque == [0.; 3] {
             return Ok(Loads { primitive, moving_mesh, ..Default::default() });
         }
         let mass = self.body_mass(view,id,size)?;
         let acceleration = total.map(|v| v / mass);
         let local_linear = thrust.map(|f| f / mass);
-        let inverse_moments = moments(size,shape).map(|m| 1./(mass*m));
+        let inverse_moments = mesh_tensor.map_or_else(|| moments(size,shape),
+            |tensor| std::array::from_fn(|i| tensor[i][i])).map(|m| 1./(mass*m));
         let wedge = wedge.map(|(center,tensor)|
             crate::rust_host::frame_phases::local_physics::inverse_wedge_tensor(tensor,mass)
                 .map(|inverse|Box::new((center,inverse)))).transpose()?;
@@ -1827,8 +2072,58 @@ impl Scene {
             if let Some(old) = angular.replace(drive) { extra_angular.push(old); }
         }
         Ok(Loads { primitive, floor_patches:Vec::new(), ceiling_patches:Vec::new(), wall_patches:Vec::new(), stack_pressure:0., peers:Vec::new(), shapes: Vec::new(), hulls:Vec::new(), belts: Vec::new(), contacts: Vec::new(), acceleration, servo, extra_linear, local_linear, local_angular, angular,
-            moving_mesh,mesh_volume:water.as_ref().and_then(|_|mesh_volume(view,id,size)),
-            water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions })
+            moving_mesh,mesh_tensor:mesh_tensor.map(Box::new),mesh_volume:water.as_ref().and_then(|_|self.displacement_volume(view,id,size)),
+            water, air, extra_angular, inverse_moments, wedge, world_moments, velocity_drives, mass, orientations, positions, rockets })
+    }
+
+    fn read_rocket(view: &WorldView, force: &str, body: &str, coupled: &[Reaction])
+        -> Result<crate::rust_host::frame_phases::local_physics::OwnedRocket, &'static str> {
+        let invalid = "invalid_rocket_drive";
+        let node = view.read_only_node(force).ok_or(invalid)?;
+        if node.property_bool("Active") != Some(true) { return Err(invalid); }
+        let num = |key, default| match node.property(key) {
+            None => Ok(default),
+            Some(v) => v.as_f64().filter(|x| x.abs() <= 1e12).map(|x| x.max(0.)).ok_or(invalid),
+        };
+        let factor = num("CartoonFactor",0.7)?.min(1.);
+        let thrust = match node.property("MaxThrust") {
+            None => 4000.,
+            Some(v) => drive_limit(&v).ok_or(invalid)?.max(0.),
+        };
+        let torque = match node.property("MaxTorque") {
+            None => [400000.,400000.,0.],
+            Some(v) => drive_limits(&v).ok_or(invalid)?.map(|x| x.max(0.)),
+        };
+        let mut goal = match node.property("TargetOffset") {
+            None => [0.;3],
+            Some(v) => vec3_ref(&v).ok_or(invalid)?,
+        };
+        let mut motion = [0.;3];
+        let mut self_target = false;
+        let mut follow = None;
+        if let Some(target) = node.property("Target").filter(|v| !v.is_null()) {
+            let missing = "rocket_target_unavailable";
+            let part = target["$ref"].as_str().ok_or(missing)?;
+            self_target = part == body;
+            if let Some(row) = coupled.iter().find(|r| r.drive.is_none() && r.contact.is_none()
+                && r.first.as_ref()==body && r.second.as_ref()==part) {
+                follow = Some((row.second.clone(),goal));
+            } else if !self_target {
+                let origin = support_frame(view,part).ok_or(missing)?.0;
+                for i in 0..3 { goal[i] += origin[i]; }
+                if !fixed_support(view,part) {
+                    let target = view.read_only_node(part).ok_or(missing)?;
+                    if let Some(m) = crate::live_physics::SurfaceMotion::received(view,&target,origin) {
+                        motion = m.linear;
+                    }
+                }
+            }
+        }
+        Ok(crate::rust_host::frame_phases::local_physics::OwnedRocket {
+            goal, motion, self_target, follow, thrust, torque, speed:num("MaxSpeed",30.)?,
+            p:num("ThrustP",5.)?, d:num("ThrustD",0.001)?,
+            turn:factor*num("TurnP",3000.)?, damping:factor*num("TurnD",500.)?,
+        })
     }
 
     fn read_alignment(view: &WorldView, force: &str, position: bool, arm: [f64;3],
@@ -1836,9 +2131,7 @@ impl Scene {
         relative: i64) -> Result<Option<Alignment>, &'static str> {
         let missing = "attachment_force_unavailable";
         let flag = |key| field(view,force,key).and_then(|v| v.as_bool()).ok_or(missing);
-        let number = |key| field(view,force,key).and_then(|v| {
-            if v["$number"] == "inf" { Some(f64::INFINITY) } else { v.as_f64() }
-        }).ok_or(missing);
+        let number = |key| field(view,force,key).as_ref().and_then(drive_limit).ok_or(missing);
         let rigid = flag("RigidityEnabled")?;
         if position {
             let target = match reference_point {
@@ -1980,8 +2273,13 @@ impl Scene {
         let current = revision("CurrentPhysicalProperties");
         if let Some(mass) = view.get_property(id,"Mass").filter(|v| allow_mass && !v.is_null()) {
             let report = revision("Mass");
+            // Without an explicit mesh volume the collision hull determines
+            // mass, even if the outer dimensions have not changed.
+            let geometry_current = || !mesh_class(node.class_name())
+                || (revision("PhysicalConfigData") <= report && revision("CollisionFidelity") <= report)
+                || size_node(view,&node).and_then(|size| mesh_volume(view,id,size)).is_some();
             if report >= material.max(current) && ["Size","size","Shape","shape","InitialSize","UnscaledVolume"]
-                .into_iter().all(|key| revision(key) <= report) {
+                .into_iter().all(|key| revision(key) <= report) && geometry_current() {
                 return mass.as_f64().filter(|m| m.is_finite() && *m > 0.).map(Physical::Mass).ok_or(missing);
             }
         }
@@ -2056,7 +2354,7 @@ impl Scene {
 
     pub fn body_mass(&self, view: &WorldView,id: &str,size: [f64;3]) -> Result<f64,&'static str> {
         let missing = "body_velocity_mass_unavailable";
-        let volume = || mesh_volume(view,id,size).unwrap_or_else(||
+        let volume = || self.displacement_volume(view,id,size).unwrap_or_else(||
             crate::rust_host::geometry::part_mass_properties::primitive_volume(
                 size,moving_shape(view,id).unwrap_or(1)));
         let mass = match self.physical(view,id,true)? {
@@ -2129,17 +2427,21 @@ impl Scene {
             || inverse_moments.iter().any(|x| !x.is_finite() || *x <= 0.) {
             return Err(invalid);
         }
+        let gain = number("P")?;
         let target = if view.class_name(id) == Some("BodyGyro") {
-            let value = field(view, id, "CFrame").ok_or(invalid)?;
-            let rot = received_rotation(value.get("$cframe").unwrap_or(&value))
-                .filter(|r| super::physics_sender::validate_rotation(*r)).ok_or(invalid)?;
+            // With no proportional term only angular velocity enters the solve.
+            let rot = if gain == 0. { rove_client_core::physics::IDENTITY_ROTATION } else {
+                let value = field(view, id, "CFrame").ok_or(invalid)?;
+                received_rotation(value.get("$cframe").unwrap_or(&value))
+                    .filter(|r| super::physics_sender::validate_rotation(*r)).ok_or(invalid)?
+            };
             AngularTarget::Orientation(rot, number("D")?)
         } else {
             let speed = vector("AngularVelocity")?;
             if speed.iter().any(|v| v.abs() >= 1e9) { return Err(invalid); }
             AngularTarget::Speed(speed)
         };
-        Ok(AngularDrive { target, gain: number("P")?, limits, inverse_moments })
+        Ok(AngularDrive { target, gain, limits, inverse_moments })
     }
 
     fn read_servo(view: &WorldView, force: &str, mass: f64) -> Result<Servo, &'static str> {
@@ -2147,11 +2449,12 @@ impl Scene {
             let missing = "position_servo_property_unavailable";
             let number = |name| field(view, force, name).and_then(|v| v.as_f64()).ok_or(missing);
             let vector = |name| field(view, force, name).as_ref().and_then(vec3_ref).ok_or(missing);
+            let gain = number("P")?;
             return Servo {
                 position_damping: Some(number("D")?),
-                target: vector("Position")?,
+                target: if gain == 0. { [0.;3] } else { vector("Position")? },
                 max_force: field(view,force,"MaxForce").as_ref().and_then(drive_limits).ok_or(missing)?,
-                gain: number("P")?,
+                gain,
                 mass,
             }.validated();
         }
@@ -2211,7 +2514,7 @@ mod tests {
 
     #[test]
     fn owned_geometry_distinguishes_block_subclasses_and_non_block_enum_shapes() {
-        for class in ["Part","Seat","SpawnLocation","SkateboardPlatform","VehicleSeat","TrussPart"] {
+        for class in ["Part","Seat","SpawnLocation","SkateboardPlatform","FlagStand","Platform","VehicleSeat","TrussPart"] {
             let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
                 {"id":"block","class_name":class,"received_creation_complete":true,"properties":{}},
                 {"id":"shaped","class_name":class,"properties":{"Shape":{"$enum":{"value":2}}}}
@@ -2283,6 +2586,28 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn newer_geometry_aliases_drive_contacts_and_mass() {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+            {"id":"p","class_name":"Part","received_creation_complete":true,
+                "properties":{"Size":[2,2,2],"Shape":1,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]})).unwrap();
+        for (seq,fields,side,shape,mass) in [
+            (1,json!({"size":[4,4,4],"shape":0}),4.,0,32.*std::f64::consts::PI/3.),
+            (2,json!({"Size":[2,2,2],"Shape":1}),2.,1,8.),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"p","sequence":seq,"fields":fields}
+            ]})).unwrap();
+            let view = store.view();
+            assert_eq!(size(&view,"p"),Some([side;3]));
+            assert_eq!(field(&view,"p","Shape"),Some(json!(shape)));
+            assert_eq!(touch_shape(&view,"p"),Some(shape));
+            let actual = Scene::default().body_mass(&view,"p",[side;3]).unwrap();
+            assert!((actual-mass).abs()<1e-6,"{actual} vs {mass}");
+        }
+    }
+
     #[test]
     fn owned_scene_defaults_require_a_complete_creation_and_keep_aliases() {
         let store=WorldStore::from_snapshot(&json!({"version":1,"nodes":[
@@ -2392,7 +2717,7 @@ mod tests {
                 linear: [0.,0.,end_z-z], angular: [0.;3],
             };
             crate::rust_host::frame_phases::local_physics::owned_sensor_crosses(
-                &frame, [x,5.25,end_z], begin.size, 1., hitbox, 1,[0.;3],None)
+                &frame, [x,5.25,end_z], begin.size, 1., hitbox, 1,([0.;3],None),None)
         };
         assert!(!sweep(-110., 80., 63.));
         assert!(sweep(-117., 80., 5.));

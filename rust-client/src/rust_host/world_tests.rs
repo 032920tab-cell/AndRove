@@ -1250,6 +1250,106 @@ fn audio_interaction_queries_are_symmetric_follow_groups_and_exclude_removed_nod
 }
 
 #[test]
+fn particle_sequence_defaults_preserve_keypoints_and_instance_overrides() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b = Instance.new("ParticleEmitter"), Instance.new("ParticleEmitter")
+        for name, value in {
+            AlphaErosion=0, BaseWarpStrength=1, DetailScrollSpeedX=0, DetailScrollSpeedY=0,
+            DetailSize=1, DetailSquash=0, DetailWarpStrength=1, WarpScrollSpeedX=0,
+            WarpScrollSpeedY=0, WarpSize=1, WarpSquash=0
+        } do
+            local sequence = a[name]
+            assert(typeof(sequence)=="NumberSequence", name)
+            local points=sequence.Keypoints
+            assert(#points==2 and points[1].Time==0 and points[2].Time==1, name)
+            for _, point in points do
+                assert(point.Value==value and point.Envelope==0,name)
+            end
+            a[name]=NumberSequence.new(.25,.75)
+            assert(a[name].Keypoints[2].Value==.75 and b[name].Keypoints[2].Value==value,name)
+        end
+        assert(a:Clone().WarpSize.Keypoints[1].Value==.25)
+    "#).exec()
+}
+
+#[test]
+fn audio_world_frames_follow_parent_and_explicit_position_sources() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r##"
+        local part = Instance.new("Part", workspace)
+        local offset = Instance.new("Attachment", part)
+        local camera = Instance.new("Camera", workspace)
+        offset.CFrame = CFrame.new(1, 2, 3) * CFrame.Angles(.2, 0, 0)
+        camera.CFrame = CFrame.new(8, 3, 2) * CFrame.Angles(0, .5, 0)
+        for class, mode in {AudioEmitter=Enum.EmitterPositionType, AudioListener=Enum.ListenerPositionType} do
+            local node = Instance.new(class)
+            assert(select("#", node:GetWorldCFrame()) == 1 and node:GetWorldCFrame() == nil)
+            node.Parent = part
+            assert(node:GetWorldCFrame() == part.CFrame)
+            node.Parent = offset
+            part.CFrame = CFrame.new(4, 5, 6) * CFrame.Angles(0, 0, .4)
+            assert(node:GetWorldCFrame() == offset.WorldCFrame)
+            node.PositionType = mode.Instance
+            assert(node:GetWorldCFrame() == nil)
+            node.PositionInstance = camera
+            assert(node:GetWorldCFrame() == camera.CFrame)
+            node.PositionInstance = part
+            part.CFrame = CFrame.new(42, 0, 0)
+            assert(node:GetWorldCFrame() == part.CFrame)
+            node.PositionType = mode.Parent
+            assert(node:GetWorldCFrame() == offset.WorldCFrame)
+            node.Parent = workspace
+            assert(node:GetWorldCFrame() == nil)
+        end
+    "##).exec()
+}
+
+#[test]
+fn audio_tracks_animated_source_and_listener_through_nested_sockets() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local part=Instance.new("Part",workspace)
+        part.CFrame=CFrame.identity
+        local jaw=Instance.new("Bone",part)
+        local mount=Instance.new("Attachment",jaw)
+        local tip=Instance.new("Attachment",mount)
+        local ear=Instance.new("Bone",part)
+        ear.CFrame=CFrame.new(0,0,-8)
+        local e=Instance.new("AudioEmitter",tip)
+        local l=Instance.new("AudioListener",workspace)
+        l.PositionType=Enum.ListenerPositionType.Instance
+        l.PositionInstance=ear
+        e:SetAngleAttenuation({[0]=1,[180]=0})
+        local function check(want)
+            local actual=e:GetAudibilityFor(l)
+            assert(math.abs(actual-want)<.00001,tostring(actual).." vs "..want)
+            assert(l:GetAudibilityFor(e)==actual)
+        end
+        check(.5)
+        jaw.Transform=CFrame.new(0,0,-4)
+        check(1)
+        ear.Transform=CFrame.new(0,0,-4)
+        check(.5)
+        jaw.Transform=jaw.Transform*CFrame.Angles(0,math.pi/2,0)
+        check(.25)
+        assert(e:GetWorldCFrame()==jaw.TransformedWorldCFrame)
+        assert(l:GetWorldCFrame()==ear.TransformedWorldCFrame)
+        assert(tip.WorldCFrame==CFrame.identity)
+        mount.Parent=part
+        check(1/3)
+        ear:Destroy()
+        check(0)
+    "#).exec()
+}
+
+#[test]
 fn audio_audibility_combines_both_distance_and_angle_curves_in_world_space() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
@@ -1352,6 +1452,226 @@ fn sound_listener_round_trips_all_modes_and_rejects_invalid_targets_atomically()
         check(mode.Camera, nil)
         sound:SetListener(mode.Camera, nil)
         check(mode.Camera, nil)
+    "#).exec()
+}
+
+#[test]
+#[ignore = "manual late match and miss benchmark"]
+fn measure_late_child_matches() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let query = lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        for i=1,4095 do Instance.new("IntValue", root) end
+        local last = Instance.new("Folder", root)
+        last.Name = "Target"
+        return function()
+            assert(root:FindFirstChild("Target", true) == last)
+            assert(root:FindFirstChild("Absent", true) == nil)
+            assert(root:FindFirstChildWhichIsA("Folder", true) == last)
+            assert(root:FindFirstChildWhichIsA("BasePart", true) == nil)
+        end
+    "#).eval::<mlua::Function>()?;
+    query.call::<()>(())?;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        for _ in 0..30 { query.call::<()>(())?; }
+        eprintln!("full query late matches: {:?}", start.elapsed()/30);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual early match benchmark"]
+fn measure_early_child_matches() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let query = lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        local first = Instance.new("IntValue", root)
+        first.Name = "Target"
+        for i=1,4095 do Instance.new("IntValue", root) end
+        return function()
+            assert(root:FindFirstChild("Target", true) == first)
+            assert(root:FindFirstChildWhichIsA("ValueBase", true) == first)
+            assert(root:FindFirstChildWhichIsA("ValueBase") == first)
+            assert(root:FindFirstChildOfClass("IntValue") == first)
+        end
+    "#).eval::<mlua::Function>()?;
+    query.call::<()>(())?;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        for _ in 0..50 { query.call::<()>(())?; }
+        eprintln!("full query early matches: {:?}", start.elapsed()/50);
+    }
+    Ok(())
+}
+
+#[test]
+fn deep_ancestry_agrees_with_engine_membership_after_reparent() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local parent = workspace
+        for i=1,300 do
+            parent = Instance.new("Folder", parent)
+            if i == 100 then middle = parent end
+        end
+        leaf = Instance.new("Part", parent)
+        assert(leaf:IsDescendantOf(workspace) and workspace:IsAncestorOf(leaf))
+        assert(leaf:FindFirstAncestorOfClass("Workspace") == workspace)
+    "#).exec()?;
+    let id = instance_id(&lua.globals().get::<Value>("leaf")?).unwrap();
+    assert!(super::world::is_inside(&world, &id, "ws"));
+    lua.load(r#"
+        middle.Parent = nil
+        middle.Name = "Detached"
+        assert(not leaf:IsDescendantOf(workspace) and not workspace:IsAncestorOf(leaf))
+        assert(leaf:FindFirstAncestor("Detached") == middle)
+        assert(leaf:FindFirstAncestorOfClass("Workspace") == nil)
+    "#).exec()?;
+    assert!(!super::world::is_inside(&world, &id, "ws"));
+    Ok(())
+}
+
+#[test]
+fn cyclic_ancestry_does_not_report_self_or_expand_full_names() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.globals().set("part", instance(&lua, &world, "p")?)?;
+    world.borrow_mut().nodes.get_mut("ws").unwrap().parent = Some("p".into());
+    lua.load(r#"
+        assert(not part:IsDescendantOf(part) and not part:IsAncestorOf(part))
+        assert(part:FindFirstAncestor("Part") == nil)
+        assert(part:FindFirstAncestor("missing") == nil)
+        assert(not pcall(function() part:GetFullName() end))
+    "#).exec()
+}
+
+#[test]
+fn recursive_search_cache_separates_names_classes_and_roots() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b = Instance.new("Folder", workspace), Instance.new("Folder", workspace)
+        local group = Instance.new("Folder", a)
+        local named = Instance.new("IntValue", group)
+        named.Name = "BasePart"
+        local part = Instance.new("Part", group)
+        for i = 1, 3 do
+            assert(a:FindFirstChild("BasePart", true) == named)
+            assert(a:FindFirstChildWhichIsA("BasePart", true) == part)
+            assert(a:FindFirstChild("BasePart") == nil)
+            assert(b:FindFirstChildWhichIsA("BasePart", true) == nil)
+            assert(b:FindFirstChild("BasePart", true) == nil)
+        end
+        group.Parent = b
+        assert(b:FindFirstChild("BasePart") == nil)
+        assert(b:FindFirstChildWhichIsA("BasePart", true) == part)
+        assert(b:FindFirstChild("BasePart", true) == named)
+        assert(a:FindFirstChild("BasePart", true) == nil)
+        named.Name = "New"
+        assert(b:FindFirstChild("BasePart", true) == nil)
+        part:Destroy()
+        assert(b:FindFirstChildWhichIsA("BasePart", true) == nil)
+        for i = 1, 32 do assert(not b:FindFirstChild("missing"..i, true)) end
+        assert(b:FindFirstChild("New", true) == named)
+    "#).exec()
+}
+
+#[test]
+fn child_search_keeps_breadth_first_order_through_mutations() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        local folder = Instance.new("Folder", root)
+        local deep = Instance.new("IntValue", folder)
+        local direct = Instance.new("IntValue", root)
+        deep.Name, direct.Name = "Same", "Same"
+        assert(root:FindFirstChild("Same", true) == direct)
+        assert(root:FindFirstChildWhichIsA("ValueBase", true) == direct)
+        assert(root:FindFirstChildOfClass("ValueBase") == nil)
+        direct.Name = "Moved"
+        assert(root:FindFirstChild("Same", true) == deep)
+        assert(root:FindFirstChild("Same") == nil)
+        direct.Parent = folder
+        assert(root:FindFirstChildOfClass("IntValue", true) == nil)
+        assert(root:FindFirstChildWhichIsA("ValueBase") == nil)
+        assert(root:FindFirstChildWhichIsA("ValueBase", true) == deep)
+        deep:Destroy()
+        assert(root:FindFirstChild("Same", true) == nil)
+        assert(root:FindFirstChildWhichIsA("ValueBase", true) == direct)
+    "#).exec()
+}
+
+#[test]
+#[ignore = "manual Luau child array benchmark"]
+fn measure_full_child_array() -> mlua::Result<()> {
+    measure_instance_array("GetChildren")
+}
+
+#[test]
+#[ignore = "manual full Luau instance traversal benchmark"]
+fn measure_full_descendant_array() -> mlua::Result<()> {
+    measure_instance_array("GetDescendants")
+}
+
+fn measure_instance_array(method: &str) -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let query = lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        for i=1,4096 do Instance.new("IntValue", root) end
+        local keep = root:METHOD()
+        return function()
+            local result = root:METHOD()
+            assert(#result == 4096 and result[4096] == keep[4096])
+        end
+    "#.replace("METHOD", method)).eval::<mlua::Function>()?;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        for _ in 0..100 { query.call::<()>(())?; }
+        eprintln!("full query {method}: {:?}", start.elapsed()/100);
+    }
+    Ok(())
+}
+
+#[test]
+fn descendant_array_survives_reparenting_and_returns_fresh_tables() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local root = Instance.new("Folder", workspace)
+        local a = Instance.new("Folder", root)
+        local leaf = Instance.new("IntValue", a)
+        local b = Instance.new("Folder", root)
+        for _ = 1, 10 do
+            local children = root:GetChildren()
+            assert(#children == 2 and children[1] == a and children[2] == b)
+        end
+        local before = root:GetDescendants()
+        local direct = root:GetChildren()
+        assert(#direct == 2 and direct[1] == a and direct[2] == b)
+        direct[1] = nil
+        assert(root:GetChildren()[1] == a)
+        assert(#before == 3 and before[1] == a and before[2] == b and before[3] == leaf)
+        before[1] = nil
+        leaf.Parent = b
+        a:Destroy()
+        assert(#root:GetChildren() == 1 and root:GetChildren()[1] == b)
+        assert(b:GetChildren()[1] == leaf and direct[2] == b)
+        local after = root:GetDescendants()
+        assert(#after == 2 and after[1] == b and after[2] == leaf)
+        assert(before[2] == b and before[3] == leaf)
     "#).exec()
 }
 
@@ -1812,6 +2132,184 @@ fn transaction_state(world: &WorldRef) -> Json {
 }
 
 #[test]
+fn early_parent_notifies_waiters_and_hierarchy_together() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    for same_batch in [false, true] {
+        let ctx = fixture();
+        ctx.borrow_mut().tolerate_unknown_sets = true;
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &sched)?;
+        super::world::install(&lua, &ctx)?;
+        lua.load(r#"
+            child, descendant, woke = 0, 0, 0
+            workspace.Part.ChildAdded:Connect(function(item)
+                assert(item.Name == "Late")
+                child += 1
+            end)
+            workspace.Part.DescendantAdded:Connect(function(item)
+                assert(item == workspace.Part.Late)
+                descendant += 1
+            end)
+            task.spawn(function()
+                assert(workspace.Part:WaitForChild("Late") == workspace.Part.Late)
+                woke += 1
+            end)
+        "#).exec()?;
+        let step = || {
+            let report = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        };
+        step();
+        let early = json!({"kind":"set","sequence":4,"id":"late","fields":{"Name":"Late","Parent":{"$ref":"p"}}});
+        let create = json!({"kind":"create","sequence":5,"node":{"id":"late","class_name":"Folder"}});
+        let actions = if same_batch { vec![early, create] } else {
+            super::world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":4,"actions":[early]
+            }), None)?;
+            step();
+            assert_eq!(lua.load("return child + descendant + woke").eval::<i32>()?, 0);
+            vec![create]
+        };
+        super::world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":5,"actions":actions
+        }), None)?;
+        step();
+        assert_eq!(lua.load("return child, descendant, woke").eval::<(i32,i32,i32)>()?, (1,1,1));
+    }
+    Ok(())
+}
+
+#[test]
+fn early_attributes_are_visible_to_child_added_without_claiming_a_complete_map() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    let ctx = fixture();
+    ctx.borrow_mut().tolerate_unknown_sets = true;
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched)?;
+    super::world::install(&lua, &ctx)?;
+    lua.load(r#"
+        workspace.Part.ChildAdded:Connect(function(item)
+            observed = item:GetAttribute("Score")
+            assert(not pcall(function() return item:GetAttributes() end))
+        end)
+    "#).exec()?;
+    let apply = |sequence, actions| super::world::apply_delta_with_lua(&lua, &ctx,
+        &json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None);
+    apply(5, json!([
+        {"kind":"attribute","sequence":4,"id":"late","attribute_update":{"name":"Score","known":true,"value":7}},
+        {"kind":"attribute","sequence":5,"id":"late","attribute_update":{"name":"Gone","known":true,"value":2}}
+    ]))?;
+    assert!(apply(7, json!([
+        {"kind":"create","sequence":6,"node":{"id":"late","class_name":"Folder","parent":"p"}},
+        {"kind":"invalid","sequence":7}
+    ])).is_err());
+    apply(8, json!([
+        {"kind":"attribute","sequence":6,"id":"late","attribute_update":{"name":"Gone","known":true,"value":null}},
+        {"kind":"attribute","sequence":7,"id":"late","attribute_update":{"name":"Other","known":true,"value":9}},
+        {"kind":"create","sequence":8,"node":{"id":"late","class_name":"Folder","parent":"p"}}
+    ]))?;
+    let step = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    assert_eq!(lua.globals().get::<Option<i32>>("observed")?, Some(7));
+    let world = ctx.borrow();
+    assert_eq!(world.nodes.attribute("late", "Gone"), Some(Json::Null));
+    assert_eq!(world.nodes.attribute("late", "Other"), Some(json!(9)));
+    Ok(())
+}
+
+#[test]
+fn early_attribute_cancellation_removal_and_snapshot_precedence() {
+    let ctx = fixture();
+    let mut world = ctx.borrow_mut();
+    world.tolerate_unknown_sets = true;
+    let actions = ["unknown", "removed", "complete", "partial"].iter().enumerate()
+        .map(|(index, id)| json!({"kind":"attribute","sequence":index + 4,"id":id,
+            "attribute_update":{"name":"Score","known":true,"value":7}}))
+        .collect::<Vec<_>>();
+    world.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":actions}), None).unwrap();
+    world.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+        {"kind":"attribute","sequence":8,"id":"unknown","attribute_update":{"name":"Score","known":false}},
+        {"kind":"remove","sequence":9,"ids":["removed"]}
+    ]}), None).unwrap();
+    world.apply_delta(&json!({"version":1,"delta":true,"sequence":13,"actions":[
+        {"kind":"create","sequence":10,"node":{"id":"unknown","class_name":"Folder"}},
+        {"kind":"create","sequence":11,"node":{"id":"removed","class_name":"Folder"}},
+        {"kind":"create","sequence":12,"node":{"id":"complete","class_name":"Folder","attributes_known":true,"attributes":{}}},
+        {"kind":"create","sequence":13,"node":{"id":"partial","class_name":"Folder","attributes_known":false,"attributes":{"Score":42}}}
+    ]}), None).unwrap();
+    for id in ["unknown", "removed", "complete"] {
+        assert_eq!(world.nodes.attribute(id, "Score"), None, "{id}");
+    }
+    assert_eq!(world.nodes.attribute("partial", "Score"), Some(json!(42)));
+}
+
+#[test]
+fn early_properties_are_visible_at_creation_and_never_overwrite_newer_values() {
+    let ctx = fixture();
+    let mut w = ctx.borrow_mut();
+    w.tolerate_unknown_sets = true;
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":4,"kind":"set","id":"late","fields":{"Name":"early","Transparency":0.2,"Anchored":true}},
+        {"sequence":5,"kind":"set_property","id":"late","property":"CanCollide","value":false}
+    ]}), None).unwrap();
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+        {"sequence":6,"kind":"set","id":"late","key":"CastShadow","value":false},
+        {"sequence":7,"kind":"create","node":{"id":"late","class_name":"Part","parent":"ws","properties":{"Transparency":0.8}}},
+        {"sequence":8,"kind":"set","id":"late","fields":{"Anchored":false}}
+    ]}), None).unwrap();
+    for sequence in [8, 9] {
+        let part = &w.nodes["late"];
+        assert_eq!(part.name, "early");
+        assert_eq!(part.properties.get("CanCollide"), Some(&json!(false)));
+        assert_eq!(part.properties.get("CastShadow"), Some(&json!(false)));
+        assert_eq!(part.properties.get("Transparency"), Some(&json!(0.8)));
+        assert_eq!(part.properties.get("Anchored"), Some(&json!(false)));
+        w.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[]}), None).unwrap();
+    }
+}
+
+#[test]
+fn failed_creation_preserves_prior_writes_for_a_valid_retry() {
+    let ctx = fixture();
+    let mut w = ctx.borrow_mut();
+    w.tolerate_unknown_sets = true;
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+        {"sequence":4,"kind":"set","id":"late","fields":{"Parent":{"$ref":"ws"},"Name":"queued"}}
+    ]}), None).unwrap();
+    let mut retry = json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":5,"kind":"create","node":{"id":"late","class_name":"Folder"}}
+    ],"services":{"Workspace":"missing"}});
+    assert!(w.apply_delta(&retry, None).is_err());
+    assert!(!w.nodes.contains_key("late"));
+    retry.as_object_mut().unwrap().remove("services");
+    w.apply_delta(&retry, None).unwrap();
+    assert_eq!(w.nodes["late"].name, "queued");
+    assert_eq!(w.nodes["late"].parent.as_deref(), Some("ws"));
+}
+
+#[test]
+fn rejected_and_removed_early_properties_do_not_leak_into_later_creations() {
+    let ctx = fixture();
+    let mut w = ctx.borrow_mut();
+    w.tolerate_unknown_sets = true;
+    assert!(w.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":4,"kind":"set","id":"late","fields":{"Name":"invalid"}},
+        {"sequence":5,"kind":"invalid"}
+    ]}), None).is_err());
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+        {"sequence":4,"kind":"set","id":"gone","fields":{"Name":"old"}},
+        {"sequence":5,"kind":"remove","ids":["gone"]},
+        {"sequence":6,"kind":"create","node":{"id":"gone","class_name":"Folder"}},
+        {"sequence":7,"kind":"create","node":{"id":"late","class_name":"Folder"}}
+    ]}), None).unwrap();
+    w.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[]}), None).unwrap();
+    assert_eq!(w.nodes["late"].name, "Folder");
+    assert_eq!(w.nodes["gone"].name, "Folder");
+}
+
+#[test]
 fn failed_receipt_restores_repeated_edits_creates_and_reparented_destroy_subtrees() {
     let world = fixture();
     world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
@@ -2126,6 +2624,432 @@ fn root_globals_follow_replacement_removal_and_restore_after_property_updates() 
     )
     .unwrap();
     assert!(lua.load("return game==nil").eval::<bool>().unwrap());
+}
+
+#[test]
+fn local_player_notifications_follow_visible_player_and_service_handoff() -> mlua::Result<()> {
+    let root = Rc::new(RefCell::new(World::from_snapshot(&json!({
+        "version":1,"sequence":0,"services":{"Players":"early"},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"early","class_name":"Players","name":"Players","parent":"game"},
+            {"id":"late","class_name":"Players","name":"Received","parent":"game"},
+            {"id":"leaving","class_name":"Player","name":"Leaving","parent":"early"}]
+    }),None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let setup = |ctx: &WorldRef| -> mlua::Result<_> {
+        let lua = Lua::new();
+        let q = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &q)?;
+        super::install_bindings(&lua, ctx)?;
+        lua.load(r#"
+            early = game:GetService("Players")
+            late = game:FindFirstChild("Received")
+            changes, added = {}, 0
+            removed = 0
+            early.PlayerRemoving:Connect(function() removed += 1 end)
+            for _,p in {early,late} do
+                changes[p] = ""
+                p:GetPropertyChangedSignal("LocalPlayer"):Connect(function()
+                    changes[p] ..= if p.LocalPlayer then "P" else "-"
+                end)
+            end
+            late.PlayerAdded:Connect(function(p) if p == late.LocalPlayer then added += 1 end end)
+        "#).exec()?;
+        Ok((lua,q))
+    };
+    let (lua, q) = setup(&root)?;
+    let (peer, pq) = setup(&actor)?;
+    let player = json!({"id":"user","class_name":"Player","name":"Test","parent":"late"});
+    for delta in [
+        json!({"version":1,"delta":true,"sequence":2,"local_player":"user","services":{"Players":"late"},
+            "actions":[{"kind":"set","sequence":1,"id":"leaving","fields":{"Parent":null}},
+                       {"kind":"create","sequence":2,"node":player}]}),
+        json!({"version":1,"delta":true,"sequence":3,
+            "actions":[{"kind":"remove","sequence":3,"id":"user"}]}),
+        json!({"version":1,"delta":true,"sequence":4,"local_player":null,"actions":[]}),
+        json!({"version":1,"delta":true,"sequence":5,"local_player":"user",
+            "actions":[{"kind":"create","sequence":5,"node":player}]}),
+    ] {
+        super::world::apply_delta_with_lua(&lua,&root,&delta,None)?;
+        super::world::sync_actor_fork_with_lua(&peer,&actor,&root,delta["actions"].as_array().unwrap())?;
+        for (vm,queue) in [(&lua,&q),(&peer,&pq)] {
+            let report = super::scheduler::step(vm,queue,std::time::Instant::now(),std::time::Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}",report.errors);
+            let expected = match delta["sequence"].as_u64().unwrap() {
+                2 => ("P","P",1), 3 | 4 => ("P-","P-",1), _ => ("P-P","P-P",2),
+            };
+            assert_eq!(vm.globals().get::<i32>("removed")?, 1);
+            assert_eq!(vm.load("return changes[early],changes[late],added").eval::<(String,String,i32)>()?,
+                (expected.0.into(), expected.1.into(), expected.2));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn early_replicated_first_listeners_survive_received_service_handoff() -> mlua::Result<()> {
+    for mapped in [false,true] {
+        check_replicated_first_handoff(mapped)?;
+    }
+    Ok(())
+}
+
+fn check_replicated_first_handoff(mapped: bool) -> mlua::Result<()> {
+    let root = fixture();
+    let setup = |ctx: &WorldRef| -> mlua::Result<_> {
+        let lua = Lua::new();
+        let q = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &q)?;
+        super::install_bindings(&lua, ctx)?;
+        let early = super::world::ensure_client_service(&lua, ctx, "ReplicatedFirst")?;
+        let id = instance_id(&early).unwrap();
+        lua.globals().set("first", super::signals::signal(&lua, ctx, &id, "FinishedReplicating")?)?;
+        lua.globals().set("gone", super::signals::signal(&lua, ctx, &id, "DefaultLoadingGuiRemoved")?)?;
+        lua.load(r#"
+            earlyCount, removed, lateCount, resumed = 0, 0, 0, 0
+            task.spawn(function() first:Wait(); resumed += 1 end)
+            first:Connect(function() earlyCount += 1 end)
+            gone:Connect(function() removed += 1 end)
+        "#).exec()?;
+        super::scheduler::step(&lua,&q,std::time::Instant::now(),std::time::Duration::from_millis(100));
+        Ok((lua,q))
+    };
+    let (lua, q) = setup(&root)?;
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let (peer, pq) = setup(&actor)?;
+    let create = json!({"kind":"create","sequence":4,"node":{
+        "id":"received","class_name":"ReplicatedFirst","name":"ReplicatedFirst",
+        "parent":"game","server_owned":true}});
+    let mut delta = json!({"version":1,"delta":true,"sequence":4,"actions":[create]});
+    if mapped {
+        delta["services"] = json!({"ReplicatedFirst":"received"});
+    }
+    super::world::apply_delta_with_lua(&lua,&root,&delta,None)?;
+    super::world::sync_actor_fork_with_lua(&peer,&actor,&root,&[create])?;
+    for (vm,ctx) in [(&lua,&root),(&peer,&actor)] {
+        let received = vm.load("return game:GetService('ReplicatedFirst')").eval::<Value>()?;
+        assert_eq!(instance_id(&received).as_deref(),Some("received"));
+        vm.globals().set("late",super::signals::signal(vm,ctx,"received","FinishedReplicating")?)?;
+        vm.load("late:Connect(function() lateCount += 1 end)").exec()?;
+    }
+    for sequence in [5,6] {
+        super::world::apply_delta_with_lua(&lua,&root,&json!({"version":1,"delta":true,
+            "sequence":sequence,"actions":[],"replicated_first_complete":true}),None)?;
+        super::world::sync_actor_fork_with_lua(&peer,&actor,&root,&[])?;
+        lua.load("game:GetService('ReplicatedFirst'):RemoveDefaultLoadingScreen()").exec()?;
+        for (vm,ctx,queue) in [(&lua,&root,&q),(&peer,&actor,&pq)] {
+            super::services::tick(vm,ctx)?;
+            super::scheduler::step(vm,queue,std::time::Instant::now(),std::time::Duration::from_millis(100));
+            assert_eq!(vm.load("return earlyCount,lateCount,removed,resumed").eval::<(i32,i32,i32,i32)>()?,(1,1,1,1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn actor_sees_session_defaults_appear_and_disappear_with_player_binding() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,
+        "session_player":{"user":7,"properties":{"CharacterAppearanceId":83,"AccountAge":0}},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"p","class_name":"Player","name":"Tester","parent":"game",
+             "received_creation_complete":true,"properties":{"UserId":7}}]});
+    let root = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::world::install(&lua, &actor)?;
+    super::signals::install(&lua, &actor)?;
+    super::services::install(&lua, &actor)?;
+    lua.load(r#"
+        events = ""
+        local player = game.Tester
+        player.Changed:Connect(function(key)
+            if key == "CharacterAppearanceId" then events ..= player.CharacterAppearanceId .. ";" end
+            if key == "AccountAge" then events ..= "age;" end
+        end)
+    "#).exec()?;
+    for (seq, id, expected) in [(1, Some("p"), "83;"), (2, Some("p"), "83;"), (3, None, "83;7;")] {
+        root.borrow_mut().snapshot["local_player"] = json!(id);
+        super::world::sync_actor_fork_with_lua(&lua, &actor, &root, &[])?;
+        super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_millis(100));
+        assert_eq!(lua.globals().get::<String>("events")?, expected, "step {seq}");
+    }
+    Ok(())
+}
+
+#[test]
+fn replicated_first_load_and_dismissal_reach_each_vm_once() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,"initial_replication_complete":false,
+        "services":{"ReplicatedFirst":"rf"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"rf","parent":"game","class_name":"ReplicatedFirst","name":"ReplicatedFirst"}
+        ]});
+    let root = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let setup = |ctx: &WorldRef| -> mlua::Result<_> {
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &queue)?;
+        super::world::install(&lua, ctx)?;
+        super::signals::install(&lua, ctx)?;
+        super::services::install(&lua, ctx)?;
+        for key in ["FinishedReplicating","RemoveDefaultLoadingGuiSignal","DefaultLoadingGuiRemoved"] {
+            lua.globals().set(key, super::signals::signal(&lua, ctx, "rf", key)?)?;
+        }
+        lua.load(r#"
+            events = ""
+            FinishedReplicating:Connect(function() events ..= "F" end)
+            RemoveDefaultLoadingGuiSignal:Connect(function() events ..= "R" end)
+            DefaultLoadingGuiRemoved:Connect(function() events ..= "D" end)
+            game.Loaded:Connect(function() events ..= "L" end)
+        "#).exec()?;
+        Ok((lua, queue))
+    };
+    let (lua, queue) = setup(&root)?;
+    let (peer, peer_queue) = setup(&actor)?;
+    for seq in 1..=6 {
+        let revision = root.borrow().actor_runnable_revision;
+        let delta = json!({"version":1,"sequence":seq,"delta":true,"actions":[],
+            "replicated_first_complete":seq != 2 && seq != 5,
+            "initial_replication_complete":seq >= 3 && seq != 5});
+        super::world::apply_delta_with_lua(&lua,&root,&delta,None)?;
+        assert_eq!(root.borrow().actor_runnable_revision != revision, matches!(seq, 1 | 3));
+        super::world::sync_actor_fork_with_lua(&peer,&actor,&root,&[])?;
+        if seq <= 2 {
+            peer.load("game:GetService('ReplicatedFirst'):RemoveDefaultLoadingScreen()").exec()?;
+        }
+        for (vm,ctx,q) in [(&lua,&root,&queue),(&peer,&actor,&peer_queue)] {
+            super::services::tick(vm,ctx)?;
+            super::scheduler::step(vm, q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+            assert_eq!(vm.globals().get::<String>("events")?, if seq < 3 { "FRD" } else { "FRDL" });
+            assert!(super::lifecycle::replicated_first_ready(&ctx.borrow()));
+            assert_eq!(vm.load("return game:IsLoaded()").eval::<bool>()?, seq >= 3);
+        }
+    }
+    let late = Rc::new(RefCell::new(root.borrow().fork_for_actor("late")));
+    let (vm, q) = setup(&late)?;
+    vm.load("game:GetService('ReplicatedFirst'):RemoveDefaultLoadingScreen()").exec()?;
+    super::services::tick(&vm, &late)?;
+    super::scheduler::step(&vm, &q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert_eq!(vm.globals().get::<String>("events")?, "");
+    Ok(())
+}
+
+#[test]
+fn loaded_resumes_waiters_registered_before_the_received_datamodel() -> mlua::Result<()> {
+    use std::time::{Duration, Instant};
+    for same_batch in [false, true] {
+        let world = Rc::new(RefCell::new(World::from_snapshot(
+            &json!({"version":1,"sequence":0,"initial_replication_complete":false,"nodes":[]}),
+            None,
+        ).unwrap()));
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &sched)?;
+        super::world::install(&lua, &world)?;
+        lua.load(r#"
+            early, late, resumed = 0, 0, 0
+            game.Loaded:Connect(function() early += 1 end)
+            task.spawn(function() game.Loaded:Wait(); resumed += 1 end)
+        "#).exec()?;
+        let step = || {
+            let report = super::scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+        };
+        step();
+        super::world::apply_delta_with_lua(&lua, &world, &json!({
+            "version":1,"delta":true,"sequence":1,"initial_replication_complete":same_batch,
+            "actions":[{"kind":"create","sequence":1,"node":{"id":"real","class_name":"DataModel","name":"received"}}]
+        }), None)?;
+        step();
+        lua.load("assert(game.Name == 'received'); game.Loaded:Connect(function() late += 1 end)").exec()?;
+        if !same_batch {
+            lua.load("assert(early == 0 and resumed == 0)").exec()?;
+        }
+        for sequence in [2, 3] {
+            super::world::apply_delta_with_lua(&lua, &world, &json!({
+                "version":1,"delta":true,"sequence":sequence,"initial_replication_complete":true,"actions":[]
+            }), None)?;
+            step();
+        }
+        assert_eq!(lua.load("return early, resumed, late").eval::<(i32,i32,i32)>()?,
+                   (1, 1, i32::from(!same_batch)));
+    }
+    Ok(())
+}
+
+#[test]
+fn service_adoption_notifies_parent_and_ancestry_once_in_each_vm() -> mlua::Result<()> {
+    let root = Rc::new(RefCell::new(World::from_snapshot(&json!({
+        "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+            {"id":"run","name":"RunService","class_name":"RunService","server_owned":false}
+        ]
+    }), None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let journal_actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("journal")));
+    let setup = |ctx: &WorldRef| -> mlua::Result<_> {
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &queue)?;
+        super::world::install(&lua, ctx)?;
+        super::signals::install(&lua, ctx)?;
+        lua.load(r#"
+            local service = game:GetService("RunService")
+            events = ""
+            game.ChildRemoved:Connect(function(child)
+                if child == service then events ..= "R" end
+            end)
+            service.AncestryChanged:Connect(function(child, parent)
+                assert(child == service and parent == game)
+                events ..= "A"
+            end)
+            service:GetPropertyChangedSignal("Parent"):Connect(function()
+                assert(service.Parent == game)
+                events ..= "P"
+            end)
+        "#).exec()?;
+        Ok((lua, queue))
+    };
+    let (lua, queue) = setup(&root)?;
+    let (peer, peer_queue) = setup(&actor)?;
+    let (journal_vm, journal_queue) = setup(&journal_actor)?;
+    let mut delta = json!({"version":1,"sequence":1,"delta":true,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"real","name":"received","class_name":"DataModel"}}
+    ],"services":{"Workspace":"missing"}});
+    assert!(super::world::apply_delta_with_lua(&lua, &root, &delta, None).is_err());
+    delta.as_object_mut().unwrap().remove("services");
+    super::world::apply_delta_with_lua(&lua, &root, &delta, None)?;
+    let journal = [json!({"kind":"set","id":"run","fields":{"Parent":{"$ref":"real"}}})];
+    for pass in 0..2 {
+        super::world::sync_actor_fork_with_lua(&peer, &actor, &root, &[])?;
+        super::world::sync_actor_fork_with_lua(&journal_vm, &journal_actor, &root,
+            if pass == 0 { &journal } else { &[] })?;
+        for (vm, q) in [(&lua,&queue),(&peer,&peer_queue),(&journal_vm,&journal_queue)] {
+            let report = super::scheduler::step(vm, q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(vm.globals().get::<String>("events")?, "RAP");
+        }
+    }
+    let replacement = json!({"version":1,"delta":true,"sequence":3,"actions":[
+        {"kind":"destroy","sequence":2,"id":"real"},
+        {"kind":"create","sequence":3,"node":{"id":"next","name":"next","class_name":"DataModel"}}
+    ]});
+    super::world::apply_delta_with_lua(&lua, &root, &replacement, None)?;
+    super::world::sync_actor_fork_with_lua(&peer, &actor, &root, &[])?;
+    super::world::sync_actor_fork_with_lua(&journal_vm, &journal_actor, &root,
+        replacement["actions"].as_array().unwrap())?;
+    for (vm, q) in [(&lua,&queue),(&peer,&peer_queue),(&journal_vm,&journal_queue)] {
+        let report = super::scheduler::step(vm, q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(vm.globals().get::<String>("events")?, "RAPAP");
+    }
+    let removal = json!({"version":1,"delta":true,"sequence":4,
+        "actions":[{"kind":"destroy","sequence":4,"id":"next"}]});
+    super::world::apply_delta_with_lua(&lua, &root, &removal, None)?;
+    super::world::sync_actor_fork_with_lua(&peer, &actor, &root, &[])?;
+    super::world::sync_actor_fork_with_lua(&journal_vm, &journal_actor, &root,
+        removal["actions"].as_array().unwrap())?;
+    for (vm, q) in [(&lua,&queue),(&peer,&peer_queue),(&journal_vm,&journal_queue)] {
+        let report = super::scheduler::step(vm, q, std::time::Instant::now(), std::time::Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(vm.globals().get::<String>("events")?, "RAPAPAP");
+    }
+    Ok(())
+}
+
+#[test]
+fn early_engine_services_follow_received_game_without_losing_listeners() -> mlua::Result<()> {
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(
+        &json!({"version":1,"sequence":0,"nodes":[]}), None,
+    ).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::world::install(&lua, &ctx)?;
+    super::signals::install(&lua, &ctx)?;
+    super::services::install(&lua, &ctx)?;
+    lua.load(r#"
+        early = game:GetService("RunService")
+        assert(early.Parent == game)
+        ticks = 0
+        early.Heartbeat:Connect(function() ticks += 1 end)
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &ctx, &json!({
+        "version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"create","sequence":1,"node":{"id":"real","class_name":"DataModel","name":"received"}},
+            {"kind":"create","sequence":2,"node":{"id":"light","class_name":"Lighting",
+                "name":"Lighting","parent":"real","server_owned":true}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        assert(game.Name == "received" and early.Parent == game)
+        assert(game:GetService("RunService") == early and game:FindService("RunService") == early)
+        assert(game:GetService("Lighting") == game:FindService("Lighting"))
+        assert(game:GetService("Lighting").Parent == game)
+        assert(game:GetService("TweenService").Parent == game)
+    "#).exec()?;
+    let run = ctx.borrow().services["RunService"].clone();
+    super::signals::fire(&lua, &ctx, &run, "Heartbeat", mlua::MultiValue::new())?;
+    super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert_eq!(lua.globals().get::<i32>("ticks")?, 1);
+    lua.load(r#"
+        moved = 0
+        early.AncestryChanged:Connect(function(child, parent)
+            assert(child == early and parent == game)
+            moved += 1
+        end)
+    "#).exec()?;
+    let mut removal = json!({"version":1,"delta":true,"sequence":3,
+        "actions":[{"kind":"destroy","sequence":3,"id":"real"}],
+        "services":{"Workspace":"missing"}});
+    assert!(super::world::apply_delta_with_lua(&lua, &ctx, &removal, None).is_err());
+    lua.load("assert(early.Parent == game and game.Name == 'received')").exec()?;
+    removal.as_object_mut().unwrap().remove("services");
+    super::world::apply_delta_with_lua(&lua, &ctx, &removal, None)?;
+    lua.load("assert(early.Parent == game and game:GetService('RunService') == early)").exec()?;
+    assert!(!ctx.borrow().nodes.is_live("light"));
+    super::signals::fire(&lua, &ctx, &run, "Heartbeat", mlua::MultiValue::new())?;
+    super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert_eq!(lua.globals().get::<i32>("ticks")?, 2);
+    assert_eq!(lua.globals().get::<i32>("moved")?, 1);
+    Ok(())
+}
+
+#[test]
+fn actor_globals_follow_root_replacements_before_and_after_loading() -> mlua::Result<()> {
+    let root = Rc::new(RefCell::new(World::from_snapshot(&json!({
+        "version":1,"sequence":0,"initial_replication_complete":false,
+        "services":{"Workspace":"one"},"nodes":[
+            {"id":"__world_snapshot_datamodel__","class_name":"DataModel","name":"fallback"},
+            {"id":"one","class_name":"Workspace","name":"one"},
+            {"id":"two","class_name":"Workspace","name":"two"}
+        ]
+    }), None).unwrap()));
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::world::install(&lua, &actor)?;
+    lua.load("assert(game.Name=='fallback' and workspace.Name=='one')").exec()?;
+    for (sequence, actions, ws, game) in [
+        (1, json!([{"kind":"create","sequence":1,"node":{
+            "id":"real","class_name":"DataModel","name":"received"}}]), "one", "received"),
+        (2, json!([]), "one", "received"),
+        (3, json!([]), "two", "received"),
+        (4, json!([{"kind":"destroy","sequence":4,"id":"real"}]), "one", "fallback"),
+    ] {
+        let delta = json!({"version":1,"delta":true,"sequence":sequence,"actions":actions,
+            "initial_replication_complete":sequence >= 2,"services":{"Workspace":ws}});
+        root.borrow_mut().apply_delta(&delta, None).unwrap();
+        super::world::sync_actor_fork_with_lua(&lua, &actor, &root, &[])?;
+        if sequence == 3 {
+            lua.load("assert(workspace.Parent == game)").exec()?;
+        }
+        assert_eq!(lua.load("return game.Name, workspace.Name").eval::<(String,String)>()?,
+            (game.into(), ws.into()), "sequence {sequence}");
+    }
+    Ok(())
 }
 
 #[test]

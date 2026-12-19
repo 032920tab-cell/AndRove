@@ -1167,12 +1167,12 @@ impl AncestorMemo {
 
 /// ReplicatedFirst has finished replicating (replication tag 12), or the whole
 /// initial world has (tag 13 comes after it).
-fn replicated_first_ready(world: &world::World) -> bool {
+pub(super) fn replicated_first_ready(world: &world::World) -> bool {
     world.snapshot.get("replicated_first_complete").and_then(Json::as_bool) == Some(true)
         || world.snapshot.get("initial_replication_complete").and_then(Json::as_bool) == Some(true)
 }
 
-fn in_replicated_first(world: &world::World, id: &str) -> bool {
+pub(super) fn in_replicated_first(world: &world::World, id: &str) -> bool {
     let mut cursor = world.nodes.parent(id).flatten();
     let mut steps = 0usize;
     while let Some(current) = cursor {
@@ -2975,7 +2975,7 @@ fn resolve_require_path(lua: &Lua, ctx: &WorldRef, path: &str, from: &Value) -> 
     let mut parts = path.split('/');
     let first = parts.next().unwrap_or_default();
     let mut current = match first {
-        "@game" => ctx.borrow().nodes.first_live_id_of_class("DataModel"),
+        "@game" => world::preferred_game(&ctx.borrow()),
         "@self" | "." | ".." => {
             let script = script.ok_or_else(|| fail("could not get the requiring script".into()))?;
             match first {
@@ -2987,7 +2987,7 @@ fn resolve_require_path(lua: &Lua, ctx: &WorldRef, path: &str, from: &Value) -> 
         alias => return Err(fail(format!("@{} is not a valid alias", alias.trim_start_matches('@')))),
     };
     for part in parts {
-        let Some(at) = current.clone() else { break };
+        let Some(at) = current.take() else { break };
         current = match part {
             "" | "." => Some(at),
             ".." => parent_of(&at),

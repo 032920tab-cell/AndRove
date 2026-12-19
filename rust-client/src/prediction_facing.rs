@@ -124,6 +124,23 @@ pub(crate) fn yaw_of(m: [f64; 9]) -> Option<f64> {
     heading_of(m).map(|[x, z]| (-x).atan2(-z))
 }
 
+/// Accept the server's tilt without undoing the player's steering. When
+/// looking vertically, compare a common horizontal axis instead of trying
+/// to extract a heading from a zero-length projection.
+pub(super) fn preserve_yaw(received: [f64;9], predicted: [f64;9]) -> [f64;9] {
+    if let (Some(from), Some(to)) = (yaw_of(received), yaw_of(predicted)) {
+        return rotate_y(received, to-from);
+    }
+    for i in [0,1] {
+        if received[i].hypot(received[i+6]) > 1e-6 && predicted[i].hypot(predicted[i+6]) > 1e-6 {
+            let from = (-received[i+6]).atan2(received[i]);
+            let to = (-predicted[i+6]).atan2(predicted[i]);
+            return rotate_y(received, to-from);
+        }
+    }
+    received
+}
+
 /// Turn `rotation` about world Y by `fraction` of its yaw gap to `target`, keeping any tilt.
 fn rotate_to(rotation: [f64; 9], target: f64, fraction: f64) -> [f64; 9] {
     let Some(current) = yaw_of(rotation) else { return rotation };
@@ -131,7 +148,10 @@ fn rotate_to(rotation: [f64; 9], target: f64, fraction: f64) -> [f64; 9] {
     if gap > std::f64::consts::PI {
         gap -= std::f64::consts::TAU;
     }
-    let angle = gap * fraction.clamp(0.0, 1.0);
+    rotate_y(rotation, gap * fraction.clamp(0.0, 1.0))
+}
+
+fn rotate_y(rotation: [f64;9], angle: f64) -> [f64;9] {
     if angle == 0.0 {
         return rotation;
     }
@@ -152,6 +172,16 @@ mod tests {
     use serde_json::json;
 
     const IDENTITY: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
+    #[test]
+    fn vertical_look_uses_right_axis_to_preserve_heading() {
+        let vertical = [1.,0.,0., 0.,0.,-1., 0.,1.,0.];
+        let predicted = rotate_y(IDENTITY, 0.75);
+        let corrected = preserve_yaw(rotate_y(vertical, -1.), predicted);
+        for (a,b) in corrected.into_iter().zip(rotate_y(vertical, 0.75)) {
+            assert!((a-b).abs()<1e-12);
+        }
+    }
 
     fn yaw_deg(m: [f64; 9]) -> f64 {
         yaw_of(m).unwrap().to_degrees()

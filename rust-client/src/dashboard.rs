@@ -28,6 +28,7 @@ struct State {
 }
 #[derive(Default)]
 struct Shared {
+    generation: AtomicU64,
     leave: AtomicBool,
     ready: AtomicBool,
     state: Mutex<State>,
@@ -78,7 +79,9 @@ impl DashboardControl {
     /// Submit one UI preview request; it is always answered through the sink.
     pub fn ui_request(&self, op: &str, request: Value) -> Result<(), String> {
         let ui = self.ui().ok_or("UI preview is unavailable")?;
-        ui.submit(op, request, self.ready() && !self.leave_requested());
+        let generation = self.0.generation.load(Ordering::Acquire);
+        ui.submit_checked(op, request, || self.ready() && !self.leave_requested()
+            && self.0.generation.load(Ordering::Acquire) == generation);
         // A render sample only reads the current state; input acts on the game.
         if matches!(op, "ui_gui" | "ui_display") {
             self.note_activity();
@@ -104,6 +107,7 @@ impl DashboardControl {
         }
     }
     fn enqueue(&self, command: Command) -> Result<(), String> {
+        let generation = self.0.generation.load(Ordering::Acquire);
         if self.leave_requested() {
             return Err("Session is leaving".into());
         }
@@ -115,6 +119,11 @@ impl DashboardControl {
             .state
             .lock()
             .map_err(|_| "Console queue unavailable")?;
+        if !self.ready() || self.leave_requested()
+            || self.0.generation.load(Ordering::Acquire) != generation
+        {
+            return Err("Session changed before the command was queued".into());
+        }
         // Only four source buffers may wait behind a busy script.
         if state.commands.len() >= 4 {
             return Err("Console queue is full; wait for the current scripts".into());
@@ -123,6 +132,20 @@ impl DashboardControl {
         drop(state);
         self.note_activity();
         Ok(())
+    }
+    /// Called after the old runtime stops, before the destination is assigned.
+    /// Keep the worker identity and queued events, not the old connection.
+    pub fn begin_teleport(&self, place_id: u64, allocation_seq: u64) {
+        if let Ok(mut state) = self.0.state.lock() {
+            let account = state.telemetry.remove("account");
+            state.telemetry.clear();
+            if let Some(account) = account {
+                state.telemetry.insert("account".into(), account);
+            }
+            state.telemetry.insert("phase".into(), json!("teleporting"));
+            state.telemetry.insert("place_id".into(), place_id.into());
+            state.telemetry.insert("allocation_seq".into(), allocation_seq.into());
+        }
     }
     pub fn update(&self, fields: Value) {
         if let (Value::Object(fields), Ok(mut state)) = (fields, self.0.state.lock()) {
@@ -148,13 +171,28 @@ impl DashboardControl {
         }
     }
     pub fn telemetry(&self) -> Value {
-        let mut result = self
+        let (ready, mut result) = self
             .0
             .state
             .lock()
-            .map(|s| Value::Object(s.telemetry.clone()))
-            .unwrap_or_else(|_| json!({}));
-        result["luau_ready"] = json!(self.ready());
+            .map(|mut s| {
+                // A teleport can replace the allocation while we wait for
+                // this lock. Never use the previous VM's readiness here.
+                let ready = self.ready();
+                // Discard the loading-only counters before cloning telemetry
+                // so long-running sessions don't copy them on every sample.
+                if ready {
+                    s.telemetry.remove("load_progress");
+                }
+                (ready, Value::Object(s.telemetry.clone()))
+            })
+            .unwrap_or_else(|_| (false, json!({})));
+        result["luau_ready"] = json!(ready);
+        if ready {
+            if let Some(stage) = result.get_mut("load_stage") {
+                *stage = json!("ready");
+            }
+        }
         result
     }
     pub fn emit(&self, mut event: Value) {
@@ -256,6 +294,16 @@ impl DashboardPump {
 impl Drop for DashboardPump {
     fn drop(&mut self) {
         self.control.0.ready.store(false, Ordering::Release);
+        self.control.0.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut state) = self.control.0.state.lock() {
+            state.commands.clear();
+            for key in ["load_stage", "load_progress", "active_jobs", "pending_tasks", "vm_requests"] {
+                state.telemetry.remove(key);
+            }
+        }
+        if let Some(ui) = self.control.ui() {
+            ui.end_session();
+        }
     }
 }
 
@@ -276,6 +324,78 @@ mod tests {
         assert!(c.execute("return 2".into()).is_err());
         c.request_leave();
         assert!(c.status(1).is_err());
+    }
+    #[test]
+    fn dashboard_samples_readiness_from_the_same_allocation_as_progress() {
+        let c = DashboardControl::new();
+        let writer = c.clone();
+        let publish = std::thread::spawn(move || {
+            for seq in 1..=4000 {
+                let mut state = writer.0.state.lock().unwrap();
+                state.telemetry.insert("allocation_seq".into(), json!(seq));
+                state.telemetry.insert("load_stage".into(), json!("world"));
+                state.telemetry.insert("load_progress".into(), json!({"world_nodes":seq}));
+                writer.0.ready.store(seq % 2 == 1, Ordering::Release);
+            }
+        });
+        while !publish.is_finished() {
+            let sample = c.telemetry();
+            let Some(seq) = sample["allocation_seq"].as_u64() else { continue };
+            assert_eq!(sample["luau_ready"], seq % 2 == 1, "{sample}");
+            if seq % 2 == 0 {
+                assert_eq!(sample["load_stage"], "world");
+                assert_eq!(sample["load_progress"]["world_nodes"], seq);
+            } else {
+                assert_eq!(sample["load_stage"], "ready");
+                assert!(sample.get("load_progress").is_none());
+            }
+        }
+        publish.join().unwrap();
+        assert_eq!(c.telemetry()["load_progress"]["world_nodes"], 4000);
+    }
+    #[test]
+    fn dashboard_teleport_discards_previous_server_measurements() {
+        let c = DashboardControl::new();
+        c.update(json!({"phase":"connected","job_id":"old","account":"fixture",
+            "place_id":1,"rtt_ms":42,"connected_seconds":23,"messages_received":130,
+            "load_progress":{"world_nodes":20},"active_jobs":3}));
+        c.emit(json!({"kind":"notice"}));
+        c.begin_teleport(2, 1);
+        assert_eq!(c.telemetry(), json!({"phase":"teleporting","place_id":2,
+            "account":"fixture","allocation_seq":1,"luau_ready":false}));
+        assert_eq!(c.drain_events().len(), 1);
+        c.update(json!({"phase":"connecting","job_id":null}));
+        assert_eq!(c.telemetry()["allocation_seq"], 1);
+    }
+    #[test]
+    fn dropping_owner_rejects_pending_work_and_resets_load_state() {
+        let c = DashboardControl::new();
+        let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let output = replies.clone();
+        c.attach_ui(crate::ui_preview::UiPreview::new(Box::new(move |line| {
+            output.lock().unwrap().push(serde_json::from_slice(line).unwrap());
+        }), None));
+        let pump = DashboardPump::new(c.clone());
+        c.0.ready.store(true, Ordering::Release);
+        c.update(json!({"load_stage":"runtime","connected_seconds":30,"active_jobs":2,
+            "pending_tasks":3,"load_progress":{"world_nodes":10}}));
+        assert!(c.telemetry().get("load_progress").is_none());
+        c.update(json!({"load_progress":{"world_nodes":11}}));
+        c.status(1).unwrap();
+        c.ui_request("ui_render", json!({"id":7})).unwrap();
+        assert!(replies.lock().unwrap().is_empty());
+        drop(pump);
+        assert!(!c.ready());
+        let rows = replies.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], 7);
+        assert_eq!(rows[0]["ok"], false);
+        assert!(c.0.state.lock().unwrap().commands.is_empty());
+        let data = c.telemetry();
+        for key in ["load_stage", "load_progress", "active_jobs", "pending_tasks"] {
+            assert!(data.get(key).is_none(), "{key}");
+        }
+        assert_eq!(data["connected_seconds"], 30);
     }
     #[test]
     fn dashboard_reports_output_loss_and_retains_bounded_events() {

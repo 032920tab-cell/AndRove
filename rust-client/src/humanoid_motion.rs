@@ -64,6 +64,8 @@ pub(crate) struct Dimensions {
 /// The per-step settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Params {
+    /// World-space horizontal velocity inherited at takeoff, until touchdown.
+    pub launch_drift: [f64; 2],
     pub walk_speed: f64,
     pub gravity: f64,
     /// cos(MaxSlopeAngle): a floor whose normal's Y is below this is too steep.
@@ -73,8 +75,218 @@ pub(crate) struct Params {
 impl Params {
     pub(crate) fn new(walk_speed: f64, gravity: f64, max_slope_angle_degrees: f64) -> Self {
         let angle = if max_slope_angle_degrees.is_finite() { max_slope_angle_degrees.clamp(0.0, 89.9) } else { DEFAULT_MAX_SLOPE_ANGLE };
-        Self { walk_speed, gravity, max_slope_cos: angle.to_radians().cos() }
+        Self { walk_speed, gravity, max_slope_cos: angle.to_radians().cos(), launch_drift: [0.; 2] }
     }
+}
+
+/// A line stores the driven axis; a plane stores the one free axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum MoverAxes {
+    #[default]
+    Full,
+    Line(Vec3),
+    Plane(Vec3),
+}
+
+impl MoverAxes {
+    pub(crate) fn world_axes(enabled: [bool; 3]) -> Option<Self> {
+        match enabled.iter().filter(|&&on| on).count() {
+            0 => None,
+            1 => Some(Self::Line(enabled.map(|on| if on { 1. } else { 0. }))),
+            2 => Some(Self::Plane(enabled.map(|on| if on { 0. } else { 1. }))),
+            _ => Some(Self::Full),
+        }
+    }
+
+    pub(crate) fn vertical_free(self) -> bool {
+        match self {
+            Self::Full => false,
+            Self::Line(a) => a[1].abs() < 1e-7,
+            Self::Plane(a) => a[0].hypot(a[2]) < 1e-7,
+        }
+    }
+
+    // Apply only the horizontal part of the walk command that cannot
+    // change the mover target. Steering must not inject vertical speed.
+    fn steer(self, v: &mut Vec3, x: f64, z: f64) {
+        let (dx, dz) = (x - v[0], z - v[2]);
+        match self {
+            Self::Line([a, _, b]) => {
+                let length_sq = a*a + b*b;
+                if length_sq < 1e-14 {
+                    v[0] = x;
+                    v[2] = z;
+                } else {
+                    let along = (a*dz - b*dx) / length_sq;
+                    v[0] -= b * along;
+                    v[2] += a * along;
+                }
+            }
+            Self::Plane([a, y, b]) if y.abs() < 1e-7 => {
+                let along = a*dx + b*dz;
+                v[0] += a * along;
+                v[2] += b * along;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn normalized(self) -> Option<Self> {
+        let axis = match self {
+            Self::Full => return Some(self),
+            Self::Line(a) | Self::Plane(a) => a,
+        };
+        let length = axis[0].hypot(axis[1]).hypot(axis[2]);
+        if !length.is_finite() || length < 1e-8 { return None; }
+        let unit = axis.map(|x| x / length);
+        Some(if matches!(self, Self::Line(_)) { Self::Line(unit) } else { Self::Plane(unit) })
+    }
+
+    pub(crate) fn apply(self, velocity: Vec3, target: Vec3) -> Vec3 {
+        let (axis, base, other) = match self {
+            Self::Full => return target,
+            Self::Line(a) => (a, velocity, target),
+            Self::Plane(a) => (a, target, velocity),
+        };
+        let amount: f64 = (0..3).map(|i| (other[i] - base[i]) * axis[i]).sum();
+        std::array::from_fn(|i| base[i] + amount * axis[i])
+    }
+}
+
+/// Acceleration budget in the drive's own coordinate frame. A null cap
+/// is unlimited; zero disables the axis. Keep scalar commands wire-compatible.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum MoverLimit {
+    Magnitude(f64),
+    // First two directions share a plane drive's magnitude budget.
+    PlaneAndLine { normal: Vec3, plane: f64, line: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] line_gain: Option<f64> },
+    Axes { basis: [Vec3; 3], caps: [Option<f64>; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")] gains: Option<Vec3> },
+}
+
+impl MoverLimit {
+    pub(crate) fn valid(self) -> bool {
+        match self {
+            Self::Magnitude(a) => a.is_finite() && a >= 0.,
+            Self::PlaneAndLine { normal, plane, line, line_gain } => {
+                line_gain.is_none_or(|g| g.is_finite() && g > 0.) &&
+                (dot_axis(normal, normal) - 1.).abs() < 1e-4 && plane.is_finite() && plane >= 0.
+                    && line.is_none_or(|a| a.is_finite() && a >= 0.)
+            }
+            Self::Axes { basis, caps, gains } => {
+                gains.is_none_or(|g| g.iter().all(|x| x.is_finite() && *x >= 0.)) &&
+                caps.iter().flatten().all(|a| a.is_finite() && *a >= 0.) &&
+                basis.iter().enumerate().all(|(i, axis)| {
+                    let norm = dot_axis(*axis, *axis);
+                    (norm - 1.).abs() < 1e-4 &&
+                        basis[..i].iter().all(|prev| dot_axis(*prev, *axis).abs() < 1e-4)
+                })
+            }
+        }
+    }
+
+    pub(crate) fn drive(self, v: &mut Vec3, acceleration: &mut Vec3, driven: Vec3, free: Vec3, dt: f64) {
+        let dv: Vec3 = std::array::from_fn(|i| driven[i] - v[i]);
+        let da: Vec3 = std::array::from_fn(|i| free[i] - acceleration[i]);
+        let impulse: Vec3 = std::array::from_fn(|i| dv[i] + da[i] * dt);
+        // A saturated drive accelerates throughout the step. Applying even
+        // part of it as an initial speed makes a weak lift leave the floor
+        // before gravity has acted, and makes travel depend on step size.
+        // When the target is reachable, solve |dv/t + da| = limit for
+        // the ramp duration. Preserve both end speed and integrated distance
+        // in the stepper's constant-acceleration representation.
+        let factors = |amount: f64, limit: f64, speed_sq: f64, bias: f64, gravity_sq: f64| {
+            if amount > limit * dt { return (0., Some(limit / amount), 0.); }
+            if speed_sq == 0. || dt <= 0. { return (1., None, 0.); }
+            let spare = limit*limit - gravity_sq;
+            let root = (bias*bias + spare*speed_sq).max(0.).sqrt();
+            let time = if bias < 0. {
+                speed_sq / (root - bias)
+            } else if spare > 0. {
+                (bias + root) / spare
+            } else {
+                dt
+            };
+            let fraction = (time/dt).clamp(0., 1.);
+            (1.-fraction, None, fraction/dt)
+        };
+        let vector = |delta: Vec3, compensation: Vec3, required: Vec3, limit: f64| {
+            // If the drive can sustain the target, compensate gravity for
+            // the entire ramp, not just for the current integration step.
+            if dot_axis(required, required) > (limit * dt).powi(2) {
+                if let Some(time) = ramp_time(delta, compensation, limit).filter(|&t| t > dt) {
+                    return (0., None, 1. / time);
+                }
+            }
+            factors(required[0].hypot(required[1]).hypot(required[2]), limit,
+                dot_axis(delta, delta), dot_axis(delta, compensation), dot_axis(compensation, compensation))
+        };
+        let scalar = |delta: f64, compensation: f64, required: f64, cap: Option<f64>, gain: f64| {
+            // BodyVelocity.P / mass scales the error after external forces.
+            // A zero entry denotes a modern axis with no proportional gain.
+            if gain > 0. && gain * dt < 1. {
+                let rate = cap.map_or(gain, |a| gain.min(a / required.abs()));
+                return (0., Some(rate), 0.);
+            }
+            cap.map_or((1.,None,0.), |limit| factors(required.abs(),limit,
+                delta*delta,delta*compensation,compensation*compensation))
+        };
+        match self {
+            Self::Magnitude(limit) => {
+                let (s, rate, ramp) = vector(dv, da, impulse, limit);
+                for i in 0..3 {
+                    v[i] += dv[i] * s;
+                    acceleration[i] += rate.map_or_else(|| da[i] + dv[i]*ramp, |r| impulse[i]*r);
+                }
+            }
+            Self::PlaneAndLine { normal, plane, line, line_gain } => {
+                let along = dot_axis(impulse, normal);
+                let planar: Vec3 = std::array::from_fn(|i| impulse[i] - normal[i]*along);
+                let dl = dot_axis(dv, normal);
+                let gl = dot_axis(da, normal);
+                let dp = std::array::from_fn(|i| dv[i] - normal[i]*dl);
+                let gp = std::array::from_fn(|i| da[i] - normal[i]*gl);
+                let (p, pr, pt) = vector(dp, gp, planar, plane);
+                let (l, lr, lt) = scalar(dl, gl, along, line, line_gain.unwrap_or_default());
+                let a_line = lr.map_or_else(|| gl + dl*lt, |r| along*r);
+                for i in 0..3 {
+                    v[i] += p*dp[i] + normal[i]*dl*l;
+                    let a_plane = pr.map_or_else(|| gp[i] + dp[i]*pt, |r| planar[i]*r);
+                    acceleration[i] += a_plane + normal[i]*a_line;
+                }
+            }
+            Self::Axes { basis, caps, gains } => {
+                for ((axis, cap), gain) in basis.into_iter().zip(caps).zip(gains.unwrap_or_default()) {
+                    if cap == Some(0.) { continue; }
+                    let amount = dot_axis(impulse, axis);
+                    let delta = dot_axis(dv, axis);
+                    let compensation = dot_axis(da, axis);
+                    let (s, rate, ramp) = scalar(delta, compensation, amount, cap, gain);
+                    let velocity = delta * s;
+                    let gravity = rate.map_or_else(|| compensation + delta*ramp, |r| amount*r);
+                    for i in 0..3 {
+                        v[i] += axis[i] * velocity;
+                        acceleration[i] += axis[i] * gravity;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn ramp_time(delta: Vec3, bias: Vec3, limit: f64) -> Option<f64> {
+    let spare = limit * limit - dot_axis(bias, bias);
+    if spare <= 0. { return None; }
+    let cross = dot_axis(delta, bias);
+    let dist = dot_axis(delta, delta);
+    let root = (cross * cross + spare * dist).sqrt();
+    Some(if cross < 0. { dist / (root - cross) } else { (cross + root) / spare })
+}
+
+fn dot_axis(a: Vec3, b: Vec3) -> f64 {
+    a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
 }
 
 /// What drives one step.
@@ -87,8 +299,10 @@ pub(crate) struct Input {
     /// A state held from outside (ChangeState, received state, Sit,
     /// PlatformStand, Dead ...). The controller keeps it and only moves the body.
     pub forced: Option<u8>,
-    /// A velocity set by a body mover: it replaces walking and gravity.
+    /// A velocity set by a body mover, restricted to its driven axes.
     pub mover_velocity: Option<Vec3>,
+    pub mover_axes: MoverAxes,
+    pub mover_max_accel: Option<MoverLimit>,
     /// Flying: no gravity.
     pub no_gravity: bool,
     /// Physics state / velocity written by a script: keep the velocity this step.
@@ -115,6 +329,14 @@ pub(crate) struct Floor {
 }
 
 impl Floor {
+    pub(crate) fn support_point(self, position: Vec3, root_half: Vec3) -> Vec3 {
+        let (dx, dz) = match self.probe {
+            0 => (0., 0.),
+            i => floor_corners(root_half)[i as usize - 1],
+        };
+        [position[0] + dx, self.height, position[2] + dz]
+    }
+
     fn touchdown_time(self, height: f64, dims: &Dimensions, vy: f64, end_vy: f64, dt: f64) -> f64 {
         // Invert the trapezoidal fall, including the controller's speed cap.
         let y = self.height + dims.leg + dims.root_half[1];
@@ -139,14 +361,10 @@ impl Floor {
             velocity[axis] = velocity[axis].clamp(-AXIS_SPEED_LIMIT, AXIS_SPEED_LIMIT);
         }
         velocity[1] += (end_vy - velocity[1]) * fraction;
-        let (dx, dz) = match self.probe {
-            0 => (0., 0.),
-            i => floor_corners(dims.root_half)[i as usize - 1],
-        };
+        let position = [origin[0] + velocity[0] * elapsed, y, origin[2] + velocity[2] * elapsed];
         BodyContact {
-            point: [origin[0] + velocity[0] * elapsed + dx, self.height, origin[2] + velocity[2] * elapsed + dz],
-            normal: self.normal, velocity, fraction,
-            position: [origin[0] + velocity[0] * elapsed, y, origin[2] + velocity[2] * elapsed],
+            point: self.support_point(position, dims.root_half),
+            normal: self.normal, velocity, fraction, position,
         }
     }
 }
@@ -160,6 +378,8 @@ pub(crate) struct Motion {
     pub(crate) state_enabled: u32,
     pub grounded: bool,
     pub floor: Option<Floor>,
+    // Horizontal approach at contact, independent of avatar turn lag.
+    pub(crate) grip: Option<[f64; 2]>,
     /// Ground contacts (touchdowns and supported steps) in the last call.
     pub contacts: usize,
     transitions: Vec<(u8, f32)>,
@@ -181,6 +401,22 @@ pub(crate) struct BodyContact {
     pub fraction: f64,
 }
 
+impl BodyContact {
+    /// Remove only the inherited speed actually stopped by a wall. Steering
+    /// away can already be cancelling part of the launch contribution.
+    pub(crate) fn clip_launch(&self, drift: &mut [f64; 2]) {
+        let [x, y, z] = self.normal;
+        if y.abs() >= 0.3 || *drift == [0.; 2] { return; }
+        let into = self.velocity[0] * x + self.velocity[2] * z;
+        let inherited = drift[0] * x + drift[1] * z;
+        if into < 0. && inherited < 0. {
+            let removed = into.max(inherited) / (x * x + z * z);
+            drift[0] -= removed * x;
+            drift[1] -= removed * z;
+        }
+    }
+}
+
 impl Motion {
     pub(crate) fn new(position: Vec3, velocity: Vec3, grounded: bool) -> Self {
         Self {
@@ -190,6 +426,7 @@ impl Motion {
             state_enabled: u32::MAX,
             grounded,
             floor: None,
+            grip: None,
             contacts: 0,
             transitions: Vec::new(),
             sliding: false,
@@ -197,8 +434,16 @@ impl Motion {
         }
     }
 
+    // A jump without a floor enters Freefall immediately. Keep the
+    // takeoff immersion threshold while rising through the surface.
+    pub(crate) fn water_state(&self) -> i32 {
+        if self.state == FREEFALL && self.velocity[1] > 0. {
+            JUMPING.into()
+        } else { self.state.into() }
+    }
+
     pub(crate) fn allows_state(&self, state: u8) -> bool {
-        self.state_enabled & (1 << state) != 0
+        state < u32::BITS as u8 && self.state_enabled & (1 << state) != 0
     }
 
     pub(crate) fn set_state(&mut self, state: u8) {
@@ -209,6 +454,7 @@ impl Motion {
             return;
         }
         if self.state != state {
+            if state != CLIMBING { self.grip = None; }
             self.state = state;
             if self.transitions.len() >= MAX_TRANSITIONS {
                 self.transitions.remove(0);
@@ -229,6 +475,11 @@ impl Motion {
         }
     }
 
+    pub(crate) fn drain_transitions(&mut self) -> std::vec::Drain<'_, (u8, f32)> {
+        self.transitions.drain(..)
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_transitions(&mut self) -> Vec<u8> {
         self.transitions.drain(..).map(|(state, _)| state).collect()
     }
@@ -259,6 +510,7 @@ impl Motion {
     }
 
     pub(crate) fn jump_from_support(&mut self, support: Option<Floor>, speed: f64) -> bool {
+        if !self.allows_state(JUMPING) { return false; }
         let can = match self.state {
             CLIMBING | SEATED | SWIMMING => true,
             RUNNING | LANDED | FREEFALL => {
@@ -286,6 +538,7 @@ impl Motion {
 
     /// Take off at `speed` now (the caller decided the Humanoid may jump).
     pub(crate) fn jump(&mut self, speed: f64) {
+        if !self.allows_state(JUMPING) { return; }
         self.settling = false;
         self.velocity[1] = speed;
         self.grounded = false;
@@ -294,6 +547,7 @@ impl Motion {
     }
 
     pub(crate) fn clear_floor_after_pivot(&mut self) {
+        self.grip = None;
         self.settling = false;
         self.floor = None;
         self.grounded = false;
@@ -314,28 +568,48 @@ impl Motion {
         input: &Input, dt: f64, scratch: &mut Vec<u32>, can_climb: bool, report_landing: bool,
         mut support_velocity: impl FnMut(Option<Floor>) -> (Vec3, f64, [f64; 2]), mut touch: impl FnMut(u32, Option<BodyContact>),
     ) -> Option<BodyContact> {
-        if let Some(state) = input.forced {
+        // A rejected state must not suppress normal movement transitions.
+        let requested = input.forced.filter(|&state| self.allows_state(state));
+        if let Some(state) = requested {
             self.set_state(state);
         }
         self.settling = false;
-        let forced = input.forced.is_some();
-        let gravity = if input.no_gravity || input.mover_velocity.is_some() { 0.0 } else { params.gravity };
-        let was_grounded = self.grounded && !input.mover_velocity.is_some_and(|mv| mv[1] > 1e-6);
-        let mut v = input.mover_velocity.unwrap_or(self.velocity);
+        let forced = requested.is_some();
+        let mut acceleration = [0., if input.no_gravity { 0. } else { -params.gravity }, 0.];
+        let mut v = self.velocity;
+        if let Some(target) = input.mover_velocity {
+            let driven = input.mover_axes.apply(v, target);
+            let free = input.mover_axes.apply(acceleration, [0.; 3]);
+            if let Some(limit) = input.mover_max_accel {
+                limit.drive(&mut v, &mut acceleration, driven, free, dt);
+            } else {
+                v = driven;
+                acceleration = free;
+            }
+        }
+        let gravity = -acceleration[1];
+        let lifting = (input.mover_velocity.is_some() || gravity < 0.)
+            && (v[1] > 1e-6 || v[1] - gravity*dt > 1e-6);
+        let was_grounded = self.grounded && !lifting;
         let speed_limit = AXIS_SPEED_LIMIT;
         v[1] = v[1].clamp(-speed_limit, speed_limit);
 
         // Probe exactly as far as the airborne integrator will move, including
         // this frame's mover command, acceleration and terminal speed.
-        let end_vy = if !input.keep_velocity || gravity > 0.0 {
+        let end_vy = if !input.keep_velocity || gravity != 0.0 {
             (v[1] - gravity * dt).max(-TERMINAL_SPEED)
         } else {
             v[1]
         };
-        let fall = (-(v[1] + end_vy) * 0.5 * dt).max(0.0);
+        // A lift may arrest a fall and rise again in one step. Cast feet
+        // only to the minimum height, where the downward path ends.
+        let reversing = lifting && v[1] < 0. && end_vy > 0.;
+        let fall_dt = if reversing { dt * (-v[1] / (end_vy - v[1])) } else { dt };
+        let fall_end = if reversing { 0. } else { end_vy };
+        let fall = (-(v[1] + fall_end) * 0.5 * fall_dt).max(0.0);
 
         // Floor under the root.
-        let rising = v[1] > 1e-6 && !was_grounded;
+        let rising = (v[1] > 1e-6 || (lifting && v[1] >= 0.)) && !was_grounded;
         let reach = dims.leg + if was_grounded { GROUND_SNAP } else { LAND_TOLERANCE + fall };
         let support_at = |pos: Vec3, reach: f64, scratch: &mut Vec<u32>| {
             let floor = probe_floor(world, pos, dims, params, reach, scratch);
@@ -357,21 +631,64 @@ impl Motion {
         // An upward jump should clear the ladder even if the player is
         // still holding forward. Climbing itself has positive Y velocity.
         let jumping_away = rising && matches!(self.state, JUMPING | FREEFALL);
-        let climb = (can_climb && !forced && !jumping_away && input.mover_velocity.is_none())
+        let climb = (can_climb && self.allows_state(CLIMBING) && !forced && !jumping_away && input.mover_velocity.is_none())
             .then(|| truss_ahead(world, self.position, dims, input, self.state == CLIMBING, scratch))
             .flatten();
 
         // Horizontal control.
-        if input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding {
+        let vertical_line = input.mover_velocity.is_some()
+            && matches!(input.mover_axes, MoverAxes::Line([x, _, z]) if x == 0. && z == 0.);
+        let mut steering = None;
+        if !input.keep_velocity && !self.sliding {
             let speed = if input.may_walk { params.walk_speed } else { 0.0 };
             let walk = matches!(self.state, RUNNING | LANDED | JUMPING | FREEFALL | CLIMBING | SWIMMING | SEATED | PLATFORM_STANDING)
                 || !forced;
-            if walk {
+            if walk && input.mover_velocity.is_none() {
                 v[0] = input.move_dir[0] * speed;
                 v[2] = input.move_dir[2] * speed;
+            } else if walk && input.may_walk
+                && (was_grounded || input.move_dir[0] != 0. || input.move_dir[2] != 0.)
+            {
+                input.mover_axes.steer(&mut v, input.move_dir[0] * speed, input.move_dir[2] * speed);
+                steering = Some([input.move_dir[0] * speed, input.move_dir[2] * speed]);
             }
         }
 
+        // Include inherited velocity in the falling foot cast and side sweep,
+        // not just the endpoint. A landing replaces it partway through dt.
+        let partial_ride = input.mover_velocity.is_some()
+            && matches!(input.mover_axes, MoverAxes::Line(_))
+            && input.mover_axes.vertical_free();
+        let mut launch = [0.; 2];
+        if !was_grounded && climb.is_none() && !input.keep_velocity && !self.sliding {
+            if input.mover_velocity.is_none() {
+                launch = params.launch_drift;
+            } else if partial_ride && (steering.is_some() || self.state == JUMPING) {
+                // Set the free component absolutely: on takeoff the old
+                // platform speed may already be present in the body.
+                let [x, z] = params.launch_drift;
+                let [sx, sz] = steering.unwrap_or_default();
+                input.mover_axes.steer(&mut v, sx + x, sz + z);
+            }
+        }
+        v[0] += launch[0];
+        v[2] += launch[1];
+
+        // Tilted constraints project some gravity horizontally. Use the same
+        // mean velocity for the foot cast, wall probe and integrated endpoint.
+        // Keep the other half of the velocity change for the final tangent.
+        let mut lateral_half = [0.; 2];
+        if acceleration[0] != 0. || acceleration[2] != 0. {
+            let elapsed = if input.mover_max_accel.is_none() && gravity > 0. {
+                ((v[1] - end_vy) / gravity).clamp(0., dt)
+            } else { dt };
+            for (i, axis) in [0, 2].into_iter().enumerate() {
+                let initial = v[axis].clamp(-speed_limit, speed_limit);
+                let end = (initial + acceleration[axis] * elapsed).clamp(-speed_limit, speed_limit);
+                lateral_half[i] = (end - initial) * 0.5;
+                v[axis] = initial + lateral_half[i];
+            }
+        }
         let floor_along = |origin: Vec3, v: Vec3, end_vy: f64, dt: f64, fall: f64, reach: f64,
                            falling: bool, scratch: &mut Vec<u32>| {
             let feet = origin[1] - dims.root_half[1] - dims.leg;
@@ -445,7 +762,7 @@ impl Motion {
             floor
         };
         let mut floor = if rising { None } else {
-            floor_along(self.position, v, end_vy, dt, fall, reach, !was_grounded && fall > 0., scratch)
+            floor_along(self.position, v, fall_end, fall_dt, fall, reach, !was_grounded && fall > 0., scratch)
         };
         // The foot cast assumes uninterrupted horizontal travel. Before
         // committing to a fast landing, check for walls that divert it.
@@ -454,14 +771,16 @@ impl Motion {
         if !was_grounded && fall > 0. && dt > 0. && (world.len() > 1 || input.floor_hint.is_some()) {
             let mut path = v.map(|s| s.clamp(-speed_limit, speed_limit));
             let mut origin = self.position;
-            let mut remaining = dt;
+            let mut remaining = fall_dt;
+            let end_vy = fall_end;
             for _ in 0..MAX_SIDE_HITS {
                 let (until, height) = match floor {
                     Some(f) => (f.touchdown_time(origin[1], dims, path[1], end_vy, remaining),
                         f.height + dims.leg + dims.root_half[1]),
                     None => (remaining, origin[1] + (path[1] + end_vy) * 0.5 * remaining),
                 };
-                if (path[0] * path[0] + path[2] * path[2]) * until * until < body_radius(dims).powi(2) {
+                let lateral_sq = (path[0] * path[0] + path[2] * path[2]) * until * until;
+                if !needs_side_sweep(lateral_sq, height - origin[1], body_radius(dims)) {
                     break;
                 }
                 let target = [origin[0] + path[0] * until, height, origin[2] + path[2] * until];
@@ -489,6 +808,30 @@ impl Motion {
                     dims.leg + LAND_TOLERANCE + drop, true, scratch);
             }
         }
+        // If the floor interrupts braking, the downward speed is lost
+        // immediately. The drive still lifts for the rest of the frame.
+        let mut lift_start = None;
+        let mut end_vy = end_vy;
+        if reversing && dt > 0. {
+            let (fraction, position, impact_speed) = if let Some(surface) = floor.take() {
+                let contact = surface.touchdown(self.position, dims, v, end_vy, dt);
+                let result = (contact.fraction, contact.position, contact.velocity[1]);
+                if surface.collider != u32::MAX {
+                    touch(surface.collider, Some(contact));
+                }
+                self.contacts += 1;
+                result
+            } else {
+                let mut low = self.position;
+                low[1] -= fall;
+                for axis in [0, 2] {
+                    low[axis] += v[axis].clamp(-speed_limit, speed_limit) * fall_dt;
+                }
+                (fall_dt / dt, low, 0.)
+            };
+            end_vy = (-gravity * dt * (1. - fraction)).min(speed_limit);
+            lift_start = Some((fraction, position, impact_speed, end_vy));
+        }
         let mut grounded = false;
         let mut target_y = None;
         // Vertical speed at the start of an airborne step (exact ballistic move).
@@ -510,6 +853,11 @@ impl Motion {
         let incoming_y = v[1];
         let climb = climb.filter(|n| !(grounded && -(input.move_dir[0] * n[0] + input.move_dir[2] * n[2]) <= 0.0));
         if let Some(climb_normal) = climb {
+            if self.state != CLIMBING {
+                let [x, _, z] = input.move_dir;
+                let len = x.hypot(z);
+                self.grip = Some(if len > 1e-3 { [x/len, z/len] } else { input.facing });
+            }
             // Up the truss at 0.7 WalkSpeed while pushing toward it, down while
             // pulling away; it hangs on without input.
             let toward = -(input.move_dir[0] * climb_normal[0] + input.move_dir[2] * climb_normal[2]);
@@ -527,7 +875,7 @@ impl Motion {
             if report_landing && !was_grounded && dt > 0. {
                 landing = floor.map(|f| f.touchdown(self.position, dims, v, end_vy, dt));
             }
-            if input.mover_velocity.is_none() {
+            if input.mover_velocity.is_none() || input.mover_axes.vertical_free() || vertical_line {
                 v[1] = 0.0;
                 if !forced {
                     if self.state == FREEFALL || self.state == JUMPING {
@@ -558,37 +906,14 @@ impl Motion {
         // before resolving walls, so a belt cannot carry a body through
         // one. Height still follows the supporting surface, not the
         // vertical velocity of the belt.
-        let can_ride = climb.is_none() && input.mover_velocity.is_none() && !input.keep_velocity && !self.sliding;
+        // A vertical drive leaves both horizontal directions free. Only
+        // inherit transport on contact, not while hovering above a belt.
+        let can_ride = climb.is_none() && (input.mover_velocity.is_none() || partial_ride || (vertical_line && grounded))
+            && !input.keep_velocity && !self.sliding;
         let mut carry_start = None;
-        let mut horizontal = |mut v: Vec3, surface: Option<Floor>, impact: Option<&BodyContact>| {
-            let mut yaw = 0.;
-            let mut drift = [0.; 2];
-            let mut start = self.position;
-            let mut carry_dt = dt;
-            if can_ride {
-                let (mut base, spin, translation) = support_velocity(surface);
-                if let Some(f) = surface.filter(|_| !was_grounded && dt > 0. && (spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some())) {
-                    let (elapsed, dx, dz) = if let Some(hit) = impact {
-                        (hit.fraction * dt, hit.position[0] - start[0], hit.position[2] - start[2])
-                    } else {
-                        let t = f.touchdown_time(start[1], dims, incoming_y, end_vy, dt);
-                        (t, v[0].clamp(-speed_limit, speed_limit) * t, v[2].clamp(-speed_limit, speed_limit) * t)
-                    };
-                    start[0] += dx;
-                    start[2] += dz;
-                    if elapsed > 0. {
-                        let y = f.height + dims.root_half[1] + dims.leg;
-                        carry_start = Some(([start[0], y, start[2]], elapsed / dt));
-                    }
-                    base[0] += spin * dz;
-                    base[2] -= spin * dx;
-                    carry_dt -= elapsed;
-                }
-                drift = translation;
-                yaw = spin * carry_dt;
-                v[0] += base[0];
-                v[2] += base[2];
-            }
+        let mut rotating_landing = None;
+        let frame_origin = self.position;
+        let integrate = |start: Vec3, mut v: Vec3, carry_dt: f64, yaw: f64, drift: [f64; 2]| {
             for c in &mut v {
                 *c = c.clamp(-speed_limit, speed_limit);
             }
@@ -614,15 +939,72 @@ impl Motion {
                 // axis. Keep both the arc endpoint and tangent in budget.
                 let limit = speed_limit * dt;
                 for axis in [0, 2] {
-                    p[axis] = p[axis].clamp(self.position[axis] - limit, self.position[axis] + limit);
+                    p[axis] = p[axis].clamp(frame_origin[axis] - limit, frame_origin[axis] + limit);
                     v[axis] = v[axis].clamp(-speed_limit, speed_limit);
                 }
             }
             (p,v)
         };
+        let mut horizontal = |mut v: Vec3, surface: Option<Floor>, impact: Option<&BodyContact>| {
+            let mut yaw = 0.;
+            let mut drift = [0.; 2];
+            let mut start = self.position;
+            let mut carry_dt = dt;
+            if can_ride {
+                let (mut base, spin, translation) = support_velocity(surface);
+                rotating_landing = None;
+                if let Some(f) = surface.filter(|_| !was_grounded && dt > 0.
+                    && (partial_ride || launch != [0.; 2] || spin != 0. || base[0] != 0. || base[2] != 0. || impact.is_some()))
+                {
+                    let (elapsed, dx, dz) = if let Some(hit) = impact {
+                        (hit.fraction * dt, hit.position[0] - start[0], hit.position[2] - start[2])
+                    } else {
+                        let t = f.touchdown_time(start[1], dims, incoming_y, end_vy, dt);
+                        (t, v[0].clamp(-speed_limit, speed_limit) * t, v[2].clamp(-speed_limit, speed_limit) * t)
+                    };
+                    start[0] += dx;
+                    start[2] += dz;
+                    v[0] -= launch[0];
+                    v[2] -= launch[1];
+                    if elapsed > 0. {
+                        let y = f.height + dims.root_half[1] + dims.leg;
+                        carry_start = Some(([start[0], y, start[2]], elapsed / dt));
+                        if spin != 0. && !partial_ride {
+                            rotating_landing = Some((start, [v[0] + base[0], v[2] + base[2]], spin, translation));
+                        }
+                    }
+                    base[0] += spin * dz;
+                    base[2] -= spin * dx;
+                    carry_dt -= elapsed;
+                }
+                if partial_ride {
+                    // A fixed world line cannot turn with the platform. Sample
+                    // its tangent at contact and take only the free component.
+                    // In flight the callback provides the absolute base,
+                    // not a second impulse on top of the probe velocity.
+                    if surface.is_some() || steering.is_some() || self.state == JUMPING {
+                        let [x, z] = steering.unwrap_or_default();
+                        input.mover_axes.steer(&mut v, x + base[0], z + base[2]);
+                    }
+                } else {
+                    drift = translation;
+                    yaw = spin * carry_dt;
+                    v[0] += base[0];
+                    v[2] += base[2];
+                }
+            }
+            let arc = (surface.is_some() && yaw.is_finite() && yaw.abs() > 1e-8)
+                .then_some((v, carry_dt, yaw, drift));
+            let (p, v) = integrate(start, v, carry_dt, yaw, drift);
+            (p, v, arc)
+        };
         let surface = if grounded { floor } else { None };
         let incoming = v;
-        let (mut p, mut v) = horizontal(v, surface, None);
+        let (mut p, mut v, mut ride_arc) = horizontal(v, surface, None);
+        if airborne_vy.is_some() || input.mover_max_accel.is_some() {
+            v[0] += lateral_half[0];
+            v[2] += lateral_half[1];
+        }
         let vy_move = airborne_vy.map_or(v[1], |vy0| (vy0 + v[1]) * 0.5);
         p[1] += vy_move * dt;
         if let Some(y) = target_y {
@@ -663,6 +1045,7 @@ impl Motion {
                         p[2] = self.position[2];
                         v[0] = 0.;
                         v[2] = 0.;
+                        ride_arc = None;
                     }
                 }
             }
@@ -670,10 +1053,16 @@ impl Motion {
         // Sweep even a short rise: penetration at the final pose cannot
         // recover the time of impact or a roof grazed at the jump apex.
         let rise = p[1] - self.position[1];
-        let mut turnaround = None;
-        if !grounded && (rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
+        let mut turnaround = lift_start;
+        if !grounded && (lift_start.is_some() || rise > 0. || airborne_vy.is_some_and(|vy| vy > 0.)) {
             let start = center(self.position);
-            let impact = if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && vy != v[1]) {
+            let impact = if let Some((at, low, _, speed)) = lift_start {
+                let bend = 0.5 * speed * dt * (1. - at);
+                p[1] = low[1] + bend;
+                let linear = [p[0] - low[0], 0., p[2] - low[2]];
+                world.jump_head(center(low), linear, bend, radius, scratch)
+                    .map(|(t, hit)| (at + (1. - at) * t, hit))
+            } else if let Some(initial) = airborne_vy.filter(|&vy| vy >= 0. && vy != v[1]) {
                 let linear = [p[0] - start[0], initial * dt, p[2] - start[2]];
                 world.jump_head(start, linear, (v[1] - initial) * dt * 0.5, radius, scratch)
             } else {
@@ -683,7 +1072,9 @@ impl Motion {
             };
             let descent = if let Some((fraction, hit)) = impact {
                 let mut velocity = v;
-                if let Some(initial) = airborne_vy {
+                if let Some((at, _, _, speed)) = lift_start {
+                    velocity[1] = if at < 1. { speed * (fraction - at) / (1. - at) } else { 0. };
+                } else if let Some(initial) = airborne_vy {
                     velocity[1] = initial + (v[1] - initial) * fraction;
                 }
                 let position = [hit.position[0], hit.position[1] - offset, hit.position[2]];
@@ -692,9 +1083,9 @@ impl Motion {
                     normal: hit.normal, fraction, velocity,
                     position,
                 }));
-                p[1] = position[1].max(self.position[1]);
+                p[1] = position[1].max(lift_start.map_or(self.position[1], |(_, low, _, _)| low[1]));
                 v[1] = 0.;
-                Some((fraction, position, (-gravity * dt * (1. - fraction)).max(-TERMINAL_SPEED)))
+                Some((fraction, position, (-gravity * dt * (1. - fraction)).clamp(-TERMINAL_SPEED, 0.)))
             } else if let Some(initial) = airborne_vy.filter(|&vy| vy > 0. && v[1] < 0.) {
                 // A short jump can cross its own takeoff height again in
                 // this step. Split the speed-limited arc at zero velocity
@@ -731,7 +1122,7 @@ impl Motion {
                             // support callback samples at the original root pose.
                             let mut relative = incoming;
                             relative[1] = 0.;
-                            (p, v) = horizontal(relative, Some(surface), Some(&contact));
+                            (p, v, ride_arc) = horizontal(relative, Some(surface), Some(&contact));
                         }
                         if report_landing {
                             landing = Some(contact);
@@ -755,10 +1146,12 @@ impl Motion {
         // A fast body can cross the center of a thin wall in one step.
         // Ordinary strides stay on the inexpensive penetration path.
         let stride_sq = (p[0] - self.position[0]).powi(2) + (p[2] - self.position[2]).powi(2);
+        let rise = if was_grounded { 0. } else { p[1] - self.position[1] };
+        let sweep_stride = needs_side_sweep(stride_sq, rise, radius);
         // Even without belt transport the path bends at touchdown.
         // Use the clamped displacement so retained velocity and mover
         // commands follow the same sweep as ordinary walking.
-        if carry_start.is_none() && stride_sq >= radius * radius && grounded && !was_grounded && dt > 0. {
+        if carry_start.is_none() && sweep_stride && grounded && !was_grounded && dt > 0. {
             if let Some(surface) = floor {
                 let fraction = return_fraction.unwrap_or_else(|| {
                     surface.touchdown_time(self.position[1], dims, incoming_y, end_vy, dt) / dt
@@ -788,9 +1181,21 @@ impl Motion {
             }
             hit
         };
-        let fast = stride_sq >= radius * radius || carry_start.is_some_and(|(at, _)| {
+        // The chord of a turn can cross a central obstacle or miss an
+        // outside rail. Bound the chord error by acceleration * dt² / 8.
+        let arc_plan = |(velocity, seconds, yaw, drift): (Vec3, f64, f64, [f64; 2])| {
+            let relative = (velocity[0].clamp(-speed_limit, speed_limit) - drift[0])
+                .hypot(velocity[2].clamp(-speed_limit, speed_limit) - drift[1]);
+            let error = relative * seconds * yaw.abs() / 8.;
+            let steps = ((error / (radius * 0.01)).sqrt().ceil() as usize).clamp(1, 32);
+            (steps > 1).then_some((velocity, seconds, yaw, drift, steps, relative))
+        };
+        let mut ride_plan = ride_arc.and_then(arc_plan);
+        let fast = sweep_stride || ride_plan.is_some()
+            || carry_start.is_some_and(|(at, _)| {
             [self.position, p].iter().any(|q| {
-                (q[0] - at[0]).powi(2) + (q[2] - at[2]).powi(2) >= radius * radius
+                let lateral_sq = (q[0] - at[0]).powi(2) + (q[2] - at[2]).powi(2);
+                needs_side_sweep(lateral_sq, q[1] - at[1], radius)
             })
         });
         if fast {
@@ -842,8 +1247,33 @@ impl Motion {
                     if let Some(c) = &mut hit { c.fraction = offset + duration * c.fraction; }
                     touch(id, hit);
                 });
-                for axis in [0, 2] {
-                    p[axis] += clipped[axis] - at[axis];
+                // A passive body carries the clipped airborne velocity
+                // through the rest of this frame. Walking and commanded
+                // movers can drive into the wall again after touchdown.
+                let passive = input.mover_velocity.is_none() && (input.keep_velocity || self.sliding);
+                if let Some((_, base, spin, drift)) = rotating_landing
+                    .filter(|(q, ..)| q[0] != clipped[0] || q[2] != clipped[2])
+                {
+                    // A wall changed the landing radius. Sample the same
+                    // velocity field at the actual impact, then re-integrate
+                    // the remaining rotation without querying the host again.
+                    let remaining = dt * (1. - fraction);
+                    let velocity = [
+                        base[0] + spin * (clipped[2] - self.position[2]),
+                        v[1],
+                        base[1] - spin * (clipped[0] - self.position[0]),
+                    ];
+                    (p, v) = integrate(clipped, velocity, remaining, spin * remaining, drift);
+                    ride_plan = arc_plan((velocity, remaining, spin * remaining, drift));
+                } else {
+                    for axis in [0, 2] {
+                        if passive {
+                            v[axis] = flight[axis];
+                            p[axis] = clipped[axis] + flight[axis] * dt * (1. - fraction);
+                        } else {
+                            p[axis] += clipped[axis] - at[axis];
+                        }
+                    }
                 }
                 if let Some(c) = &mut landing {
                     for axis in [0, 2] {
@@ -856,12 +1286,67 @@ impl Motion {
                 offset = fraction;
                 remaining_arc = None;
             }
-            let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
-            sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, &mut |id, hit| {
-                let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
-                if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
-                touch(id, hit);
-            });
+            if let Some((velocity, seconds, yaw, drift, steps, relative)) = ride_plan {
+                let origin = start;
+                let mut previous = origin;
+                let mut last_wall = None;
+                // Bound the whole ride by its maximum travel. A clear
+                // box leaves the already integrated endpoint untouched.
+                // If blocked, query each segment normally: a slide may
+                // carry the body outside the original arc.
+                let mut lo = origin;
+                let mut hi = origin;
+                for axis in [0, 2] {
+                    let reach = seconds * (relative + drift[axis / 2].abs());
+                    let cap = speed_limit * dt;
+                    lo[axis] = (origin[axis] - reach).clamp(frame_origin[axis] - cap, frame_origin[axis] + cap)
+                        .min(origin[axis]) - radius;
+                    hi[axis] = (origin[axis] + reach).clamp(frame_origin[axis] - cap, frame_origin[axis] + cap)
+                        .max(origin[axis]) + radius;
+                }
+                let (bottom, top, _) = body_capsule(origin, dims);
+                lo[1] = bottom - radius + (p[1] - origin[1]).min(0.);
+                hi[1] = top + radius + (p[1] - origin[1]).max(0.);
+                #[cfg(test)]
+                SIDE_QUERIES.with(|n| n.set(n.get() + 1));
+                world.query(lo, hi, scratch);
+                let segments = if scratch.is_empty() { 0 } else { steps };
+                for i in 1..=segments {
+                    let u = i as f64 / steps as f64;
+                    let (mut target, mut tangent) = integrate(origin, velocity, seconds*u, yaw*u, drift);
+                    target[1] = origin[1] + (p[1] - origin[1]) * u;
+                    tangent[1] = v[1];
+                    // Carry the correction from earlier rail contacts into
+                    // the next segment rather than snapping back onto the arc.
+                    let mut end = std::array::from_fn(|k| start[k] + (target[k] - previous[k]));
+                    let mut wall = None;
+                    sweep_body_sides(world, start, &mut end, &mut tangent, dims, scratch, None, &mut |id, hit| {
+                        wall = Some(id);
+                        if last_wall == Some(id) { return; }
+                        let hit = hit.map(|mut c| {
+                            let f = (i as f64 - 1. + c.fraction) / steps as f64;
+                            c.fraction = offset + (1. - offset) * f;
+                            let (_, at_hit) = integrate(origin, velocity, seconds*f, yaw*f, drift);
+                            c.velocity[0] = at_hit[0];
+                            c.velocity[2] = at_hit[2];
+                            c
+                        });
+                        touch(id, hit);
+                    });
+                    last_wall = wall;
+                    start = end;
+                    previous = target;
+                    v = tangent;
+                }
+                if segments != 0 { p = start; }
+            } else {
+                let probe = flight_probe.as_mut().filter(|q| carry_start.is_none() && start == self.position && q.end == p);
+                sweep_body_sides(world, start, &mut p, &mut v, dims, scratch, probe, &mut |id, hit| {
+                    let mut hit = correct_side(id, hit, remaining_arc, 1. - offset);
+                    if let Some(c) = &mut hit { c.fraction = offset + (1. - offset) * c.fraction; }
+                    touch(id, hit);
+                });
+            }
         }
         // Resolution visits the deepest overlap first, not necessarily
         // the first impact. Replay once, matching each wall by collider.
@@ -1052,6 +1537,12 @@ thread_local! {
     static SIDE_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// An airborne body can clear a rail vertically even when the lateral
+// stride is short. Pure vertical travel has no side velocity to clip.
+fn needs_side_sweep(lateral_sq: f64, rise: f64, radius: f64) -> bool {
+    lateral_sq >= 1e-16 && lateral_sq + rise * rise >= radius * radius
+}
+
 fn first_side_hit(
     world: &CollisionWorld, start: Vec3, end: Vec3, velocity: Vec3,
     dims: &Dimensions, scratch: &mut Vec<u32>,
@@ -1202,55 +1693,132 @@ const LADDER_RAY_SPACING: f64 = 0.25;
 /// Disaster Survival (2 Dec 2026) climbed ladders of 1x1 rungs with 1-stud gaps
 /// (and some 2-stud gaps); a single missed ray (0.25) is a seam, not a gap.
 pub(crate) const LADDER_MAX_GAP: f64 = 2.0;
-const LADDER_MIN_GAP: f64 = 0.3;
+pub(crate) const LADDER_MIN_GAP: f64 = 0.3;
 
-/// What is in front of the body, from forward rays from the feet to the head:
-/// a TrussPart's normal, the first surface's normal, and the smallest gap
-/// (studs) between two hits.
-pub(crate) fn ladder_profile(world: &CollisionWorld, p: Vec3, dims: &Dimensions, dir: Vec3, scratch: &mut Vec<u32>) -> (Option<Vec3>, Option<Vec3>, Option<f64>) {
+/// Launch heights that enter a near-vertical box face. In part space the
+/// distance to each face is affine in launch height. Clip it to the ray
+/// length and the other two slabs, without allocating a polygon.
+pub(crate) fn rung_faces(
+    origin: Vec3, dir: Vec3, reach: f64, center: Vec3, rot: [f64;9], half: Vec3,
+) -> impl Iterator<Item = [f64;2]> {
+    let local = |v: Vec3| -> Vec3 {
+        std::array::from_fn(|i| rot[i]*v[0] + rot[i+3]*v[1] + rot[i+6]*v[2])
+    };
+    let start = local([origin[0]-center[0], 0., origin[2]-center[2]]);
+    let ray = local(dir);
+    (0..3).filter_map(move |i| {
+        if rot[i+3].abs() >= 0.5 || ray[i].abs() < 1e-10 { return None; }
+        let t = (-half[i]*ray[i].signum() - start[i]) / ray[i];
+        let slope = -rot[i+3] / ray[i];
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        for j in 0..3 {
+            let (v, k, extent) = if i == j {
+                (t - reach*0.5, slope, reach*0.5)
+            } else {
+                (start[j] + ray[j]*t, rot[j+3] + ray[j]*slope, half[j])
+            };
+            if k.abs() < 1e-12 {
+                if v.abs() > extent { return None; }
+            } else {
+                let a = (-extent-v)/k;
+                let b = (extent-v)/k;
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+                if lo >= hi { return None; }
+            }
+        }
+        Some([center[1]+lo, center[1]+hi])
+    })
+}
+
+/// Shared bottom-up scan for humanoid normals and controller hit records.
+/// Keep the first valid rung pair while checking for a visible truss.
+pub(crate) struct LadderScan<T> {
+    lower: Option<T>,
+    selected: Option<T>,
+    gap: f64,
+    has_truss: bool,
+}
+
+impl<T> LadderScan<T> {
+    pub(crate) fn new(has_truss: bool) -> Self {
+        Self { lower: None, selected: None, gap: 0., has_truss }
+    }
+
+    pub(crate) fn sample(&mut self, spacing: f64, hit: Option<(T, bool)>) -> Option<T> {
+        let Some((surface, truss)) = hit else {
+            self.gap += spacing;
+            return None;
+        };
+        if truss { return Some(surface); }
+        if self.selected.is_some() { return None; }
+        if self.lower.is_none() || self.gap > LADDER_MIN_GAP {
+            if self.gap <= LADDER_MAX_GAP + 1e-9 {
+                self.selected = self.lower.take();
+            }
+            self.lower = Some(surface);
+        }
+        self.gap = 0.;
+        if self.has_truss { None } else { self.selected.take() }
+    }
+
+    pub(crate) fn finish(self) -> Option<T> { self.selected }
+}
+
+/// Prefer a visible truss, otherwise use the lower surface of the first
+/// climbable gap, matching the controller's bottom-up rung scan.
+pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, dir: Vec3, scratch: &mut Vec<u32>) -> Option<Vec3> {
     let reach = body_radius(dims) + 0.75;
     let foot = p[1] - dims.root_half[1] - dims.leg;
     let top = p[1] + dims.root_half[1] + HEAD_ABOVE_ROOT;
-    let count = (((top - foot) / LADDER_RAY_SPACING).floor() as usize).clamp(2, 64);
-    let mut truss = None;
-    let mut surface = None;
-    let mut seen_hit = false;
-    let mut gap_start: Option<f64> = None;
-    let mut min_gap: Option<f64> = None;
-    for i in 0..count {
-        let y = foot + LADDER_RAY_SPACING * (i as f64 + 0.5);
+    // All rays share the same horizontal extent. Query the grid once,
+    // including the whole body even for tall avatars.
+    let x = p[0] + dir[0] * reach;
+    let z = p[2] + dir[2] * reach;
+    world.query([p[0].min(x), foot, p[2].min(z)], [p[0].max(x), top, p[2].max(z)], scratch);
+    if scratch.is_empty() { return None; }
+    let count = (((top - foot) / LADDER_RAY_SPACING).ceil() as usize).clamp(2, 64);
+    let mut cuts = [0.; 129];
+    for (i, y) in cuts[..=count].iter_mut().enumerate() {
+        *y = foot + (top - foot) * i as f64 / count as f64;
+    }
+    // Preserve regular samples for curved faces, but split intervals at
+    // collider edges so thin rungs cannot disappear between samples.
+    let mut n = count + 1;
+    for &id in scratch.iter() {
+        let c = world.collider(id);
+        let tilted = c.rotation[3].abs().max(c.rotation[5].abs()) > 1e-7;
+        let mut add = |y| {
+            if y > foot && y < top && n < cuts.len() {
+                cuts[n] = y;
+                n += 1;
+            }
+        };
+        if tilted && c.kind == crate::collision_world::ShapeKind::Block {
+            for y in rung_faces(p, dir, reach, c.center, c.rotation, c.half).flatten() {
+                add(y);
+            }
+        } else {
+            add(c.minimum[1]);
+            add(c.maximum[1]);
+        }
+        if n == cuts.len() { break; }
+    }
+    let cuts = &mut cuts[..n];
+    if n > count + 1 { cuts.sort_unstable_by(f64::total_cmp); }
+    let mut scan = LadderScan::new(scratch.iter().any(|&id| world.collider(id).climbable));
+    for pair in cuts.windows(2) {
+        if pair[1] - pair[0] <= 1e-9 { continue; }
+        let y = (pair[0] + pair[1]) * 0.5;
         let hit = world
-            .raycast([p[0], y, p[2]], dir, reach, scratch)
+            .strip_ray([p[0], y, p[2]], dir, reach, scratch)
             .filter(|hit| hit.normal[1].abs() < 0.5);
-        match hit {
-            Some(hit) => {
-                if world.collider(hit.collider).climbable {
-                    truss.get_or_insert(hit.normal);
-                }
-                if let Some(start) = gap_start.take() {
-                    let gap = y - start;
-                    if gap > LADDER_MIN_GAP {
-                        min_gap = Some(min_gap.map_or(gap, |g: f64| g.min(gap)));
-                    }
-                }
-                seen_hit = true;
-                surface.get_or_insert(hit.normal);
-            }
-            None => {
-                if seen_hit && gap_start.is_none() {
-                    gap_start = Some(y);
-                }
-            }
+        let sample = hit.map(|h| (h.normal, world.collider(h.collider).climbable));
+        if let Some(normal) = scan.sample(pair[1] - pair[0], sample) {
+            return Some(normal);
         }
     }
-    (truss, surface, min_gap)
-}
-
-/// A climbable surface's normal in front of the body: a TrussPart, or hits
-/// separated by short gaps (ladder rungs).
-pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, dir: Vec3, scratch: &mut Vec<u32>) -> Option<Vec3> {
-    let (truss, surface, gap) = ladder_profile(world, p, dims, dir, scratch);
-    truss.or(surface.filter(|_| gap.is_some_and(|g| g <= LADDER_MAX_GAP + 1e-9)))
+    scan.finish()
 }
 
 /// The outward normal of a climbable surface (a TrussPart, or rungs like a
@@ -1286,7 +1854,7 @@ mod tests {
         Params::new(16.0, 196.2, DEFAULT_MAX_SLOPE_ANGLE)
     }
     fn input(dir: Vec3) -> Input {
-        Input { move_dir: dir, may_walk: true, forced: None, mover_velocity: None, no_gravity: false, keep_velocity: false, facing: [0.0, -1.0], floor_hint: None }
+        Input { move_dir: dir, may_walk: true, forced: None, mover_velocity: None, mover_axes: MoverAxes::Full, mover_max_accel: None, no_gravity: false, keep_velocity: false, facing: [0.0, -1.0], floor_hint: None }
     }
     fn block(center: Vec3, size: Vec3) -> Collider {
         Collider::new(ShapeKind::Block, center, I, size, false).unwrap()
@@ -1304,6 +1872,249 @@ mod tests {
             states.extend(m.take_transitions());
         }
         states
+    }
+
+    #[test]
+    fn partial_movers_leave_free_axes_and_gravity_intact() {
+        let world = CollisionWorld::new(Vec::new());
+        let fall = params().gravity * DT;
+        for (axes, expected) in [
+            (MoverAxes::Line([1.,0.,0.]), [8.,2.-fall,3.]),
+            (MoverAxes::Line([0.,1.,0.]), [1.,9.,3.]),
+            (MoverAxes::Plane([0.,1.,0.]), [8.,2.-fall,10.]),
+            (MoverAxes::Plane([1.,1.,0.]), [1.-fall*0.5,2.-fall*0.5,10.]),
+        ] {
+            let mut m = Motion::new([0.,100.,0.], [1.,2.,3.], false);
+            let mut cmd = input([0.;3]);
+            cmd.mover_velocity = Some([8.,9.,10.]);
+            cmd.mover_axes = axes.normalized().unwrap();
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            for i in 0..3 {
+                assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_budget_cannot_cancel_gravity() {
+        for limit in [
+            MoverLimit::Magnitude(0.),
+            MoverLimit::PlaneAndLine { normal: [0.,1.,0.], plane: 0., line: Some(0.), line_gain: None },
+        ] {
+            let mut v = [0.;3];
+            let mut acceleration = [0., -196.2, 0.];
+            limit.drive(&mut v, &mut acceleration, [10.;3], [0.;3], DT);
+            assert_eq!(v, [0.;3]);
+            assert_eq!(acceleration, [0.,-196.2,0.]);
+        }
+    }
+
+    #[test]
+    fn legacy_gain_round_trips_and_applies_once_per_prediction_step() {
+        let mut limit: MoverLimit = serde_json::from_str(
+            r#"{"basis":[[1,0,0],[0,1,0],[0,0,1]],"caps":[null,0,12]}"#).unwrap();
+        assert!(limit.valid());
+        assert!(serde_json::to_value(limit).unwrap().get("gains").is_none());
+        let MoverLimit::Axes { gains, .. } = &mut limit else { panic!() };
+        *gains = Some([6.,0.,3.]);
+        let restored: MoverLimit = serde_json::from_value(serde_json::to_value(limit).unwrap()).unwrap();
+        assert_eq!(restored, limit);
+        let mut cmd = input([0.;3]);
+        cmd.mover_velocity = Some([12.,0.,20.]);
+        cmd.mover_axes = MoverAxes::Plane([0.,1.,0.]);
+        cmd.mover_max_accel = Some(restored);
+        let mut m = Motion::new([0.,3.,0.], [0.;3], true);
+        let world = floor_world(vec![]);
+        for i in 1..=12 {
+            m.step(&world, &r15(), &params(), &cmd, 1./60., &mut vec![]);
+            assert!((m.velocity[0] - 12.*(1.-0.9_f64.powi(i))).abs() < 1e-8);
+            assert!((m.velocity[2] - 0.2*i as f64).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn capped_drive_reaches_speed_mid_step_then_coasts() {
+        let world = CollisionWorld::new(Vec::new());
+        for steps in [1, 2, 7, 24] {
+            for (axis, cap) in [([1.,0.,0.],40.), ([0.,1.,0.],params().gravity+40.)] {
+                let mut m = Motion::new([0.,100.,0.], [0.;3], false);
+                let mut cmd = input([0.;3]);
+                cmd.mover_velocity = Some(axis.map(|a| a*2.));
+                cmd.mover_axes = MoverAxes::Line(axis);
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(cap));
+                for _ in 0..steps {
+                    m.step(&world, &r15(), &params(), &cmd, 0.1/steps as f64, &mut vec![]);
+                }
+                // 50 ms ramp at 40 studs/s² followed by 50 ms at 2 studs/s.
+                let distance = dot_axis(m.position, axis) - 100.*axis[1];
+                assert!((distance - 0.15).abs() < 1e-8, "{steps} {axis:?}: {distance}");
+                assert!((dot_axis(m.velocity, axis) - 2.).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn force_limited_drives_need_net_lift_and_integrate_over_the_whole_step() {
+        let world = floor_world(vec![]);
+        for n in [1, 6, 24] {
+            for (target, cap, accel) in [
+                ([0.,100.,0.], 150., [0.,0.,0.]),
+                ([0.,100.,0.], params().gravity, [0.,0.,0.]),
+                ([0.,100.,0.], params().gravity + 40., [0.,40.,0.]),
+                ([100.,0.,0.], 30., [30.,0.,0.]),
+            ] {
+                let mut m = Motion::new([0.,3.,0.], [0.;3], true);
+                let mut cmd = input([0.;3]);
+                cmd.mover_velocity = Some(target);
+                cmd.mover_axes = MoverAxes::Line(target).normalized().unwrap();
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(cap));
+                for _ in 0..n {
+                    m.step(&world, &r15(), &params(), &cmd, 0.1/n as f64, &mut vec![]);
+                    assert_eq!(m.grounded, accel[1] == 0., "cap={cap}, n={n}: {:?}", m.position);
+                }
+                for i in 0..3 {
+                    let expected = [0.,3.,0.][i] + 0.005*accel[i];
+                    assert!((m.position[i]-expected).abs() < 1e-8, "cap={cap} n={n}: {:?}",m.position);
+                    assert!((m.velocity[i]-0.1*accel[i]).abs() < 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_movers_keep_independent_line_and_plane_budgets() {
+        let limit = MoverLimit::PlaneAndLine { normal: [0.,1.,0.], plane: 50., line: Some(250.), line_gain: None };
+        assert!(limit.valid());
+        let mut v = [0.;3];
+        let mut gravity = [0.,-200.,0.];
+        limit.drive(&mut v, &mut gravity, [30.,50.,40.], [0.;3], 0.1);
+        let end: Vec3 = std::array::from_fn(|i| v[i] + gravity[i]*0.1);
+        for (actual, expected) in end.into_iter().zip([3.,5.,4.]) {
+            assert!((actual-expected).abs() < 1e-8, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn walking_only_steers_unconstrained_horizontal_directions() {
+        let world = CollisionWorld::new(Vec::new());
+        for (axes, expected) in [
+            (MoverAxes::Line([0.,1.,0.]), [16.,4.,0.]),
+            (MoverAxes::Line([1.,0.,1.]), [11.,-params().gravity*DT,-5.]),
+            (MoverAxes::Plane([1.,0.,0.]), [16.,4.,3.]),
+            (MoverAxes::Full, [3.,4.,3.]),
+        ] {
+            let mut m = Motion::new([0.,100.,0.], [0.;3], false);
+            let mut cmd = input([1.,0.,0.]);
+            cmd.mover_axes = axes.normalized().unwrap();
+            cmd.mover_velocity = Some([3.,4.,3.]);
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            for i in 0..3 {
+                assert!((m.velocity[i] - expected[i]).abs() < 1e-8, "{axes:?}: {:?}", m.velocity);
+            }
+        }
+    }
+
+    #[test]
+    fn tilted_mover_flight_is_independent_of_step_count() {
+        let world = CollisionWorld::new(Vec::new());
+        let duration = 0.25;
+        for axes in [MoverAxes::Plane([1.,1.,0.]), MoverAxes::Line([0.,1.,-1.])] {
+            let mut cmd = input([0.;3]);
+            cmd.mover_axes = axes.normalized().unwrap();
+            cmd.mover_velocity = Some([0.;3]);
+            let a = cmd.mover_axes.apply([0.,-params().gravity,0.], [0.;3]);
+            for steps in [1, 8, 60] {
+                let start = [0.,100.,0.];
+                let mut m = Motion::new(start, [0.;3], false);
+                for _ in 0..steps {
+                    m.step(&world, &r15(), &params(), &cmd, duration / steps as f64, &mut vec![]);
+                }
+                for i in 0..3 {
+                    let expected = start[i] + 0.5 * a[i] * duration * duration;
+                    assert!((m.position[i] - expected).abs() < 1e-8,
+                        "{axes:?}, {steps} steps: {:?} axis {i} expected {expected}", m.position);
+                    assert!((m.velocity[i] - a[i] * duration).abs() < 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unobstructed_rotating_rides_skip_segment_scans() {
+        let world = floor_world(vec![block([50., 3., 0.], [1., 5., 5.])]);
+        for yaw in [0.5, std::f64::consts::PI, std::f64::consts::TAU] {
+            let spin = yaw / DT;
+            let mut m = Motion::new([1., 3., 0.], [0.; 3], true);
+            SIDE_QUERIES.with(|n| n.set(0));
+            m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                &mut vec![], false, true, |_| ([8., 0., -spin], spin, [8., 0.]), |_, _| {});
+            assert!((m.position[0] - yaw.cos() - 8.*DT).abs() < 1e-9);
+            assert!((m.position[2] + yaw.sin()).abs() < 1e-9);
+            assert_eq!(SIDE_QUERIES.with(|n| n.get()), 1);
+        }
+    }
+
+    #[test]
+    fn spinning_floor_full_turn_checks_walls_but_slow_turns_skip_extra_queries() {
+        let world = floor_world(vec![block([0., 3., -1.3], [12., 6., 0.1])]);
+        for yaw in [0.01, std::f64::consts::TAU] {
+            let spin = yaw / DT;
+            let mut m = Motion::new([1., 3., 0.], [0.; 3], true);
+            let mut hits = Vec::new();
+            SIDE_QUERIES.with(|n| n.set(0));
+            m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                &mut vec![], false, true, |_| ([0., 0., -spin], spin, [0.; 2]),
+                |id, hit| if id == 1 { hits.push(hit.unwrap().fraction); });
+            let queries = SIDE_QUERIES.with(|n| n.get());
+            if yaw < 1. {
+                assert!(hits.is_empty());
+                assert_eq!(queries, 0);
+            } else {
+                assert_eq!(hits.len(), 1);
+                assert!((hits[0] - 1./12.).abs() < 0.002);
+                assert!(queries <= 1 + 32 * MAX_SIDE_HITS);
+            }
+        }
+    }
+
+    #[test]
+    fn moving_spinner_checks_walls_beyond_its_rotation_radius() {
+        for sign in [-1., 1.] {
+            let world = floor_world(vec![block([sign * 5., 3., 0.], [0.1, 6., 8.])]);
+            let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+            let spin = std::f64::consts::FRAC_PI_2 / DT;
+            let drift = 1440. * sign;
+            let mut hits = Vec::new();
+            m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                &mut vec![], false, true, |_| ([drift, 0., spin], spin, [drift, 0.]),
+                |id, hit| if id == 1 { hits.push(hit.unwrap().fraction); });
+            assert_eq!(hits.len(), 1);
+            assert!((m.position[0] - sign * 4.2).abs() < 1e-5);
+            assert!(m.velocity[0].abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn spinning_platform_checks_arc_instead_of_cutting_across_center() {
+        for sign in [-1., 1.] {
+            let spin = sign * std::f64::consts::PI / DT;
+            let run = |wall| {
+                let world = floor_world(vec![wall]);
+                let mut m = Motion::new([2., 3., 0.], [0.; 3], true);
+                let mut hits = Vec::new();
+                m.step_with_contacts(&world, &r15(), &params(), &input([0.; 3]), DT,
+                    &mut vec![], false, true, |_| ([0., 0., -2.*spin], spin, [0.; 2]),
+                    |id, hit| if id == 1 { hits.push(hit.unwrap()); });
+                (m, hits)
+            };
+            let (m, hits) = run(block([0., 3., 0.], [0.1, 6., 0.1]));
+            assert!(hits.is_empty() && (m.position[0] + 2.).abs() < 1e-9, "{m:?}");
+            let (_, hits) = run(block([0., 3., -1.8*sign], [12., 6., 0.1]));
+            let first = hits.first().unwrap();
+            assert!((first.fraction - 1./6.).abs() < 0.002, "{}", first.fraction);
+            assert!((first.position[2] + sign).abs() < 1e-6);
+            assert!((first.velocity[2] + 3f64.sqrt()*spin).abs() < 5.);
+        }
     }
 
     #[test]
@@ -1337,6 +2148,25 @@ mod tests {
             run(&world, &mut m, input([-1., 0., 0.]), 0.125);
             assert!((m.position[0] + 0.75).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn fast_mover_grazes_a_tilted_rail_but_stops_on_a_direct_hit() {
+        let rotation = [0.8, -0.6, 0., 0.6, 0.8, 0., 0., 0., 1.];
+        let rail = Collider::new(ShapeKind::Block, [0., 3., 0.], rotation, [0.4, 0.2, 6.], false).unwrap();
+        let world = floor_world(vec![rail]);
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([0., 0., 1200.]);
+        for clearance in [0., 1e-8] {
+            let x = rail.maximum[0] + body_radius(&r15()) + clearance;
+            let mut m = Motion::new([x, 3., -6.], [0.; 3], true);
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            assert!((m.position[0] - x).abs() < 1e-9 && m.velocity[0].abs() < 1e-9, "{m:?}");
+            assert!((m.position[2] + 1.).abs() < 1e-9);
+        }
+        let mut m = Motion::new([0., 3., -6.], [0.; 3], true);
+        m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+        assert!((m.position[2] + 3.75).abs() < 1e-5 && m.velocity[2].abs() < 1e-5, "{m:?}");
     }
 
     #[test]
@@ -1484,6 +2314,157 @@ mod tests {
             } else {
                 assert!(hit.is_none());
                 assert!((m.position[1] - 1.).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn short_strides_only_sweep_during_fast_diagonal_flight() {
+        let world = floor_world(vec![block([100., 5., 0.], [1., 10., 10.])]);
+        for (grounded, vx, vy, expected) in [
+            (true, 16., 0., 0), (false, 16., -16., 0),
+            (false, 0., -480., 0), (false, 16., -480., 1),
+        ] {
+            let y = if grounded { 3. } else { 10. };
+            let mut m = Motion::new([0., y, 0.], [vx, vy, 0.], grounded);
+            let mut cmd = input([0.; 3]);
+            cmd.keep_velocity = true;
+            cmd.no_gravity = true;
+            SIDE_QUERIES.with(|n| n.set(0));
+            m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+            assert_eq!(SIDE_QUERIES.with(|n| n.get()), expected, "{vx} {vy}");
+        }
+    }
+
+    #[test]
+    fn short_stride_fall_clips_a_high_rail_before_landing() {
+        // A normal walking stride is shorter than the body radius. At
+        // terminal speed the head still passes the whole rail in one tick.
+        let wall = block([0.81, 5.55, 0.], [0.1, 0.5, 10.]);
+        let world = floor_world(vec![wall]);
+        let mut cmd = input([0.; 3]);
+        cmd.keep_velocity = true;
+        cmd.no_gravity = true;
+        for report in [false, true] {
+            let mut m = Motion::new([0., 4.9, 0.], [16., -480., 4.], false);
+            let mut hits = Vec::new();
+            let landing = m.step_with_contacts(&world, &r15(), &params(), &cmd, DT,
+                &mut vec![], false, report, |_| ([0.; 3], 0., [0.; 2]),
+                |id, contact| if id == 1 { hits.push(contact.unwrap()); });
+            assert!(m.grounded && (m.position[0] - 0.01).abs() < 1e-5, "{m:?}");
+            assert_eq!(m.velocity, [0., 0., 4.]);
+            assert!((m.position[2] - 4. * DT).abs() < 1e-9);
+            assert_eq!(hits.len(), 1);
+            assert!((hits[0].fraction - 0.15).abs() < 1e-8);
+            assert_eq!(landing.is_some(), report);
+            if let Some(c) = landing {
+                assert!((c.position[0] - 0.01).abs() < 1e-5);
+                assert_eq!(c.velocity, [0., -480., 4.]);
+            }
+        }
+    }
+
+    #[test]
+    fn falling_past_a_high_wall_does_not_restore_blocked_momentum_at_landing() {
+        let wall = block([2.05, 9., 0.], [0.1, 2., 10.]);
+        let world = floor_world(vec![wall]);
+        let mut m = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+        let mut cmd = input([0.; 3]);
+        cmd.keep_velocity = true;
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        let landing = m.step_with_contacts(&world, &r15(), &fast, &cmd, 1./30.,
+            &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, _| {}).unwrap();
+        assert!((landing.position[0] - 1.25).abs() < 1e-5 && landing.velocity[0].abs() < 1e-6);
+        assert!((m.position[0] - 1.25).abs() < 1e-5 && m.velocity[0].abs() < 1e-6, "{m:?}");
+    }
+
+    #[test]
+    fn passive_wall_slide_matches_a_step_split_at_touchdown() {
+        let world = floor_world(vec![block([2.05, 9., 0.], [0.1, 2., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        let mut cmd = input([0.; 3]);
+        cmd.keep_velocity = true;
+        for tangent in [-60., 60.] {
+            let mut whole = Motion::new([0., 9., 0.], [240., -240., tangent], false);
+            let mut split = whole.clone();
+            let step = |m: &mut Motion, dt| m.step_with_contacts(&world, &r15(), &fast, &cmd, dt,
+                &mut vec![], false, false, |_| ([0.; 3], 0., [0.; 2]), |_, _| {});
+            step(&mut whole, 1./30.);
+            step(&mut split, 1./40.);
+            step(&mut split, 1./120.);
+            assert!(whole.grounded && split.grounded);
+            assert!((whole.position[2] - tangent / 30.).abs() < 1e-8);
+            assert_eq!(whole.velocity, [0., 0., tangent]);
+            assert_eq!(whole.velocity, split.velocity);
+            for axis in 0..3 {
+                assert!((whole.position[axis] - split.position[axis]).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn commanded_motion_resumes_below_a_high_wall() {
+        let world = floor_world(vec![block([2.05, 9., 0.], [0.1, 2., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        for mover in [false, true] {
+            let mut m = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+            let mut cmd = input([1., 0., 0.]);
+            if mover { cmd.mover_velocity = Some(m.velocity); }
+            m.step(&world, &r15(), &fast, &cmd, 1./30., &mut vec![]);
+            assert!(m.grounded && (m.position[0] - 3.25).abs() < 1e-5);
+            assert_eq!(m.velocity[0], 240.);
+        }
+    }
+
+    #[test]
+    fn translating_spinner_matches_two_steps_when_a_wall_shortens_the_fall() {
+        let world = floor_world(vec![block([2.05, 9., 0.], [0.1, 2., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        let mut whole = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+        let mut split = whole.clone();
+        let step = |m: &mut Motion, dt: f64| {
+            let [x, _, z] = m.position;
+            let mut samples = 0;
+            m.step_with_contacts(&world, &r15(), &fast, &input([1., 0., 0.]), dt,
+                &mut vec![], false, false, |_| {
+                    samples += 1;
+                    ([10. + 24.*z, 0., -15. - 24.*x], 24., [10., -15.])
+                }, |_, _| {});
+            assert_eq!(samples, 1);
+        };
+        step(&mut whole, 1./30.);
+        step(&mut split, 1./40.);
+        step(&mut split, 1./120.);
+        for i in [0, 2] {
+            assert!((whole.position[i] - split.position[i]).abs() < 1e-8);
+            assert!((whole.velocity[i] - split.velocity[i]).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn spinning_floor_uses_the_wall_clipped_landing_point() {
+        let world = floor_world(vec![block([2.05, 9., 0.], [0.1, 2., 10.])]);
+        let fast = Params::new(240., 0., DEFAULT_MAX_SLOPE_ANGLE);
+        for spin in [-24., 24.] {
+            for report in [false, true] {
+                let mut m = Motion::new([0., 9., 0.], [240., -240., 0.], false);
+                let hit = m.step_with_contacts(&world, &r15(), &fast, &input([1., 0., 0.]), 1./30.,
+                    &mut vec![], false, report, |_| ([0.; 3], spin, [0.; 2]), |_, _| {});
+                // The fall lasts 1/40 s; a rail shortens the flight from
+                // six studs to 1.25. Only the last 1/120 s is on the floor.
+                let x = 1.25 - 1e-6;
+                let (s, c) = (spin / 120.).sin_cos();
+                let expected = [x*c + 240.*s/spin, 3., -x*s - 240.*(1.-c)/spin];
+                let velocity = [240.*c - x*spin*s, 0., -240.*s - x*spin*c];
+                for i in [0, 2] {
+                    assert!((m.position[i] - expected[i]).abs() < 1e-7, "{m:?}");
+                    assert!((m.velocity[i] - velocity[i]).abs() < 1e-7);
+                }
+                assert_eq!(hit.is_some(), report);
+                if let Some(hit) = hit {
+                    assert!((hit.position[0] - x).abs() < 1e-8);
+                    assert_eq!(hit.velocity, [0., -240., 0.]);
+                }
             }
         }
     }
@@ -1802,6 +2783,72 @@ mod tests {
     }
 
     #[test]
+    fn disabling_jump_prevents_launch_and_preserves_support() {
+        let world = floor_world(vec![]);
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        m.step(&world, &r15(), &params(), &input([0.; 3]), DT, &mut vec![]);
+        m.state_enabled &= !(1 << JUMPING);
+        let before = m.clone();
+        assert!(!m.request_jump(&world, &r15(), &params(), 50., &mut vec![]));
+        m.jump(50.);
+        assert_eq!(m, before);
+        m.state_enabled |= 1 << JUMPING;
+        assert!(m.request_jump(&world, &r15(), &params(), 50., &mut vec![]));
+        assert_eq!(m.state, JUMPING);
+        assert_eq!(m.velocity[1], 50.);
+    }
+
+    #[test]
+    fn disabled_climb_does_not_move_the_body_up_the_truss() {
+        let truss = Collider::new(ShapeKind::Block, [0., 10., -2.], I, [2., 20., 2.], true).unwrap();
+        let world = floor_world(vec![truss]);
+        let mut m = Motion::new([0., 3., 0.5], [0.; 3], true);
+        m.state_enabled &= !(1 << CLIMBING);
+        let forward = input([0., 0., -1.]);
+        run(&world, &mut m, forward, 0.25);
+        assert!(m.grounded && (m.position[1] - 3.).abs() < 1e-8, "{m:?}");
+        assert_eq!(m.state, RUNNING);
+        m.state_enabled |= 1 << CLIMBING;
+        run(&world, &mut m, forward, 0.25);
+        assert!(m.position[1] > 3. && m.state == CLIMBING);
+    }
+
+    #[test]
+    fn unknown_state_ids_do_not_alias_valid_states() {
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        for state in [32, 32 + FREEFALL, u8::MAX] {
+            assert!(!m.allows_state(state));
+            m.set_state(state);
+            assert_eq!(m.state, RUNNING);
+        }
+        assert!(m.transitions().is_empty());
+    }
+
+    #[test]
+    fn disabled_landing_keeps_floor_contact_and_skips_to_running() {
+        let world = floor_world(vec![]);
+        let mut m = Motion::new([0., 3.01, 0.], [0., -5., 0.], false);
+        m.state_enabled &= !(1 << LANDED);
+        m.step(&world, &r15(), &params(), &input([0.; 3]), DT, &mut vec![]);
+        assert!(m.grounded && m.floor.is_some());
+        assert_eq!(m.state, RUNNING);
+        assert_eq!(m.take_transitions(), [RUNNING]);
+    }
+
+    #[test]
+    fn disabled_forced_state_does_not_suppress_landing() {
+        let world = floor_world(vec![]);
+        let mut m = Motion::new([0., 3.01, 0.], [0., -5., 0.], false);
+        m.state_enabled &= !(1 << SEATED);
+        let mut cmd = input([0.; 3]);
+        cmd.forced = Some(SEATED);
+        m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
+        assert!(m.grounded);
+        assert_eq!(m.state, LANDED);
+        assert_eq!(m.take_transitions(), [LANDED]);
+    }
+
+    #[test]
     fn climbs_a_truss_and_holds_without_input() {
         let truss = Collider::new(ShapeKind::Block, [0.0, 10.0, -2.0], I, [2.0, 20.0, 2.0], true).unwrap();
         let world = floor_world(vec![truss]);
@@ -1820,6 +2867,56 @@ mod tests {
         // At the bottom it stands and walks away.
         let states = run(&world, &mut m, input([0.0, 0.0, 1.0]), 1.0);
         assert!(states.contains(&RUNNING) && m.position[2] > 5.0, "{states:?} {:?}", m.position);
+    }
+
+    #[test]
+    fn ladder_normal_belongs_to_the_reachable_rungs_not_a_low_side_wall() {
+        let dir = [0.1_f64, 0., -0.99_f64.sqrt()];
+        let side = block([0.55, 0.25, -0.5], [1., 0.5, 1.]);
+        let rung = |y| block([0., y, -1.5], [3., 0.25, 0.5]);
+        let world = floor_world(vec![side, rung(3.), rung(4.)]);
+        let p = [0., 3., 0.];
+        let mut scratch = Vec::new();
+        let expected = Some([0., 0., 1.]);
+        assert_eq!(ladder_ahead(&world, p, &r15(), dir, &mut scratch), expected);
+        assert_eq!(truss_ahead(&world, p, &r15(), &input(dir), false, &mut scratch), expected);
+    }
+
+    #[test]
+    fn slanted_rungs_use_the_height_at_the_avatar() {
+        let (s,c) = 0.4_f64.sin_cos();
+        let rot = [c,-s,0.,s,c,0.,0.,0.,1.];
+        let rung = |y| Collider::new(ShapeKind::Block,[0.,y,-1.5],rot,[8.,0.0625,0.5],false).unwrap();
+        for (spacing, expected) in [(1.,true),(0.25,false),(2.25,false)] {
+            let world = floor_world(vec![rung(1.), rung(1.+spacing)]);
+            for x in [-0.5,0.,0.5] {
+                let hit = ladder_ahead(&world,[x,3.,0.],&r15(),[0.,0.,-1.],&mut vec![]);
+                assert_eq!(hit.is_some(), expected, "x={x} spacing={spacing}");
+            }
+        }
+    }
+
+    #[test]
+    fn thin_ladder_rungs_survive_motion_and_respect_gap_limits() {
+        let forward = [0., 0., -1.];
+        let rung = |y| block([0., y, -1.75], [3., 0.0625, 1.]);
+        for gap in [0.25, 0.3125, 1., 2., 2.0625] {
+            let world = floor_world(vec![rung(1.), rung(1.0625 + gap)]);
+            for y in [3., 3.07, 3.125, 3.23] {
+                let hit = ladder_ahead(&world, [0., y, 0.], &r15(), forward, &mut vec![]);
+                assert_eq!(hit.is_some(), gap > 0.3 && gap <= 2., "gap={gap}, y={y}");
+            }
+        }
+        let mut rungs: Vec<_> = (1..20).map(|i| rung(i as f64)).collect();
+        let wall = block([0., 10., -1.], [4., 20., 0.25]);
+        rungs.push(wall);
+        let covered = floor_world(rungs.clone());
+        assert!(ladder_ahead(&covered, [0.,3.,0.], &r15(), forward, &mut vec![]).is_none());
+        rungs.pop();
+        let mut m = Motion::new([0., 3., 0.], [0.; 3], true);
+        let states = run(&floor_world(rungs), &mut m, input(forward), 1.);
+        assert_eq!(states.first(), Some(&CLIMBING), "{states:?}");
+        assert!(m.position[1] > 10., "{:?}", m.position);
     }
 
     #[test]
@@ -1855,6 +2952,65 @@ mod tests {
         inp.forced = Some(DEAD);
         run(&world, &mut m, inp, 0.5);
         assert_eq!(m.state, DEAD);
+    }
+
+    #[test]
+    fn braking_lift_can_touch_floor_then_ceiling_in_one_step() {
+        // Speed -4, acceleration +100: floor at 20 ms (speed -2),
+        // then 0.18 studs of lift to the ceiling over another 60 ms.
+        for hint in [false, true] {
+            for roof in [false, true] {
+                let blocks = if roof { vec![block([0., 5.43, 0.], [8., 0.5, 8.])] } else { vec![] };
+                let world = if hint { CollisionWorld::new(blocks) } else { floor_world(blocks) };
+                let mut cmd = input([0.; 3]);
+                cmd.floor_hint = hint.then_some((0., [0.; 2], 4.));
+                cmd.mover_velocity = Some([0., 100., 0.]);
+                cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+                cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 100.));
+                let mut m = Motion::new([0., 3.06, 0.], [2., -4., 0.], false);
+                let mut hits = vec![];
+                m.step_with_contacts(&world, &r15(), &params(), &cmd, 0.1,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, contact| {
+                        if let Some(c) = contact { hits.push((c.fraction, c.velocity[1])); }
+                    });
+                assert_eq!(hits.len(), (!hint as usize) + roof as usize, "{hits:?}");
+                if !hint {
+                    assert!((hits[0].0 - 0.2).abs() < 1e-8 && (hits[0].1 + 2.).abs() < 1e-8);
+                }
+                if roof {
+                    let (t, vy) = hits.pop().unwrap();
+                    assert!((t - 0.8).abs() < 1e-8 && (vy - 6.).abs() < 1e-8, "{t} {vy}");
+                }
+                assert!(!m.grounded && m.floor.is_none());
+                assert!((m.position[1] - if roof { 3.18 } else { 3.32 }).abs() < 1e-8);
+                assert!((m.velocity[1] - if roof { 0. } else { 8. }).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn lift_from_rest_hits_ceiling_at_half_time_and_stays_in_contact() {
+        let world = CollisionWorld::new(vec![block([0., 5.375, 0.], [8., 0.5, 8.])]);
+        let mut cmd = input([0.; 3]);
+        cmd.mover_velocity = Some([0., 100., 0.]);
+        cmd.mover_axes = MoverAxes::Line([0., 1., 0.]);
+        cmd.mover_max_accel = Some(MoverLimit::Magnitude(params().gravity + 100.));
+        for horizontal in [0., 2.] {
+            let mut m = Motion::new([0., 3., 0.], [horizontal, 0., 0.], false);
+            for (fraction, speed) in [(0.5, 5.), (0., 0.), (0., 0.)] {
+                let mut head = None;
+                m.step_with_contacts(&world, &r15(), &params(), &cmd, 0.1,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, contact| {
+                        if let Some(c) = contact.filter(|c| c.normal[1] < -0.9) {
+                            head = Some((c.fraction, c.velocity[1]));
+                        }
+                    });
+                let (t, vy) = head.expect("lift must contact roof");
+                assert!((t - fraction).abs() < 1e-8 && (vy - speed).abs() < 1e-8, "{t} {vy}");
+                assert!((m.position[1] - 3.125).abs() < 1e-8);
+                assert_eq!(m.velocity[1], 0.);
+            }
+        }
     }
 
     #[test]

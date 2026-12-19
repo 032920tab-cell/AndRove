@@ -62,23 +62,7 @@ fn encode(data: &PoseData, out: &mut Vec<u8>) {
         match &channel.keys {
             Keys::Narrow(c) => {
                 out.push(0);
-                match &c.frames {
-                    Frames::Run { start, len } => {
-                        out.push(0);
-                        put_u32(out, *start);
-                        put_u32(out, *len);
-                    }
-                    Frames::Short(frames) => {
-                        out.push(1);
-                        put_u32(out, frames.len() as u32);
-                        frames.iter().for_each(|f| out.extend_from_slice(&f.to_le_bytes()));
-                    }
-                    Frames::Long(frames) => {
-                        out.push(2);
-                        put_u32(out, frames.len() as u32);
-                        frames.iter().for_each(|f| out.extend_from_slice(&f.to_le_bytes()));
-                    }
-                }
+                put_frames(out, &c.frames);
                 out.push(
                     u8::from(c.position.is_some())
                         | u8::from(c.weight.is_some()) << 1
@@ -127,15 +111,37 @@ fn encode(data: &PoseData, out: &mut Vec<u8>) {
     for channel in &data.numbers {
         put_path(out, &channel.path);
         let k = &channel.keys;
-        put_u32(out, k.frames.len() as u32);
-        k.frames.iter().for_each(|f| out.extend_from_slice(&f.to_le_bytes()));
+        put_frames(out, &k.frames);
+        put_u32(out, k.values.len() as u32);
         put_planes(out, k.values.iter().map(|v| v.to_bits().to_le_bytes()));
         out.push(u8::from(k.weights.is_some()) | u8::from(k.easing.is_some()) << 1);
         if let Some(w) = &k.weights {
+            put_u32(out, w.len() as u32);
             put_planes(out, w.iter().map(|v| v.to_bits().to_le_bytes()));
         }
         if let Some(e) = &k.easing {
+            put_u32(out, e.len() as u32);
             out.extend_from_slice(e);
+        }
+    }
+}
+
+fn put_frames(out: &mut Vec<u8>, frames: &Frames) {
+    match frames {
+        Frames::Run { start, len } => {
+            out.push(0);
+            put_u32(out, *start);
+            put_u32(out, *len);
+        }
+        Frames::Short(frames) => {
+            out.push(1);
+            put_u32(out, frames.len() as u32);
+            frames.iter().for_each(|f| out.extend_from_slice(&f.to_le_bytes()));
+        }
+        Frames::Long(frames) => {
+            out.push(2);
+            put_u32(out, frames.len() as u32);
+            frames.iter().for_each(|f| out.extend_from_slice(&f.to_le_bytes()));
         }
     }
 }
@@ -204,23 +210,27 @@ impl Reader<'_> {
     fn f64(&mut self) -> Option<f64> {
         Some(f64::from_bits(u64::from_le_bytes(self.take(8)?.try_into().ok()?)))
     }
+    fn frames(&mut self) -> Option<Frames> {
+        let frames = match self.u8()? {
+            0 => Frames::Run { start: self.u32()?, len: self.u32()? },
+            1 => {
+                let n = self.len()?;
+                let bytes = self.take(n.checked_mul(2)?)?;
+                Frames::Short(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+            }
+            2 => {
+                let n = self.len()?;
+                let bytes = self.take(n.checked_mul(4)?)?;
+                Frames::Long(bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect())
+            }
+            _ => return None,
+        };
+        Some(frames)
+    }
     fn keys(&mut self, times: &Rc<[f64]>) -> Option<Keys> {
         match self.u8()? {
             0 => {
-                let frames = match self.u8()? {
-                    0 => Frames::Run { start: self.u32()?, len: self.u32()? },
-                    1 => {
-                        let n = self.len()?;
-                        let bytes = self.take(n.checked_mul(2)?)?;
-                        Frames::Short(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
-                    }
-                    2 => {
-                        let n = self.len()?;
-                        let bytes = self.take(n.checked_mul(4)?)?;
-                        Frames::Long(bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect())
-                    }
-                    _ => return None,
-                };
+                let frames = self.frames()?;
                 let n = frames.len();
                 let flags = self.u8()?;
                 let len = self.column_len(n)?;
@@ -292,13 +302,19 @@ impl Reader<'_> {
         }
     }
     fn number_keys(&mut self, times: &Rc<[f64]>) -> Option<NumberKeys> {
-        let n = self.len()?;
-        let bytes = self.take(n.checked_mul(4)?)?;
-        let frames = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-        let values = self.f64s(n)?.into();
+        let frames = self.frames()?;
+        let n = frames.len();
+        let len = self.column_len(n)?;
+        let values = self.f64s(len)?.into();
         let flags = self.u8()?;
-        let weights = if flags & 1 != 0 { Some(self.f64s(n)?.into()) } else { None };
-        let easing = if flags & 2 != 0 { Some(self.take(n)?.into()) } else { None };
+        let weights = if flags & 1 != 0 {
+            let len = self.column_len(n)?;
+            Some(self.f64s(len)?.into())
+        } else { None };
+        let easing = if flags & 2 != 0 {
+            let len = self.column_len(n)?;
+            Some(self.take(len)?.into())
+        } else { None };
         (flags < 4).then_some(())?;
         Some(NumberKeys { times: times.clone(), frames, values, weights, easing })
     }

@@ -71,6 +71,37 @@ fn automatic_and_explicit_pivots_scale_bounds() {
 "#);
 }
 #[test]
+fn tiny_scale_changes_preserve_offsets_from_distant_pivots() {
+    run(r#"
+ local far=2^60
+ m.WorldPivot=CFrame.new(far,-far,far)
+ local child=Instance.new("Model",m)
+ child.WorldPivot=CFrame.new(257,-259,261)
+ local a=part(child,CFrame.new(258,-260,262))
+ local b=part(child,CFrame.new(265,-264,267))
+ local original=child:GetExtentsSize()
+ for _,delta in {2^-52,-2^-53} do
+    m:ScaleTo(1+delta)
+    local shift=Vector3.new(-far*delta,far*delta,-far*delta)
+    same(a.Position,Vector3.new(258,-260,262)+shift)
+    same(b.Position,Vector3.new(265,-264,267)+shift)
+    same(child.WorldPivot.Position,Vector3.new(257,-259,261)+shift)
+    same(child:GetExtentsSize(),original)
+    m:ScaleTo(1)
+    assert(a.Position==Vector3.new(258,-260,262))
+ end
+ -- A rounded target/current quotient also loses the relative change.
+ local other=Instance.new("Model",workspace)
+ other.WorldPivot=m.WorldPivot
+ other:ScaleTo(3)
+ local c=part(other,CFrame.new(171,-172,173))
+ other:ScaleTo(3+2^-51)
+ same(c.Position,Vector3.new(171-512/3,-172+512/3,173-512/3))
+ other:ScaleTo(3)
+ assert(c.Position==Vector3.new(171,-172,173))
+"#);
+}
+#[test]
 fn nested_models_and_edited_added_removed_parts_rebase() {
     run(r#"
  m.WorldPivot=CFrame.new();local n=Instance.new("Model",m);n.WorldPivot=CFrame.new(3,0,0)
@@ -150,6 +181,77 @@ fn scale_does_not_publish_zero_size_to_vector3_readers() {
  assert(a.Size==sz and a.CFrame==cf and m:GetScale()==1)
  m:ScaleTo(2)
  assert(a.Size==sz*2)
+"#);
+}
+#[test]
+fn automatic_scale_rejects_unreadable_bounds_before_committing() {
+    run(r#"
+ local a=part(nil,CFrame.new(-1,0,0),Vector3.one)
+ local b=part(nil,CFrame.new(1,0,0),Vector3.one)
+ local pivot,sz=m:GetPivot(),m:GetExtentsSize()
+ -- Each position and size fits in a float, but the full width does not.
+ local ok,msg=pcall(function() m:ScaleTo(1.2e38) end)
+ assert(not ok and string.find(msg,"bounds"),tostring(msg))
+ assert(m:GetScale()==1 and m:GetPivot()==pivot and m:GetExtentsSize()==sz)
+ assert(a.Position.X==-1 and b.Position.X==1)
+ m:ScaleTo(2)
+ assert(m:GetExtentsSize()==sz*2)
+ m:ScaleTo(1)
+ assert(m:GetPivot()==pivot and m:GetExtentsSize()==sz)
+"#);
+}
+#[test]
+fn fixed_pivots_validate_combined_bounds_in_pivot_axes_before_scaling() {
+    run(r#"
+ for _,primary in {false,true} do
+    local model=Instance.new("Model",workspace)
+    local angle=CFrame.Angles(0,0,math.pi/4)
+    local a=part(model,angle*CFrame.new(-1,0,0),Vector3.one)
+    local b=part(model,angle*CFrame.new(1,0,0),Vector3.one)
+    if primary then
+        a.PivotOffset=CFrame.new(1,0,0)
+        model.PrimaryPart=a
+    else
+        model.WorldPivot=angle
+    end
+    local pivot,size=model:GetPivot(),model:GetExtentsSize()
+    local ca,cb=a.CFrame,b.CFrame
+    -- World-aligned width fits, but width along the pivot's X axis overflows.
+    local ok,msg=pcall(function() model:ScaleTo(1.15e38) end)
+    assert(not ok and string.find(msg,"bounds"),tostring(msg))
+    assert(model:GetScale()==1 and model:GetPivot()==pivot and model:GetExtentsSize()==size)
+    assert(a.CFrame==ca and b.CFrame==cb and a.Size==Vector3.one and b.Size==Vector3.one)
+    model:ScaleTo(2)
+    same(model:GetExtentsSize(),size*2)
+    model:ScaleTo(1)
+    assert(model:GetPivot()==pivot and model:GetExtentsSize()==size)
+ end
+"#);
+}
+#[test]
+fn parent_scale_checks_nested_bounds_and_composed_primary_pivots() {
+    run(r#"
+ m.WorldPivot=CFrame.new()
+ local folder=Instance.new("Folder",m)
+ local child=Instance.new("Model",folder)
+ local angle=CFrame.Angles(0,0,math.pi/4)
+ child.WorldPivot=angle
+ local a=part(child,angle*CFrame.new(-1,0,0),Vector3.one)
+ local b=part(child,angle*CFrame.new(1,0,0),Vector3.one)
+ local ca,cb=a.CFrame,b.CFrame
+ -- World width fits the root; only the child's rotated width overflows.
+ assert(not pcall(function() m:ScaleTo(1.15e38) end),"unreadable nested bounds")
+ assert(m:GetScale()==1 and child:GetScale()==1 and a.CFrame==ca and b.CFrame==cb)
+ same(child:GetExtentsSize(),Vector3.new(3,1,1))
+ b:Destroy()
+ a.CFrame=CFrame.new(2,0,0)
+ a.PivotOffset=CFrame.new(2,0,0)
+ child.PrimaryPart=a
+ -- Both translations fit separately; the composed pivot does not.
+ assert(not pcall(function() m:ScaleTo(1e38) end),"unreadable nested pivot")
+ assert(child:GetPivot()==CFrame.new(4,0,0) and child:GetScale()==1 and m:GetScale()==1)
+ m:ScaleTo(2)
+ assert(child:GetScale()==2 and child:GetPivot()==CFrame.new(8,0,0))
 "#);
 }
 #[test]
@@ -273,18 +375,21 @@ fn saved_studio_745_physics_reference_matches_all_three_scales() {
     let mut checks = 0;
     for case in reference["cases"].as_array().unwrap() {
         let class = case["class"].as_str().unwrap();
-        // The Part capture includes read-only assembly-derived fields, covered
-        // by the mass, bounds and linear/angular velocity regressions instead.
-        if class == "Part" {
-            continue;
-        }
         let empty = serde_json::Map::new();
         let properties = case["properties"].as_object().unwrap_or(&empty);
         let mut source=format!("{SETUP}\nm.WorldPivot=CFrame.new();local p=part();local object=Instance.new({class:?},m)\n");
+        if class == "Part" {
+            // Recreate the probe's primary pivot. Position and both Euler
+            // aliases are outputs of the captured CFrame, not extra inputs.
+            source.push_str("p.CFrame=CFrame.new(3,5,7);m.PrimaryPart=p\n");
+        }
         if class == "Humanoid" {
             source.push_str("object.AutomaticScalingEnabled=false\n");
         }
         for (name, p) in properties {
+            if class == "Part" && matches!(name.as_str(),"Position"|"Orientation"|"Rotation") {
+                continue;
+            }
             source.push_str(&format!(
                 "object[{name:?}]={}\n",
                 lua_value(&p["before"], p["type"].as_str().unwrap())
@@ -310,5 +415,5 @@ fn saved_studio_745_physics_reference_matches_all_three_scales() {
         }));
         assert!(result.is_ok(), "Studio case {class} failed");
     }
-    assert!(checks >= 450, "{checks} checks");
+    assert_eq!(checks, 540);
 }

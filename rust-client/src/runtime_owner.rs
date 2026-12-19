@@ -39,6 +39,7 @@ pub struct Runtime {
     remote_server_events: VecDeque<Value>,
     /// Latest replicated InputAction states (server-authority places only).
     input_actions: Option<Value>,
+    haptic_motors: Option<Value>,
     remote_server_calls: VecDeque<Value>,
     remote_server_active: BTreeSet<u64>,
     movement_intents: VecDeque<Value>,
@@ -49,6 +50,8 @@ pub struct Runtime {
     render_sample: u64,
     started: Instant,
     original_input_devices: [bool; 2],
+    pub(crate) original_gamepad: bool,
+    pub(crate) original_touch: bool,
 }
 impl Runtime {
     pub fn new(snapshot: Value, memory: u32) -> Result<Self, String> {
@@ -147,6 +150,7 @@ impl Runtime {
             remote_client_replies: VecDeque::new(),
             remote_server_events: VecDeque::new(),
             input_actions: None,
+            haptic_motors: None,
             remote_server_calls: VecDeque::new(),
             remote_server_active: BTreeSet::new(),
             movement_intents: VecDeque::new(),
@@ -163,6 +167,10 @@ impl Runtime {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
             }),
+            original_gamepad: snapshot.get("input_capabilities")
+                .and_then(|v| v.get("GamepadEnabled")).and_then(Value::as_bool).unwrap_or(false),
+            original_touch: snapshot.get("input_capabilities")
+                .and_then(|v| v.get("TouchEnabled")).and_then(Value::as_bool).unwrap_or(false),
         };
         #[cfg(feature = "rust-host")]
         if let Some(account) = driver.animation_backend.platform_content_session() {
@@ -216,6 +224,21 @@ impl Runtime {
         self.with_host_world(|lua, _| {
             crate::rust_host::capture_host::take(lua).map_err(|e| e.to_string())
         })?.ok_or_else(|| "Client closed".to_owned())
+    }
+
+    /// Enable host review of rating prompts. Reconfiguration cancels open prompts.
+    #[cfg(feature = "rust-host")]
+    pub fn set_rating_prompt(&mut self, enabled: bool) -> Result<(), String> {
+        self.with_host_world(|lua, _| {
+            crate::rust_host::rating_host::configure(lua, enabled);
+            Ok(())
+        })?.ok_or_else(|| "Client closed".to_owned())
+    }
+
+    #[cfg(feature = "rust-host")]
+    pub fn take_rating_prompt(&mut self) -> Result<Option<crate::rust_host::rating_host::Request>, String> {
+        self.with_host_world(|lua, _| Ok(crate::rust_host::rating_host::take(lua)))?
+            .ok_or_else(|| "Client closed".to_owned())
     }
 
     pub fn call_with_shared_world(
@@ -369,11 +392,11 @@ impl Runtime {
         // Roblox's default frame rate is 60.
         cpu_saver_interval().unwrap_or(Duration::from_micros(16_667))
     }
-    /// When the root VM's earliest sleeping task (task.wait, task.delay) is due.
-    pub(crate) fn next_timer_wake(&self) -> Option<Instant> {
+    /// Earliest eligible sleeping task or world cleanup deadline.
+    pub(crate) fn next_timer_wake(&self, earliest: Instant) -> Option<Instant> {
         #[cfg(feature = "rust-host")]
         {
-            self.vm.as_ref().and_then(Session::next_timer_wake)
+            self.vm.as_ref().and_then(|vm| vm.next_timer_wake(earliest))
         }
         #[cfg(not(feature = "rust-host"))]
         {
@@ -656,6 +679,16 @@ impl Runtime {
         if let Some(actions) = response.get("input_actions").filter(|v| v.is_object()) {
             self.input_actions = Some(actions.clone());
         }
+        if let Some(devices) = response.get("haptic_motors").and_then(Value::as_object) {
+            let pending=self.haptic_motors.get_or_insert_with(|| json!({}));
+            for (slot,levels) in devices {
+                if let Some(motors)=levels.as_object() {
+                    for (key,level) in motors {
+                        pending[slot][key]=level.clone();
+                    }
+                }
+            }
+        }
         if self.networked {
             if let Some(calls) = response
                 .get("remote_server_calls")
@@ -704,6 +737,11 @@ impl Runtime {
     /// The newest replicated InputAction states, if any arrived since the last call.
     pub fn take_input_actions(&mut self) -> Option<Value> {
         self.input_actions.take()
+    }
+
+    /// Local device output only. Never forward with replicated InputActions.
+    pub fn take_haptic_motors(&mut self) -> Option<Value> {
+        self.haptic_motors.take()
     }
 
     pub fn take_remote_server_calls(&mut self) -> Vec<Value> {
@@ -813,11 +851,11 @@ impl Runtime {
         let (at, sample, projection) = self.render_cache.as_ref().unwrap();
         if after == Some(*sample) {
             return Ok(
-                json!({"ok":true,"unchanged":true,"sample":sample,"age_ms":at.elapsed().as_millis()}),
+                json!({"ok":true,"unchanged":true,"sample":sample,"age_ms":at.elapsed().as_millis(),"shadowMetrics":true}),
             );
         }
         Ok(
-            json!({"ok":true,"frame":projection.frame(),"sample":sample,"age_ms":at.elapsed().as_millis()}),
+            json!({"ok":true,"frame":projection.frame(),"sample":sample,"age_ms":at.elapsed().as_millis(),"shadowMetrics":true}),
         )
     }
 

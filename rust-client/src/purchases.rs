@@ -552,6 +552,9 @@ struct Session {
 #[derive(Default)]
 struct State {
     session: Option<Session>,
+    // Prompts belong to one place. An outstanding charge, like the
+    // spending cap, belongs to the worker and survives a teleport.
+    in_flight: Option<u64>,
     spent: u64,
     records: Vec<Json>,
     prompts: Vec<Prompt>,
@@ -648,8 +651,23 @@ pub fn clear() {
 }
 
 #[cfg(test)]
-pub(crate) fn reset_for_test() {
+pub(crate) struct TestSession { _guard: std::sync::MutexGuard<'static, ()> }
+
+#[cfg(test)]
+impl Drop for TestSession {
+    fn drop(&mut self) {
+        *STATE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+// Fake workers use the same process-wide session as the prompt handlers.
+// Hold this separate lock across the entire scenario, including async polls.
+#[cfg(test)]
+pub(crate) fn test_session() -> TestSession {
+    static SESSION: Mutex<()> = Mutex::new(());
+    let guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
     *STATE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    TestSession { _guard: guard }
 }
 
 fn log(control: Option<&DashboardControl>, message: &str) {
@@ -784,7 +802,7 @@ pub fn prompt(kind: Kind, id: u64) -> Prompted {
         message = Some(format!(
             "Purchase prompt: {} {id} is open{}.",
             kind.label(),
-            if auto { "; buying it (auto_confirm)" } else { "; buy_product confirms it" }
+            if auto { "; automatic confirmation requested" } else { "; buy_product confirms it" }
         ));
         if auto {
             start = Some((ticket, max));
@@ -795,7 +813,9 @@ pub fn prompt(kind: Kind, id: u64) -> Prompted {
         log(control().as_ref(), &message);
     }
     if let Some((ticket, max)) = start {
-        let _ = begin_buying(ticket, max);
+        if let Err(reason) = begin_buying(ticket, max) {
+            log(control().as_ref(), &format!("Automatic confirmation skipped: {reason}"));
+        }
     }
     publish();
     result
@@ -820,7 +840,7 @@ pub fn confirm(kind: Kind, id: u64, max_price: u64) -> Result<(u64, bool), Strin
             return Err("max_price must be at least 1 Robux".into());
         }
         let max = max_price.min(session.policy.max_robux_per_purchase);
-        if state.prompts.iter().any(|p| matches!(p.status, Status::Buying)) {
+        if state.in_flight.is_some() {
             return Err("Another purchase is in progress; wait for it to finish.".into());
         }
         if let Some(p) = state
@@ -841,8 +861,14 @@ pub fn confirm(kind: Kind, id: u64, max_price: u64) -> Result<(u64, bool), Strin
 
 fn begin_buying(ticket: u64, max_price: u64) -> Result<(), String> {
     let job = with_state(|state| {
+        // Both automatic prompts and manual confirmations pass through
+        // this lock. Never snapshot spent until the prior charge settles.
+        if state.in_flight.is_some() {
+            return Err("Another purchase is in progress; wait for it to finish.");
+        }
         let spent = state.spent;
-        let session = state.session.as_ref()?;
+        let closed = "That purchase prompt is no longer open.";
+        let session = state.session.as_ref().ok_or(closed)?;
         // The joined game's experience, once the session knows it.
         let universe = session.universe_id.or_else(|| {
             crate::session_control::place_ids()
@@ -850,16 +876,15 @@ fn begin_buying(ticket: u64, max_price: u64) -> Result<(), String> {
                 .map(|(_, universe)| universe as u64)
         });
         let (web, policy, place) = (session.web.clone(), session.policy.clone(), session.place_id);
-        let prompt = state.prompts.iter_mut().find(|p| p.ticket == ticket)?;
+        let prompt = state.prompts.iter_mut().find(|p| p.ticket == ticket).ok_or(closed)?;
         if !matches!(prompt.status, Status::Waiting) {
-            return None;
+            return Err(closed);
         }
         prompt.status = Status::Buying;
-        Some((web, policy, place, universe, prompt.kind, prompt.id, spent))
-    });
-    let Some((web, policy, place_id, universe_id, kind, id, spent)) = job else {
-        return Err("That purchase prompt is no longer open.".into());
-    };
+        state.in_flight = Some(ticket);
+        Ok((web, policy, place, universe, prompt.kind, prompt.id, spent))
+    })?;
+    let (web, policy, place_id, universe_id, kind, id, spent) = job;
     let work = move || {
         let outcome = {
             let mut web = web.lock().unwrap_or_else(|p| p.into_inner());
@@ -871,6 +896,7 @@ fn begin_buying(ticket: u64, max_price: u64) -> Result<(), String> {
         let text = describe(&outcome.record);
         with_state(|state| {
             state.spent += outcome.charged;
+            state.in_flight = None;
             add_record(state, outcome.record.clone());
             if let Some(prompt) = state.prompts.iter_mut().find(|p| p.ticket == ticket) {
                 prompt.status = Status::Done { bought: outcome.bought, record: outcome.record, at: Instant::now() };
@@ -885,6 +911,7 @@ fn begin_buying(ticket: u64, max_price: u64) -> Result<(), String> {
         .map(|_| ())
         .map_err(|_| {
             with_state(|state| {
+                state.in_flight = None;
                 if let Some(prompt) = state.prompts.iter_mut().find(|p| p.ticket == ticket) {
                     prompt.status = Status::Waiting;
                 }
@@ -1139,7 +1166,7 @@ mod tests {
 
     #[test]
     fn prompts_are_off_without_a_policy_and_declined_outside_it() {
-        reset_for_test();
+        let _session = test_session();
         assert_eq!(prompt(Kind::Product, 1698495048), Prompted::Off);
         assert!(confirm(Kind::Product, 1698495048, 25).unwrap_err().contains("off"));
         install(Some(policy()), fake(vec![]), 78, 14787369036, None, None, false);
@@ -1152,12 +1179,41 @@ mod tests {
         assert!(confirm(Kind::Product, 1698495048, 25).unwrap_err().contains("place 1"));
         let records = status()["purchases"].as_array().unwrap().clone();
         assert!(records.iter().all(|r| r["result"] == "declined"));
-        reset_for_test();
+    }
+
+    #[test]
+    fn outstanding_charge_blocks_new_prompts_across_teleport() {
+        let _session = test_session();
+        let product = 1698495048;
+        let place = 14787369036;
+        install(Some(policy()), fake(vec![Ok(json!({"purchased":true,"price":25}))]), 77, place, None, None, false);
+        // Hold the simulated web response until the new session starts.
+        let web = with_state(|s| s.session.as_ref().unwrap().web.clone());
+        let pending = web.lock().unwrap();
+        let (first, _) = confirm(Kind::Product, product, 25).unwrap();
+        clear();
+        let mut next = policy();
+        next.auto_confirm = true;
+        install(Some(next), fake(vec![]), 77, place, None, None, false);
+        assert_eq!(poll(first), Polled::Unknown);
+        let Prompted::Held(second) = prompt(Kind::Product, product) else { panic!() };
+        assert_eq!(status()["pending"][0]["state"], "waiting for confirmation");
+        assert!(confirm(Kind::Product, product, 25).unwrap_err().contains("in progress"));
+        drop(pending);
+        for _ in 0..500 {
+            if with_state(|s| s.in_flight.is_none()) { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(status()["spent_robux"], 25);
+        assert_eq!(confirm(Kind::Product, product, 25), Ok((second, false)));
+        let (bought, record) = wait(second);
+        assert!(!bought);
+        assert!(record["reason"].as_str().unwrap().contains("session's 40"));
     }
 
     #[test]
     fn a_held_prompt_is_bought_on_confirm_and_logged_in_status() {
-        reset_for_test();
+        let _session = test_session();
         install(Some(policy()), fake(vec![Ok(json!({"purchased":true,"price":25}))]), 77, 14787369036, None, None, false);
         let Prompted::Held(ticket) = prompt(Kind::Product, 1698495048) else { panic!() };
         assert_eq!(prompt(Kind::Product, 1698495048), Prompted::Duplicate);
@@ -1175,12 +1231,11 @@ mod tests {
         let (bought, record) = wait(ticket);
         assert!(!bought);
         assert!(record["reason"].as_str().unwrap().contains("session's 40"), "{record}");
-        reset_for_test();
     }
 
     #[test]
     fn auto_confirm_buys_at_once_and_failure_declines() {
-        reset_for_test();
+        let _session = test_session();
         let mut p = policy();
         p.auto_confirm = true;
         install(Some(p), fake(vec![Ok(json!({"purchased":false,"reason":"InsufficientFunds"}))]), 77, 14787369036, None, None, false);
@@ -1189,12 +1244,11 @@ mod tests {
         assert!(!bought);
         assert_eq!(record["result"], "failed");
         assert_eq!(status()["spent_robux"], 0);
-        reset_for_test();
     }
 
     #[test]
     fn an_unconfirmed_prompt_closes_after_prompt_seconds() {
-        reset_for_test();
+        let _session = test_session();
         let mut p = policy();
         p.prompt_seconds = 5;
         install(Some(p), fake(vec![]), 77, 14787369036, None, None, false);
@@ -1204,7 +1258,6 @@ mod tests {
         assert!(!bought);
         assert_eq!(record["result"], "closed");
         assert!(confirm(Kind::Product, 1698495048, 25).is_ok_and(|(t, opened)| t != ticket && opened));
-        reset_for_test();
     }
 
     #[test]

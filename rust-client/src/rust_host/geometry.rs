@@ -104,7 +104,7 @@ struct Hit {
     position: [f32; 3],
     normal: [f32; 3],
     distance: f64,
-    material: Json,
+    material: i64,
 }
 
 fn err(s: impl Into<String>) -> mlua::Error {
@@ -173,7 +173,7 @@ impl UserData for Hit {
             Ok(Vector::new(h.normal[0], h.normal[1], h.normal[2]))
         });
         f.add_field_method_get("Distance", |_, h| Ok(h.distance));
-        f.add_field_method_get("Material", |lua, h| values::from_json(lua, &h.material));
+        f.add_field_method_get("Material", |lua, h| material_item(lua, h.material));
     }
     fn add_methods<M: UserDataMethods<Self>>(_m: &mut M) {}
 }
@@ -246,9 +246,8 @@ fn parse_frame_inner(inner: &Json) -> mlua::Result<([f64; 3], [f64; 9], bool)> {
     // or a packed quaternion. A part turned 90 degrees arrives that way, and
     // reading it as unrotated put the part's box across the wrong axis.
     let Some(value) = inner.get("rotation").filter(|value| value.is_array()) else {
-        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
-            return Ok((pos, IDENTITY_ROT, true));
-        };
+        let rot = inner.as_object().and_then(super::cframe::compact_or_position_only)
+            .ok_or_else(|| err("ray query needs a rigid part rotation"))?;
         let is_identity = validate_rotation(&rot)?;
         return Ok((pos, rot, is_identity));
     };
@@ -299,6 +298,17 @@ fn mul_t(r: [f64; 9], v: [f64; 3]) -> [f64; 3] {
         r[2] * v[0] + r[5] * v[1] + r[8] * v[2],
     ]
 }
+// Normalizing a segment and reconstructing its intersection distance can
+// round a hit a few ulps past the endpoint. Never extend the returned ray.
+#[inline]
+pub(super) fn segment_distance(t: f64, limit: f64) -> Option<f64> {
+    if !t.is_finite() || t < 0. || t - limit > 16. * f64::EPSILON * limit {
+        None
+    } else {
+        Some(t.min(limit))
+    }
+}
+
 fn ray_triangle(
     o: [f64; 3],
     d: [f64; 3],
@@ -316,31 +326,33 @@ fn ray_triangle(
         ]
     };
     let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-    let ab = sub(b, a);
-    let ac = sub(c, a);
-    let p = cross(d, ac);
-    let det = dot(ab, p);
-    if det.abs() < 1e-12 {
+    // Project along the ray's dominant axis. Each edge test then depends
+    // only on its two endpoints, so adjacent triangles agree at a seam.
+    let mut z = if d[0].abs() > d[1].abs() { 0 } else { 1 };
+    if d[2].abs() > d[z].abs() { z = 2; }
+    if d[z] == 0. { return None; }
+    let x = (z + 1) % 3;
+    let y = (z + 2) % 3;
+    let sx = d[x] / d[z];
+    let sy = d[y] / d[z];
+    let project = |point| {
+        let p = sub(point, o);
+        [p[x] - sx*p[z], p[y] - sy*p[z], p[z]]
+    };
+    let [u, v, w] = [a, b, c].map(project);
+    let edge = |p: [f64; 3], q: [f64; 3]| p[0]*q[1] - p[1]*q[0];
+    let (wa, wb, wc) = (edge(v, w), edge(w, u), edge(u, v));
+    if (wa < 0. || wb < 0. || wc < 0.) && (wa > 0. || wb > 0. || wc > 0.) {
         return None;
     }
-    let inv = 1. / det;
-    let offset = sub(o, a);
-    let u = dot(offset, p) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let q = cross(offset, ab);
-    let v = dot(d, q) * inv;
-    if v < 0. || u + v > 1. {
-        return None;
-    }
-    let t = dot(ac, q) * inv;
-    if t < 0. || t > limit {
-        return None;
-    }
-    let mut n = cross(ab, ac);
+    let det = wa + wb + wc;
+    if det == 0. { return None; }
+    let t = (wa*u[2] + wb*v[2] + wc*w[2]) / (det*d[z]);
+    let t = segment_distance(t, limit)?;
+    let mut n = cross(sub(b, a), sub(c, a));
+    if dot(n, d) == 0. { return None; }
     let len = n[0].hypot(n[1]).hypot(n[2]);
-    if !len.is_finite() || len <= 1e-12 {
+    if !len.is_finite() || len == 0. {
         return None;
     }
     for x in &mut n {
@@ -395,8 +407,26 @@ fn mesh_local_points(
     ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool,
     current: &CFrameValue, size: [f64; 3],
 ) -> mlua::Result<Vec<[f64; 3]>> {
+    let (mut points, scale) = mesh_source_points(ctx, id, vertices, local_scaled, current, size, size)?;
+    for p in &mut points {
+        for i in 0..3 {
+            p[i] *= scale[i];
+            if !p[i].is_finite() || p[i].abs() > f32::MAX as f64 {
+                return Err(err("decoded mesh vertex exceeds finite Vector3 range"));
+            }
+        }
+    }
+    Ok(points)
+}
+
+// Keep the received geometry separate from the requested scale so topology
+// checks don't depend on a transient part size or a flattened cast override.
+fn mesh_source_points(
+    ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool,
+    current: &CFrameValue, current_size: [f64; 3], requested_size: [f64; 3],
+) -> mlua::Result<(Vec<[f64; 3]>, [f64; 3])> {
     let mut points = decode_mesh_points(vertices)?;
-    let mut scale = size;
+    let mut scale = requested_size;
     if !local_scaled {
         let w = ctx.borrow();
         let n = w.nodes.get(id)
@@ -412,11 +442,12 @@ fn mesh_local_points(
         for p in &mut points {
             *p = mul_t(before.rotation, sub3(*p, before.position));
         }
-        if !n.local_overrides.contains_key("Size") {
-            return Ok(points);
-        }
-        let old = point(&original_property(ctx, id, "Size")
-            .ok_or_else(|| err("decoded geometry source Size is unavailable"))?)?;
+        let old = if n.local_overrides.contains_key("Size") {
+            point(&original_property(ctx, id, "Size")
+                .ok_or_else(|| err("decoded geometry source Size is unavailable"))?)?
+        } else {
+            current_size
+        };
         for i in 0..3 {
             if old[i] <= 0. {
                 return Err(err("decoded geometry source Size is invalid"));
@@ -424,24 +455,20 @@ fn mesh_local_points(
             scale[i] /= old[i];
         }
     }
-    for p in &mut points {
-        for i in 0..3 {
-            p[i] *= scale[i];
-            if !p[i].is_finite() || p[i].abs() > f32::MAX as f64 {
-                return Err(err("decoded mesh vertex exceeds finite Vector3 range"));
-            }
-        }
-    }
-    Ok(points)
+    Ok((points, scale))
 }
 
-fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
+// Untouched received meshes already use world space. For edited or
+// normalized meshes, keep coordinates local until a consumer needs
+// world points: translating short edges can destroy their collinearity.
+fn mesh_query_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool)
+    -> mlua::Result<(Vec<[f64; 3]>, Option<CFrameValue>)> {
     let resized = {
         let w = ctx.borrow();
         let n = w.nodes.get(id).ok_or_else(|| err("instance is not in this world"))?;
         let resized = n.local_overrides.contains_key("Size");
         if !local_scaled && !resized && !n.local_overrides.contains_key("CFrame") {
-            return decode_mesh_points(vertices);
+            return Ok((decode_mesh_points(vertices)?, None));
         }
         resized
     };
@@ -449,7 +476,13 @@ fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: 
     let size = if local_scaled || resized {
         point(&world::get_property(ctx, id, "Size")?)?
     } else { [1.; 3] };
-    let mut points = mesh_local_points(ctx, id, vertices, local_scaled, &after, size)?;
+    let points = mesh_local_points(ctx, id, vertices, local_scaled, &after, size)?;
+    Ok((points, Some(after)))
+}
+
+pub(super) fn mesh_world_points(ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool) -> mlua::Result<Vec<[f64; 3]>> {
+    let (mut points, pose) = mesh_query_points(ctx, id, vertices, local_scaled)?;
+    let Some(after) = pose else { return Ok(points) };
     for p in &mut points {
         let local = *p;
         for i in 0..3 {
@@ -477,6 +510,7 @@ fn ray_mesh(
     d: [f64; 3],
     limit: f64,
     front_faces_only: bool,
+    blocked_origin: Option<&mut bool>,
     work: &mut usize,
 ) -> mlua::Result<Option<(f64, [f64; 3])>> {
     let vertices = data
@@ -493,41 +527,32 @@ fn ray_mesh(
     if *work > 1_000_000 {
         return Err(err("ray query geometry work limit exceeded"));
     }
-    let points = mesh_world_points(ctx, id, vertices, data["local_scaled"] == true)?;
+    let (points, pose) = mesh_query_points(ctx, id, vertices, data["local_scaled"] == true)?;
+    let (o, d) = match &pose {
+        Some(frame) => (mul_t(frame.rotation, sub3(o, frame.position)), mul_t(frame.rotation, d)),
+        None => (o, d),
+    };
+    let hit = ray_mesh_points(&points, triangles, o, d, limit, front_faces_only, blocked_origin, work)?;
+    Ok(match (pose, hit) {
+        (Some(frame), Some((distance, normal))) => {
+            let r = frame.rotation;
+            let world = std::array::from_fn(|i| {
+                r[3*i] * normal[0] + r[3*i+1] * normal[1] + r[3*i+2] * normal[2]
+            });
+            Some((distance, world))
+        }
+        (_, hit) => hit,
+    })
+}
+
+fn ray_mesh_points(
+    points: &[[f64; 3]], triangles: &[Json], o: [f64; 3], d: [f64; 3],
+    limit: f64, front_faces_only: bool, blocked_origin: Option<&mut bool>, work: &mut usize,
+) -> mlua::Result<Option<(f64, [f64; 3])>> {
     let mut tris = Vec::with_capacity(triangles.len());
     for triangle in triangles {
-        let a = triangle
-            .as_array()
-            .filter(|a| a.len() == 3)
-            .ok_or_else(|| err("collision triangle requires three indices"))?;
-        let mut idx = [0usize; 3];
-        for i in 0..3 {
-            idx[i] = a[i]
-                .as_u64()
-                .filter(|n| *n < points.len() as u64)
-                .ok_or_else(|| err("collision triangle index out of range"))?
-                as usize
-        }
-        let u = [
-            points[idx[1]][0] - points[idx[0]][0],
-            points[idx[1]][1] - points[idx[0]][1],
-            points[idx[1]][2] - points[idx[0]][2],
-        ];
-        let v = [
-            points[idx[2]][0] - points[idx[0]][0],
-            points[idx[2]][1] - points[idx[0]][1],
-            points[idx[2]][2] - points[idx[0]][2],
-        ];
-        let cross = [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ];
-        let area = cross[0].hypot(cross[1]).hypot(cross[2]);
-        if !area.is_finite() || area <= 1e-12 {
-            return Err(err("ray query decoded mesh has a degenerate triangle"));
-        }
-        tris.push([points[idx[0]], points[idx[1]], points[idx[2]]]);
+        let indices = part_queries::checked_triangle(points, triangle, [1.; 3])?;
+        tris.push(indices.map(|i| points[i]));
     }
     let nearest = |tris: &[[[f64; 3]; 3]]| {
         let mut best = None;
@@ -545,16 +570,27 @@ fn ray_mesh(
         }
         best
     };
-    if !front_faces_only || !mesh_is_closed(&tris) {
+    if (!front_faces_only && blocked_origin.is_none()) || !mesh_is_closed(&tris) {
         return Ok(nearest(&tris));
     }
+    // A corner probe must start in free space, even when its ray is
+    // too short to reach the exit face. Open sheets enclose no volume.
+    if let Some(blocked) = blocked_origin {
+        let within_bounds = (0..3).all(|i| points.iter().any(|p| p[i] <= o[i])
+            && points.iter().any(|p| p[i] >= o[i]));
+        if within_bounds && mesh_contains(&tris, o, work)? {
+            *blocked = true;
+            return Ok(None);
+        }
+    }
+    if !front_faces_only { return Ok(nearest(&tris)); }
     // Every crossing along the whole ray, nearest first; an edge or vertex
     // shared by several triangles counts once.
     let mut hits: Vec<(f64, [f64; 3])> = tris
         .iter()
         .filter_map(|t| ray_triangle(o, d, t[0], t[1], t[2], f64::MAX))
         .collect();
-    if !hits.iter().any(|h| h.0 <= limit) {
+    if !hits.iter().any(|h| segment_distance(h.0, limit).is_some()) {
         return Ok(None);
     }
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -571,18 +607,43 @@ fn ray_mesh(
     } else {
         false // Starts on the surface and leaves through it.
     };
-    for (k, hit) in hits.into_iter().enumerate() {
-        if hit.0 > limit {
-            break;
-        }
+    for (k, (t, normal)) in hits.into_iter().enumerate() {
+        let Some(distance) = segment_distance(t, limit) else { break };
         if inside_after_first == (k % 2 == 0) {
-            return Ok(Some(hit));
+            return Ok(Some((distance, normal)));
         }
     }
     Ok(None)
 }
-/// Every edge shared by exactly two triangles (by vertex position), the same
-/// closed-manifold rule the part queries use for containment.
+type MeshPointKey = [u64; 3];
+type MeshEdges = std::collections::HashMap<(MeshPointKey, MeshPointKey), usize>;
+
+// A split edge and the chain opposite it have even endpoint parity
+// along their shared line. Unlike signed mass integration, ray and
+// overlap queries must also accept inconsistent triangle winding.
+fn closed_edges(edges: &MeshEdges) -> bool {
+    let mut odd = std::collections::HashSet::new();
+    for (&(a, b), &count) in edges {
+        match count {
+            2 => continue,
+            1 => {}
+            _ => return false,
+        }
+        let delta = sub3(b.map(f64::from_bits), a.map(f64::from_bits));
+        let length = length3(delta);
+        if !length.is_finite() || length == 0. { return false; }
+        // Keep exact vertex keys. Quantize only the unoriented direction
+        // to tolerate roundoff after posing a subdivided edge.
+        let mut axis = delta.map(|x| (x / length * 1e12).round() as i64);
+        if axis < [0; 3] { axis = axis.map(|x| -x); }
+        for endpoint in [a, b] {
+            let event = (endpoint, axis);
+            if !odd.remove(&event) { odd.insert(event); }
+        }
+    }
+    odd.is_empty()
+}
+
 fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
     let key = |v: [f64; 3]| v.map(|x| if x == 0. { 0 } else { x.to_bits() });
     let mut edges: std::collections::HashMap<([u64; 3], [u64; 3]), usize> =
@@ -594,7 +655,7 @@ fn mesh_is_closed(tris: &[[[f64; 3]; 3]]) -> bool {
             *edges.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
         }
     }
-    edges.values().all(|n| *n == 2)
+    closed_edges(&edges)
 }
 /// Odd/even containment along three skewed axes, majority vote (as in
 /// geometry_part_queries), so an axis that grazes an edge is outvoted.
@@ -652,6 +713,12 @@ where
     }
     Ok(best)
 }
+fn material_item(lua: &Lua, number: i64) -> mlua::Result<mlua::AnyUserData> {
+    let code = i32::try_from(number).map_err(|_| err("unknown $enum value"))?;
+    super::enums::enum_item_by_value(lua, "Material", code)?
+        .ok_or_else(|| err("unknown $enum value"))
+}
+
 fn material_value(v: &Json) -> mlua::Result<i64> {
     let n = v
         .get("$enum")
@@ -773,12 +840,18 @@ fn ray_snapshot_with_edits(
 }
 // Avoid deep-copying the occupancy and material arrays per query.
 // Projected nodes may still require the ordinary property decoder.
-fn terrain_geometry<'a>(w: &'a world::World, id: &str) -> mlua::Result<std::borrow::Cow<'a, Json>> {
+pub(super) fn terrain_geometry<'a>(w: &'a world::World, id: &str) -> mlua::Result<std::borrow::Cow<'a, Json>> {
     use std::borrow::Cow;
+    if !w.nodes.is_materialized(id) {
+        return w.nodes.projected(id)
+            .and_then(|p| p.raw().property("CollisionGeometry"))
+            .map(Cow::Owned)
+            .ok_or_else(|| err("Terrain collision geometry is unavailable"));
+    }
     if let Some(data) = w.nodes.get(id).and_then(|n| {
         n.local_overrides.get("CollisionGeometry").or_else(|| n.properties.get("CollisionGeometry"))
     }) {
-        if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
+        if matches!(data.get("kind").and_then(Json::as_str), Some("voxel_grid" | "triangle_mesh")) {
             return Ok(Cow::Borrowed(data));
         }
     }
@@ -845,23 +918,172 @@ fn snapshot_grid(data: &Json) -> mlua::Result<SnapshotGrid<'_>> {
     Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials })
 }
 
-pub(super) fn terrain_snapshot_boxes(
+pub(super) fn terrain_snapshot_colliders(
     ctx: &WorldRef, id: &str, limit: usize,
-    mut emit: impl FnMut([f64;3], [f64;3], i32),
+    mut emit: impl FnMut([f64;3], [f64;3], i32, Option<FixedGeometry>),
 ) -> bool {
-    let Ok(data) = world::get_property(ctx,id,"CollisionGeometry") else { return false };
+    let world = ctx.borrow();
+    let Ok(data) = terrain_geometry(&world, id) else { return false };
+    if data["kind"] == "triangle_mesh" {
+        if skip_terrain_mesh(&data, true) { return true; }
+        let Some(mesh) = FixedGeometry::from_terrain(ctx, id, &data) else { return false };
+        let (min, max) = mesh.translated_bounds([0.;3]);
+        let material = data.get("material").and_then(|v| material_value(v).ok())
+            .and_then(|v| i32::try_from(v).ok()).unwrap_or(256);
+        emit(min, max, material, Some(mesh));
+        return true;
+    }
+    collect_terrain_grid(&data, limit, None, |mat| (mat != terrain_voxels::MATERIAL_WATER).then_some(mat),
+        |min,max,mat| emit(min,max,mat,None))
+}
+
+// Prediction receives world vertices directly, or normalized vertices
+// with a part pose and scale. Water and solid surfaces share this transform.
+fn received_terrain_points(
+    data: &Json, pose: Option<([f64;3],[f64;9],[f64;3])>,
+) -> Option<Vec<[f64;3]>> {
+    let vertices = data["vertices"].as_array().filter(|v| v.len() <= 65_536)?;
+    let mut points = decode_mesh_points(vertices).ok()?;
+    if data["local_scaled"] == true {
+        let (origin,rotation,size) = pose?;
+        for point in &mut points {
+            let local = [0,1,2].map(|i| point[i]*size[i]);
+            *point = [0,1,2].map(|i| origin[i]+(0..3).map(|j| rotation[3*i+j]*local[j]).sum::<f64>());
+            if point.iter().any(|x| !x.is_finite() || x.abs()>f32::MAX as f64) { return None; }
+        }
+    }
+    Some(points)
+}
+
+pub(crate) fn received_water_shell(
+    data: &Json, pose: Option<([f64;3],[f64;9],[f64;3])>,
+) -> Option<FixedGeometry> {
+    let points = received_terrain_points(data, pose)?;
+    FixedGeometry::from_received_points(points,data)
+}
+
+pub(crate) fn received_terrain_faces(
+    data: &Json, pose: Option<([f64;3],[f64;9],[f64;3])>,
+    mut emit: impl FnMut([[f64;3];3]) -> Option<()>,
+) -> Option<()> {
+    if skip_terrain_mesh(data,true) { return Some(()); }
+    let triangles = data["triangles"].as_array().filter(|v| v.len() <= 131_072)?;
+    let points = received_terrain_points(data, pose)?;
+    // Opposite winding and cyclic permutations describe the same
+    // double-sided walk surface. Avoid a hash allocation on small meshes.
+    let mut seen = std::collections::HashSet::<[u32;3],foldhash::fast::RandomState>::default();
+    for face in triangles {
+        let ids = part_queries::checked_triangle(&points,face,[1.;3]).ok()?;
+        if triangles.len() > 1024 {
+            let mut key = ids.map(|i| i as u32);
+            key.sort_unstable();
+            if !seen.insert(key) { continue; }
+        }
+        emit(ids.map(|i| points[i]))?;
+    }
+    Some(())
+}
+
+// Preserve material lookup separately so alternating materials cannot
+// exhaust the solid collider budget.
+#[derive(Debug)]
+pub(crate) struct FloorGrid {
+    pub range: std::ops::Range<usize>,
+    origin: [f64;3],
+    pitch: [f64;3],
+    shape: [usize;3],
+    codes: Vec<u16>,
+}
+
+impl FloorGrid {
+    pub(crate) fn read(data: &Json, range: std::ops::Range<usize>, window: Option<([f64;3],f64)>) -> Option<Self> {
+        let g = snapshot_grid(data).ok()?;
+        let ranges = walk_ranges(&g, window);
+        let shape = ranges.each_ref().map(|axis| axis.len());
+        if shape.contains(&0) { return None; }
+        let origin = [0,1,2].map(|i| g.origin[i] + ranges[i].start as f64 * g.cell_size[i]);
+        let code = |raw: &Json| material_value(raw).ok().and_then(|n| u16::try_from(n).ok());
+        let common = data.get("material").and_then(code).unwrap_or(256);
+        // Keep a single code until a second solid material actually occurs.
+        // Empty and liquid cells never supply a floor contact.
+        let mut codes = Vec::new();
+        let mut first = None;
+        if let Some(values) = g.materials {
+            let [xs,ys,zs] = ranges;
+            let count = shape.iter().product();
+            for (x_offset,x) in xs.enumerate() {
+                for (y_offset,y) in ys.clone().enumerate() {
+                    let src = (x*g.shape[1]+y)*g.shape[2];
+                    let dst = (x_offset*shape[1]+y_offset)*shape[2];
+                    for (z_offset,z) in zs.clone().enumerate() {
+                        if g.occupancy[src+z].as_bool() != Some(true) { continue; }
+                        let mat = code(&values[src+z]).unwrap_or(common);
+                        if matches!(i32::from(mat), terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER) {
+                            continue;
+                        }
+                        let base = *first.get_or_insert(mat);
+                        if mat != base {
+                            if codes.is_empty() { codes.resize(count, base); }
+                            codes[dst+z_offset] = mat;
+                        }
+                    }
+                }
+            }
+        }
+        if codes.is_empty() {
+            let base = first.unwrap_or(common);
+            if base == 256 { return None; }
+            codes = vec![base];
+        }
+        Some(Self { range, origin, pitch:g.cell_size, shape, codes })
+    }
+
+    pub(crate) fn at(&self, point: [f64;3], lo: [f64;3], hi: [f64;3]) -> u16 {
+        if self.codes.len() == 1 { return self.codes[0]; }
+        let [x,y,z] = [0,1,2].map(|i| {
+            // An inclusive edge hit must stay inside the supporting run.
+            // Use its top cell even if the controller snapped to the face.
+            let coord = |value: f64| (value-self.origin[i])/self.pitch[i];
+            let last = coord(hi[i]).round()-1.;
+            let index = if i == 1 { last } else {
+                coord(point[i]).floor().max(coord(lo[i]).round()).min(last)
+            };
+            (index as usize).min(self.shape[i]-1)
+        });
+        self.codes[(x*self.shape[1]+y)*self.shape[2]+z]
+    }
+}
+
+pub(crate) fn terrain_walk_grid(
+    data: &Json, limit: usize, window: Option<([f64;3],f64)>,
+    emit: impl FnMut([f64;3], [f64;3], bool),
+) -> bool {
+    collect_terrain_grid(data, limit, window, |mat| Some(mat == terrain_voxels::MATERIAL_WATER), emit)
+}
+
+fn walk_ranges(grid: &SnapshotGrid<'_>, window: Option<([f64;3],f64)>) -> [std::ops::Range<usize>;3] {
+    query_ranges(grid, window.map(|(p,r)| WorldAabb {
+        low:p.map(|x| x-r), high:p.map(|x| x+r),
+    }))
+}
+
+fn collect_terrain_grid<T: Copy + Ord>(
+    data: &Json, limit: usize, window: Option<([f64;3],f64)>,
+    group: impl Fn(i32) -> Option<T>, emit: impl FnMut([f64;3], [f64;3], T),
+) -> bool {
     if data["kind"] != "voxel_grid" { return false; }
-    let Ok(SnapshotGrid { origin, cell_size, shape, occupancy, materials }) = snapshot_grid(&data)
-        else { return false };
+    let Ok(grid) = snapshot_grid(data) else { return false };
+    let ranges = walk_ranges(&grid, window);
+    let SnapshotGrid { origin, cell_size, shape, occupancy, materials } = grid;
     let common = data.get("material").and_then(|v| material_value(v).ok()).unwrap_or(256);
-    super::terrain_runs::collect_grid(shape.map(|n|0..n), origin, cell_size,
+    super::terrain_runs::collect_grid(ranges, origin, cell_size,
         |x,y,z| {
             let i = (x*shape[1]+y)*shape[2]+z;
             if occupancy[i].as_bool() != Some(true) { return None; }
             let mat = materials.and_then(|v|material_value(&v[i]).ok()).unwrap_or(common);
             let mat = i32::try_from(mat).unwrap_or(256);
-            (!matches!(mat, terrain_voxels::MATERIAL_AIR | terrain_voxels::MATERIAL_WATER)).then_some(mat)
-        }, limit, &mut emit).is_some()
+            if mat == terrain_voxels::MATERIAL_AIR { None } else { group(mat) }
+        }, limit, emit).is_some()
 }
 
 // Closed bounds: a cast exactly on a grid plane can touch either neighbor.
@@ -1020,14 +1242,12 @@ fn ray_box(
             far = b;
             ex = nb
         }
-        if near > far {
+        if near > far && segment_distance(near, far).is_none() {
             return None;
         }
     }
     let (t, n) = if near >= 0. { (near, en) } else { (far, ex) };
-    if !t.is_finite() || t < 0. || t > limit {
-        return None;
-    }
+    let t = segment_distance(t, limit)?;
     let world_n = [
         frame.rotation[0] * n[0] + frame.rotation[1] * n[1] + frame.rotation[2] * n[2],
         frame.rotation[3] * n[0] + frame.rotation[4] * n[1] + frame.rotation[5] * n[2],
@@ -1046,7 +1266,7 @@ fn leaves_part(local_normal: [f64; 3], local_direction: [f64; 3]) -> bool {
 }
 /// Physical radii for exact queries. Bounds-only APIs still use the full Size.
 #[inline]
-fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
+pub(super) fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
     match shape {
         0 => [half[0].min(half[1]).min(half[2]); 3],
         2 => {
@@ -1057,7 +1277,7 @@ fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
     }
 }
 
-fn ray_primitive(
+pub(super) fn ray_primitive(
     o: [f64; 3],
     d: [f64; 3],
     half: [f64; 3],
@@ -1085,11 +1305,8 @@ fn ray_primitive(
         let b = dot3(p, v);
         let mut best: Option<(f64, [f64; 3])> = None;
         let mut add = |t: f64, n: [f64; 3]| {
-            if t.is_finite()
-                && t >= 0.
-                && t <= limit
-                && best.as_ref().is_none_or(|(old, _)| t < *old)
-            {
+            let Some(t) = segment_distance(t, limit) else { return };
+            if best.as_ref().is_none_or(|(old, _)| t < *old) {
                 let length = n[0].hypot(n[1]).hypot(n[2]);
                 if length > 0. {
                     best = Some((t, [n[0] / length, n[1] / length, n[2] / length]))
@@ -1167,7 +1384,9 @@ fn ray_primitive(
             far = t;
             exit = n
         }
-        if near > far {
+        // At a shared edge the entering and leaving planes can round
+        // the same crossing in opposite directions.
+        if near > far && segment_distance(near, far).is_none() {
             return None;
         }
     }
@@ -1176,9 +1395,7 @@ fn ray_primitive(
     } else {
         (far, exit)
     };
-    if !t.is_finite() || t < 0. || t > limit {
-        return None;
-    }
+    let t = segment_distance(t, limit)?;
     let l = n[0].hypot(n[1]).hypot(n[2]);
     if l == 0. {
         None
@@ -1469,10 +1686,10 @@ pub(super) enum PartClass {
 #[inline]
 fn part_class_info(class_name: &str) -> PartClass {
     match class_name {
-        "Part" | "SpawnLocation" | "FlagStand" | "SkateboardPlatform" => PartClass::Part,
+        class if crate::collision_world::ShapeKind::has_shape(class) => PartClass::Part,
         "WedgePart" => PartClass::Primitive(3),
         "CornerWedgePart" => PartClass::Primitive(4),
-        "Seat" | "VehicleSeat" | "TrussPart" => PartClass::Primitive(1),
+        "VehicleSeat" | "TrussPart" => PartClass::Primitive(1),
         "MeshPart" | "UnionOperation" | "PartOperation" | "NegateOperation"
         | "IntersectOperation" | "TriangleMeshPart" => PartClass::TriangleMesh,
         "Terrain" => PartClass::Terrain,
@@ -1571,6 +1788,7 @@ pub(crate) struct RayCache {
 struct RayWindow {
     region: Option<WorldAabb>,
     populated: bool,
+    strict: bool,
     rows: Vec<u32>,
 }
 
@@ -1578,7 +1796,7 @@ impl RayWindow {
     const MIN_PARTS: usize = 512;
     const MAX_ROWS: usize = 512;
 
-    fn select(&mut self, parts: &[CachedPart], query: WorldAabb) -> bool {
+    fn select(&mut self, parts: &[CachedPart], query: WorldAabb, strict: bool) -> bool {
         if !self.region.is_some_and(|b| (0..3).all(|i| {
             b.low[i] <= query.low[i] && query.high[i] <= b.high[i]
         })) {
@@ -1590,8 +1808,11 @@ impl RayWindow {
             self.populated = false;
             return false;
         }
-        if !self.populated {
+        // Strict casts must still inspect distant malformed shapes and
+        // meshes. A strict window is safe for rays, not vice versa.
+        if !self.populated || (strict && !self.strict) {
             self.populated = true;
+            self.strict = strict;
             self.rows.clear();
             let region = self.region.unwrap();
             let limit = Self::MAX_ROWS.min(parts.len() / 2);
@@ -1599,6 +1820,8 @@ impl RayWindow {
                 // Non-default groups can require a slow-path check before
                 // culling, even for a part outside the spatial region.
                 if part.flags & (PREP_POSE | PREP_DEFAULT_GROUP) != (PREP_POSE | PREP_DEFAULT_GROUP)
+                    || (strict && (part.strict_shape < 0 || part.part_class() == PartClass::TriangleMesh
+                        || part.pos.iter().any(|v| v.abs() > f32::MAX as f64)))
                     || region.overlaps_center_extents(part.pos, part.ext)
                 {
                     self.rows.push(row as u32);
@@ -1774,6 +1997,13 @@ impl RayCache {
             (WorldAabb { low, high }).overlaps_center_extents(part.pos, part.ext)
     }
 
+    fn blast_candidates(&self, windowed: bool, bounds: WorldAabb) -> impl Iterator<Item = &CachedPart> {
+        // Include non-queryable parts and preserve the fallback for meshes.
+        self.candidates(windowed).filter(move |row| {
+            row.flags & PREP_POSE == 0 || bounds.overlaps_center_extents(row.pos, row.ext)
+        })
+    }
+
     pub(super) fn navigation_candidates(
         &self,
         low: [f64; 3],
@@ -1930,34 +2160,58 @@ impl RayCache {
         }
     }
 
+    fn select_window(world: &world::World, bounds: WorldAabb, strict: bool) -> bool {
+        if world.nodes.len() < RayWindow::MIN_PARTS { return false; }
+        let mut cache = world.ray_cache.borrow_mut();
+        let RayCache { parts, window, .. } = &mut *cache;
+        parts.len() >= RayWindow::MIN_PARTS && parts.len() <= u32::MAX as usize
+            && window.get_or_insert_with(Default::default).select(parts, bounds, strict)
+    }
+
+    // Bounds queries ignore Shape. Mesh rows with collision geometry do
+    // not store a ray pose, so recover their box via the original reader.
+    fn bounds_cull(
+        world: &world::World, row: &CachedPart, bounds: WorldAabb,
+        check_default_group: bool, force_fallback: bool,
+    ) -> FastCull {
+        if force_fallback {
+            return FastCull::Fallback;
+        }
+        if row.flags & PREP_POSE == 0 {
+            let Some(class) = world.nodes.class_name(&row.id) else { return FastCull::Culled };
+            return fast_cull_part(world, &row.id, class, row.part_class(), bounds,
+                ShapeMode::Ignore, true, true, false, check_default_group);
+        }
+        if check_default_group && row.flags & PREP_DEFAULT_GROUP == 0 {
+            return FastCull::Fallback;
+        }
+        if !bounds.overlaps_center_extents(row.pos, row.ext) {
+            return FastCull::Culled;
+        }
+        FastCull::Candidate(PartPose {
+            pos: row.pos, rot: row.rotation(), is_identity: row.flags & PREP_IDENTITY != 0,
+            size: row.size, ext: row.ext, shape: 1,
+        })
+    }
+
+    fn candidates(&self, windowed: bool) -> impl Iterator<Item = &CachedPart> {
+        let rows = windowed.then(|| self.window.as_ref().unwrap().rows.as_slice());
+        let count = rows.map_or(self.parts.len(), |r| r.len());
+        (0..count).map(move |i| &self.parts[rows.map_or(i, |r| r[i] as usize)])
+    }
+
     /// The same answer `fast_cull_part(world, id, class_name, part_class, query_aabb,
     /// ShapeMode::Strict, false, false, true, check_default_group)` gives (the
     /// GetPartsInPart, ArePartsTouchingOthers and shapecast form), from the rows a
     /// `refresh` from `world` just brought up to date.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn strict_cull(
-        &self,
-        world: &world::World,
-        id: &str,
-        class_name: &str,
-        part_class: PartClass,
+    fn strict_cull(
+        part: &CachedPart,
         query_aabb: WorldAabb,
         check_default_group: bool,
     ) -> FastCull {
-        let Some(part) = self.find(id).map(|row| &self.parts[row]) else {
-            return fast_cull_part(
-                world,
-                id,
-                class_name,
-                part_class,
-                query_aabb,
-                ShapeMode::Strict,
-                false,
-                false,
-                true,
-                check_default_group,
-            );
-        };
+        #[cfg(test)]
+        STRICT_VISITS.with(|v| v.set(v.get()+1));
+        let part_class = part.part_class();
         match part_class {
             PartClass::NotPart => return FastCull::Culled,
             PartClass::Terrain | PartClass::TriangleMesh => return FastCull::Fallback,
@@ -2014,6 +2268,11 @@ impl RayCache {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static STRICT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 fn parse_size_ref(v: &Json) -> Option<[f64; 3]> {
     let a = v.get("$vector3")?.as_array()?;
@@ -2029,6 +2288,19 @@ fn parse_size_ref(v: &Json) -> Option<[f64; 3]> {
         x[i] = val;
     }
     Some(x)
+}
+
+#[test]
+fn query_frames_distinguish_absent_and_invalid_rotations() {
+    let position = json!({"position":[1,2,3]});
+    assert_eq!(parse_frame_inner(&position).unwrap().1, IDENTITY_ROT);
+    assert_eq!(parse_frame_ref(&position, true).unwrap().1, IDENTITY_ROT);
+    for mut raw in [json!({"rotation_id":1}), json!({"rotation_id":99}),
+                    json!({"rotation":"bad"}), json!({"rotation_id":0,"packed_rotation":"zz"})] {
+        raw["position"] = json!([1,2,3]);
+        assert!(parse_frame_inner(&raw).is_err());
+        assert!(parse_frame_ref(&json!({"$cframe":raw}), false).is_none());
+    }
 }
 
 #[inline]
@@ -2053,9 +2325,7 @@ fn parse_frame_ref(v: &Json, allow_untagged: bool) -> Option<([f64; 3], [f64; 9]
     // A rotation id or packed quaternion instead of nine numbers (see
     // `parse_frame_inner`).
     let Some(rot_val) = inner.get("rotation").filter(|value| value.is_array()) else {
-        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
-            return Some((pos, IDENTITY_ROT, true));
-        };
+        let rot = super::cframe::compact_or_position_only(inner.as_object()?)?;
         let is_identity = validate_rotation(&rot).ok()?;
         return Some((pos, rot, is_identity));
     };
@@ -2109,20 +2379,8 @@ fn received_joint_field<'a>(node: &'a world::Node, key: &str) -> Option<&'a Json
 fn parse_shape_json(v: &Json, mode: ShapeMode) -> Option<i64> {
     match mode {
         ShapeMode::Ignore => Some(1),
-        ShapeMode::Lenient => Some(
-            v.get("$enum")
-                .and_then(|e| e.get("value"))
-                .and_then(Json::as_i64)
-                .unwrap_or(1),
-        ),
-        ShapeMode::Strict => {
-            let kind = v
-                .get("$enum")
-                .and_then(|e| e.get("value"))
-                .or(Some(v))
-                .and_then(Json::as_i64)?;
-            (0..=4).contains(&kind).then_some(kind)
-        }
+        ShapeMode::Lenient => Some(crate::collision_world::ShapeKind::part_type(v).unwrap_or(1)),
+        ShapeMode::Strict => crate::collision_world::ShapeKind::part_type(v),
     }
 }
 
@@ -2146,10 +2404,8 @@ fn read_projected_size_and_frame(
             .then_some(s)
     };
 
-    let size = if raw.has_property("Size") {
-        raw.property_vec3("Size").and_then(check_size)?
-    } else if proj.class_property_type("size") == Some(22) && raw.has_property("size") {
-        raw.property_vec3("size").and_then(check_size)?
+    let size = if let Some(key) = proj.size_key().ok()? {
+        raw.property_vec3(key).and_then(check_size)?
     } else if class_name == "Terrain" {
         [2048., 512., 2048.]
     } else {
@@ -2167,7 +2423,7 @@ fn read_projected_size_and_frame(
 
     let (pos, rot, is_identity) = if !raw.has_property("ReplicationPV") {
         if raw.has_property("CFrame") {
-            if let Some((pos, opt_rot)) = raw.property_cframe("CFrame") {
+            if let Some((pos, opt_rot)) = proj.property_cframe("CFrame") {
                 if !pos.iter().all(|x| x.is_finite()) {
                     return None;
                 }
@@ -2198,6 +2454,8 @@ fn read_projected_size_and_frame(
                 return None;
             }
         }
+    } else if let Some((pos, rot)) = proj.projected_cframe() {
+        (pos, rot, validate_rotation(&rot).ok()?)
     } else if let Some(norm) = proj.property("CFrame").ok().flatten() {
         parse_frame_ref(&norm, false)?
     } else if class_name == "Terrain"
@@ -2292,9 +2550,8 @@ fn read_part_shape_fast(
             if !world.nodes.is_materialized(id) {
                 let proj = world.nodes.projected(id)?;
                 let raw = proj.raw();
-                let key = if raw.has_property("Shape") { "Shape" }
-                    else if raw.has_property("shape") { "shape" }
-                    else { return Some(1) };
+                let key = crate::physics_properties::latest_key(raw, "Shape", "shape");
+                if !raw.has_property(key) { return Some(1); }
                 if let Some(n) = raw.property_i64(key) {
                     return match mode {
                         ShapeMode::Ignore => Some(1),
@@ -2311,8 +2568,10 @@ fn read_part_shape_fast(
                     .local_overrides
                     .get("Shape")
                     .or_else(|| received_joint_field(node, "Shape"))
-                    .or_else(|| node.properties.get("Shape"))
-                    .or_else(|| node.properties.get("shape"))
+                    .or_else(|| {
+                        let key = if world::newer_wire(node, "Shape", "shape") { "shape" } else { "Shape" };
+                        node.properties.get(key)
+                    })
                 else {
                     return Some(1);
                 };
@@ -2395,7 +2654,8 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
             return true;
         };
         let raw = proj.raw();
-        if raw.has_property("CollisionGroup") {
+        if raw.has_property("CollisionGroup") && crate::physics_properties::latest_key(
+            raw,"CollisionGroup","CollisionGroupReplicate") == "CollisionGroup" {
             return raw
                 .property_cow_str("CollisionGroup")
                 .is_some_and(|s| s.as_ref() == "Default");
@@ -2417,6 +2677,7 @@ fn part_has_default_group_fast(world: &world::World, id: &str) -> bool {
 }
 
 fn node_has_default_group(node: &world::Node) -> bool {
+    if world::newer_group_wire(node) { return false; }
     if let Some(v) = node
         .local_overrides
         .get("CollisionGroup")
@@ -2550,6 +2811,7 @@ impl<'a> IdSet<'a> {
 }
 
 struct CompiledFilter<'a> {
+    require_clear_origin: bool,
     exact_exclude: bool,
     exclude: IdSet<'a>,
     include: IdSet<'a>,
@@ -2605,6 +2867,7 @@ impl<'a> CompiledFilter<'a> {
 
         Ok(Self {
             exact_exclude: false,
+            require_clear_origin: false,
             exclude,
             include,
             include_active: f.include_active,
@@ -2804,6 +3067,24 @@ fn read_bool_prop_fast(world: &world::World, id: &str, key: &str) -> Option<bool
         .and_then(|v| v.as_bool())
 }
 
+fn projected_group_name(raw: std::borrow::Cow<'_, str>) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    // Strip the one-byte group ID only when the remaining name is valid UTF-8.
+    if !raw.is_char_boundary(1) {
+        return None;
+    }
+    if raw.len() == 1 || &raw[1..] == "Default" {
+        return Some(Cow::Borrowed("Default"));
+    }
+    Some(match raw {
+        Cow::Borrowed(s) => Cow::Borrowed(&s[1..]),
+        Cow::Owned(mut s) => {
+            s.remove(0);
+            Cow::Owned(s)
+        }
+    })
+}
+
 fn read_collision_group_cow<'w>(
     world: &'w world::World,
     id: &str,
@@ -2814,7 +3095,8 @@ fn read_collision_group_cow<'w>(
             return std::borrow::Cow::Borrowed("Default");
         };
         let raw = proj.raw();
-        if let Some(s) = raw.property_cow_str("CollisionGroup") {
+        if let Some(s) = raw.property_cow_str("CollisionGroup").filter(|_|
+            crate::physics_properties::latest_key(raw,"CollisionGroup","CollisionGroupReplicate") == "CollisionGroup") {
             return if s.as_ref() == "Default" {
                 std::borrow::Cow::Borrowed("Default")
             } else {
@@ -2822,18 +3104,10 @@ fn read_collision_group_cow<'w>(
             };
         }
         if raw.has_property("CollisionGroupReplicate") {
-            if let Some(s) = raw.property_cow_str("CollisionGroupReplicate") {
-                let bytes = s.as_bytes();
-                if bytes.len() == 1 {
-                    return std::borrow::Cow::Borrowed("Default");
-                }
-                if let Ok(name) = std::str::from_utf8(&bytes[1..]) {
-                    return if name == "Default" {
-                        std::borrow::Cow::Borrowed("Default")
-                    } else {
-                        std::borrow::Cow::Owned(name.to_owned())
-                    };
-                }
+            if let Some(name) = raw.property_cow_str("CollisionGroupReplicate")
+                .and_then(projected_group_name)
+            {
+                return name;
             }
             if let Some(v) = raw.property("CollisionGroupReplicate") {
                 if let Ok(Some(decoded)) =
@@ -2859,6 +3133,7 @@ fn read_collision_group_cow<'w>(
             .local_overrides
             .get("CollisionGroup")
             .or_else(|| node.properties.get("CollisionGroup"))
+            .filter(|_| !world::newer_group_wire(node))
         {
             if let Some(s) = v.as_str() {
                 return std::borrow::Cow::Borrowed(s);
@@ -2961,31 +3236,49 @@ fn single_return(value: Value) -> MultiValue {
 
 /// March a single ray against candidate parts in `root`. Shared by
 /// `Workspace:Raycast`, `FindPartOnRay*`, and the local mouse/VirtualUser pick.
-pub(crate) struct RayPick<M = Json> {
+pub(crate) struct RayPick<M = i64> {
     pub distance: f64,
     pub id: String,
     pub normal: [f64; 3],
     pub material: M,
 }
 
+// Collision fidelity changes the test shape, not the hit material. Avoid
+// cloning a decoded triangle array just to read its material field.
+pub(super) fn part_hit_material(world: &world::World, id: &str) -> mlua::Result<i64> {
+    let local = world::local_data(world, id);
+    if let Some(value) = local.and_then(|n| n.local_overrides.get("Material")) {
+        return material_value(value);
+    }
+    if world.nodes.class_name(id).is_some_and(|c| part_class_info(c) == PartClass::TriangleMesh) {
+        let stored = local.and_then(|n| n.local_overrides.get("CollisionGeometry")
+            .or_else(|| n.properties.get("CollisionGeometry")));
+        if let Some(data) = stored {
+            if let Some(value) = data.get("material") {
+                return material_value(value);
+            }
+        } else if let Ok(data) = world::get_property_from_world(world, id, "CollisionGeometry") {
+            if let Some(value) = data.get("material") {
+                return material_value(value);
+            }
+        }
+    }
+    material_value(&world::get_property_from_world(world, id, "Material")?)
+}
+
 impl RayPick<Option<Json>> {
     fn resolve(self, world: &world::World) -> RayPick {
-        let material = self.material.unwrap_or_else(|| {
-            world::get_property_from_world(world, &self.id, "Material").unwrap_or_else(|_| plastic_material())
-        });
+        let material = self.material_number(world);
         RayPick { id: self.id, distance: self.distance, normal: self.normal, material }
     }
 
-    // The legacy tuple only needs the enum number. A script's local
+    // Keep only the cast-time material code. A script's local
     // Material override is the authoritative value even on received parts.
     fn material_number(&self, world: &world::World) -> i64 {
-        if let Some(v) = self.material.as_ref()
-            .or_else(|| world::local_fields(world, &self.id)?.get("Material"))
-        {
+        if let Some(v) = self.material.as_ref() {
             return material_value(v).unwrap_or(256);
         }
-        world::get_property_from_world(world, &self.id, "Material")
-            .and_then(|v| material_value(&v)).unwrap_or(256)
+        part_hit_material(world, &self.id).unwrap_or(256)
     }
 }
 
@@ -3002,7 +3295,17 @@ fn cast_ray_in_world(
     work: &mut usize,
 ) -> mlua::Result<Option<RayPick<Option<Json>>>> {
     let cf = CompiledFilter::new(filter, groups)?;
-    cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |_| true)
+    match cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |_| true)? {
+        RayScan::Clear(hit) => Ok(hit),
+        RayScan::Blocked => Ok(None),
+    }
+}
+
+// A miss can still be filled by a moving body. A blocked footprint
+// origin invalidates the entire ray, regardless of candidate order.
+enum RayScan {
+    Clear(Option<RayPick<Option<Json>>>),
+    Blocked,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3010,20 +3313,13 @@ fn cast_ray_selected(
     ctx: &WorldRef, world: &world::World, root: &str, origin: [f64; 3],
     direction: [f64; 3], length: f64, cf: &CompiledFilter<'_>, work: &mut usize,
     accept: impl Fn(&CachedPart) -> bool,
-) -> mlua::Result<Option<RayPick<Option<Json>>>> {
+) -> mlua::Result<RayScan> {
     if cf.impossible {
-        return Ok(None);
+        return Ok(RayScan::Clear(None));
     }
     RayCache::refresh(world);
-    let use_window = if !cf.blocks_fast_cull() && world.nodes.len() >= RayWindow::MIN_PARTS {
-        let mut cache = world.ray_cache.borrow_mut();
-        let RayCache { parts, window, .. } = &mut *cache;
-        parts.len() >= RayWindow::MIN_PARTS && parts.len() <= u32::MAX as usize
-            && window.get_or_insert_with(Default::default)
-                .select(parts, WorldAabb::from_ray(origin, direction, length))
-    } else {
-        false
-    };
+    let use_window = !cf.blocks_fast_cull()
+        && RayCache::select_window(world, WorldAabb::from_ray(origin, direction, length), false);
     let cache = world.ray_cache.borrow();
     if use_window {
         let rows = &cache.window.as_ref().unwrap().rows;
@@ -3032,6 +3328,122 @@ fn cast_ray_selected(
     } else {
         cast_ray_rows(ctx, world, root, origin, direction, length, cf, work, cache.parts.iter().filter(|p| accept(p)))
     }
+}
+
+pub(super) fn terrain_mesh_material(world: &world::World, id: &str, data: &Json) -> mlua::Result<i64> {
+    let raw = data.get("material").ok_or_else(|| err("Terrain hit material is unavailable"))?;
+    let code = material_value(raw)?;
+    Ok(terrain_materials::QuerySlots::read(world, id).snapshot_code(code))
+}
+
+// Filter only the received mesh. Sparse edits on the same Terrain may
+// contain solid surfaces, and voxel snapshots have per-cell materials.
+pub(super) fn skip_terrain_mesh(data: &Json, ignore_water: bool) -> bool {
+    if data.get("kind").and_then(Json::as_str) != Some("triangle_mesh") {
+        return false;
+    }
+    match data.get("material").and_then(|v| material_value(v).ok()) {
+        Some(1792) => true,
+        Some(2048) => ignore_water,
+        _ => false,
+    }
+}
+
+// Resolve projected collision data once per batch, not once per cast point.
+pub(super) fn camera_terrain<'a>(
+    ctx: &'a WorldRef, world: &'a world::World, id: &'a str, origin: [f64; 3],
+    count: usize, work: &mut usize,
+) -> mlua::Result<Option<impl Fn([f64; 3], f64, &mut usize) -> mlua::Result<Option<f64>> + 'a>> {
+    let data = terrain_geometry(world, id).ok().filter(|data| !skip_terrain_mesh(data, true));
+    if data.is_none() && !terrain_voxels::terrain_has_sparse_voxels(ctx, id) {
+        return Ok(None);
+    }
+    let mesh = data.as_deref().filter(|d| count > 1 && d["kind"] == "triangle_mesh")
+        .map(|d| FixedGeometry::terrain_rays(ctx, id, d, origin, count, work)).transpose()?;
+    Ok(Some(move |direction, limit, work: &mut usize| {
+        let snapshot = if mesh.is_some() { None } else { data.as_deref() };
+        let distance = ray_terrain(ctx, world, id, snapshot, origin, direction, limit, true, None, work)?
+            .map(|(distance, _, _)| distance);
+        if let Some(trace) = &mesh {
+            return Ok(trace(direction, distance.unwrap_or(limit), work)?.or(distance));
+        }
+        Ok(distance)
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ray_terrain(
+    ctx: &WorldRef,
+    world: &world::World,
+    id: &str,
+    data: Option<&Json>,
+    origin: [f64; 3],
+    direction: [f64; 3],
+    cur_limit: f64,
+    ignore_water: bool,
+    blocked_origin: Option<&mut bool>,
+    work: &mut usize,
+) -> mlua::Result<Option<(f64, [f64; 3], Json)>> {
+    let sparse_hit = terrain_voxels::raycast_terrain_grid(
+        ctx,
+        id,
+        origin,
+        direction,
+        cur_limit,
+        ignore_water,
+        work,
+    )?;
+    let snap_limit = sparse_hit.as_ref().map_or(cur_limit, |(t, _, _)| *t);
+    let snap_hit = match data.filter(|d| !skip_terrain_mesh(d, ignore_water)) {
+        Some(data) => match data.get("kind").and_then(Json::as_str) {
+            Some("voxel_grid") => ray_snapshot_with_edits(
+                data,
+                origin,
+                direction,
+                snap_limit,
+                ignore_water,
+                work,
+                |point, normal| terrain_voxels::edited_ray_class(
+                    ctx, id, point, normal, ignore_water,
+                ),
+            )?.map(|(t, n, mat)| {
+                let code = mat["$enum"]["value"].as_i64().unwrap_or(256);
+                let resolved = terrain_materials::QuerySlots::read(world, id).snapshot_code(code);
+                let material = if resolved == code { mat } else {
+                    json!({"$enum":{"type":"Material","value":resolved}})
+                };
+                (t, n, material)
+            }),
+            Some("triangle_mesh") => {
+                let edited_water = data.get("material").and_then(|v| material_value(v).ok()) == Some(2048)
+                    && (data.get("__DrainedWaterCells").is_some() || terrain_has_sparse_voxels(ctx,id));
+                let shell = edited_water.then(|| terrain_voxels::water::edited_shell(ctx,id)).flatten();
+                let hit = if let Some(shell) = shell {
+                    shell.ray(ctx,id,origin,direction,snap_limit,blocked_origin,work)?
+                } else {
+                    ray_mesh(ctx, id, data, origin, direction, snap_limit, false, blocked_origin, work)?
+                };
+                hit.map(|(t, n)| {
+                    let material = terrain_mesh_material(world, id, data)
+                        .map(|code| json!({"$enum":{"type":"Material","value":code}}))
+                        .unwrap_or(Json::Null);
+                    (t, n, material)
+                })
+            }
+            _ => {
+                return Err(err(
+                    "ray query Terrain collision geometry is unavailable",
+                ))
+            }
+        },
+        None => None,
+    };
+    Ok(match (sparse_hit, snap_hit) {
+        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3045,7 +3457,7 @@ fn cast_ray_rows<'a>(
     cf: &CompiledFilter<'_>,
     work: &mut usize,
     parts: impl Iterator<Item = &'a CachedPart>,
-) -> mlua::Result<Option<RayPick<Option<Json>>>> {
+) -> mlua::Result<RayScan> {
     let check_default_group = cf.needs_default_group_check;
     let force_fallback_for_group = cf.blocks_fast_cull();
 
@@ -3075,14 +3487,16 @@ fn cast_ray_rows<'a>(
     };
 
     let cast_hulls = |id: &'a str, limit: &mut f64, bounds: &mut WorldAabb,
-                      result: &mut Option<Hit<'a>>, budget: &mut usize| -> mlua::Result<()> {
-        let hit = FixedGeometry::ray_hull(ctx, id, origin, direction, *limit, budget)?;
+                      result: &mut Option<Hit<'a>>, budget: &mut usize| -> mlua::Result<bool> {
+        let mut blocked = false;
+        let hit = FixedGeometry::ray_hull(ctx, id, origin, direction, *limit, budget,
+            cf.require_clear_origin.then_some(&mut blocked))?;
         if let Some((distance, normal)) = hit.filter(|(d, _)| better(*d, id, result)) {
             *limit = distance;
             *bounds = WorldAabb::from_ray(origin, direction, distance);
             *result = Some((distance, id, normal, None));
         }
-        Ok(())
+        Ok(blocked)
     };
 
     for part in parts {
@@ -3129,7 +3543,7 @@ fn cast_ray_rows<'a>(
                 // Replicated hulls fit the cached bounds. Decode only after
                 // the ray and instance filters have accepted this candidate.
                 if part_class == PartClass::TriangleMesh && has_physical_config(world,id) {
-                    cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)?;
+                    if cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)? { return Ok(RayScan::Blocked); }
                     continue;
                 }
                 let delta = [
@@ -3142,6 +3556,9 @@ fn cast_ray_rows<'a>(
                 } else {
                     (mul_t(pose.rot, delta), mul_t(pose.rot, direction))
                 };
+                if cf.require_clear_origin && contains_probe(origin, pose.pos, pose.rot, pose.half(), pose.shape) {
+                    return Ok(RayScan::Blocked);
+                }
                 let Some((distance, local_normal)) =
                     ray_primitive(local_o, local_d, collision_half(pose.half(), pose.shape), pose.shape, cur_limit)
                 else {
@@ -3179,58 +3596,16 @@ fn cast_ray_rows<'a>(
                     continue;
                 }
                 if part_class == PartClass::Terrain {
-                    let sparse_hit = terrain_voxels::raycast_terrain_grid(
-                        ctx,
-                        id,
-                        origin,
-                        direction,
-                        cur_limit,
-                        cf.ignore_water,
-                        work,
+                    if cf.require_clear_origin && terrain_voxels::solid_at(ctx, world, id, origin) {
+                        return Ok(RayScan::Blocked);
+                    }
+                    let mut blocked = false;
+                    let hit = ray_terrain(
+                        ctx, world, id, terrain_geometry(world, id).ok().as_deref(),
+                        origin, direction, cur_limit, cf.ignore_water,
+                        cf.require_clear_origin.then_some(&mut blocked), work,
                     )?;
-                    let snap_limit = sparse_hit.as_ref().map_or(cur_limit, |(t, _, _)| *t);
-                    let snap_hit = match terrain_geometry(world, id)
-                    {
-                        Ok(data) => match data.get("kind").and_then(Json::as_str) {
-                            Some("voxel_grid") => ray_snapshot_with_edits(
-                                &data,
-                                origin,
-                                direction,
-                                snap_limit,
-                                cf.ignore_water,
-                                work,
-                                |point, normal| terrain_voxels::edited_ray_class(
-                                    ctx, id, point, normal, cf.ignore_water,
-                                ),
-                            )?.map(|(t, n, mat)| {
-                                let code = mat["$enum"]["value"].as_i64().unwrap_or(256);
-                                let resolved = terrain_materials::QuerySlots::read(world, id).snapshot_code(code);
-                                let material = if resolved == code { mat } else {
-                                    json!({"$enum":{"type":"Material","value":resolved}})
-                                };
-                                (t, n, material)
-                            }),
-                            Some("triangle_mesh") => {
-                                ray_mesh(ctx, id, &data, origin, direction, snap_limit, false, work)?.map(
-                                    |(t, n)| {
-                                        (t, n, data.get("material").cloned().unwrap_or(Json::Null))
-                                    },
-                                )
-                            }
-                            _ => {
-                                return Err(err(
-                                    "ray query Terrain collision geometry is unavailable",
-                                ))
-                            }
-                        },
-                        Err(_) => None,
-                    };
-                    let hit = match (sparse_hit, snap_hit) {
-                        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
+                    if blocked { return Ok(RayScan::Blocked); }
                     if let Some((distance, normal, material)) = hit {
                         if better(distance, id, &best) {
                             let material = if material.is_null() { plastic_material() } else { material };
@@ -3251,11 +3626,14 @@ fn cast_ray_rows<'a>(
                     // oriented primitive path below.
                     if fidelity != Some(2) {
                         if let Ok(data) = world::get_property_from_world(world, id, "CollisionGeometry") {
+                            let mut blocked = false;
+                            let check = cf.require_clear_origin.then_some(&mut blocked);
                             let hit = if fidelity == Some(1) {
-                                FixedGeometry::ray_hull(ctx, id, origin, direction, cur_limit, work)?
+                                FixedGeometry::ray_hull(ctx, id, origin, direction, cur_limit, work, check)?
                             } else {
-                                ray_mesh(ctx, id, &data, origin, direction, cur_limit, true, work)?
+                                ray_mesh(ctx, id, &data, origin, direction, cur_limit, true, check, work)?
                             };
+                            if blocked { return Ok(RayScan::Blocked); }
                             if let Some((distance, normal)) = hit.filter(|(d, _)| better(*d, id, &best)) {
                                 cur_limit = distance;
                                 ray_aabb = WorldAabb::from_ray(origin, direction, cur_limit);
@@ -3274,7 +3652,7 @@ fn cast_ray_rows<'a>(
                     continue;
                 }
                 if part_class == PartClass::TriangleMesh && has_physical_config(world,id) {
-                    cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)?;
+                    if cast_hulls(id, &mut cur_limit, &mut ray_aabb, &mut best, work)? { return Ok(RayScan::Blocked); }
                     continue;
                 }
                 let delta = [
@@ -3286,6 +3664,9 @@ fn cast_ray_rows<'a>(
                 let local_d = mul_t(frame.rotation, direction);
                 let shape = read_part_shape_fast(world, id, part_class, ShapeMode::Lenient)
                     .unwrap_or(1);
+                if cf.require_clear_origin && contains_probe(origin, frame.position, frame.rotation, half, shape) {
+                    return Ok(RayScan::Blocked);
+                }
                 let Some((distance, local_normal)) =
                     ray_primitive(local_o, local_d, collision_half(half, shape), shape, cur_limit)
                 else {
@@ -3314,12 +3695,12 @@ fn cast_ray_rows<'a>(
         }
     }
 
-    Ok(best.map(|(distance, id, normal, material)| RayPick {
+    Ok(RayScan::Clear(best.map(|(distance, id, normal, material)| RayPick {
         distance,
         id: id.to_owned(),
         normal,
         material,
-    }))
+    })))
 }
 
 fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -3346,10 +3727,6 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
     if full_length == 0. || !full_length.is_finite() {
         return Ok(single_return(Value::Nil));
     }
-    for x in &mut direction {
-        *x /= full_length
-    }
-    let length = full_length.min(MAX_DISTANCE);
     let filter = if let Some(value) = arg2.as_ref().filter(|v| !matches!(v, Value::Nil)) {
         if !misc_values::query_params_belongs_to(value, ctx) {
             return Err(err("RaycastParams belongs to another world"));
@@ -3364,10 +3741,16 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
         Filter::default()
     };
     if filter.margin != 0. {
-        return Err(err(
-            "Raycast Margin is unavailable; use Spherecast for explicit sphere casting",
-        ));
+        part_queries::validate_root(ctx, root, "Raycast")?;
+        // A ray has no intrinsic size for SizeGradient to scale.
+        let radius = filter.margin;
+        let filter = Filter { margin: 0., size_gradient: 0., ..filter };
+        return part_queries::sweep_sphere(lua, ctx, root, origin, radius, direction, filter);
     }
+    for x in &mut direction {
+        *x /= full_length
+    }
+    let length = full_length.min(MAX_DISTANCE);
 
     let best = {
         let world = ctx.borrow();
@@ -3510,21 +3893,87 @@ impl SensorFilter {
     }
 }
 
+// Footprint corners can reach into walls beyond the character capsule.
+// Match the controller's containment test after ray and collision filtering.
+fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: [f64; 3], shape: i64) -> bool {
+    use crate::collision_world::{Collider, ShapeKind};
+    Collider::from_half(ShapeKind::of("Part", Some(shape)), center, rotation, half, false).contains(origin)
+}
+
+/// Split ladder scans at nearby part boundaries. The caller's
+/// regular grid still samples curved surfaces and gaps inside mesh bounds.
+/// Also report whether a truss could intersect this scan. If the boundary
+/// budget runs out, unseen candidates can still include a truss.
+pub(crate) fn ladder_cuts(
+    ctx: &WorldRef, origin: [f64; 3], dir: [f64; 3], reach: f64, height: f64,
+    moving: Option<(&SensorScene<'_>, usize)>, cuts: &mut [f64],
+) -> (usize, bool) {
+    let world = ctx.borrow();
+    let any_truss = world.nodes.class_count(&["TrussPart"]) != 0;
+    RayCache::refresh(&world);
+    let mut bounds = WorldAabb::from_ray(origin, dir, reach);
+    bounds.high[1] += height;
+    let window = RayCache::select_window(&world, bounds, false);
+    let cache = world.ray_cache.borrow();
+    let mut n = 0;
+    let mut nearby = false;
+    let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3]| {
+        if row.flags & PREP_POSE == 0 {
+            nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
+            return true;
+        }
+        if !bounds.overlaps_center_extents(pos, ext) { return true; }
+        nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
+        let mut cut = |y: f64| {
+            if y <= origin[1] || y >= origin[1]+height { return true; }
+            if n == cuts.len() { return false; }
+            cuts[n] = y;
+            n += 1;
+            true
+        };
+        if dir[1] != 0. || rot[3].abs().max(rot[5].abs()) > 1e-7 {
+            crate::humanoid_motion::rung_faces(origin, dir, reach, pos, rot, scale3(row.size, 0.5))
+                .flatten().all(cut)
+        } else {
+            cut(pos[1]-ext[1]) && cut(pos[1]+ext[1])
+        }
+    };
+    if let Some((scene, owner)) = moving {
+        for pose in &scene.poses {
+            if pose.owner == owner { continue; }
+            let Some(i) = cache.find(pose.id) else { continue };
+            let row = &cache.parts[i];
+            if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false)) {
+                return (n, any_truss);
+            }
+        }
+    }
+    for row in cache.candidates(window) {
+        if moving.is_some_and(|(s,_)| s.displaced.contains(row.id.as_ref())) {
+            continue;
+        }
+        if !add(row, row.pos, row.rotation(), row.ext) { return (n, any_truss); }
+    }
+    (n, nearby)
+}
+
 /// Share the compiled filter and geometry budget across a sensor's full
 /// footprint or vertical ladder scan.
 pub(crate) fn sensor_rays<'a>(
     ctx: &'a WorldRef, root: &'a str, query: &'a SensorFilter, length: f64,
     moving: Option<(&'a SensorScene<'a>, usize)>,
-) -> mlua::Result<impl FnMut([f64; 3], [f64; 3]) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
+) -> mlua::Result<impl FnMut([f64; 3], [f64; 3], bool) -> mlua::Result<Option<RayPick<i64>>> + 'a> {
     let world = ctx.borrow();
     let mut cf = CompiledFilter::new(&query.filter, Some(&query.groups))?;
     // Assembly membership and collision pairs name individual parts.
     // Only a character exclusion should extend to descendants.
     cf.exact_exclude = true;
     let mut work = 0;
-    Ok(move |origin, direction| {
-        let mut hit = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
-            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?;
+    Ok(move |origin, direction, corner| {
+        cf.require_clear_origin = corner;
+        let RayScan::Clear(mut hit) = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
+            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?
+        else { return Ok(None) };
         if let Some((scene, owner)) = moving.filter(|_| !cf.impossible) {
             // Map the ray into each moving part's original frame. This keeps
             // mesh, wedge, group and material tests identical to a world ray.
@@ -3538,23 +3987,30 @@ pub(crate) fn sensor_rays<'a>(
                 let rotate = |r: [f64; 9], v: [f64; 3]| {
                     std::array::from_fn(|j| r[j*3]*v[0]+r[j*3+1]*v[1]+r[j*3+2]*v[2])
                 };
-                let into_old = |v| rotate(row.rotation(), mul_t(pose.rot, v));
-                let start = add3(row.pos, into_old(sub3(origin, pose.pos)));
+                // Detailed meshes use fallback rows. Their pose fields can
+                // be empty or left over from before a geometry change.
+                let (old_pos, old_rot) = if row.flags & PREP_POSE != 0 {
+                    (row.pos, row.rotation())
+                } else {
+                    let frame = read_frame(&world::get_property_from_world(&world, pose.id, "CFrame")?)?;
+                    (frame.position, frame.rotation)
+                };
+                let into_old = |v| rotate(old_rot, mul_t(pose.rot, v));
+                let start = add3(old_pos, into_old(sub3(origin, pose.pos)));
                 let limit = hit.as_ref().map_or(length.min(MAX_DISTANCE), |h| h.distance);
-                if let Some(mut candidate) = cast_ray_rows(ctx, &world, root, start,
-                    into_old(direction), limit, &cf, &mut work, std::iter::once(row))? {
+                let RayScan::Clear(candidate) = cast_ray_rows(ctx, &world, root, start,
+                    into_old(direction), limit, &cf, &mut work, std::iter::once(row))?
+                else { return Ok(None) };
+                if let Some(mut candidate) = candidate {
                     if hit.as_ref().is_none_or(|h| candidate.distance < h.distance
                         || (candidate.distance == h.distance && candidate.id < h.id)) {
-                        candidate.normal = rotate(pose.rot, mul_t(row.rotation(), candidate.normal));
+                        candidate.normal = rotate(pose.rot, mul_t(old_rot, candidate.normal));
                         hit = Some(candidate);
                     }
                 }
             }
         }
-        Ok(hit.map(|h| RayPick {
-            material: h.material_number(&world),
-            id: h.id, distance: h.distance, normal: h.normal,
-        }))
+        Ok(hit.map(|h| h.resolve(&world)))
     })
 }
 
@@ -3567,7 +4023,7 @@ pub(crate) fn pick_ray(
     direction: [f64; 3],
     length: f64,
     exclude: &[String],
-) -> mlua::Result<Option<RayPick>> {
+) -> mlua::Result<Option<RayPick<()>>> {
     if length <= 0. || length > MAX_DISTANCE {
         return Ok(None);
     }
@@ -3599,7 +4055,9 @@ pub(crate) fn pick_ray(
         &filter,
         groups.as_deref(),
         &mut work,
-    ).map(|pick| pick.map(|p| p.resolve(&world)))
+    ).map(|pick| pick.map(|p| RayPick {
+        id: p.id, normal: p.normal, distance: p.distance, material: (),
+    }))
 }
 
 /// Legacy `FindPartOnRay*` family. Returns hit part, position, normal and
@@ -3765,11 +4223,7 @@ fn legacy_ray(
     ];
     // Same canonical object as the value codec, without constructing
     // and decoding a temporary JSON enum on every hit.
-    let material = match i32::try_from(number) {
-        Ok(n) => super::enums::enum_item_by_value(lua, "Material", n)?,
-        Err(_) => None,
-    }
-    .ok_or_else(|| err("unknown $enum value"))?;
+    let material = material_item(lua, number)?;
     Ok(MultiValue::from_vec(vec![
         world::instance(lua, ctx, &found.id)?,
         Value::Vector(Vector::new(
@@ -4278,7 +4732,7 @@ pub(crate) struct PosedPrimitive {
 impl PosedPrimitive {
     /// Lower bound for angular conservative advancement. The closest simplex
     /// distance is an upper bound; project the full shapes onto its normal.
-    pub(super) fn separating_gap(&self, other: &Self) -> Option<f64> {
+    pub(super) fn separating_plane(&self, other: &Self) -> Option<(f64,[f64;3])> {
         let a = self.support_half();
         let b = other.support_half();
         let support = |axis| {
@@ -4286,11 +4740,32 @@ impl PosedPrimitive {
             CastVertex { delta: sub3(self.world_support(a, axis), target), target }
         };
         let closest = cast_distance(support, &mut 0).ok()?;
-        if closest.distance <= 1e-8 {
-            return Some(0.);
-        }
+        if closest.distance <= 1e-8 { return Some((0.,[0.;3])); }
         let n = scale3(closest.delta, 1. / closest.distance);
-        Some(dot3(support(scale3(n, -1.)).delta, n).max(0.))
+        Some((dot3(support(scale3(n, -1.)).delta, n).max(0.),n))
+    }
+
+    pub(super) fn refine_box_gap(&self, other:&Self, mut plane:(f64,[f64;3])) -> (f64,[f64;3]) {
+        // A near-zero witness can tilt enough to lose the entire gap on
+        // a wide face. Reproject onto the actual box axes, retaining only
+        // verified lower bounds (never the simplex's upper distance).
+        if plane.0 < 1e-6 && plane.1 != [0.;3] {
+            for part in [self,other] {
+                if part.shape != 1 { continue; }
+                let r = part.rotation;
+                for i in 0..3 {
+                    let axis = [r[i],r[i+3],r[i+6]];
+                    let alignment = dot3(axis,plane.1);
+                    if alignment.abs() < 0.999999 { continue; }
+                    let n = scale3(axis,alignment.signum()/length3(axis));
+                    let a = self.world_support(self.support_half(),scale3(n,-1.));
+                    let b = other.world_support(other.support_half(),n);
+                    let gap = dot3(sub3(a,b),n);
+                    if gap > plane.0 { plane = (gap,n); }
+                }
+            }
+        }
+        plane
     }
 
     /// Swept sensor tests use the complete relative translation, not the
@@ -4357,7 +4832,9 @@ impl PosedPrimitive {
 pub(crate) fn primitives_overlap(a: &PosedPrimitive, b: &PosedPrimitive) -> Option<bool> {
     let finite = |p: &PosedPrimitive| {
         p.position.iter().chain(&p.rotation).chain(&p.size).all(|v| v.is_finite())
-            && p.size.iter().all(|v| *v > 0.)
+            // Box support is well-defined even for a planar, linear or
+            // point sensor. Keep other shapes strictly volumetric.
+            && p.size.iter().all(|v| *v > 0. || (p.shape == 1 && *v == 0.))
             && (0..=4).contains(&p.shape)
     };
     if !finite(a) || !finite(b) {
@@ -4472,6 +4949,14 @@ fn overlap_query(
             Value::UserData(u) => super::cframe::userdata_value(u)?,
             _ => return Err(err("CFrame expected")),
         };
+        // Preserve the overlap API's size and matrix rules, but validate
+        // partial frames just as Blockcast does instead of using the
+        // identity placeholder stored in the userdata.
+        let cf = if cf.rotation_known {
+            cf
+        } else {
+            part_queries::finite_cframe_arg(lua, &arg0)?
+        };
         // Roblox (checked): a negative or NaN size is no error; the query
         // still finds what contains the box's centre.
         let size = read_vec_any(&arg1)?.map(|x| if x.is_finite() { x.abs() } else { 0. });
@@ -4525,6 +5010,8 @@ fn overlap_query(
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
 
+            RayCache::refresh(&world);
+            let cache;
             if let Some(r) = radius {
                 let eff_r = r + tolerance;
                 let eff_r_sq = eff_r * eff_r;
@@ -4533,33 +5020,18 @@ fn overlap_query(
                     low: [center[0] - eff_r, center[1] - eff_r, center[2] - eff_r],
                     high: [center[0] + eff_r, center[1] + eff_r, center[2] + eff_r],
                 };
-                for id in world.nodes.ids() {
-                    if id == root || !world.nodes.is_live(id) {
-                        continue;
-                    }
-                    let Some(class_name) = world.nodes.class_name(id) else {
-                        continue;
-                    };
-                    let part_class = part_class_info(class_name);
-                    if part_class == PartClass::NotPart {
-                        continue;
-                    }
-                    let cull = if force_fallback_for_group {
-                        FastCull::Fallback
-                    } else {
-                        fast_cull_part(
-                            &world,
-                            id,
-                            class_name,
-                            part_class,
-                            query_aabb,
-                            ShapeMode::Ignore,
-                            true,
-                            true,
-                            false,
-                            check_default_group,
-                        )
-                    };
+                let windowed = !force_fallback_for_group
+                    && RayCache::select_window(&world, query_aabb, false);
+                cache = world.ray_cache.borrow();
+                for row in cache.candidates(windowed) {
+                    let id = row.id.as_ref();
+                    if id == root { continue; }
+                    let cull = RayCache::bounds_cull(
+                        &world, row, query_aabb, check_default_group, force_fallback_for_group,
+                    );
+                    if matches!(cull, FastCull::Culled) { continue; }
+                    let Some(class_name) = world.nodes.class_name(id) else { continue };
+                    let part_class = row.part_class();
                     match cull {
                         FastCull::Culled => continue,
                         FastCull::Candidate(pose) => {
@@ -4634,33 +5106,18 @@ fn overlap_query(
                     ],
                 };
                 let shape_axes = axes(&shape);
-                for id in world.nodes.ids() {
-                    if id == root || !world.nodes.is_live(id) {
-                        continue;
-                    }
-                    let Some(class_name) = world.nodes.class_name(id) else {
-                        continue;
-                    };
-                    let part_class = part_class_info(class_name);
-                    if part_class == PartClass::NotPart {
-                        continue;
-                    }
-                    let cull = if force_fallback_for_group {
-                        FastCull::Fallback
-                    } else {
-                        fast_cull_part(
-                            &world,
-                            id,
-                            class_name,
-                            part_class,
-                            query_aabb,
-                            ShapeMode::Ignore,
-                            true,
-                            true,
-                            false,
-                            check_default_group,
-                        )
-                    };
+                let windowed = !force_fallback_for_group
+                    && RayCache::select_window(&world, query_aabb, false);
+                cache = world.ray_cache.borrow();
+                for row in cache.candidates(windowed) {
+                    let id = row.id.as_ref();
+                    if id == root { continue; }
+                    let cull = RayCache::bounds_cull(
+                        &world, row, query_aabb, check_default_group, force_fallback_for_group,
+                    );
+                    if matches!(cull, FastCull::Culled) { continue; }
+                    let Some(class_name) = world.nodes.class_name(id) else { continue };
+                    let part_class = row.part_class();
                     match cull {
                         FastCull::Culled => continue,
                         FastCull::Candidate(pose) => {
@@ -4857,33 +5314,19 @@ fn region_query(
             let mut root_work = 0usize;
             let mut matched: Vec<&str> = Vec::new();
 
-            for id in world.nodes.ids() {
-                if id == root || !world.nodes.is_live(id) {
-                    continue;
-                }
-                let Some(class_name) = world.nodes.class_name(id) else {
-                    continue;
-                };
-                let part_class = part_class_info(class_name);
-                if part_class == PartClass::NotPart {
-                    continue;
-                }
-                let cull = if force_fallback_for_group {
-                    FastCull::Fallback
-                } else {
-                    fast_cull_part(
-                        &world,
-                        id,
-                        class_name,
-                        part_class,
-                        query_aabb,
-                        ShapeMode::Ignore,
-                        true,
-                        true,
-                        false,
-                        check_default_group,
-                    )
-                };
+            RayCache::refresh(&world);
+            let windowed = !force_fallback_for_group
+                && RayCache::select_window(&world, query_aabb, false);
+            let cache = world.ray_cache.borrow();
+            for row in cache.candidates(windowed) {
+                let id = row.id.as_ref();
+                if id == root { continue; }
+                let cull = RayCache::bounds_cull(
+                    &world, row, query_aabb, check_default_group, force_fallback_for_group,
+                );
+                if matches!(cull, FastCull::Culled) { continue; }
+                let Some(class_name) = world.nodes.class_name(id) else { continue };
+                let part_class = row.part_class();
                 match cull {
                     FastCull::Culled => continue,
                     FastCull::Candidate(_) => {
@@ -4995,24 +5438,37 @@ fn closest_point(
 }
 
 fn nearest_part_point(ctx:&WorldRef,id:&str,p:[f64;3])->mlua::Result<[f64;3]> {
-    let class = ctx
-        .borrow()
-        .nodes
-        .get(id)
-        .map(|n| n.class_name.clone())
-        .unwrap_or_default();
     if !world::is_a(ctx, id, "BasePart") {
         return Err(err("GetClosestPointOnSurface requires a BasePart"));
     }
-    if part_class_info(&class) == PartClass::TriangleMesh {
+    let (part_class, projected) = {
+        let world = ctx.borrow();
+        let class = world.nodes.class_name(id).unwrap_or_default();
+        let kind = part_class_info(class);
+        let projected = if matches!(kind, PartClass::Primitive(_) | PartClass::Part)
+            && !world.nodes.is_materialized(id)
+        {
+            world.nodes.projected(id).and_then(|proj| {
+                read_projected_size_and_frame(&world, proj, class, world.nodes.server_owned(id).unwrap_or(true))
+            })
+        } else {
+            None
+        };
+        (kind, projected)
+    };
+    if part_class == PartClass::TriangleMesh {
         if let Some(hit) = FixedGeometry::closest_point(ctx,id,p)? {
             return Ok(hit);
         }
     }
-    let size = point(&world::get_property(ctx, id, "Size")?)?;
-    let shape = read_part_shape_fast(&ctx.borrow(), id, part_class_info(&class), ShapeMode::Strict)
+    let shape = read_part_shape_fast(&ctx.borrow(), id, part_class, ShapeMode::Strict)
         .ok_or_else(|| err("unsupported primitive Shape"))?;
-    let frame = read_frame(&world::get_property(ctx, id, "CFrame")?)?;
+    let (size, frame) = if let Some((size, pos, rot, _)) = projected {
+        (size, CFrameValue::new(pos, orthonormal_rotation(rot)))
+    } else {
+        (point(&world::get_property(ctx, id, "Size")?)?,
+         read_frame(&world::get_property(ctx, id, "CFrame")?)?)
+    };
     let d = [
         p[0] - frame.position[0],
         p[1] - frame.position[1],
@@ -5047,19 +5503,28 @@ fn get_mass(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Re
     // Roblox (checked) reports masses as float32.
     Ok(MultiValue::from_vec(vec![Value::Number(part_mass_properties::read(ctx, id)? as f32 as f64)]))
 }
+// Centroid-only changes affect point velocity, but must not expire Mass.
+fn mesh_center_inputs_current(ctx: &WorldRef, id: &str, revision: u64) -> bool {
+    !ctx.borrow().nodes.class_name(id).is_some_and(part_mass_properties::is_triangle_mesh)
+        || ["InitialSize", "UnscaledVolume", "UnscaledCofm", "PhysicalConfigData", "CollisionFidelity"].iter()
+            .all(|key| world::get_property_revision(ctx, id, key).unwrap_or(0) <= revision)
+}
+
 fn mass_center_report_current(ctx: &WorldRef, id: &str) -> bool {
     let received = {
         let w = ctx.borrow();
         w.nodes.server_owned(id) == Some(true)
             && !world::local_fields(&w, id).is_some_and(|fields|
-                fields.contains_key("Size") || fields.contains_key("Shape"))
+                ["Size", "Shape", "InitialSize", "UnscaledVolume", "UnscaledCofm", "PhysicalConfigData", "CollisionFidelity"]
+                    .iter().any(|key| fields.contains_key(*key)))
     };
     let revision = world::get_property_revision(ctx, id, "CenterOfMass").unwrap_or(0);
     received && ["Size", "Shape"].iter()
         .all(|key| world::get_property_revision(ctx, id, key).unwrap_or(0) <= revision)
+        && mesh_center_inputs_current(ctx, id, revision)
 }
 
-fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
+pub(super) fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
     super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?.connected(id, true)
 }
 
@@ -5110,13 +5575,13 @@ pub(crate) fn root_score(ctx: &WorldRef, candidate: &str) -> mlua::Result<RootSc
     Ok((anchored, !massless, priority, area))
 }
 
-pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[String], id: &str) -> mlua::Result<String> {
+pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[impl AsRef<str>], id: &str) -> mlua::Result<String> {
     choose_root(ctx, members, id, |part| root_score(ctx, part)).or_else(|error| {
         // Partial snapshots may lack tie-breakers such as priority or size.
         // Only resolve a winner if the higher-ranking fields prove it.
         let mut winner = None;
         let mut tied = false;
-        for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
+        for part in members.iter().map(AsRef::as_ref).chain(std::iter::once(id)) {
             let anchored = part_mass_properties::anchored(ctx, part)?;
             let massive = !world::get_property(ctx, part, "Massless")?
                 .as_bool().ok_or_else(|| err("assembly Massless state is unavailable"))?;
@@ -5221,6 +5686,8 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
                 [
                     "Size",
                     "Shape",
+                    "InitialSize",
+                    "UnscaledVolume",
                     "Material",
                     "MaterialVariant",
                     "CustomPhysicalProperties",
@@ -5231,7 +5698,8 @@ fn mass_assembly_authored(ctx: &WorldRef, id: &str, members: &[String], center: 
                 ]
                 .iter()
                 .any(|key| fields.contains_key(*key))
-                || (center && fields.contains_key("CFrame"))
+                || (center && ["CFrame", "UnscaledCofm", "PhysicalConfigData", "CollisionFidelity"]
+                    .iter().any(|key| fields.contains_key(*key)))
             })
     }) {
         return true;
@@ -5308,8 +5776,9 @@ fn mass_assembly_report_current(ctx: &WorldRef, id: &str, members: &[String], ke
             .any(|field| world::get_property_revision(ctx, part, field).unwrap_or(0) > revision) {
             return Ok(false);
         }
-        if key == "AssemblyCenterOfMass" && ["CenterOfMass", "CFrame", "Position", "Orientation", "Rotation", "ReplicationPV"].iter()
-            .any(|field| world::get_property_revision(ctx, part, field).unwrap_or(0) > revision) {
+        if key == "AssemblyCenterOfMass" && (!mesh_center_inputs_current(ctx, part, revision)
+            || ["CenterOfMass", "CFrame", "Position", "Orientation", "Rotation", "ReplicationPV"].iter()
+                .any(|field| world::get_property_revision(ctx, part, field).unwrap_or(0) > revision)) {
             return Ok(false);
         }
     }
@@ -5326,7 +5795,12 @@ fn validate_assembly_report(value: Json, center: bool) -> mlua::Result<Json> {
 }
 
 pub(crate) fn assembly_center_for_motion(ctx: &WorldRef, id: &str) -> Option<[f64;3]> {
-    let center = mass_assembly_value(ctx, id, "AssemblyCenterOfMass").ok()?;
+    let members = mass_assembly_members(ctx, id).ok()?;
+    assembly_center_for_members(ctx, id, &members)
+}
+
+pub(crate) fn assembly_center_for_members(ctx: &WorldRef, id: &str, members: &[String]) -> Option<[f64;3]> {
+    let center = mass_value_for_members(ctx, id, "AssemblyCenterOfMass", members).ok()?;
     part_velocity::motion_vector(&center, "AssemblyCenterOfMass").ok()
 }
 
@@ -5359,7 +5833,7 @@ fn for_each_mass_contributor(
 
 fn mass_assembly_value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     let members = mass_assembly_members(ctx, id)?;
-    mass_value_for_members(ctx, id, key, members)
+    mass_value_for_members(ctx, id, key, &members)
 }
 
 pub(super) fn query_mass(
@@ -5370,16 +5844,16 @@ pub(super) fn query_mass(
     }
     let members = mass_assembly_members(ctx, id)?;
     *work = work.saturating_add(members.len());
-    mass_value_for_members(ctx, id, key, members)
+    mass_value_for_members(ctx, id, key, &members)
 }
 
-fn mass_value_for_members(
-    ctx: &WorldRef, id: &str, key: &str, members: Vec<String>,
+pub(super) fn mass_value_for_members(
+    ctx: &WorldRef, id: &str, key: &str, members: &[String],
 ) -> mlua::Result<Json> {
     let is_center = key == "AssemblyCenterOfMass";
     if let Ok(value) = world::get_property(ctx, id, key) {
-        if !value.is_null() && !mass_assembly_authored(ctx, id, &members, is_center)
-            && mass_assembly_report_current(ctx, id, &members, key)? {
+        if !value.is_null() && !mass_assembly_authored(ctx, id, members, is_center)
+            && mass_assembly_report_current(ctx, id, members, key)? {
             return validate_assembly_report(value, is_center);
         }
     }
@@ -5398,7 +5872,7 @@ fn mass_value_for_members(
     let mut total = 0.;
     let mut total32 = 0f32;
     let mut weighted = [0.; 3];
-    for_each_mass_contributor(ctx, id, &members, None, |part| {
+    for_each_mass_contributor(ctx, id, members, None, |part| {
         let mass = part_mass_properties::read(ctx, part)?;
         total += mass;
         if is_center {
@@ -5450,20 +5924,40 @@ fn mass_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<O
 }
 
 #[derive(Clone, PartialEq)]
-struct GroupRow {
-    id: u8,
-    mask: u32,
-    name: String,
+pub(super) struct GroupRow {
+    pub(super) id: u8,
+    pub(super) mask: u32,
+    pub(super) name: String,
 }
 #[derive(Clone, PartialEq)]
-struct GroupTable {
-    rows: Vec<GroupRow>,
-    complete: bool,
+pub(super) struct GroupTable {
+    pub(super) rows: Vec<GroupRow>,
+    pub(super) complete: bool,
+}
+
+// Direct API queries use an all-ones fallback for missing names, not the
+// mutable mask of the registered group named "Default".
+pub(super) fn named_groups_collidable(rows: &[GroupRow], first: &str, second: &str) -> bool {
+    let row = |name: &str| rows.iter().find(|r| r.name == name);
+    match (row(first), row(second)) {
+        (Some(a), Some(b)) => a.mask & (1 << b.id) != 0 && b.mask & (1 << a.id) != 0,
+        _ => true,
+    }
+}
+
+impl GroupTable {
+    pub(super) fn collidable(&self, first: &str, second: &str) -> bool {
+        // The decoder requires Default and sorts by numeric ID.
+        let row = |name: &str| self.rows.iter().find(|r| r.name == name).unwrap_or(&self.rows[0]);
+        let (a, b) = (row(first), row(second));
+        a.mask & (1 << b.id) != 0 && b.mask & (1 << a.id) != 0
+    }
 }
 
 struct WorkspaceGroups {
     id: Box<str>,
     epoch: u64,
+    workspace_revision: u64,
     sequence: u64,
     tolerate_unknown_sets: bool,
     table: Rc<GroupTable>,
@@ -5472,13 +5966,14 @@ struct WorkspaceGroups {
 /// Repeated spatial queries share only a successful Workspace lookup. Node
 /// epochs include local writes, sequence covers receipts, and the service
 /// id distinguishes remaps. A WorldModel may have its own group matrix.
-fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>> {
+pub(super) fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>> {
     if world.services.get("Workspace").map(String::as_str) != Some(root) || root.len() > 128 {
         return group_table_in_world(world, root).map(Rc::new);
     }
     let epoch = world.nodes.epoch();
     if let Some(last) = world.ray_cache.borrow().groups.as_deref() {
         if last.epoch == epoch
+            && last.workspace_revision == world.snapshot.workspace_revision
             && last.sequence == world.sequence
             && last.id.as_ref() == root
             && last.tolerate_unknown_sets == world.tolerate_unknown_sets
@@ -5492,6 +5987,7 @@ fn query_groups(world: &world::World, root: &str) -> mlua::Result<Rc<GroupTable>
         world.ray_cache.borrow_mut().groups = Some(Box::new(WorkspaceGroups {
             id: root.into(),
             epoch,
+            workspace_revision: world.snapshot.workspace_revision,
             sequence: world.sequence,
             tolerate_unknown_sets: world.tolerate_unknown_sets,
             table: Rc::clone(&table),
@@ -5511,10 +6007,13 @@ fn group_table(ctx: &WorldRef, root: &str) -> mlua::Result<GroupTable> {
     group_table_in_world(&ctx.borrow(), root)
 }
 
-fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupTable> {
+pub(super) fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupTable> {
     let mut candidate = Some(root.to_owned());
     let mut resolved = None;
+    let mut remaining = world.nodes.len();
     while let Some(id) = candidate {
+        if remaining == 0 { break; }
+        remaining -= 1;
         if world.nodes.class_name(&id).is_some_and(|c| {
             c == "Workspace"
                 || c == "WorldModel"
@@ -5529,7 +6028,34 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
     }
     let workspace_id = world.services.get("Workspace").cloned();
     let root = resolved.unwrap_or_else(|| workspace_id.clone().unwrap_or_else(|| root.to_owned()));
+    // A WorldModel owns a separate matrix even when parented to Workspace.
+    // Opting in switches the lookup source, never the model's stored rows.
+    let model = world.nodes.class_name(&root) == Some("WorldModel");
+    let independent = model
+        && !matches!(
+            world::get_property_from_world(world, &root, "UseWorkspaceCollisionGroups"),
+            Ok(Json::Bool(true))
+        );
+    let source = if model && !independent {
+        workspace_id.as_deref()
+    } else {
+        Some(root.as_str())
+    };
     let read_group_prop = |target: &str| {
+        let data = world::local_data(world,target);
+        let binary = "CollisionGroupData";
+        let text = "CollisionGroups";
+        let local = |key| data.is_some_and(|d| d.local_overrides.contains_key(key));
+        let legacy = if local(binary) || local(text) {
+            !local(binary)
+        } else if let Some(p) = world.nodes.projected(target) {
+            crate::physics_properties::latest_key(p.raw(),binary,text) == text
+        } else {
+            data.is_some_and(|d| d.revisions.get(text) > d.revisions.get(binary))
+        };
+        if legacy {
+            return world::get_property_from_world(world,target,text).ok().map(|v| (v,true));
+        }
         if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroupData") {
             Some((v, false))
         } else if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroups") {
@@ -5538,8 +6064,21 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
             None
         }
     };
-    let (raw, legacy) = if let Some(found) = read_group_prop(&root)
-        .or_else(|| workspace_id.as_deref().filter(|ws| *ws != root).and_then(read_group_prop))
+    let (raw, legacy) = if let Some(found) = source.and_then(read_group_prop)
+        .map(|(value, legacy)| (std::borrow::Cow::Owned(value), legacy))
+        // Resolve both received encodings before either host encoding. A
+        // supplied binary matrix must never mask a received legacy matrix.
+        .or_else(|| {
+            if independent {
+                return None;
+            }
+            let settings = world.snapshot.get("client_api")?.get("workspaceSettings")?;
+            if let Some(data) = settings.get("CollisionGroupData").filter(|v| !v.is_null()) {
+                return Some((std::borrow::Cow::Borrowed(data), false));
+            }
+            settings.get("CollisionGroups").filter(|v| !v.is_null())
+                .map(|v| (std::borrow::Cow::Borrowed(v), true))
+        })
     {
         found
     } else {
@@ -5549,7 +6088,7 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
                 mask: u32::MAX,
                 name: "Default".into(),
             }],
-            complete: false,
+            complete: independent,
         });
     };
     let bytes = if legacy {
@@ -5586,6 +6125,9 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
             })
         } else {
             for row in s.split('\\') {
+                if rows.len() == 32 {
+                    return Err(err("invalid collision group count"));
+                }
                 let mut x = row.split('^');
                 let name = x.next().unwrap_or("");
                 let id = x
@@ -5656,7 +6198,7 @@ fn group_table_in_world(world: &world::World, root: &str) -> mlua::Result<GroupT
     for r in &rows {
         if r.id >= 32
             || ids & (1 << r.id) != 0
-            || !names.insert(r.name.clone())
+            || !names.insert(r.name.as_str())
             || (r.id == 0) != (r.name == "Default")
         {
             return Err(err("duplicate or out-of-range collision group ID/name"));
@@ -5699,13 +6241,9 @@ impl PhysicsGroups {
 
     pub(super) fn excludes(&self, a: &str, b: &str) -> bool {
         let w = self.ctx.borrow();
-        let row = |id: &str| {
-            let class = w.nodes.class_name(id).unwrap_or("Part");
-            let name = read_collision_group_cow(&w, id, class);
-            self.table.rows.iter().find(|r| r.name == name).unwrap_or(&self.table.rows[0])
-        };
-        let (a, b) = (row(a), row(b));
-        a.mask & (1 << b.id) == 0 || b.mask & (1 << a.id) == 0
+        let first = read_collision_group_cow(&w, a, w.nodes.class_name(a).unwrap_or("Part"));
+        let second = read_collision_group_cow(&w, b, w.nodes.class_name(b).unwrap_or("Part"));
+        !self.table.collidable(&first, &second)
     }
 }
 
@@ -5745,13 +6283,14 @@ fn can_collide_with(
     let g2 = group(&other);
     let t = group_table(ctx, id)?;
     // An incomplete matrix treats unknown groups as Default (see above).
-    let d = t.rows.iter().find(|r| r.id == 0).unwrap();
-    let a = t.rows.iter().find(|r| r.name == g1).unwrap_or(d);
-    let b = t.rows.iter().find(|r| r.name == g2).unwrap_or(d);
-    Ok(MultiValue::from_vec(vec![Value::Boolean(
-        a.mask & (1u32 << b.id) != 0 && b.mask & (1u32 << a.id) != 0,
-    )]))
+    Ok(MultiValue::from_vec(vec![Value::Boolean(t.collidable(&g1,&g2))]))
 }
+pub(super) fn group_name_for_id(ctx: &WorldRef, id: &str, number: i64) -> mlua::Result<Option<String>> {
+    if number == 0 { return Ok(Some("Default".into())); }
+    Ok(group_table(ctx,id)?.rows.into_iter()
+        .find(|row| i64::from(row.id) == number).map(|row| row.name))
+}
+
 fn collision_group_id_getter(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -5760,6 +6299,16 @@ fn collision_group_id_getter(
 ) -> mlua::Result<Option<Value>> {
     if key != "CollisionGroupId" || !world::is_a(ctx, id, "BasePart") {
         return Ok(None);
+    }
+    // Studio retains explicitly assigned IDs even without a named row.
+    if let Some(number) = ctx.borrow().nodes.get(id).and_then(|n| {
+        if let Some(value) = n.local_overrides.get(key) { return value.as_i64(); }
+        // Local clones flatten overrides into their property layer. Zero is
+        // the constructor default, not an explicit override of a named group.
+        if n.server_owned || n.local_overrides.contains_key("CollisionGroup") { return None; }
+        n.properties.get(key)?.as_i64().filter(|id| *id != 0)
+    }) {
+        return Ok(Some(Value::Integer(number)));
     }
     let name = world::get_property(ctx, id, "CollisionGroup")
         .ok()
@@ -5792,67 +6341,15 @@ fn no_collision_constraints(
     if !world::is_a(ctx, id, "BasePart") {
         return Err(err("GetNoCollisionConstraints requires a BasePart"));
     }
-    let found: Vec<String> = {
-        let world = ctx.borrow();
-        let mut root = Some(id.to_owned());
-        let mut worldroot = None;
-        while let Some(cur) = root {
-            if world.nodes.class_name(&cur).is_some_and(|c| {
-                c == "Workspace"
-                    || c == "WorldModel"
-                    || world::class_chain(c)
-                        .iter()
-                        .any(|base| base == "Workspace" || base == "WorldModel")
-            }) {
-                worldroot = Some(cur);
-                break;
-            }
-            root = world.nodes.parent(&cur).flatten();
-        }
-        let mut found = Vec::new();
-        if let Some(worldroot) = worldroot {
-            if world.nodes.len() > MAX_CANDIDATES {
-                return Err(err("ray query geometry work limit exceeded"));
-            }
-            let mut membership = std::collections::HashMap::new();
-            let mut root_work = 0usize;
-            for cid in world.nodes.matching_class_ids(|c| {
-                c == "NoCollisionConstraint"
-                    || world::class_chain(c)
-                        .iter()
-                        .any(|b| b == "NoCollisionConstraint")
-            }) {
-                if cid == worldroot
-                    || !in_root_fast(&world, cid, &worldroot, &mut membership, &mut root_work)?
-                {
-                    continue;
-                }
-                let enabled = world::get_property_from_world(&world, cid, "Enabled").ok();
-                let a = world::get_property_from_world(&world, cid, "Part0")
-                    .ok()
-                    .and_then(|v| v.get("$ref").and_then(Json::as_str).map(ToOwned::to_owned));
-                let b = world::get_property_from_world(&world, cid, "Part1")
-                    .ok()
-                    .and_then(|v| v.get("$ref").and_then(Json::as_str).map(ToOwned::to_owned));
-                if a.as_deref() != Some(id) && b.as_deref() != Some(id) {
-                    continue;
-                }
-                if a.is_none() || b.is_none() {
-                    return Err(err("NoCollisionConstraint endpoint is unavailable"));
-                }
-                let enabled = enabled
-                    .and_then(|v| v.as_bool())
-                    .ok_or_else(|| err("NoCollisionConstraint.Enabled is unavailable"))?;
-                if enabled {
-                    found.push(cid.to_owned());
-                }
-            }
-            if found.len() > 1 {
-                found.sort_unstable();
-            }
-        }
-        found
+    let w = ctx.borrow();
+    let root = super::joint_graph::world_root(ctx, id);
+    let mut found = match root.as_deref() {
+        Some(root) => super::joint_graph::registered_exclusions(&w, root, id, None)
+            .map(str::to_owned).collect::<Vec<_>>(),
+        None => Vec::new(),
     };
+    drop(w);
+    found.sort_unstable();
     let t = lua.create_table_with_capacity(found.len(), 0)?;
     for (i, id) in found.iter().enumerate() {
         t.raw_set(i + 1, world::instance(lua, ctx, id)?)?
@@ -5940,17 +6437,11 @@ fn collision_api(
         "CollisionGroupsAreCollidable" => {
             let a = name(0)?;
             let b = name(1)?;
-            if !t.complete && (a != "Default" || b != "Default") {
-                return Err(err("collision group matrix is unavailable"));
-            }
-            let d = t.rows.iter().find(|r| r.id == 0).unwrap();
-            let a = t.rows.iter().find(|r| r.name == a).unwrap_or(d);
-            let b = t.rows.iter().find(|r| r.name == b).unwrap_or(d);
-            Value::Boolean(a.mask & (1u32 << b.id) != 0 && b.mask & (1u32 << a.id) != 0)
+            Value::Boolean(named_groups_collidable(&t.rows, &a, &b))
         }
         "IsCollisionGroupRegistered" | "GetCollisionGroupId" => {
             let n = name(0)?;
-            if n != "Default" && !t.complete {
+            if method == "GetCollisionGroupId" && n != "Default" && !t.complete {
                 return Err(err("collision group definitions are unavailable"));
             }
             let r = t.rows.iter().find(|r| r.name == n);
@@ -6178,7 +6669,7 @@ pub(crate) mod terrain_voxels {
             }
             if voxel.material == MATERIAL_AIR || voxel.occupancy == 0 {
                 if let Some(old) = self.cells.remove(&cell) {
-                    self.water.remove(old);
+                    self.water.change(cell, Some(old), None);
                     if self.cells.is_empty() {
                         self.bounds_min = [0; 3];
                         self.bounds_max = [0; 3];
@@ -6193,15 +6684,14 @@ pub(crate) mod terrain_voxels {
             }
             let was_empty = self.cells.is_empty();
             if let Some(existing) = self.cells.get_mut(&cell) {
-                self.water.remove(*existing);
-                self.water.add(voxel);
+                self.water.change(cell, Some(*existing), Some(voxel));
                 *existing = voxel;
                 return Ok(());
             }
             if self.cells.len() >= MAX_TERRAIN_CELLS {
                 return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
             }
-            self.water.add(voxel);
+            self.water.change(cell, None, Some(voxel));
             self.cells.insert(cell, voxel);
             if was_empty {
                 self.bounds_min = cell;
@@ -6676,6 +7166,11 @@ pub(crate) mod terrain_voxels {
             return Ok(true);
         }
         if let Ok(data) = terrain_geometry(world, terrain_id) {
+            if data["kind"] == "triangle_mesh" {
+                return part_queries::terrain_mesh_overlap(
+                    ctx, terrain_id, &data, CFrameValue::new(center, IDENTITY_ROT), [eff_r; 3], 0,
+                );
+            }
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
                 for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {
@@ -6749,6 +7244,9 @@ pub(crate) mod terrain_voxels {
             return Ok(true);
         }
         if let Ok(data) = terrain_geometry(world, terrain_id) {
+            if data["kind"] == "triangle_mesh" {
+                return part_queries::terrain_mesh_overlap(ctx, terrain_id, &data, shape.clone(), ah, 1);
+            }
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
                 for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {
@@ -6781,6 +7279,13 @@ pub(crate) mod terrain_voxels {
             return Ok(true);
         }
         if let Ok(data) = terrain_geometry(world, terrain_id) {
+            if data["kind"] == "triangle_mesh" {
+                let center = scale3(add3(query_aabb.low, query_aabb.high), 0.5);
+                let half = scale3(sub3(query_aabb.high, query_aabb.low), 0.5);
+                return part_queries::terrain_mesh_overlap(
+                    ctx, terrain_id, &data, CFrameValue::new(center, IDENTITY_ROT), half, 1,
+                );
+            }
             if data.get("kind").and_then(Json::as_str) == Some("voxel_grid") {
                 let mut work = 0usize;
                 for cell in voxel_grid_cells(&data, true, Some(query_aabb), &mut work)? {
@@ -6818,6 +7323,14 @@ pub(crate) mod terrain_voxels {
         } else {
             coord.floor()
         }
+    }
+
+    // A zero normal chooses the cell containing the probe, not its
+    // neighbor across a ray entry face. Water does not occlude feet.
+    pub(super) fn solid_at(ctx: &WorldRef, world: &world::World, id: &str, point: [f64; 3]) -> bool {
+        edited_ray_class(ctx, id, point, [0.; 3], true) == 2
+            || snapshot::Snapshot::read(world, id)
+                .is_some_and(|s| s.outside_class(point, [0.; 3], true) == 2)
     }
 
     pub(super) fn edited_ray_class(
@@ -7095,9 +7608,9 @@ pub(crate) mod terrain_voxels {
         let base = world_to_cell_coords(pos)?;
         Ok(with_grid(ctx, terrain_id, |opt_grid| {
             let w = ctx.borrow();
-            let source = snapshot::Snapshot::read(&w, terrain_id);
+            let read = water::reader(ctx, &w, terrain_id, opt_grid);
             let matches_pref = |c: [i32; 3]| {
-                let voxel = snapshot::lookup(opt_grid, source.as_ref(), c);
+                let voxel = read(c);
                 if prefer_solid {
                     voxel.is_some_and(|v| v.material != MATERIAL_WATER)
                 } else {
@@ -7353,7 +7866,7 @@ pub(crate) mod terrain_voxels {
     ) -> mlua::Result<()> {
         snapshot::check_work(ctx, id, lo, hi.map(|v| v+1))?;
         let volume = (0..3).map(|i| (hi[i]-lo[i]+1) as usize).product::<usize>();
-        let stage = with_grid(ctx,id,|grid| {
+        let stage = water::mesh_present(ctx,id) || with_grid(ctx,id,|grid| {
             volume > MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len)
                 && snapshot::Snapshot::read(&ctx.borrow(),id).is_some()
         });
@@ -7361,9 +7874,9 @@ pub(crate) mod terrain_voxels {
             let mut edits = Vec::new();
             with_grid(ctx,id,|grid| {
                 let w = ctx.borrow();
-                let source = snapshot::Snapshot::read(&w,id);
+                let read = water::reader(ctx,&w,id,grid);
                 visit(&mut |cell,cut| {
-                    if let Some(old) = snapshot::lookup(grid,source.as_ref(),cell) {
+                    if let Some(old) = read(cell) {
                         let next = cut(old);
                         if old != next { edits.push((cell,next)); }
                     }
@@ -7398,6 +7911,27 @@ pub(crate) mod terrain_voxels {
             return cut_checked(ctx,id,lo,hi,|emit| {
                 visit(&mut |cell,occ,coverage| emit(cell,&|old| coverage.paint(old,mat,occ)))
             });
+        }
+        if water::mesh_present(ctx,id) {
+            // Use the same staged commit as cuts. Do not run expensive
+            // geometric brush coverage twice or convert untouched pools.
+            let mut edits = Vec::new();
+            with_grid(ctx,id,|grid| {
+                let w = ctx.borrow();
+                let read = water::reader(ctx,&w,id,grid);
+                visit(&mut |cell,occ,coverage| {
+                    let old = read(cell).unwrap_or_else(|| Voxel::new(MATERIAL_AIR,0));
+                    let next = coverage.paint(old,mat,occ);
+                    if next != old {
+                        if edits.len() == MAX_TERRAIN_CELLS {
+                            return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
+                        }
+                        edits.push((cell,next));
+                    }
+                    Ok(())
+                })
+            })?;
+            return channels::commit_edits(ctx,id,edits.iter().copied());
         }
         snapshot::check_work(ctx, id, lo, hi.map(|v| v+1))?;
         {
@@ -7693,6 +8227,28 @@ pub(crate) mod terrain_voxels {
             c_min[2] + dims[2] as i32,
         ];
         if src_mat == MATERIAL_AIR {
+            if water::mesh_present(ctx,id) {
+                let mut edits = Vec::new();
+                with_grid(ctx,id,|grid| -> mlua::Result<()> {
+                    let w = ctx.borrow();
+                    let read = water::reader(ctx,&w,id,grid);
+                    let free = MAX_TERRAIN_CELLS - grid.map_or(0,TerrainGrid::len);
+                    for x in c_min[0]..c_max_excl[0] {
+                        for y in c_min[1]..c_max_excl[1] {
+                            for z in c_min[2]..c_max_excl[2] {
+                                if read([x,y,z]).is_some() { continue; }
+                                if edits.len() == free {
+                                    return Err(err("Terrain sparse voxel cell limit (65536) exceeded"));
+                                }
+                                edits.push(([x,y,z],Voxel::new(dst_mat,255)));
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+                channels::commit_edits(ctx,id,edits.iter().copied())?;
+                return Ok(MultiValue::new());
+            }
             snapshot::check_work(ctx, id, c_min, c_max_excl)?;
             // Existing received solids do not consume a sparse slot when
             // replacing air. Count holes against the merged view.
@@ -7746,20 +8302,50 @@ pub(crate) mod terrain_voxels {
         ctx: &WorldRef, id: &str, c_min: [i32;3], c_max_excl: [i32;3],
         matches: impl Fn(i32) -> bool, target: i32, transform: impl Fn(Voxel) -> Option<Voxel>,
     ) -> mlua::Result<MultiValue> {
+        if water::mesh_present(ctx,id) {
+            if matches(MATERIAL_WATER) && water::mesh_overlaps(ctx,id,c_min,c_max_excl) {
+                water::prepare_edit(ctx,id,std::iter::empty())?;
+                if water::mesh_present(ctx,id) {
+                    // The lake is too large to expand. Stage just the cells
+                    // being replaced, including any previous sparse edits.
+                    let mut edits = Vec::new();
+                    with_grid(ctx,id,|grid| {
+                        let mut stage = |pos, old| {
+                            if let Some(next) = transform(old) {
+                                if next != old { edits.push((pos,next)); }
+                            }
+                            Ok(())
+                        };
+                        water::visit_pools(ctx,id,grid,c_min,c_max_excl,&mut stage)?;
+                        if let Some(grid) = grid {
+                            for (&pos,&v) in &grid.cells {
+                                if (0..3).all(|i| pos[i]>=c_min[i] && pos[i]<c_max_excl[i]) {
+                                    stage(pos,v)?;
+                                }
+                            }
+                        }
+                        Ok::<_,mlua::Error>(())
+                    })?;
+                    channels::commit_edits(ctx,id,edits.iter().copied())?;
+                    return Ok(MultiValue::new());
+                }
+            } else if !terrain_has_sparse_voxels(ctx,id) {
+                return Ok(MultiValue::new());
+            }
+        }
         if let Some(cuts) = snapshot::Cuts::new(ctx, id) {
             cuts.replace(ctx, id, c_min, c_max_excl, matches, target);
         }
         let volume = (0..3).map(|i| (c_max_excl[i] - c_min[i]) as usize).product::<usize>();
         mutate_grid(ctx, id, false, |grid| {
             grid.edited = Some([c_min, c_max_excl.map(|v| v - 1)]);
-            let replace = |voxel: &mut Voxel, water: &mut water::Counts| {
+            let replace = |cell, voxel: &mut Voxel, water: &mut water::Counts| {
                 let Some(next) = transform(*voxel) else { return true };
-                water.remove(*voxel);
+                water.change(cell, Some(*voxel), (next.occupancy != 0).then_some(next));
                 if next.occupancy == 0 {
                     return false;
                 }
                 *voxel = next;
-                water.add(next);
                 true
             };
             if volume <= grid.len() {
@@ -7768,7 +8354,7 @@ pub(crate) mod terrain_voxels {
                         for z in c_min[2]..c_max_excl[2] {
                             let pos = [x, y, z];
                             if let Some(v) = grid.cells.get_mut(&pos) {
-                                if !replace(v, &mut grid.water) {
+                                if !replace(pos, v, &mut grid.water) {
                                     grid.cells.remove(&pos);
                                     grid.bounds_dirty = true;
                                 }
@@ -7780,7 +8366,7 @@ pub(crate) mod terrain_voxels {
                 let before = grid.len();
                 grid.cells.retain(|cell, v| {
                     (0..3).any(|i| cell[i] < c_min[i] || cell[i] >= c_max_excl[i])
-                        || replace(v, &mut grid.water)
+                        || replace(*cell, v, &mut grid.water)
                 });
                 grid.bounds_dirty |= grid.len() != before;
             }
@@ -7814,7 +8400,7 @@ pub(crate) mod terrain_voxels {
 
         with_grid(ctx, id, |opt_grid| -> mlua::Result<()> {
             let w=ctx.borrow();
-            let source=snapshot::Snapshot::read(&w,id);
+            let read = water::reader(ctx, &w, id, opt_grid);
             for ix in 0..nx {
                 let mat_x = lua.create_table_with_capacity(ny, 0)?;
                 let occ_x = lua.create_table_with_capacity(ny, 0)?;
@@ -7827,7 +8413,7 @@ pub(crate) mod terrain_voxels {
                             c_min[1] + iy as i32,
                             c_min[2] + iz as i32,
                         ];
-                        if let Some(v) = snapshot::lookup(opt_grid,source.as_ref(),cell) {
+                        if let Some(v) = read(cell) {
                             let mv = if let Some((_, cached)) =
                                 mat_cache.iter().find(|(code, _)| *code == v.material)
                             {
@@ -7896,7 +8482,7 @@ pub(crate) mod terrain_voxels {
         let mut parsed = Vec::new();
         with_grid(ctx, id, |grid| -> mlua::Result<()> {
             let w = ctx.borrow();
-            let source = snapshot::Snapshot::read(&w, id);
+            let read = water::reader(ctx, &w, id, grid);
             for ix in 0..nx {
                 let Value::Table(mx) = mats_tbl.raw_get::<Value>(ix + 1)? else {
                     return Err(err("WriteVoxels materials dimension mismatch"));
@@ -7923,7 +8509,7 @@ pub(crate) mod terrain_voxels {
                         };
                         let pos = [c_min[0]+ix as i32, c_min[1]+iy as i32, c_min[2]+iz as i32];
                         let next = Voxel::new(mat, occ);
-                        let changed = match snapshot::lookup(grid, source.as_ref(), pos) {
+                        let changed = match read(pos) {
                             Some(old) => old != next,
                             None => occ != 0,
                         };
@@ -7949,7 +8535,8 @@ pub(crate) mod terrain_voxels {
         if !args.is_empty() {
             return Err(err("Clear expects no arguments"));
         }
-        if snapshot::Snapshot::read(&ctx.borrow(), id).is_some() {
+        if snapshot::Snapshot::read(&ctx.borrow(), id).is_some()
+            || terrain_geometry(&ctx.borrow(), id).is_ok_and(|data| data["kind"] == "triangle_mesh") {
             // Mask the received geometry locally. Keep an explicit empty
             // grid so physics cannot fall back to the terrain's Size box.
             world::set_engine_property(ctx, id, "CollisionGeometry", json!({
@@ -8390,6 +8977,8 @@ mod spatial_broadphase_tests {
                 r#"
                 local r = workspace:Raycast(Vector3.zero, Vector3.new(100, 0, 0))
                 assert(r ~= nil and r.Instance.Name == "NearA" and math.abs(r.Distance - 7.0) < 1e-6)
+                assert(r.Instance:GetClosestPointOnSurface(Vector3.zero) == Vector3.new(7, 0, 0))
+                assert(r.Instance:GetClosestPointOnSurface(Vector3.new(8, 1, 0)) == Vector3.new(8, 1, 0))
 
                 local b = workspace:Blockcast(CFrame.identity, Vector3.new(2, 2, 2), Vector3.new(100, 0, 0))
                 assert(b ~= nil and b.Instance.Name == "NearA" and math.abs(b.Distance - 6.0) < 1e-6)
@@ -8415,11 +9004,34 @@ mod spatial_broadphase_tests {
 
         // Neither the 2,500 culled parts nor the 2 hit projected parts should
         // be permanently expanded into resident Node wrappers!
+        for i in 0..2500 {
+            let expected = [199. + (i % 50) as f64 * 10., 0., 199. + (i / 50) as f64 * 10.];
+            assert_eq!(super::nearest_part_point(&world, &format!("far_{i:04}"), [0.; 3])?, expected);
+        }
         assert_eq!(
             world.borrow().nodes.materialized_count(),
             materialized_before,
             "spatial queries must not materialize untouched shared world records"
         );
+        let bounds = super::WorldAabb { low: [-20.; 3], high: [20.; 3] };
+        let candidates = || {
+            let w = world.borrow();
+            super::RayCache::refresh(&w);
+            let windowed = super::RayCache::select_window(&w, bounds, false);
+            let cache = w.ray_cache.borrow();
+            let mut ids = cache.blast_candidates(windowed, bounds)
+                .map(|row| row.id.to_string()).collect::<Vec<_>>();
+            ids.sort();
+            (cache.candidates(windowed).count(), ids)
+        };
+        candidates();
+        let (visited, ids) = candidates();
+        assert_eq!(ids, ["near_a", "near_b"]);
+        assert!(visited < 32, "visited {visited} rows in a warm blast window");
+        let far = super::world::instance(&lua, &world, "far_0000")?;
+        lua.globals().set("moved", far)?;
+        lua.load("moved.CFrame = CFrame.new(4, 0, 0)").exec()?;
+        assert_eq!(candidates().1, ["far_0000", "near_a", "near_b"]);
         Ok(())
     }
 

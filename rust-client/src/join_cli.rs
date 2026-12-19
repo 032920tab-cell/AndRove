@@ -314,47 +314,47 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         ready["transport"] = probe;
                     }
                     if let Some(seconds) = session_seconds {
+                        let runtime_config = runtime_config.map(|config| config.with_teleport_settings(
+                            crate::live_runtime::TeleportSettings::default()));
                         let base_config = runtime_config.clone();
                         let asset_session = session.fork().map_err(safe_session_error)?;
                         let runtime_config = runtime_config.map(|config| config.with_session_assets(user_id,
                             std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
                                 crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(allocation.place_id)))));
-                        let started = std::time::Instant::now();
+                        let budget = crate::join_coordinator::TeleportBudget::new(seconds);
                         let resolver = crate::join_coordinator::TeleportResolver::spawn(
-                            session.fork().map_err(safe_session_error)?, user_id, cancellation.clone());
+                            session.fork().map_err(safe_session_error)?, user_id, budget.token(&cancellation));
                         // ROVE_PURCHASES: this client may buy developer products within the policy.
                         let purchases = crate::purchases::PurchasePolicy::from_env()?;
                         crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
                             user_id, allocation.place_id, None, None);
-                        let mut live = crate::live_session::run_with_options(
+                        let result = crate::live_session::run_with_options(
                             &allocation,
                             seconds,
                             runtime_config,
                             physics,
-                        )?;
+                        );
+                        let mut purchase_report = purchases.as_ref().map(|_| crate::purchases::status());
+                        crate::purchases::clear();
+                        let mut live = result?;
                         drop(resolver);
                         // Follow the game server's teleports, as a real client
                         // does, while the requested time lasts (at most 4 hops).
                         let mut hops = Vec::new();
-                        while let Some(request) = crate::session_control::take_teleport() {
-                            let left = seconds.saturating_sub(started.elapsed().as_secs());
-                            if hops.len() >= 4 || left < 10 {
-                                hops.push(json!({"teleport": request.summary(), "followed": false,
-                                    "reason": if left < 10 {"session_time_used"} else {"hop_limit"}}));
-                                break;
-                            }
+                        let mut from_place = allocation.place_id;
+                        let mut destination_end = None;
+                        while let Some((request, cached)) = crate::session_control::take_session_teleport(&live) {
                             let mut hop = json!({"teleport": request.summary(),
-                                "from_place": allocation.place_id, "previous_stage": live["stage"].clone()});
+                                "from_place": from_place, "previous_stage": live["stage"].clone()});
                             // Requested while the session was still in the source
                             // server; only without that answer is it asked now.
-                            let outcome = match crate::session_control::take_teleport_outcome() {
-                                Some(outcome) => outcome,
-                                None => crate::join_coordinator::request_teleport_until_ready(
-                                    &mut session, &request, user_id, &cancellation).map_err(safe_session_error),
-                            };
-                            match outcome
-                            {
-                                Ok(JoinOutcome::Ready { allocation: next, attempts }) => {
+                            let outcome = budget.resolve(hops.len(), &cancellation, |token| {
+                                cached.unwrap_or_else(|| crate::join_coordinator::request_teleport_until_ready(
+                                    &mut session, &request, user_id, token).map_err(safe_session_error))
+                            });
+                            match outcome {
+                                Ok((next, attempts, left)) => {
+                                    from_place = next.place_id;
                                     hop["followed"] = json!(true);
                                     hop["allocation_attempts"] = json!(attempts);
                                     hop["job_id"] = json!(next.game_id);
@@ -363,24 +363,23 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                         std::sync::Arc::new(crate::animation_assets::AnimationAssetBackend::authenticated(
                                             crate::engine_services::local_text::default_content_root(), asset_session.with_asset_place(next.place_id)))));
                                     let resolver = crate::join_coordinator::TeleportResolver::spawn(
-                                        session.fork().map_err(safe_session_error)?, user_id, cancellation.clone());
+                                        session.fork().map_err(safe_session_error)?, user_id, budget.token(&cancellation));
                                     crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
                                         user_id, next.place_id, None, None);
-                                    let previous = std::mem::replace(&mut live,
-                                        crate::live_session::run_with_options(&next, left, config, physics)?);
+                                    let result = crate::live_session::run_with_options(&next, left, config, physics);
+                                    purchase_report = purchases.as_ref().map(|_| crate::purchases::status());
+                                    crate::purchases::clear();
+                                    let previous = std::mem::replace(&mut live, result?);
                                     drop(resolver);
                                     hop["previous_session_ok"] = previous["ok"].clone();
                                     hops.push(hop);
                                 }
-                                Ok(other) => {
+                                Err(destination) => {
                                     hop["followed"] = json!(false);
-                                    hop["outcome"] = json!(format!("{other:?}").chars().take(300).collect::<String>());
-                                    hops.push(hop);
-                                    break;
-                                }
-                                Err(error) => {
-                                    hop["followed"] = json!(false);
-                                    hop["error"] = json!(error);
+                                    hop["outcome"] = destination["stage"].clone();
+                                    hop["reason"] = destination["teleport_reason"].clone();
+                                    hop["previous_session_ok"] = live["ok"].clone();
+                                    destination_end = Some(destination);
                                     hops.push(hop);
                                     break;
                                 }
@@ -389,16 +388,10 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         if !hops.is_empty() {
                             ready["teleports"] = json!(hops);
                         }
-                        if purchases.is_some() {
-                            ready["purchases"] = crate::purchases::status();
+                        if let Some(status) = purchase_report {
+                            ready["purchases"] = status;
                         }
-                        crate::purchases::clear();
-                        ready["ok"] = live["ok"].clone();
-                        ready["stage"] = live["stage"].clone();
-                        ready["game_authentication_attempted"] =
-                            live["game_authentication_attempted"].clone();
-                        ready["player_spawned"] = live["player_spawned"].clone();
-                        ready["live_session"] = live;
+                        finish_session(&mut ready, live, destination_end);
                     }
                     ready
                 }
@@ -474,6 +467,75 @@ pub fn run(args: &[String]) -> Result<Value, String> {
     }
 }
 
+// A live capture can stay connected for its entire budget without ever
+// receiving a usable world. Preserve that transport result in live_session,
+// but don't count it as a successful join. A character spawn is optional.
+fn incomplete_join(live: &Value) -> Option<(&'static str, &'static str)> {
+    if live["ok"] != true || live["stage"] != "receive_duration_complete"
+        || live["stopped_by_user"] == true || live["error"].is_string()
+        || live["transport_error"].is_string()
+    {
+        return None;
+    }
+    let vm = &live["engine_runtime"];
+    if live["globals_received"] != true {
+        if live["schema_received"] == false {
+            return Some(("schema", "Session ended before the world schema was installed."));
+        }
+        if live["world_packets_rejected"].as_u64().unwrap_or(0) > 0 {
+            return Some(("globals", "World packets were rejected before the initial world was loaded."));
+        }
+        return Some(("globals", "Session ended before the first world data arrived."));
+    }
+    if live["initial_world_tag_received"] != true {
+        return Some(("world", "Session ended before initial world replication finished."));
+    }
+    if live["world_and_player_seen"] == false {
+        return Some(("local_player", "The completed world never contained a unique local player."));
+    }
+    // Receive-only captures have no VM. A submitted job proves the VM
+    // reached readiness even if the player was removed during teardown.
+    if vm.is_object() && vm["source_submitted"] != true {
+        if vm["initial_replication_complete"] != true {
+            return Some(("runtime", "Luau did not finish applying the initial world."));
+        }
+        if vm["local_player_bound"] != true {
+            return Some(("local_player", "World received, but the local player was not bound."));
+        }
+    }
+    None
+}
+
+fn finish_session(ready: &mut Value, live: Value, destination_end: Option<Value>) {
+    if let Some(destination) = destination_end {
+        ready["previous_session"] = live;
+        ready["allocation_issued"] = json!(false);
+        ready["game_authentication_attempted"] = json!(false);
+        ready["player_spawned"] = json!(false);
+        for key in ["ok", "stage", "error", "teleport_reason", "stopped_by_user", "join_ready_seen", "connect_retryable"] {
+            if let Some(value) = destination.get(key) {
+                ready[key] = value.clone();
+            }
+        }
+    } else {
+        for key in ["ok", "stage", "game_authentication_attempted", "player_spawned"] {
+            ready[key] = live[key].clone();
+        }
+        if live["stage"] == "connection_rejected" || live["connect_retryable"].is_boolean() {
+            for key in ["error", "connect_http_status", "join_ready_seen", "connect_retryable"] {
+                if let Some(value) = live.get(key) { ready[key] = value.clone(); }
+            }
+        } else if let Some((stage, message)) = incomplete_join(&live) {
+            ready["ok"] = json!(false);
+            ready["stage"] = json!("join_incomplete");
+            ready["load_stage"] = json!(stage);
+            ready["join_ready_seen"] = json!(false);
+            ready["error"] = json!(message);
+        }
+        ready["live_session"] = live;
+    }
+}
+
 fn load_account(path: Option<&PathBuf>) -> Result<AccountSession, String> {
     match path {
         Some(path) => AccountSession::from_private_file(path),
@@ -515,6 +577,77 @@ fn usage() -> String {
 mod tests {
     use super::{parse, Command};
     use std::path::PathBuf;
+
+    #[test]
+    fn elapsed_capture_is_not_a_completed_join() {
+        use serde_json::json;
+        let mut live = json!({"ok":true,"stage":"receive_duration_complete",
+            "schema_received":false,"globals_received":false,"initial_world_tag_received":false,
+            "player_spawned":false,"stayed_open_for_requested_duration":true});
+        for (key, stage) in [("schema_received","schema"), ("globals_received","globals"),
+            ("initial_world_tag_received","world")] {
+            let mut ready = json!({});
+            super::finish_session(&mut ready, live.clone(), None);
+            assert_eq!(ready["ok"], false);
+            assert_eq!(ready["stage"], "join_incomplete");
+            assert_eq!(ready["load_stage"], stage);
+            assert_eq!(ready["live_session"], live);
+            live[key] = json!(true);
+        }
+        let mut ready = json!({});
+        live["world_and_player_seen"] = json!(false);
+        assert_eq!(super::incomplete_join(&live).unwrap().0, "local_player");
+        live["world_and_player_seen"] = json!(true);
+        super::finish_session(&mut ready, live.clone(), None);
+        assert_eq!(ready["ok"], true);
+        live["engine_runtime"] = json!({"initial_replication_complete":false,"local_player_bound":false});
+        assert_eq!(super::incomplete_join(&live).unwrap().0, "runtime");
+        live["engine_runtime"]["initial_replication_complete"] = json!(true);
+        assert_eq!(super::incomplete_join(&live).unwrap().0, "local_player");
+        live["engine_runtime"]["source_submitted"] = json!(true);
+        assert!(super::incomplete_join(&live).is_none());
+    }
+
+    #[test]
+    fn incomplete_join_does_not_override_other_end_reasons() {
+        use serde_json::json;
+        for stage in ["user_left", "teleport_requested", "receive_session_ended"] {
+            let live = json!({"ok":true,"stage":stage,"globals_received":false});
+            assert!(super::incomplete_join(&live).is_none());
+        }
+    }
+
+    #[test]
+    fn allocation_is_not_a_successful_game_connection() {
+        use super::finish_session;
+        use serde_json::json;
+        let mut ready = json!({"ok":true,"allocation_issued":true,"account_authenticated":true});
+        finish_session(&mut ready, json!({"ok":false,"stage":"connection_rejected",
+            "game_authentication_attempted":false,"player_spawned":false,
+            "connect_http_status":403,"error":"denied","join_ready_seen":false}), None);
+        assert_eq!(ready["allocation_issued"], true);
+        assert_eq!(ready["ok"], false);
+        assert_eq!(ready["game_authentication_attempted"], false);
+        assert_eq!(ready["connect_http_status"], 403);
+        assert_eq!(ready["error"], "denied");
+    }
+
+    #[test]
+    fn failed_destination_does_not_report_lobby_as_current_session() {
+        use serde_json::json;
+        let mut ready = json!({"ok":true,"allocation_issued":true});
+        let live = json!({"ok":true,"player_spawned":true,"stage":"teleport_requested"});
+        let failure = crate::join_coordinator::teleport_destination(Err("offline".into()), false);
+        super::finish_session(&mut ready, live, failure.err());
+        assert_eq!(ready["ok"], false);
+        assert_eq!(ready["allocation_issued"], false);
+        assert_eq!(ready["stage"], "teleport_failed");
+        assert_eq!(ready["connect_retryable"], false);
+        assert_eq!(ready["game_authentication_attempted"], false);
+        assert_eq!(ready["player_spawned"], false);
+        assert_eq!(ready["previous_session"]["player_spawned"], true);
+        assert!(ready.get("live_session").is_none());
+    }
 
     fn argv(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()

@@ -85,9 +85,71 @@ fn update(r: &mut Runtime, sequence: u64, id: &str, fields: Value) -> Value {
 }
 
 #[test]
-fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
+fn compact_attachment_rotation_survives_clone_and_position_edits() {
     let mut r = received(
         json!({"CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":17}},
+        "WorldCFrame":pose([99.,99.,99.]),"Axis":{"$vector3":[1,0,0]}}),
+        "part",
+    );
+    execute(&mut r, r#"
+        local a=workspace.Point
+        -- Compact ID 17 encodes right = +Z, up = -Y, back = +X.
+        local rot=CFrame.fromMatrix(Vector3.zero,Vector3.zAxis,-Vector3.yAxis,Vector3.xAxis)
+        frame(a.WorldCFrame,CFrame.new(11,2,3)*rot)
+        vec(a.Axis,Vector3.zAxis)
+        local clone=a:Clone()
+        frame(clone.CFrame,CFrame.new(1,2,3)*rot)
+        a.WorldPosition=Vector3.new(14,5,6)
+        frame(a.WorldCFrame,CFrame.new(14,5,6)*rot)
+    "#);
+}
+
+#[test]
+fn scaling_received_attachment_positions_does_not_require_or_invent_rotation() {
+    for rotation in [Value::Null, json!(18), json!(17)] {
+        let mut frame = json!({"position":[1,2,3]});
+        if !rotation.is_null() {
+            frame["rotation_id"] = rotation.clone();
+        }
+        let mut r = received(json!({"CFrame":{"$cframe":frame}}), "part");
+        execute(&mut r, &format!(r#"
+            local a=workspace.Point
+            local m=Instance.new("Model",workspace)
+            m.WorldPivot=CFrame.new()
+            local p=Instance.new("Part",m)
+            p.Anchored=true
+            p.CFrame=CFrame.new(10,0,0)
+            a.Parent=p
+            local axisChanges=0
+            a:GetPropertyChangedSignal("Axis"):Connect(function() axisChanges+=1 end)
+            local function check(scale)
+                vec(a.Position,Vector3.new(1,2,3)*scale)
+                vec(a.WorldPosition,Vector3.new(11,2,3)*scale)
+                if {} then
+                    vec(a.Axis,Vector3.zAxis)
+                else
+                    assert(not pcall(function() return a.Orientation end))
+                    assert(not pcall(function() return a.WorldCFrame end))
+                end
+            end
+            check(1)
+            m:ScaleTo(2);check(2)
+            m:ScaleTo(.25);check(.25)
+            m:ScaleTo(1);check(1)
+            task.wait()
+            assert(axisChanges==0)
+            a.Orientation=Vector3.new(0,90,0)
+            m:ScaleTo(2)
+            vec(a.Axis,-Vector3.zAxis)
+        "#, rotation == 17));
+    }
+}
+
+#[test]
+fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
+    let mut r = received(
+        // ID 18 puts right and up on the same axis and cannot form a basis.
+        json!({"CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":18}},
         "WorldCFrame":pose([99.,99.,99.]),"Axis":{"$vector3":[1,0,0]}}),
         "part",
     );
@@ -100,6 +162,9 @@ fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
         assert(not pcall(function()return a.Axis end))
         assert(client.propertyOrigin(a,"WorldCFrame")=="unavailable")
         local clone=a:Clone();vec(clone.Position,a.Position)
+        assert(not pcall(function()return clone.Orientation end))
+        clone.Position=Vector3.new(7,8,9)
+        vec(clone.Position,Vector3.new(7,8,9))
         assert(not pcall(function()return clone.Orientation end))
         a.WorldPosition=Vector3.new(14,5,6);vec(a.Position,Vector3.new(4,5,6))
         assert(not pcall(function()return a.Orientation end))
@@ -118,6 +183,133 @@ fn unknown_rotation_and_parent_stay_unknown_until_explicitly_authored() {
         vec(a.Position,Vector3.new(1,2,3))
     "#,
     );
+}
+
+#[test]
+fn complete_axis_pair_supplies_missing_attachment_rotation() {
+    let axes = json!({"Axis":{"$vector3":[0,4,0]},"SecondaryAxis":{"$vector3":[0,1,2]}});
+    let check = r#"
+        local a=workspace.Point
+        local rot=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,Vector3.zAxis,Vector3.xAxis)
+        frame(a.WorldCFrame,CFrame.new(11,2,3)*rot)
+        frame(a:Clone().CFrame,CFrame.new(1,2,3)*rot)
+    "#;
+    let mut snapshot = axes.clone();
+    snapshot["Position"] = json!({"$vector3":[1,2,3]});
+    execute(&mut received(snapshot, "part"), check);
+    let mut bundled = axes.clone();
+    bundled["CFrame"] = json!({"$cframe":{"position":[1,2,3]}});
+    let mut r = received(json!({"CFrame":pose([4.,5.,6.])}), "part");
+    assert_eq!(update(&mut r, 2, "point", bundled.clone())["ok"], true);
+    execute(&mut r, check);
+    bundled["SecondaryAxis"] = bundled["Axis"].clone();
+    let result = r.call(json!({"op":"update","delta":{"version":1,"delta":true,"sequence":3,
+        "actions":[{"kind":"set","sequence":3,"id":"point","fields":bundled}]}}));
+    assert!(result.is_err() || result.unwrap()["ok"] == false);
+    execute(&mut r, check);
+    for id in [json!(18),Value::Null] {
+        let mut frame = json!({"position":[1,2,3]});
+        if !id.is_null() { frame["rotation_id"] = id; }
+        let mut r = received(json!({"CFrame":{"$cframe":frame}}), "part");
+        execute(&mut r, "assert(not pcall(function() return workspace.Point.WorldCFrame end))");
+        let result = update(&mut r, 2, "point", axes.clone());
+        assert_eq!(result["ok"], true, "{result}");
+        execute(&mut r, check);
+    }
+}
+
+#[test]
+fn rotation_before_position_retains_axis_history_without_exposing_an_origin() {
+    let orientation = json!({"Orientation":{"$vector3":[0,90,0]}});
+    let axes = json!({"Axis":{"$vector3":[0,0,-1]},"SecondaryAxis":{"$vector3":[0,1,0]}});
+    for initial in [orientation, axes] {
+        for snapshot in [false, true] {
+            let mut r = received(if snapshot { initial.clone() } else { json!({}) }, "part");
+            if !snapshot {
+                let result = update(&mut r, 2, "point", initial.clone());
+                assert_eq!(result["ok"], true, "{result}");
+            }
+            execute(&mut r, r#"
+                local a=workspace.Point
+                assert(not pcall(function() return a.Position end))
+                assert(not pcall(function() return a.WorldCFrame end))
+                vec(a.Axis,-Vector3.zAxis)
+                vec(a.WorldSecondaryAxis,Vector3.yAxis)
+                local child=Instance.new("Attachment",a)
+                child.Orientation=Vector3.new(0,90,0)
+                vec(child.WorldAxis,-Vector3.xAxis)
+                child.Position=Vector3.new(1,2,3)
+                child.WorldOrientation=Vector3.new(0,0,90)
+                vec(child.WorldAxis,Vector3.yAxis)
+                child.WorldAxis=Vector3.zAxis
+                child.WorldSecondaryAxis=Vector3.xAxis
+                vec(child.WorldAxis,Vector3.zAxis)
+                vec(child.WorldSecondaryAxis,Vector3.xAxis)
+                vec(child.Position,Vector3.new(1,2,3))
+                assert(not pcall(function() child.WorldPosition=Vector3.zero end))
+                assert(not pcall(function() return child.WorldPosition end))
+                child:Destroy()
+                local copy=a:Clone()
+                assert(not pcall(function() return copy.Position end))
+                copy.Position=Vector3.new(4,5,6)
+                vec(copy.Axis,-Vector3.zAxis)
+                vec(copy.Position,Vector3.new(4,5,6))
+                a.WorldPosition=Vector3.new(12,3,4)
+                vec(a.Axis,-Vector3.zAxis)
+                vec(a.Position,Vector3.new(2,3,4))
+            "#);
+            assert_eq!(update(&mut r, 3, "point", json!({"SecondaryAxis":{"$vector3":[1,0,0]}}))["ok"], true);
+            assert_eq!(update(&mut r, 4, "point", json!({"Position":{"$vector3":[1,2,3]}}))["ok"], true);
+            execute(&mut r, r#"
+                local a=workspace.Point
+                vec(a.WorldPosition,Vector3.new(11,2,3))
+                vec(a.Axis,-Vector3.zAxis)
+                vec(a.SecondaryAxis,Vector3.xAxis)
+                frame(a:Clone().CFrame,a.CFrame)
+            "#);
+        }
+    }
+}
+
+#[test]
+fn world_orientation_keeps_small_local_offset_far_from_origin() {
+    run(r#"
+        local p=Instance.new("Part",workspace)
+        p.Anchored=true
+        p.CFrame=CFrame.new(1e8,1e8,1e8)*CFrame.Angles(.3,.5,.7)
+        local a=Instance.new("Attachment",p)
+        a.Position=Vector3.new(.125,.25,.5)
+        local before=a.Position
+        a.WorldOrientation=Vector3.new(10,20,30)
+        vec(a.WorldOrientation,Vector3.new(10,20,30))
+        assert(a.Position==before,tostring(a.Position))
+    "#);
+}
+
+#[test]
+fn split_axes_complete_a_partial_pose_in_either_order() {
+    for (first, second) in [("Axis", "SecondaryAxis"), ("SecondaryAxis", "Axis")] {
+        let axes = json!({"Axis":{"$vector3":[0,4,0]},"SecondaryAxis":{"$vector3":[0,1,2]}});
+        let mut r = received(json!({"CFrame":{"$cframe":{"position":[1,2,3]}}}), "part");
+        assert_eq!(update(&mut r, 2, "point", json!({first:axes[first]}))["ok"], true);
+        assert_eq!(update(&mut r, 3, "point", json!({"Position":{"$vector3":[4,5,6]}}))["ok"], true);
+        execute(&mut r, r#"
+            local a=workspace.Point
+            vec(a.WorldPosition,Vector3.new(14,5,6))
+            assert(not pcall(function() return a.WorldCFrame end))
+        "#);
+        assert_eq!(update(&mut r, 4, "point", json!({second:axes[second]}))["ok"], true);
+        execute(&mut r, r#"
+            local a=workspace.Point
+            local rot=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,Vector3.zAxis,Vector3.xAxis)
+            frame(a.WorldCFrame,CFrame.new(14,5,6)*rot)
+            frame(a:Clone().CFrame,CFrame.new(4,5,6)*rot)
+        "#);
+        // A replacement frame invalidates both earlier axes.
+        assert_eq!(update(&mut r, 5, "point", json!({"CFrame":{"$cframe":{"position":[7,8,9]}}}))["ok"], true);
+        assert_eq!(update(&mut r, 6, "point", json!({second:axes[second]}))["ok"], true);
+        execute(&mut r, "assert(not pcall(function() return workspace.Point.WorldCFrame end))");
+    }
 }
 
 #[test]

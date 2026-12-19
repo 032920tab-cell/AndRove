@@ -100,7 +100,7 @@ export function RoveAI() {
     pill = running.status === "approval" ? { stage: "pulse", tone: "violet", label: "Needs your OK", progress: 0 } : { stage: s.anim, tone: "violet", label: s.label, progress: 0 };
     detail = running.label;
   } else if (joining && (!joining.luau_ready || now - (joining.connected_at ?? now) < 8000)) {
-    pill = joinState(joining, now);
+    pill = joinState(joining);
     pillText = pill.stage === "joined" ? "Joined" : undefined;
     detail = joining.game_name ?? `place ${joining.place_id ?? "…"}`;
   } else if (w.busy) { pill = { stage: "thinking", tone: "violet", label: "Thinking", progress: 0 }; detail = "Planning the next step"; }
@@ -214,7 +214,7 @@ export function RoveAI() {
             <p>{detail}</p>
           </div>
         </Card>
-        {joining && <JoinCard inst={joining} now={now} />}
+        {joining && <JoinCard inst={joining} />}
         <Card title="Clients" extra={<button type="button" className="ai-link" onClick={() => go("monitor")}>monitor</button>}>
           {running_clients.length === 0 ? <p className="ai-muted">Nothing running.</p> : (
             <ul className="ai-clients">
@@ -285,28 +285,32 @@ const JOIN_STEPS: { stage: string; label: string }[] = [
   { stage: "locating", label: "Finding a server" },
   { stage: "connecting", label: "Connecting" },
   { stage: "replicating", label: "Replicating the world" },
+  { stage: "scripts", label: "Starting Luau" },
   { stage: "joined", label: "In game" },
 ];
-function JoinCard({ inst, now }: { inst: Instance; now: number }) {
-  const js = joinState(inst, now);
-  const at = js.stage === "error" ? -1 : JOIN_STEPS.findIndex((s) => s.stage === js.stage);
+function JoinCard({ inst }: { inst: Instance }) {
+  const js = joinState(inst);
+  // A final report clears readiness. Show the last known phase, without
+  // claiming a particular loading step caused a disconnect.
+  const failed = js.stage === "error";
+  const phase = failed && inst.connect_http_status ? "connecting"
+    : failed ? joinState({ ...inst, ended_at: null, rejoin_at: null }).stage : js.stage;
+  const at = JOIN_STEPS.findIndex((s) => s.stage === phase);
   return (
-    <Card title="Joining" extra={<span className="mono ai-muted">#{inst.id}</span>}>
+    <Card title={inst.rejoin_at ? "Rejoining" : failed ? "Join failed" : "Joining"} extra={<span className="mono ai-muted">#{inst.id}</span>}>
       <p className="ai-join-game ellipsis">{inst.game_name ?? `Place ${inst.place_id ?? "…"}`}</p>
-      <ol className="ai-join">
+      {!inst.rejoin_at && <ol className="ai-join">
         {JOIN_STEPS.map((s, i) => {
-          const state = js.stage === "error" ? (i === 0 ? "fail" : "todo") : i < at || js.stage === "joined" ? "done" : i === at ? "now" : "todo";
+          const state = i < at || js.stage === "joined" ? "done" : i === at ? (failed ? "fail" : "now") : "todo";
           return (
             <li key={s.stage} className={state}>
               <span className="ai-join-icon">{state === "now" ? <DotMatrix stage={s.stage} progress={js.progress} size={14} /> : state === "done" ? <Icon name="check" size={12} /> : state === "fail" ? <Icon name="x" size={12} /> : <i />}</span>
-              <span>{s.label}</span>
-              {state === "now" && s.stage === "replicating" && <span className="mono ai-muted">{Math.round(js.progress * 100)}%</span>}
+              <span>{state === "now" ? js.label : state === "fail" && inst.phase === "connected" ? "Session failed" : s.label}</span>
             </li>
           );
         })}
-      </ol>
-      {js.stage === "replicating" && <div className="ai-bar"><i style={{ width: `${Math.round(js.progress * 100)}%` }} /></div>}
-      {js.stage === "error" && inst.end_reason && <p className="ai-warn">{inst.end_reason}</p>}
+      </ol>}
+      {(failed || !!inst.rejoin_at) && inst.end_reason && <p className="ai-warn">{inst.end_reason}</p>}
     </Card>
   );
 }

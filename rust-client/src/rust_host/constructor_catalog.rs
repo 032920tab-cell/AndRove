@@ -45,6 +45,46 @@ impl Catalog {
 }
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 pub(super) fn class(name: &str) -> Option<&'static Value> {
+    if name == "NavigationGenerator" {
+        static GENERATOR: OnceLock<Value> = OnceLock::new();
+        return Some(GENERATOR.get_or_init(|| serde_json::json!({
+            "name":name, "creatable":true, "properties":{
+                "Archivable":{"value":true}, "Enabled":{"value":true}, "Radius":{"value":200},
+                "GenerationScope":{"value":{"$enum":{"type":"NavigationGenerationScope","name":"All","value":0}}},
+                "CFrame":{"value":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}
+            }
+        })));
+    }
+    if name == "NavigationMeshConfiguration" {
+        static CONFIG: OnceLock<Value> = OnceLock::new();
+        return Some(CONFIG.get_or_init(|| serde_json::json!({
+            "name":name, "creatable":true, "properties":{
+                "Archivable":{"value":true}, "AgentHeight":{"value":5}, "AgentRadius":{"value":1.5},
+                "AgentMaxStepHeight":{"value":2}, "AgentMaxSlopeAngle":{"value":45.5},
+                "SupportedMaterials":{"value":""}
+            }
+        })));
+    }
+    // The 751 reflection schema adds navigation classes after the pinned catalog.
+    if name == "NavigationModifier" {
+        static MODIFIER: OnceLock<Value> = OnceLock::new();
+        return Some(MODIFIER.get_or_init(|| serde_json::json!({
+            "name":name, "creatable":true, "properties":{
+                "Archivable":{"value":true}, "ClearanceScale":{"value":0},
+                "Label":{"value":""}, "Mode":{"value":{"$enum":{"type":"NavigationModifierMode","value":0}}}
+            }
+        })));
+    }
+    if name == "NavigationLink" {
+        static LINK: OnceLock<Value> = OnceLock::new();
+        return Some(LINK.get_or_init(|| serde_json::json!({
+            "name":"NavigationLink", "creatable":true, "properties":{
+                "Archivable":{"value":true}, "Bidirectional":{"value":true},
+                "StartAttachment":{"value":null}, "EndAttachment":{"value":null},
+                "Label":{"value":"Jump"}, "TraversalType":{"value":"Jump"}
+            }
+        })));
+    }
     CATALOG
         .get_or_init(|| Catalog::new(include_str!("../../../runtime/class-constructors-745.json")))
         .get(name)

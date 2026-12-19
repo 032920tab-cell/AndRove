@@ -308,11 +308,6 @@ pub(super) fn name_aliases(lua: &Lua, table: mlua::Table) -> mlua::Result<()> {
     vm_closures::name_aliases(lua, table)
 }
 
-/// The C function returning a fresh copy of a native function (see vm_closures).
-pub(super) fn clone_function(lua: &Lua) -> mlua::Result<mlua::Function> {
-    vm_closures::clone_function(lua)
-}
-
 /// Name a native function in place (debug.info "n").
 pub(super) fn set_cname(lua: &Lua, function: &mlua::Function, name: &str) -> mlua::Result<()> {
     vm_closures::set_cname(lua, function, name)

@@ -26,6 +26,152 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn dense_snapshot_mesh_respects_drained_and_restored_cells() {
+    check_snapshot_mesh([4,4,4],[12,12,20]);
+}
+
+#[test]
+fn mixed_resolution_snapshot_mesh_respects_drained_and_restored_cells() {
+    check_snapshot_mesh([6,3,5],[8,16,16]);
+}
+
+fn check_snapshot_mesh(pitch:[usize;3], dimensions:[usize;3]) {
+    check_mesh_edits(json!({
+            "kind":"voxel_grid","origin":[-24,40,-40],"cell_size":pitch,
+            "dimensions":dimensions,"occupancy":vec![true;dimensions.iter().product::<usize>()],
+            "material":{"$enum":{"type":"Material","value":2048}}
+    }));
+}
+
+#[test]
+fn distant_water_pools_mesh_respects_drained_and_restored_cells() {
+    let mut mesh = pool_geometry([0, 100000]);
+    for v in mesh["vertices"].as_array_mut().unwrap() {
+        v[0] = json!(v[0].as_i64().unwrap() * 6);
+        v[1] = json!(v[1].as_i64().unwrap() * 3 + 16);
+        v[2] = json!(v[2].as_i64().unwrap() * 10);
+    }
+    check_mesh_edits(mesh);
+}
+
+fn check_mesh_edits(geometry: Json) {
+    let (lua,_,_)=tests::setup_world(vec![json!({
+        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":geometry}
+    }),json!({
+        "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+        "received_creation_complete":true,"properties":{
+            "Size":{"$vector3":[48,40,80]},"InitialSize":{"$vector3":[48,40,80]},
+            "UnscaledVolume":102400,"Anchored":false,"Massless":false,
+            "CFrame":{"$cframe":{"position":[0,60,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+        }
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p=workspace.Bars
+        local probe=Instance.new("BuoyancySensor",p)
+        local s=Instance.new("FluidForceSensor",p)
+        assert(probe.FullySubmerged)
+        t:FillBlock(cf(-16,64,0),v(16,48,80),Enum.Material.Rock)
+        near(s.BuoyancyForce.Y/workspace.Gravity,51200,.1)
+        near(s.BuoyancyTorque.Z/workspace.Gravity,819200,1)
+        t:FillBlock(cf(16,64,0),v(16,48,80),Enum.Material.Rock)
+        near(s.BuoyancyForce.Y,0)
+        assert(not probe.FullySubmerged)
+        t:FillBlock(cf(0,64,0),v(24,48,80),Enum.Material.Rock)
+        assert(not probe.TouchingSurface)
+        t:FillBlock(cf(14,62,2),v(4,4,4),Enum.Material.Water)
+        assert(probe.TouchingSurface)
+        near(s.BuoyancyForce.Y/workspace.Gravity,64,.01)
+    "#)).exec().unwrap();
+}
+
+#[test]
+fn sampled_water_in_a_received_hull_gap_produces_no_lift() {
+    // More than 512 disjoint cells, all between the two bars. The eight
+    // sample columns across X hit wet cells only in the central quarter.
+    let mut cells = Vec::new();
+    for x in 0..32 {
+        for y in 0..32 {
+            for z in 0..32 {
+                cells.push((12..20).contains(&x) && (x + y + z) % 2 == 0);
+            }
+        }
+    }
+    let (lua, _, _) = tests::setup_world(vec![json!({
+        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-64,0,-64],"cell_size":[4,4,4],
+            "dimensions":[32,32,32],"occupancy":cells,
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    }), json!({
+        "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+        "received_creation_complete":true,"properties":{
+            "Size":{"$vector3":[128,128,128]},"InitialSize":{"$vector3":[128,128,128]},
+            "UnscaledVolume":1398101.33333333,"Anchored":false,"Massless":false,
+            "CFrame":{"$cframe":{"position":[0,64,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+        }
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local sensor=Instance.new("FluidForceSensor",workspace.Bars)
+        near(sensor.BuoyancyForce.Y/workspace.Gravity,0)
+        t:FillBlock(cf(48,64,0),v(32,128,128),Enum.Material.Water)
+        near(sensor.BuoyancyForce.Y/workspace.Gravity,32*128*128,1)
+        near(sensor.BuoyancyTorque.Z/workspace.Gravity,48*32*128*128,10)
+    "#)).exec().unwrap();
+}
+
+#[test]
+fn received_hull_gaps_exclude_water_from_touch_lift_and_overhead() {
+    let (lua,_,_)=tests::setup_world(vec![json!({
+        "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+        "received_creation_complete":true,"properties":{
+            "Size":{"$vector3":[48,4,4]},"InitialSize":{"$vector3":[48,4,4]},
+            "UnscaledVolume":512,"Anchored":false,"Massless":false,
+            "CFrame":{"$cframe":{"position":[0,22,2],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+        }
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p=workspace.Bars
+        local probe=Instance.new("BuoyancySensor",p)
+        local s=Instance.new("FluidForceSensor",p)
+        t:FillBlock(cf(0,22,2),v(8,4,4),Enum.Material.Water)
+        assert(not probe.TouchingSurface,"water only in gap")
+        near(s.BuoyancyForce.Y,0)
+        t:Clear()
+        t:FillBlock(cf(-20,22,2),v(8,4,4),Enum.Material.Water)
+        near(s.BuoyancyForce.Y/workspace.Gravity,128)
+        near(s.BuoyancyTorque.Z/workspace.Gravity,-2560)
+        for _,x in {-16,16} do
+            t:FillBlock(cf(x,24,2),v(16,8,4),Enum.Material.Water)
+        end
+        assert(probe.FullySubmerged,"no overhead water needed above gap")
+        t:Clear()
+        p.Size=v(48,80,80)
+        p.CFrame=cf(0,80,0)
+        t:FillBlock(cf(0,80,0),v(8,80,80),Enum.Material.Water)
+        assert(not probe.TouchingSurface,"800 cells in the gap")
+        near(s.BuoyancyForce.Y,0)
+        t:Clear()
+        for _,x in {-16,16} do
+            t:FillBlock(cf(x,82,0),v(16,84,80),Enum.Material.Water)
+        end
+        assert(probe.FullySubmerged,"fragmented overhead")
+        near(s.BuoyancyForce.Y/workspace.Gravity,204800,0.1)
+        t:FillBlock(cf(14,122,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"dry patch on the rim")
+        t:FillBlock(cf(14,122,2),v(4,4,4),Enum.Material.Water)
+        assert(probe.FullySubmerged,"restored overhead")
+        t:FillBlock(cf(14,82,2),v(4,4,4),Enum.Material.Air)
+        near(s.BuoyancyForce.Y/workspace.Gravity,204800-64,0.1)
+        assert(not probe.FullySubmerged,"dry patch inside the body")
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn underwater_channel_subtracts_displacement_on_the_cut_side_only() {
     run(r#"
         fill()
@@ -619,6 +765,484 @@ fn welded_force_sensors_follow_terrain_collision_switch() {
     }
 }
 
+fn pool_geometry(centers: [i32; 2]) -> Json {
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for x in centers {
+        let base = vertices.len();
+        for [dx,y,z] in [[-4,8,-4],[4,8,-4],[4,24,-4],[-4,24,-4],
+                         [-4,8,4],[4,8,4],[4,24,4],[-4,24,4]] {
+            vertices.push([x+dx,y,z]);
+        }
+        for face in [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                     [3,7,6],[3,6,2],[0,4,7],[0,7,3],[1,2,6],[1,6,5]] {
+            triangles.push(face.map(|i| i+base));
+        }
+    }
+    json!({"kind":"triangle_mesh","material":2048,"vertices":vertices,"triangles":triangles})
+}
+
+#[test]
+fn closed_terrain_water_mesh_large_lake_edits() {
+    let mut mesh = pool_geometry([-8,8]);
+    for v in mesh["vertices"].as_array_mut().unwrap() {
+        for i in [0,2] { v[i] = json!(v[i].as_i64().unwrap()*64); }
+    }
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":mesh}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        for i=1,12 do
+            local p=v(-640+8*i,20,8*i)
+            local cell=Region3.new(p,p+v(4,4,4))
+            t:FillRegion(cell,4,Enum.Material.Air)
+            t:FillRegion(cell,4,Enum.Material.Water)
+            local hit=workspace:Raycast(p+v(2,10,2),v(0,-32,0))
+            near(hit.Position.Y,24)
+        end
+    "#)).exec().unwrap();
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["triangles"].as_array().unwrap().len(),24);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local function level(x)
+            return workspace:Raycast(v(x,30,2),v(0,-32,0)).Position.Y
+        end
+        local r=Region3.new(v(-512,20,0),v(-508,24,4))
+        near(level(-510),24)
+        t:FillRegion(r,4,Enum.Material.Air)
+        near(level(-510),20)
+        near(level(-514),24)
+        near(level(510),24)
+        local m=t:ReadVoxels(r,4)
+        assert(m[1][1][1]==Enum.Material.Air)
+        t:FillRegion(r,4,Enum.Material.Water)
+        near(level(-510),24)
+        local s=Region3.new(v(508,20,0),v(512,24,4))
+        t:ReplaceMaterial(s,4,Enum.Material.Water,Enum.Material.Air)
+        near(level(510),20)
+        near(level(-510),24)
+        local tooBig=Region3.new(v(-768,8,-256),v(768,24,256))
+        local ok,why=pcall(function()
+            t:ReplaceMaterial(tooBig,4,Enum.Material.Water,Enum.Material.Ice)
+        end)
+        assert(not ok and string.find(why,"65536"),tostring(why))
+        near(level(510),20)
+        near(level(-510),24)
+        local whole=Region3.new(v(-768,8,-256),v(-256,24,256))
+        t:ReplaceMaterial(whole,4,Enum.Material.Water,Enum.Material.Air)
+        assert(workspace:Raycast(v(-510,30,2),v(0,-32,0))==nil)
+        near(level(510),20)
+    "#)).exec().unwrap();
+}
+
+#[test]
+fn closed_terrain_water_mesh_reads_distant_pools_and_partial_shores() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry([-8, 100002])}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(99996,12,-4),v(100012,16,0))
+        local m,o=t:ReadVoxels(r,4)
+        local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+        for x,value in ipairs({.5,1,.5,0}) do
+            assert(m[x][1][1]==(value>0 and Enum.Material.Water or Enum.Material.Air))
+            near(o[x][1][1],value,.003)
+            near(c.LiquidOccupancy[x][1][1],value,.003)
+        end
+        assert(t:CountCells()==40,t:CountCells())
+    "#)).exec().unwrap();
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"], "triangle_mesh");
+}
+
+#[test]
+fn closed_terrain_water_mesh_capacity_failure_is_atomic() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry([-8,100000])}
+    })]);
+    let epoch = ctx.borrow().nodes.terrain_epoch();
+    let bytes = geometry::terrain_voxels::storage_bytes(&ctx);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(0,32,0),v(128,288,128))
+        local ok,why=pcall(function() t:FillRegion(r,4,Enum.Material.Rock) end)
+        assert(not ok and string.find(why,"65536"),tostring(why))
+        assert(t:CountCells()==32,t:CountCells())
+    "#)).exec().unwrap();
+    assert_eq!(ctx.borrow().nodes.terrain_epoch(),epoch);
+    assert_eq!(geometry::terrain_voxels::storage_bytes(&ctx),bytes);
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"],"triangle_mesh");
+    // 32 existing wet cells plus 32 * 2047 new cells fit exactly.
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(0,32,0),v(128,8220,4))
+        t:FillRegion(r,4,Enum.Material.Rock)
+        assert(t:CountCells()==65536,t:CountCells())
+        local m=t:ReadVoxels(Region3.new(v(-12,8,-4),v(-8,12,0)),4)
+        assert(m[1][1][1]==Enum.Material.Water)
+    "#)).exec().unwrap();
+}
+
+#[test]
+fn closed_terrain_water_mesh_noop_brushes_keep_the_original_shell() {
+    for centers in [[-10,10],[-8,100000]] {
+        let (lua, ctx, _) = tests::setup_world(vec![json!({
+            "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry(centers)}
+        })]);
+        let epoch = ctx.borrow().nodes.terrain_epoch();
+        lua.load(format!("{SETUP}\n{}",r#"
+            local wet=Region3.new(v(-12,12,-4),v(-8,16,0))
+            local gap=Region3.new(v(0,12,-4),v(4,16,0))
+            local m=Enum.Material
+            t:FillBall(v(2,14,-2),1,m.Air)
+            t:FillRegion(wet,4,m.Water)
+            t:ReplaceMaterial(wet,4,m.Air,m.Rock)
+            t:ReplaceMaterial(wet,4,m.Rock,m.Ice)
+            t:ReplaceMaterial(gap,4,m.Water,m.Ice)
+            t:ClearVoxelsAsync_beta(gap,{"LiquidOccupancy"})
+        "#)).exec().unwrap();
+        assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"], "triangle_mesh");
+        assert_eq!(ctx.borrow().nodes.terrain_epoch(),epoch);
+        assert!(!geometry::terrain_has_sparse_voxels(&ctx,"pond"));
+    }
+}
+
+#[test]
+fn closed_terrain_water_mesh_rejects_invalid_writes_without_converting() {
+    for centers in [[-10,10],[-8,100000]] {
+        let (lua, ctx, _) = tests::setup_world(vec![json!({
+            "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+            "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry(centers)}
+        })]);
+        let epoch = ctx.borrow().nodes.terrain_epoch();
+        lua.load(format!("{SETUP}\n{}",r#"
+            local r=Region3.new(v(-12,12,-4),v(-4,16,0))
+            local m,o=t:ReadVoxels(r,4)
+            local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+            t:WriteVoxels(r,4,m,o)
+            t:WriteVoxelChannels(r,4,c)
+            local p=Vector3int16.new(-3,3,-1)
+            local copy=t:CopyRegion(Region3int16.new(p,Vector3int16.new(-1,4,0)))
+            t:PasteRegion(copy,p,false)
+            t:PasteRegion(copy,p,true)
+            o[1][1][1]=0
+            o[2][1][1]="bad"
+            assert(not pcall(function() t:WriteVoxels(r,4,m,o) end))
+            c.LiquidOccupancy[1][1][1]=0
+            c.LiquidOccupancy[2][1][1]="bad"
+            assert(not pcall(function() t:WriteVoxelChannels(r,4,c) end))
+            local after=t:ReadVoxels(r,4)
+            assert(after[1][1][1]==Enum.Material.Water)
+        "#)).exec().unwrap();
+        assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"], "triangle_mesh");
+        assert_eq!(ctx.borrow().nodes.terrain_epoch(),epoch);
+        assert!(!geometry::terrain_has_sparse_voxels(&ctx,"pond"));
+        lua.load(format!("{SETUP}\n{}",r#"
+            local r=Region3.new(v(-12,12,-4),v(-4,16,0))
+            local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+            c.LiquidOccupancy[1][1][1]=0
+            t:WriteVoxelChannels(r,4,c)
+            local m=t:ReadVoxels(r,4)
+            assert(m[1][1][1]==Enum.Material.Air and m[2][1][1]==Enum.Material.Water)
+        "#)).exec().unwrap();
+        assert_ne!(ctx.borrow().nodes.terrain_epoch(),epoch);
+    }
+}
+
+#[test]
+fn closed_terrain_water_mesh_edits_preserve_partial_shorelines() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry([-10, 10])}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local function hit(x)
+            return workspace:Raycast(v(x,30,1),v(0,-28,0))
+        end
+        local region=Region3.new(v(-16,8,-4),v(-12,24,4))
+        assert(hit(-13) and not hit(-15))
+        t:FillRegion(region,4,Enum.Material.Air)
+        assert(not hit(-13),"drained shoreline still hits")
+        assert(hit(-11) and hit(13) and not hit(15),"adjacent shore changed")
+        assert(t:CountCells()==40,t:CountCells())
+        local other=Region3.new(v(12,8,-4),v(16,24,4))
+        t:ReplaceMaterial(other,4,Enum.Material.Water,Enum.Material.Ice)
+        assert(hit(13).Material==Enum.Material.Ice and not hit(15))
+        local m,o=t:ReadVoxels(other,4)
+        assert(m[1][1][1]==Enum.Material.Ice)
+        near(o[1][1][1],.5,.003)
+    "#)).exec().unwrap();
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["cell_size"],json!([2.,4.,4.]));
+}
+
+#[test]
+fn closed_terrain_water_mesh_edits_do_not_expand_dry_gaps() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":pool_geometry([-8, 100000])}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(99996,8,-4),v(100004,24,4))
+        local _,far=part(100000,16,1)
+        local _,close=part(-8,16,1)
+        assert(t:CountCells()==32 and far.FullySubmerged and close.FullySubmerged)
+        t:FillRegion(r,4,Enum.Material.Air)
+        assert(t:CountCells()==16,"distant pool was not drained")
+        assert(not far.TouchingSurface and close.FullySubmerged)
+        assert(not workspace:Raycast(v(100002,30,0),v(0,-10,0)))
+        t:FillRegion(r,4,Enum.Material.Water)
+        assert(t:CountCells()==32 and far.FullySubmerged)
+        t:ReplaceMaterial(r,4,Enum.Material.Water,Enum.Material.Rock)
+        assert(not far.TouchingSurface and close.FullySubmerged)
+        local hit=workspace:Raycast(v(100002,30,0),v(0,-10,0))
+        assert(hit and hit.Material==Enum.Material.Rock)
+    "#)).exec().unwrap();
+    assert!(geometry::terrain_voxels::storage_bytes(&ctx) < 65536);
+}
+
+#[test]
+fn concave_water_sweeps_cross_drained_bank_and_dry_notch() {
+    // Extrude y=10+0.75*abs(x) above the floor y=8.
+    let mut vertices=Vec::new();
+    let mut triangles=Vec::new();
+    for z in [-4,4] {
+        for [x,y] in [[-8,8],[8,8],[8,16],[0,10],[-8,16]] {
+            vertices.push([x,y,z]);
+        }
+    }
+    for [a,b,c] in [[0,1,3],[1,2,3],[3,4,0]] {
+        triangles.extend([[a,c,b],[a+5,b+5,c+5]]);
+    }
+    for i in 0..5 {
+        let j=(i+1)%5;
+        triangles.extend([[i,j,j+5],[i,j+5,i+5]]);
+    }
+    let (lua,_ctx,_)=tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":vertices,"triangles":triangles}}
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        t:FillBlock(cf(-2,14,2),v(4,4,4),Enum.Material.Air)
+        local o=v(-3.75,12.4,2)
+        for i,cast in ipairs({
+            function(o,d) return workspace:Spherecast(o,.15,d) end,
+            function(o,d) return workspace:Blockcast(cf(o),v(.3,.3,.3),d) end
+        }) do
+            assert(not cast(o,v(6,0,0)),"bridged notch")
+            local bank=cast(o,v(10,0,0))
+            assert(bank and bank.Material==Enum.Material.Water,"missed far bank")
+            near(bank.Distance,3.75+3.2-(i==1 and .25 or .35))
+            near(bank.Normal.X,-.6)
+            near(bank.Normal.Y,.8)
+            local back=cast(v(0,12.4,2),v(-7,0,0))
+            assert(back and back.Material==Enum.Material.Water,"missed vertical drain wall")
+            near(back.Distance,3.85)
+            near(back.Normal.X,1)
+            assert(not cast(v(6,12.4,2),v(-13,0,0)),"cast began submerged")
+            local bottom=cast(o,v(0,-2,0))
+            assert(bottom and bottom.Material==Enum.Material.Water,"missed drain floor")
+            near(bottom.Distance,.25)
+            near(bottom.Normal.Y,1)
+        end
+    "#)).exec().unwrap();
+}
+
+#[test]
+fn sloping_water_shell_local_buoyancy_and_sensor() {
+    let (lua,ctx,_) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":[[-4,8,-4],[4,8,-4],[4,16,-4],[-4,8,4],[4,8,4],[4,16,4]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}
+    })]);
+    let wet = geometry::terrain_voxels::water::sample(&ctx,"pond",[-1.,11.,-1.],[1.,13.,1.],false);
+    assert!((wet.fraction-0.5).abs()<1e-10,"{wet:?}");
+    assert!((wet.gradient-0.5).abs()<1e-10,"{wet:?}");
+    for (a,b) in wet.center.into_iter().zip([1./3.,12.-1./3.,0.]) {
+        assert!((a-b).abs()<1e-10,"{wet:?}");
+    }
+    let ball = |p: [f64;3],sensor| geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",p.map(|v| v-1.),p.map(|v| v+1.),sensor,Some((p,1.)),None,None,None,None,None);
+    let h = 0.5_f64.sqrt();
+    let cap = ball([0.,12.+h,0.],false);
+    assert!((cap.fraction-0.15625).abs()<1e-10,"{cap:?}");
+    assert!((cap.gradient-0.5625*h).abs()<1e-10,"{cap:?}");
+    assert!((cap.center[0]-0.675*h).abs()<1e-10,"{cap:?}");
+    let dry = ball([0.,13.5,0.],true);
+    assert!(!dry.touches && dry.fraction==0.,"{dry:?}");
+    assert!(ball([0.,12.+2.*h,0.],true).touches);
+    let wall = ball([4.5,11.,0.],false);
+    assert!((wall.fraction-0.15625).abs()<1e-10,"{wall:?}");
+    assert_eq!(wall.gradient,0.);
+    // Local Y is normal to the water. At the midpoint, the dry half
+    // of a wedge is a similar prism and that of a corner wedge a pyramid.
+    let rot = [h,-h,0.,h,h,0.,0.,0.,1.];
+    let part = |shape,y,sensor| physics_water::immersion(&ctx,"pond","probe",shape,
+        [0.,y,0.],&rot,[1.;3],sensor);
+    for (shape,fraction) in [(1,0.5),(2,0.5),(3,0.75),(4,0.875)] {
+        let cut = part(shape,12.,false);
+        assert!((cut.fraction-fraction).abs()<1e-9,"{shape}: {cut:?}");
+        let slope = (part(shape,11.99999,false).fraction-part(shape,12.00001,false).fraction)/2e-5;
+        assert!((cut.gradient-slope).abs()<1e-6,"{shape}: {cut:?} vs {slope}");
+        assert!(!part(shape,13.6,true).touches,"{shape}");
+        assert!(part(shape,12.,true).touches,"{shape}");
+    }
+    let block = part(1,12.,false);
+    assert!((block.center[0]-0.5*h).abs()<1e-9);
+    assert!((block.center[1]-12.+0.5*h).abs()<1e-9);
+    let barrel = physics_water::immersion(&ctx,"pond","probe",2,[4.,11.,0.],&rot,[1.;3],false);
+    assert!((barrel.fraction-0.5).abs()<1e-9 && barrel.gradient==0.,"{barrel:?}");
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p,s=part(0,12,.25)
+        local _,dry=part(-2,14,1)
+        assert(s.TouchingSurface and not s.FullySubmerged)
+        assert(not dry.TouchingSurface)
+        workspace:StepPhysics(.03,{p})
+        assert(p.AssemblyLinearVelocity.Y>0,"no buoyancy")
+        t:FillBlock(cf(2,10,2),v(4,4,4),Enum.Material.Rock)
+    "#)).exec().unwrap();
+    let sample = |z| geometry::terrain_voxels::water::sample(&ctx,"pond",
+        [1.,9.,z],[3.,11.,z+2.],false).fraction;
+    assert_eq!(sample(1.),0.);
+    assert!((sample(-3.)-1.).abs()<1e-10);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local r=Region3.new(v(-4,8,-4),v(4,16,0))
+        local m,o=t:ReadVoxels(r,4)
+        local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+        for x,row in ipairs({{.5,0},{1,.5}}) do
+            for y,f in ipairs(row) do
+                assert(m[x][y][1]==(f>0 and Enum.Material.Water or Enum.Material.Air))
+                near(o[x][y][1],f,.003)
+                near(c.LiquidOccupancy[x][y][1],f,.003)
+            end
+        end
+        assert(t:CountCells()==6,t:CountCells())
+        local vi=Vector3int16.new
+        local saved=t:CopyRegion(Region3int16.new(vi(-1,2,-1),vi(1,4,0)))
+        t:FillBlock(cf(2,10,2),v(4,4,4),Enum.Material.Air)
+        assert(t:CountCells()==5,t:CountCells())
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances={t}
+        local function ray(o,d) return workspace:Raycast(o,d,params) end
+        assert(not ray(v(2,6,2),v(0,5,0)),"drained floor still hit")
+        local floor=ray(v(2,6,2),v(0,10,0))
+        assert(floor and floor.Material==Enum.Material.Water)
+        near(floor.Position.Y,12)
+        near(floor.Normal.Y,-1)
+        local wall=ray(v(2,10,2),v(0,0,-6))
+        assert(wall and wall.Material==Enum.Material.Water)
+        near(wall.Position.Z,0)
+        near(wall.Normal.Z,1)
+        for _,cast in ipairs({
+            function(o,d) return workspace:Spherecast(o,.25,d,params) end,
+            function(o,d) return workspace:Blockcast(cf(o),v(.5,.5,.5),d,params) end
+        }) do
+            assert(not cast(v(2,6,2),v(0,5,0)),"removed bottom face")
+            local ceiling=cast(v(2,6,2),v(0,10,0))
+            assert(ceiling and ceiling.Material==Enum.Material.Water)
+            near(ceiling.Distance,5.75)
+            near(ceiling.Normal.Y,-1)
+            local side=cast(v(2,10,2),v(0,0,-6))
+            assert(side and side.Material==Enum.Material.Water)
+            near(side.Distance,1.75)
+            near(side.Normal.Z,1)
+            params.IgnoreWater=true
+            assert(not cast(v(2,10,2),v(0,0,-6)))
+            params.IgnoreWater=false
+        end
+        near(ray(v(2,20,2),v(0,-15,0)).Position.Y,14)
+        local slope=workspace:Spherecast(v(2,20,2),.25,v(0,-15,0),params)
+        near(slope.Distance,6-.25*math.sqrt(2))
+        near(slope.Normal.Y,math.sqrt(.5))
+        near(slope.Normal.X,-math.sqrt(.5))
+        local box=workspace:Blockcast(cf(2,20,2),v(.5,.5,.5),v(0,-15,0),params)
+        near(box.Distance,5.5)
+        near(box.Normal.Y,math.sqrt(.5))
+        params.IgnoreWater=true
+        assert(not ray(v(2,10,2),v(0,0,-6)))
+        params.IgnoreWater=false
+        t:PasteRegion(saved,vi(4,2,-1),true)
+        assert(t:CountCells()==8,t:CountCells())
+        local _,copy=t:ReadVoxels(Region3.new(v(16,8,-4),v(24,16,0)),4)
+        near(copy[1][1][1],.5,.003)
+        near(copy[2][1][1],1)
+        near(copy[2][2][1],.5,.003)
+    "#)).exec().unwrap();
+    assert_eq!(sample(1.),0.);
+    assert!((sample(-3.)-1.).abs()<1e-10);
+    lua.load(format!("{SETUP}\n{}",r#"
+        t:FillBlock(cf(2,10,-2),v(4,4,4),Enum.Material.Air)
+        local params=RaycastParams.new()
+        params.FilterType=Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances={t}
+        assert(not workspace:Raycast(v(2,10,2),v(0,0,-8),params),"phantom seam between drains")
+        assert(not workspace:Spherecast(v(2,10,2),.25,v(0,0,-8),params),"sphere hit drain seam")
+        assert(not workspace:Blockcast(cf(2,10,2),v(.5,.5,.5),v(0,0,-8),params),"box hit drain seam")
+        local hit=workspace:Raycast(v(2,10,2),v(-5,0,0),params)
+        assert(hit and hit.Material==Enum.Material.Water)
+        near(hit.Position.X,0)
+        near(hit.Normal.X,1)
+    "#)).exec().unwrap();
+}
+
+#[test]
+fn closed_terrain_water_mesh_displaces_only_inside_the_shell() {
+    let mut data = pool_geometry([-8, 8]);
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CanCollide":true,"CollisionGeometry":data}
+    })]);
+    let wet = || geometry::terrain_voxels::water::present(&ctx,"pond");
+    assert!(wet());
+    lua.load(format!("{SETUP}\n{}",r#"
+        assert(t:CountCells()==32)
+        local r=Region3.new(v(-12,12,-4),v(12,16,0))
+        local m=t:ReadVoxels(r,4)
+        local c=t:ReadVoxelChannels(r,4,{"LiquidOccupancy"})
+        for x=1,6 do
+            local pool=x<=2 or x>=5
+            assert(m[x][1][1]==(pool and Enum.Material.Water or Enum.Material.Air))
+            assert(c.LiquidOccupancy[x][1][1]==(pool and 1 or 0))
+        end
+    "#)).exec().unwrap();
+    assert_eq!(geometry::terrain_geometry(&ctx.borrow(),"pond").unwrap()["kind"], "triangle_mesh");
+    lua.load(format!("{SETUP}\n{}",r#"
+        local p,s=part(-8,16,.5)
+        local _,other=part(8,16,1)
+        local _,gap=part(0,16,1)
+        local _,below=part(8,6,1)
+        local _,surface=part(8,24,1)
+        assert(s.FullySubmerged and other.FullySubmerged)
+        assert(not gap.TouchingSurface and not below.TouchingSurface)
+        assert(surface.TouchingSurface and not surface.FullySubmerged)
+        workspace:StepPhysics(.1,{p})
+        assert(p.AssemblyLinearVelocity.Y>0,"no buoyancy")
+        t:FillBlock(cf(8,16,0),v(8,8,8),Enum.Material.Rock)
+        assert(not other.TouchingSurface,"solid edit did not displace water")
+        assert(s.FullySubmerged,"unrelated pool changed")
+    "#)).exec().unwrap();
+    lua.load(format!("{SETUP}\n{}",r#"
+        local _,s=part(-8,16,1)
+        local _,other=part(8,16,1)
+        t:FillBlock(cf(8,16,0),v(8,8,8),Enum.Material.Air)
+        assert(not other.TouchingSurface,"draining rock restored the original water")
+        local r=Region3.new(v(-12,12,-4),v(-4,20,4))
+        local m=t:ReadVoxels(r,4)
+        assert(m[1][1][1]==Enum.Material.Water,"missing unedited water")
+        t:FillRegion(r,4,Enum.Material.Air)
+        assert(not s.TouchingSurface,"water remained in drained volume")
+        assert(t:CountCells()==16,t:CountCells())
+        t:Clear()
+        assert(t:CountCells()==0)
+    "#)).exec().unwrap();
+    assert!(!wet());
+    data["triangles"].as_array_mut().unwrap().pop();
+    world::set_engine_property(&ctx,"pond","CollisionGeometry",data,None).unwrap();
+    assert!(!wet(), "an open mesh has no defined volume");
+}
+
 #[test]
 fn replacing_common_snapshot_material_updates_support_and_water_sensors() {
     let (lua, ctx, _sched) = tests::setup_world(vec![json!({
@@ -800,6 +1424,119 @@ fn overhead_coverage_follows_rotated_polyhedron_footprints() {
         p.CFrame=cf(0,24,0)*CFrame.Angles(0,0,-math.pi/2)
         assert(not s.FullySubmerged,"gap above solid side of wedge")
     "#);
+}
+
+#[test]
+fn fragmented_pool_sensor_ignores_water_outside_round_footprint() {
+    for scripted in [false, true] {
+        check_fragmented_sensor(scripted);
+    }
+}
+
+fn check_fragmented_sensor(scripted: bool) {
+    let mut cells = Vec::new();
+    for x in -16_i32..16 {
+        for y in 0..9 {
+            for z in -16_i32..16 {
+                let near = |n: i32| n.max(-n-1).max(0);
+                let inside = near(x).pow(2) + near(z).pow(2) < 16*16;
+                cells.push(inside || (x+y+z)%2 == 0);
+            }
+        }
+    }
+    let (lua, _, _) = tests::setup_world(vec![json!({
+        "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+        "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid", "origin":[-64,8,-64], "cell_size":[4,4,4],
+            "dimensions":[32,9,32], "occupancy":cells,
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    })]);
+    if scripted {
+        lua.load(format!("{SETUP}\n{}", r#"
+            t:Clear()
+            t:FillBlock(cf(0,26,0),v(128,36,128),Enum.Material.Water)
+            for x=-16,15 do
+                for z=-16,15 do
+                    local dx,dz=math.max(x,-x-1),math.max(z,-z-1)
+                    if dx*dx+dz*dz>=256 then
+                        for y=0,8 do
+                            if (x+y+z)%2~=0 then
+                                t:FillBlock(cf(4*x+2,4*y+10,4*z+2),v(4,4,4),Enum.Material.Air)
+                            end
+                        end
+                    end
+                end
+            end
+        "#)).exec().unwrap();
+    }
+    lua.load(format!("{SETUP}\n{}", r#"
+        local p,s=part(0,24,1)
+        p.Anchored=true
+        p.Shape=Enum.PartType.Cylinder
+        p.Size=v(32,128,128)
+        p.CFrame=cf(0,24,0)*CFrame.Angles(0,0,math.pi/2)
+        assert(s.FullySubmerged,"fragmented dry corners are outside the disk")
+        local force=Instance.new("FluidForceSensor",p)
+        local volume=math.pi*64*64*32
+        near(force.BuoyancyForce.Y/workspace.Gravity,volume,.1)
+        for _,y in {14,42} do
+            -- One complete cell inside the disk, or just above the top.
+            t:FillBlock(cf(54,y,2),v(4,4,4),Enum.Material.Rock)
+            near(force.BuoyancyForce.Y/workspace.Gravity,volume-(if y==14 then 64 else 0),.1)
+            near(force.BuoyancyTorque.Z/workspace.Gravity,if y==14 then -54*64 else 0,.1)
+            t:FillBlock(cf(54,y,2),v(4,4,4),Enum.Material.Water)
+            near(force.BuoyancyForce.Y/workspace.Gravity,volume,.1)
+        end
+        for _,y in {14,42} do
+            t:FillBlock(cf(62,y,2),v(4,4,4),Enum.Material.Rock)
+            assert(not s.FullySubmerged,"missing water over or inside the disk")
+            t:FillBlock(cf(62,y,2),v(4,4,4),Enum.Material.Water)
+            assert(s.FullySubmerged,"restored disk")
+        end
+    "#)).exec().unwrap();
+}
+
+#[test]
+fn large_round_sensor_checks_actual_rim_across_dense_water() {
+    for snapshot in [false, true] {
+        let (lua, _, _) = tests::setup_world(vec![json!({
+            "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+            "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid", "origin":[-48,8,-48], "cell_size":[4,4,4],
+                "dimensions":[24,25,24], "occupancy":vec![true;14400],
+                "material":{"$enum":{"type":"Material","value":2048}}
+            }}
+        })]);
+        if !snapshot {
+            lua.load(format!("{SETUP}\nt:Clear(); t:FillBlock(cf(0,58,0),v(96,100,96),Enum.Material.Water)"))
+                .exec().unwrap();
+        }
+        lua.load(format!("{SETUP}\n{}", r#"
+            local p,s=part(0,56,1)
+            p.Anchored=true
+            p.Size=v(96,96,96)
+            local function cell(x,y,z,mat)
+                t:FillBlock(cf(x,y,z),v(4,4,4),mat)
+            end
+            for _,shape in {Enum.PartType.Ball,Enum.PartType.Cylinder} do
+                p.Shape=shape
+                p.CFrame=cf(0,56,0)*CFrame.Angles(0,0,math.pi/2)
+                cell(46,58,46,Enum.Material.Rock)
+                cell(46,106,46,Enum.Material.Rock)
+                assert(s.FullySubmerged,"dry corner outside circular footprint")
+                cell(46,106,2,Enum.Material.Rock)
+                assert(not s.FullySubmerged,"overhead gap above rim")
+                cell(46,106,2,Enum.Material.Water)
+                assert(s.FullySubmerged,"overhead repaired")
+                cell(46,58,2,Enum.Material.Rock)
+                assert(not s.FullySubmerged,"gap inside rim")
+                cell(46,58,2,Enum.Material.Water)
+            end
+            p.Shape=Enum.PartType.Block
+            assert(not s.FullySubmerged,"dry corner inside box")
+        "#)).exec().unwrap();
+    }
 }
 
 #[test]
@@ -1031,6 +1768,186 @@ fn displacement_off_center_rolls_a_welded_pair_without_splitting_it() {
 }
 
 #[test]
+fn spinning_mesh_matches_equivalent_wedge_in_water() {
+    run(r#"
+        workspace.Gravity=0
+        fill()
+        local assets=game:GetService("AssetService")
+        local m=assets:CreateEditableMesh()
+        local a,b,c,d,e,f= m:AddVertex(v(-1,-1,-1)),m:AddVertex(v(1,-1,-1)),
+            m:AddVertex(v(1,-1,1)),m:AddVertex(v(-1,-1,1)),
+            m:AddVertex(v(-1,1,1)),m:AddVertex(v(1,1,1))
+        m:AddTriangle(a,b,c);m:AddTriangle(a,c,d)
+        m:AddTriangle(a,d,e);m:AddTriangle(b,f,c)
+        m:AddTriangle(d,c,f);m:AddTriangle(d,f,e)
+        m:AddTriangle(a,e,f);m:AddTriangle(a,f,b)
+        local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
+        mesh.Parent=workspace
+        local wedge=Instance.new("WedgePart",workspace)
+        for _,frame in ipairs({cf(0,24,0),cf(0,40,0),
+            cf(0,39,0)*CFrame.Angles(.35,-.25,.1),
+            cf(0,24,-16)*CFrame.Angles(.15,.4,-.25),
+            cf(0,40,-16)*CFrame.Angles(.15,.4,-.25)}) do
+            for i,p in ipairs({mesh,wedge}) do
+                p.Size=v(4,6,8)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+                p.CFrame=cf(i*12-18,0,0)*frame
+                p.AssemblyLinearVelocity=Vector3.zero
+                p.AssemblyAngularVelocity=v(8,0,0)
+            end
+            near(mesh.Mass,wedge.Mass)
+            workspace:StepPhysics(1/240,{mesh,wedge})
+            near((mesh.AssemblyAngularVelocity-wedge.AssemblyAngularVelocity).Magnitude,0,.0001)
+            near((mesh.AssemblyLinearVelocity-wedge.AssemblyLinearVelocity).Magnitude,0,.0001)
+        end
+    "#)
+}
+
+#[test]
+fn spinning_hull_drag_is_independent_of_weld_subdivision() {
+    run(r#"
+        workspace.Gravity=0
+        fill()
+        local function hull(z,y,count)
+            local root
+            for i=1,count do
+                local p=part(0,y,1)
+                p.Size=v(12/count,2,2)
+                p.CFrame=cf(-6+(i-.5)*12/count,y,z)
+                if not root then
+                    root=p
+                    p.RootPriority=100
+                else
+                    local joint=Instance.new("WeldConstraint",root)
+                    joint.Part0,joint.Part1=root,p
+                end
+            end
+            root.AssemblyAngularVelocity=v(0,4,0)
+            return root
+        end
+        -- At y=16 only the outer two studs of each end touch water.
+        t:FillBlock(cf(0,16,0),v(8,8,32),Enum.Material.Air)
+        for _,y in ipairs({24,40,16}) do
+            local solid=hull(-10,y,1)
+            local halves=hull(0,y,2)
+            local blocks=hull(10,y,6)
+            workspace:StepPhysics(y==16 and 1/240 or 1/60)
+            local expected=solid.AssemblyAngularVelocity.Y
+            near(halves.AssemblyAngularVelocity.Y,expected)
+            near(blocks.AssemblyAngularVelocity.Y,expected)
+            assert(expected>0 and expected<4)
+            for _,p in ipairs({solid,halves,blocks}) do
+                near(p.AssemblyLinearVelocity.Magnitude,0)
+            end
+        end
+    "#)
+}
+
+#[test]
+fn separated_submerged_pontoons_damp_yaw_by_span_not_root_order() {
+    run(r#"
+        workspace.Gravity=0
+        fill()
+        local function pair(z,r,density,reverse,axis)
+            local a,b=part(-r,24,density),part(r,24,density)
+            a.CFrame,b.CFrame=cf(-r,24,z),cf(r,24,z)
+            local root=reverse and b or a
+            root.RootPriority=100
+            local joint=Instance.new("WeldConstraint",root)
+            joint.Part0,joint.Part1=a,b
+            root.AssemblyAngularVelocity=axis*4
+            return root
+        end
+        local narrow=pair(-12,2,1,false,Vector3.yAxis)
+        local wide=pair(-6,8,1,false,Vector3.yAxis)
+        local reversed=pair(0,8,1,true,Vector3.yAxis)
+        local axial=pair(6,8,1,false,Vector3.xAxis)
+        local light=pair(12,8,.01,false,Vector3.yAxis)
+        workspace:StepPhysics(1/60)
+        local function spin(p) return p.AssemblyAngularVelocity.Magnitude end
+        assert(spin(wide)+.05<spin(narrow),"faster wet tips should resist yaw more")
+        assert(spin(narrow)<spin(axial),"rolling along the beam should have no tip drag")
+        near(spin(wide),spin(reversed))
+        assert(light.AssemblyAngularVelocity.Y>=0 and spin(light)<spin(wide))
+        for _,p in ipairs({narrow,wide,reversed,axial,light}) do
+            near(p.AssemblyLinearVelocity.Magnitude,0)
+        end
+    "#)
+}
+
+#[test]
+fn submerged_offset_resists_vertical_drift_and_roll_at_the_wet_end() {
+    run(r#"
+        workspace.Gravity=0
+        t:FillBlock(cf(8,24,0),v(16,32,32),Enum.Material.Water)
+        local function pair(z,vy,wz)
+            local a,b=part(-3,24,1),part(3,24,1)
+            a.CFrame,b.CFrame=cf(-3,24,z),cf(3,24,z)
+            a.RootPriority=100
+            local joint=Instance.new("WeldConstraint",a)
+            joint.Part0,joint.Part1=a,b
+            a.AssemblyLinearVelocity=v(0,vy,0)
+            a.AssemblyAngularVelocity=v(0,0,wz)
+            return a
+        end
+        local up=pair(-9,10,0)
+        local down=pair(-3,-10,0)
+        local rolling=pair(3,0,2)
+        local pivot=pair(9,-6,2)
+        workspace:StepPhysics(1/60)
+        assert(up.AssemblyAngularVelocity.Z<-.01,"wet end should lag behind rising dry end")
+        near(up.AssemblyAngularVelocity.Z,-down.AssemblyAngularVelocity.Z)
+        near(up.AssemblyLinearVelocity.Y,-down.AssemblyLinearVelocity.Y)
+        assert(rolling.AssemblyLinearVelocity.Y<-.01,"rolling wet end must transfer momentum")
+        -- The wet point starts at rest: v + omega x r = 0.
+        near(pivot.AssemblyLinearVelocity.Y,-6)
+        for _,a in ipairs({up,down,rolling,pivot}) do
+            local function energy()
+                return a.AssemblyLinearVelocity.Magnitude^2+(9+2/3)*a.AssemblyAngularVelocity.Magnitude^2
+            end
+            local before=energy()
+            workspace:StepPhysics(.1,{a})
+            assert(energy()<=before+.001)
+        end
+    "#);
+}
+
+#[test]
+fn off_center_water_drag_couples_drift_and_spin_without_adding_energy() {
+    run(r#"
+        workspace.Gravity=0
+        t:FillBlock(cf(8,24,0),v(16,32,32),Enum.Material.Water)
+        local function raft(z,linear,spin)
+            local p,q=part(-3,24,1),part(3,24,1)
+            p.CFrame,q.CFrame=cf(-3,24,z),cf(3,24,z)
+            p.RootPriority=100
+            local w=Instance.new("WeldConstraint",p)
+            w.Part0,w.Part1=p,q
+            p.AssemblyLinearVelocity=v(0,0,linear)
+            p.AssemblyAngularVelocity=v(0,spin,0)
+            return p,q
+        end
+        local drift,wet=raft(-6,10,0)
+        local spin,tip=raft(6,0,2)
+        local function energy(p)
+            return p.AssemblyLinearVelocity.Magnitude^2+(9+2/3)*p.AssemblyAngularVelocity.Magnitude^2
+        end
+        local a,b=energy(drift),energy(spin)
+        workspace:StepPhysics(1/60)
+        assert(drift.AssemblyAngularVelocity.Y>.01,"drag must slow the wet pontoon first")
+        assert(spin.AssemblyLinearVelocity.Z>.01,"spinning pontoon should push against water")
+        for i=1,12 do
+            local c,d=energy(drift),energy(spin)
+            assert(c<=a+.001 and d<=b+.001,"water added kinetic energy")
+            a,b=c,d
+            near((wet.Position-drift.Position).Magnitude,6)
+            near((tip.Position-spin.Position).Magnitude,6)
+            workspace:StepPhysics(1/60)
+        end
+    "#);
+}
+
+#[test]
 fn water_damps_momentum_but_dry_air_does_not() {
     run(r#"
         workspace.Gravity = 0
@@ -1208,6 +2125,65 @@ fn swimming_uses_documented_speed_and_three_axis_controls_then_returns_to_land()
         near(root.Position.Y,3)
     "#
     ));
+}
+
+#[test]
+fn local_swim_jump_requires_live_surface_contact() {
+    run(&format!(r#"{RIG}
+        h:Move(Vector3.zero)
+        workspace:StepPhysics(.05)
+        state(states.Swimming)
+        h.Jump=true
+        workspace:StepPhysics(1/60)
+        state(states.Swimming)
+        near(root.AssemblyLinearVelocity.Y,14)
+    "#));
+    for (change, launch) in [
+        ("", true),
+        ("t:Clear()", false),
+        ("h:SetStateEnabled(states.Swimming,false)", false),
+        ("h:SetStateEnabled(states.Jumping,false)", false),
+        ("root.CFrame=cf(0,41.5,0)", false),
+    ] {
+        run(&format!(r#"{RIG}
+            h:Move(Vector3.zero)
+            workspace:StepPhysics(.05)
+            state(states.Swimming)
+            root.CFrame=cf(0,40,0)
+            workspace:StepPhysics(1/60)
+            state(states.Swimming)
+            {change}
+            h.UseJumpPower,h.JumpPower=true,40
+            h.Jump=true
+            workspace:StepPhysics(1/60)
+            local vy=root.AssemblyLinearVelocity.Y
+            assert((vy>30)=={launch}, tostring(vy).." "..h:GetState().Name)
+            if {launch} then
+                near(vy,40-workspace.Gravity/60,.05)
+                assert(root.Position.Y>40.5)
+                h.Jump=true
+                workspace:StepPhysics(1/60)
+                assert(root.AssemblyLinearVelocity.Y<vy,"repeat boost")
+            end
+        "#));
+    }
+}
+
+#[test]
+fn drained_swimmer_lands_even_when_freefall_is_disabled() {
+    run(&format!("{RIG}\n{}", r#"
+        h:Move(Vector3.zero)
+        workspace:StepPhysics(.05)
+        state(states.Swimming)
+        h:SetStateEnabled(states.Freefall,false)
+        t:Clear()
+        workspace:StepPhysics(.05)
+        assert(root.Position.Y < 24)
+        workspace:StepPhysics(.6)
+        near(root.Position.Y,3)
+        state(states.Running)
+        assert(h.FloorMaterial ~= Enum.Material.Air)
+    "#));
 }
 
 #[test]
@@ -1535,6 +2511,123 @@ fn thin_low_density_boards_settle_instead_of_skipping_across_the_surface() {
             near(p.AssemblyLinearVelocity.Y,0,.005)
         end
     "#);
+}
+
+#[test]
+fn distant_raft_lift_is_independent_of_world_origin() {
+    for origin in [0., 100_000., -100_000., 1_000_000.] {
+        let (_, ctx, _) = tests::setup_world(vec![json!({
+            "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+            "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid", "origin":[origin,36.,origin], "cell_size":[4,4,4],
+                "dimensions":[63,1,63], "occupancy":vec![true;3969],
+                "material":{"$enum":{"type":"Material","value":2048}}
+            }}
+        })]);
+        let wet = geometry::terrain_voxels::water::sample(
+            &ctx, "lake", [origin,39.7,origin], [origin+252.,41.7,origin+252.], false);
+        assert!((wet.fraction - 0.15).abs() < 1e-11, "{wet:?}");
+        for axis in [0, 2] {
+            let arm = wet.center[axis] - (origin + 126.);
+            assert!(arm.abs() < 1e-9, "origin {origin}, axis {axis}: false lift arm {arm}");
+        }
+    }
+}
+
+#[test]
+fn wide_scripted_pool_keeps_shores_and_refreshes_after_edits() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+        "server_owned":true, "properties":{"CanCollide":true}
+    })]);
+    lua.load(format!("{SETUP}\nt:FillBlock(cf(192,38,192),v(384,4,384),Enum.Material.Water)"))
+        .exec().unwrap();
+    let check = |dry: f64| {
+        for _ in 0..2 {
+            let wet = geometry::terrain_voxels::water::sample(
+                &ctx, "lake", [-4.,39.,0.], [380.,41.,384.], false);
+            let fraction = (384. - dry) / 768.;
+            assert!((wet.fraction - fraction).abs() < 1e-10, "dry {dry}: {wet:?}");
+            assert!((wet.gradient - fraction).abs() < 1e-10);
+            assert!((wet.center[0] - (188. + dry * 0.5)).abs() < 1e-9);
+        }
+    };
+    check(4.);
+    for (material, dry) in [("Rock", 8.), ("Water", 4.), ("Air", 8.), ("Water", 4.)] {
+        lua.load(format!("{SETUP}\nt:FillBlock(cf(2,38,192),v(4,4,384),Enum.Material.{material})"))
+            .exec().unwrap();
+        check(dry);
+    }
+}
+
+#[test]
+fn wide_raft_keeps_narrow_snapshot_shore_and_local_edits() {
+    for pitch in [4, 3] {
+        let n = 384 / pitch;
+        let (lua, ctx, _) = tests::setup_world(vec![json!({
+            "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+            "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid", "origin":[0,36,0], "cell_size":[pitch,4,pitch],
+                "dimensions":[n,1,n], "occupancy":vec![true;n*n],
+                "material":{"$enum":{"type":"Material","value":2048}}
+            }}
+        })]);
+        // The first four studs of the raft are over dry land. None of
+        // the eight fallback columns would land on that overhang.
+        let check = |dry: f64| {
+            let wet = geometry::terrain_voxels::water::sample(
+                &ctx, "lake", [-4.,39.,0.], [380.,41.,384.], false);
+            let fraction = (384. - dry) / 768.;
+            assert!((wet.fraction - fraction).abs() < 1e-10, "pitch {pitch}: {wet:?}");
+            assert!((wet.gradient - fraction).abs() < 1e-10);
+            assert!((wet.center[0] - (188. + dry * 0.5)).abs() < 1e-9);
+        };
+        check(4.);
+        for (material, dry) in [("Rock", 8.), ("Water", 4.)] {
+            lua.load(format!("{SETUP}\nt:FillBlock(cf(2,38,192),v(4,4,384),Enum.Material.{material})"))
+                .exec().unwrap();
+            check(dry);
+        }
+    }
+}
+
+#[test]
+fn broad_raft_resolves_one_cell_wide_drain_between_sample_columns() {
+    for snapshot in [false, true] {
+        let terrain = json!({
+            "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
+            "server_owned":true, "properties":{"CanCollide":true,"CollisionGeometry":{
+                "kind":"voxel_grid", "origin":[-48,36,-48], "cell_size":[4,4,4],
+                "dimensions":[24,1,24], "occupancy":vec![true;576],
+                "material":{"$enum":{"type":"Material","value":2048}}
+            }}
+        });
+        let (lua, ctx, _) = tests::setup_world(vec![terrain]);
+        if !snapshot {
+            lua.load(format!("{SETUP}\n{}", r#"
+                t:Clear()
+                t:FillBlock(cf(0,38,0),v(96,4,96),Enum.Material.Water)
+            "#)).exec().unwrap();
+        }
+        lua.load(format!("{SETUP}\n{}", r#"
+            t:FillBlock(cf(-46,38,0),v(4,4,96),Enum.Material.Rock)
+        "#)).exec().unwrap();
+        let wet = geometry::terrain_voxels::water::sample(
+            &ctx, "lake", [-48.,39.,-48.], [48.,41.,48.], false);
+        assert!((wet.fraction - 23./48.).abs() < 1e-9, "{snapshot}: {wet:?}");
+        assert!((wet.gradient - 23./48.).abs() < 1e-9);
+        assert!((wet.center[0] - 2.).abs() < 1e-9);
+        lua.load(format!("{SETUP}\n{}", r#"
+            local raft = part(0,40,.5)
+            raft.Size = v(96,2,96)
+            local sensor = Instance.new("FluidForceSensor",raft)
+            near(sensor.BuoyancyForce.Y/workspace.Gravity,92*96,.01)
+            near(sensor.BuoyancyTorque.Z/workspace.Gravity,2*92*96,.01)
+            t:FillBlock(cf(-46,38,0),v(4,4,96),Enum.Material.Water)
+            near(sensor.BuoyancyForce.Y/workspace.Gravity,96*96,.01)
+            near(sensor.BuoyancyTorque.Z,0,.01)
+        "#)).exec().unwrap();
+    }
 }
 
 #[test]

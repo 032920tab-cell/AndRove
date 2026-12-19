@@ -12,6 +12,8 @@ pub(super) mod ik;
 pub(super) mod targets;
 #[path = "joint_velocities.rs"]
 pub(super) mod velocities;
+#[path = "animation_composite.rs"]
+mod composite;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -30,6 +32,8 @@ struct Rig {
     explicit_targets: std::cell::OnceCell<Box<targets::Index>>,
     /// Part0's name, then Part1's name, to the joints between them.
     bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>>,
+    /// Nearest ancestor first, only for repeated parent/child pairs.
+    branches: Option<Box<targets::Branches>>,
     face_controls: HashMap<String, Vec<Rc<str>>>,
     guards: BTreeSet<String>,
     /// The Model the rig was built from: its `ScaleTo` scale scales the clip's
@@ -94,6 +98,11 @@ fn stored_ref_is(ctx: &WorldRef, id: &str, key: &str, expected: &Option<Json>) -
 /// rebuilt, for this process (diagnostics: the session's end report).
 pub(crate) static RIG_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static RIG_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    // Production diagnostics count all workers, but parallel tests must not.
+    static TEST_RIG_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 /// `refs_hold`: the node map's log shows none of the entry's joint references changed
 /// since they were confirmed. `now`: where the log stood when this plan began.
 fn cached_rig(
@@ -127,6 +136,8 @@ fn cached_rig(
         }
     }
     RIG_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_RIG_BUILDS.set(TEST_RIG_BUILDS.get() + 1);
     let mut refs = Vec::new();
     let mut watch = RigWatch::default();
     let rig = rig(ctx, animator, &mut refs, &mut watch)?.map(Rc::new);
@@ -141,6 +152,29 @@ fn cached_rig(
     }
     Ok(rig)
 }
+// Playback and IK must agree on where the socket ends. The driving
+// bone owns a separate pose; driven bones contribute to the offset.
+pub(super) fn socket_endpoint(
+    ctx: &WorldRef,
+    mut cursor: String,
+    driving: bool,
+    mut visit: impl FnMut(&str, bool) -> Option<()>,
+) -> Option<String> {
+    let w = ctx.borrow();
+    for _ in 0..256 {
+        let class = w.nodes.class_name(&cursor)?;
+        if (driving && class == "Bone") || world::class_is_a_pub(class, "BasePart") {
+            return Some(cursor);
+        }
+        if !world::class_is_a_pub(class, "Attachment") {
+            return None;
+        }
+        visit(&cursor, class == "Bone")?;
+        cursor = w.nodes.live_parent(&cursor)?;
+    }
+    None
+}
+
 fn rig(
     ctx: &WorldRef,
     animator: &str,
@@ -182,6 +216,7 @@ fn rig(
     watch.members.insert(model.clone());
     let members = ids.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>> = HashMap::new();
+    let mut endpoints = Vec::new();
     let mut face_controls: HashMap<String, Vec<Rc<str>>> = HashMap::new();
     let mut count = 0;
     for id in &ids {
@@ -194,7 +229,7 @@ fn rig(
         else {
             continue;
         };
-        if class == "FaceControls" {
+        if world::class_is_a_pub(&class, "FaceControls") {
             let Some(parent) = parent else { continue };
             let Some(parent_name) = ctx
                 .borrow()
@@ -219,17 +254,18 @@ fn rig(
         let (a, b, child) = if class == "AnimationConstraint" {
             // Retain channels authored against a bone as well as channels
             // using the original body-part pair on an extended skeleton.
-            let mut part_of = |key: &'static str| -> Option<String> {
+            // Match LoadFromModel: static sockets contribute offsets, not
+            // channel names. Only the driving side stops at a moving bone.
+            let mut endpoint = |key: &'static str, driving: bool| -> Option<String> {
                 refs.push((id.clone(), key, stored_ref(ctx, id, key)));
-                let attachment = world::ref_id(&world::get_property(ctx, id, key).ok()?)?;
-                ctx.borrow().nodes.live_parent(&attachment)
+                let socket = world::ref_id(&world::get_property(ctx, id, key).ok()?)?;
+                socket_endpoint(ctx, socket, driving, |node, _| {
+                    members.contains(node).then(|| { guards.insert(node.to_owned()); })
+                }).filter(|node| members.contains(node.as_str()))
             };
-            let (Some(a), Some(b)) = (part_of("Attachment0"), part_of("Attachment1")) else {
+            let (Some(a), Some(b)) = (endpoint("Attachment0", true), endpoint("Attachment1", false)) else {
                 continue;
             };
-            if !members.contains(a.as_str()) || !members.contains(b.as_str()) {
-                continue;
-            }
             let w = ctx.borrow();
             let owner = |id: &str| -> Option<String> {
                 let mut cursor = id.to_owned();
@@ -248,14 +284,11 @@ fn rig(
                 }
                 None
             };
-            if w.nodes.class_name(&a).is_some_and(|c| world::class_is_a_pub(c, "Attachment"))
-                || w.nodes.class_name(&b).is_some_and(|c| world::class_is_a_pub(c, "Attachment"))
-            {
-                if let (Some(left), Some(right)) = (owner(&a), owner(&b)) {
-                    if let (Some(l), Some(r)) = (w.nodes.header_name(&left), w.nodes.header_name(&right)) {
+            if w.nodes.class_name(&a) == Some("Bone") {
+                if let Some(left) = owner(&a) {
+                    if let (Some(l), Some(r)) = (w.nodes.header_name(&left), w.nodes.header_name(&b)) {
                         body_path = Some((l.into_owned(), r.into_owned()));
                         guards.insert(left);
-                        guards.insert(right);
                     }
                 }
             }
@@ -321,9 +354,10 @@ fn rig(
         if count > 4096 {
             return Err(err("animation rig exceeds 4096 joints"));
         }
+        let target: Rc<str> = id.as_str().into();
+        endpoints.push((target.clone(), a.clone(), b.clone()));
         guards.insert(a);
         guards.insert(b);
-        let target: Rc<str> = id.as_str().into();
         if let Some((left, right)) = body_path {
             if left != parent || right != child {
                 bindings.entry(left).or_default().entry(right).or_default().push(target.clone());
@@ -336,7 +370,9 @@ fn rig(
             .or_default()
             .push(target);
     }
+    let branches = targets::branches(ctx, &bindings, &face_controls, endpoints);
     Ok(Some(Rig {
+        branches,
         ik_links: Default::default(),
         explicit_targets: Default::default(),
         bindings,
@@ -345,6 +381,86 @@ fn rig(
         model,
         scale: Default::default(),
     }))
+}
+
+struct Overlay<'a> {
+    base: Option<&'a animation_clip::Clip>,
+    graph: &'a animation_parameters::GraphSource,
+    clip: &'a animation_clip::Clip,
+    window: animation_parameters::ClipWindow,
+    influence: f64,
+    length: f64,
+    full: f64,
+}
+
+impl<'a> Overlay<'a> {
+    fn new(store: &'a Store, graph: Option<&'a animation_parameters::GraphSource>,
+        top: (&str,f64,animation_parameters::ClipWindow), length: f64) -> Option<Self> {
+        let graph = graph?;
+        if !graph.blend.as_ref()?.overlay || top.1 == 0. { return None; }
+        let clip = store.animation_clips.get(top.0)?;
+        let base = graph.blend.as_ref()?.arithmetic.then(|| store.animation_clips.get(&graph.id))
+            .flatten().map(|c| c.as_ref());
+        Some(Self { graph, base, clip, window: top.2, influence: top.1, length,
+            full: clip["length"].as_f64()? })
+    }
+
+    fn time(&self, position: f64) -> f64 {
+        let t = self.graph.sample_time(self.window,position,self.length,self.window.duration(self.full));
+        self.window.time(t,self.full)
+    }
+
+    fn delta(frame: &mut CFrameValue, extra: &CFrameValue, amount: f64) -> mlua::Result<()> {
+        let rot = cframe::slerp(cframe::IDENTITY_ROT, extra.rotation, amount)?;
+        let rotation = movement::compose(frame,&CFrameValue::new([0.;3],rot)).rotation;
+        *frame = CFrameValue::new(std::array::from_fn(|i| frame.position[i]+amount*extra.position[i]), rotation);
+        Ok(())
+    }
+
+    fn base_weight(&self, name: &str, weight: f64) -> f64 {
+        let base = self.graph.blend.as_ref().unwrap().stops[0].2;
+        weight * self.graph.overlay_mask(base,name)
+    }
+
+    fn joint(&self, path: &[String], position: f64, frame: &mut CFrameValue, weight: f64) -> mlua::Result<f64> {
+        let name = &path[path.len()-1];
+        let poses = self.clip.poses();
+        let Ok(i) = poses.channels.binary_search_by(|c| c.path.as_slice().cmp(path)) else {
+            return Ok(self.base_weight(name,weight));
+        };
+        let (extra,top_weight) = poses.channels[i].sample(self.time(position))?;
+        let amount = self.influence * top_weight * self.graph.overlay_mask(self.window,name);
+        let base = self.base_weight(name,weight);
+        if self.base.is_some() {
+            // Preserve lower-priority motion outside the coverage of both
+            // inputs, without attenuating either input by the other's mask.
+            let coverage = base.max(amount.abs().min(1.));
+            if coverage == 0. { return Ok(0.); }
+            if base != coverage {
+                let original = std::mem::replace(frame,identity());
+                Self::delta(frame,&original,base/coverage)?;
+            }
+            Self::delta(frame,&extra,amount/coverage)?;
+            Ok(coverage)
+        } else { Ok(base * (1. - amount)) }
+    }
+
+    fn number(&self, path: &[Rc<str>], position: f64, value: &mut f64, weight: f64) -> mlua::Result<f64> {
+        let name = &path[path.len()-3];
+        let base = self.base_weight(name,weight);
+        let poses = self.clip.poses();
+        let Ok(i) = poses.numbers.binary_search_by(|c| c.path.as_ref().cmp(path)) else {
+            return Ok(base);
+        };
+        let (extra,top_weight) = poses.numbers[i].sample(self.time(position))?;
+        let amount = self.influence * top_weight * self.graph.overlay_mask(self.window,name);
+        if self.base.is_some() {
+            let coverage = base.max(amount.abs().min(1.));
+            if coverage == 0. { return Ok(0.); }
+            *value = (*value * base + extra * amount) / coverage;
+            Ok(coverage)
+        } else { Ok(base * (1. - amount)) }
+    }
 }
 
 struct Contribution {
@@ -667,38 +783,46 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     let mut face_count = 0;
     let mut used_rigs: Vec<Rc<Rig>> = Vec::new();
     let mut work = 0usize;
-    for track in &store.tracks {
-        let t = track.borrow();
-        if !t.active || t.weight <= 0. {
-            continue;
-        }
-        let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
-        let samples = blend.map_or_else(|| [(t.timeline(), 1.), ("", 0.)],
-            |b| b.samples(t.parameters.as_deref()));
-        for (source, influence) in samples {
-            if influence <= 0. { continue; }
+    let mut evaluate = |animator: &str, timeline: &str, position: f64, length: Option<f64>,
+                        priority: i32, gain: f64, graph: Option<&animation_parameters::GraphSource>,
+                        params: Option<&mlua::Table>, track: Option<&TrackState>| -> mlua::Result<()> {
+        let blend = graph.and_then(|g| g.blend.as_ref());
+        if let Some(g) = graph { g.prepare_masks(params); }
+        let samples = blend.map_or_else(|| [(timeline, 1., graph.map(|g| g.window).unwrap_or_default()),
+            ("", 0., Default::default()), ("", 0., Default::default())], |b| b.samples(params));
+        let overlay = Overlay::new(&store,graph,samples[1],length.unwrap_or_default());
+        let mut folded = if let Some(g) = graph.filter(|_| blend.is_some_and(|b| b.layers.is_some())) {
+            Some(composite::Fold::sample(&store,g,params,position,length.unwrap_or_default(),&mut work,None)?)
+        } else { None };
+        let inputs = samples.into_iter().chain(blend.into_iter().flat_map(|b| b.composite_inputs()));
+        for (index,(source, influence, window)) in inputs.enumerate() {
+            let above = overlay.as_ref().filter(|_| index==0);
+            let base = overlay.as_ref().filter(|_| index==1).and_then(|o| o.base);
+            if influence == 0. { continue; }
             let Some(clip) = store.animation_clips.get(source) else {
                 continue;
             };
             if blend.is_some() {
                 clip.touch(store.clock);
             }
-            let time = match (blend, t.length) {
-                (Some(_), Some(length)) if length > 0. =>
-                    t.position / length * clip["length"].as_f64().unwrap_or(length),
-                _ => t.position,
+            let full = clip["length"].as_f64().unwrap_or_default();
+            let time = match (graph, length) {
+                (Some(g), Some(length)) if length > 0. =>
+                    g.sample_time(window, position, length, window.duration(full)),
+                _ => position,
             };
+            let time = if graph.is_some() { window.time(time, full) } else { time };
             let poses = clip.poses();
             if poses.channels.is_empty() && poses.numbers.is_empty() {
                 continue;
             }
-            if !rigs.contains_key(t.animator.as_str()) {
-                let hold = cache.get(t.animator.as_str()).is_some_and(refs_hold);
-                let rig = cached_rig(ctx, &mut cache, &t.animator, hold, now)?;
+            if !rigs.contains_key(animator) {
+                let hold = cache.get(animator).is_some_and(refs_hold);
+                let rig = cached_rig(ctx, &mut cache, animator, hold, now)?;
                 used_rigs.extend(rig.clone());
-                rigs.insert(t.animator.clone(), (rig, Default::default()));
+                rigs.insert(animator.to_owned(), (rig, Default::default()));
             }
-            let Some((Some(rig), scale)) = rigs.get(t.animator.as_str()) else {
+            let Some((Some(rig), scale)) = rigs.get(animator) else {
                 continue;
             };
             for channel in &poses.channels {
@@ -710,7 +834,10 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if path.len() < 2 {
                     continue;
                 }
-                let Some(targets) = targets::joints(ctx, rig, &t, path) else {
+                let name = &path[path.len()-1];
+                let mask = graph.map_or(1., |g| if above.is_some() || folded.is_some() { g.output_mask(name) } else { g.mask_weight(window,name) });
+                if mask == 0. { continue; }
+                let Some(targets) = targets::joints(ctx, rig, track, path) else {
                     continue;
                 };
                 // A face clip can contain a Head pose but no bound joints.
@@ -723,7 +850,18 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     rig.scale.set(Some((now, value)));
                     value
                 });
-                let (mut frame, weight) = channel.sample(time)?;
+                let (mut frame, weight) = if let Some(f) = &mut folded {
+                    let Some(frame) = f.joints.remove(path) else { continue };
+                    frame
+                } else { channel.sample(time)? };
+                let influence = if let Some(base) = base {
+                    if base.poses().channels.binary_search_by(|c| c.path.cmp(path)).is_ok() { continue; }
+                    let extra = std::mem::replace(&mut frame,identity());
+                    Overlay::delta(&mut frame,&extra,influence)?;
+                    1.
+                } else { influence };
+                let weight = above.map_or(Ok(weight),|o| o.joint(path,position,&mut frame,weight))?;
+                if weight == 0. && above.is_some() { continue; }
                 if scale != 1. {
                     frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);
                 }
@@ -739,17 +877,16 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                         .entry(id.clone())
                         .or_insert_with(|| Vec::with_capacity(1))
                         .push(Contribution {
-                            priority: if t.priority == 1000 { -1 } else { t.priority },
+                            priority: if priority == 1000 { -1 } else { priority },
                             frame: frame.clone(),
-                            weight: weight * t.weight * influence,
+                            weight: weight * gain * influence * mask,
                         });
                 }
             }
-            // Clip compilation requires every numeric path to end in
-            // Head/FaceControls/property. Prefix and property are not used to
-            // bind the face, including when this track has an explicit target.
+            // Numeric paths share Head/FaceControls/property. Resolve once
+            // for a single head or override; only duplicates need the prefix.
             let Some(first) = poses.numbers.first() else { continue };
-            let faces = targets::faces(ctx, rig, &t, &first.path).unwrap_or_default();
+            let faces = targets::faces(ctx, rig, track, &first.path).unwrap_or_default();
             let mut single = if let [id] = faces {
                 Some(face_groups.remove(id).unwrap_or_default())
             } else {
@@ -760,15 +897,28 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if work > 65_536 {
                     return Err(err("animation frame exceeds 65536 channel evaluations"));
                 }
-                if faces.is_empty() {
+                if faces.is_empty() || !channel.binds_face_float {
                     continue;
                 }
                 let property = channel.path.last().unwrap();
-                let (value, weight) = channel.sample(time)?;
+                let name = &channel.path[channel.path.len()-3];
+                let mask = graph.map_or(1., |g| if above.is_some() || folded.is_some() { g.output_mask(name) } else { g.mask_weight(window,name) });
+                if mask == 0. { continue; }
+                let (mut value, weight) = if let Some(f) = &mut folded {
+                    let Some(value) = f.numbers.remove(&channel.path) else { continue };
+                    value
+                } else { channel.sample(time)? };
+                let influence = if let Some(base) = base {
+                    if base.poses().numbers.binary_search_by(|c| c.path.cmp(&channel.path)).is_ok() { continue; }
+                    value *= influence;
+                    1.
+                } else { influence };
+                let weight = above.map_or(Ok(weight),|o| o.number(&channel.path,position,&mut value,weight))?;
+                if weight == 0. && above.is_some() { continue; }
                 let sample = NumberContribution {
-                    priority: if t.priority == 1000 { -1 } else { t.priority },
+                    priority: if priority == 1000 { -1 } else { priority },
                     value,
-                    weight: weight * t.weight * influence,
+                    weight: weight * gain * influence * mask,
                 };
                 let mut add = |group: &mut FaceGroup| -> mlua::Result<()> {
                     group.add(property, sample, &mut face_count)?;
@@ -781,7 +931,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if let Some(group) = &mut single {
                     add(group)?;
                 } else {
-                    for id in faces {
+                    for id in targets::matching(rig, faces, &channel.path[..channel.path.len()-3]) {
                         add(face_groups.entry(id.clone()).or_default())?;
                     }
                 }
@@ -790,6 +940,25 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 face_groups.insert(faces[0].clone(), group);
             }
         }
+        Ok(())
+    };
+    for track in &store.tracks {
+        let t = track.borrow();
+        if t.active && t.weight > 0. {
+            evaluate(&t.animator, t.timeline(), t.position, t.length, t.priority, t.weight,
+                t.graph_source.as_deref(), t.parameters.as_deref(), Some(&t))?;
+        }
+    }
+    // Stable accumulation order even when several players share a rig.
+    let mut players: Vec<_> = store.players.iter().filter(|(_, p)| p.posing).collect();
+    players.sort_unstable_by_key(|(id, _)| *id);
+    for (id, p) in players {
+        if !ctx.borrow().nodes.is_live(id) || world::stored_property(ctx, id, "Enabled") == Some(Json::Bool(false)) { continue; }
+        let Some(clip) = store.animation_clips.get(&p.timeline) else { continue };
+        let position = world::stored_property(ctx, id, "TimePosition").and_then(|v| v.as_f64()).unwrap_or(0.);
+        let priority = p.priority.or_else(|| clip.get("priority")?.as_i64()?.try_into().ok()).unwrap_or(1000);
+        evaluate(id, &p.timeline, position, timeline_length(clip, p.graph.as_ref()), priority, 1.,
+            p.graph.as_ref(), store.player_parameters.get(id), None)?;
     }
     // Blend in id order, as before (the first error must be the same one).
     let mut contributions = contributions.into_iter().collect::<Vec<_>>();

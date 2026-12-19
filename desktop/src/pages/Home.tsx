@@ -193,12 +193,31 @@ const ClientCard = memo(function ClientCard({ inst, account }: { inst: Instance;
 }, (a, b) => a.account === b.account && sameCard(a.inst, b.inst));
 
 function joinNote(inst: Instance, j: ReturnType<typeof joinState>): string {
+  if (j.stage === "connecting" && inst.phase === "connected" && inst.load_progress?.stall === "connection")
+    return "no update for 10 s · loading status may be stale";
   switch (j.stage) {
     case "thinking": return inst.rejoin_at ? `trying again in ${Math.max(0, Math.ceil((inst.rejoin_at - Date.now()) / 1000))} s` : "checking the Roblox session";
     case "locating": return inst.place_id ? `asking Roblox for a server · place ${inst.place_id}` : "asking Roblox for a server";
-    case "connecting": return "QUIC handshake · login packets";
-    case "replicating": return `the world streaming in · ${mb(inst.rss)} MB so far`;
-    case "scripts": return "official Luau VM";
+    case "connecting": return inst.phase === "teleporting" ? "moving to another server" : "connecting to the server";
+    case "replicating":
+      if (inst.load_stage === "world" && inst.load_progress?.stall === "world")
+        return "no world packets accepted for 10 s";
+      if (inst.load_stage === "local_player") return "world received · waiting for your player";
+      if (inst.load_stage === "globals" && inst.load_progress?.schema_received === false)
+        return "connected · waiting for the world schema";
+      if (inst.load_progress && (inst.load_stage === "world" || inst.load_progress.world_packets_rejected)) {
+        const p = inst.load_progress;
+        const count = p.world_nodes.toLocaleString();
+        return p.world_packets_rejected
+          ? `${count} objects · ${p.world_packets_rejected} packets rejected`
+          : `${count} objects · ${p.world_packets_committed} packets processed`;
+      }
+      if (inst.load_stage === "globals") return "connected · waiting for the first world data";
+      return inst.load_stage === "world" ? "receiving the initial world" : "connected to the server";
+    case "scripts":
+      if (!inst.sandbox && inst.load_stage === "runtime" && inst.load_progress?.stall === "runtime")
+        return "world and player received · no Luau progress for 10 s";
+      return inst.sandbox ? "starting the sandbox" : "world and player received";
     case "joined": return inst.job_id ? `in game · server ${shortJob(inst.job_id)}` : "in game";
     default: return "";
   }

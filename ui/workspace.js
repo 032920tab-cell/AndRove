@@ -7,6 +7,7 @@ window.addEventListener("rove:workspace", () => {
     let renderer,connected=false,stopped=false,moving=false,moveBusy=false,moveSequence=0,resizeBusy=false;
     let moveQueued=false,releaseQueued=false;
     let lastSize='',lastPlayers='',lastTick=0,resizeRetry=0,lastSample=null,hasFrame=false;
+    let shadowMetrics=false;
     let runtimeIdentity=null;
     const held=new Set(),nodes=new Map();
     async function post(path,data,keepalive=false) {
@@ -511,6 +512,7 @@ window.addEventListener("rove:workspace", () => {
         for(const player of players){const row=document.createElement('div');row.textContent=player.displayName||player.name;if(player.local){const own=document.createElement('small');own.textContent='You';row.append(own);}$('player-list').append(row);}
     }
     function clearFrame() {
+        shadowMetrics=false;
         hover?.reset();
         guiEffects?.clear();
         press=null;buttonEpoch++;buttonQueue=Promise.resolve();
@@ -554,9 +556,10 @@ window.addEventListener("rove:workspace", () => {
                     connected=state.connected===true;if(!connected)lastSize='';$('leave').disabled=!connected;controls.setConnected(connected);lastTick=Date.now();}
                 if(!connected)throw new Error('Start a game from the launcher or terminal. This window attaches without rejoining.');
                 void syncSize();
-                const metrics=renderer.stats.render;
+                const metrics=renderer.renderMetrics?renderer.renderMetrics(shadowMetrics):renderer.stats.render;
                 const request=lastSample==null?{}:{after:lastSample};if(metrics)request.metrics=metrics;
                 const result=await post('/api/runtime/render',request);if(stopped)return;
+                shadowMetrics=result.shadowMetrics===true;
                 if(moving||moveBusy||(!hasFrame&&result.pending))frameInterval=50;
                 if(result.frame&&(result.sample==null||result.sample!==lastSample))presentFrame(result.frame,result.sample);
                 await completeScreenshotRequests(result.screenshotRequests);

@@ -7,7 +7,7 @@ use mlua::{Lua, MultiValue, Value};
 use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -265,6 +265,16 @@ fn endpoint_value(
     attachment_part(ctx, id, |parent| deps.push(parent.to_owned()))
 }
 
+/// After checking for a BasePart, stop at the first independent frame.
+/// Folders pass through, but a model pivot or camera owns its own pose.
+pub(crate) fn attachment_boundary(class: &str) -> bool {
+    match class {
+        "Attachment" | "Bone" | "Folder" => false,
+        "Camera" | "PVInstance" | "WorldRoot" => true,
+        _ => world::class_chain(class).iter().any(|c| c == "PVInstance" || c == "WorldRoot"),
+    }
+}
+
 pub(super) fn attachment_part(
     ctx: &world::World,
     mut id: String,
@@ -286,7 +296,7 @@ pub(super) fn attachment_part(
         if is_a_in(ctx, &id, "BasePart") {
             return Ok(Some(id));
         }
-        if is_a_in(ctx, &id, "WorldRoot") {
+        if ctx.nodes.class_name(&id).is_some_and(attachment_boundary) {
             return Ok(None);
         }
         if !seen.insert(id.clone()) || seen.len() >= 100_000 {
@@ -418,6 +428,9 @@ pub(crate) struct Graph {
     pub edges: Vec<Edge>,
     pub incident: FastMap<String, Vec<usize>>,
     by_id: FastMap<String, usize>,
+    // Only queried components need labels. An active rigid edge belongs
+    // to exactly one component; use its slot instead of retaining part IDs.
+    rigid_labels: RefCell<FastMap<usize, usize>>,
 }
 
 struct CachedGraph {
@@ -848,6 +861,7 @@ impl Incremental {
             edges: Vec::new(),
             incident: FastMap::default(),
             by_id: FastMap::default(),
+            rigid_labels: RefCell::default(),
         };
         let mut slots = Vec::new();
         state.scan(ctx, scope, &mut graph, &mut slots, &mut Vec::new());
@@ -907,6 +921,9 @@ impl Incremental {
         }
         slots.sort_unstable();
         slots.dedup();
+        if !slots.is_empty() {
+            *graph.rigid_labels.get_mut() = FastMap::default();
+        }
         let mut containers = Containers::default();
         let mut touched = Vec::new();
         for &slot in &slots {
@@ -1181,6 +1198,7 @@ impl Graph {
             edges: Vec::with_capacity(ids.len()),
             incident: FastMap::default(),
             by_id: FastMap::default(),
+            rigid_labels: RefCell::default(),
         };
         let mut dsu = Dsu::default();
         let mut containers = Containers::default();
@@ -1315,14 +1333,48 @@ impl Graph {
         }
         Ok(graph)
     }
+    fn rigid_slot(&self, id: &str) -> Option<usize> {
+        self.incident.get(id)?.iter().copied().find(|&slot| {
+            let edge = &self.edges[slot];
+            edge.rigid && edge.active && edge.error.is_none()
+        })
+    }
+
+    pub(crate) fn same_body(&self, a: &str, b: &str) -> bool {
+        if a == b { return true; }
+        let (Some(left), Some(right)) = (self.rigid_slot(a), self.rigid_slot(b)) else {
+            return false;
+        };
+        let mut labels = self.rigid_labels.borrow_mut();
+        if let Some(&label) = labels.get(&left) {
+            return labels.get(&right) == Some(&label);
+        }
+        if labels.contains_key(&right) { return false; }
+        // Publish only after a successful traversal. A partially received
+        // joint can make connectivity unknown anywhere along the chain.
+        let Ok(parts) = self.connected_ids(a, &mut HashSet::default()) else { return false };
+        labels.reserve(parts.len() + 1);
+        labels.insert(left, left);
+        for part in parts {
+            if let Some(slot) = self.rigid_slot(part) {
+                labels.insert(slot, left);
+            }
+        }
+        labels.get(&right) == Some(&left)
+    }
+
     pub fn connected(&self, id: &str, recursive: bool) -> mlua::Result<Vec<String>> {
-        self.collect_connected(id, recursive, &mut HashSet::default(), str::to_owned, None)
+        let mut parts = Vec::new();
+        self.collect_connected(id, recursive, &mut HashSet::default(), &mut parts, None)?;
+        Ok(parts.into_iter().map(str::to_owned).collect())
     }
 
     /// Predict the fragment left by removing one joint, including redundant
     /// links that would become active when the spanning tree changes.
     pub(crate) fn without_joint(&self, id: &str, joint: &str) -> mlua::Result<Vec<String>> {
-        self.collect_connected(id, true, &mut HashSet::default(), str::to_owned, Some(joint))
+        let mut parts = Vec::new();
+        self.collect_connected(id, true, &mut HashSet::default(), &mut parts, Some(joint))?;
+        Ok(parts.into_iter().map(str::to_owned).collect())
     }
 
     /// Components of the same rigid graph are disjoint. The solver keeps
@@ -1332,23 +1384,51 @@ impl Graph {
         id: &'a str,
         covered: &mut HashSet<&'a str, foldhash::fast::RandomState>,
     ) -> mlua::Result<Vec<&'a str>> {
-        self.collect_connected(id, true, covered, |id| id, None)
+        let mut parts = Vec::new();
+        self.connected_into(id, covered, &mut parts)?;
+        Ok(parts)
     }
 
-    fn collect_connected<'a, T>(
+    /// Expand a manual step's selected parts through active rigid edges.
+    /// Direct IDs are tested separately by callers, including isolated parts.
+    pub(crate) fn selected_rigid_parts<'a>(
+        &'a self,
+        parts: impl Iterator<Item = &'a str>,
+    ) -> HashSet<&'a str, foldhash::fast::RandomState> {
+        let mut seen = HashSet::default();
+        let mut connected = Vec::new();
+        for part in parts {
+            // Failed walks roll back their own entries in seen.
+            let _ = self.connected_into(part, &mut seen, &mut connected);
+        }
+        seen
+    }
+
+    pub(crate) fn connected_into<'a>(
+        &'a self,
+        id: &'a str,
+        covered: &mut HashSet<&'a str, foldhash::fast::RandomState>,
+        parts: &mut Vec<&'a str>,
+    ) -> mlua::Result<()> {
+        self.collect_connected(id, true, covered, parts, None)
+    }
+
+    fn collect_connected<'a>(
         &'a self,
         id: &'a str,
         recursive: bool,
         seen: &mut HashSet<&'a str, foldhash::fast::RandomState>,
-        save: impl Fn(&'a str) -> T,
+        result: &mut Vec<&'a str>,
         omit: Option<&str>,
-    ) -> mlua::Result<Vec<T>> {
+    ) -> mlua::Result<()> {
+        result.clear();
         if !self.incident.contains_key(id) || !seen.insert(id) {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut result = Vec::new();
-        let mut queue = VecDeque::from([id]);
-        while let Some(next) = queue.pop_front() {
+        // Discovery order is BFS order. Consume the output as the queue.
+        let mut next = id;
+        let mut cursor = 0;
+        loop {
             for index in self.incident.get(next).into_iter().flatten() {
                 let e = &self.edges[*index];
                 if !e.rigid || omit == Some(e.id.as_str()) {
@@ -1358,9 +1438,16 @@ impl Graph {
                 // like an inactive joint in Roblox. Unknown joint state (no
                 // Enabled received) still fails rather than being guessed.
                 if let Some(error) = &e.error {
-                    if error.to_string().contains("joint endpoint is unresolved") {
+                    if error.contains("joint endpoint is unresolved") {
                         continue;
                     }
+                    // Callers reuse seen as the set of selected bodies.
+                    // Roll back only this walk, preserving completed groups.
+                    seen.remove(id);
+                    for &part in result.iter() {
+                        seen.remove(part);
+                    }
+                    result.clear();
                     return Err(err(format!("connected parts unavailable: {error}")));
                 }
                 if !e.active && !(omit.is_some() && e.connected) {
@@ -1373,15 +1460,15 @@ impl Graph {
                 };
                 if let Some(other) = other {
                     if seen.insert(other) {
-                        result.push(save(other));
-                        if recursive {
-                            queue.push_back(other);
-                        }
+                        result.push(other);
                     }
                 }
             }
+            if !recursive || cursor == result.len() { break; }
+            next = result[cursor];
+            cursor += 1;
         }
-        Ok(result)
+        Ok(())
     }
     pub(crate) fn edge(&self, id: &str) -> Option<&Edge> {
         self.by_id.get(id).map(|slot| &self.edges[*slot])
@@ -1443,17 +1530,16 @@ impl Graph {
                 let Some(id) = property_in_world(&w, &edge.id, key).ok().and_then(|v| world::ref_id(&v)) else {
                     continue;
                 };
-                let mut node = std::borrow::Cow::Borrowed(id.as_str());
-                for _ in 0..256 {
-                    if sockets.contains(node.as_ref()) {
+                for node in world::live_attachment_path(&w, &id) {
+                    if edge.a.as_deref() == Some(node) || edge.b.as_deref() == Some(node)
+                        || w.nodes.class_name(node).is_some_and(attachment_boundary)
+                    {
+                        break;
+                    }
+                    if sockets.contains(node) {
                         out.insert(edge.id.clone());
                         return;
                     }
-                    let Some(parent) = w.nodes.live_parent_str(&node) else { break };
-                    if edge.a.as_deref() == Some(&parent) || edge.b.as_deref() == Some(&parent) {
-                        break;
-                    }
-                    node = parent;
                 }
             }
         };
@@ -1638,7 +1724,7 @@ pub(crate) fn break_joints(
     if !args.is_empty() {
         return Err(err("BreakJoints expects no arguments"));
     }
-    break_attached_joints(lua, ctx, id, true, false)
+    break_attached_joints(lua, ctx, id, true, None)
 }
 
 pub(super) fn break_attached_joints(
@@ -1646,7 +1732,7 @@ pub(super) fn break_attached_joints(
     ctx: &WorldRef,
     id: &str,
     journal: bool,
-    on_death: bool,
+    created_after_death: Option<&dyn Fn(&str) -> bool>,
 ) -> mlua::Result<MultiValue> {
     let is_part = world::is_a(ctx, id, "BasePart");
     let is_model = !is_part && world::is_a(ctx, id, "Model");
@@ -1672,11 +1758,11 @@ pub(super) fn break_attached_joints(
     let to_destroy = {
         let w = ctx.borrow();
         let mut joints = Vec::new();
-        if on_death {
+        if let Some(later) = created_after_death {
             // Upgraded avatar joints are attachment based. Do not remove
             // gameplay constraints, or change the legacy BreakJoints API.
             for jid in w.nodes.matching_class_ids(|c| c == "AnimationConstraint") {
-                if !w.nodes.is_live(jid) || !world::is_inside(ctx, jid, id) {
+                if later(jid) || !w.nodes.is_live(jid) || !world::is_inside(ctx, jid, id) {
                     continue;
                 }
                 let mut deps = Vec::new();
@@ -1689,7 +1775,9 @@ pub(super) fn break_attached_joints(
             }
         }
         for jid in w.nodes.matching_class_ids(breakable_joint_class) {
-            if !w.nodes.is_live(jid) || w.nodes.live_parent(jid).is_none() {
+            if created_after_death.is_some_and(|later| later(jid))
+                || !w.nodes.is_live(jid) || w.nodes.live_parent(jid).is_none()
+            {
                 continue;
             }
             let part_ref = |key: &str| {
@@ -1719,178 +1807,6 @@ pub(super) fn break_attached_joints(
     Ok(MultiValue::new())
 }
 
-struct CollisionGroupRow {
-    id: u8,
-    mask: u32,
-    name: String,
-}
-
-fn next_group_byte(bytes: &[u8], cursor: &mut usize) -> mlua::Result<u8> {
-    let b = *bytes
-        .get(*cursor)
-        .ok_or_else(|| err("truncated CollisionGroupData"))?;
-    *cursor += 1;
-    Ok(b)
-}
-
-fn parse_collision_groups(world: &world::World, part_id: &str) -> mlua::Result<(Vec<CollisionGroupRow>, bool)> {
-    let mut candidate = Some(part_id.to_owned());
-    let mut resolved = None;
-    let mut hops = 0usize;
-    while let Some(cur) = candidate {
-        if is_a_in(world, &cur, "WorldRoot") {
-            resolved = Some(cur);
-            break;
-        }
-        hops += 1;
-        if hops > 100_000 {
-            break;
-        }
-        candidate = world.nodes.parent(&cur).flatten();
-    }
-    let workspace_id = world.services.get("Workspace").cloned();
-    let root = resolved
-        .unwrap_or_else(|| workspace_id.clone().unwrap_or_else(|| part_id.to_owned()));
-    let read_prop = |target: &str| {
-        if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroupData") {
-            Some((v, false))
-        } else if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroups") {
-            Some((v, true))
-        } else {
-            None
-        }
-    };
-    let Some((raw, legacy)) =
-        read_prop(&root).or_else(|| workspace_id.as_deref().and_then(read_prop))
-    else {
-        return Ok((
-            vec![CollisionGroupRow {
-                id: 0,
-                mask: u32::MAX,
-                name: "Default".into(),
-            }],
-            false,
-        ));
-    };
-    let mut rows = Vec::new();
-    if legacy {
-        let s = raw
-            .as_str()
-            .ok_or_else(|| err("malformed legacy CollisionGroups"))?;
-        if s.is_empty() {
-            rows.push(CollisionGroupRow {
-                id: 0,
-                mask: u32::MAX,
-                name: "Default".into(),
-            });
-        } else {
-            for entry in s.split('\\') {
-                let mut parts = entry.split('^');
-                let name = parts.next().unwrap_or("");
-                let gid = parts
-                    .next()
-                    .ok_or_else(|| err("malformed legacy CollisionGroups"))?
-                    .parse::<u8>()
-                    .map_err(|_| err("invalid collision group id"))?;
-                let mask = parts
-                    .next()
-                    .ok_or_else(|| err("malformed legacy CollisionGroups"))?
-                    .parse::<i64>()
-                    .map_err(|_| err("invalid collision mask"))?;
-                if parts.next().is_some()
-                    || gid >= 32
-                    || mask < i32::MIN as i64
-                    || mask > u32::MAX as i64
-                {
-                    return Err(err("invalid legacy CollisionGroups"));
-                }
-                rows.push(CollisionGroupRow {
-                    id: gid,
-                    mask: mask as u32,
-                    name: name.into(),
-                });
-            }
-        }
-    } else {
-        let bytes = if let Some(data) = raw.as_str() {
-            if data.len() > 4096 {
-                return Err(err("collision group data exceeds limit"));
-            }
-            data.as_bytes().to_vec()
-        } else {
-            let hex = raw
-                .get("$bytes_hex")
-                .and_then(Json::as_str)
-                .ok_or_else(|| err("CollisionGroupData requires bytes"))?;
-            if hex.len() % 2 != 0 || hex.len() > 8192 {
-                return Err(err("invalid CollisionGroupData bytes"));
-            }
-            hex.as_bytes()
-                .chunks_exact(2)
-                .map(|c| {
-                    u8::from_str_radix(std::str::from_utf8(c).unwrap_or(""), 16)
-                        .map_err(|_| err("invalid CollisionGroupData hex"))
-                })
-                .collect::<mlua::Result<Vec<_>>>()?
-        };
-        if bytes.is_empty() {
-            rows.push(CollisionGroupRow {
-                id: 0,
-                mask: u32::MAX,
-                name: "Default".into(),
-            });
-        } else {
-            let mut p = 0usize;
-            if next_group_byte(&bytes, &mut p)? != 1 {
-                return Err(err("unsupported CollisionGroupData version"));
-            }
-            let count = next_group_byte(&bytes, &mut p)? as usize;
-            if count == 0 || count > 32 {
-                return Err(err("invalid collision group count"));
-            }
-            for _ in 0..count {
-                let gid = next_group_byte(&bytes, &mut p)?;
-                if next_group_byte(&bytes, &mut p)? != 4 {
-                    return Err(err("unsupported collision mask width"));
-                }
-                let mut mask = 0u32;
-                for shift in (0..32).step_by(8) {
-                    mask |= (next_group_byte(&bytes, &mut p)? as u32) << shift;
-                }
-                let len = next_group_byte(&bytes, &mut p)? as usize;
-                let end = p + len;
-                if end > bytes.len() {
-                    return Err(err("truncated collision group name"));
-                }
-                let name = std::str::from_utf8(&bytes[p..end])
-                    .map_err(|_| err("collision group name must be UTF-8"))?
-                    .to_owned();
-                p = end;
-                rows.push(CollisionGroupRow { id: gid, mask, name });
-            }
-            if p != bytes.len() {
-                return Err(err("trailing CollisionGroupData bytes"));
-            }
-        }
-    }
-    let mut ids = 0u32;
-    let mut names = HashSet::new();
-    for r in &rows {
-        if r.id >= 32
-            || ids & (1 << r.id) != 0
-            || !names.insert(r.name.clone())
-            || (r.id == 0) != (r.name == "Default")
-        {
-            return Err(err("duplicate or out-of-range collision group ID/name"));
-        }
-        ids |= 1 << r.id;
-    }
-    if ids & 1 == 0 {
-        return Err(err("collision group data lacks Default"));
-    }
-    Ok((rows, true))
-}
-
 /// The Workspace or WorldModel `id` is in, if any: joints only act there.
 pub(super) fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
     let w = ctx.borrow();
@@ -1909,6 +1825,27 @@ pub(super) fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
     None
 }
 
+// Both public queries use the solver's registration rule: two distinct
+// live parts and the enabled constraint must share a simulation root.
+pub(super) fn registered_exclusions<'a>(
+    w: &'a world::World, root: &'a str, id: &'a str, other: Option<&'a str>,
+) -> impl Iterator<Item = &'a str> {
+    w.nodes.live_class_ids("NoCollisionConstraint").into_iter().filter(move |&cid| {
+        let Ok(first) = property_in_world(w, cid, "Part0") else { return false };
+        let Some(a) = first["$ref"].as_str() else { return false };
+        if a != id && other.is_some_and(|target| target != a) { return false; }
+        let Ok(second) = property_in_world(w, cid, "Part1") else { return false };
+        let Some(b) = second["$ref"].as_str() else { return false };
+        let peer = if a == id { b } else if b == id { a } else { return false };
+        if peer == id || other.is_some_and(|target| target != peer)
+            || property_in_world(w, cid, "Enabled").is_ok_and(|v| v == false)
+        { return false; }
+        // CanCollideWith has already validated its second endpoint.
+        let in_root = |node| container_in(w, node, false).ok().flatten().as_deref() == Some(root);
+        in_root(cid) && (other.is_some() || (is_a_in(w, peer, "BasePart") && in_root(peer)))
+    })
+}
+
 pub(crate) fn can_collide_with(
     lua: &Lua,
     ctx: &WorldRef,
@@ -1925,14 +1862,14 @@ pub(crate) fn can_collide_with(
         return Err(err("CanCollideWith expects a BasePart argument."));
     }
     // Both parts must be in the same Workspace or WorldModel.
-    match (world_root(ctx, id), world_root(ctx, &other)) {
-        (Some(a), Some(b)) if a == b => {}
+    let root = match (world_root(ctx, id), world_root(ctx, &other)) {
+        (Some(a), Some(b)) if a == b => a,
         _ => {
             return Err(err(
                 "CanCollideWith expects both parts to be descendants of the same WorldRoot.",
             ))
         }
-    }
+    };
     if !world::is_a(ctx, id, "BasePart")
         || !world::is_a(ctx, &other, "BasePart")
         || !ctx.borrow().nodes.is_live(id)
@@ -1951,41 +1888,7 @@ pub(crate) fn can_collide_with(
     if !can_collide(id)? || !can_collide(&other)? {
         return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
     }
-    let blocked_by_ncc = {
-        let w = ctx.borrow();
-        let mut blocked = false;
-        for cid in w.nodes.matching_class_ids(|c| {
-            c == "NoCollisionConstraint"
-                || world::class_chain(c)
-                    .iter()
-                    .any(|b| b == "NoCollisionConstraint")
-        }) {
-            if !w.nodes.is_live(cid) || w.nodes.live_parent(cid).is_none() {
-                continue;
-            }
-            let enabled = property_in_world(&w, cid, "Enabled")
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            if !enabled {
-                continue;
-            }
-            let p0 = property_in_world(&w, cid, "Part0")
-                .ok()
-                .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
-            let p1 = property_in_world(&w, cid, "Part1")
-                .ok()
-                .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
-            if (p0.as_deref() == Some(id) && p1.as_deref() == Some(other.as_str()))
-                || (p0.as_deref() == Some(other.as_str()) && p1.as_deref() == Some(id))
-            {
-                blocked = true;
-                break;
-            }
-        }
-        blocked
-    };
-    if blocked_by_ncc {
+    if registered_exclusions(&ctx.borrow(), &root, id, Some(&other)).next().is_some() {
         return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
     }
     let group_of = |part_id: &str| {
@@ -1998,11 +1901,8 @@ pub(crate) fn can_collide_with(
     };
     let g1 = group_of(id);
     let g2 = group_of(&other);
-    let (rows, complete) = {
-        let w = ctx.borrow();
-        parse_collision_groups(&w, id)?
-    };
-    if !complete {
+    let table = super::geometry::group_table_in_world(&ctx.borrow(), id)?;
+    if !table.complete {
         let ps_id = {
             let w = ctx.borrow();
             w.services
@@ -2030,10 +1930,7 @@ pub(crate) fn can_collide_with(
         // Unknown groups behave like Default without the server's matrix.
         return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
     }
-    let default_row = rows.iter().find(|r| r.id == 0).unwrap();
-    let r1 = rows.iter().find(|r| r.name == g1).unwrap_or(default_row);
-    let r2 = rows.iter().find(|r| r.name == g2).unwrap_or(default_row);
-    let collidable = (r1.mask & (1u32 << r2.id) != 0) && (r2.mask & (1u32 << r1.id) != 0);
+    let collidable = table.collidable(&g1, &g2);
     Ok(MultiValue::from_vec(vec![Value::Boolean(collidable)]))
 }
 
@@ -2158,6 +2055,13 @@ pub(crate) fn install(ctx: &WorldRef) {
         if !world::is_a(ctx, id, "BasePart") {
             return Err(err("GetTouchingParts requires a BasePart"));
         }
+        // Noncolliding sensors need touch interest to expose their contacts.
+        // Keep the solver sample intact: listeners can attach between steps.
+        if world::get_property(ctx, id, "CanCollide").is_ok_and(|v| v.as_bool() == Some(false))
+            && ctx.borrow().first_child_of_class(id, "TouchTransmitter").is_none()
+        {
+            return Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]));
+        }
         let mut ids = super::frame_phases::local_physics::touching_parts(lua, ctx, id);
         super::frame_phases::character_touch::append_contacts(lua, ctx, id, &mut ids);
         let table = lua.create_table_with_capacity(ids.len(), 0)?;
@@ -2241,6 +2145,36 @@ mod graph_cache_tests {
             World::from_snapshot(&json!({"version":1,"sequence":7,"nodes":[]}), None)
                 .unwrap(),
         ))
+    }
+
+    #[test]
+    fn reusable_walk_discards_partial_chain_and_preserves_breadth_first_order() {
+        let mut graph = Graph::build_in_world(&empty_world().borrow(), Scope::Rigid).unwrap();
+        for (a, b) in [("a","b"), ("b","c"), ("x","y"), ("y","z"), ("x","w")] {
+            let slot = graph.edges.len();
+            add_incident(&mut graph.incident, a, slot);
+            add_incident(&mut graph.incident, b, slot);
+            graph.edges.push(Edge {
+                a: Some(a.into()), b: Some(b.into()), active: true, rigid: true,
+                ..blank_edge()
+            });
+        }
+        graph.edges[1].error = Some("joint Enabled state is unavailable".into());
+        let mut seen = HashSet::default();
+        let mut parts = Vec::with_capacity(8);
+        let storage = parts.as_ptr();
+        seen.insert("prior");
+        assert!(graph.connected_into("a", &mut seen, &mut parts).is_err());
+        assert!(parts.is_empty());
+        assert_eq!(seen.len(), 1);
+        assert!(seen.contains("prior"));
+        assert!(graph.connected_into("b", &mut seen, &mut parts).is_err());
+        graph.connected_into("x", &mut seen, &mut parts).unwrap();
+        assert_eq!(parts, ["y", "w", "z"]);
+        assert_eq!(parts.as_ptr(), storage);
+        assert_eq!(graph.connected("x", false).unwrap(), ["y", "w"]);
+        graph.connected_into("z", &mut seen, &mut parts).unwrap();
+        assert!(parts.is_empty());
     }
 
     fn actor_topology_world() -> World {
@@ -2802,6 +2736,25 @@ mod graph_cache_tests {
             local c = workspace.C
             local ncc = workspace.Rig.NCC
 
+            local function checkRegistered(expected)
+                for _, part in {a,b} do
+                    local list = part:GetNoCollisionConstraints()
+                    assert(#list == (if expected then 1 else 0), part.Name.." count "..#list)
+                    if expected then assert(list[1] == ncc) end
+                end
+            end
+            checkRegistered(true)
+            local pending = Instance.new("NoCollisionConstraint",workspace)
+            pending.Part0 = a
+            checkRegistered(true)
+            pending.Part1 = a
+            checkRegistered(true)
+            pending.Part1 = b
+            assert(#a:GetNoCollisionConstraints() == 2 and #b:GetNoCollisionConstraints() == 2)
+            pending.Enabled = false
+            checkRegistered(true)
+            pending:Destroy()
+
             -- GetJoints includes NoCollisionConstraint without treating it as a rigid edge or touching part
             local aj = a:GetJoints()
             assert(#aj == 1 and aj[1] == ncc)
@@ -2819,6 +2772,26 @@ mod graph_cache_tests {
             assert(a:CanCollideWith(b) == true)
             ncc.Enabled = true
             assert(a:CanCollideWith(b) == false)
+
+            -- A constraint must participate in the same simulation as both parts.
+            local holder = Instance.new("Folder", workspace)
+            local preview = Instance.new("WorldModel", workspace)
+            ncc.Parent = holder
+            assert(not a:CanCollideWith(b))
+            holder.Parent = preview
+            checkRegistered(false)
+            assert(a:CanCollideWith(b) and b:CanCollideWith(a), "foreign constraint")
+            holder.Parent = nil
+            assert(a:CanCollideWith(b), "detached constraint")
+            holder.Parent = workspace
+            assert(not a:CanCollideWith(b), "restored constraint")
+            b.Parent = preview
+            checkRegistered(false)
+            b.Parent = workspace.Rig
+            checkRegistered(true)
+            ncc.Parent = workspace.Rig
+            holder:Destroy()
+            preview:Destroy()
 
             -- Add Weld, WeldConstraint, Motor6D, and SpringConstraint, then test BasePart:BreakJoints & Model:BreakJoints
             local d = Instance.new("Part", workspace.Rig)
@@ -2934,6 +2907,13 @@ mod incremental_tests {
             let mut covered = HashSet::default();
             for part in full.incident.keys() {
                 let expected = full.connected(part, true).ok();
+                for other in full.incident.keys().take(12) {
+                    assert_eq!(
+                        incremental.same_body(part, other),
+                        part == other || expected.as_ref().is_some_and(|ids| ids.contains(other)),
+                        "{context}: rigid membership {part} vs {other}"
+                    );
+                }
                 assert_eq!(
                     incremental.connected(part, true).ok(),
                     expected,

@@ -1360,13 +1360,19 @@ fn zoom_to_extents(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     }
     // Hold the viewing axes fixed. Each corner is distance - z studs
     // ahead of the lens; solve both screen inequalities at that depth.
+    // Both the camera and a projected corner round to float32 in world
+    // space. Bound their combined translation error on each viewing axis;
+    // a relative margin on the box alone misses distant, small objects.
+    let rounding = mul_transpose(cf.rotation.map(f64::abs),
+        bounds.position.map(|p| p.abs() * f32::EPSILON as f64));
     let mut distance = 0_f64;
     let mut fraction = 0_f64;
     for bits in 0..8 {
         let corner = std::array::from_fn(|i| if bits & (1 << i) == 0 { half[i] } else { -half[i] });
         let [x, y, z] = mul_transpose(cf.rotation, rotate(bounds.rotation, corner));
-        let dx = x.abs() / x_room;
-        let dy = y.abs() / y_room;
+        let dx = (x.abs() + rounding[0]) / x_room;
+        let dy = (y.abs() + rounding[1]) / y_room;
+        let z = z + rounding[2];
         distance = distance.max(z + near);
         match lens {
             Lens::Perspective([fx, fy]) => distance = distance.max(z + (dx * fx).max(dy * fy)),
@@ -1551,10 +1557,10 @@ enum CamPartKind {
 #[inline]
 fn cam_part_kind(class_name: &str) -> CamPartKind {
     match class_name {
-        "Part" | "SpawnLocation" | "FlagStand" | "SkateboardPlatform" => CamPartKind::Part,
+        class if crate::collision_world::ShapeKind::has_shape(class) => CamPartKind::Part,
         "WedgePart" => CamPartKind::Primitive(3),
         "CornerWedgePart" => CamPartKind::Primitive(4),
-        "Seat" | "VehicleSeat" | "TrussPart" => CamPartKind::Primitive(1),
+        "VehicleSeat" | "TrussPart" => CamPartKind::Primitive(1),
         "MeshPart" | "UnionOperation" | "PartOperation" | "NegateOperation"
         | "IntersectOperation" | "TriangleMeshPart" => CamPartKind::Mesh,
         "Terrain" | "Model" | "Folder" | "Attachment" | "WeldConstraint" | "Weld"
@@ -1829,6 +1835,13 @@ fn parse_size_json(v: &Json) -> Option<[f64; 3]> {
     Some(out)
 }
 
+#[test]
+fn camera_frames_distinguish_absent_and_invalid_rotations() {
+    assert_eq!(parse_cframe_json(&json!({"position":[1,2,3]})).unwrap().1, IDENTITY_ROT);
+    assert!(parse_cframe_json(&json!({"position":[1,2,3],"rotation_id":99})).is_none());
+    assert!(parse_cframe_json(&json!({"position":[1,2,3],"rotation":"bad"})).is_none());
+}
+
 #[inline]
 fn parse_cframe_json(v: &Json) -> Option<([f64; 3], [f64; 9], bool)> {
     let inner = v.get("$cframe").unwrap_or(v);
@@ -1847,9 +1860,7 @@ fn parse_cframe_json(v: &Json) -> Option<([f64; 3], [f64; 9], bool)> {
     // A received CFrame may carry a rotation id (24 axis-aligned rotations,
     // 2 is the identity) or a packed quaternion instead of nine numbers.
     let Some(r_val) = inner.get("rotation").filter(|value| value.is_array()) else {
-        let Some(rot) = inner.as_object().and_then(super::cframe::wire_rotation) else {
-            return Some((pos, IDENTITY_ROT, true));
-        };
+        let rot = super::cframe::compact_or_position_only(inner.as_object()?)?;
         let is_id = validate_part_rot(&rot)?;
         return Some((pos, rot, is_id));
     };
@@ -1896,10 +1907,8 @@ fn read_projected_part_pose(
         })
     };
 
-    let size = if raw.has_property("Size") {
-        raw.property_vec3("Size").and_then(check_size)?
-    } else if proj.class_property_type("size") == Some(22) && raw.has_property("size") {
-        raw.property_vec3("size").and_then(check_size)?
+    let size = if let Some(key) = proj.size_key().ok()? {
+        raw.property_vec3(key).and_then(check_size)?
     } else if is_complete() || world.tolerate_unknown_sets || !server_owned {
         world::constructor_default(class_name, "Size")
             .ok()
@@ -1911,7 +1920,7 @@ fn read_projected_part_pose(
 
     let (pos, rot, is_identity) = if !raw.has_property("ReplicationPV") {
         if raw.has_property("CFrame") {
-            if let Some((pos, opt_rot)) = raw.property_cframe("CFrame") {
+            if let Some((pos, opt_rot)) = proj.property_cframe("CFrame") {
                 if !pos.iter().all(|x| x.is_finite()) {
                     return None;
                 }
@@ -2032,59 +2041,7 @@ fn read_part_shape_fast(world: &world::World, id: &str, kind: CamPartKind) -> i6
     match kind {
         CamPartKind::Primitive(s) => s,
         CamPartKind::Mesh | CamPartKind::NotCandidate => 1,
-        CamPartKind::Part => {
-            if !world.nodes.is_materialized(id) {
-                let Some(proj) = world.nodes.projected(id) else {
-                    return 1;
-                };
-                let raw = proj.raw();
-                if !raw.has_property("Shape") {
-                    return 1;
-                }
-                if let Some(n) = raw.property_i64("Shape") {
-                    return if (0..=4).contains(&n) { n } else { 1 };
-                }
-                return raw
-                    .property("Shape")
-                    .and_then(|v| {
-                        v.get("$enum")
-                            .and_then(|e| e.get("value"))
-                            .or(Some(&v))
-                            .and_then(Json::as_i64)
-                    })
-                    .filter(|n| (0..=4).contains(n))
-                    .unwrap_or(1);
-            }
-            if world.nodes.projected(id).is_none() {
-                let Some(node) = world.nodes.peek(id) else {
-                    return 1;
-                };
-                let Some(v) = node
-                    .local_overrides
-                    .get("Shape")
-                    .or_else(|| node.properties.get("Shape"))
-                else {
-                    return 1;
-                };
-                return v
-                    .get("$enum")
-                    .and_then(|e| e.get("value"))
-                    .or(Some(v))
-                    .and_then(Json::as_i64)
-                    .filter(|n| (0..=4).contains(n))
-                    .unwrap_or(1);
-            }
-            world::get_property_from_world(world, id, "Shape")
-                .ok()
-                .and_then(|v| {
-                    v.get("$enum")
-                        .and_then(|e| e.get("value"))
-                        .or(Some(&v))
-                        .and_then(Json::as_i64)
-                })
-                .filter(|n| (0..=4).contains(n))
-                .unwrap_or(1)
-        }
+        CamPartKind::Part => super::geometry::simulation_shape(world, id) as i64,
     }
 }
 
@@ -2213,92 +2170,15 @@ fn ray_primitive_dist(
             }
             near = near.max(a);
             far = far.min(b);
-            if near > far {
+            if near > far && super::geometry::segment_distance(near, far).is_none() {
                 return None;
             }
         }
         let t = if near >= 0. { near } else { far };
-        return (t.is_finite() && t >= 0. && t <= limit).then_some(t);
+        return super::geometry::segment_distance(t, limit);
     }
-    if shape == 0 || shape == 2 {
-        let first = if shape == 2 { 1 } else { 0 };
-        let mut a = 0.;
-        let mut b = 0.;
-        let mut c = -1.;
-        for i in first..3 {
-            let p = o[i] / half[i];
-            let v = d[i] / half[i];
-            a += v * v;
-            b += 2. * p * v;
-            c += p * p;
-        }
-        let mut best: Option<f64> = None;
-        let mut add = |t: f64| {
-            if t.is_finite() && t >= 0. && t <= limit && best.is_none_or(|old| t < old) {
-                best = Some(t);
-            }
-        };
-        let disc = b * b - 4. * a * c;
-        if a > 0. && disc >= 0. {
-            let root = disc.sqrt();
-            for t in [(-b - root) / (2. * a), (-b + root) / (2. * a)] {
-                if shape != 2 || (o[0] + t * d[0]).abs() <= half[0] {
-                    add(t);
-                }
-            }
-        }
-        if shape == 2 && d[0] != 0. {
-            for sign in [-1., 1.] {
-                let t = (sign * half[0] - o[0]) / d[0];
-                let y = (o[1] + t * d[1]) / half[1];
-                let z = (o[2] + t * d[2]) / half[2];
-                if y * y + z * z <= 1. {
-                    add(t);
-                }
-            }
-        }
-        return best;
-    }
-    let mut planes = [([0.; 3], 0.); 8];
-    planes[0] = ([1., 0., 0.], half[0]);
-    planes[1] = ([-1., 0., 0.], half[0]);
-    planes[2] = ([0., 1., 0.], half[1]);
-    planes[3] = ([0., -1., 0.], half[1]);
-    planes[4] = ([0., 0., 1.], half[2]);
-    planes[5] = ([0., 0., -1.], half[2]);
-    let plane_len = if shape == 3 {
-        planes[6] = ([0., 1. / half[1], -1. / half[2]], 0.);
-        7
-    } else if shape == 4 {
-        planes[6] = ([-1. / half[0], 1. / half[1], 0.], 0.);
-        planes[7] = ([0., 1. / half[1], 1. / half[2]], 0.);
-        8
-    } else {
-        return None;
-    };
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let (mut near, mut far) = (f64::NEG_INFINITY, f64::INFINITY);
-    for &(n, e) in &planes[..plane_len] {
-        let den = dot(n, d);
-        let gap = e - dot(n, o);
-        if den == 0. {
-            if gap < 0. {
-                return None;
-            }
-            continue;
-        }
-        let t = gap / den;
-        if den < 0. {
-            near = near.max(t);
-        } else {
-            far = far.min(t);
-        }
-        if near > far {
-            return None;
-        }
-    }
-    let t = if near >= 0. { near } else { far };
-    (t.is_finite() && t >= 0. && t <= limit).then_some(t)
+    let half = super::geometry::collision_half(half, shape);
+    super::geometry::ray_primitive(o, d, half, shape, limit).map(|hit| hit.0)
 }
 
 fn parse_ignore_list(
@@ -2438,6 +2318,28 @@ fn get_parts_obscuring_target(
         let mut hits = Vec::new();
         let mut mesh_work = 0;
 
+        // Terrain clips line of sight, but is not itself a returned part.
+        for terrain in w.nodes.class_ids_unordered(&["Terrain"]) {
+            if !w.nodes.is_live(&terrain)
+                || !in_root_fast(&w, &terrain, &root, &mut membership)
+                || is_ignored_fast(&w, &terrain, &ignore)
+            {
+                continue;
+            }
+            let Some(trace) = super::geometry::camera_terrain(
+                ctx, &w, &terrain, cam_pos, segments.len(), &mut mesh_work,
+            )? else {
+                continue;
+            };
+            for seg in &mut segments {
+                if let Some(t) = trace(seg.unit_dir, seg.dist, &mut mesh_work)? {
+                    seg.dist = t;
+                    let end = std::array::from_fn(|i| cam_pos[i] + seg.unit_dir[i] * t);
+                    seg.aabb = CamAabb::from_segment(cam_pos, end);
+                }
+            }
+        }
+
         for part_id in w.nodes.ids() {
             if part_id == root || !w.nodes.is_live(part_id) {
                 continue;
@@ -2472,7 +2374,7 @@ fn get_parts_obscuring_target(
             }
             let shape = read_part_shape_fast(&w, part_id, kind);
             let mesh = if kind == CamPartKind::Mesh {
-                super::geometry::FixedGeometry::query_mesh(ctx, part_id, &mut mesh_work)?
+                super::geometry::FixedGeometry::camera_mesh(ctx, part_id, &mut mesh_work)?
             } else {
                 None
             };
@@ -2482,6 +2384,7 @@ fn get_parts_obscuring_target(
                 cam_pos[2] - pos[2],
             ];
             let local_o = if is_id { delta } else { mul_transpose(rot, delta) };
+            let mut occluder = mesh.as_ref().map(|m| m.camera_occluder(segments.len()));
             for seg in &segments {
                 if !seg.aabb.overlaps_center_extents(pos, ext)
                     || !ray_overlaps_aabb(cam_pos, seg.unit_dir, seg.inv_dir, pos, ext, seg.dist)
@@ -2493,8 +2396,8 @@ fn get_parts_obscuring_target(
                 } else {
                     mul_transpose(rot, seg.unit_dir)
                 };
-                let blocked = if let Some(mesh) = &mesh {
-                    mesh.camera_distance(cam_pos, seg.unit_dir, seg.dist, &mut mesh_work)?.is_some()
+                let blocked = if let Some(test) = &mut occluder {
+                    test(local_o, local_d, seg.dist, &mut mesh_work)?
                 } else {
                     ray_primitive_dist(local_o, local_d, half, shape, seg.dist).is_some()
                 };
@@ -2566,6 +2469,7 @@ fn get_largest_cutoff_distance(
         let mut ray_aabb = CamAabb::from_segment(origin, target);
         let mut hit_dist: Option<f64> = None;
         let mut mesh_work = 0;
+        let mut terrain = Vec::new();
 
         for part_id in w.nodes.ids() {
             if part_id == root || !w.nodes.is_live(part_id) {
@@ -2574,6 +2478,16 @@ fn get_largest_cutoff_distance(
             let Some(class_name) = w.nodes.class_name(part_id) else {
                 continue;
             };
+            // Terrain has no part pose. Limit voxel traversal to the segment
+            // left over after finding the nearest ordinary part.
+            if class_name == "Terrain" {
+                if in_root_fast(&w, part_id, &root, &mut membership)
+                    && !is_ignored_fast(&w, part_id, &ignore)
+                {
+                    terrain.push(part_id);
+                }
+                continue;
+            }
             let kind = cam_part_kind(class_name);
             if kind == CamPartKind::NotCandidate {
                 continue;
@@ -2610,12 +2524,12 @@ fn get_largest_cutoff_distance(
                 mul_transpose(rot, unit_dir)
             };
             let mesh = if kind == CamPartKind::Mesh {
-                super::geometry::FixedGeometry::query_mesh(ctx, part_id, &mut mesh_work)?
+                super::geometry::FixedGeometry::camera_mesh(ctx, part_id, &mut mesh_work)?
             } else {
                 None
             };
             let distance = if let Some(mesh) = mesh {
-                mesh.camera_distance(origin, unit_dir, cur_limit, &mut mesh_work)?
+                mesh.camera_distance(local_o, local_d, cur_limit, &mut mesh_work)?
             } else {
                 ray_primitive_dist(local_o, local_d, half, shape, cur_limit)
             };
@@ -2630,6 +2544,15 @@ fn get_largest_cutoff_distance(
                     ray_aabb = CamAabb::from_segment(origin, end);
                     hit_dist = Some(t);
                 }
+            }
+        }
+        for id in terrain {
+            let Some(trace) = super::geometry::camera_terrain(ctx, &w, id, origin, 1, &mut mesh_work)? else {
+                continue;
+            };
+            if let Some(t) = trace(unit_dir, cur_limit, &mut mesh_work)? {
+                cur_limit = t;
+                hit_dist = Some(t);
             }
         }
         hit_dist

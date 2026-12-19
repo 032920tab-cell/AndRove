@@ -8,7 +8,7 @@ struct Fired {
     uid: u64,
     epoch: u64,
     pending: HashSet<String>,
-    ready: Vec<String>,
+    ready: Vec<(String, Vec<(String, f64)>)>,
     spent: HashSet<String>,
     ages: HashMap<String, f64>,
 }
@@ -61,7 +61,7 @@ pub(in crate::rust_host) fn step(lua: &Lua, ctx: &WorldRef, dt: f64) -> mlua::Re
     let mut start = Vec::new();
     // ChildAdded and DescendantAdded callbacks from a receipt run in the
     // scheduler after physics. Give them a turn to connect Hit listeners.
-    start.extend(state.ready.drain(..).map(|id| (id, false)));
+    let ready = std::mem::take(&mut state.ready);
     let mut expire = Vec::new();
     {
         let w = ctx.borrow();
@@ -102,21 +102,40 @@ pub(in crate::rust_host) fn step(lua: &Lua, ctx: &WorldRef, dt: f64) -> mlua::Re
                     if !state.pending.remove(id) {
                         continue;
                     }
-                    state.ready.push(id.to_owned());
+                    start.push((id.to_owned(), false));
                 }
                 state.spent.insert(id.to_owned());
             }
         }
     }
+    // Snapshot received hits before callbacks can move either endpoint.
+    // Only notification is deferred; never replay server impulses or craters.
+    for (id, local) in &start {
+        if *local { continue; }
+        if let Some(root) =
+            joint_graph::world_root(ctx, id).filter(|r| world::is_a(ctx, r, "Workspace"))
+        {
+            let mut hits = Vec::new();
+            detonate(lua, ctx, id, &root, Some(&mut hits))?;
+            if !hits.is_empty() { state.ready.push((id.clone(), hits)); }
+        }
+    }
     lua.set_app_data(state);
+    for (id, hits) in ready {
+        if ctx.borrow().nodes.live_class_name(&id) == Some("Explosion")
+            && signals::has_receivers(lua, ctx, &id, "Hit")?
+        {
+            notify(lua, ctx, &id, hits)?;
+        }
+    }
     for (id, local) in start {
-        if ctx.borrow().nodes.live_class_name(&id) != Some("Explosion") {
+        if !local || ctx.borrow().nodes.live_class_name(&id) != Some("Explosion") {
             continue;
         }
         if let Some(root) =
             joint_graph::world_root(ctx, &id).filter(|r| world::is_a(ctx, r, "Workspace"))
         {
-            detonate(lua, ctx, &id, &root, local)?;
+            detonate(lua, ctx, &id, &root, None)?;
         }
     }
     for id in expire {
@@ -192,7 +211,10 @@ fn break_links(lua: &Lua, ctx: &WorldRef, parts: &HashSet<&str>) -> mlua::Result
     Ok(())
 }
 
-fn detonate(lua: &Lua, ctx: &WorldRef, id: &str, root: &str, local: bool) -> mlua::Result<()> {
+fn detonate(
+    lua: &Lua, ctx: &WorldRef, id: &str, root: &str,
+    mut received_hits: Option<&mut Vec<(String, f64)>>,
+) -> mlua::Result<()> {
     let prop = |k| world::get_property(ctx, id, k).ok();
     let number = |k, d| {
         prop(k)
@@ -208,23 +230,28 @@ fn detonate(lua: &Lua, ctx: &WorldRef, id: &str, root: &str, local: bool) -> mlu
     let radius = number("BlastRadius", 4.).clamp(0., 100.);
     // Received effects already have authoritative motion, joint and terrain
     // updates. Only notify listeners, never apply those changes twice.
-    let pressure = if local {
+    let pressure = if received_hits.is_none() {
         number("BlastPressure", 500000.).max(0.)
     } else {
         0.
     };
     let cut = radius * number("DestroyJointRadiusPercent", 1.).clamp(0., 1.);
-    let report = signals::has_receivers(lua, ctx, id, "Hit")?;
+    let report = received_hits.is_some() || signals::has_receivers(lua, ctx, id, "Hit")?;
     if radius == 0. || (!report && pressure == 0.) {
         return Ok(());
     }
     let hits = {
         let w = ctx.borrow();
-        let cache = RayCache::navigation_rows(&w);
+        let bounds = WorldAabb {
+            low: sub3(center, [radius; 3]),
+            high: add3(center, [radius; 3]),
+        };
+        RayCache::refresh(&w);
+        let windowed = RayCache::select_window(&w, bounds, false);
+        let cache = w.ray_cache.borrow();
         let mut hits = Vec::new();
-        for part in
-            cache.navigation_candidates(sub3(center, [radius; 3]), add3(center, [radius; 3]))
-        {
+        for row in cache.blast_candidates(windowed, bounds) {
+            let part = row.id.as_ref();
             if w.nodes.class_name(part) == Some("Terrain")
                 || joint_graph::world_root(ctx, part).as_deref() != Some(root)
             {
@@ -237,11 +264,20 @@ fn detonate(lua: &Lua, ctx: &WorldRef, id: &str, root: &str, local: bool) -> mlu
             if distance > radius {
                 continue;
             }
-            let Ok(frame) = world::get_property(ctx, part, "CFrame").and_then(|cf| read_frame(&cf))
-            else {
+            if let Some(out) = &mut received_hits {
+                out.push((part.to_owned(), distance));
                 continue;
+            }
+            // Hit notifications need only the surface distance. Only local
+            // impulses use the part center.
+            let position = if pressure > 0. {
+                let Ok(frame) = world::get_property(ctx, part, "CFrame").and_then(|cf| read_frame(&cf))
+                else { continue };
+                frame.position
+            } else {
+                center
             };
-            hits.push((part.to_owned(), distance, frame.position));
+            hits.push((part.to_owned(), distance, position));
         }
         hits
     };
@@ -277,22 +313,23 @@ fn detonate(lua: &Lua, ctx: &WorldRef, id: &str, root: &str, local: bool) -> mlu
         }
     }
     if report {
-        for (part, distance, _) in hits {
-            if !ctx.borrow().nodes.is_live(id) {
-                break;
-            }
-            if ctx.borrow().nodes.is_live(&part) {
-                signals::fire(
-                    lua,
-                    ctx,
-                    id,
-                    "Hit",
-                    MultiValue::from_vec(vec![
-                        world::instance(lua, ctx, &part)?,
-                        Value::Number(distance),
-                    ]),
-                )?;
-            }
+        notify(lua, ctx, id, hits.into_iter().map(|(part, distance, _)| (part, distance)))?;
+    }
+    Ok(())
+}
+
+fn notify(
+    lua: &Lua, ctx: &WorldRef, id: &str, hits: impl IntoIterator<Item = (String, f64)>,
+) -> mlua::Result<()> {
+    for (part, distance) in hits {
+        if !ctx.borrow().nodes.is_live(id) {
+            break;
+        }
+        if ctx.borrow().nodes.is_live(&part) {
+            signals::fire(
+                lua, ctx, id, "Hit",
+                MultiValue::from_vec(vec![world::instance(lua, ctx, &part)?, Value::Number(distance)]),
+            )?;
         }
     }
     Ok(())

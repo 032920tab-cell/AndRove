@@ -53,6 +53,10 @@ impl JointInertia<'_> {
 }
 
 impl OwnedPosition {
+    pub(crate) fn prescribed_force(&self) -> bool {
+        matches!(self.distance,Some(DistanceDrive::Line {..}))
+    }
+
     pub(crate) fn torque_only(&self) -> bool {
         matches!(self.stops.as_deref(),Some(JointStops::Torsion {..}|JointStops::AnimationAngular {..}))
     }
@@ -312,11 +316,17 @@ impl OwnedPosition {
         }
         // Attachment positions are origin-relative; point velocities and
         // impulse arms are relative to the translating mass center.
-        let arm = mul_mat_vec(rot,sub3(self.offset,center));
-        let point = add3(pose.position,mul_mat_vec(rot,self.offset));
+        // A centered LineForce measures separation between mass centers.
+        // AlignPosition still measures the attachment error even when its
+        // corrective impulse is applied at the center.
+        let center_line = self.centered && matches!(self.distance, Some(DistanceDrive::Line { .. }));
+        let offset = if center_line { center } else { self.offset };
+        let arm = mul_mat_vec(rot,sub3(offset,center));
+        let point = add3(pose.position,mul_mat_vec(rot,offset));
         let (goal,support,arm_b,inv_mass) = if let Some((b,m,_,center_b)) = other {
-            let r = mul_mat_vec(&b.rotation,sub3(self.target,center_b));
-            (add3(b.position,mul_mat_vec(&b.rotation,self.target)), add3(b.linear,cross3(b.angular,r)), r, 1./mass+1./m)
+            let target = if center_line { center_b } else { self.target };
+            let r = mul_mat_vec(&b.rotation,sub3(target,center_b));
+            (add3(b.position,mul_mat_vec(&b.rotation,target)), add3(b.linear,cross3(b.angular,r)), r, 1./mass+1./m)
         } else if let Some((center,spin)) = self.pivot {
             // Average the rotating endpoint's velocity over this substep.
             // A rigid row then lands exactly on its next arc sample.
@@ -354,11 +364,10 @@ impl OwnedPosition {
                 .map_err(|_|"animation_response_invalid")?;
             add3(old,scale3(sub3(cap(impulse,spring.limit*h),old),relax))
         } else if let Some(DistanceDrive::Line {magnitude,inverse_cap}) = self.distance {
-            // A prescribed force, not a positional correction. Accumulate
-            // only one substep's impulse across all solver iterations.
-            let impulse = physics_line::Line::impulse(sub3(goal,point),magnitude,inverse_cap,h)
-                .unwrap_or([0.;3]);
-            add3(old,scale3(sub3(impulse,old),relax))
+            // The impulse depends on geometry alone. Relaxing it like a
+            // velocity correction would weaken groups of parallel forces.
+            physics_line::Line::impulse(sub3(goal,point),magnitude,inverse_cap,h)
+                .unwrap_or([0.;3])
         } else if let Some(distance) = self.distance {
             let separation = sub3(goal,point);
             let length = len3(separation);

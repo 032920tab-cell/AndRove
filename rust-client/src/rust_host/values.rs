@@ -239,7 +239,7 @@ fn validate_hex(text: &str, limit: usize) -> mlua::Result<()> {
     Ok(())
 }
 
-fn decode_hex(text: &str, limit: usize) -> mlua::Result<Vec<u8>> {
+pub(super) fn decode_hex(text: &str, limit: usize) -> mlua::Result<Vec<u8>> {
     let out_len = text.len() / 2;
     if text.len() % 2 != 0 || out_len > limit {
         return Err(error("invalid or oversized hex byte string"));

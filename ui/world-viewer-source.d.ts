@@ -5,6 +5,16 @@ export interface WorldRenderer {
   direction(x: number, z: number): [number, number, number];
   dispose(): void;
   readonly backend: string;
+  renderMetrics(extended?: boolean): WorldRenderer["stats"]["render"];
+  readonly stats: { render: null | {
+    backend: "webgl" | "software";
+    cpuFrameMs?: number;
+    gpuFrameMs?: number;
+    drawCalls?: number;
+    triangles?: number;
+    shadowDrawCalls?: number;
+    shadowTriangles?: number;
+  } };
 }
 
 export function mount(

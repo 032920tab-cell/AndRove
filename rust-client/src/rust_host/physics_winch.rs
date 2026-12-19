@@ -32,13 +32,29 @@ impl Winch {
             response,
         })
     }
+    pub(super) fn holding_force(self, distance: f64) -> f64 {
+        if self.error(distance) == 0. { self.force } else { 0. }
+    }
+
+    fn error(self, distance: f64) -> f64 {
+        // Subtracting two world positions can leave a fractional target a
+        // few ulps away. Do not keep commanding a residual reel velocity.
+        let error = self.target - distance;
+        // Bound the tolerance relative to the target as well: even a
+        // subnanostud reel command must not turn into a stationary brake.
+        let tolerance = 1e-9 * self.target.min(1.);
+        if error.abs() <= tolerance { 0. } else { error }
+    }
+
     pub(super) fn wants_wake(self, distance: f64) -> bool {
-        (distance - self.target).abs() > 1e-4
+        // A sleeping motor must wake for the same displacement that would
+        // command motion during an explicit physics step.
+        self.error(distance) != 0.
     }
 
     pub(super) fn command(self, distance: f64, h: f64) -> (f64, f64) {
         let desired =
-            ((self.target - distance) * self.response.min(1. / h)).clamp(-self.speed, self.speed);
+            (self.error(distance) * self.response.min(1. / h)).clamp(-self.speed, self.speed);
         (desired, self.force * h)
     }
 
@@ -52,10 +68,7 @@ impl Winch {
         let (p1, _, v1, ..) = eval_endpoint(&mc.ep1, bodies);
         let diff = sub3(p1, p0);
         let distance = len3(diff);
-        if distance <= 1e-10 {
-            return;
-        }
-        let axis = scale3(diff, 1. / distance);
+        let axis = separation_axis(diff, distance, sub3(v1, v0));
         let inv = mc.ep0.response(bodies, p0, axis) + mc.ep1.response(bodies, p1, axis);
         if inv <= 0. {
             return;
@@ -66,5 +79,23 @@ impl Winch {
         let impulse = scale3(axis, ((desired - current) / inv).clamp(-cap, cap));
         mc.ep0.push(bodies, p0, scale3(impulse, -1.));
         mc.ep1.push(bodies, p1, impulse);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Winch;
+
+    #[test]
+    fn tiny_winch_travel_is_not_roundoff() {
+        let distance = 2f64.powi(-35);
+        for target in [0., distance * 0.5, distance * 2.] {
+            let motor = Winch::new(1., target, 2., 100., 45.).unwrap();
+            assert_eq!(motor.holding_force(distance), 0.);
+            assert!(motor.wants_wake(distance));
+            assert!(!motor.wants_wake(target));
+            assert_eq!(motor.command(distance, 1. / 240.).0, (target - distance) * 45.);
+            assert_eq!(motor.holding_force(target), 100.);
+        }
     }
 }

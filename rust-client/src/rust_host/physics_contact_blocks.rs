@@ -151,6 +151,7 @@ mod tests {
             character_id: None,
             humanoid_id: None,
             step_start: pos,
+            incoming_vertical_motion: false,
             arcs: None,
             walk_target: false,
             step_extents: [1.; 3],
@@ -179,9 +180,36 @@ mod tests {
             horizontal_drive: false,
             split_gravity: false,
             joint_count: 0,
+            air_disabled: false,
             movers: vec![],
             members: vec![],
         }
+    }
+
+    #[test]
+    fn moving_trace_ignores_unrelated_exclusions_but_checks_welded_members() {
+        let mut filter = CollisionFilter::default();
+        ExcludedPeers::link(&mut filter.pairs, "child".into(), "wall".into());
+        let mut bodies = [body(0, [0.; 3])];
+        assert!(!filter.needs_moving_trace(&bodies));
+        for id in ["part-000", "child"] {
+            bodies[0].members.push(MemberInit {
+                shape: 1,
+                id: id.into(),
+                rel_pos: [0.; 3],
+                rel_rot: IDENTITY_ROT,
+                half_size: [1.; 3],
+                can_touch: id != "child",
+                can_collide: true,
+            });
+        }
+        assert!(!filter.needs_moving_trace(&bodies));
+        bodies[0].members[1].can_touch = true;
+        assert!(filter.needs_moving_trace(&bodies));
+        filter.pairs.clear();
+        assert!(!filter.needs_moving_trace(&bodies));
+        bodies[0].members[1].can_collide = false;
+        assert!(filter.needs_moving_trace(&bodies));
     }
 
     #[test]
@@ -317,7 +345,7 @@ mod tests {
                 &mut blocks,
                 1. / 60.,
                 bodies.iter().any(SimulatedAssembly::has_sensor),
-                None,
+                &Default::default(),
                 false,
                 None,
             );

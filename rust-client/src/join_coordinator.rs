@@ -520,6 +520,9 @@ fn checked_data<'a>(
     if reply.challenge_present {
         return Err(SessionError::new("Roblox requires an account challenge"));
     }
+    if matches!(reply.http_status, 408 | 500..=599) {
+        return Err(SessionError::new("Roblox lookup temporarily unavailable"));
+    }
     if reply.http_status != 200 {
         return Err(SessionError::new(error));
     }
@@ -570,7 +573,11 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Cloneable cancellation shared between the session owner and UI commands.
 #[derive(Clone, Debug, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+    resolver_stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+}
 
 impl CancellationToken {
     pub fn new() -> Self {
@@ -578,11 +585,62 @@ impl CancellationToken {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
+            || self.resolver_stop.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire))
+            || self.deadline.is_some_and(|end| Instant::now() >= end)
+    }
+}
+
+/// One session clock across the lobby, destination requests and all hops.
+/// A deadline stops allocation retries without marking a user cancellation.
+pub struct TeleportBudget {
+    started: Instant,
+    duration: Duration,
+}
+
+impl TeleportBudget {
+    pub fn new(seconds: u64) -> Self {
+        Self { started: Instant::now(), duration: Duration::from_secs(seconds) }
+    }
+
+    pub fn token(&self, owner: &CancellationToken) -> CancellationToken {
+        CancellationToken {
+            deadline: self.started.checked_add(self.duration),
+            ..owner.clone()
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        hops: usize,
+        owner: &CancellationToken,
+        request: impl FnOnce(&CancellationToken) -> Result<JoinOutcome, String>,
+    ) -> Result<(IssuedJoinAllocation, u8, u64), Value> {
+        self.check(self.started.elapsed(), hops, owner.is_cancelled())?;
+        let result = request(&self.token(owner));
+        let left = self.check(self.started.elapsed(), hops, owner.is_cancelled())?;
+        teleport_destination(result, owner.is_cancelled()).map(|(next, attempts)| (next, attempts, left))
+    }
+
+    fn check(&self, elapsed: Duration, hops: usize, cancelled: bool) -> Result<u64, Value> {
+        if cancelled {
+            return Err(json!({"ok":true,"stopped_by_user":true,"stage":"user_left"}));
+        }
+        let left = self.duration.saturating_sub(elapsed).as_secs();
+        if left < 10 {
+            return Err(json!({"ok":true,"stage":"session_time_used",
+                "teleport_reason":"session_time_used","join_ready_seen":false,"player_spawned":false}));
+        }
+        if hops >= 4 {
+            return Err(json!({"ok":false,"stage":"teleport_failed","teleport_reason":"hop_limit",
+                "join_ready_seen":false,"player_spawned":false,
+                "error":"The session reached its limit of four teleports."}));
+        }
+        Ok(left)
     }
 }
 
@@ -628,6 +686,40 @@ pub enum JoinOutcome {
         attempts: u8,
         allocation: IssuedJoinAllocation,
     },
+}
+
+/// A source server's successful shutdown says nothing about the destination.
+/// Keep only bounded, public diagnostics; never stringify an allocation.
+pub fn teleport_destination(
+    result: Result<JoinOutcome, String>,
+    cancelled: bool,
+) -> Result<(IssuedJoinAllocation, u8), Value> {
+    if cancelled || matches!(result, Ok(JoinOutcome::Cancelled { .. })) {
+        return Err(json!({"ok":true,"stopped_by_user":true,"stage":"user_left"}));
+    }
+    let (reason, message) = match result {
+        Ok(JoinOutcome::Ready { allocation, attempts }) => return Ok((allocation, attempts)),
+        Ok(JoinOutcome::Challenge { .. }) =>
+            ("account_check", "Teleport requires an account check in Roblox."),
+        Ok(JoinOutcome::Rejected { http_status: 200, status: Some(6), .. }) =>
+            ("server_full", "Teleport failed because the destination server is full."),
+        Ok(JoinOutcome::Rejected { http_status: 429, .. }
+            | JoinOutcome::PendingExhausted { status: crate::allocation::JOIN_STATUS_FLOODED, .. }) =>
+            ("rate_limited", "Roblox rate limited the teleport. Try again later."),
+        Ok(JoinOutcome::Rejected { http_status: 408 | 500..=599, .. }) =>
+            ("temporarily_unavailable", "The teleport destination is temporarily unavailable."),
+        Ok(JoinOutcome::Rejected { .. }) =>
+            ("rejected", "Roblox rejected the teleport to the destination server."),
+        Ok(JoinOutcome::PendingExhausted { .. }) =>
+            ("pending", "The destination server did not finish allocating before the teleport timeout."),
+        Err(_) => ("request_failed", "The teleport request failed before a destination was assigned."),
+        Ok(JoinOutcome::Cancelled { .. }) => unreachable!(),
+    };
+    // A new worker starts at the original place, not the failed destination.
+    // Never turn an access denial or an exhausted queue into a new lobby join.
+    Err(json!({"ok":false,"stage":"teleport_failed","teleport_reason":reason,
+        "game_authentication_attempted":false,"connect_retryable":matches!(reason, "temporarily_unavailable" | "server_full"),
+        "error":message,"join_ready_seen":false,"player_spawned":false}))
 }
 
 /// Repeated allocation is allowed only for an explicit pending response.
@@ -706,26 +798,26 @@ pub struct TeleportResolver {
 }
 
 impl TeleportResolver {
-    pub fn spawn(mut session: RobloxSession, user_id: u64, cancellation: CancellationToken) -> Self {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    pub fn spawn(mut session: RobloxSession, user_id: u64, mut cancellation: CancellationToken) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        cancellation.resolver_stop = Some(stop.clone());
         let watching = stop.clone();
         let _ = crate::session_control::take_teleport_outcome();
         crate::session_control::set_teleport_resolver(true);
         let thread = std::thread::spawn(move || {
-            let mut answered = false;
-            while !watching.load(std::sync::atomic::Ordering::SeqCst) {
-                match crate::session_control::peek_teleport() {
-                    Some(request) if !answered => {
-                        let outcome = request_teleport_until_ready(&mut session, &request, user_id, &cancellation)
-                            .map_err(|error| error.to_string());
-                        crate::session_control::set_teleport_outcome(outcome);
-                        answered = true;
-                    }
-                    // A refused teleport was cleared: watch for the next one.
-                    None => answered = false,
-                    Some(_) => {}
+            while let Some((generation, request, end)) = crate::session_control::wait_for_teleport(&watching) {
+                let attempt = CancellationToken {
+                    deadline: Some(cancellation.deadline.map_or(end, |limit| limit.min(end))),
+                    ..cancellation.clone()
+                };
+                let mut outcome = request_teleport_until_ready(&mut session, &request, user_id, &attempt)
+                    .map_err(|error| error.to_string());
+                if watching.load(Ordering::Acquire) && matches!(outcome, Ok(JoinOutcome::Cancelled { .. })) {
+                    // The source stopped waiting, not necessarily a user leave.
+                    // Don't issue another allocation for this abandoned request.
+                    outcome = Err("Teleport resolver stopped".into());
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                crate::session_control::set_teleport_outcome(generation, outcome);
             }
         });
         Self { stop, thread: Some(thread) }
@@ -734,7 +826,7 @@ impl TeleportResolver {
 
 impl Drop for TeleportResolver {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::session_control::stop_teleport_wait(&self.stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -880,6 +972,84 @@ fn sleep_cancellable(delay: Duration, cancellation: &CancellationToken) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teleport_resolver_stop_interrupts_pending_retry_without_cancelling_owner() {
+        let owner = CancellationToken::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let token = CancellationToken { resolver_stop: Some(stop.clone()), ..owner.clone() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_policy(&token, |_| Ok(pending()), |delay, token| {
+                tx.send(()).unwrap();
+                sleep_cancellable(delay, token)
+            }).unwrap()
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        crate::session_control::stop_teleport_wait(&stop);
+        assert!(matches!(worker.join().unwrap(), JoinOutcome::Cancelled { attempts: 1 }));
+        assert!(!owner.is_cancelled());
+    }
+
+    #[test]
+    fn teleport_budget_includes_allocation_time_and_separates_cancellation() {
+        let budget = TeleportBudget::new(60);
+        assert_eq!(budget.check(Duration::from_secs(15), 3, false).unwrap(), 45);
+        assert_eq!(budget.check(Duration::from_secs(50), 3, false).unwrap(), 10);
+        for ms in [50001, 60000, 90000] {
+            let report = budget.check(Duration::from_millis(ms), 3, false).unwrap_err();
+            assert_eq!(report["stage"], "session_time_used");
+            assert_eq!(report["join_ready_seen"], false);
+            assert!(report.get("stopped_by_user").is_none());
+        }
+        assert_eq!(budget.check(Duration::ZERO, 4, false).unwrap_err()["teleport_reason"], "hop_limit");
+        assert_eq!(budget.check(Duration::MAX, 4, true).unwrap_err()["stage"], "user_left");
+        let owner = CancellationToken::new();
+        assert!(TeleportBudget::new(0).token(&owner).is_cancelled());
+        assert!(!owner.is_cancelled());
+        let skipped = budget.resolve(4, &owner, |_| panic!("unexpected request")).err().unwrap();
+        assert_eq!(skipped["teleport_reason"], "hop_limit");
+        let token = budget.token(&owner);
+        owner.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn teleport_destination_never_carries_source_success_or_raw_messages() {
+        for (outcome, reason) in [
+            (Ok(JoinOutcome::Rejected { attempts:1, status:Some(6), http_status:200,
+                message:Some("private detail".into()) }), "server_full"),
+            (Ok(JoinOutcome::Rejected { attempts:1, status:Some(6), http_status:403,
+                message:None }), "rejected"),
+            (Ok(JoinOutcome::Rejected { attempts:1, status:Some(6), http_status:429,
+                message:None }), "rate_limited"),
+            (Ok(JoinOutcome::Rejected { attempts:1, status:None, http_status:503,
+                message:None }), "temporarily_unavailable"),
+            (Ok(JoinOutcome::Rejected { attempts:1, status:None, http_status:400,
+                message:None }), "rejected"),
+            (Ok(JoinOutcome::Challenge { attempts:1, http_status:403 }), "account_check"),
+            (Ok(JoinOutcome::PendingExhausted { attempts:10, http_status:200, status:13 }), "rate_limited"),
+            (Ok(JoinOutcome::PendingExhausted { attempts:10, http_status:200, status:22 }), "pending"),
+            (Err("private detail".into()), "request_failed"),
+        ] {
+            let report = teleport_destination(outcome, false).err().unwrap();
+            assert_eq!(report["stage"], "teleport_failed");
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["join_ready_seen"], false);
+            assert_eq!(report["teleport_reason"], reason);
+            assert_eq!(report["game_authentication_attempted"], false);
+            assert_eq!(report["connect_retryable"], matches!(reason, "server_full" | "temporarily_unavailable"));
+            assert!(!report.to_string().contains("private detail"));
+        }
+        for (outcome, cancelled) in [
+            (Ok(JoinOutcome::Cancelled { attempts:1 }), false),
+            (Err("interrupted".into()), true),
+        ] {
+            let report = teleport_destination(outcome, cancelled).err().unwrap();
+            assert_eq!(report["ok"], true);
+            assert_eq!(report["stopped_by_user"], true);
+        }
+    }
     use std::cell::Cell;
 
     #[test]

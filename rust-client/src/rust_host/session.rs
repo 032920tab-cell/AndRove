@@ -155,9 +155,16 @@ impl Session {
             .and_then(|vm| super::frame_phases::fps_cap_handle(&vm.lua))
     }
 
-    /// When the root VM's earliest sleeping task is due (see `scheduler::next_wake_at`).
-    pub fn next_timer_wake(&self) -> Option<Instant> {
-        self.vm.as_ref().and_then(|vm| scheduler::next_wake_at(&vm.scheduler))
+    /// A short task.wait follows the idle cadence, but must not hide a
+    /// later cleanup deadline (or vice versa).
+    pub fn next_timer_wake(&self, earliest: Instant) -> Option<Instant> {
+        let vm = self.vm.as_ref()?;
+        let world = vm.world.borrow();
+        [
+            scheduler::next_wake_at(&vm.scheduler, earliest),
+            world.debris.next_deadline(earliest),
+            super::actors::next_timer_wake(&vm.lua, &world, earliest),
+        ].into_iter().flatten().min()
     }
 
     pub(crate) fn with_host_world<R>(
@@ -821,9 +828,11 @@ impl Vm {
             self.pump(budget, &received_changes, export_mutations, known_status)?
         };
         // Init pumps a frame before the owner can install its data provider.
-        // Allow startup listeners to connect, then consume the arrival once.
+        // The world marker can arrive before Players.LocalPlayer. Keep the
+        // one-shot arrival pending until callbacks can see the destination player.
         if !self.arrival_checked && op != "init"
             && self.world.borrow().snapshot["initial_replication_complete"] == true
+            && services::live_local_player(&self.world.borrow()).is_some()
         {
             self.arrival_checked = true;
             services::notify_teleport_arrival(&self.lua, &self.world)
@@ -1045,6 +1054,7 @@ impl Vm {
             &pool,
             actor_budget,
             received_changes,
+            Some(elapsed),
         )
         .map_err(|e| e.to_string())?;
         self.stage_timings.entry("actors").or_default().observe(stage);

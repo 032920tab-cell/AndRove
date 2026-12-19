@@ -128,6 +128,7 @@ export interface RenderFrame {
 }
 
 export interface RenderReply {
+  shadowMetrics?: boolean;
   ok?: boolean;
   frame?: RenderFrame;
   sample?: number | null;

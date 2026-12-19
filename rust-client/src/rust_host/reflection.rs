@@ -187,6 +187,25 @@ impl Property {
             "string" => Some(json!(text)),
             "int" | "int64" => text.parse::<i64>().ok().map(Json::from),
             "float" | "double" => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(Json::from),
+            "NumberSequence" => {
+                // Studio encodes consecutive (time, value, envelope) triples.
+                let mut fields = text.split_ascii_whitespace();
+                let parse = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite());
+                let mut points = Vec::new();
+                let mut previous = 0.;
+                while let Some(raw) = fields.next() {
+                    let time = parse(raw)?;
+                    let value = parse(fields.next()?)?;
+                    let envelope = parse(fields.next()?)?;
+                    if points.len() >= 20 || envelope < 0. || time > 1.
+                        || time < previous || (points.is_empty() && time != 0.) {
+                        return None;
+                    }
+                    points.push(json!({"$number_keypoint":[time, value, envelope]}));
+                    previous = time;
+                }
+                (points.len() >= 2 && previous == 1.).then(|| json!({"$number_sequence":points}))
+            }
             "Vector3" => {
                 let parts: Vec<f64> = text.split(',').filter_map(|part| part.trim().parse().ok()).collect();
                 (parts.len() == 3).then(|| json!({"$vector3": parts}))
@@ -326,6 +345,48 @@ fn lineage(name: &str) -> impl Iterator<Item = Class> {
             .flatten();
         Some(current)
     })
+}
+
+/// Public asset fields used by client preloading, including inherited fields.
+/// Resolve an address pair through the text field when available. Numeric
+/// CharacterMesh IDs use their Content twin to preserve the URI.
+pub(super) fn preload_fields(name: &str) -> &'static [&'static str] {
+    static FIELDS: OnceLock<Fast<&'static str, Vec<&'static str>>> = OnceLock::new();
+    FIELDS.get_or_init(|| {
+        let mut fields = Fast::default();
+        for (index, class) in classes().iter().enumerate() {
+            if matches!(class.name, "SurfaceAppearance" | "MaterialVariant" | "PackageLink") {
+                continue;
+            }
+            let mut keys = Vec::new();
+            let mut next = Some(index);
+            while let Some(owner) = next {
+                next = parent_index(owner);
+                if !classes()[owner].members.contains("|DContent") {
+                    continue;
+                }
+                for p in own_properties(owner) {
+                    if !matches!(p.type_name, "Content" | "ContentId")
+                        || p.read != 0 || !p.scriptable()
+                        || matches!(p.name, "LinkedSource" | "ExplorerIconContent")
+                    {
+                        continue;
+                    }
+                    if p.type_name == "Content" && p.twin.is_some_and(|key| {
+                        own_properties(owner).iter().any(|t| t.name == key && t.type_name == "ContentId"
+                            && t.read == 0 && t.scriptable())
+                    }) {
+                        continue;
+                    }
+                    keys.push(p.name);
+                }
+            }
+            if !keys.is_empty() {
+                fields.insert(class.name, keys);
+            }
+        }
+        fields
+    }).get(name).map_or(&[], Vec::as_slice)
 }
 
 /// The property `key` of `class_name`, with the class that declares it.

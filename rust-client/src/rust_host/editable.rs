@@ -28,6 +28,7 @@ macro_rules! async_asset {
     };
 }
 mod image;
+pub(super) use image::preload_image;
 pub(super) use mesh::wrap::forget_projection;
 mod preview;
 use image::Image;
@@ -36,6 +37,7 @@ pub(super) use image::wireframe::forget as forget_wireframe;
 pub(super) use preview::project;
 mod mesh;
 pub(in crate::rust_host) use mesh::water_faces;
+pub(in crate::rust_host) use mesh::MAX_TRIANGLES as MAX_AIR_TRIANGLES;
 use mesh::Mesh;
 
 pub(super) fn is_editable(value: &AnyUserData) -> bool {
@@ -64,11 +66,18 @@ struct Registry {
 #[derive(Default, Clone)]
 pub(super) struct Assets {
     registry: Rc<Registry>,
+    video_preview: RefCell<Option<Box<preview::VideoCache>>>,
     // Actor forks normally see the same bindings as their root. Share the
     // map until either VM changes a Content property.
     bindings: Rc<HashMap<String, super::small_map::SmallMap<Object>>>,
+    compositions: Rc<HashMap<String, Rc<image::Composition>>>,
 }
 impl Assets {
+    #[cfg(test)]
+    pub(super) fn video_preview_is_empty(&self) -> bool {
+        self.video_preview.borrow().is_none()
+    }
+
     pub(super) fn texture_bytes(&self) -> usize {
         self.registry.pixels.get()
     }
@@ -117,24 +126,28 @@ impl Assets {
         }
     }
     pub(super) fn remove(&mut self, id: &str) {
+        self.clear_composition(id);
         if self.bindings.contains_key(id) {
             Rc::make_mut(&mut self.bindings).remove(id);
         }
     }
     pub(super) fn copy_bindings(&mut self, src: &str, dst: &str) {
+        if let Some(stack) = self.compositions.get(src).cloned() {
+            Rc::make_mut(&mut self.compositions).insert(dst.into(), stack);
+        }
         if let Some(bindings) = self.bindings.get(src).cloned() {
             Rc::make_mut(&mut self.bindings).insert(dst.into(), bindings);
         }
     }
     pub(super) fn active(&self) -> bool {
-        !self.bindings.is_empty()
+        !self.bindings.is_empty() || !self.compositions.is_empty()
     }
     pub(super) fn reconcile(world: &mut World, id: &str) {
-        if !world.assets.bindings.contains_key(id) {
-            return;
-        }
         if !world.nodes.is_live(id) {
             world.assets.remove(id);
+            return;
+        }
+        if !world.assets.bindings.contains_key(id) {
             return;
         }
         let matches = |key: &String, asset: &Object| {
@@ -162,20 +175,24 @@ impl Assets {
         }
     }
     pub(super) fn sync(&mut self, root: &Self, namespace: &str) {
-        if Rc::ptr_eq(&self.bindings, &root.bindings) {
+        Self::sync_map(&mut self.compositions, &root.compositions, namespace);
+        Self::sync_map(&mut self.bindings, &root.bindings, namespace);
+    }
+    fn sync_map<T: Clone>(local: &mut Rc<HashMap<String,T>>, root: &Rc<HashMap<String,T>>, namespace: &str) {
+        if Rc::ptr_eq(local, root) {
             return;
         }
-        let mut merged = root.bindings.clone();
-        for (id, bindings) in self.bindings.iter() {
+        let mut merged = root.clone();
+        for (id, bindings) in local.iter() {
             if id
                 .strip_prefix(namespace)
                 .is_some_and(|suffix| suffix.starts_with(':'))
-                && !root.bindings.contains_key(id)
+                && !root.contains_key(id)
             {
                 Rc::make_mut(&mut merged).insert(id.clone(), bindings.clone());
             }
         }
-        self.bindings = merged;
+        *local = merged;
     }
     #[cfg(test)]
     pub(super) fn usage(&self) -> (usize, usize, usize) {
@@ -272,6 +289,14 @@ impl Object {
         size: usize,
         make: impl FnOnce() -> Payload,
     ) -> Option<Self> {
+        Self::try_new(ctx, class, size, || Some(make()))
+    }
+    fn try_new(
+        ctx: &WorldRef,
+        class: &'static str,
+        size: usize,
+        make: impl FnOnce() -> Option<Payload>,
+    ) -> Option<Self> {
         let reg = ctx.borrow().assets.registry.clone();
         if reg.by_id.borrow().len() >= MAX_OBJECTS || size > LIMIT - reg.used.get() {
             return None;
@@ -286,7 +311,7 @@ impl Object {
             id: id.clone(),
             registry: Rc::downgrade(&reg),
             bytes: Cell::new(0),
-            payload: RefCell::new(Some(make())),
+            payload: RefCell::new(Some(make()?)),
             class,
         });
         if !core.reserve(size) {
@@ -528,6 +553,18 @@ fn make_surface(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<
     Ok(MultiValue::from_vec(vec![object]))
 }
 
+// Decode into the final opaque asset, with the same dimensions and device
+// limits as a script-created image. No intermediate Lua pixel buffer.
+pub(super) fn video_frame(lua: &Lua, ctx: &WorldRef, clip: &Json, hex: &str) -> Result<Value> {
+    let dim = |field: &str| clip[field].as_f64()
+        .filter(|v| v.fract() == 0. && (1.0..=1024.).contains(v)).map(|v| v as usize);
+    let (Some(w), Some(h)) = (dim("Width"), dim("Height")) else { return Ok(Value::Nil) };
+    let Some(asset) = Object::try_new(ctx, "EditableImage", w * h * 4, || {
+        image::Pixels::from_video(w, h, hex).map(Payload::Image)
+    }) else { return Ok(Value::Nil) };
+    super::values::from_json(lua, &json!({"$content":{"source_type":3,"object_id":asset.id()}}))
+}
+
 fn data_model_content(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
     let src = misc_values::local_asset(args.front(), ctx)?;
     let mut copy = match src.class() {
@@ -596,6 +633,7 @@ pub(super) fn install(ctx: &WorldRef) {
     mesh::wrap::install(ctx);
     async_asset!(ctx, "AssetService", "CreateDataModelContentAsync", data_model_content);
     async_asset!(ctx, "AssetService", "ComposeDecalAsync", image::compose);
+    world::register_method(ctx, "AssetService", "GetComposedDecalLayers", image::get_layers);
     mesh::solids::install(ctx);
     async_asset!(ctx, "AssetService", "CreateSurfaceAppearanceAsync", make_surface);
     async_asset!(ctx, "AssetService", "CreateMeshPartAsync", mesh::make_part);

@@ -697,6 +697,51 @@ fn editable_actor_creation_survives_vm_retirement_and_crosses_back_into_a_peer()
 }
 
 #[test]
+fn video_preview_samples_host_pixels_at_playback_time() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::io::Read;
+    let (lua, world) = setup()?;
+    world.borrow_mut().snapshot["client_api"] = json!({"video":{
+        "rbxassetid://33":{"Width":1,"Height":1,"TimeLength":1,"Frames":[
+            {"Time":0,"Pixels":{"$buffer_hex":"FF0000FF"}},
+            {"Time":0.5,"Pixels":{"$buffer_hex":"00FF00FF"}}
+        ]}
+    }});
+    lua.load(r#"
+        local root=game:GetService("Players").tester.PlayerGui.Main
+        movie=Instance.new("VideoFrame",root)
+        movie.Size=UDim2.fromOffset(40,40)
+        movie.Video="rbxassetid://33"
+        movie.Transparency=.25
+        second=movie:Clone()
+        second.Parent=root
+    "#).exec()?;
+    let sample = |frame: &serde_json::Value, i: usize| {
+        let item = &frame["gui"][i];
+        let key = item["localImage"].as_str().unwrap();
+        let bytes = STANDARD.decode(frame["localImages"][key].as_str().unwrap()).unwrap();
+        let mut raw = vec![];
+        flate2::read::ZlibDecoder::new(&bytes[41..]).read_to_end(&mut raw).unwrap();
+        raw[1..5].to_vec()
+    };
+    let first = super::gui::render_view(&world, false)?;
+    assert_eq!(first["localImages"].as_object().unwrap().len(), 1);
+    assert_eq!(first["gui"][0]["imageTransparency"], 0.25);
+    assert_eq!(sample(&first, 0), [255,0,0,255]);
+    lua.load("movie:Play()").exec()?;
+    super::playback::step(&lua, &world, 0.5)?;
+    let next = super::gui::render(&world)?;
+    assert_eq!(next["localImages"].as_object().unwrap().len(), 2);
+    let mut colors = [sample(&next,0),sample(&next,1)];
+    colors.sort();
+    assert_eq!(colors, [vec![0,255,0,255],vec![255,0,0,255]]);
+    lua.load("movie:Destroy();second:Destroy()").exec()?;
+    assert!(super::gui::render(&world)?.get("localImages").is_none());
+    assert!(world.borrow().assets.video_preview_is_empty());
+    Ok(())
+}
+
+#[test]
 fn preview_deduplicates_assets_and_updates_changed_channels_only() -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::io::Read;
@@ -934,6 +979,38 @@ fn dense_mesh_at_limits_releases_all_rows_and_updates_reverse_lookups() -> Resul
     )
     .exec()?;
     assert_eq!(world.borrow().assets.usage().0, 0);
+    Ok(())
+}
+
+#[test]
+fn composed_clone_owns_sources_and_rendered_pixels_until_map_write() -> Result<()> {
+    let (lua, world) = setup()?;
+    world.borrow_mut().snapshot["client_api"] = json!({"pluginTest":true});
+    lua.load(r#"
+        local block=Instance.new("Part",workspace)
+        block.Anchored=true
+        local d=Instance.new("Decal")
+        local im=assets:CreateEditableImage({Size=v(2,1)})
+        im:WritePixelsBuffer(v(0,0),v(2,1),buffer.fromstring(string.rep(string.char(1,2,3,255),2)))
+        assets:ComposeDecalAsync(d,{{ColorMap=Content.fromObject(im)}})
+        copy=d:Clone()
+        copy.Parent=block
+        d:Destroy()
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    assert_eq!(world.borrow().assets.texture_bytes(), 16);
+    let frame = super::gui::render(&world)?;
+    let key = frame["parts"][0]["decals"][0]["localTexture"].as_str().unwrap();
+    assert!(frame["localImages"][key].is_string());
+    lua.load(r#"
+        assert(assets:GetComposedDecalLayers(copy)[1].ColorMap.Object.Size==v(2,1))
+        copy.NormalMapContent=Content.none
+        assert(#assets:GetComposedDecalLayers(copy)==0)
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    assert_eq!(world.borrow().assets.texture_bytes(), 0);
     Ok(())
 }
 

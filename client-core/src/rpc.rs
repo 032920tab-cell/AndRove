@@ -530,6 +530,26 @@ pub struct AnnouncedPlayers {
     id: String,
 }
 impl AnnouncedPlayers {
+    /// A retained globals identity takes precedence over class names and
+    /// later parent changes. Without globals, accept only a root service
+    /// or one carrying the received top-container flags.
+    pub fn accepts_parent(proof: Option<&Self>, view: &WorldView, parent: &str) -> bool {
+        if view.class_name(parent) != Some("Players") {
+            return false;
+        }
+        if let Some(proof) = proof {
+            return proof.id == parent;
+        }
+        view.parent(parent).is_none() || view
+            .read_only_node(parent)
+            .and_then(|node| node.record_field("top_container_flags"))
+            .is_some_and(|value| {
+                value.as_array().is_some_and(|flags| {
+                    flags.len() == 2 && flags.iter().all(Value::is_boolean)
+                })
+            })
+    }
+
     pub fn from_globals(scope: u64, view: &WorldView) -> Result<Option<Self>, RpcError> {
         if scope == 0 {
             return Err(RpcError::WrongSession);
@@ -661,30 +681,10 @@ impl RpcSession {
         let parent = view
             .parent(&player_id)
             .ok_or_else(|| RpcError::Invalid("Issued Player is not parented to Players".into()))?;
-        if view.class_name(parent) != Some("Players") {
+        // retain_announced_players already validated this proof's scope.
+        if !AnnouncedPlayers::accepts_parent(self.announced_players.as_ref(), view, parent) {
             return Err(RpcError::Invalid(
-                "Issued Player is not parented to Players".into(),
-            ));
-        }
-        // Global services may subsequently receive a parent reference to a
-        // DataModel that is not itself in the replicated instance set. Retain
-        // the validated globals provenance instead of treating that reference
-        // as proof this is an arbitrary nested Players instance.
-        let announced_service = view
-            .read_only_node(parent)
-            .and_then(|node| node.record_field("top_container_flags"))
-            .is_some_and(|value| {
-                value
-                    .as_array()
-                    .is_some_and(|flags| flags.len() == 2 && flags.iter().all(Value::is_boolean))
-            });
-        let retained_service = self
-            .announced_players
-            .as_ref()
-            .is_some_and(|proof| proof.scope == scope && proof.id == parent);
-        if view.parent(parent).is_some() && !announced_service && !retained_service {
-            return Err(RpcError::Invalid(
-                "Players is not a top-level received container".into(),
+                "Issued Player is not parented to the session's Players service".into(),
             ));
         }
         Ok(())
@@ -2857,6 +2857,11 @@ mod tests {
         assert!(session.bind(9, &refreshed).is_err());
         session.retain_announced_players(proof.clone()).unwrap();
         assert!(session.bind(9, &refreshed).is_ok());
+        let replacement = crate::world::WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+            {"id":"1:4","class_name":"Players","parent":null,"top_container_flags":[true,false],"properties":{}},
+            {"id":"1:2","class_name":"Player","parent":"1:4","properties":{"UserId":7}}
+        ]})).unwrap().view();
+        assert!(session.bind(9, &replacement).is_err());
         let mut other = RpcSession::new(10, 7, (1, 2), 0x100000).unwrap();
         assert!(other.retain_announced_players(proof).is_err());
         assert!(AnnouncedPlayers::from_globals(9, &refreshed)

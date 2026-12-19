@@ -2,9 +2,25 @@
 //! Defaults require a fully decoded creation record (ordinary or streamed),
 //! or an identified global service. They never establish network ownership.
 
-use rove_client_core::world::WorldView;
+use rove_client_core::world::{ReadOnlyNode, WorldView};
 use serde_json::Value;
 use std::sync::OnceLock;
+
+// Deltas can switch spellings without deleting the previous entry.
+// Only decode revision metadata when both spellings are present.
+pub(crate) fn latest_key<'a>(node: &ReadOnlyNode, public: &'a str, wire: &'a str) -> &'a str {
+    node.latest_key(public, wire)
+}
+
+// Preserve internal endpoint precedence on ties. Select the key before
+// decoding the reference: an explicit null disconnects the old endpoint.
+pub(crate) fn joint_keys(node: &ReadOnlyNode) -> [&'static str; 2] {
+    if node.class_name() == "WeldConstraint" {
+        [latest_key(node, "Part0Internal", "Part0"), latest_key(node, "Part1Internal", "Part1")]
+    } else {
+        ["Part0", "Part1"]
+    }
+}
 
 fn constructors() -> &'static Value {
     static VALUES: OnceLock<Value> = OnceLock::new();
