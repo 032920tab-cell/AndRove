@@ -29,7 +29,7 @@ const DIR_WRITE: c_int = 1;
 
 #[allow(non_camel_case_types)]
 extern "C" {
-    fn rbx_ssl_new(sni: *const c_char) -> *mut c_void;
+    fn rbx_ssl_new_ex(sni: *const c_char, alpn_raw: c_int) -> *mut c_void;
     fn rbx_ssl_free(conn: *mut c_void);
     fn rbx_set_transport_params(conn: *mut c_void, tp: *const u8, tp_len: usize) -> c_int;
     fn rbx_do_handshake(conn: *mut c_void) -> c_int;
@@ -563,7 +563,30 @@ thread_local! {
 
 // ---- client config ----
 
-pub struct RbxClientConfig;
+pub struct RbxClientConfig {
+    /// When true, offer ALPN "rbx-rtcio" (the raw RtcIoQuic binding driven by
+    /// `quic_mux`) and omit the `initial_max_streams_bidi` transport param (the
+    /// real raw client opens no QUIC bidi streams). When false, offer ALPN "h3"
+    /// and advertise bidi streams for the HTTP/3 WebTransport binding.
+    pub raw_rtcio: bool,
+}
+
+impl RbxClientConfig {
+    /// WebTransport (ALPN "h3") variant — the default/fallback binding.
+    pub fn webtransport() -> Self {
+        Self { raw_rtcio: false }
+    }
+    /// Raw RtcIoQuic (ALPN "rbx-rtcio") variant — the real client's default.
+    pub fn raw() -> Self {
+        Self { raw_rtcio: true }
+    }
+}
+
+impl Default for RbxClientConfig {
+    fn default() -> Self {
+        Self::webtransport()
+    }
+}
 
 impl crypto::ClientConfig for RbxClientConfig {
     fn start_session(
@@ -574,7 +597,7 @@ impl crypto::ClientConfig for RbxClientConfig {
     ) -> Result<Box<dyn crypto::Session>, ConnectError> {
         let sni = std::ffi::CString::new(server_name)
             .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
-        let conn = unsafe { rbx_ssl_new(sni.as_ptr()) };
+        let conn = unsafe { rbx_ssl_new_ex(sni.as_ptr(), self.raw_rtcio as c_int) };
         if conn.is_null() {
             return Err(ConnectError::EndpointStopping);
         }
@@ -594,12 +617,15 @@ impl crypto::ClientConfig for RbxClientConfig {
         write_tp_param(&mut tp, 0x07, &[0x81, 0xe8, 0x48, 0x00]); // max_stream_data_uni
         write_tp_param(&mut tp, 0x04, &[0x8d, 0x5a, 0x1f, 0x10]); // initial_max_data = 224002320
         write_tp_param(&mut tp, 0x09, &[0x44, 0x00]); // initial_max_streams_uni = 1024
-        // initial_max_streams_bidi: the raw RtcIo client sends 0 (its channel
-        // protocol opens no QUIC bidi streams), but the HTTP/3 WebTransport path
-        // we drive needs the peer able to open bidi streams or replication
-        // stalls once the session is accepted. Matches the per-bidi-stream data
-        // windows (0x05/0x06) already advertised. 1024, mirroring uni (0x09).
-        write_tp_param(&mut tp, 0x08, &[0x44, 0x00]); // initial_max_streams_bidi = 1024
+        // initial_max_streams_bidi: the raw RtcIo client sends none (its channel
+        // protocol opens no QUIC bidi streams — reliable channels are uni
+        // streams), but the HTTP/3 WebTransport path needs the peer able to open
+        // bidi streams or replication stalls once the session is accepted.
+        // Only advertise it on the WebTransport binding so the raw path stays
+        // byte-identical to the real client.
+        if !self.raw_rtcio {
+            write_tp_param(&mut tp, 0x08, &[0x44, 0x00]); // initial_max_streams_bidi = 1024
+        }
         write_tp_param(&mut tp, 0x01, &[0x80, 0x00, 0x4e, 0x20]); // max_idle_timeout = 20000ms
         write_tp_param(&mut tp, 0x0e, &[0x08]); // active_connection_id_limit = 8
         write_tp_param(&mut tp, 0x20, &[0x80, 0x00, 0xff, 0xff]); // max_datagram_frame_size = 65535
@@ -715,7 +741,7 @@ mod tests {
     #[test]
     fn clienthello_matches_real_client() {
         let sni = std::ffi::CString::new("128.116.63.33").unwrap();
-        let conn = unsafe { rbx_ssl_new(sni.as_ptr()) };
+        let conn = unsafe { rbx_ssl_new_ex(sni.as_ptr(), 0) };
         assert!(!conn.is_null());
         let tp = hex("0f1413f52fe4dd463b0d6d0fbb54e920656d5e5b5a8b\
 050481e84800060481e84800070481e8480004048d5a1f1009024400010480004e20\

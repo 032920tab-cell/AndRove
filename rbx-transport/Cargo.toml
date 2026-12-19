@@ -18,11 +18,34 @@ default = ["rbx-rtcio"]
 # build at them with the RBX_OPENSSL_DIR environment variable. Disable the
 # feature (`--no-default-features`) to build only the pure-Rust `channels`
 # framing with no C toolchain or OpenSSL.
-rbx-rtcio = ["quinn-proto/rbx-rtcio"]
+#
+# It also pulls in the raw-QUIC post-handshake transport (`quic_mux`), which
+# needs the async `quinn` connection API and a `tokio` async mutex. Those are
+# optional dependencies enabled only by this feature.
+rbx-rtcio = ["quinn-proto/rbx-rtcio", "dep:quinn", "dep:tokio", "dep:chacha20poly1305"]
 
 [dependencies]
 quinn-proto = { path = "../vendor/quinn-proto", default-features = false }
 bytes = "=1.11.0"
+# High-level async QUIC used by the raw rbx-rtcio post-handshake layer
+# (`src/quic_mux.rs`): streams, datagrams, rtt/close/closed. Pinned to the same
+# version client-core locks so the two compose. Its `quinn-proto` is patched
+# below to the vendored copy so it shares the crate rbx-transport's TLS backend
+# implements against.
+quinn = { version = "=0.11.12", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# Only the async mutex guarding per-channel send streams.
+tokio = { version = "=1.50.0", optional = true, default-features = false, features = ["sync"] }
+# The EXPORTER-RBX-session-crypto AEAD layer (src/session_crypto.rs): the second
+# ChaCha20-Poly1305 encryption rbx-rtcio applies to channel payloads. Pure Rust;
+# we supply the nonce ourselves, so no getrandom/std features are needed.
+chacha20poly1305 = { version = "0.10", optional = true, default-features = false, features = ["alloc"] }
+
+# `quinn` depends on the registry `quinn-proto`; redirect it to the vendored,
+# rbx-rtcio-patched copy so there is a single `quinn-proto` in the graph (the
+# same one `src/tls.rs`'s crypto backend targets). rbx-transport is its own
+# workspace root (no parent Cargo.toml), so this patch applies to its builds.
+[patch.crates-io]
+quinn-proto = { path = "../vendor/quinn-proto" }
 
 [build-dependencies]
 # Range (not an exact pin) so rbx-transport composes with consumers that already

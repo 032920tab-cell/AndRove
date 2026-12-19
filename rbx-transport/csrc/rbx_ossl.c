@@ -422,7 +422,7 @@ static const OSSL_DISPATCH QTLS_CBS[] = {
     { 0, NULL }
 };
 
-void *rbx_ssl_new(const char *sni) {
+void *rbx_ssl_new_ex(const char *sni, int alpn_raw) {
     RbxConn *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->write_level = RBX_LEVEL_INITIAL;
@@ -458,23 +458,33 @@ void *rbx_ssl_new(const char *sni) {
          * is absent from the binary image; reconstructed on the stack
          * immediately before use and never stored in cleartext.
          *
-         * We offer "h3": the genuine client's WebTransport (RtcIoWt) variant
-         * negotiates ALPN "h3" and speaks HTTP/3 WebTransport, which is the
-         * post-handshake layer this stack actually drives (wtransport). The raw
-         * RtcIo variant's ALPN ("rbx-rtcio") would make the server negotiate the
-         * bare RTC/IO channel protocol, which we do not implement here, so the
-         * HTTP/3 layer then fails locally mid-handshake. The TLS ClientHello
-         * (cipher list, extension order, key share, transport params) still
-         * matches the real client byte-for-byte via the OpenSSL 3.5 shim. */
-        static const unsigned char enc[2] = {0x32,0x69};
-        unsigned char alpn[3];
-        int ai;
-        alpn[0] = 2;
-        for (ai = 0; ai < 2; ai++) alpn[ai + 1] = (unsigned char)(enc[ai] ^ 0x5a);
-        SSL_set_alpn_protos(c->ssl, alpn, sizeof(alpn));
+         * alpn_raw selects the genuine 0.751 client's binding:
+         *   0 ("h3")        -> the WebTransport (RtcIoWt) variant: the server
+         *                      negotiates HTTP/3 WebTransport, which the
+         *                      wtransport stack drives. Used as the fallback.
+         *   1 ("rbx-rtcio") -> the raw RtcIoQuic variant (the real client's
+         *                      default): the server negotiates the bare RTC/IO
+         *                      channel protocol, which quic_mux drives directly
+         *                      over QUIC streams+datagrams (no HTTP/3).
+         * Either way the TLS ClientHello (cipher list, extension order, key
+         * share, transport params) matches the real client byte-for-byte. */
+        static const unsigned char enc_h3[2]  = {0x32,0x69};                               /* "h3" ^ 0x5a */
+        static const unsigned char enc_rtc[9] = {0x28,0x38,0x22,0x77,0x28,0x2e,0x39,0x33,0x35}; /* "rbx-rtcio" ^ 0x5a */
+        const unsigned char *enc = alpn_raw ? enc_rtc : enc_h3;
+        size_t enc_len = alpn_raw ? sizeof(enc_rtc) : sizeof(enc_h3);
+        unsigned char alpn[1 + sizeof(enc_rtc)];
+        size_t ai;
+        alpn[0] = (unsigned char)enc_len;
+        for (ai = 0; ai < enc_len; ai++) alpn[ai + 1] = (unsigned char)(enc[ai] ^ 0x5a);
+        SSL_set_alpn_protos(c->ssl, alpn, (unsigned int)(enc_len + 1));
     }
     if (sni && *sni) SSL_set_tlsext_host_name(c->ssl, sni);
     return c;
+}
+
+/* Back-compat: the WebTransport (ALPN "h3") variant. */
+void *rbx_ssl_new(const char *sni) {
+    return rbx_ssl_new_ex(sni, 0);
 }
 
 void rbx_ssl_free(void *conn) {

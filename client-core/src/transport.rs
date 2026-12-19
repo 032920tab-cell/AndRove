@@ -626,6 +626,29 @@ pub async fn create_quinn_endpoint(
     Ok((endpoint, socket))
 }
 
+/// Which transport binding to use, selected by the `ROVE_TRANSPORT` env var.
+#[cfg(all(feature = "transport", feature = "rbx-rtcio"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TransportMode {
+    /// rustls + wtransport (ALPN "h3"). The fallback stack.
+    WebTransport,
+    /// OpenSSL byte-identical handshake (ALPN "h3") + wtransport on top.
+    RbxRtcioWt,
+    /// OpenSSL byte-identical handshake (ALPN "rbx-rtcio") + the raw
+    /// `quic_mux` channel transport (the real 0.751 client's default).
+    RbxRtcioRaw,
+}
+
+#[cfg(all(feature = "transport", feature = "rbx-rtcio"))]
+pub fn transport_mode() -> TransportMode {
+    match std::env::var("ROVE_TRANSPORT").ok().as_deref() {
+        Some("webtransport") => TransportMode::WebTransport,
+        Some("rbx-rtcio-raw") => TransportMode::RbxRtcioRaw,
+        // unset or "rbx-rtcio": the OpenSSL-handshake WebTransport variant.
+        _ => TransportMode::RbxRtcioWt,
+    }
+}
+
 #[cfg(feature = "transport")]
 async fn build_quinn_endpoint(
     allocation: &IssuedAllocation,
@@ -678,16 +701,24 @@ async fn build_quinn_endpoint(
         .max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()))
         .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
     // Transport backend. With the `rbx-rtcio` feature the byte-identical Roblox
-    // QUIC/TLS handshake (OpenSSL 3.5 shim) is the default; set
-    // ROVE_TRANSPORT=webtransport to fall back to the rustls + wtransport stack
-    // (which also pins the server cert via `allocation.certificate_sha256`).
+    // QUIC/TLS handshake (OpenSSL 3.5 shim) is the default. ROVE_TRANSPORT:
+    //   unset / "rbx-rtcio"  -> OpenSSL handshake, ALPN "h3", wtransport on top
+    //   "rbx-rtcio-raw"      -> OpenSSL handshake, ALPN "rbx-rtcio", quic_mux
+    //   "webtransport"       -> rustls + wtransport, ALPN "h3" (fallback)
+    // All three still pin the server cert via `allocation.certificate_sha256`.
     let mut client_config = {
         #[cfg(feature = "rbx-rtcio")]
         {
-            if std::env::var("ROVE_TRANSPORT").ok().as_deref() == Some("webtransport") {
-                quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto))
-            } else {
-                quinn::ClientConfig::new(std::sync::Arc::new(rbx_transport::RbxClientConfig))
+            match transport_mode() {
+                TransportMode::WebTransport => {
+                    quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto))
+                }
+                TransportMode::RbxRtcioRaw => quinn::ClientConfig::new(std::sync::Arc::new(
+                    rbx_transport::RbxClientConfig::raw(),
+                )),
+                TransportMode::RbxRtcioWt => quinn::ClientConfig::new(std::sync::Arc::new(
+                    rbx_transport::RbxClientConfig::webtransport(),
+                )),
             }
         }
         #[cfg(not(feature = "rbx-rtcio"))]
@@ -733,6 +764,61 @@ pub async fn connect_quic(
             .unwrap_or(TransportError::SessionRejected)
         })?;
     Ok((endpoint, connection, socket))
+}
+
+/// Establish the raw `rbx-rtcio` session (the real 0.751 client's default
+/// `RtcIoQuicClientConnection` binding): the byte-identical OpenSSL handshake
+/// negotiates ALPN `rbx-rtcio`, then the channel/RUPP layer is driven directly
+/// over QUIC streams+datagrams by `quic_mux` — no HTTP/3 WebTransport. Channel
+/// payloads are wrapped in the `EXPORTER-RBX-session-crypto` ChaCha20-Poly1305
+/// layer, keyed from the completed TLS session.
+#[cfg(all(feature = "transport", feature = "rbx-rtcio"))]
+pub async fn connect_rbx_rtcio_raw(
+    allocation: &IssuedAllocation,
+) -> Result<
+    (
+        quinn::Endpoint,
+        rbx_transport::QuicMultiplexedConnection,
+        std::sync::Arc<RuppUdpSocket>,
+    ),
+    TransportError,
+> {
+    use rbx_transport::session_crypto::{LABEL_C2S, LABEL_S2C, SESSION_KEY_LEN};
+    // No datagram observer: quic_mux reads unreliable datagrams directly off the
+    // quinn connection, so the DatagramDelivery hook the WebTransport path uses
+    // must not intercept them here.
+    let (endpoint, socket, certificate_failure) = build_quinn_endpoint(allocation, None).await?;
+    let server_name = allocation.endpoint.ip().to_string();
+    let connection = endpoint
+        .connect(allocation.endpoint, &server_name)
+        .map_err(|_| TransportError::InvalidEndpoint)?
+        .await
+        .map_err(|_| {
+            certificate_failure_error(
+                certificate_failure.load(std::sync::atomic::Ordering::Acquire),
+            )
+            .unwrap_or(TransportError::SessionRejected)
+        })?;
+    // Export the two per-direction session-crypto secrets from the completed
+    // TLS 1.3 session (empty context) and build the AEAD transform.
+    let mut c2s = [0u8; SESSION_KEY_LEN];
+    let mut s2c = [0u8; SESSION_KEY_LEN];
+    connection
+        .export_keying_material(&mut c2s, LABEL_C2S, b"")
+        .map_err(|_| TransportError::SessionRejected)?;
+    connection
+        .export_keying_material(&mut s2c, LABEL_S2C, b"")
+        .map_err(|_| TransportError::SessionRejected)?;
+    let transform = rbx_transport::session_crypto::channel_transform_default(&c2s, &s2c);
+    let config = rbx_transport::MultiplexConfig {
+        capabilities: allocation.capabilities,
+        transform,
+        ..Default::default()
+    };
+    let mux = rbx_transport::QuicMultiplexedConnection::connect(connection, config)
+        .await
+        .map_err(|_| TransportError::SessionRejected)?;
+    Ok((endpoint, mux, socket))
 }
 
 /// Establish the allocation's actual HTTP/3 WebTransport session. The endpoint,

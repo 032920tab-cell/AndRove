@@ -1870,7 +1870,9 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "cc",
+ "quinn",
  "quinn-proto",
+ "tokio",
 ]
 
 [[package]]

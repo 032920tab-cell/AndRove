@@ -74,5 +74,24 @@ pub mod channels;
 #[cfg(feature = "rbx-rtcio")]
 pub mod tls;
 
+/// The raw-QUIC post-handshake transport: the channel/RUPP layer mapped
+/// directly onto raw QUIC streams + datagrams (the real 0.751 client's default
+/// `RtcIoQuicClientConnection` binding, no HTTP/3 WebTransport). Built over an
+/// already-connected [`quinn::Connection`].
+#[cfg(feature = "rbx-rtcio")]
+pub mod quic_mux;
+
+/// The `EXPORTER-RBX-session-crypto` AEAD layer that the real client applies to
+/// channel payloads above QUIC packet protection. Plugs into
+/// [`quic_mux::ChannelTransform`].
+#[cfg(feature = "rbx-rtcio")]
+pub mod session_crypto;
+
 #[cfg(feature = "rbx-rtcio")]
 pub use tls::{RbxClientConfig, RbxSession};
+
+#[cfg(feature = "rbx-rtcio")]
+pub use quic_mux::{
+    CapabilityNegotiation, ChannelTransform, Direction, MultiplexConfig, MultiplexError,
+    QuicMultiplexedConnection, ReliableChannelReader, ReliableMessage, UnreliablePacket,
+};

@@ -39,6 +39,9 @@ extern "C" {
 /* Create a configured client SSL for the given SNI (server IP string).
  * Returns an opaque handle or NULL on failure. */
 void *rbx_ssl_new(const char *sni);
+/* As rbx_ssl_new, but alpn_raw=1 offers ALPN "rbx-rtcio" (the raw RtcIoQuic
+ * variant) instead of "h3" (the WebTransport variant). */
+void *rbx_ssl_new_ex(const char *sni, int alpn_raw);
 void rbx_ssl_free(void *conn);
 
 /* Set the (already-encoded) QUIC transport parameters extension payload. */
