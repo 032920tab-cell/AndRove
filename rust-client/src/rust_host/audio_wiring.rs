@@ -192,12 +192,23 @@ impl Cache {
         // motion and other property edits cannot change the graph.
         let mut wire_edit = false;
         let known = w.nodes.general_changes_since(cursor, |id| {
-            wire_edit |= w.nodes.class_name(id) == Some("Wire");
+            if !wire_edit && w.nodes.class_name(id) == Some("Wire") {
+                // Renames and attributes leave the selected pins unchanged.
+                wire_edit = candidate(w, id).as_ref() != self.edges.get(id);
+            }
         });
         // Include late endpoints and removals, even if the old node no
         // longer has a class. An expired journal always forces a rebuild.
         known && !wire_edit && w.nodes.header_changes_since(headers, |id| {
-            w.nodes.class_name(id).is_none_or(affects)
+            match w.nodes.class_name(id) {
+                None => true,
+                Some("Wire") => self.edges.get(id).is_none(),
+                Some(class) if affects(class) => true,
+                // A create can reuse the ID of a wire or endpoint.
+                Some(_) => self.edges.get(id).is_some()
+                    || self.edges.at(id, true).next().is_some()
+                    || self.edges.at(id, false).next().is_some(),
+            }
         }) == Some(false)
     }
 }
@@ -375,7 +386,8 @@ pub(super) fn before_delta(
             a["sequence"].as_u64().unwrap_or(0) > seq
                 && match a["kind"].as_str() {
                     Some("remove" | "destroy") => true, // any subtree can contain a wire
-                    Some("create") => a["node"]["class_name"].as_str().is_some_and(affects),
+                    Some("create") => a["node"]["class_name"].as_str().is_some_and(affects)
+                        || a["node"]["id"].as_str().and_then(|id| w.nodes.class_name(id)).is_some_and(affects),
                     Some("set" | "set_property") => {
                         a["id"].as_str().and_then(|id| w.nodes.class_name(id)) == Some("Wire")
                     }
@@ -435,7 +447,7 @@ pub(super) fn publish(lua: &Lua, ctx: &WorldRef, old: Option<Snapshot>) -> Resul
             if let Some((_, peer)) = other.first().filter(|(id,_)| id == wire) {
                 // Retargeting changes the peers but not Wire.Connected.
                 if peer == edge { continue; }
-            } else if connected || ctx.borrow().nodes.is_live(wire) {
+            } else if connected || ctx.borrow().nodes.live_class_name(wire) == Some("Wire") {
                 world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
             }
             notify(lua, ctx, wire, edge, connected)?;

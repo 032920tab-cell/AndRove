@@ -1035,6 +1035,8 @@ fn audio_reverse_chain_only_walks_paths_for_a_possible_cycle() -> mlua::Result<(
             part.CFrame = CFrame.new(0,i,0)
             part.Color = Color3.new(i/60,0,0)
             effects[1].Volume = i/60
+            wires[128].Name = "route"..i
+            wires[128]:SetAttribute("frame",i)
             assert(not loop.Connected and wires[128].Connected)
             assert(#effects[1]:GetConnectedWires("Output")==1)
             assert(effects[2]:GetConnectedWires("Input")[1]==wires[1])
@@ -1270,6 +1272,41 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
         assert(table.concat(events,",")=="-cleft,-eleft,+bleft,+cright",table.concat(events,","))
         assert(table.concat(toggles)=="eb",table.concat(toggles))
     "#).exec()
+}
+
+#[test]
+fn audio_reused_endpoint_id_disconnects_when_replaced_by_a_folder() -> mlua::Result<()> {
+    use std::time::{Duration,Instant};
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&world)?;
+    let apply = |sequence, actions:Json| super::world::apply_delta_with_lua(
+        &lua,&world,&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}),None);
+    apply(6,json!([
+        {"sequence":4,"kind":"create","node":{"id":"s","name":"Source","class_name":"AudioPlayer","parent":"ws"}},
+        {"sequence":5,"kind":"create","node":{"id":"t","name":"Sink","class_name":"AudioEmitter","parent":"ws"}},
+        {"sequence":6,"kind":"create","node":{"id":"w","name":"Link","class_name":"Wire","parent":"ws",
+            "properties":{"SourceInstance":{"$ref":"s"},"TargetInstance":{"$ref":"t"}}}}
+    ]))?;
+    lua.load(r#"
+        src, wire, changes = workspace.Source, workspace.Link, {}
+        assert(wire.Connected)
+        src.WiringChanged:Connect(function(on,pin,w)
+            assert(pin=="Output" and w==wire)
+            table.insert(changes,tostring(on))
+        end)
+    "#).exec()?;
+    for (seq,id,class) in [(7,"t","Folder"),(8,"t","AudioEmitter"),(9,"w","Folder")] {
+        apply(seq,json!([{"sequence":seq,"kind":"create","node":{
+            "id":id,"name":"Replacement","class_name":class,"parent":"ws"}}]))?;
+        assert_eq!(lua.load("return #src:GetConnectedWires('Output')").eval::<usize>()?,
+            usize::from(seq==8),"after replacement {seq}");
+    }
+    let step = super::scheduler::step(&lua,&queue,Instant::now(),Duration::from_secs(1));
+    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load("assert(table.concat(changes,',')=='false,true,false',table.concat(changes,','))").exec()
 }
 
 #[test]
