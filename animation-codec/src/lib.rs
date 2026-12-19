@@ -434,6 +434,9 @@ mod curves {
         let mut remaining = 4 * 1024 * 1024usize;
         while let Some((id, parent)) = pending.pop() {
             let node = dom.get(id)?;
+            // Root rig records travel separately in rig_data, shared by
+            // editable curve previews and the sampled keyframe view.
+            if parent == 0 && node.class == "AnimationRigData" { continue; }
             remaining = remaining.checked_sub(256 + node.name.len())?;
             let payload = match node.class {
                 "Folder" | "Vector3Curve" => Value::Null,
@@ -664,9 +667,12 @@ mod curves {
         };
         let mut channels = Vec::new();
         let mut numbers = Vec::new();
+        let mut rigs = Vec::new();
         for r in clip.children {
             let Some(root) = dom.get(*r) else { continue };
-            if root.class == "Folder" {
+            if root.class == "AnimationRigData" {
+                rigs.push(rig_data(&root)?);
+            } else if root.class == "Folder" {
                 let mut path = vec![root.name.to_owned()];
                 walk(dom, &root, &mut path, 0, &mut channels, &mut numbers)?;
             }
@@ -737,7 +743,7 @@ mod curves {
             ("priority", json!(enumeration(clip, "Priority")?)),
             ("length", json!(length)),
             ("keyframes", Value::Array(frames)),
-            ("rig_data", json!([])),
+            ("rig_data", Value::Array(rigs)),
         ]))
     }
 }

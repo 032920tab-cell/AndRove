@@ -354,6 +354,8 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let xml = format!(r#"<roblox version="4">
         <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Move</string></Properties>
+        <Item class="AnimationRigData" referent="rig"><Properties><string name="Name">Skeleton</string>
+        <BinaryString name="Generic">gAD9</BinaryString></Properties></Item>
         <Item class="Folder" referent="b"><Properties><string name="Name">Head</string></Properties>
         <Item class="Vector3Curve" referent="c"><Properties><string name="Name">Position</string></Properties>
         <Item class="FloatCurve" referent="d"><Properties><string name="Name">X</string>
@@ -370,6 +372,9 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
             assert(ev:Sample(.999).Head.X==0 and ev:Sample(1).Head.X==1)
             local copy=provider:GetAnimationClipAsync("asset")
             assert(copy:IsA("CurveAnimation") and copy.Name=="Move")
+            assert(copy.Skeleton:IsA("AnimationRigData"))
+            local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync("asset")
+            assert(seq.Skeleton:IsA("AnimationRigData"))
             local x=copy.Head.Position:X()
             assert(x.Length==2 and x:GetValueAtTime(.999)==0)
             x:SetKeys({})
@@ -379,6 +384,11 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
         complete(&lua,clip);
         finish(&lua,&ctx,&scheduler);
         assert!(lua.globals().get::<bool>("completed").unwrap());
+        let ids=ctx.borrow().nodes.class_ids("AnimationRigData");
+        assert_eq!(ids.len(),2);
+        for id in ids {
+            assert_eq!(world::get_property(&ctx,&id,"Generic").unwrap(),json!({"$bytes_hex":"8000fd"}));
+        }
     }
 }
 
@@ -690,6 +700,13 @@ fn authored_rig_survives_local_preview_roundtrip() {
         root.Part0,root.Part1=a,b
         assert(rig:LoadFromModel(model))
         local hash=provider:RegisterAnimationClip(seq)
+        local curve=Instance.new("CurveAnimation")
+        local marker=Instance.new("MarkerCurve",curve)
+        marker:InsertMarkerAtTime(.5,"step")
+        rig.Parent=curve
+        local curveHash=provider:RegisterAnimationClip(curve)
+        rig.Parent=seq
+        curve:Destroy()
         c.Name="Changed"
         assert(rig:LoadFromModel(model))
         assert(provider:RegisterAnimationClip(seq)~=hash,"rig change ignored")
@@ -703,6 +720,11 @@ fn authored_rig_survives_local_preview_roundtrip() {
         assert(data:GetPostTransforms()[2]==neck.C1:Inverse())
         assert(data:GetTransforms()[2]==neck.Transform)
         assert(provider:RegisterAnimationClip(copy)==hash)
+        local editable=provider:GetAnimationClipAsync(curveHash)
+        assert(editable:IsA("CurveAnimation"))
+        assert(table.concat(editable.Skeleton:GetNames(),",")=="Torso,Head")
+        assert(editable.Skeleton:GetTransforms()[2]==neck.Transform)
+        assert(provider:RegisterAnimationClip(editable)==curveHash)
         completed=true
     "#);
     finish(&lua, &ctx, &scheduler);
@@ -793,7 +815,7 @@ fn cancelled_graph_fetch_cleans_up_nodes_across_frame_boundaries() {
     ctx.borrow_mut().effects.clear();
     step(&lua).unwrap();
     let created = match state(&lua).borrow().pending[0].builder.as_ref().unwrap() {
-        Builder::Graph(_, ids) | Builder::Curves(_, ids) => ids.clone(),
+        Builder::Graph(_, ids) => ids.clone(),
         Builder::Timeline(_) => panic!("expected graph"),
     };
     assert!((2..=NODES_PER_FRAME).contains(&created.len()));
@@ -817,7 +839,7 @@ fn cancelled_request_destroys_partial_tree_without_resuming_the_script() {
     step(&lua).unwrap();
     let created = match state(&lua).borrow().pending[0].builder.as_ref().unwrap() {
         Builder::Timeline(tree) => tree.created.clone(),
-        Builder::Graph(_, _) | Builder::Curves(_, _) => panic!("expected timeline"),
+        Builder::Graph(_, _) => panic!("expected timeline"),
     };
     assert!(!created.is_empty());
     lua.globals().set("pending", thread).unwrap();

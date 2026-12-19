@@ -21,7 +21,6 @@ struct Pending {
 }
 enum Builder {
     Timeline(animation_tree::Builder),
-    Curves(Rc<crate::rust_host::curves::CurvePreview>, Vec<String>),
     Graph(Rc<animation_parameters::LocalGraph>, Vec<String>),
 }
 
@@ -29,14 +28,14 @@ impl Builder {
     fn root(&self) -> &str {
         match self {
             Self::Timeline(tree) => tree.root.as_deref().unwrap(),
-            Self::Graph(_, ids) | Self::Curves(_, ids) => &ids[0],
+            Self::Graph(_, ids) => &ids[0],
         }
     }
 
     fn cleanup_one(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<bool> {
         match self {
             Self::Timeline(tree) => tree.cleanup_one(lua, ctx),
-            Self::Graph(_, ids) | Self::Curves(_, ids) => {
+            Self::Graph(_, ids) => {
                 if let Some(id) = ids.pop() { world::destroy_instance(lua, ctx, &id)?; }
                 Ok(ids.is_empty())
             }
@@ -47,7 +46,6 @@ impl Builder {
         use mlua::ObjectLike as _;
         let (graph, ids) = match self {
             Self::Timeline(tree) => return tree.advance(lua, ctx),
-            Self::Curves(tree,ids) => return tree.advance(lua,ctx,ids),
             Self::Graph(graph, ids) => (graph, ids),
         };
         if ids.is_empty() {
@@ -254,16 +252,9 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                         waiting = 0;
                         continue;
                     }
-                    let curves = if pending.sequence_only { None } else {
-                        clip.curves.clone()
-                    };
-                    if let Some(tree) = curves {
-                        pending.builder = Some(Builder::Curves(tree, Vec::new()));
-                    } else {
-                        match animation_tree::Builder::new(clip) {
-                            Ok(builder) => pending.builder = Some(Builder::Timeline(builder)),
-                            Err(error) => fail(lua, &mut pending, &error.to_string())?,
-                        }
+                    match animation_tree::Builder::for_provider(clip, pending.sequence_only) {
+                        Ok(builder) => pending.builder = Some(Builder::Timeline(builder)),
+                        Err(error) => fail(lua, &mut pending, &error.to_string())?,
                     }
                 } else {
                     queue.push_back(pending);

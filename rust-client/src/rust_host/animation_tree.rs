@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct Builder {
     clip: Rc<animation_clip::Clip>,
+    editable_curves: bool,
     pub created: Vec<String>,
     pub root: Option<String>,
     rig: usize,
@@ -56,7 +57,8 @@ fn path(value: &Json) -> mlua::Result<Vec<String>> {
 }
 
 impl Builder {
-    pub fn new(clip: Rc<animation_clip::Clip>) -> mlua::Result<Self> {
+    pub fn for_provider(clip: Rc<animation_clip::Clip>, sequence_only: bool) -> mlua::Result<Self> {
+        let editable_curves = !sequence_only && clip.curves.is_some();
         if !clip
             .get("name")
             .is_none_or(|v| v.as_str().is_some_and(|s| s.len() <= 1024))
@@ -74,14 +76,17 @@ impl Builder {
                 if count > 65_536 { return Err(err("animation rig joint limit exceeded")); }
             }
         }
-        for frame in clip.keyframes() {
-            count += frame.preview_number_count()?;
-            if count > 65_536 {
-                return Err(err("animation number pose limit exceeded"));
+        if !editable_curves {
+            for frame in clip.keyframes() {
+                count += frame.preview_number_count()?;
+                if count > 65_536 {
+                    return Err(err("animation number pose limit exceeded"));
+                }
             }
         }
         Ok(Self {
-            sparse: clip.sparse_preview(),
+            editable_curves,
+            sparse: if editable_curves { None } else { clip.sparse_preview() },
             clip,
             created: Vec::new(),
             root: None,
@@ -138,6 +143,12 @@ impl Builder {
     /// Returns true when complete; otherwise creates at most one node.
     pub fn advance(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<bool> {
         let clip = self.clip.clone();
+        if self.editable_curves && self.root.is_none() {
+            if clip.curves.as_ref().unwrap().advance(lua, ctx, &mut self.created)? {
+                self.root = Some(self.created[0].clone());
+            }
+            return Ok(false);
+        }
         let Some(root) = self.root.clone() else {
             self.root = Some(self.create(lua, ctx, "KeyframeSequence",
                 clip["name"].as_str().unwrap_or("KeyframeSequence"), None,
@@ -164,6 +175,7 @@ impl Builder {
             self.rig += 1;
             return Ok(false);
         }
+        if self.editable_curves { return Ok(true); }
         loop {
             let Some(frame) = clip.keyframes().get(self.frame_index) else {
                 return Ok(true);
