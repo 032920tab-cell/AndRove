@@ -14,8 +14,8 @@ use crate::{
 use rove_client_core::{
     channels::{control_open, CONTROL_CHANNEL},
     transport::{
-        session::{send_unreliable, ReliableSender},
-        Connection, TransportError,
+        game::{GameConnection, GameReliableSender},
+        TransportError,
     },
 };
 
@@ -167,8 +167,8 @@ impl AsRef<[u8]> for PreparedPayload {
 impl PingWriter {
     pub(crate) async fn send_unreliable(
         &mut self,
-        sender: &ReliableSender,
-        connection: &Connection,
+        sender: &GameReliableSender,
+        connection: &GameConnection,
         payload: &[u8],
     ) -> Result<(), &'static str> {
         if !self.unreliable_announced {
@@ -184,7 +184,7 @@ impl PingWriter {
             .unreliable_sequence
             .checked_add(1)
             .ok_or("ping-datagram-sequence-overflow")?;
-        send_unreliable(connection, PING_WIRE_ID, self.unreliable_sequence, payload)
+        connection.send_unreliable(PING_WIRE_ID, self.unreliable_sequence, payload)
             .map_err(|_| "unreliable-application-send-failed")
     }
 
@@ -194,8 +194,8 @@ impl PingWriter {
     /// default behaviour never calls this.
     pub(crate) async fn send_client_ping(
         &mut self,
-        sender: &ReliableSender,
-        connection: &Connection,
+        sender: &GameReliableSender,
+        connection: &GameConnection,
         fields: ClientPingFields,
     ) -> Result<(), &'static str> {
         let reliable = encode_client_ping(fields, false);
@@ -211,8 +211,8 @@ impl PingWriter {
         &mut self,
         responder: &mut PingResponder,
         telemetry: &mut P,
-        sender: &ReliableSender,
-        connection: &Connection,
+        sender: &GameReliableSender,
+        connection: &GameConnection,
     ) -> Result<(), &'static str> {
         for _ in 0..MAX_FLUSH_BATCH {
             let Some(route) = responder.front_route() else {

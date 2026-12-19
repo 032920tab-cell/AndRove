@@ -394,6 +394,11 @@ pub enum WebTransportClientSupport {
 #[cfg(feature = "transport")]
 pub mod session;
 
+/// A transport-binding-agnostic game connection: the HTTP/3 WebTransport session
+/// or the raw rbx-rtcio `quic_mux` transport, behind one API `live_session` uses.
+#[cfg(feature = "transport")]
+pub mod game;
+
 /// Bounded, non-secret close metadata for user-facing transport diagnostics.
 /// Peer-controlled reason bytes are deliberately not copied into logs.
 #[cfg(feature = "transport")]
@@ -412,6 +417,26 @@ pub fn close_metadata(error: &wtransport::error::ConnectionError) -> (&'static s
     }
 }
 
+/// The raw `quic_mux` path closes the bare `quinn` connection (no HTTP/3 layer),
+/// so its close is a `quinn::ConnectionError`. Map it to the same stable reason
+/// strings as [`close_metadata`] for the session report.
+#[cfg(all(feature = "transport", feature = "rbx-rtcio"))]
+pub fn quinn_close_metadata(error: &quinn::ConnectionError) -> (&'static str, Option<u64>) {
+    use quinn::ConnectionError;
+    match error {
+        ConnectionError::ConnectionClosed(_) => ("peer_transport_close", None),
+        ConnectionError::ApplicationClosed(close) => {
+            ("peer_application_close", Some(close.error_code.into_inner()))
+        }
+        ConnectionError::LocallyClosed => ("locally_closed", None),
+        ConnectionError::TimedOut => ("transport_timed_out", None),
+        ConnectionError::TransportError(_) => ("quic_protocol_error", None),
+        ConnectionError::Reset => ("connection_reset", None),
+        ConnectionError::VersionMismatch => ("version_mismatch", None),
+        ConnectionError::CidsExhausted => ("connection_ids_exhausted", None),
+    }
+}
+
 /// The HTTP/3 driver's own record of why it ended the connection. Its
 /// protocol errors and a CLOSE_WEBTRANSPORT_SESSION capsule both close the
 /// QUIC connection locally, so `close_metadata` alone says `locally_closed`.
@@ -424,9 +449,22 @@ pub fn take_driver_notes() -> Vec<String> {
 /// This preserves numeric peer transport codes without exposing reason text.
 #[cfg(feature = "transport")]
 pub fn current_close_metadata(connection: &wtransport::Connection) -> Option<(&'static str, Option<u64>)> {
-    connection.quic_connection().close_reason().map(|error| match error {
-        quinn::ConnectionError::ConnectionClosed(close) => ("peer_transport_close",Some(close.error_code.into())),
-        quinn::ConnectionError::TransportError(error) => ("quic_protocol_error",Some(error.code.into())),
+    quinn_current_close_metadata(connection.quic_connection())
+}
+
+/// Same as [`current_close_metadata`] but on the bare `quinn` connection, so the
+/// raw `quic_mux` path (which has no wtransport wrapper) shares it.
+#[cfg(feature = "transport")]
+pub fn quinn_current_close_metadata(
+    connection: &quinn::Connection,
+) -> Option<(&'static str, Option<u64>)> {
+    connection.close_reason().map(|error| match error {
+        quinn::ConnectionError::ConnectionClosed(close) => {
+            ("peer_transport_close", Some(close.error_code.into()))
+        }
+        quinn::ConnectionError::TransportError(error) => {
+            ("quic_protocol_error", Some(error.code.into()))
+        }
         error => close_metadata(&error.into()),
     })
 }

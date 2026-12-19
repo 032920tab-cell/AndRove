@@ -30,8 +30,8 @@ use rove_client_core::{
     },
     session::{IngestOutcome, SessionCore, SessionRecord},
     timing::{SessionWireClock, TimeSyncProbe},
-    transport::session::{receive_unreliable, send_unreliable, ReliableReceiver, ReliableSender},
-    transport::{close_metadata, current_close_metadata, Connection, TransportError},
+    transport::game::{GameConnection, GameReliableSender},
+    transport::TransportError,
     wire::Reader,
 };
 use serde_json::{json, Value};
@@ -224,8 +224,8 @@ impl HeldOut {
 
 async fn send_held(
     item: HeldOut,
-    sender: &ReliableSender,
-    connection: &Connection,
+    sender: &GameReliableSender,
+    connection: &GameConnection,
     delivery: &rove_client_core::transport::delivery::DatagramDelivery,
     ping_writer: &mut PingWriter,
     traffic: &mut PhysicsTraffic,
@@ -237,10 +237,10 @@ async fn send_held(
             .await
             .map_err(|_| "held-message-send-failed"),
         HeldOut::Datagram { wire, sequence, payload } => {
-            send_unreliable(connection, wire, sequence, &payload).map_err(|_| "held-datagram-send-failed")
+            connection.send_unreliable(wire, sequence, &payload).map_err(|_| "held-datagram-send-failed")
         }
         HeldOut::Tracked { wire, sequence, payload, step } => {
-            rove_client_core::transport::delivery::send_tracked(connection, delivery, wire, sequence, &payload, step)
+            connection.send_tracked(delivery, wire, sequence, &payload, step)
         }
         HeldOut::Unreliable { payload } => ping_writer.send_unreliable(sender, connection, &payload).await,
     }?;
@@ -4472,7 +4472,7 @@ fn drain_final_frames(rx: &mut mpsc::Receiver<Incoming>, reason: &mut Option<Inc
 /// Reserve memory before pulling a datagram. This future can wait for budget
 /// inside select without stalling clock/reply branches or growing an extra queue.
 async fn receive_budgeted_datagram(
-    connection: &Connection,
+    connection: &GameConnection,
     budget: &Arc<Semaphore>,
     clock: PingClock,
 ) -> Result<
@@ -4489,7 +4489,7 @@ async fn receive_budgeted_datagram(
         .acquire_many_owned(MAX_PAYLOAD)
         .await
         .map_err(|_| "incoming-queue-closed")?;
-    let packet = receive_unreliable(connection)
+    let packet = connection.receive_unreliable()
         .await
         .map_err(|_| "datagram-read-failed")?;
     if packet.payload.len() > MAX_PAYLOAD as usize {
@@ -4527,7 +4527,7 @@ async fn enqueue(
 }
 
 fn start_receivers(
-    connection: &Connection,
+    connection: &GameConnection,
     tx: mpsc::Sender<Incoming>,
     budget: Arc<Semaphore>,
     failure: Arc<Mutex<Option<Value>>>,
@@ -4541,12 +4541,12 @@ fn start_receivers(
         let result=async {
             // Keep the in-progress accept/header read alive when another
             // receiver finishes; dropping that future could discard a header.
-            let mut accepting=Box::pin(ReliableReceiver::accept(&connection));
+            let mut accepting=Box::pin(connection.accept_reliable());
             loop {
                 tokio::select! {
                     accepted=&mut accepting => {
                         let mut receiver=accepted.map_err(|_| "reliable-channel-accept-failed")?;
-                        accepting=Box::pin(ReliableReceiver::accept(&connection));
+                        accepting=Box::pin(connection.accept_reliable());
                         total += 1;
                         if total > MAX_STREAMS { return Err("reliable-channel-limit"); }
                         let tx=tx.clone(); let budget=budget.clone(); let failure=failure.clone();
@@ -4751,8 +4751,27 @@ pub fn run_with_options(
         let started=Instant::now();
         let delivery=Arc::new(rove_client_core::transport::delivery::DatagramDelivery::default());
         let mut isr_clock=crate::isr_clock::IsrClock::default();
-        let handshake=tokio::time::timeout(Duration::from_secs(20),
-            rove_client_core::transport::connect_webtransport_with_delivery(&allocation,Some(delivery.clone()))).await
+        // Select the transport binding (ROVE_TRANSPORT): the raw rbx-rtcio
+        // quic_mux path, or the HTTP/3 WebTransport path (default/fallback).
+        // Both yield one `GameConnection` the session body is written against.
+        let handshake=tokio::time::timeout(Duration::from_secs(20), async {
+            #[cfg(feature = "rbx-rtcio")]
+            {
+                if rove_client_core::transport::transport_mode()
+                    == rove_client_core::transport::TransportMode::RbxRtcioRaw
+                {
+                    let (e, c, s) =
+                        rove_client_core::transport::connect_rbx_rtcio_raw(&allocation).await?;
+                    return Ok::<_, TransportError>((e, GameConnection::Raw(c), s));
+                }
+            }
+            let (e, c, s) = rove_client_core::transport::connect_webtransport_with_delivery(
+                &allocation,
+                Some(delivery.clone()),
+            )
+            .await?;
+            Ok((e, GameConnection::Wt(c), s))
+        }).await
             .unwrap_or(Err(TransportError::HandshakeTimeout));
         let (endpoint,connection,socket) = match handshake {
             Ok(connected) => connected,
@@ -4795,7 +4814,7 @@ pub fn run_with_options(
         let mut ping_telemetry=SessionPingTelemetry::new(ping_clock,negotiated,integrity.clone());
         let mut ping_responder=PingResponder::new(128).map_err(|_| "ping-queue-init-failed")?;
         let mut ping_writer=PingWriter::default();
-        let sender=ReliableSender::new(&connection);
+        let sender=connection.reliable_sender();
         let (network_tx,mut network_rx)=mpsc::channel(32);
         let budget=Arc::new(Semaphore::new(QUEUE_BYTES));
         let receive_failure=Arc::new(Mutex::new(None));
@@ -4895,7 +4914,7 @@ pub fn run_with_options(
                 // effects/reliable frames here can starve game datagrams.
                 tokio::select! {
                     _=&mut deadline => { duration_reached=true; return Ok::<_, &'static str>(()); }
-                    error=connection.closed() => { close=Some(close_metadata(&error)); return Ok(()); }
+                    meta=connection.closed() => { close=Some(meta); return Ok(()); }
                     _=tick.tick() => {
                         if Instant::now()>=ram_sample_at {
                             ram_sample_at=Instant::now()+Duration::from_millis(250);
@@ -5047,7 +5066,7 @@ pub fn run_with_options(
                                         send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
-                                    send_unreliable(&connection,physics_sender::WIRE_ID,physics_sequence,&payload)
+                                    connection.send_unreliable(physics_sender::WIRE_ID,physics_sequence,&payload)
                                         .map_err(|_| "physics-send-failed")?;
                                     physics_traffic.sent(payload.len());
                                 }
@@ -5077,7 +5096,7 @@ pub fn run_with_options(
                         }
                         if let Some(packet)=sync.due(&clock).map_err(|_| "time-sync-clock-failed")? {
                             sync_sequence+=1;
-                            send_unreliable(&connection,4,sync_sequence,&packet).map_err(|_| "time-sync-send-failed")?;
+                            connection.send_unreliable(4,sync_sequence,&packet).map_err(|_| "time-sync-send-failed")?;
                             crate::net_inspector::packet(crate::net_inspector::Dir::Out,crate::net_inspector::payload_id(&packet),
                                 crate::net_inspector::Category::Connection,packet.len(),None,|| ("Time sync probe".into(),Vec::new()));
                         }
@@ -5137,7 +5156,7 @@ pub fn run_with_options(
                                         send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
-                                    send_unreliable(&connection,crate::input_sender::WIRE_ID,input_sequence,&payload)
+                                    connection.send_unreliable(crate::input_sender::WIRE_ID,input_sequence,&payload)
                                         .map_err(|_| "input-send-failed")?;
                                 }
                                 input_packets_sent+=1;
@@ -5200,7 +5219,7 @@ pub fn run_with_options(
                                         send_held(item,&sender,&connection,&delivery,&mut ping_writer,&mut physics_traffic).await?;
                                     }
                                 } else {
-                                    rove_client_core::transport::delivery::send_tracked(&connection,&delivery,
+                                    connection.send_tracked(&delivery,
                                         crate::isr_sender::WIRE_ID,sequence,&payload,step)?;
                                     physics_traffic.sent(payload.len());
                                 }
@@ -5349,10 +5368,10 @@ pub fn run_with_options(
         // A stream read can wake just before the connection-close future.
         // Capture that actual reason before our own shutdown masks it.
         if session_result.is_err() && close.is_none() {
-            close=current_close_metadata(&connection);
+            close=connection.current_close_metadata();
             if close.is_none() {
-                if let Ok(error)=tokio::time::timeout(Duration::from_millis(100),connection.closed()).await {
-                    close=Some(current_close_metadata(&connection).unwrap_or_else(||close_metadata(&error)));
+                if let Ok(meta)=tokio::time::timeout(Duration::from_millis(100),connection.closed()).await {
+                    close=Some(connection.current_close_metadata().unwrap_or(meta));
                 }
             }
         }
