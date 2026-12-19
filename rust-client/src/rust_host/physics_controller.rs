@@ -197,6 +197,7 @@ pub(super) struct Drive {
     arc: Option<(V, V)>,
     sensor: Option<Probe>,
     manual_support: Option<(String, String)>,
+    manual_inactive: bool,
     mode: Mode,
     up: V,
     facing: V,
@@ -278,6 +279,7 @@ impl Drive {
     }
 
     pub(super) fn active(&self) -> bool {
+        if self.manual_inactive { return false; }
         match self.mode {
             Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact.is_some(),
             _ => true,
@@ -323,6 +325,7 @@ impl Drive {
         let climbing = world::is_a(ctx, &active, "ClimbController");
         let mut automatic = None;
         let mut manual_support = None;
+        let mut manual_inactive = false;
         let speed = read_number(ctx, id, "BaseMoveSpeed").unwrap_or(16.).max(0.)
             * prop("MoveSpeedFactor", 1.);
         let mut input = bounded(read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(), 1.);
@@ -418,11 +421,15 @@ impl Drive {
                 if climbing {
                     facing = scale3(normalize3(plane(current, up)), -1.);
                     if facing == [0.; 3] {
-                        return None;
+                        if !manual { return None; }
+                        manual_inactive = true;
                     }
-                } else if dot3(current, up) <= 1e-6 {
-                    return None;
                 } else {
+                    if dot3(current, up) <= 1e-6 {
+                        if !manual { return None; }
+                        // The same sample may become usable during this solve.
+                        manual_inactive = true;
+                    }
                     traction.sample(ctx, floor, read_enum_val(ctx, &sensor, "SensedMaterial").unwrap_or(-1));
                 }
                 let (base, spin) = floor_motion(ctx, floor, point);
@@ -484,6 +491,7 @@ impl Drive {
             arc: None,
             sensor: automatic.map(|(id, mount)| Probe { id, mount, filter: None }),
             manual_support,
+            manual_inactive,
             mode,
             up,
             input,
@@ -566,6 +574,7 @@ impl Drive {
     }
 
     fn apply_manual_contact(&mut self, sample: Contact) {
+        self.manual_inactive = false;
         let normal = sample.normal;
         match &mut self.mode {
             Mode::Ground { contact, .. } => {
@@ -1993,6 +2002,71 @@ mod checks {
                 assert(not controller.Active,"rejoined support")
                 joint:Destroy()
                 assert(controller.Active,"destroyed weld")
+            "#))
+        }
+    }
+
+    #[test]
+    fn manual_climb_recovers_as_ladder_rotates_out_of_horizontal() {
+        for steps in [1, 4, 60] {
+            let dt = 0.25 / steps as f64;
+            let first = dt / substep_count(dt) as f64;
+            run(&format!(r#"
+                workspace.Gravity=0
+                local ladder=Instance.new("Part",workspace)
+                ladder.Size=v(2,2,2)
+                ladder.Position=v(0,10,0)
+                ladder.CanCollide=false
+                p.Position=ladder.Position
+                local c=Instance.new("ClimbController",m)
+                c.MoveSpeedFactor=.5
+                c.MoveMaxForce=100000
+                s.UpdateType=Enum.SensorUpdateType.Manual
+                s.SensorMode=Enum.SensorMode.Ladder
+                s.SensedPart=ladder
+                s.HitFrame=ladder.CFrame
+                s.HitNormal=Vector3.yAxis
+                m.ClimbSensor=s
+                m.ActiveController=c
+                assert(not c.Active)
+                ladder.AssemblyAngularVelocity=v(math.pi*2,0,0)
+                for i=1,{steps} do workspace:StepPhysics(.25/{steps}) end
+                assert(c.Active)
+                -- Only the first substep has no climbable face.
+                assert(math.abs(p.Position.X-6*(.25-{first}))<.001,tostring(p.Position))
+                assert((p.AssemblyLinearVelocity-v(6,0,0)).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
+                assert(s.HitNormal==Vector3.yAxis)
+            "#))
+        }
+    }
+
+    #[test]
+    fn manual_controller_recovers_when_floor_turns_upright_mid_step() {
+        for steps in [1, 4, 60] {
+            run(&format!(r#"
+                workspace.Gravity=0
+                local floor=Instance.new("Part",workspace)
+                floor.Size=v(2,2,2)
+                floor.Position=v(0,10,0)
+                floor.CanCollide=false
+                p.Position=v(0,13,0)
+                s.UpdateType=Enum.SensorUpdateType.Manual
+                s.SensedPart=floor
+                s.HitFrame=CFrame.new(0,10,0)
+                s.HitNormal=Vector3.yAxis
+                m.MovingDirection=Vector3.zero
+                m.ActiveController=g
+                workspace:StepPhysics(.01)
+                floor.CFrame=CFrame.new(0,10,0)*CFrame.Angles(math.pi,0,0)
+                floor.AssemblyAngularVelocity=v(4*math.pi,0,0)
+                workspace.Gravity=20
+                assert(not g.Active)
+                m.MovingDirection=Vector3.xAxis
+                for i=1,{steps} do workspace:StepPhysics(.25/{steps}) end
+                assert(g.Active,"support did not return")
+                assert(p.Position.X>0 and p.Position.X<.8,tostring(p.Position))
+                assert(p.AssemblyLinearVelocity.X>0,tostring(p.AssemblyLinearVelocity))
+                assert(s.HitNormal==Vector3.yAxis)
             "#))
         }
     }
