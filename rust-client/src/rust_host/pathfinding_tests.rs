@@ -1187,7 +1187,7 @@ fn respects_pathfinding_modifier_passthrough_labels_and_costs() -> mlua::Result<
 }
 
 #[test]
-fn unsupported_stops_do_not_crowd_out_a_working_ferry() -> mlua::Result<()> {
+fn unsupported_and_duplicate_stops_do_not_crowd_out_a_working_ferry() -> mlua::Result<()> {
     let (lua, world, _sched) = setup();
     lua.load(r#"
         local function stop(x)
@@ -1219,6 +1219,29 @@ fn unsupported_stops_do_not_crowd_out_a_working_ferry() -> mlua::Result<()> {
         ferry.Attachment0 = floating
         assert(path:CheckOcclusionAsync(1) == 2)
         ferry.Attachment0 = west
+        assert(path:CheckOcclusionAsync(1) == -1)
+
+        -- Reverse-only copies cannot substitute for the final outbound service.
+        for _,link in workspace:GetChildren() do
+            if link:IsA("PathfindingLink") then
+                link.IsBidirectional = false
+                link.Attachment0, link.Attachment1 = east, west
+            end
+        end
+        ferry.Attachment0, ferry.Attachment1 = west, east
+        assert(path:CheckOcclusionAsync(1) == -1, "duplicates displaced outbound service")
+        path:ComputeAsync(east.WorldPosition,west.WorldPosition)
+        assert(path.Status == Enum.PathStatus.Success, "lost reverse service")
+        -- Identical stops may still have different prices.
+        ferry.Attachment0, ferry.Attachment1 = east, west
+        ferry.Label = "Express"
+        local cheap = game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false, Costs={Express=0.1}
+        })
+        cheap:ComputeAsync(east.WorldPosition,west.WorldPosition)
+        assert(cheap:GetWaypoints()[1].Label == "Express", "lost cheaper crossing")
+        ferry:Destroy()
+        assert(cheap:CheckOcclusionAsync(1) == 2)
         assert(path:CheckOcclusionAsync(1) == -1)
     "#).exec()
 }

@@ -36,7 +36,10 @@ pub(super) fn project<'w>(
     // The backing node table has no stable iteration order. Break ties
     // between equivalent links consistently across runs.
     ids.sort_unstable();
-    let mut result = Vec::new();
+    let mut result: Vec<Link> = Vec::new();
+    // Index the retained links instead of copying positions and labels.
+    // Keep result in ID order for deterministic path selection.
+    let mut by_crossing = Vec::<u16>::new();
     for id in ids {
         let prop = |key| world::get_property_from_world(world, id, key).ok();
         let mut anchor = |key| {
@@ -79,12 +82,17 @@ pub(super) fn project<'w>(
         let both = prop(if modern { "Bidirectional" } else { "IsBidirectional" })
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        result.push(Link {
+        let crossing = Link {
             stops: [first, last],
             label,
             cost,
             both,
-        });
+        };
+        let Err(slot) = by_crossing.binary_search_by(|&index|
+            result[index as usize].compare_crossing(&crossing)
+        ) else { continue };
+        by_crossing.insert(slot, result.len() as u16);
+        result.push(crossing);
         if result.len() == MAX_LINKS {
             break;
         }
@@ -106,6 +114,19 @@ pub(super) fn coincident(a: [f64; 3], b: [f64; 3]) -> bool {
 }
 
 impl Link {
+    fn compare_crossing(&self, other: &Self) -> std::cmp::Ordering {
+        // Projection provides finite coordinates. Only a two-way ride
+        // can reverse its stops without changing which trips are allowed.
+        // Labels determine both the fare and the exposed waypoint name.
+        let key = |link: &Self| {
+            let [a, b] = link.stops.each_ref().map(|stop| stop.pos);
+            if link.both && a > b { [b, a] } else { [a, b] }
+        };
+        self.both.cmp(&other.both)
+            .then_with(|| key(self).partial_cmp(&key(other)).expect("finite link stops"))
+            .then_with(|| self.label.cmp(&other.label))
+    }
+
     // Project each ride onto the straight walk. If every ride costs
     // strictly more than its forward progress, transfers cannot help:
     // projected progress sums to the start-to-goal distance.
