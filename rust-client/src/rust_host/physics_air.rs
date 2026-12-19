@@ -592,11 +592,24 @@ fn evaluate(
         read_part_size(ctx, &part).ok_or_else(|| err("Missing part size"))?,
         0.5,
     );
-    let arg =
-        |i: usize| values::to_json(lua, args.get(i).ok_or_else(|| err("Missing fluid input"))?);
-    let vector =
-        |i| parse_vec3_any(Some(&arg(i)?)).ok_or_else(|| err("Expected a finite velocity"));
-    let (pos, rot) = parse_cframe_json(&arg(2)?).ok_or_else(|| err("Expected a finite frame"))?;
+    let vector = |i: usize| {
+        let Some(Value::Vector(v)) = args.get(i) else { return Err(err("Expected a Vector3 velocity")); };
+        let xyz = [v.x(),v.y(),v.z()];
+        if !xyz.iter().all(|x| x.is_finite()) { return Err(err("Expected a finite velocity")); }
+        Ok(xyz.map(f64::from))
+    };
+    let velocity = vector(0)?;
+    let spin = vector(1)?;
+    let Some(frame @ Value::UserData(ud)) = args.get(2) else { return Err(err("Expected a CFrame")); };
+    let cf = crate::rust_host::cframe::userdata_value(ud).map_err(|_| err("Expected a CFrame"))?;
+    let (pos, rot) = if cf.rotation_known {
+        if !cf.position.iter().chain(cf.rotation.iter()).all(|n| n.is_finite()) {
+            return Err(err("Expected a finite frame"));
+        }
+        (cf.position, cf.rotation)
+    } else {
+        parse_cframe_json(&values::to_json(lua, frame)?).ok_or_else(|| err("Expected a finite frame"))?
+    };
     let ws = ctx
         .borrow()
         .services
@@ -604,6 +617,8 @@ fn evaluate(
         .cloned()
         .ok_or_else(|| err("No Workspace"))?;
     let root = joint_graph::container(ctx, &part, false)?;
+    // The requested velocity, pressure arm and torque refer to the pose
+    // origin. Live assembly samples instead use their mass center.
     let mut load = Load::default();
     load.sample(
         ctx,
@@ -613,12 +628,12 @@ fn evaluate(
         half,
         rot,
         ZERO,
-        vector(0)?,
-        vector(1)?,
+        velocity,
+        spin,
     );
     let mut out = MultiValue::new();
     for v in [load.force, load.torque, load.center()] {
-        out.push_back(values::from_json(lua, &vec_json(v))?);
+        out.push_back(Value::Vector(mlua::Vector::new(v[0] as f32,v[1] as f32,v[2] as f32)));
     }
     Ok(out)
 }
@@ -1396,6 +1411,37 @@ mod checks {
     }
 
     #[test]
+    fn explicit_wedge_loads_agree_with_live_loads_after_origin_shift() {
+        let (lua,ctx,_) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx,"ws","FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),None).unwrap();
+        lua.load(r#"
+            local v=Vector3.new
+            for _,class in {"WedgePart","CornerWedgePart"} do
+                local p=Instance.new(class,workspace)
+                p.Size=v(4,6,8)
+                local s=Instance.new("FluidForceSensor",p)
+                local velocity=v(13,-5,17)
+                for _,pose in {CFrame.new(0,20,0),CFrame.new(7,31,6)*CFrame.Angles(.3,-.6,.2)} do
+                    for _,spin in {Vector3.zero,v(1,3,-4)} do
+                        p.CFrame=CFrame.new(40,0,0)
+                        local arm=pose:VectorToWorldSpace(-p.CenterOfMass)
+                        local force,torque,center=s:EvaluateAsync(velocity+spin:Cross(arm),spin,pose)
+                        assert(p.Position.X==40)
+                        p.CFrame=pose
+                        p.AssemblyLinearVelocity=velocity
+                        p.AssemblyAngularVelocity=spin
+                        assert((s.Force-force).Magnitude<1e-4,class.." force")
+                        assert((s.Torque-torque-arm:Cross(force)).Magnitude<1e-4,class.." torque")
+                        assert((s.CenterOfPressure-center-arm).Magnitude<1e-4,class.." pressure")
+                    end
+                end
+                p:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn evaluation_yields_and_preserves_each_requested_load() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
         lua.load(
@@ -1407,6 +1453,10 @@ mod checks {
             local call=f.EvaluateAsync
             assert(call==f.EvaluateAsync)
             assert(not pcall(call,p,Vector3.one,Vector3.zero,CFrame.identity))
+            assert(not pcall(call,f,{1,2,3},Vector3.zero,CFrame.identity))
+            assert(not pcall(call,f,Vector3.zero,{0,0,0},CFrame.identity))
+            assert(not pcall(call,f,Vector3.zero,Vector3.zero,{position={0,0,0}}))
+            assert(not pcall(call,f,Vector3.new(math.huge,0,0),Vector3.zero,CFrame.identity))
             results={}
             for i=1,2 do
                 task.spawn(function()
