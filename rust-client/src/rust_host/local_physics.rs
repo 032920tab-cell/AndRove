@@ -6297,6 +6297,7 @@ fn run_simulation(
         }
         if let Some(frame)=blocks.summaries.as_deref_mut() {
             frame.finish_impacts(&mut visits,substep,start_time+elapsed,h);
+            visits.frame_end=(substep+1) as f64;
         }
     }
 
@@ -9574,6 +9575,7 @@ fn persistent_pair(w:&world::World,a:&str,b:&str)->Option<PersistentPair> {
 }
 
 struct ContactSample {
+    boundary_hits: BTreeSet<PersistentPair>,
     pose_epoch: u64,
     live_count: std::cell::Cell<Option<(u64, usize, i64)>>,
     topology: (u64, usize),
@@ -9649,6 +9651,7 @@ fn sweep_pair(ctx:&world::WorldRef, contacts:&SensorCrossings,
 
 #[derive(Default)]
 struct SensorVisits {
+    frame_end: f64,
     // First and last sample, and whether the first impact followed free travel.
     impacts: std::collections::BTreeMap<PersistentPair,(f64,f64,bool)>,
     impact_gaps: Vec<(PersistentPair,f64,f64)>,
@@ -9883,8 +9886,15 @@ fn process_touch_events(
             if visits.separated.contains(pair) {
                 // Already apart before the step: dispatch before time-zero entries.
                 departures.push((f64::NEG_INFINITY,false,pair.clone()));
+            } else if let Some(visit)=transient.get(pair) {
+                departures.push((visit.3,false,pair.clone()));
+            } else if sample.is_some_and(|old|old.boundary_hits.contains(pair))
+                && (stepped.contains(pair.0.as_ref()) || stepped.contains(pair.1.as_ref())) {
+                // A boundary impact not sampled again ended on departure,
+                // before the next timed collision.
+                departures.push((0.,false,pair.clone()));
             } else {
-                departures.push((transient.get(pair).map_or(f64::INFINITY,|v|v.3),false,pair.clone()));
+                departures.push((f64::INFINITY,false,pair.clone()));
             }
         }
         for (pair,&(_,_,start,end)) in &transient {
@@ -9912,7 +9922,19 @@ fn process_touch_events(
     if new_overlaps.is_empty() {
         st.active_touches.remove(world_root_id);
     } else {
-        let sample = ContactSample { pose_epoch:ctx.borrow().nodes.epoch(), topology,
+        let mut boundary_hits=BTreeSet::new();
+        for (pair,&(_,end,approached)) in &visits.impacts {
+            if approached && end>=visits.frame_end-1e-8 && new_overlaps.contains(pair) {
+                boundary_hits.insert(pair.clone());
+            }
+        }
+        // A filtered step must not consume another assembly's boundary hit.
+        if let Some(old)=sample {
+            boundary_hits.extend(old.boundary_hits.iter().filter(|pair|
+                !stepped.contains(pair.0.as_ref()) && !stepped.contains(pair.1.as_ref())
+                    && new_overlaps.contains(*pair)).cloned());
+        }
+        let sample = ContactSample { boundary_hits, pose_epoch:ctx.borrow().nodes.epoch(), topology,
             pairs: new_overlaps, controller_contacts, live_count: Default::default() };
         if let Some(slot) = st.active_touches.get_mut(world_root_id) {
             *slot = sample;
@@ -14642,9 +14664,14 @@ mod tests {
 
     #[test]
     fn wall_bounce_on_frame_boundary_keeps_return_visit() {
-        for split in [false,true] {
+        for (split,distance,expected) in [
+            (false,3.,"+R-R+L-L+R-R"),(true,3.,"+R-R+L-L+R-R"),
+            (false,2.,"+R-R+L-L"),(true,2.,"+R-R+L-L"),
+            (false,1.5,"+R-R+L"),(true,1.5,"+R-R+L"),
+        ] {
             let (lua,_ctx,sched)=setup_world(vec![]);
             lua.globals().set("split",split).unwrap();
+            lua.globals().set("distance",distance).unwrap();
             lua.load(r#"
                 workspace.Gravity=0
                 local function part(x,name)
@@ -14667,15 +14694,20 @@ mod tests {
                 if split then
                     workspace:StepPhysics(0.5/1024,{ball})
                     assert(ball:GetTouchingParts()[1]==right)
-                    workspace:StepPhysics(2.5/1024,{ball})
+                    local other=part(0,"other")
+                    other.Position=Vector3.yAxis*80
+                    other.AssemblyLinearVelocity=Vector3.xAxis
+                    workspace:StepPhysics(.004,{other})
+                    assert(ball:GetTouchingParts()[1]==right)
+                    workspace:StepPhysics((distance-.5)/1024,{ball})
                 else
-                    workspace:StepPhysics(3/1024,{ball})
+                    workspace:StepPhysics(distance/1024,{ball})
                 end
-                assert(#ball:GetTouchingParts()==0)
+                assert(#ball:GetTouchingParts()==(if distance==1.5 then 1 else 0))
             "#).exec().unwrap();
             let poll=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
             assert!(poll.errors.is_empty());
-            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+R-R+L-L+R-R","split={split}");
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"split={split} distance={distance}");
         }
     }
 
