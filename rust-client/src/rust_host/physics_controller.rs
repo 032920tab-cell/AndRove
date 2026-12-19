@@ -138,16 +138,18 @@ fn floor_motion(ctx: &world::WorldRef, floor: &str, point: V) -> (V, V) {
     })
 }
 
+enum SwimTurn {
+    Full([f64; 9]),
+    FacingOnly,
+    Limited { rates: V, torques: V },
+}
+
 enum Mode {
     Climb {
         contact: Option<Contact>,
         force: f64,
     },
-    Swim {
-        rates: V,
-        torques: V,
-        target: Option<[f64; 9]>,
-    },
+    Swim(SwimTurn),
     Air {
         force: f64,
         coast: bool,
@@ -341,38 +343,31 @@ impl Drive {
             };
         }
         let mode = if swimming {
-            Mode::Swim {
-                // A rigid drive can resolve the full rotation at once. Keep
-                // the partial-axis solver when facing or roll is unspecified.
-                target: if rigid {
-                    let right = cross3(facing, up);
-                    (len3(right) > f32::EPSILON as f64).then(|| {
-                        let [x, y, z] = normalize3(right);
-                        let [u, v, w] = cross3([x, y, z], facing);
-                        [x, u, -facing[0], y, v, -facing[1], z, w, -facing[2]]
-                    })
+            Mode::Swim(if rigid && facing != [0.; 3] {
+                let right = cross3(facing, up);
+                if len3(right) > f32::EPSILON as f64 {
+                    let [x, y, z] = normalize3(right);
+                    let [u, v, w] = cross3([x, y, z], facing);
+                    SwimTurn::Full([x, u, -facing[0], y, v, -facing[1], z, w, -facing[2]])
                 } else {
-                    None
-                },
-                rates: if rigid {
-                    [f64::INFINITY; 3]
-                } else {
-                    [
+                    SwimTurn::FacingOnly
+                }
+            } else if rigid {
+                SwimTurn::Limited { rates: [f64::INFINITY; 3], torques: [f64::INFINITY; 3] }
+            } else {
+                SwimTurn::Limited {
+                    rates: [
                         turn * prop("PitchSpeedFactor", 1.),
                         turn,
                         turn * prop("RollSpeedFactor", 1.),
-                    ]
-                },
-                torques: if rigid {
-                    [f64::INFINITY; 3]
-                } else {
-                    [
+                    ],
+                    torques: [
                         prop("PitchMaxTorque", 10000.),
                         f64::INFINITY,
                         prop("RollMaxTorque", 10000.),
-                    ]
-                },
-            }
+                    ],
+                }
+            })
         } else if world::is_a(ctx, &active, "AirController") {
             Mode::Air {
                 force: prop("MoveMaxForce", 1000.),
@@ -496,7 +491,7 @@ impl Drive {
         } else {
             return Ok(None);
         };
-        if !matches!(mode, Mode::Swim { .. }) {
+        if !matches!(mode, Mode::Swim(_)) {
             facing = normalize3(plane(facing, up));
         }
         Ok(Some(Self {
@@ -673,12 +668,27 @@ impl Drive {
     pub(super) fn apply(&mut self, b: &mut SimulatedAssembly, member: usize, h: f64, gravity: f64) {
         let (pos, rot) = Self::frame(b, member);
         match self.mode {
-            Mode::Swim { target: Some(ref target), .. } => {
+            Mode::Swim(SwimTurn::Full(ref target)) => {
                 // Independent Euler errors are not an angular velocity vector.
                 b.ang_vel = slider::rotation_error(&rot, target)
                     .map_or([0.; 3], |(axis, angle)| scale3(axis, angle / h));
             }
-            Mode::Swim { rates, torques, .. } => self.swim_turn(b, &rot, h, rates, torques),
+            Mode::Swim(SwimTurn::FacingOnly) => {
+                // Parallel facing and up constrain only the look direction.
+                // Take the shortest arc; at a reversal pitch about body right.
+                let look = [-rot[2], -rot[5], -rot[8]];
+                let axis = cross3(look, self.facing);
+                let sine = len3(axis);
+                let cosine = dot3(look, self.facing);
+                b.ang_vel = if sine > f32::EPSILON as f64 {
+                    scale3(axis, sine.atan2(cosine) / (sine * h))
+                } else if cosine < 0. {
+                    scale3([rot[0], rot[3], rot[6]], std::f64::consts::PI / h)
+                } else {
+                    [0.; 3]
+                };
+            }
+            Mode::Swim(SwimTurn::Limited { rates, torques }) => self.swim_turn(b, &rot, h, rates, torques),
             Mode::Air { torque, spin, .. } => self.turn_body(b, rot, h, torque, spin),
             _ => self.turn_body(b, rot, h, self.torque, false),
         }
@@ -724,7 +734,7 @@ impl Drive {
                 let lift = dot3(delta, self.up).clamp(0., cap);
                 add3(original, add3(side, scale3(self.up, lift)))
             }
-            Mode::Swim { .. } => exit,
+            Mode::Swim(_) => exit,
         };
         self.arc = Some((b.lin_vel, exit));
     }
@@ -770,7 +780,7 @@ impl Drive {
                     self.follow_arc(b, axis, rate * h, v, cap - len3(change));
                 }
             }
-            Mode::Swim { .. } => {
+            Mode::Swim(_) => {
                 b.lin_vel = desired;
             }
             Mode::Air { force, coast, .. } => {
@@ -1167,6 +1177,34 @@ mod checks {
             assert(p.AssemblyLinearVelocity.Magnitude<.001)
             m.ActiveController=nil
             assert(not swim.Active)
+        "#)
+    }
+
+    #[test]
+    fn rigid_swim_parallel_up_aligns_facing_without_twist() {
+        run(r#"
+            workspace.Gravity=0
+            local swim=Instance.new("SwimController",m)
+            swim.BalanceRigidityEnabled=true
+            m.ActiveController=swim
+            m.MovingDirection=Vector3.zero
+            m.UpDirection=v(1,2,-3).Unit
+            for _, sign in {-1,1} do
+                p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(.3,-.7,.4)
+                p.AssemblyAngularVelocity=Vector3.zero
+                local before=p.CFrame.LookVector
+                m.FacingDirection=m.UpDirection*sign
+                workspace:StepPhysics(1/240)
+                assert((p.CFrame.LookVector-m.FacingDirection).Magnitude<.001,tostring(p.CFrame))
+                assert(math.abs(p.AssemblyAngularVelocity:Dot(before))<.001)
+                local right=p.CFrame.RightVector
+                workspace:StepPhysics(1/240)
+                assert(p.AssemblyAngularVelocity.Magnitude<.001)
+                m.FacingDirection=-m.FacingDirection
+                workspace:StepPhysics(1/240)
+                assert((p.CFrame.LookVector-m.FacingDirection).Magnitude<.001)
+                assert((p.CFrame.RightVector-right).Magnitude<.001)
+            end
         "#)
     }
 
