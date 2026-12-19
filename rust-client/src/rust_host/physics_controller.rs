@@ -126,7 +126,7 @@ pub(super) struct ManualFrame {
 
 pub(super) struct ManualSample {
     pub(super) support: String,
-    revision: Option<u64>,
+    pub(super) scene: String,
     point: V,
     normal: V,
     local: ManualFrame,
@@ -495,7 +495,7 @@ impl Drive {
     // Keep the sample in the sensed member's coordinates, not the assembly
     // root's: the latter can change when a weld joins or splits the platform.
     pub(super) fn manual_frame(
-        &self, ctx: &world::WorldRef, lookup: &MemberLookup<'_>, bodies: &[SimulatedAssembly],
+        &self, scene: &str, lookup: &MemberLookup<'_>, bodies: &[SimulatedAssembly],
         samples: &mut HashMap<String, ManualSample>,
     ) -> Option<(usize, usize, ManualFrame)> {
         let (sensor, support) = self.manual_support.as_ref()?;
@@ -504,9 +504,8 @@ impl Drive {
             Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact?,
             _ => return None,
         };
-        let revision = ctx.borrow().nodes.local_revision(sensor);
         if let Some(old) = samples.get(sensor) {
-            if old.support == *support && old.revision == revision
+            if old.support == *support && old.scene == scene
                 && old.point == c.point && old.normal == c.normal
             {
                 return Some((index, member, old.local));
@@ -519,7 +518,7 @@ impl Drive {
             normal: mul_mat_vec(&inverse, c.normal),
         };
         samples.insert(sensor.clone(), ManualSample {
-            support: support.clone(), revision, point: c.point, normal: c.normal, local,
+            support: support.clone(), scene: scene.to_owned(), point: c.point, normal: c.normal, local,
         });
         Some((index, member, local))
     }
@@ -1960,6 +1959,41 @@ mod checks {
                 assert(controller.Active,"destroyed weld")
             "#))
         }
+    }
+
+    #[test]
+    fn manual_contact_survives_unrelated_edits_and_retires_on_detach() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(format!("{SETUP}\n{}", r#"
+            workspace.Gravity=0
+            local floor=Instance.new("Part",workspace)
+            floor.Size=v(30,1,30)
+            floor.Position=v(0,10,0)
+            floor.AssemblyLinearVelocity=v(4,10,0)
+            p.Position=v(0,14.5,0)
+            s.UpdateType=Enum.SensorUpdateType.Manual
+            s.SensedPart=floor
+            s.HitFrame=CFrame.new(0,10.5,0)
+            s.HitNormal=Vector3.yAxis
+            m.MovingDirection=Vector3.zero
+            m.ActiveController=g
+            g.StandForce=p.AssemblyMass*10000
+            workspace:StepPhysics(.05)
+            s.Name="Elevator"
+            s.SearchDistance=8
+            workspace:StepPhysics(.1)
+            assert((p.Position-v(.2,15,0)).Magnitude<.002,tostring(p.Position))
+            sensor=s
+            elevator=floor
+        "#)).exec().unwrap();
+        let state = ensure_state(&lua);
+        assert_eq!(state.borrow().manual_samples.len(), 1);
+        lua.load("sensor.SensedPart=nil").exec().unwrap();
+        assert!(state.borrow().manual_samples.is_empty());
+        lua.load("sensor.SensedPart=elevator; workspace:StepPhysics(.01)").exec().unwrap();
+        assert_eq!(state.borrow().manual_samples.len(), 1);
+        lua.load("elevator.Parent=nil").exec().unwrap();
+        assert!(state.borrow().manual_samples.is_empty());
     }
 
     #[test]

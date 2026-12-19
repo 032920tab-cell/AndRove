@@ -7804,6 +7804,11 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
+        if class.as_deref() == Some("ControllerPartSensor")
+            && matches!(key, "SensedPart" | "HitFrame" | "HitNormal" | "UpdateType" | "SensorMode")
+        {
+            super::frame_phases::local_physics::manual_contact_changed(lua, ctx, id);
+        }
         if class.as_deref() == Some("RocketPropulsion") && rocket_rearm_key(key) {
             ctx.borrow_mut().rocket_arrivals.remove(id);
         }

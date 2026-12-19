@@ -1251,11 +1251,22 @@ pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previou
     }
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
-    if st.active_touches.is_empty() && st.loads.is_empty() && st.positions.is_empty() { return; }
+    if st.active_touches.is_empty() && st.loads.is_empty() && st.positions.is_empty()
+        && st.manual_samples.is_empty() { return; }
     if st.world_uid != w.uid { return; }
     // A part may leave and re-enter between steps. Drop the old sample
     // immediately but defer signals until the solver releases its borrows.
     let has_children = w.has_live_children(id);
+    if !st.manual_samples.is_empty() {
+        st.manual_samples.retain(|sensor, sample| {
+            if has_children {
+                in_world_root(&w, sensor, &sample.scene) && in_world_root(&w, &sample.support, &sample.scene)
+            } else {
+                (sensor != id && sample.support != id) || in_world_root(&w, id, &sample.scene)
+            }
+        });
+        trim_samples(&mut st.manual_samples);
+    }
     if !st.active_touches.is_empty() && (has_children
         || w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")))
     {
@@ -1514,6 +1525,14 @@ pub(crate) fn wake_released(lua: &Lua, ctx: &world::WorldRef, root: &str) {
     st.ensure_world(ctx);
     st.active_roots.insert(root.to_owned());
     st.paused_activity = false;
+}
+
+pub(crate) fn manual_contact_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    if st.world_uid == ctx.borrow().uid && st.manual_samples.remove(id).is_some() {
+        trim_samples(&mut st.manual_samples);
+    }
 }
 
 pub(crate) fn position_goal_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
@@ -5641,7 +5660,7 @@ fn run_simulation(
         }
         bound_controllers.iter().enumerate()
         .filter_map(|(slot, (index, _, drive))| {
-            let (floor, member, frame) = drive.manual_frame(ctx, &member_lookup, &assemblies, samples)?;
+            let (floor, member, frame) = drive.manual_frame(world_root_id, &member_lookup, &assemblies, samples)?;
             if floor == *index { return None; }
             Some((slot, floor, member, frame))
         }).collect()
