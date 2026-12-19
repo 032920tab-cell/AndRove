@@ -2087,6 +2087,7 @@ fn bounded_label(value: Option<Json>) -> String {
 struct NavWorld {
     forbidden_floors: bool,
     expensive_floors: bool,
+    expensive_zones: bool,
     links: Vec<links::Link>,
     solids: Vec<SolidObstacle>,
     zones: Vec<ModifierZone>,
@@ -2907,6 +2908,7 @@ impl NavWorld {
         let mut nav = Self {
             forbidden_floors: solids.iter().any(|s| s.cost_mult.is_infinite()),
             expensive_floors: solids.iter().any(|s| s.cost_mult.is_finite() && s.cost_mult > 1.),
+            expensive_zones: zones.iter().any(|z| z.cost_mult.is_finite() && z.cost_mult > 1.),
             links: Vec::new(),
             solids,
             zones,
@@ -3396,6 +3398,36 @@ impl NavWorld {
     fn crosses_forbidden_floor(&self, from: [f64;3], to: [f64;3], samples: usize) -> bool {
         self.forbidden_floors && self.floor_crossings(from, to, samples,
             f64::is_infinite, |_, _, _| true)
+    }
+
+    // Zone prices multiply rather than replace the floor price. Sample at
+    // the minimum zone footprint so a narrow strip between grid columns
+    // contributes to the edge even if neither node lies inside it.
+    fn zone_price(&self, point: [f64;3], params: &AgentParameters) -> f64 {
+        let [x,y,z] = point;
+        let Some(bucket) = self.bucket_index(x,z) else { return 1. };
+        let mut price = 1.;
+        for &index in &self.zone_buckets[bucket] {
+            let zone = &self.zones[index as usize];
+            if zone.cost_mult <= 1. || !zone.cost_mult.is_finite()
+                || zone.bounds.high[1] < y-0.1 || zone.bounds.low[1] > y+params.height {
+                continue;
+            }
+            if zone.geom.intersects_cylinder(x,z,zone_radius(params.radius,zone.clearance_scale),
+                y-0.05,y+params.height) {
+                price *= zone.cost_mult;
+            }
+        }
+        price
+    }
+
+    fn zone_samples<'a>(&'a self, from: [f64;3], to: [f64;3], params: &'a AgentParameters)
+        -> impl ExactSizeIterator<Item=f64> + 'a {
+        let n = ((to[0]-from[0]).hypot(to[2]-from[2])/MIN_ZONE_RADIUS).ceil().max(1.) as usize;
+        (0..n).map(move |i| {
+            let t = (i as f64+0.5)/n as f64;
+            self.zone_price([0,1,2].map(|k| from[k]+t*(to[k]-from[k])), params)
+        })
     }
 
     fn walk_cost(&self, from: [f64;3], to: [f64;3], destination: f32) -> f32 {
@@ -4663,9 +4695,19 @@ fn run_compute(
                                      open: &mut BinaryHeap<HeapEntry>| {
             if !params.covered_edge(p1, p2) { return; }
             let step_dist = distance(p1, p2);
-            let dest_cost = if nav.expensive_floors && action == ACTION_WALK as u8
+            let dest_cost = if (nav.expensive_floors || nav.expensive_zones) && action == ACTION_WALK as u8
                 && p1[1] - p2[1] <= STEP_CLIMB {
-                nav.walk_cost(p1, p2, dest_cost)
+                let mut rate = dest_cost;
+                let mut multiplier = 1.;
+                if nav.expensive_zones {
+                    // Standing cost already includes the destination zone.
+                    rate = (f64::from(rate)/nav.zone_price(p2, params)) as f32;
+                    let samples = nav.zone_samples(p1,p2,params);
+                    let count = samples.len();
+                    multiplier = samples.sum::<f64>() / count as f64;
+                }
+                if nav.expensive_floors { rate = nav.walk_cost(p1, p2, rate); }
+                (f64::from(rate)*multiplier) as f32
             } else { dest_cost };
             let tentative_g = cur_g + step_dist * dest_cost + extra_penalty;
             if let Some(&existing_idx) = index_by_key.get(&nkey) {
@@ -4993,6 +5035,10 @@ fn walk_los_clear(
     let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
     if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
+    if nav.expensive_zones {
+        let start = nav.zone_price(p1,params);
+        if nav.zone_samples(p1,p2,params).any(|price| price > start) { return false; }
+    }
     if nav.expensive_floors && nav.floor_crossings(p1, p2, n,
         |c| c > max_allowed_cost + 1e-4, |_, a, b| b > a) {
         return false;

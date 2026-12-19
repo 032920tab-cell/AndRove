@@ -1992,6 +1992,39 @@ fn smoothing_preserves_cheaper_routes_between_same_material_endpoints() -> mlua:
 }
 
 #[test]
+fn expensive_pass_through_zones_between_grid_columns_affect_route_choice() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(48,1,32),v(0,-.5,0)
+        local zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.Size,zone.Position=true,v(.06,4,8),v(.5,2,0)
+        local m=Instance.new("PathfindingModifier",zone)
+        m.PassThrough,m.Label=true,"Danger"
+        local function route(cost,dir)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentRadius=.25,AgentCanJump=false,WaypointSpacing=math.huge,Costs={Danger=cost}
+            })
+            p:ComputeAsync(v(-12*dir,1,0),v(12*dir,1,0))
+            assert(p.Status==Enum.PathStatus.Success and p:CheckOcclusionAsync(1)==-1)
+            local z=0
+            for _,wp in p:GetWaypoints() do z=math.max(z,math.abs(wp.Position.Z)) end
+            return z
+        end
+        for _,dir in {-1,1} do
+            assert(route(1000,dir)>=4,"crossed expensive zone")
+            assert(route(1,dir)==0,"detoured around neutral zone")
+        end
+        zone.Position=v(.5,12,0)
+        assert(route(1000,1)==0,"detoured around overhead zone")
+        zone.Position=v(.5,2,0)
+        zone.Size=v(.06,4,40)
+        assert(route(1000,1)==0,"finite cost blocked the only route")
+    "#).exec()
+}
+
+#[test]
 fn thin_expensive_floor_affects_search_and_smoothing_without_blocking() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"
