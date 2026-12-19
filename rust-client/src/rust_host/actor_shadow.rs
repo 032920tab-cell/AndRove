@@ -410,14 +410,14 @@ pub(crate) fn merge_actor_journal_traced(
                     || !revision_matches(root_world, id, base)
                     || invalid_parent
                     || (property == "Parent" && parent_changed(root_world, id, row))
-                    // Engine pivot changes bypass the script revision. Compare
+                    // Engine pivot and joint changes bypass the script revision. Compare
                     // equivalent compact and expanded CFrames by value.
-                    || row.get("_base_pivot_input").is_some_and(|base| {
+                    || row.get("_base_pose_input").is_some_and(|base| {
                         let current = world::get_property(root_world, id, property).unwrap_or(Json::Null);
                         !super::property_events::property_equal(property, base, &current)
+                            || row["value"]["$ref"].as_str()
+                                .is_some_and(|target| !root_world.borrow().nodes.is_live(target))
                     })
-                    || (property == "PrimaryPart" && row["value"]["$ref"].as_str()
-                        .is_some_and(|part| !root_world.borrow().nodes.is_live(part)))
                 {
                     clear_stale_override(actor_world, id, property);
                     report.first_conflict.get_or_insert(index);
@@ -672,7 +672,7 @@ pub fn strip_internal_fields(status: &mut Json) {
         if let Some(object) = row.as_object_mut() {
             object.remove("_base_local_revision");
             object.remove("_base_parent");
-            object.remove("_base_pivot_input");
+            object.remove("_base_pose_input");
             object.remove("_base_local_revisions");
             object.remove("_result_local_revision");
             object.remove("_batch_results");

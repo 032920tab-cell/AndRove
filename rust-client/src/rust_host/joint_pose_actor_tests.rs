@@ -19,6 +19,50 @@ fn merge(lua: &Lua, root: &WorldRef, actor: &WorldRef) -> MergeReport {
 }
 
 #[test]
+fn worker_joint_retargets_respect_deleted_targets_and_engine_rewiring() {
+    for (class, field, suffix) in [
+        ("WeldConstraint", "Part0", ""),
+        ("Motor6D", "Part1", ""),
+        ("RigidConstraint", "Attachment0", ".Socket"),
+        ("RodConstraint", "Attachment1", ".Socket"),
+    ] {
+        for deleted in [true, false] {
+            let (lua, root, worker, actor) = setup_worlds();
+            lua.load(format!(r#"
+                for _,name in ipairs({{"Old","Target","New"}}) do
+                    local p=Instance.new("Part",workspace)
+                    p.Name=name
+                    Instance.new("Attachment",p).Name="Socket"
+                end
+                local j=Instance.new("{class}",workspace)
+                j.Name="Link"
+                j.{field}=workspace.Old{suffix}
+            "#)).exec().unwrap();
+            actor.borrow_mut().sync_actor_fork(&root.borrow());
+            worker.load(format!("workspace.Link.{field}=workspace.Target{suffix}; workspace.Link.Name='Stale'; workspace.Part.Anchored=true")).exec().unwrap();
+            let expected = if deleted {
+                lua.load("workspace.Target:Destroy()").exec().unwrap();
+                "Old"
+            } else {
+                let id = |path: &str| world::instance_id(&lua.load(format!("return workspace.{path}")).eval::<Value>().unwrap()).unwrap();
+                let target = id(&format!("New{suffix}"));
+                world::set_engine_property(&root, &id("Link"), field, json!({"$ref":target}), None).unwrap();
+                "New"
+            };
+            let check = format!("assert(workspace.Link.{field}==workspace.{expected}{suffix})");
+            lua.load(&check).exec().unwrap();
+            let report = merge(&lua, &root, &actor);
+            assert_eq!(report.applied, 1, "{class} {deleted} {report:?}");
+            assert_eq!(report.conflicts.len(), 2);
+            for vm in [&lua, &worker] {
+                vm.load(&check).exec().unwrap();
+                vm.load("assert(workspace.Part.Anchored)").exec().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn rejected_joint_inputs_block_the_solver_and_dependent_limb_edits() {
     for (input, action) in [
         ("workspace.A", "workspace.A.AB.C0=CFrame.new(x,0,0)"),

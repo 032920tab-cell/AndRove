@@ -273,7 +273,7 @@ fn worker_pivot_inputs_replay_in_order_and_reject_deleted_primary_targets() {
     }
     let mut status = json!({"actor_id":"worker","mutations":journal});
     strip_internal_fields(&mut status);
-    assert!(status["mutations"].as_array().unwrap().iter().all(|row| row.get("_base_pivot_input").is_none()));
+    assert!(status["mutations"].as_array().unwrap().iter().all(|row| row.get("_base_pose_input").is_none()));
 }
 
 #[test]
