@@ -277,6 +277,43 @@ fn worker_pivot_inputs_replay_in_order_and_reject_deleted_primary_targets() {
 }
 
 #[test]
+fn worker_material_edits_preserve_replicated_mass() {
+    for (target, edit, update, density) in [
+        ("part", "p.CustomPhysicalProperties=PhysicalProperties.new(3,.3,.5)",
+            json!({"CustomPhysicalProperties":{"$physical_properties":[2,0.5,0.25,1,1,0]}}), 2.0),
+        ("part", "p.MaterialVariant='Other'", json!({"MaterialVariantSerialized":"Dense"}), 2.0),
+        ("part", "p.Material=Enum.Material.Metal", json!({"Material":{"$enum":{"type":"Material","value":512}}}), 0.35),
+        ("dense", "p.CustomPhysicalProperties=PhysicalProperties.new(3,.3,.5)",
+            json!({"CustomPhysicalProperties":{"$physical_properties":[4,0.5,0.25,1,1,0]}}), 4.0),
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"create","sequence":1,"node":{"id":"ms","class_name":"MaterialService","name":"MaterialService","parent":"game","properties":{}}},
+            {"kind":"create","sequence":2,"node":{"id":"dense","class_name":"MaterialVariant","name":"Dense","parent":"ms",
+                "properties":{"BaseMaterial":{"$enum":{"type":"Material","value":256}},
+                    "CustomPhysicalProperties":{"$physical_properties":[2,0.5,0.25,1,1,0]}}}},
+            {"kind":"set","sequence":3,"id":"part","fields":{"Shape":1,"Size":{"$vector3":[2,2,2]},
+                "Material":{"$enum":{"type":"Material","value":256}},
+                "MaterialVariant":if target == "dense" { "Dense" } else { "" },"CustomPhysicalProperties":null}}
+        ]}), None).unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.globals().set("p", actor_instance(&worker, &actor, target)).unwrap();
+        worker.load(edit).exec().unwrap();
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"set","sequence":4,"id":target,"fields":update}
+        ]}), None).unwrap();
+        let check = format!("local m=workspace.Part:GetMass(); assert(math.abs(m-8*{density})<.001,tostring(m))");
+        lua.load(&check).exec().unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, 0, "{edit}");
+        assert_eq!(report.conflicts.len(), 1);
+        for vm in [&lua, &worker] {
+            vm.load(&check).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn worker_geometry_checks_effective_replicated_part_fields() {
     for (key, initial, wire, newer, edit, expected) in [
         ("Size", json!({"$vector3":[2,2,2]}), "Size", json!({"$vector3":[6,2,2]}),
