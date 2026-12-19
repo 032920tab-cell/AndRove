@@ -784,6 +784,50 @@ impl Collider {
         (out, n)
     }
 
+    /// Split a vertical scan wherever its entering wedge face changes.
+    /// Retain shallow faces too: they can hide another rung behind the wedge.
+    pub(crate) fn wedge_scan(&self, origin: Vec3, dir: Vec3, reach: f64,
+        mut cut: impl FnMut(f64) -> bool) -> bool {
+        let start = self.to_local([origin[0],self.center[1],origin[2]]);
+        let ray = self.dir_to_local(dir);
+        let up = self.dir_to_local([0.,1.,0.]);
+        let (planes,n) = self.planes();
+        // Each half-space becomes a*t + b*y <= d, where y is launch
+        // height relative to the center and t is distance along the ray.
+        let constraints = planes.map(|(normal,d)|
+            (dot(normal,ray),dot(normal,up),d-dot(normal,start)));
+        'faces: for (i,&(a,b,d)) in constraints[..n].iter().enumerate() {
+            if a >= -EPS { continue; }
+            let t = d/a;
+            let slope = -b/a;
+            let (mut lo,mut hi) = (f64::NEG_INFINITY,f64::INFINITY);
+            for (j,&(u,v,w)) in constraints[..n].iter().enumerate() {
+                if i == j { continue; }
+                let k = v+u*slope;
+                let limit = w-u*t;
+                if k.abs() < 1e-12 {
+                    if limit < -EPS { continue 'faces; }
+                } else if k > 0. {
+                    hi = hi.min(limit/k);
+                } else {
+                    lo = lo.max(limit/k);
+                }
+            }
+            if slope.abs() < 1e-12 {
+                if !(0. ..=reach).contains(&t) { continue; }
+            } else {
+                let start = -t/slope;
+                let end = (reach-t)/slope;
+                lo = lo.max(start.min(end));
+                hi = hi.min(start.max(end));
+            }
+            if lo < hi && (!cut(self.center[1]+lo) || !cut(self.center[1]+hi)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// First hit of the ray `origin + t*dir` (unit `dir`) with `0 <= t <= max`.
     /// A ray starting inside the shape does not hit it (as Roblox raycasts).
     pub(crate) fn raycast(&self, origin: Vec3, dir: Vec3, max: f64) -> Option<(f64, Vec3)> {

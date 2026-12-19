@@ -2254,6 +2254,10 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
                 add(c.minimum[1]);
                 add(c.maximum[1]);
             }
+        } else if matches!(c.kind, crate::collision_world::ShapeKind::Wedge | crate::collision_world::ShapeKind::CornerWedge) {
+            if !c.wedge_scan(p,dir,reach,|y| insert_ladder_cut(&mut cuts,&mut n,y)) {
+                break;
+            }
         } else if tilted && c.kind == crate::collision_world::ShapeKind::Block {
             for y in rung_faces(p, dir, reach, c.center, c.rotation, c.half).flatten() {
                 add(y);
@@ -3456,6 +3460,19 @@ mod tests {
         let expected = Some([0., 0., 1.]);
         assert_eq!(ladder_ahead(&world, p, &r15(), dir, &mut scratch), expected);
         assert_eq!(truss_ahead(&world, p, &r15(), &input(dir), false, &mut scratch), expected);
+    }
+
+    #[test]
+    fn tapered_rungs_use_the_thin_end_at_the_character() {
+        for (kind,sign) in [(ShapeKind::Wedge,1.),(ShapeKind::CornerWedge,-1.)] {
+            let rot = [0.,0.,sign,0.,1.,0.,-sign,0.,0.];
+            let rung = |y| Collider::new(kind,[0.,y,-1.25],rot,[0.25,1.,2.],false).unwrap();
+            let world = floor_world(vec![rung(1.5),rung(2.5)]);
+            for (x,expected) in [(-0.94,true),(0.94,false),(-1.01,false)] {
+                let hit = ladder_ahead(&world,[x,3.,0.],&r15(),[0.,0.,-1.],&mut vec![]);
+                assert_eq!(hit.is_some(),expected,"{kind:?} at {x}");
+            }
+        }
     }
 
     #[test]

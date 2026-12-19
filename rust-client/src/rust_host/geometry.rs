@@ -4153,6 +4153,12 @@ pub(crate) fn ladder_cuts(
             return Ok(true);
         }
         let mut cut = |y| crate::humanoid_motion::insert_ladder_cut(cuts, &mut n, y);
+        if matches!(row.shape,3|4) {
+            use crate::collision_world::{Collider, ShapeKind};
+            let wedge = Collider::from_half(ShapeKind::of("Part",Some(row.shape)),
+                pos,rot,scale3(row.size,0.5),false);
+            return Ok(wedge.wedge_scan(origin,dir,reach,cut));
+        }
         if row.shape == 0 {
             return Ok(crate::humanoid_motion::ball_rung(
                 origin,dir,reach,pos,scale3(row.size,0.5),cut));

@@ -762,6 +762,33 @@ mod checks {
     }
 
     #[test]
+    fn tapered_rungs_use_the_thin_end_at_the_sensor() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local root=Instance.new("Part",workspace)
+            local s=Instance.new("ControllerPartSensor",root)
+            s.SensorMode=Enum.SensorMode.Ladder
+            s.SearchDistance,s.LadderSearchHeight,s.LadderSearchOffset=4,6,0
+            for class,sign in {WedgePart=1,CornerWedgePart=-1} do
+                local function rung(y)
+                    local p=Instance.new(class,workspace)
+                    p.Anchored,p.Size=true,Vector3.new(.25,1,2)
+                    p.CFrame=CFrame.new(0,y,-2)*CFrame.Angles(0,sign*math.pi/2,0)
+                    return p
+                end
+                local lo,hi=rung(21.5),rung(22.5)
+                for _,x in {-.94,-.8,.94,-1.01} do
+                    root.Position=Vector3.new(x,20,0)
+                    local expected=if x>=-1 and x<0 then lo else nil
+                    assert(s.SensedPart==expected,class.." at "..x)
+                end
+                lo:Destroy()
+                hi:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn ball_ladder_tracks_pitch_lateral_offset_and_reach() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"
