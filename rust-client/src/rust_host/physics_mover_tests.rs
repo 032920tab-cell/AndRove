@@ -12734,13 +12734,62 @@ fn rope_repeated_crossings_preserve_residual_travel() {
 }
 
 #[test]
-fn orbiting_anchor_engages_distance_stops_in_the_first_frame() {
+fn rotating_pin_catches_then_releases_a_slack_rope_within_one_sample() {
     for automatic in [true,false] {
         let (lua,ctx,sched)=tests::setup_world(Vec::new());
         lua.load(r#"
             workspace.Gravity=0
             cases={}
-            for _,kind in {"RopeConstraint","SpringConstraint","RodConstraint"} do
+            for _,reverse in {false,true} do
+                local base=Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide=true,false
+                base.Position=Vector3.new(0,50,#cases*10)
+                local tip=Instance.new("Part",workspace)
+                tip.CanCollide=false
+                tip.Position=base.Position+Vector3.xAxis*4
+                local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                a.Position=Vector3.yAxis*2
+                local c=Instance.new("RopeConstraint",workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                c.Length,c.Restitution=5.9,.5
+                table.insert(cases,{base,tip,c})
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity=Vector3.zAxis*(60*math.pi) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,c=unpack(t)
+                -- Both endpoints are slack. At angle theta the squared
+                -- separation is 20+16*sin(theta), peaking at 36.
+                local theta=math.asin((c.Length^2-20)/16)
+                local arm=CFrame.Angles(0,0,theta).UpVector*2
+                local normal=(Vector3.xAxis*4-arm).Unit
+                local w=base.AssemblyAngularVelocity
+                local v=normal*(1.5*w:Cross(arm):Dot(normal))
+                assert((tip.AssemblyLinearVelocity-v).Magnitude<.001,tostring(tip.AssemblyLinearVelocity))
+                local expected=base.Position+Vector3.xAxis*4+v*(1/60-theta/w.Z)
+                assert((tip.Position-expected).Magnitude<.0001)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn orbiting_anchor_engages_distance_stops_in_the_first_frame() {
+  for kind in ["RopeConstraint","SpringConstraint","RodConstraint"] {
+    for automatic in [true,false] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.globals().set("kind",kind).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            do
                 for _,reverse in {false,true} do
                     local base=Instance.new("Part",workspace)
                     base.Anchored,base.CanCollide=true,false
@@ -12777,12 +12826,31 @@ fn orbiting_anchor_engages_distance_stops_in_the_first_frame() {
             for _,t in cases do
                 local base,tip,kind=unpack(t)
                 local r=tip.Position-base.Position-arm
+                if kind~="RodConstraint" then
+                    -- The pin slows along X after contact. An upper stop
+                    -- cannot push the load back out to five studs like a rod.
+                    local start=Vector3.xAxis*4.9+Vector3.yAxis*2
+                    local lo,hi=0,.1
+                    for _=1,24 do
+                        local mid=(lo+hi)/2
+                        local d=start-CFrame.Angles(0,0,mid).UpVector*2
+                        if d.Magnitude<5 then lo=mid else hi=mid end
+                    end
+                    local hit=CFrame.Angles(0,0,hi).UpVector*2
+                    local n=(start-hit).Unit
+                    local v=n*base.AssemblyAngularVelocity:Cross(hit):Dot(n)
+                    assert((tip.AssemblyLinearVelocity-v).Magnitude<1e-4)
+                    assert((tip.Position-base.Position-start-v*((.1-hi)/6)).Magnitude<1e-4)
+                    assert(r.Magnitude<5)
+                    continue
+                end
                 local relative=tip.AssemblyLinearVelocity-base.AssemblyAngularVelocity:Cross(arm)
                 assert(math.abs(r.Magnitude-5)<1e-4,kind.." length "..r.Magnitude)
                 assert(math.abs(relative:Dot(r.Unit))<1e-4,kind.." rate "..relative:Dot(r.Unit))
             end
         "#).exec().unwrap();
     }
+  }
 }
 
 #[test]

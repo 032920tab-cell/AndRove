@@ -3290,6 +3290,11 @@ fn moving_support_load(
             let linear = if samples > 1 && angular != [0.; 3] {
                 read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default()
             } else { velocity };
+            if matches!(class, "RopeConstraint" | "SpringConstraint") && hi.is_finite()
+                && !driven && linear == [0.;3]
+                && rod::orbital_catch(delta, velocity, angular, hi, dt).is_some() {
+                return true;
+            }
             let mut offset = delta;
             let mut speed = velocity;
             let mut basis = frame;
@@ -5712,6 +5717,33 @@ fn run_simulation(
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
     let mut regular_steps = substep_count(dt);
     let mut boundaries = Vec::new();
+    // A rotating pin can exhaust the slack and return within one
+    // sample. Split at contact so the ordinary impulse and collision
+    // solvers get the remaining flight, including the rebound.
+    if gravity == 0. && !end_pins.is_empty() {
+        let count = assemblies.len().max(1);
+        let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
+        let cap = (budget / count / count).min(regular_steps * 16);
+        for &(index,side,linear) in &end_pins {
+            if regular_steps + boundaries.len() >= cap { break; }
+            let mc = &mech_constraints[index];
+            let length = match mc.kind {
+                ConstraintKind::Rope { length, winch: None, .. } => length,
+                ConstraintKind::Spring { limits_enabled: true, max_length, stiffness,
+                    damping, max_force, .. } if max_force == 0. || (stiffness == 0. && damping == 0.) => max_length,
+                _ => continue,
+            };
+            let (pin,load) = if side == 0 { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
+            let ConstraintEndpoint::Static { world_pos, angular, velocity, .. } = pin else { continue };
+            if *angular == [0.;3] || !rod::passive_load(mc,&assemblies) { continue; }
+            let (position,_,speed,..) = eval_endpoint(load,&assemblies);
+            if speed != linear { continue; }
+            if let Some(time) = rod::orbital_catch(sub3(position,*world_pos),
+                sub3(*velocity,linear), *angular, length, dt) {
+                boundaries.push(time);
+            }
+        }
+    }
     if (!pendulums.is_empty() || !spring_stops.is_empty() || !bouncing_rails.is_empty())
         && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);

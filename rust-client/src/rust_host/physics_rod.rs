@@ -1,6 +1,27 @@
 //! Fixed separation and optional independent cones at the rod ends.
 use super::*;
 
+// First outward crossing in the frame translating with the pin's center.
+// For a load at rest in that frame the squared separation is a sinusoid,
+// even when the load lies outside the plane of the orbit.
+pub(super) fn orbital_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3],
+                          length: f64, dt: f64) -> Option<f64> {
+    let omega = len3(angular);
+    if omega <= 1e-8 || dot3(delta,delta) >= length*length { return None; }
+    let axis = scale3(angular, 1./omega);
+    let arm = scale3(cross3(tangent,axis), 1./omega);
+    let center_to_load = add3(delta,arm);
+    // d²(t) - d²(0) = a*(1-cos(theta)) + b*sin(theta).
+    let a = 2.*dot3(center_to_load,arm);
+    let b = -2.*dot3(delta,tangent)/omega;
+    let target = length*length - dot3(delta,delta) - a;
+    let amplitude = a.hypot(b);
+    if target.abs() >= amplitude { return None; }
+    let angle = (b.atan2(-a) - (target/amplitude).acos()).rem_euclid(std::f64::consts::TAU);
+    let time = angle/omega;
+    (time > 0. && time < dt).then_some(time)
+}
+
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
