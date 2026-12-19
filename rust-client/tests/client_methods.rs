@@ -2229,6 +2229,38 @@ fn audio_flat_aliases_preserve_search_filters_and_reject_mixed_identities() {
 }
 
 #[test]
+fn audio_partial_rows_use_matching_metadata_before_filtering_and_paging() {
+    let mut initial = snapshot();
+    initial["client_api"] = json!({
+        "audioCatalog":[{"Id":7,"name":"New","durationInSeconds":4},
+            {"assetId":8,"uses":100},{"Id":9,"tags":null},{"Id":10,"Title":"Wrong"},
+            {"Id":11,"durationSeconds":0},7],
+        "audioMetadata":{
+            "7":{"Title":"Old","Artist":"Sky","Duration":50,"Tags":["Wind"],"private":true},
+            "8":{"asset":{"id":8,"assetTypeId":3,"title":"Cloud","artist":"Sky",
+                "durationSeconds":6,"tags":["Wind"]}},
+            "9":{"Artist":"Sky","Duration":8,"Tags":["Wind"]},
+            "10":{"Id":7,"Artist":"Sky","Duration":9,"Tags":["Wind"]},
+            "11":{"Artist":"Sky","Duration":10,"Tags":["Wind"]}
+        }
+    });
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run_to_completion(&mut vm, r#"
+        local a=game:GetService("AssetService")
+        local p=Instance.new("AudioSearchParams")
+        p.Artist,p.Tag,p.MinDuration,p.MaxPageSize="sky","wind",1,1
+        p.SortType=Enum.AudioSortType.LongestToShortest
+        local pages=a:SearchAudioAsync(p)
+        local first=pages:GetCurrentPage()[1]
+        assert(first and first.Id==8 and first.Title=="Cloud" and first.Uses==100)
+        pages:AdvanceToNextPageAsync()
+        local last=pages:GetCurrentPage()[1]
+        assert(pages.IsFinished and last.Id==7 and last.Title=="New" and not last.private)
+        assert(a:GetAudioMetadataAsync({7})[1].Title=="Old")
+    "#);
+}
+
+#[test]
 fn audio_lists_and_metadata_share_validated_local_records() {
     let mut vm=Runtime::new(snapshot(),32).unwrap();
     vm.set_client_data_provider(Some(Box::new(LocalCatalog(json!({

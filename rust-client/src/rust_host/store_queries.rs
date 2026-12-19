@@ -325,6 +325,33 @@ fn audio_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Value>> {
     ))
 }
 
+// Both tables have already passed the audio identity and public field checks.
+// A supplied alias (even null) owns the whole field group for this search.
+fn fill_audio_details(row: &Json, item: &Table, details: Table) -> Result<()> {
+    let supplied = |keys: &[&str]| keys.iter().any(|key| row.get(*key).is_some());
+    for pair in details.pairs::<String, Value>() {
+        let (key, value) = pair?;
+        let present = match key.as_str() {
+            "Id" => true,
+            "Title" | "Name" => supplied(&["Title", "title", "Name", "name"]),
+            "Duration" | "DurationInSeconds" => supplied(&[
+                "Duration", "duration", "DurationInSeconds", "durationInSeconds", "durationSeconds",
+            ]),
+            "AudioType" | "AudioSubType" => supplied(&["AudioType", "audioType", "AudioSubType", "audioSubType"]),
+            "Created" | "CreateTime" => supplied(&["Created", "created", "CreateTime", "createTime"]),
+            _ => {
+                let mut alias = key.clone();
+                alias[..1].make_ascii_lowercase();
+                supplied(&[&key, &alias])
+            }
+        };
+        if !present {
+            item.raw_set(key, value)?;
+        }
+    }
+    Ok(())
+}
+
 fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Option<MultiValue>> {
     let mut seen = std::collections::HashSet::new();
     let out = lua.create_table()?;
@@ -343,6 +370,16 @@ fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Option<MultiValu
                 let Some(item) = local_audio(lua, row, None)? else {
                     continue;
                 };
+                if let Some(id) = item.raw_get::<Option<i64>>("Id")? {
+                    if seen.contains(&id) {
+                        continue;
+                    }
+                    if row.get("asset").is_none() {
+                        if let Some(Value::Table(details)) = audio_record(lua, ctx, id)? {
+                            fill_audio_details(row, &item, details)?;
+                        }
+                    }
+                }
                 item
             };
             if let Some(id) = item.raw_get::<Option<i64>>("Id")? {
