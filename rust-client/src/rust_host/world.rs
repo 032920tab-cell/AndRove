@@ -8003,6 +8003,42 @@ pub(crate) fn world_children(world: &World, id: &str) -> Vec<String> {
     world.nodes.children(id, &world.node_order)
 }
 
+// Memoize borrowed parents only. A provisional false breaks cycles; once
+// the walk ends, propagate its result back through just the new entries.
+pub(super) fn ancestor_match<'w, K>(
+    world: &'w World,
+    mut cursor: Option<&'w str>,
+    memo: &mut HashMap<K, bool>,
+    classify: impl Fn(&str, &str) -> Option<bool>,
+) -> bool
+where
+    K: From<&'w str> + std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
+    let start = cursor;
+    let mut added = 0;
+    let answer = loop {
+        let Some(id) = cursor else { break false };
+        if let Some(&known) = memo.get(id) { break known; }
+        let Some((class, true, parent)) = world.nodes.ancestry_ref(id) else { break false };
+        if let Some(result) = classify(id, class) {
+            memo.insert(id.into(), result);
+            break result;
+        }
+        memo.insert(id.into(), false);
+        added += 1;
+        cursor = parent;
+    };
+    if answer {
+        cursor = start;
+        for _ in 0..added {
+            let Some(id) = cursor else { break };
+            *memo.get_mut(id).unwrap() = true;
+            cursor = world.nodes.ancestry_ref(id).and_then(|(_, _, parent)| parent);
+        }
+    }
+    answer
+}
+
 /// `IsA` on class names.
 pub(crate) fn class_is_a_pub(node_class: &str, class: &str) -> bool {
     class_is_a(node_class, class)

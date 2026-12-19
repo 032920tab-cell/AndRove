@@ -1597,61 +1597,20 @@ fn cam_part_kind(class_name: &str) -> CamPartKind {
     }
 }
 
-#[inline]
-fn any_parent_cow<'w>(world: &'w world::World, cur: &str) -> Option<std::borrow::Cow<'w, str>> {
-    if !world.nodes.is_materialized(cur) {
-        let proj = world.nodes.projected(cur)?;
-        return match proj.parent_str() {
-            rove_client_core::world::ReadOnlyField::Value(p) => {
-                Some(std::borrow::Cow::Borrowed(p))
-            }
-            _ => None,
-        };
+fn resolve_camera_root<'w>(world: &'w world::World, cam_id: &str) -> Option<&'w str> {
+    let mut current = world.nodes.ancestry_ref(cam_id)?.2;
+    let mut seen = HashSet::new();
+    let mut depth = 0;
+    while let Some(id) = current {
+        depth += 1;
+        if depth > 16 && !seen.insert(id) { return None; }
+        let (class, true, parent) = world.nodes.ancestry_ref(id)? else { return None };
+        if world::class_is_a_pub(class, "WorldRoot") { return Some(id); }
+        current = parent;
     }
-    if world.nodes.projected(cur).is_none() {
-        return world
-            .nodes
-            .peek(cur)?
-            .parent
-            .as_deref()
-            .map(std::borrow::Cow::Borrowed);
-    }
-    world.nodes.parent(cur).flatten().map(std::borrow::Cow::Owned)
-}
-
-fn resolve_camera_root(world: &world::World, cam_id: &str) -> Option<String> {
-    let mut cur_borrowed: Option<&str> = Some(cam_id);
-    let mut cur_owned: Option<String> = None;
-    for _ in 0..256 {
-        let cur = cur_borrowed.unwrap_or_else(|| cur_owned.as_deref().unwrap());
-        if cur != cam_id && world.nodes.is_live(cur) {
-            if let Some(cls) = world.nodes.class_name(cur) {
-                if cls == "Workspace"
-                    || cls == "WorldModel"
-                    || world::class_chain(cls)
-                        .iter()
-                        .any(|b| b == "Workspace" || b == "WorldModel")
-                {
-                    return Some(cur.to_owned());
-                }
-            }
-        }
-        let Some(parent) = any_parent_cow(world, cur) else {
-            break;
-        };
-        match parent {
-            std::borrow::Cow::Borrowed(b) => {
-                cur_borrowed = Some(b);
-                cur_owned = None;
-            }
-            std::borrow::Cow::Owned(o) => {
-                cur_borrowed = None;
-                cur_owned = Some(o);
-            }
-        }
-    }
+    // Standalone cameras still use Workspace.
     let ws = world.services.get("Workspace")?;
-    world.nodes.is_live(ws).then(|| ws.clone())
+    world.nodes.is_live(ws).then_some(ws.as_str())
 }
 
 enum IgnoreSet<'a> {
@@ -1686,113 +1645,36 @@ impl<'a> IgnoreSet<'a> {
     }
 }
 
-fn is_ignored_fast(world: &world::World, id: &str, ignore: &IgnoreSet<'_>) -> bool {
-    if ignore.is_empty() {
-        return false;
-    }
-    let mut cur_borrowed: Option<&str> = Some(id);
-    let mut cur_owned: Option<String> = None;
-    for _ in 0..4096 {
-        let cur = cur_borrowed.unwrap_or_else(|| cur_owned.as_deref().unwrap());
-        if ignore.contains(cur) {
-            return true;
-        }
-        let Some(parent) = any_parent_cow(world, cur) else {
-            break;
-        };
-        match parent {
-            std::borrow::Cow::Borrowed(b) => {
-                cur_borrowed = Some(b);
-                cur_owned = None;
-            }
-            std::borrow::Cow::Owned(o) => {
-                cur_borrowed = None;
-                cur_owned = Some(o);
-            }
-        }
+fn root_ignored(world: &world::World, root: &str, ignore: &IgnoreSet<'_>) -> bool {
+    if ignore.is_empty() { return false; }
+    if ignore.contains(root) { return true; }
+    let mut cursor = world.nodes.ancestry_ref(root).and_then(|(_, _, p)| p);
+    let mut seen = HashSet::new();
+    for depth in 0.. {
+        let Some(id) = cursor else { break };
+        if ignore.contains(id) { return true; }
+        if depth >= 16 && !seen.insert(id) { break; }
+        cursor = world.nodes.ancestry_ref(id).and_then(|(_, _, p)| p);
     }
     false
 }
 
-fn in_root_fast(
-    world: &world::World,
+// Membership and ignore lists are constant across a camera query. Resolve
+// shared folders once and keep only borrowed ancestor IDs, never leaf IDs.
+fn camera_candidate<'w>(
+    world: &'w world::World,
     id: &str,
     root: &str,
-    known: &mut HashMap<String, bool>,
+    ignore: &IgnoreSet<'_>,
+    known: &mut HashMap<&'w str, bool>,
 ) -> bool {
-    if let Some(&ans) = known.get(id) {
-        return ans;
-    }
-    let mut inline_borrowed: [&str; 16] = [""; 16];
-    let mut inline_owned: [Option<String>; 16] = std::array::from_fn(|_| None);
-    let mut depth = 0usize;
-    let mut cur_borrowed: Option<&str> = Some(id);
-    let mut cur_owned: Option<String> = None;
-
-    let answer = loop {
-        let cur = cur_borrowed.unwrap_or_else(|| cur_owned.as_deref().unwrap());
-        if depth > 0 {
-            if let Some(&ans) = known.get(cur) {
-                break ans;
-            }
-        }
-        for prev in 0..depth.min(16) {
-            let prev_s = if !inline_borrowed[prev].is_empty() {
-                inline_borrowed[prev]
-            } else {
-                inline_owned[prev].as_deref().unwrap_or("")
-            };
-            if prev_s == cur {
-                return false;
-            }
-        }
-        if depth < 16 {
-            if let Some(b) = cur_borrowed {
-                inline_borrowed[depth] = b;
-            } else {
-                inline_owned[depth] = cur_owned.clone();
-            }
-        }
-        depth += 1;
-        if depth > 4096 || !world.nodes.is_live(cur) {
-            break false;
-        }
-        let Some(cls) = world.nodes.class_name(cur) else {
-            break false;
-        };
-        if matches!(cls, "Workspace" | "WorldModel") {
-            break cur == root;
-        }
-        let Some(parent) = any_parent_cow(world, cur) else {
-            break false;
-        };
-        match parent {
-            std::borrow::Cow::Borrowed(b) => {
-                cur_borrowed = Some(b);
-                cur_owned = None;
-            }
-            std::borrow::Cow::Owned(o) => {
-                cur_borrowed = None;
-                cur_owned = Some(o);
-            }
-        }
-    };
-
-    // Only memoize non-leaf ancestor containers so a 100k flat Workspace allocates 0 Strings.
-    let limit = depth.min(16);
-    if limit > 1 {
-        for prev in 1..limit {
-            let s = if !inline_borrowed[prev].is_empty() {
-                inline_borrowed[prev].to_owned()
-            } else {
-                inline_owned[prev].take().unwrap_or_default()
-            };
-            if !s.is_empty() {
-                known.insert(s, answer);
-            }
-        }
-    }
-    answer
+    if ignore.contains(id) { return false; }
+    let Some((_, true, parent)) = world.nodes.ancestry_ref(id) else { return false };
+    world::ancestor_match(world, parent, known, |node, class| {
+        if node == root { Some(true) }
+        else if ignore.contains(node) || matches!(class, "Workspace" | "WorldModel") { Some(false) }
+        else { None }
+    })
 }
 
 #[inline]
@@ -2302,21 +2184,19 @@ fn get_parts_obscuring_target(
             )]));
         };
         let ignore = IgnoreSet::new(&ignore_ids);
-        if ignore.contains(&root) {
+        if root_ignored(&w, root, &ignore) {
             return Ok(MultiValue::from_vec(vec![Value::Table(
                 lua.create_table()?,
             )]));
         }
         let mut membership = HashMap::new();
-        membership.insert(root.clone(), true);
         let mut hits = Vec::new();
         let mut mesh_work = 0;
 
         // Terrain clips line of sight, but is not itself a returned part.
         for terrain in w.nodes.class_ids_unordered(&["Terrain"]) {
             if !w.nodes.is_live(&terrain)
-                || !in_root_fast(&w, &terrain, &root, &mut membership)
-                || is_ignored_fast(&w, &terrain, &ignore)
+                || !camera_candidate(&w, &terrain, root, &ignore, &mut membership)
             {
                 continue;
             }
@@ -2361,10 +2241,7 @@ fn get_parts_obscuring_target(
             if !any_broadphase {
                 continue;
             }
-            if !in_root_fast(&w, part_id, &root, &mut membership) {
-                continue;
-            }
-            if is_ignored_fast(&w, part_id, &ignore) {
+            if !camera_candidate(&w, part_id, root, &ignore, &mut membership) {
                 continue;
             }
             let shape = read_part_shape_fast(&w, part_id, kind);
@@ -2455,11 +2332,10 @@ fn get_largest_cutoff_distance(
             return Ok(MultiValue::from_vec(vec![Value::Number(0.0)]));
         };
         let ignore = IgnoreSet::new(&ignore_ids);
-        if ignore.contains(&root) {
+        if root_ignored(&w, root, &ignore) {
             return Ok(MultiValue::from_vec(vec![Value::Number(0.0)]));
         }
         let mut membership = HashMap::new();
-        membership.insert(root.clone(), true);
         let mut cur_limit = full_dist;
         let mut ray_aabb = CamAabb::from_segment(origin, target);
         let mut hit_dist: Option<f64> = None;
@@ -2477,8 +2353,7 @@ fn get_largest_cutoff_distance(
             // Terrain has no part pose. Limit voxel traversal to the segment
             // left over after finding the nearest ordinary part.
             if class_name == "Terrain" {
-                if in_root_fast(&w, part_id, &root, &mut membership)
-                    && !is_ignored_fast(&w, part_id, &ignore)
+                if camera_candidate(&w, part_id, root, &ignore, &mut membership)
                 {
                     terrain.push(part_id);
                 }
@@ -2501,10 +2376,7 @@ fn get_largest_cutoff_distance(
             if !read_can_collide_fast(&w, part_id) || read_transparency_fast(&w, part_id) >= 0.95 {
                 continue;
             }
-            if !in_root_fast(&w, part_id, &root, &mut membership) {
-                continue;
-            }
-            if is_ignored_fast(&w, part_id, &ignore) {
+            if !camera_candidate(&w, part_id, root, &ignore, &mut membership) {
                 continue;
             }
             let shape = read_part_shape_fast(&w, part_id, kind);

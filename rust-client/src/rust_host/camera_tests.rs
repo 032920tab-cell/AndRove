@@ -418,6 +418,48 @@ fn camera_properties_provide_non_intrusive_fallbacks_and_validate_writes() {
 }
 
 #[test]
+fn deep_camera_and_obstacles_respect_world_and_ignored_ancestors() {
+    let mut nodes = vec![
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace"}),
+        json!({"id":"scene","class_name":"WorldModel","name":"Scene","parent":"ws"}),
+    ];
+    for i in 0..4100 {
+        let parent = if i == 0 { "scene".to_owned() } else { format!("n{}", i - 1) };
+        nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","name":"Layer","parent":parent}));
+    }
+    let vm = Vm::new(world::World::from_snapshot(&json!({
+        "version":1,"sequence":1,"nodes":nodes,"services":{"Workspace":"ws"}
+    }), None).unwrap());
+    for (name, id) in [("deep", "n4099"), ("top", "n0"), ("scene", "scene")] {
+        vm.lua.globals().set(name, world::instance(&vm.lua, &vm.world, id).unwrap()).unwrap();
+    }
+    vm.run(r#"
+        local cam = Instance.new("Camera", deep)
+        cam.CFrame = CFrame.new(0, 0, 20)
+        cam.Focus = CFrame.identity
+        local function wall(parent, z)
+            local p = Instance.new("Part", parent)
+            p.Size = Vector3.new(8, 8, 2)
+            p.CFrame = CFrame.new(0, 0, z)
+            return p
+        end
+        local outside = wall(workspace, 4)
+        local inside = wall(deep, 10)
+        local points = {Vector3.zero}
+        for _, parent in {deep, scene} do
+            cam.Parent = parent
+            local hits = cam:GetPartsObscuringTarget(points, {})
+            assert(#hits == 1 and hits[1] == inside, "wrong camera world")
+            assert(cam:GetLargestCutoffDistance({}) > 0)
+            for _, ignored in {top, scene, workspace} do
+                assert(#cam:GetPartsObscuringTarget(points, {ignored}) == 0)
+                assert(cam:GetLargestCutoffDistance({ignored}) == 0)
+            end
+        end
+    "#);
+}
+
+#[test]
 fn get_parts_obscuring_target_handles_multipoint_ancestors_rotated_obb_and_shapes() {
     let vm = Vm::new(
         world::World::from_snapshot(
