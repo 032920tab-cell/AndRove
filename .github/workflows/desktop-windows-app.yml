@@ -7,6 +7,11 @@ name: Rove desktop (Windows installer)
 
 on:
   workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Skip the desktop unit tests and just produce the installer"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,6 +71,7 @@ jobs:
       # and file, then client-core's windows_private::open_read (the check the
       # worker runs) must accept them, including over an older Rove's folder.
       - name: Test the desktop app
+        if: ${{ inputs.skip_tests != true }}
         shell: pwsh
         run: |
           cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib -- --test-threads=1
