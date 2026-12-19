@@ -3362,9 +3362,7 @@ fn inherited_motion(root: &Node, actor: &Node, key: &str) -> bool {
     root.local_revision == actor.local_revision
         && matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation"
             | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity")
-        && root.local_overrides.packed_frame().is_some()
-        && root.local_overrides.packed_vector("AssemblyLinearVelocity").is_some()
-        && class_is_a(&root.class_name, "BasePart")
+        && root.local_overrides.solver_field(key)
 }
 
 /// Whether `apply_actor_overlay(root_node, actor_node)` would leave root's record
@@ -3788,7 +3786,7 @@ pub fn sync_actor_fork_with_lua(
                 lua, actor_world, &actor, &root, &listened,
             );
             property_snapshot = Some(super::property_events::Snapshot::capture(
-                lua, actor_world, &actor, &root, &listened, previous.map(|state| state.root_cursor),
+                lua, actor_world, &actor, &root, &listened,
             ));
             if watches_tags {
                 let cursors = previous.filter(|state|

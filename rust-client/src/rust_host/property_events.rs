@@ -327,29 +327,13 @@ impl Snapshot {
     pub(super) fn capture(
         lua: &Lua, ctx: &WorldRef, actor: &world::World, root: &world::World,
         listened: &HashSet<std::sync::Arc<str>>,
-        root_cursor: Option<world::SyncCursor>,
     ) -> Self {
         let mut before = Vec::new();
-        // Solver motion uses the pose log without advancing a script revision.
-        // A general write in the same interval must still be compared.
-        let mut poses = HashMap::new();
-        let known = root_cursor.is_some_and(|cursor| {
-            root.nodes.changes_with_pose_since(cursor, |id, pose| {
-                if let Some(key) = listened.get(id) {
-                    *poses.entry(key.as_ref()).or_insert(true) &= pose;
-                }
-            })
-        });
         for id in listened {
             if actor.nodes.same_entry(id, &root.nodes) { continue; }
             let Some(class) = actor.nodes.live_class_name(id) else { continue };
             if root.nodes.live_class_name(id) != Some(class) { continue; }
-            if known && poses.get(id.as_ref()) == Some(&true)
-                && actor.nodes.local_revision(id) == root.nodes.local_revision(id)
-                && world::class_is_a_pub(class, "BasePart")
-            {
-                continue;
-            }
+            let fields = world::local_data(root, id).map(|data| &data.local_overrides);
             let mut keys = std::collections::BTreeSet::new();
             let all = super::signals::property_interest(lua, ctx, id, |key| {
                 keys.insert(key.to_owned());
@@ -378,6 +362,9 @@ impl Snapshot {
                 }
             }
             for key in keys {
+                if fields.is_some_and(|fields| fields.solver_field(&key)) {
+                    continue;
+                }
                 // Dedicated hierarchy, lifecycle, wiring and mass observers own these.
                 if matches!(key.as_str(), "Parent" | "ClassName" | "Mass" | "ReplicationPV")
                     || matches!((class,key.as_str()), ("Wire","Connected") | ("Player","Character")

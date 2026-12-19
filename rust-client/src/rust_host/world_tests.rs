@@ -1294,22 +1294,27 @@ fn actor_snapshot_solver_motion_stays_silent_but_script_motion_notifies() -> mlu
         workspace.Part.Changed:Connect(function(key) table.insert(events,key) end)
         workspace.Part:GetPropertyChangedSignal("Position"):Connect(function() table.insert(events,"moved") end)
     "#).exec()?;
-    let motion = |x, authored| {
-        let mut world = root.borrow_mut();
-        let data = world.nodes.pose_data_mut("p").unwrap();
-        data.local_overrides.write_frame([x,0.,0.],[1.,0.,0.,0.,1.,0.,0.,0.,1.]);
-        data.local_overrides.write_vector("AssemblyLinearVelocity",[x,0.,0.]);
-        if authored { data.local_revision += 1; }
-    };
-    motion(1., false);
+    let motion = |x| super::frame_phases::local_physics::publish_test_motion(&root, "p", x);
+    motion(1.)?;
     sync()?;
     lua.load("assert(workspace.Part.Position.X==1 and #events==0,table.concat(events,','))").exec()?;
-    motion(2., true);
+    {
+        let mut world = root.borrow_mut();
+        let data = world.nodes.pose_data_mut("p").unwrap();
+        data.local_overrides.write_frame([2.,0.,0.],[1.,0.,0.,0.,1.,0.,0.,0.,1.]);
+        data.local_revision += 1;
+    }
     sync()?;
     lua.load("assert(table.find(events,'CFrame') and table.find(events,'moved'),table.concat(events,',')); events={}").exec()?;
-    motion(3., false);
+    motion(3.)?;
     sync()?;
-    lua.load("assert(workspace.Part.Position.X==3 and #events==0,table.concat(events,','))").exec()
+    lua.load("assert(workspace.Part.Position.X==3 and #events==0,table.concat(events,','))").exec()?;
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+        {"sequence":4,"kind":"set","id":"p","fields":{"Anchored":true}}
+    ]}),None).unwrap();
+    motion(4.)?;
+    sync()?;
+    lua.load("assert(workspace.Part.Position.X==4 and table.concat(events,',')=='Anchored',table.concat(events,','))").exec()
 }
 
 #[test]

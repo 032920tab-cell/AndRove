@@ -157,6 +157,14 @@ use physics_passive::{PassiveIndex, Passives};
 
 #[path = "physics_pose.rs"]
 mod physics_pose;
+
+#[cfg(test)]
+pub(crate) fn publish_test_motion(ctx: &world::WorldRef, id: &str, x: f64) -> mlua::Result<()> {
+    physics_pose::Motion {
+        position: [x, 0., 0.], rotation: IDENTITY_ROT,
+        linear: [x, 0., 0.], angular: [0.; 3],
+    }.publish(ctx, id, None)
+}
 #[path = "physics_walk.rs"]
 mod physics_walk;
 pub(crate) use physics_walk::triangle as walk_triangle;
