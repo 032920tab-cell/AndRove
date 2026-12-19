@@ -2240,12 +2240,36 @@ impl World {
                             .unwrap_or_default()
                     };
                     let mut revisions = revisions_from_json(record.get("property_revisions"));
+                    // Queued fields carry their original sequence. A create
+                    // often omits per-field revisions; its own motion values
+                    // must still outrank older, differently named aliases.
+                    if !early.is_empty()
+                        && (early.contains_key("ReplicationPV") || properties.contains_key("ReplicationPV"))
+                    {
+                        for key in MOTION_FIELDS.into_iter().chain(["ReplicationPV", "Position", "Orientation", "Rotation"]) {
+                            if properties.contains_key(key) && !revisions.contains_key(key) {
+                                revisions.insert(key.to_owned(), action_sequence);
+                            }
+                        }
+                    }
                     for (key, (seq, value)) in early {
                         revisions.insert(key.to_owned(), seq);
                         properties.insert(key.to_owned(), value.clone());
                     }
-                    if projected.is_none() {
+                    // The shared view may omit a pre-create motion packet.
+                    // Keep only its derived fields not supplied by that view.
+                    if properties.contains_key("ReplicationPV") {
                         normalize_initial_motion(&mut properties, &mut revisions)?;
+                        if let Some(view) = &projected {
+                            for key in MOTION_FIELDS {
+                                if view.has_property(key) || view.property(key)?.is_some() {
+                                    properties.remove(key);
+                                    revisions.remove(key);
+                                }
+                            }
+                        }
+                    }
+                    if projected.is_none() {
                         received_complete_create_defaults(record, &class_name, &mut properties);
                     }
                     let collection_tags = inherited.unwrap_or_else(|| create_tags(&a["node"], projected.as_ref()));

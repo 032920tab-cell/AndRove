@@ -5763,6 +5763,47 @@ fn terrain_is_always_anchored_as_on_roblox() {
 }
 
 #[test]
+fn queued_motion_fills_only_gaps_in_newer_creation_fields() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
+    let frame = |x: f64| json!({"$cframe":{"position":[x,0.,0.],
+        "rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]}});
+    let mut pv = frame(4.);
+    pv["$cframe"]["decoded_velocities"] = json!([[4.,0.,0.],[0.,9.,0.]]);
+    let explicit = json!({"CFrame":frame(8.),"AssemblyLinearVelocity":{"$vector3":[8.,0.,0.]}});
+    for (split,shared) in [(false,false),(true,false),(false,true),(true,true)] {
+        for early_pose in [true,false] {
+            let ctx = fixture();
+            let mut w = ctx.borrow_mut();
+            w.tolerate_unknown_sets = true;
+            let motion = json!({"ReplicationPV":pv});
+            let (early,late) = if early_pose { (&motion,&explicit) } else { (&explicit,&motion) };
+            let mut actions = vec![json!({"sequence":4,"kind":"set","id":"late","fields":early})];
+            if split {
+                w.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":actions}),None).unwrap();
+                actions.clear();
+            }
+            let node = json!({"id":"late","class_name":"Part","parent":"ws","properties":late});
+            actions.push(json!({"sequence":5,"kind":"create","node":node}));
+            let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":5,"nodes":[
+                {"id":"ws","class_name":"Workspace","properties":{}},node]})).unwrap();
+            let view = SharedWorldView::projected(store.view(),projection.clone());
+            w.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":actions}),
+                shared.then_some(&view)).unwrap();
+            let read = |key| super::world::get_property_from_world(&w,"late",key).unwrap();
+            let expected = if early_pose { 8. } else { 4. };
+            assert_eq!(read("CFrame")["$cframe"]["position"][0],expected);
+            assert_eq!(read("Position")["$vector3"][0],expected);
+            assert_eq!(read("AssemblyLinearVelocity")["$vector3"][0],expected);
+            assert_eq!(read("AssemblyAngularVelocity")["$vector3"][1],9.);
+        }
+    }
+}
+
+#[test]
 fn standalone_motion_on_arrival_respects_independent_revisions() {
     let frame = |x: f64| json!({"$cframe":{"position":[x,0.,0.],
         "rotation":[1.,0.,0.,0.,1.,0.,0.,0.,1.]}});
