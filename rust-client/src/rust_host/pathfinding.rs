@@ -2116,6 +2116,32 @@ impl ModifierZone {
 }
 
 #[test]
+fn shortcut_checks_use_the_combined_rate_on_a_thin_strip() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored,floor.Size,floor.Position=true,v(48,1,32),v(0,-.5,0)
+        local zone=Instance.new("Part",workspace)
+        zone.Anchored,zone.CanCollide,zone.Size,zone.Position=true,false,v(48,4,32),v(0,2,0)
+        Instance.new("PathfindingModifier",zone).Label="District"
+        local ice=Instance.new("Part",workspace)
+        ice.Anchored,ice.Size,ice.Position=true,v(.06,1,8),v(.37,-.5,0)
+        ice.Material=Enum.Material.Ice
+    "#).exec().unwrap();
+    let mut params = AgentParameters::default();
+    params.costs.insert("Ice".into(),50.);
+    for price in [100.,0.25] {
+        params.costs.insert("District".into(),price);
+        let nav = NavWorld::build(&ctx,&params,Bounds { low: [-20.;3], high: [20.;3] }).unwrap();
+        for z in [0.,8.] {
+            assert_eq!(walk_los_clear(&nav,&params,[-16.,0.,z],[16.,0.,z],price,"District"),
+                z==8., "zone rate {price}, z={z}");
+        }
+    }
+}
+
+#[test]
 fn floor_boundaries_charge_distance_in_either_direction() {
     let (lua, ctx, _) = super::pathfinding_tests::setup();
     lua.load(r#"
@@ -3538,28 +3564,38 @@ impl NavWorld {
             self.support_price(to[0], to[1], to[2], params, false)
                 .map_or(1., |(price,_,_)| price)
         };
-        let mut samples = self.zone_samples(from, to, params);
+        let samples = self.zone_samples(from, to, params);
         let count = samples.len() as f64;
         if !self.priced_floors {
             return (base * samples.sum::<f64>() / count) as f32;
         }
 
-        // Integrate floor crossings once per constant-price run. Averaging
-        // the two prices separately charges unrelated surfaces together.
+        let mut total = 0.;
+        Self::zone_runs(from, to, samples, |a,b,price,fraction| {
+            total += fraction * price * f64::from(self.walk_cost(a, b, base as f32));
+            false
+        });
+        total as f32
+    }
+
+    // Both search and smoothing must compare the combined price over
+    // the same stretch of floor. Stop early on a rejected shortcut.
+    fn zone_runs(from: [f64;3], to: [f64;3], mut samples: impl ExactSizeIterator<Item=f64>,
+        mut visit: impl FnMut([f64;3], [f64;3], f64, f64) -> bool) -> bool {
+        let count = samples.len() as f64;
         let mut price = samples.next().unwrap_or(1.);
         let mut start = 0.;
         let mut point = from;
-        let mut total = 0.;
         for (i, next) in samples.enumerate() {
             if next == price { continue; }
             let end = (i + 1) as f64 / count;
             let boundary = [0,1,2].map(|k| from[k] + end * (to[k]-from[k]));
-            total += (end-start) * price * f64::from(self.walk_cost(point, boundary, base as f32));
+            if visit(point, boundary, price, end-start) { return true; }
             start = end;
             point = boundary;
             price = next;
         }
-        (total + (1.-start) * price * f64::from(self.walk_cost(point, to, base as f32))) as f32
+        visit(point, to, price, 1.-start)
     }
 
     fn walk_cost(&self, from: [f64;3], to: [f64;3], destination: f32) -> f32 {
@@ -5163,12 +5199,19 @@ fn walk_los_clear(
     let step = probe_stride(nav, params.radius, (params.radius * 0.45).clamp(0.4, 0.9), p1, p2);
     let n = ((dist / step).ceil() as usize).max(2);
     if nav.crosses_forbidden_floor(p1,p2,n) { return false; }
+    let costly = |a,b,price:f64,fraction:f64| {
+        let samples = (fraction * n as f64).ceil().max(1.) as usize;
+        nav.floor_crossings(a, b, samples,
+            |c| c * price > max_allowed_cost + 1e-4, |_, lo, hi| hi > lo)
+    };
     if nav.priced_zones {
-        let start = nav.zone_price(p1,params);
-        if nav.zone_samples(p1,p2,params).any(|price| price > start) { return false; }
-    }
-    if nav.priced_floors && nav.floor_crossings(p1, p2, n,
-        |c| c > max_allowed_cost + 1e-4, |_, a, b| b > a) {
+        let samples = nav.zone_samples(p1,p2,params);
+        if nav.priced_floors {
+            if NavWorld::zone_runs(p1,p2,samples,costly) { return false; }
+        } else if samples.into_iter().any(|price| price > max_allowed_cost + 1e-4) {
+            return false;
+        }
+    } else if nav.priced_floors && costly(p1,p2,1.,1.) {
         return false;
     }
     for i in 1..n {

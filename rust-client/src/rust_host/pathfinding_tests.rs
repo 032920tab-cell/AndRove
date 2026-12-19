@@ -1992,6 +1992,40 @@ fn smoothing_preserves_cheaper_routes_between_same_material_endpoints() -> mlua:
 }
 
 #[test]
+fn smoothing_combines_floor_prices_with_zone_multipliers() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local v=Vector3.new
+        local function part(size,pos)
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,size,pos
+            return p
+        end
+        part(v(48,1,32),v(0,-.5,0))
+        local zone=part(v(48,4,32),v(0,2,0))
+        zone.CanCollide=false
+        Instance.new("PathfindingModifier",zone).Label="District"
+        -- Crossing adds 7.84 units of travel at the district rate,
+        -- more than the two diagonal approaches to a six-stud detour.
+        local strip=part(v(.16,1,8),v(.37,-.5,0))
+        strip.Material=Enum.Material.Ice
+        local function route(multiplier)
+            local p=game:GetService("PathfindingService"):CreatePath({
+                AgentCanJump=false,WaypointSpacing=math.huge,Costs={District=100*multiplier,Ice=50}
+            })
+            p:ComputeAsync(v(-16,1,0),v(16,1,0))
+            assert(p.Status==Enum.PathStatus.Success and p:CheckOcclusionAsync(1)==-1)
+            return p:GetWaypoints()
+        end
+        local z=0
+        for _,wp in route(1) do z=math.max(z,math.abs(wp.Position.Z)) end
+        assert(z>=4,"district price hid a more expensive ice crossing: "..z)
+        strip.Position=v(.37,-.5,10)
+        assert(#route(.0025)==2,"discount prevented smoothing on a uniform floor")
+    "#).exec()
+}
+
+#[test]
 fn expensive_pass_through_zones_between_grid_columns_affect_route_choice() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(r#"
