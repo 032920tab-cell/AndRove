@@ -5,6 +5,7 @@ mod sphere;
 mod box_cut;
 mod tilted;
 mod large;
+mod union;
 
 // Reuse the same cell intersections for terrain painting and displacement.
 // Brush centers are relative to the voxel's lower corner.
@@ -153,7 +154,7 @@ type Tank = ([f64; 3], [f64; 3]);
 
 #[derive(Default,Debug)]
 pub(crate) struct OwnedPool {
-    pub(crate) shell: Option<PoolMesh>,
+    shell: Option<PoolMesh>,
     grids: Vec<PoolGrid>,
 }
 

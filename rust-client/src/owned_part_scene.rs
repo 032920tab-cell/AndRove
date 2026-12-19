@@ -1371,7 +1371,7 @@ impl Scene {
     }
 
     fn add_terrain(&mut self,view:&WorldView, n:&ReadOnlyNode) -> Option<()> {
-        use crate::rust_host::geometry::{received_water_shell,terrain_voxels::water::PoolMesh};
+        use crate::rust_host::geometry::{received_water_shell,terrain_voxels::water::{PoolMesh,shell_tanks}};
         if n.property_bool("CanCollide")==Some(false) { return None; }
         let data=n.property("CollisionGeometry")?;
         let root=node_workspace(view,n)?;
@@ -1421,10 +1421,13 @@ impl Scene {
         } else {None};
         let mut shell=received_water_shell(&data,pose)?;
         if code==2048 {
+            if let Some(tanks)=shell_tanks(&shell) {
+                Arc::get_mut(self.pools.entry(root).or_default())?.add_grid(tanks);
+                return Some(());
+            }
             let mesh=PoolMesh::from_shell(&shell)?;
             let pool=Arc::get_mut(self.pools.entry(root).or_default())?;
-            if pool.shell.is_some() {return None;}
-            pool.shell=Some(mesh);
+            if pool.add_shell(mesh).is_none() {self.overflow=true;}
             return Some(());
         }
         // Pad flat axes only for broad-phase culling. The narrow phase
