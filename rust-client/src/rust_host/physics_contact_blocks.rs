@@ -336,7 +336,7 @@ mod tests {
                 &mut blocks,
                 None,
             );
-            let mut crossings = BTreeSet::new();
+            let mut crossings = SensorCrossings::new();
             swept_trigger_contacts(
                 &ctx,
                 &bodies,
@@ -348,10 +348,10 @@ mod tests {
                 bodies.iter().any(SimulatedAssembly::has_sensor),
                 &Default::default(),
                 false,
-                None,
+                false,
             );
             assert!(!contacts.is_empty() && !crossings.is_empty());
-            assert!(crossings.iter().any(|(a, _)| a.starts_with("extended-")));
+            assert!(crossings.keys().any(|(a, _)| a.starts_with("extended-")));
             (
                 contacts,
                 crossings,

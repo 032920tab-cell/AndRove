@@ -6287,14 +6287,11 @@ fn run_simulation(
             drive.step(ctx, &mut assemblies, colliders, h);
         }
         if trace {
-            let swept = if track_visits { &mut visits.current } else { &mut substep_contacts };
             swept_trigger_contacts(
-                ctx, &assemblies, colliders, &passive, swept, &mut blocks, h, moving_sensor, &no_collide,
-                visits.check_resting, track_visits.then_some(&mut visits.runs),
+                ctx, &assemblies, colliders, &passive, &mut visits.current, &mut blocks, h, moving_sensor, &no_collide,
+                visits.check_resting, track_visits,
             );
-            if track_visits {
-                visits.finish(substep, &mut substep_contacts);
-            }
+            visits.finish(substep,track_visits);
         }
     }
 
@@ -6419,7 +6416,8 @@ fn run_simulation(
         }
         substep_contacts
             .retain(|(a, b)| !fallen.contains(a) && !fallen.contains(b));
-        visits.repeated.retain(|(a, b)| !fallen.contains(a) && !fallen.contains(b));
+        visits.last.retain(|(a,b),_| !fallen.contains(a.as_ref()) && !fallen.contains(b.as_ref()));
+        visits.repeated.retain(|(a,b)| !fallen.contains(a.as_ref()) && !fallen.contains(b.as_ref()));
     }
 
     world::refresh_derived_properties(lua)?;
@@ -6681,7 +6679,7 @@ fn run_simulation(
         controller_contacts,
         &stepped,
         &substep_contacts,
-        &visits,
+        &mut visits,
         &no_collide,
         root_set,
         &graph,
@@ -6721,13 +6719,13 @@ fn swept_trigger_contacts(
     bodies: &[SimulatedAssembly],
     colliders: Colliders<'_>,
     passive: &Passives<'_>,
-    contacts: &mut BTreeSet<(String, String)>,
+    contacts: &mut SensorCrossings,
     blocks: &mut ContactBlocks,
     h: f64,
     triggers: bool,
     filter: &CollisionFilter,
     check_resting: bool,
-    mut runs: Option<&mut HashMap<TouchPair,(usize,bool,bool)>>,
+    track: bool,
 ) {
     // Equal translations normally need no sweep. During a multi-step
     // visit they can mean continued contact rather than separation.
@@ -6781,10 +6779,10 @@ fn swept_trigger_contacts(
                             let mut info=(0,false,false);
                             if area.overlaps(&bounds,TOUCH_MARGIN)
                                 && !filter.suppresses_touch(member.id,target.id)
-                                && spin::sensor_pair(ctx,body,member,other,target,h,runs.as_ref().map(|_|&mut info)) {
-                                if let Some(map)=runs.as_deref_mut().filter(|_|info.0>0) {
-                                    record_visits(map,contacts,member.id,target.id,info);
-                                } else {insert_ordered_pair(contacts,member.id,target.id);}
+                                && spin::sensor_pair(ctx,body,member,other,target,h,track.then_some(&mut info)) {
+                                if track && info.0>0 {
+                                    record_visits(ctx,contacts,member.id,target.id,info);
+                                } else {record_crossing(ctx,contacts,member.id,target.id);}
                             }
                         }
                         continue;
@@ -6795,14 +6793,14 @@ fn swept_trigger_contacts(
                     for target in targets {
                         let bounds = swept_member_bounds(other, target);
                         if !crosses(start, relative, bounds) || filter.suppresses_touch(member.id,target.id) { continue; }
-                        if let Some(map) = runs.as_deref_mut().filter(|_|body.local_mesh.is_some() || other.local_mesh.is_some()) {
+                        if track && (body.local_mesh.is_some() || other.local_mesh.is_some()) {
                             let a = body.local_geometry(ctx,member.id).map(|(_,m)|m);
                             let b = other.local_geometry(ctx,target.id).map(|(_,m)|m);
-                            if record_mesh_visits(map,contacts,member.id,target.id,
+                            if record_mesh_visits(ctx,contacts,member.id,target.id,
                                 precise::sensor(body,member),a,precise::sensor(other,target),b,relative) { continue; }
                         }
                         if precise::moving_crossing(ctx,body,member,other,target,relative) {
-                            insert_ordered_pair(contacts, &member.id, &target.id);
+                            record_crossing(ctx,contacts, &member.id, &target.id);
                         }
                     }
                 }
@@ -6812,7 +6810,7 @@ fn swept_trigger_contacts(
             }
             let mut terrain = TerrainVisits::default();
             let mut test = |col: &StaticCollider, meshes: &RefCell<precise::MeshCache>,
-                            contacts: &mut BTreeSet<TouchPair>| {
+                            contacts: &mut SensorCrossings| {
                 if member.can_collide && col.can_collide
                     && !excluded.is_some_and(|e| e.contains(&col.id)) {
                     return;
@@ -6821,56 +6819,55 @@ fn swept_trigger_contacts(
                     || filter.suppresses_touch(member.id,&col.id) {return;}
                 if rotating && col.shape & precise::MESH != 0 {
                     if let Some(mesh) = precise::MeshCache::lookup(meshes,ctx,col) {
-                        if let Some(map)=runs.as_deref_mut() {
+                        if track {
                             let post=geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,
                                 size:sub3(col.bounds.max,col.bounds.min),shape:1};
                             if let Some(info)=spin::sensor_visits(ctx,body,member,post,Some(&mesh)) {
-                                record_visits(map,contacts,member.id,&col.id,info);
+                                record_visits(ctx,contacts,member.id,&col.id,info);
                                 return;
                             }
                         }
                         if spin::sensor_mesh(body,member,&mesh,None,body.local_geometry(ctx,member.id).map(|(_,m)|m)) {
-                            insert_ordered_pair(contacts,member.id,&col.id);
+                            record_crossing(ctx,contacts,member.id,&col.id);
                         }
                         return;
                     }
                 }
                 if rotating && col.shape & precise::MESH == 0 {
                     let Some(p)=precise::posed(ctx,&col.id,col.shape,col.bounds) else {return};
-                    if let Some(map)=runs.as_deref_mut() {
+                    if track {
                         if ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
                             if terrain.collect_arc(col,p) { return; }
                         } else if let Some(info)=spin::sensor_visits(ctx,body,member,p,None) {
-                            record_visits(map,contacts,member.id,&col.id,info);
+                            record_visits(ctx,contacts,member.id,&col.id,info);
                             return;
                         }
                     }
                     if spin::sensor_fixed(ctx,body,member,p) {
-                        insert_ordered_pair(contacts,member.id,&col.id);
+                        record_crossing(ctx,contacts,member.id,&col.id);
                     }
                     return;
                 }
                 if !crosses(start, delta, col.bounds) { return; }
-                if runs.is_some() && ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
+                if track && ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
                     let part = precise::sensor(body,member);
                     let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
                     let target=precise::MeshCache::lookup(meshes,ctx,col);
                     if terrain.collect(ctx,col,part,source,target.as_deref(),delta) { return; }
                     // Unsupported mesh or exhausted work budget: keep the
                     // per-cell crossing test without guessing repeat counts.
-                } else if let Some(map) = runs.as_deref_mut()
-                    .filter(|_| body.local_mesh.is_some() || col.shape & precise::MESH != 0) {
+                } else if track && (body.local_mesh.is_some() || col.shape & precise::MESH != 0) {
                     let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
                     let fixed = precise::MeshCache::lookup(meshes,ctx,col);
                     // Scene meshes are already posed in world space.
                     let post = if fixed.is_some() {
                         Some(geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,size:[1.;3],shape:1})
                     } else { precise::posed(ctx,&col.id,col.shape,col.bounds) };
-                    if post.is_some_and(|p| record_mesh_visits(map,contacts,member.id,&col.id,
+                    if post.is_some_and(|p| record_mesh_visits(ctx,contacts,member.id,&col.id,
                         precise::sensor(body,member),source,p,fixed.as_deref(),delta)) { return; }
                 }
                 if precise::fixed_crossing(ctx,meshes,body,member.id,precise::sensor(body,member),col,delta) {
-                    insert_ordered_pair(contacts, &member.id, &col.id);
+                    record_crossing(ctx,contacts, &member.id, &col.id);
                 }
             };
             if member.can_collide && excluded.is_none() {
@@ -6891,10 +6888,10 @@ fn swept_trigger_contacts(
                         test(&col,&passive.meshes,contacts);
                     }
                 }
-                contacts.len() < MAX_ACTIVE_TOUCHES
+                contacts.len() < MAX_SWEEP_PAIRS
             });
-            if let Some(map) = runs.as_deref_mut() {
-                terrain.finish(ctx,body,member,map,contacts);
+            if track {
+                terrain.finish(ctx,body,member,contacts);
             }
         }
     }
@@ -9503,28 +9500,28 @@ impl TerrainVisits {
     }
 
     fn finish(mut self, ctx:&world::WorldRef, body:&SimulatedAssembly, part:MemberView<'_>,
-        runs: &mut HashMap<TouchPair,(usize,bool,bool)>, contacts: &mut BTreeSet<TouchPair>,
+        contacts: &mut SensorCrossings,
     ) {
         let Some(id) = self.id else { return };
         let member = part.id;
         if !self.cells.is_empty() {
             if !self.overflow {
                 if let Some(info) = spin::terrain_visits(ctx,body,part,&self.cells) {
-                    record_visits(runs,contacts,member,&id,info);
+                    record_visits(ctx,contacts,member,&id,info);
                     return;
                 }
             }
             if self.cells.iter().any(|&cell| spin::sensor_fixed(ctx,body,part,cell)) {
-                insert_ordered_pair(contacts,member,&id);
+                record_crossing(ctx,contacts,member,&id);
             }
             return;
         }
         if self.intervals.is_empty() { return; }
         if let Some(length) = self.length {
             let info = geometry::FixedGeometry::merged_visits(&mut self.intervals,length);
-            record_visits(runs,contacts,member,&id,info);
+            record_visits(ctx,contacts,member,&id,info);
         } else {
-            insert_ordered_pair(contacts,member,&id);
+            record_crossing(ctx,contacts,member,&id);
         }
     }
 }
@@ -9545,58 +9542,63 @@ struct ContactSample {
 }
 
 fn record_mesh_visits(
-    runs:&mut HashMap<TouchPair,(usize,bool,bool)>, contacts:&mut BTreeSet<TouchPair>,
+    ctx:&world::WorldRef, contacts:&mut SensorCrossings,
     a:&str, b:&str, part:geometry::PosedPrimitive, source:Option<&geometry::FixedGeometry>,
     post:geometry::PosedPrimitive, target:Option<&geometry::FixedGeometry>, delta:[f64;3],
 ) -> bool {
     if source.is_none() && target.is_none() { return false; }
     let Some(info) = geometry::FixedGeometry::translation_visits(
         &part,source,add3(part.position,delta),&post,target) else {return false};
-    record_visits(runs,contacts,a,b,info);
+    record_visits(ctx,contacts,a,b,info);
     true
 }
 
-fn record_visits(runs:&mut HashMap<TouchPair,(usize,bool,bool)>,contacts:&mut BTreeSet<TouchPair>,
-    a:&str,b:&str,info:(usize,bool,bool)) {
-    if info.0 != 0 && contacts.len() < MAX_ACTIVE_TOUCHES {
-        let pair = if a<b {(a.to_owned(),b.to_owned())} else {(b.to_owned(),a.to_owned())};
-        contacts.insert(pair.clone());
-        runs.insert(pair,info);
-    }
+// Share endpoint IDs and keep one record per swept pair, including the
+// interval flags for meshes. Impacts have an independent work budget.
+const MAX_SWEEP_PAIRS: usize = 65_536;
+type SensorCrossings = std::collections::BTreeMap<PersistentPair,(usize,bool,bool)>;
+
+fn record_crossing(ctx:&world::WorldRef, contacts:&mut SensorCrossings, a:&str,b:&str) {
+    record_visits(ctx,contacts,a,b,(1,true,true));
 }
 
-// A swept hit spanning adjacent substeps is one visit. A later sweep
-// after a gap closes and reopens the pair, even if both visits are over
-// by the time final contacts are published.
+fn record_visits(ctx:&world::WorldRef, contacts:&mut SensorCrossings,
+    a:&str,b:&str,info:(usize,bool,bool)) {
+    if info.0==0 || contacts.len()>=MAX_SWEEP_PAIRS || a==b {return;}
+    let w=ctx.borrow();
+    let shared=|id:&str|w.nodes.shared_id(id).unwrap_or_else(||Arc::from(id));
+    let pair=if a<b {(shared(a),shared(b))} else {(shared(b),shared(a))};
+    contacts.insert(pair,info);
+}
+
 #[derive(Default)]
 struct SensorVisits {
     check_resting: bool,
-    current: BTreeSet<TouchPair>,
-    last: HashMap<TouchPair, (usize,bool)>,
-    runs: HashMap<TouchPair, (usize,bool,bool)>,
-    repeated: Vec<TouchPair>,
+    current: SensorCrossings,
+    last: std::collections::BTreeMap<PersistentPair,(usize,bool)>,
+    repeated: Vec<PersistentPair>,
 }
 
 impl SensorVisits {
-    fn finish(&mut self, step: usize, contacts: &mut BTreeSet<TouchPair>) {
-        // Once a substep has no sensor contacts, the next stationary
-        // interval cannot extend a visit. Resume the motion-only fast path.
-        self.check_resting = !self.current.is_empty();
-        for pair in std::mem::take(&mut self.current) {
-            let (count,starts,ends) = self.runs.remove(&pair).unwrap_or((1,true,true));
-            let mut repeats = count-1;
-            if let Some((last,held)) = self.last.get_mut(&pair) {
-                repeats += usize::from(step > *last + 1 || !*held || !starts);
-                (*last,*held) = (step,ends);
-            } else if contacts.len() < MAX_ACTIVE_TOUCHES {
-                contacts.insert(pair.clone());
-                if repeats == 0 {
-                    self.last.insert(pair, (step,ends));
+    fn finish(&mut self, step:usize, track:bool) {
+        // Adjacent substeps continue the same visit only if contact
+        // persists at both sides of the substep boundary.
+        self.check_resting=track && !self.current.is_empty();
+        for (pair,(count,starts,ends)) in std::mem::take(&mut self.current) {
+            let mut repeats=count-1;
+            if let Some((last,held))=self.last.get_mut(&pair) {
+                repeats+=usize::from(step>*last+1 || !*held || !starts);
+                (*last,*held)=(step,ends);
+            } else if self.last.len()<MAX_SWEEP_PAIRS {
+                if repeats==0 {
+                    self.last.insert(pair,(step,ends));
                     continue;
                 }
-                self.last.insert(pair.clone(), (step,ends));
+                self.last.insert(pair.clone(),(step,ends));
+            } else { continue; }
+            if track && repeats>0 {
+                self.repeated.extend(std::iter::repeat_n(pair,repeats.min(MAX_SWEEP_PAIRS-self.repeated.len())));
             }
-            self.repeated.extend(std::iter::repeat_n(pair,repeats.min(MAX_ACTIVE_TOUCHES-self.repeated.len())));
         }
     }
 }
@@ -9614,7 +9616,7 @@ fn process_touch_events(
     controller_contacts: Vec<physics_walk::ControllerContact>,
     stepped: &HashSet<&str, foldhash::fast::RandomState>,
     substep_contacts: &BTreeSet<(String, String)>,
-    visits: &SensorVisits,
+    visits: &mut SensorVisits,
     filter: &CollisionFilter,
     root_set: &RootSet,
     graph: &joint_graph::Graph,
@@ -9738,9 +9740,14 @@ fn process_touch_events(
             .difference(&new_overlaps)
             .cloned()
             .collect();
+        let mut transient=std::mem::take(&mut visits.last);
         for (a,b) in substep_contacts {
-            let Some(pair)=persistent_pair(&ctx.borrow(),a,b) else {continue};
-            if !previous.contains(&pair) && !new_overlaps.contains(&pair) && !suppress(a,b) {
+            if let Some(pair)=persistent_pair(&ctx.borrow(),a,b) {
+                transient.entry(pair).or_default();
+            }
+        }
+        for pair in transient.into_keys() {
+            if !previous.contains(&pair) && !new_overlaps.contains(&pair) && !suppress(&pair.0,&pair.1) {
                 began.push(pair.clone());
                 ended.push(pair);
             }
@@ -9767,8 +9774,8 @@ fn process_touch_events(
     for (a, b) in began {
         fire_pair_touch(lua, ctx, &a, &b, "Touched")?;
     }
-    for pair @ (a, b) in &visits.repeated {
-        if substep_contacts.contains(pair) && !suppress(a,b) {
+    for (a, b) in &visits.repeated {
+        if !suppress(a,b) {
             fire_pair_touch(lua, ctx, a, b, "TouchEnded")?;
             fire_pair_touch(lua, ctx, a, b, "Touched")?;
         }
@@ -15876,6 +15883,39 @@ mod tests {
         world::set_engine_property(&ctx,"ws","CollisionGroups",json!(blocked),None).unwrap();
         patch(json!({"CollisionGroupData":{"$bytes_hex":"invalid"}}));
         lua.load("assert(not hit(), 'received matrix lost priority')").exec().unwrap();
+    }
+
+    #[test]
+    fn dense_transient_crossings_reach_every_sensor_once() {
+        let (lua,ctx,sched)=setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            probes,entered,exited={},{},{}
+            for i=1,65 do
+                local s=Instance.new("Part",workspace)
+                s.Anchored=true
+                s.CanCollide=false
+                s.Size=Vector3.new(266,1,4)
+                s.Position=Vector3.new(130,30,0)
+                entered[i],exited[i]=0,0
+                s.Touched:Connect(function() entered[i]+=1 end)
+                s.TouchEnded:Connect(function() exited[i]+=1 end)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.one
+                p.Position=Vector3.new(i*4,20,0)
+                p.AssemblyLinearVelocity=Vector3.yAxis*5000
+                probes[i]=p
+            end
+            workspace:StepPhysics(.004,probes)
+        "#).exec().unwrap();
+        assert_eq!(contact_count(&lua,&ctx,"ws"),0);
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty());
+        lua.load(r#"
+            for i=1,65 do
+                assert(entered[i]==65 and exited[i]==65, i..":"..entered[i].."/"..exited[i])
+            end
+        "#).exec().unwrap();
     }
 
     #[test]
