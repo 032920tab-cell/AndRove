@@ -2586,6 +2586,9 @@ impl ColliderMemo {
         world.floor_grids = std::mem::take(&mut self.floor_grids);
         if !self.water_runs.is_empty() || !self.pools.is_empty() {
             let mut water = CollisionWorld::new(std::mem::take(&mut self.water_runs));
+            if self.terrain_ids.len() > 1 && water.len() > 1 {
+                water = water.disjoint_water();
+            }
             water.pools = std::mem::take(&mut self.pools);
             world.water = Some(Arc::new(water));
         }
@@ -10758,6 +10761,29 @@ mod tests {
                 let expected = 0.5*128./255. + (128.*128. - overlap_area)*32./(512.*256.*2.*z);
                 assert!((depth-expected).abs() < 1e-9, "nested={nested} z={z}: {depth} vs {expected}");
             }
+        }
+    }
+
+    #[test]
+    fn overlapping_water_sources_count_shared_tanks_once() {
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        for reverse in [false,true] {
+            let mut memo = ColliderMemo::default();
+            let mut boxes = [
+                ([0.;3],[6.,4.,4.]),
+                ([2.,2.,2.],[8.,6.,6.]),
+                ([2.,2.,2.],[8.,6.,6.]),
+            ];
+            if reverse { boxes.reverse(); }
+            memo.terrain_ids = vec!["a".into(), "b".into(), "c".into()];
+            for (lo,hi) in boxes {
+                memo.water_runs.push(Collider::from_aabb(Aabb::new(lo,hi).unwrap()).unwrap());
+            }
+            sim.set_surfaces(memo.finish_world(Vec::new()));
+            let wet = sim.immersion([4.;3],[4.;3]);
+            assert!((wet-(96.+96.-16.)/512.).abs()<1e-12,"reverse={reverse}: {wet}");
+            assert_eq!(sim.immersion([4.,3.,3.],[1.;3]),1.);
+            assert_eq!(sim.immersion([1.,5.,5.],[1.;3]),0.);
         }
     }
 

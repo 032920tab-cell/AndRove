@@ -1078,6 +1078,70 @@ fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
 }
 
 impl CollisionWorld {
+    // Different terrain sources can contribute overlapping runs. Subtract
+    // earlier original boxes (not their fragments) from each later one,
+    // once at build time, so the swimmer and rewind both see disjoint runs.
+    pub(crate) fn disjoint_water(self) -> Self {
+        let mut nearby = Vec::new();
+        let mut pieces = Vec::new();
+        let mut next = Vec::new();
+        let mut result = Vec::new();
+        let mut budget = 1_048_576usize;
+        for (index, tank) in self.colliders.iter().enumerate() {
+            self.query(tank.minimum, tank.maximum, &mut nearby);
+            if nearby.len() > budget { return self; }
+            budget -= nearby.len();
+            pieces.clear();
+            pieces.push((tank.minimum, tank.maximum));
+            for &id in &nearby {
+                if id as usize >= index { continue; }
+                let other = self.collider(id);
+                let overlaps = |a: Vec3, b: Vec3| (0..3).all(|i|
+                    a[i] < other.maximum[i] && b[i] > other.minimum[i]);
+                if !overlaps(tank.minimum, tank.maximum) { continue; }
+                // Keep the original index intact on pathological fragmentation.
+                if pieces.len() > budget { return self; }
+                budget -= pieces.len();
+                for (mut a, mut b) in pieces.drain(..) {
+                    if !overlaps(a,b) {
+                        next.push((a,b));
+                        continue;
+                    }
+                    for i in 0..3 {
+                        if a[i] < other.minimum[i] {
+                            let mut end = b;
+                            end[i] = other.minimum[i];
+                            next.push((a,end));
+                            a[i] = end[i];
+                        }
+                        if b[i] > other.maximum[i] {
+                            let mut start = a;
+                            start[i] = other.maximum[i];
+                            next.push((start,b));
+                            b[i] = start[i];
+                        }
+                    }
+                }
+                std::mem::swap(&mut pieces, &mut next);
+                if pieces.is_empty() { break; }
+            }
+            let retained = if result.is_empty() { index } else { result.len() };
+            if retained + pieces.len() > 65_536 { return self; }
+            if pieces.as_slice() == [(tank.minimum, tank.maximum)] {
+                if !result.is_empty() { result.push(*tank); }
+                continue;
+            }
+            if result.is_empty() { result.extend_from_slice(&self.colliders[..index]); }
+            for &(a,b) in &pieces {
+                let Some(piece) = Aabb::new(a,b).ok().and_then(Collider::from_aabb) else {
+                    return self;
+                };
+                result.push(piece);
+            }
+        }
+        if result.is_empty() { self } else { Self::new(result) }
+    }
+
     pub(crate) fn water_shell_fraction(&self, lo: Vec3, hi: Vec3) -> f64 {
         self.pools.iter().filter(|pool| pool.overlaps(lo,hi))
             .map(|pool| pool.fraction(lo,hi)).sum::<f64>().clamp(0.,1.)
