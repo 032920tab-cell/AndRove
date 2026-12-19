@@ -3832,9 +3832,10 @@ fn tangential_plane_motion_sleeps_only_when_the_reaction_stays_centered() {
         tests::pump_frames(&lua,&ctx,&sched,8,1./60.);
         lua.load("base.AssemblyLinearVelocity = Vector3.xAxis * 12").exec().unwrap();
         if moving_tip {
+            // The second gravity half-step acts at the displaced point.
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+            lua.load("assert(body.AssemblyAngularVelocity.Z > 0.001)").exec().unwrap();
             if automatic {
-                tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
-                lua.load("assert(body.AssemblyAngularVelocity.Magnitude < 1e-6)").exec().unwrap();
                 tests::pump_frames(&lua,&ctx,&sched,1,1./15.);
             } else {
                 lua.load("workspace:StepPhysics(1/15)").exec().unwrap();
@@ -3967,7 +3968,12 @@ fn rotating_planes_and_rod_cones_pick_up_idle_bodies_on_later_samples() {
             end
         "#).exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
-        lua.load("for i,t in cases do assert(t[2].AssemblyLinearVelocity.Magnitude<1e-5,i) end").exec().unwrap();
+        lua.load(r#"
+            for i,t in cases do
+                local speed=t[2].AssemblyLinearVelocity.Magnitude
+                if i%2==1 then assert(speed>.001,i) else assert(speed<1e-5,i) end
+            end
+        "#).exec().unwrap();
         if automatic {
             tests::pump_frames(&lua, &ctx, &sched, 1, 1./15.);
         } else {
@@ -3985,6 +3991,40 @@ fn rotating_planes_and_rod_cones_pick_up_idle_bodies_on_later_samples() {
     };
     let expected = simulate(false);
     assert_eq!(simulate(true), expected);
+}
+
+#[test]
+fn moving_plane_transfers_normal_travel_without_surface_drag() {
+    run(r#"
+        for _,reverse in {false,true} do
+            for _,dt in {1/60,1/15} do
+                local base,a=body(0)
+                local tip,b=body(0)
+                base.Anchored=reverse
+                base.AssemblyLinearVelocity=v(6,12,-3)
+                tip.AssemblyLinearVelocity=v(0,-2,4)
+                local joint=Instance.new("PlaneConstraint",workspace)
+                joint.Attachment0,joint.Attachment1=if reverse then b else a,if reverse then a else b
+                workspace:StepPhysics(dt,{tip})
+                if reverse then
+                    -- The moving point applies its impulse off center on
+                    -- the free plane. Match normal velocity at that point.
+                    local point=base.Position+base.AssemblyLinearVelocity*dt
+                    local n=b.WorldAxis
+                    assert(math.abs(n:Dot(point-b.WorldPosition))<1e-4,"point on plane")
+                    assert(math.abs(n:Dot(tip:GetVelocityAtPosition(point)-base.AssemblyLinearVelocity))<1e-4,"normal speed")
+                    assert(tip.AssemblyAngularVelocity.Magnitude>.1)
+                else
+                    near(tip.Position,v(0,50,0)+v(6,-2,4)*dt,"plane travel")
+                    near(tip.AssemblyLinearVelocity,v(6,-2,4),"plane velocity")
+                end
+                near(base.Position,v(0,50,0),"excluded support")
+                joint:Destroy()
+                base:Destroy()
+                tip:Destroy()
+            end
+        end
+    "#)
 }
 
 #[test]
@@ -4006,7 +4046,11 @@ fn rotating_plane_wakes_at_the_projected_point() {
     lua.load("base.AssemblyAngularVelocity = Vector3.new(0,0,2)").exec().unwrap();
     tests::pump_frames(&lua, &ctx, &sched, 1, 1./60.);
     lua.load(r#"
-        assert(math.abs(tip.AssemblyLinearVelocity.X+6)<1e-4,tostring(tip.AssemblyLinearVelocity))
+        local normal=CFrame.Angles(0,0,2/60).RightVector
+        local offset=tip.Position-base.Position
+        assert(math.abs(offset:Dot(normal))<1e-5)
+        local speed=base.AssemblyAngularVelocity:Cross(offset):Dot(normal)
+        assert((tip.AssemblyLinearVelocity-normal*speed).Magnitude<1e-4,tostring(tip.AssemblyLinearVelocity))
     "#).exec().unwrap();
 }
 

@@ -3274,7 +3274,7 @@ fn moving_support_load(
             }
             // Test the same virtual pin samples as the solver without
             // advancing the anchored part or waking a still-slack joint.
-            // Single-step frames all sample the same initial pose.
+            // Plane projection also samples the end of the last substep.
             *idle_support_dt = Some(dt);
             let steps = substep_count(dt);
             let h = dt / steps as f64;
@@ -3285,13 +3285,14 @@ fn moving_support_load(
             } else {
                 (lo - distance_stop_tolerance(lo), hi + distance_stop_tolerance(hi))
             };
-            let linear = if steps > 1 && angular != [0.; 3] {
+            let samples = steps + usize::from(plane);
+            let linear = if samples > 1 && angular != [0.; 3] {
                 read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default()
             } else { velocity };
             let mut offset = delta;
             let mut speed = velocity;
             let mut basis = frame;
-            for step in 0..steps {
+            for step in 0..samples {
                 if step > 0 {
                     let travel = advance_support(&mut basis, angular, Some((&mut speed, linear)), h);
                     offset = sub3(offset, travel);
@@ -5495,7 +5496,8 @@ fn run_simulation(
                             .motor(ctx, &spec.id, parts[0], parts[1], Some((&member_lookup, &assemblies)));
                     }
                 }
-                if may_substep || spec.has_pivot_pin() || cylinder::AngularImpact::enabled(&spec.kind) {
+                if may_substep || spec.has_pivot_pin() || matches!(spec.kind, ConstraintKind::Plane)
+                    || cylinder::AngularImpact::enabled(&spec.kind) {
                     for (side, ep) in [&spec.ep0, &spec.ep1].into_iter().enumerate() {
                         let ConstraintEndpoint::Static { velocity, angular, .. } = ep else { continue };
                         if *angular == [0.; 3] && *velocity == [0.; 3] { continue; }
@@ -5673,9 +5675,9 @@ fn run_simulation(
                 return false;
             }
         }
-        // Pivots and rails project against the final support frame,
+        // Pivots, planes and rails project against the final support frame,
         // including unrestricted rails with no stop to predict.
-        if mc.has_pivot_pin() || matches!(mc.kind, ConstraintKind::Prismatic { .. })
+        if mc.has_pivot_pin() || matches!(mc.kind, ConstraintKind::Prismatic { .. } | ConstraintKind::Plane)
             || pendulums.binary_search(&index).is_ok() || spring_stops.binary_search(&index).is_ok() {
             end_pins.push((index, side, linear));
             false
