@@ -277,6 +277,77 @@ fn worker_pivot_inputs_replay_in_order_and_reject_deleted_primary_targets() {
 }
 
 #[test]
+fn worker_ground_sensor_range_cannot_reactivate_a_lost_floor() {
+    let (lua, root, worker, actor) = setup_worlds();
+    lua.load(r#"
+        -- The shared fixture's partial Part has no collision geometry.
+        workspace.Part.Parent=nil
+        local floor=Instance.new("Part",workspace)
+        floor.Anchored=true
+        floor.Size=Vector3.new(20,1,20)
+        floor.Position=Vector3.new(0,49.5,0)
+        local p=Instance.new("Part",workspace)
+        p.Position=Vector3.new(0,53,0)
+        local m=Instance.new("ControllerManager",workspace)
+        m.RootPart=p
+        g=Instance.new("GroundController",m)
+        g.GroundOffset=3
+        s=Instance.new("ControllerPartSensor",p)
+        s.SearchDistance=5
+        m.GroundSensor=s
+        m.ActiveController=g
+        assert(g.Active)
+    "#).exec().unwrap();
+    let id = world::instance_id(&lua.globals().get::<Value>("s").unwrap()).unwrap();
+    actor.borrow_mut().sync_actor_fork(&root.borrow());
+    worker.globals().set("sensor", actor_instance(&worker, &actor, &id)).unwrap();
+    worker.load("sensor.SearchDistance=8").exec().unwrap();
+    world::set_engine_property(&root, &id, "SearchDistance", json!(1), None).unwrap();
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert_eq!(report.conflicts.len(), 1);
+    lua.load("assert(not g.Active)").exec().unwrap();
+    worker.load("assert(sensor.SearchDistance==1)").exec().unwrap();
+}
+
+#[test]
+fn worker_controller_edits_respect_newer_motion_inputs() {
+    for (target, key, edit, value, speed) in [
+        ("m", "MovingDirection", "-Vector3.xAxis", json!({"$vector3":[1,0,0]}), 12.0),
+        ("a", "MoveSpeedFactor", "0", json!(0.5), 6.0),
+        ("a", "MoveMaxForce", "0", json!(20000), 12.0),
+    ] {
+        let (lua, root, worker, actor) = setup_worlds();
+        lua.load(r#"
+            workspace.Gravity=0
+            p=Instance.new("Part",workspace)
+            p.Position=Vector3.yAxis*100
+            m=Instance.new("ControllerManager",workspace)
+            m.RootPart=p
+            m.BaseMoveSpeed=12
+            m.MovingDirection=Vector3.xAxis
+            a=Instance.new("AirController",m)
+            a.MoveMaxForce=10000
+            m.ActiveController=a
+        "#).exec().unwrap();
+        if key == "MovingDirection" {
+            lua.load("m.MovingDirection=Vector3.zero").exec().unwrap();
+        }
+        let id = world::instance_id(&lua.globals().get::<Value>(target).unwrap()).unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.globals().set("target", actor_instance(&worker, &actor, &id)).unwrap();
+        worker.load(format!("target.{key}={edit}")).exec().unwrap();
+        world::set_engine_property(&root, &id, key, value, None).unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, 0, "{key}");
+        assert_eq!(report.conflicts.len(), 1);
+        lua.load(format!(r#"
+            workspace:StepPhysics(.05,{{p}})
+            assert(math.abs(p.AssemblyLinearVelocity.X-{speed})<.01,tostring(p.AssemblyLinearVelocity))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn worker_constraint_settings_check_only_the_edited_input() {
     for change in ["Length", "Enabled", "Thickness"] {
         let (lua, root, worker, actor) = setup_worlds();

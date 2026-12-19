@@ -4364,11 +4364,14 @@ fn interned_or_owned_class(class: &str) -> std::borrow::Cow<'static, str> {
 // metadata such as names or tags. This includes legacy BodyMover aliases
 // after the setter has canonicalized them.
 fn actuator_input(class: &str, key: &str) -> bool {
-    let physics_class = |name: &str| {
-        class_is_a(name, "Constraint") || class_is_a(name, "BodyMover")
-    };
-    physics_class(class) && super::reflection::property(class, key)
-        .is_some_and(|(owner, _)| physics_class(owner.name))
+    // Look up the declaring class once, including inherited controller
+    // properties such as MoveSpeedFactor and sensor update settings.
+    super::reflection::property(class, key).is_some_and(|(owner, _)| {
+        class_chain(owner.name).iter().any(|base| matches!(
+            base.as_str(),
+            "Constraint" | "BodyMover" | "ControllerManager" | "ControllerBase" | "SensorBase"
+        ))
+    })
 }
 
 fn mover_property<'a>(class: &str, key: &'a str) -> &'a str {
