@@ -287,7 +287,7 @@ impl Frame {
         self.impacts.sort_unstable_by(|a,b|a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)));
         for (pair,time,approached) in self.impacts.drain(..) {
             let t=step as f64+(1.+(time-end)/h).clamp(0.,1.);
-            if let Some((start,stop))=visits.impacts.get_mut(&pair) {
+            if let Some((start,stop,_))=visits.impacts.get_mut(&pair) {
                 // Only a fresh approach through open space proves separation.
                 // Duplicate faces and resting support samples stay one visit.
                 if approached && t>*stop+1e-8 && visits.impact_gaps.len()<MAX_PATCHES {
@@ -296,7 +296,7 @@ impl Frame {
                 *start=start.min(t);
                 *stop=stop.max(t);
             } else if visits.impacts.len()<MAX_ACTIVE_TOUCHES {
-                visits.impacts.insert(pair,(t,t));
+                visits.impacts.insert(pair,(t,t,approached));
             }
         }
     }

@@ -9649,7 +9649,8 @@ fn sweep_pair(ctx:&world::WorldRef, contacts:&SensorCrossings,
 
 #[derive(Default)]
 struct SensorVisits {
-    impacts: std::collections::BTreeMap<PersistentPair,(f64,f64)>,
+    // First and last sample, and whether the first impact followed free travel.
+    impacts: std::collections::BTreeMap<PersistentPair,(f64,f64,bool)>,
     impact_gaps: Vec<(PersistentPair,f64,f64)>,
     separated: BTreeSet<PersistentPair>,
     check_resting: bool,
@@ -9861,7 +9862,16 @@ fn process_touch_events(
         // Summary patches also include non-touchable contacts.
         for (a,b) in substep_contacts {
             if let Some(pair)=persistent_pair(&ctx.borrow(),a,b) {
-                let (start,end)=visits.impacts.get(&pair).copied().unwrap_or((0.,f64::INFINITY));
+                let (start,end,approached)=visits.impacts.get(&pair).copied()
+                    .unwrap_or((0.,f64::INFINITY,false));
+                // A frame can end exactly on a rebound. The pair is still
+                // active, but a later approach across open space is a new visit.
+                if approached && start>0. && previous.contains(&pair)
+                    && !transient.contains_key(&pair) && !suppress(a,b) {
+                    events.push((0.,false,pair.clone()));
+                    events.push((start,true,pair.clone()));
+                    visits.separated.remove(&pair);
+                }
                 transient.entry(pair).or_insert((0,false,start,end));
             }
         }
@@ -14627,6 +14637,45 @@ mod tests {
             let poll=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
             assert!(poll.errors.is_empty());
             assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+B-B+L-L+B-B","dt={dt}");
+        }
+    }
+
+    #[test]
+    fn wall_bounce_on_frame_boundary_keeps_return_visit() {
+        for split in [false,true] {
+            let (lua,_ctx,sched)=setup_world(vec![]);
+            lua.globals().set("split",split).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local function part(x,name)
+                    local p=Instance.new("Part",workspace)
+                    p.Name=name
+                    p.Size=Vector3.one
+                    p.Position=Vector3.new(x,40,0)
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
+                    p.Anchored=x~=0
+                    return p
+                end
+                part(-1.5,"L")
+                local right=part(1.5,"R")
+                local ball=part(0,"P")
+                ball.Shape=Enum.PartType.Ball
+                ball.AssemblyLinearVelocity=Vector3.xAxis*1024
+                seen=""
+                ball.Touched:Connect(function(o) seen..="+"..o.Name end)
+                ball.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                if split then
+                    workspace:StepPhysics(0.5/1024,{ball})
+                    assert(ball:GetTouchingParts()[1]==right)
+                    workspace:StepPhysics(2.5/1024,{ball})
+                else
+                    workspace:StepPhysics(3/1024,{ball})
+                end
+                assert(#ball:GetTouchingParts()==0)
+            "#).exec().unwrap();
+            let poll=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(poll.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+R-R+L-L+R-R","split={split}");
         }
     }
 
