@@ -161,6 +161,50 @@ pub(crate) struct PoolMesh {
     index: Vec<PoolBranch>,
 }
 
+// Small immutable shells in prediction history share vertices instead
+// of retaining a full spatial index and three vectors per triangle.
+#[derive(Debug)]
+pub(crate) struct ReplayShell {
+    vertices: Box<[Vector]>,
+    triangles: Box<[[u8;3]]>,
+    winding: f64,
+}
+
+impl ReplayShell {
+    pub(crate) fn capture(pool: &PoolMesh) -> Option<Self> {
+        if pool.faces.len() > 32 || !pool.drained.is_empty() { return None; }
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::with_capacity(pool.faces.len());
+        for face in &pool.faces {
+            let mut indices = [0;3];
+            for (slot, point) in indices.iter_mut().zip(face) {
+                let index = vertices.iter().position(|v| v == point).unwrap_or_else(|| {
+                    vertices.push(*point);
+                    vertices.len() - 1
+                });
+                if index >= 16 { return None; }
+                *slot = index as u8;
+            }
+            triangles.push(indices);
+        }
+        Some(Self { vertices: vertices.into_boxed_slice(),
+            triangles: triangles.into_boxed_slice(), winding: pool.winding })
+    }
+
+    pub(crate) fn restore(&self) -> PoolMesh {
+        let mut low = [f64::INFINITY;3];
+        let mut high = [f64::NEG_INFINITY;3];
+        for v in &self.vertices {
+            for i in 0..3 {
+                low[i] = low[i].min(v[i]);
+                high[i] = high[i].max(v[i]);
+            }
+        }
+        let faces = self.triangles.iter().map(|t| t.map(|i| self.vertices[i as usize])).collect();
+        PoolMesh { low, high, faces, winding: self.winding, drained: Vec::new(), index: Vec::new() }
+    }
+}
+
 // Preorder layout: rejecting a branch skips both its faces and descendants.
 #[derive(Debug)]
 struct PoolBranch {

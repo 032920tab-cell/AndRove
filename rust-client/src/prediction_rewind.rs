@@ -265,6 +265,8 @@ enum PoolFrame {
     Dry,
     Index(PoolIndex),
     Tanks(Box<[rove_client_core::physics::Aabb]>),
+    Mixed(Box<(Box<[rove_client_core::physics::Aabb]>,
+        crate::rust_host::geometry::terrain_voxels::water::ReplayShell)>),
     Expired,
 }
 
@@ -273,7 +275,7 @@ impl PoolFrame {
         // Bound both the work per eviction and the retained history size.
         // Only merge complete coincident faces: never bridge a dry channel
         // or turn a stepped shoreline into a solid rectangular pool.
-        if !index.pools.is_empty() || index.len() > 256 {
+        if index.pools.len() > 1 || index.len() > 256 {
             return Self::Expired;
         }
         let mut boxes = index.aabbs();
@@ -300,13 +302,25 @@ impl PoolFrame {
                 }
             });
         }
-        if boxes.len() <= 8 { Self::Tanks(boxes.into_boxed_slice()) } else { Self::Expired }
+        if boxes.len() > 8 { return Self::Expired; }
+        let bounds = boxes.into_boxed_slice();
+        if let Some(pool) = index.pools.first() {
+            use crate::rust_host::geometry::terrain_voxels::water::ReplayShell;
+            let Some(shell) = ReplayShell::capture(pool) else { return Self::Expired };
+            return Self::Mixed(Box::new((bounds, shell)));
+        }
+        Self::Tanks(bounds)
     }
 
     fn restore(&self) -> Option<Option<PoolIndex>> {
         match self {
             Self::Dry => Some(None),
             Self::Index(pool) => Some(Some(pool.clone())),
+            Self::Mixed(scene) => {
+                let mut water = crate::collision_world::CollisionWorld::from_aabbs(&scene.0);
+                water.pools.push(scene.1.restore());
+                Some(Some(std::sync::Arc::new(water)))
+            }
             Self::Tanks(bounds) => Some(Some(std::sync::Arc::new(
                 crate::collision_world::CollisionWorld::from_aabbs(bounds)))),
             Self::Expired => None,
@@ -1628,6 +1642,29 @@ mod tests {
         assert_eq!(rewind.replayed_steps,16);
         assert_eq!(sim.state.center[1],expected);
         assert_eq!(sim.motion.state,crate::humanoid_motion::SWIMMING);
+    }
+
+    #[test]
+    fn compact_replay_preserves_sloped_water_and_separate_tanks() {
+        use crate::collision_world::CollisionWorld;
+        use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water::PoolMesh};
+        use rove_client_core::physics::Aabb;
+        use std::sync::Arc;
+        let data = serde_json::json!({"kind":"triangle_mesh","material":2048,
+            "vertices":[[-4,-2,-4],[4,-2,-4],[4,6,-4],[-4,-2,4],[4,-2,4],[4,6,4]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]});
+        let shell = received_water_shell(&data, None).unwrap();
+        let mut water = CollisionWorld::from_aabbs(&[Aabb::new([8.,0.,0.],[12.,4.,4.]).unwrap()]);
+        water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+        let original = Arc::new(water);
+        let frame = PoolFrame::compact(&original);
+        assert_eq!(Arc::strong_count(&original), 1);
+        let restored = frame.restore().expect("lost sloped pool").unwrap();
+        for (p, expected) in [([0.,2.,0.],0.5), ([0.,3.,0.],0.125),
+            ([0.,1.,0.],0.875), ([6.,2.,2.],0.), ([10.,2.,2.],1.)] {
+            let (fraction, _) = restored.water_fraction(p, [1.;3], &mut Vec::new());
+            assert!((fraction - expected).abs() < 1e-9, "{p:?}: {fraction}");
+        }
     }
 
     #[test]
