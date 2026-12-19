@@ -1875,6 +1875,7 @@ pub(crate) fn sample_bounds(
         let mut volume = 0.;
         let mut above = 0.;
         let mut contact = [0.; 2];
+        let mut shell_touch = None;
         // Accumulate moments relative to the body, not the world origin.
         // Otherwise summing many cells can turn a symmetric raft off-center.
         let p: [f64; 3] = std::array::from_fn(|i| min[i] + size[i] * 0.5);
@@ -1916,6 +1917,31 @@ pub(crate) fn sample_bounds(
                     accumulate(a,a.map(|v| v+CELL_SIZE),-1.);
                     true
                 });
+            }
+            // A partially wet bounding box can enclose a dry part.
+            // Keep the exact surface test separate from the volume
+            // integral: a tangent point or edge has no displaced volume.
+            if sensor && cost==0 && shell.faces.len()<=512 && contact[0]>0. && volume<total {
+                shell_touch = if let Some((part,center,rotation,half))=mesh {
+                    box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
+                        .and_then(|probe|probe.touches_shell(shell))
+                } else {
+                    let part = if let Some(box_cut::Bounds {center,axes,half,shape})=oriented {
+                        let rotation = std::array::from_fn(|i| axes[i%3][i/3]);
+                        Some(PosedPrimitive {position:center,rotation,size:scale3(half,2.),shape:shape.into()})
+                    } else if sphere.is_some() {
+                        Some(PosedPrimitive {position:p,rotation:IDENTITY_ROT,size,shape:0})
+                    } else {
+                        cylinder_axis.map(|axis| {
+                            let mut rotation=IDENTITY_ROT;
+                            for row in [0,3,6] { rotation.swap(row,row+axis); }
+                            let mut local=size;
+                            local.swap(0,axis);
+                            PosedPrimitive {position:p,rotation,size:local,shape:2}
+                        })
+                    };
+                    part.and_then(|part|part_queries::shell_contact(&shell.faces,part_queries::ShellProbe::Part(&part)))
+                };
             }
             intersects |= volume > 0.;
         }
@@ -1997,7 +2023,7 @@ pub(crate) fn sample_bounds(
             return Immersion::default();
         }
         wet.touches = if sensor {
-            contact[0] > contact[1] * (1. + 1e-12)
+            shell_touch.unwrap_or_else(||contact[0] > contact[1] * (1. + 1e-12))
         } else {
             volume > 0.
         };

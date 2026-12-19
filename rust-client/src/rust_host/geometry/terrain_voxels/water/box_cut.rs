@@ -492,6 +492,10 @@ pub(super) struct MeshProbe {
 }
 
 impl MeshProbe {
+    pub(super) fn touches_shell(&self,shell:&PoolMesh) -> Option<bool> {
+        part_queries::shell_contact(&shell.faces,part_queries::ShellProbe::Mesh(self.center,&self.triangles))
+    }
+
     pub(super) fn new(
         w: &crate::rust_host::world::World,
         id: &str,

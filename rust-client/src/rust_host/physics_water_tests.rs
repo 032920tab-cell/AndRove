@@ -1115,6 +1115,9 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     let dry = ball([0.,13.5,0.],true);
     assert!(!dry.touches && dry.fraction==0.,"{dry:?}");
     assert!(ball([0.,12.+2.*h,0.],true).touches);
+    assert!(!ball([0.,13.,4.8],true).touches,"sphere misses the shore edge");
+    assert!(ball([0.,13.,4.+h],true).touches,"sphere tangent to shore edge");
+    assert!(ball([0.,13.,4.65],true).touches);
     let wall = ball([4.5,11.,0.],false);
     assert!((wall.fraction-0.15625).abs()<1e-10,"{wall:?}");
     assert_eq!(wall.gradient,0.);
@@ -1143,6 +1146,12 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     // In unit coordinates integrate y <= min(x,z) over z <= 1/2.
     let identity = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
     let wedge = physics_water::immersion(&ctx,"pond","probe",3,[0.,12.,4.],&identity,[1.;3],false);
+    // Horizontal barrel: the X cap reaches x=1 and the lower rim
+    // must reach y=13 at z=4, not merely touch the pool bounds.
+    let barrel_sensor = |y| physics_water::immersion(&ctx,"pond","probe",2,
+        [0.,y,4.8],&identity,[1.;3],true).touches;
+    assert!(!barrel_sensor(13.7));
+    assert!(barrel_sensor(13.5));
     assert!((wedge.fraction-5./24.).abs()<1e-9,"{wedge:?}");
     assert!((block.center[0]-0.5*h).abs()<1e-9);
     assert!((block.center[1]-12.+0.5*h).abs()<1e-9);
@@ -1172,6 +1181,14 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         local probe=Instance.new("BuoyancySensor",mesh)
         mesh.CFrame=cf(0,13.25,0)*CFrame.Angles(0,0,-math.pi/2)
         assert(not probe.TouchingSurface,"dry mesh corner")
+        -- At the negative end, only the tip with local Z >= 0
+        -- lies inside the pool. It first touches at y=11.
+        mesh.CFrame=cf(0,11.25,-4)*CFrame.Angles(0,0,-math.pi/2)
+        assert(not probe.TouchingSurface,"empty mesh space crossed the bank")
+        mesh.CFrame=cf(0,11,-4)*CFrame.Angles(0,0,-math.pi/2)
+        assert(probe.TouchingSurface,"missing tangent mesh contact")
+        mesh.CFrame=cf(0,10.75,-4)*CFrame.Angles(0,0,-math.pi/2)
+        assert(probe.TouchingSurface and not probe.FullySubmerged)
         mesh:Destroy()
     "#)).exec().unwrap();
     lua.load(format!("{SETUP}\n{}",r#"
