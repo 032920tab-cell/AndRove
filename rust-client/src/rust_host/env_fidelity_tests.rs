@@ -61,6 +61,45 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
 }
 
 #[test]
+fn enum_and_fullname_formats_match_roblox() {
+    let (lua, _ctx, _sched) = setup();
+    let report: String = lua
+        .load(
+            r#"
+            local bad = {}
+            local function check(label, got, want)
+                if got ~= want then
+                    table.insert(bad, `{label}: got {tostring(got)}, want {tostring(want)}`)
+                end
+            end
+            -- EnumItem tostring is the full dotted path.
+            check("tostring(EnumItem)", tostring(Enum.Material.Plastic), "Enum.Material.Plastic")
+            check("tostring(EnumType)", tostring(Enum.Material), "Material")
+            -- EnumItem fields.
+            check("EnumItem.Name", Enum.SortOrder.Name.Name, "Name")
+            check("EnumItem.Value", Enum.SortOrder.Name.Value, 0)
+            check("EnumItem.EnumType", Enum.SortOrder.Name.EnumType, Enum.SortOrder)
+            -- GetFullName walks from the DataModel child (game itself omitted).
+            local folder = Instance.new("Folder")
+            folder.Name = "Outer"
+            folder.Parent = workspace
+            local part = Instance.new("Part")
+            part.Name = "Inner"
+            part.Parent = folder
+            check("GetFullName", part:GetFullName(), "Workspace.Outer.Inner")
+            -- A part parented to nil is just its own name.
+            local orphan = Instance.new("Part")
+            orphan.Name = "Lonely"
+            check("GetFullName orphan", orphan:GetFullName(), "Lonely")
+            return table.concat(bad, "; ")
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(report, "", "enum / GetFullName mismatches");
+}
+
+#[test]
 fn native_type_and_instance_tostring_match_roblox() {
     let (lua, _ctx, _sched) = setup();
     let report: String = lua
