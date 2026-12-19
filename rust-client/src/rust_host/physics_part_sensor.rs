@@ -437,6 +437,36 @@ pub(super) fn install(ctx: &world::WorldRef) {
 mod checks {
     use super::*;
     #[test]
+    fn ladder_dimensions_clamp_before_readback_and_change_notifications() {
+        let (lua, ctx, sched) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local p=Instance.new("Part",workspace)
+            p.Anchored=true
+            p.Position=Vector3.new(0,20,0)
+            local s=Instance.new("ControllerPartSensor",p)
+            assert(s.LadderSearchHeight==6 and s.LadderSearchOffset==5)
+            events={}
+            for _,key in {"LadderSearchHeight","LadderSearchOffset"} do
+                events[key]=0
+                s:GetPropertyChangedSignal(key):Connect(function() events[key]+=1 end)
+                s[key]=-3
+                assert(s[key]==0,key.." read back "..tostring(s[key]))
+                s[key]=-10
+                assert(s[key]==0)
+            end
+            s.SensorMode=Enum.SensorMode.Ladder
+            s.SearchDistance=4
+            local lo,hi=s:GetExtents()
+            assert(lo==p.Position and hi==p.Position)
+            s.LadderSearchHeight=2.5
+            lo,hi=s:GetExtents()
+            assert(lo.Y==20 and hi.Y==22.5)
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        lua.load("assert(events.LadderSearchHeight==2 and events.LadderSearchOffset==1)").exec().unwrap();
+    }
+
+    #[test]
     fn extents_follow_floor_and_ladder_search_geometry() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(
