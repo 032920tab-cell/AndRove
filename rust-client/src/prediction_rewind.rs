@@ -98,6 +98,7 @@ struct Predicted {
     rotation: [f64; 9],
     /// Ground contact velocity or airborne launch drift, excluding steering.
     transport: [f32; 2],
+    exit_base: [f32; 2],
 }
 
 #[derive(Debug)]
@@ -521,6 +522,7 @@ impl Rewind {
             motor_rate: simulator.motor_rate,
             motor_elapsed: simulator.motor_elapsed,
             reactions: (!simulator.reactions.is_empty()).then(|| simulator.reactions.clone().into_boxed_slice()),
+            exit_base: simulator.exit_base.map(|v| v as f32),
             transport: if simulator.state.grounded { simulator.running_base }
                 else { simulator.launch_drift }.map(|v| v as f32),
         }
@@ -781,6 +783,7 @@ impl Rewind {
         simulator.state.center = pose.center;
         simulator.motion.clear_floor_after_pivot();
         simulator.running_base = [0.; 2];
+        simulator.exit_base = [0.; 2];
         simulator.launch_drift = [0.; 2];
         simulator.state.velocity = pose.velocity;
         simulator.state.grounded = grounded;
@@ -1080,6 +1083,7 @@ impl Rewind {
         // on a normal jump or carry it through a landing or teleport.
         if !confirmed_teleport && grounded && at_step.body.grounded && error <= SMOOTH_LIMIT {
             simulator.running_base = at_step.transport.map(f64::from);
+            simulator.exit_base = at_step.exit_base.map(f64::from);
         }
         if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.transport != [0.; 2]
             && error <= SMOOTH_LIMIT && self.mover_at(step_at)

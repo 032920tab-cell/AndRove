@@ -473,6 +473,8 @@ pub struct LivePhysicsSimulator {
     // Horizontal floor velocity at the end of the last simulated step.
     // The live motion map and character dimensions may already be newer.
     running_base: [f64; 2],
+    // Unlike running feedback, inherited transport excludes wall impulses.
+    exit_base: [f64; 2],
     /// The Humanoid controller's state machine and floor contact.
     motion: humanoid_motion::Motion,
     /// Hip height below the root (HipHeight; R6 adds its leg length).
@@ -569,6 +571,7 @@ impl LivePhysicsSimulator {
             sampled_transfer: None,
             replay_transfer: None,
             running_base: [0.; 2],
+            exit_base: [0.; 2],
             motion,
             leg_height: 0.0,
             max_slope_angle: humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE,
@@ -853,6 +856,7 @@ impl LivePhysicsSimulator {
             self.motion.floor = None;
         }
         self.running_base = [0.; 2];
+        self.exit_base = [0.; 2];
         self.sampled_transfer = None;
         let mut left_support = false;
         // Transport uses the starting contact. If its probe left that
@@ -898,16 +902,21 @@ impl LivePhysicsSimulator {
             if let Some(m) = contact.motion {
                 let [vx, _, vz] = m.at(floor.support_point(self.motion.position, dims.root_half));
                 self.running_base = [vx, vz];
+                self.exit_base = self.running_base;
+                // A wall hit on the previous belt must not cancel the
+                // velocity of a newly contacted belt at the end of a step.
+                if self.sampled_transfer.is_none() {
+                    for hit in first_wall.iter().chain(&other_walls) {
+                        hit.clip_launch(&mut self.exit_base);
+                    }
+                }
             }
             // The last foot has left the deck. Keep the belt contribution
             // for airborne steering, but don't publish a stale support.
             if left_support && contact.motion.is_some() {
-                if !input.keep_velocity && self.inherit_floor_motion() {
-                    for hit in first_wall.iter().chain(&other_walls) {
-                        hit.clip_launch(&mut self.launch_drift);
-                    }
-                }
+                if !input.keep_velocity { self.inherit_floor_motion(); }
                 self.running_base = [0.; 2];
+                self.exit_base = [0.; 2];
                 self.motion.clear_floor_after_pivot();
                 self.motion.set_state(humanoid_motion::FREEFALL);
             }
@@ -997,6 +1006,7 @@ impl LivePhysicsSimulator {
         self.state = body;
         self.stroke_pending = false;
         self.running_base = [0.; 2];
+        self.exit_base = [0.; 2];
         self.launch_drift = [0.; 2];
         self.velocity_pending = false;
         self.gravity = gravity;
@@ -1308,14 +1318,12 @@ impl LivePhysicsSimulator {
 
     // A failed takeoff can discover lost support before the walking step.
     // Carry horizontal transport just as for a walk-off, without lift.
-    fn inherit_floor_motion(&mut self) -> bool {
+    fn inherit_floor_motion(&mut self) {
         if !self.free_motion && !self.velocity_pending && (self.vertical_free() || self.mover_axes.vertical_line())
             && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED)
         {
-            self.launch_drift = self.running_base;
-            return true;
+            self.launch_drift = self.exit_base;
         }
-        false
     }
 
     // Sample the actual contact, not a cached index that may refer to a
@@ -1425,6 +1433,7 @@ impl LivePhysicsSimulator {
         { return Err(LivePhysicsError::InvalidIntent); }
         self.state.center=position;
         self.running_base = [0.; 2];
+        self.exit_base = [0.; 2];
         self.stroke_pending = false;
         self.launch_drift = [0.; 2];
         self.state.grounded=false;
@@ -5864,6 +5873,7 @@ impl LocalPrediction {
                 simulator.apply_humanoid_state(13);
                 simulator.motion.set_state(humanoid_motion::SEATED);
                 simulator.running_base = [0.; 2];
+                simulator.exit_base = [0.; 2];
                 simulator.launch_drift = [0.; 2];
                 simulator.state.center = position;
                 simulator.state.velocity = velocity;
@@ -8645,6 +8655,28 @@ mod tests {
             sim.step_once([0.; 3], None, None).unwrap();
             assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [12., 3.]);
         }
+    }
+
+    #[test]
+    fn disappearing_belt_keeps_only_unblocked_transport_after_grounded_wall_hit() {
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces.push(Aabb::new([0.52,-1.,-10.],[0.75,10.,10.]).unwrap());
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[12.,0.,7.], spin:[0.;3], center:[0.;3],
+        })]));
+        for _ in 0..2 {
+            sim.step_once([0.;3],None,None).unwrap();
+            assert!(sim.state.grounded && sim.state.velocity[0].abs() < 1e-6);
+            assert_eq!(sim.running_base, [12.,7.]);
+        }
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        sim.step_once([0.;3],None,None).unwrap();
+        assert!(!sim.state.grounded);
+        assert!(sim.state.velocity[0].abs() < 1e-6, "{:?}", sim.state);
+        assert!((sim.state.velocity[2] - 7.).abs() < 1e-6);
     }
 
     #[test]
