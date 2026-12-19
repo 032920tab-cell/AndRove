@@ -6845,7 +6845,8 @@ fn swept_trigger_contacts(
                 if runs.is_some() && ctx.borrow().nodes.class_name(&col.id)==Some("Terrain") {
                     let part = precise::sensor(body,member);
                     let source = body.local_geometry(ctx,member.id).map(|(_,m)|m);
-                    if terrain.collect(ctx,col,part,source,delta) { return; }
+                    let target=precise::MeshCache::lookup(meshes,ctx,col);
+                    if terrain.collect(ctx,col,part,source,target.as_deref(),delta) { return; }
                     // Unsupported mesh or exhausted work budget: keep the
                     // per-cell crossing test without guessing repeat counts.
                 } else if let Some(map) = runs.as_deref_mut()
@@ -9467,7 +9468,8 @@ impl TerrainVisits {
     }
 
     fn collect(&mut self, ctx: &world::WorldRef, col: &StaticCollider,
-        part: geometry::PosedPrimitive, source: Option<&geometry::FixedGeometry>, delta: [f64;3],
+        part: geometry::PosedPrimitive, source: Option<&geometry::FixedGeometry>,
+        target: Option<&geometry::FixedGeometry>, delta: [f64;3],
     ) -> bool {
         if let Some(id) = &self.id {
             if id != &col.id || self.length.is_none() { return false; }
@@ -9475,9 +9477,18 @@ impl TerrainVisits {
             self.id = Some(col.id.clone());
         }
         let before = self.intervals.len();
-        self.length = precise::posed(ctx,&col.id,col.shape,col.bounds).and_then(|post|
+        // Terrain triangles are already in world space. Preserve every
+        // face interval, merging with voxel runs only after the sweep.
+        let post=if target.is_some() {
+            Some(geometry::PosedPrimitive {position:[0.;3],rotation:IDENTITY_ROT,size:[1.;3],shape:1})
+        } else if col.shape & precise::MESH != 0 {
+            None
+        } else {
+            precise::posed(ctx,&col.id,col.shape,col.bounds)
+        };
+        self.length = post.and_then(|post|
             geometry::FixedGeometry::translation_intervals(
-                &part,source,add3(part.position,delta),&post,None,&mut self.intervals));
+                &part,source,add3(part.position,delta),&post,target,&mut self.intervals));
         if self.length.is_none() { self.intervals.truncate(before); }
         self.length.is_some()
     }
@@ -21523,6 +21534,31 @@ mod tests {
                 -- The gap leads to the test world's plastic baseplate.
                 assert(mat == (if floor == 0 then Enum.Material.Plastic else Enum.Material.Rock), tostring(mat))
             "#).exec().unwrap();
+        }
+    }
+
+    #[test]
+    fn sensor_triangle_terrain_visits_follow_faces_not_bounds() {
+        for (width,expected) in [(1,"+-+-"),(10,"+-")] {
+            let (lua,_ctx,sched)=setup_world(vec![terrain_platforms(896)]);
+            lua.globals().set("width",width).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local t=workspace.Terrain
+                local p=Instance.new("Part",workspace)
+                p.CanCollide=false
+                p.Size=Vector3.new(width,4,1)
+                p.Position=Vector3.new(-20,19,0)
+                p.AssemblyLinearVelocity=Vector3.xAxis*10000
+                seen=""
+                p.Touched:Connect(function(o) if o==t then seen..="+" end end)
+                p.TouchEnded:Connect(function(o) if o==t then seen..="-" end end)
+                workspace:StepPhysics(.004,{p})
+                assert(p.Position.X>18 and #p:GetTouchingParts()==0)
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"width={width}");
         }
     }
 
