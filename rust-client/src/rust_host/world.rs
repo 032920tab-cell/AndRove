@@ -3125,6 +3125,11 @@ pub fn apply_delta_with_lua(
     for id in replaced {
         super::signals::detach_replaced(lua, ctx, id)?;
     }
+    super::signals::reopen_created(lua, ctx, actions.iter().filter_map(|a| {
+        if a["kind"] == "create" && a["sequence"].as_u64()? > starting_sequence {
+            a["node"]["id"].as_str()
+        } else { None }
+    }));
     super::services::player_stream::received_settings(
         lua, ctx, delta, actions, starting_sequence, previous_player.as_deref(),
     );
@@ -3198,7 +3203,7 @@ pub fn apply_delta_with_lua(
         health_events.publish(lua, ctx, action_index)?;
         state_events.publish(lua, ctx, action_index)?;
         for id in &destroyed {
-            cleanup_destroyed_bindings(lua, ctx, id);
+            cleanup_received_destruction(lua, ctx, id);
         }
         destroyed_nodes.extend(destroyed);
     }
@@ -3820,6 +3825,9 @@ pub fn sync_actor_fork_with_lua(
         }
         actor.sync_actor_fork(&root);
     }
+    super::signals::reopen_created(lua, actor_world, journal.iter()
+        .filter(|a| a["kind"] == "create")
+        .filter_map(|a| a["node"]["id"].as_str().or_else(|| a["id"].as_str())));
     let game = if loaded || workspace_changed || (sequence_changed && world_globals::root_changed(lua, actor_world)) {
         world_globals::refresh(lua, actor_world, None, true)?
     } else {
@@ -3881,7 +3889,7 @@ pub fn sync_actor_fork_with_lua(
             replay.publish(lua, actor_world, row, &destroyed)?;
         }
         for id in destroyed {
-            cleanup_destroyed_bindings(lua, actor_world, &id);
+            cleanup_received_destruction(lua, actor_world, &id);
         }
         property_events.publish(lua, actor_world, row_index)?;
         health_events.publish(lua, actor_world, row_index)?;
@@ -6908,7 +6916,13 @@ fn hierarchy_changed(
     super::hierarchy_events::local_parent(lua, ctx, id, old, new)
 }
 
-fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
+fn cleanup_received_destruction(lua: &Lua, ctx: &WorldRef, id: &str) {
+    // A destroy and recreate may both be present in one committed batch.
+    let replaced = ctx.borrow().nodes.is_live(id);
+    cleanup_destroyed_bindings(lua, ctx, id, replaced);
+}
+
+fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: bool) {
     ctx.borrow().debris.forget(id);
     super::engine_methods::forget(lua,id);
     super::player_lifecycle::forget(lua, ctx, id);
@@ -6939,7 +6953,11 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
         ctx.borrow_mut().motion_actions.remove(id);
         ctx.borrow_mut().pointer_impulses.remove(id);
     }
-    let _ = super::signals::cleanup_instance(lua, ctx, id);
+    if replaced {
+        let _ = super::signals::detach_replaced(lua, ctx, id);
+    } else {
+        let _ = super::signals::cleanup_instance(lua, ctx, id);
+    }
 }
 
 fn rocket_rearm_key(key: &str) -> bool {
@@ -9458,7 +9476,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     // Preserve the old ancestry until every descendant's removal event has
     // been queued; detaching the root first loses its ancestors for children.
     for id in &selected {
-        cleanup_destroyed_bindings(lua, ctx, id);
+        cleanup_destroyed_bindings(lua, ctx, id, false);
         ctx.borrow_mut().nodes.destroy_by_script(id);
     }
     if removes_model {

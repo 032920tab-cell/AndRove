@@ -1275,6 +1275,32 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn recreated_nodes_accept_native_listeners_after_committed_destruction() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    super::install_bindings(&lua, &world)?;
+    let apply = |sequence, actions: Json| super::world::apply_delta_with_lua(
+        &lua, &world, &json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}), None);
+    let create = |seq| json!({"sequence":seq,"kind":"create","node":{
+        "id":"again","name":"Again","class_name":"Folder","parent":"ws"}});
+    let destroy = |seq| json!({"sequence":seq,"kind":"destroy","id":"again"});
+    let connect = || super::signals::connect_native(&lua, &world, "again", "Changed", "test");
+    apply(4, json!([create(4)]))?;
+    connect()?;
+    apply(5, json!([destroy(5)]))?;
+    assert!(connect().is_err());
+    assert!(apply(7, json!([create(6),create(8)])).is_err());
+    assert!(connect().is_err());
+    apply(6, json!([create(6)]))?;
+    connect()?;
+    apply(8, json!([destroy(7),create(8)]))?;
+    assert!(world.borrow().nodes.is_live("again"));
+    assert!(!super::signals::has_instance_signals(&lua, &world, "again"));
+    connect()?;
+    Ok(())
+}
+
+#[test]
 fn audio_reused_endpoint_id_disconnects_when_replaced_by_a_folder() -> mlua::Result<()> {
     use std::time::{Duration,Instant};
     let lua = Lua::new();

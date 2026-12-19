@@ -694,6 +694,28 @@ pub(super) fn has_instance_signals(lua: &Lua, ctx: &WorldRef, id: &str) -> bool 
     })
 }
 
+/// Reopen committed replicas only. Compact the eviction queue once per batch:
+/// a stale queue entry could otherwise evict a later destruction of the same ID.
+pub(super) fn reopen_created<'a>(
+    lua: &Lua, ctx: &WorldRef, ids: impl Iterator<Item = &'a str>,
+) {
+    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return };
+    let mut state = hub.borrow_mut();
+    if state.closed_instances.is_empty() { return; }
+    let world = ctx.borrow();
+    let uid = world_key(ctx);
+    let mut changed = false;
+    for id in ids {
+        if world.nodes.is_live(id) {
+            changed |= state.closed_instances.remove(&ClosedKeyRef(uid, id)).is_some();
+        }
+    }
+    if changed {
+        let SignalHub { closed_order, closed_instances, .. } = &mut *state;
+        closed_order.retain(|key| closed_instances.contains_key(key));
+    }
+}
+
 pub(super) fn is_instance_closed(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
     lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
         hub.borrow()
