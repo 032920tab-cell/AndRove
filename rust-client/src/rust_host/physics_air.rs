@@ -720,21 +720,28 @@ fn activity(lua: &Lua, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
     let mut members = Vec::new();
     scan.parts.iter().any(|p| {
         let id = p.as_ref();
-        if seen.contains(id) || read_bool(ctx,id,"Anchored") != Some(false) || !moving(id) {
+        let received = ctx.borrow().nodes.server_owned(id) == Some(true);
+        if (!received && seen.contains(id)) || read_bool(ctx,id,"Anchored") != Some(false) || !moving(id) {
             return false;
         }
-        if ctx.borrow().nodes.server_owned(id) == Some(false) {
-            let graph = graph.get_or_init(|| joint_graph::Graph::build(ctx,joint_graph::Scope::Rigid).ok());
-            if let Some(g) = graph.as_ref().filter(|g| g.incident.contains_key(id)) {
-                if g.connected_into(id, &mut seen, &mut members).is_ok() && !members.is_empty() {
-                    let source = choose_assembly_root(ctx,id,&members);
-                    if !moving(&source) || !pins.free(ctx,&source) { return false; }
-                    return std::iter::once(id).chain(members.iter().copied())
-                        .any(|part| activity_overlap(ctx,part,&bounds,&region,&mut pins));
-                }
+        // As in GetVelocityAtPosition, a received part owns its observation.
+        // The visited set only covers the local members' shared motion.
+        if received {
+            if activity_overlap(ctx,id,&bounds,&region,&mut pins) { return true; }
+            if seen.contains(id) { return false; }
+        }
+        let graph = graph.get_or_init(|| joint_graph::Graph::build(ctx,joint_graph::Scope::Rigid).ok());
+        if let Some(g) = graph.as_ref().filter(|g| g.incident.contains_key(id)) {
+            if g.connected_into(id, &mut seen, &mut members).is_ok() && !members.is_empty() {
+                let local = |part: &&str| ctx.borrow().nodes.server_owned(part) == Some(false);
+                let mut parts = std::iter::once(id).chain(members.iter().copied()).filter(local).peekable();
+                if parts.peek().is_none() { return false; }
+                let source = choose_assembly_root(ctx,id,&members);
+                if !moving(&source) || !pins.free(ctx,&source) { return false; }
+                return parts.any(|part| activity_overlap(ctx,part,&bounds,&region,&mut pins));
             }
         }
-        activity_overlap(ctx,id,&bounds,&region,&mut pins)
+        !received && activity_overlap(ctx,id,&bounds,&region,&mut pins)
     })
 }
 
@@ -1086,6 +1093,47 @@ mod checks {
             s.Position=v(6,30,0)
             assert(s.Active,"solid rim")
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn activity_keeps_received_observations_separate_from_local_weld_motion() {
+        let (lua,ctx,_) = tests::setup_world(vec![json!({
+            "id":"hub","class_name":"Part","name":"Hub","parent":"ws",
+            "received_creation_complete":true,"properties":{
+                "Anchored":false,"Massless":false,"RootPriority":20,"Size":{"$vector3":[4,2,2]},
+                "CFrame":{"$cframe":{"position":[0,20,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[4,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,0]}
+            }
+        })]);
+        assert_eq!(ctx.borrow().nodes.server_owned("hub"),Some(true));
+        lua.load(r#"
+            local hub=workspace.Hub
+            local tip=Instance.new("Part",workspace)
+            tip.Position=Vector3.new(30,20,0)
+            local link=Instance.new("WeldConstraint",tip)
+            link.Part0,link.Part1=hub,tip
+            probe=Instance.new("PhysicsActivitySensor",workspace)
+            probe.Size=Vector3.one*2
+            probe.Position=tip.Position
+            assert(tip.AssemblyRootPart==hub and tip:GetVelocityAtPosition(tip.Position).X==4)
+            assert(probe.Active,"moving received root did not reach local member")
+            tip.RootPriority=40
+            assert(tip.AssemblyRootPart==tip and tip:GetVelocityAtPosition(tip.Position)==Vector3.zero)
+            assert(not probe.Active,"stationary local root inherited received motion")
+            probe.Position=Vector3.new(0,20,0)
+            assert(probe.Active,"lost received motion")
+            tip.AssemblyLinearVelocity=Vector3.yAxis*8
+            assert(probe.Active)
+            probe.Position=tip.Position
+            assert(probe.Active)
+            link.Enabled=false
+            assert(probe.Active)
+            link.Enabled=true
+            probe.Position=Vector3.new(0,20,0)
+        "#).exec().unwrap();
+        world::set_engine_property(&ctx,"hub","AssemblyLinearVelocity",vec_json(ZERO),None).unwrap();
+        lua.load("assert(not probe.Active, 'local motion leaked into stationary received part')").exec().unwrap();
     }
 
     #[test]
