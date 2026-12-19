@@ -4822,7 +4822,8 @@ fn run_simulation(
             }
         }
     }
-    let mut water = physics_water::Water::new(ctx, &sparse_terrain_ids);
+    let pools=physics_water::pools(ctx,&sparse_terrain_ids);
+    let mut water = physics_water::Water::new(&pools);
     let water_only = water.is_some() && sparse_terrain_ids.len() == 1
         && geometry::terrain_voxels::water::only_water(ctx, &sparse_terrain_ids[0]);
     let sample_solid = !water_only && !sparse_terrain_ids.is_empty();
@@ -4919,7 +4920,7 @@ fn run_simulation(
 
     // Group unanchored candidates into rigid welded assemblies.
     let mut nearby = physics_walk::Nearby::default();
-    nearby.water = water.as_ref().map(|w| w.terrain);
+    nearby.water = water.as_ref().map(|w| w.pools);
     let surface_rows = state_rc.borrow().surfaces.rows.clone();
     let mut visited_members = HashSet::<&str, foldhash::fast::RandomState>::default();
     let mut seen = HashSet::default();

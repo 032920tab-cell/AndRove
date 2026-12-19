@@ -1430,6 +1430,36 @@ fn automatic_buoyancy_notices_initial_and_updated_snapshot_water() {
 }
 
 #[test]
+fn independent_snapshot_lakes_drive_forces_in_each_pool() {
+    let lakes = [-40,40].map(|x|json!({
+        "id":format!("lake{x}"),"class_name":"Terrain","name":format!("Lake{x}"),
+        "parent":"ws","server_owned":true,"properties":{"CanCollide":true,"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[x-8,8,-8],"cell_size":[4,4,4],
+            "dimensions":[4,8,4],"occupancy":vec![true;128],"materials":vec![2048;128]
+        }}
+    }));
+    let (lua,_ctx,_sched)=tests::setup_world(lakes.into());
+    lua.load(r#"
+        workspace.Gravity=100
+        local parts={}
+        for _,x in {-40,40} do
+            local p=Instance.new("Part",workspace)
+            p.Position=Vector3.new(x,20,0)
+            p.Size=Vector3.one*2
+            p.CustomPhysicalProperties=PhysicalProperties.new(.5,0,0)
+            local s=Instance.new("BuoyancySensor",p)
+            assert(s.FullySubmerged,"dry pool "..x)
+            local f=Instance.new("FluidForceSensor",p)
+            assert(math.abs(f.BuoyancyForce.Y-800)<.01,"force "..x.." "..tostring(f.BuoyancyForce))
+            table.insert(parts,p)
+        end
+        workspace:StepPhysics(.1,parts)
+        assert(parts[1].Position.Y>20 and parts[2].Position.Y>20,"missing lift")
+        assert(math.abs(parts[1].Position.Y-parts[2].Position.Y)<.001)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn snapshot_water_drives_buoyancy_drag_and_sensors() {
     let (lua, _ctx, _sched) = tests::setup_world(vec![json!({
         "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",

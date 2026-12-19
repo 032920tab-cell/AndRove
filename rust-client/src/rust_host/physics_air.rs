@@ -805,22 +805,22 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                     .nodes
                     .class_ids("Terrain")
                     .into_iter()
-                    .find(|t| {
+                    .filter(|t| {
                         ctx.borrow().nodes.live_parent_str(t).as_deref() == Some(root.as_str())
                             && physics_water::exerts_force(ctx, t)
-                    });
+                    }).filter_map(|id|ctx.borrow().nodes.shared_id(&id)).collect::<Vec<_>>();
                 let air = Air::simulation(ctx, &root);
                 // Still publish zero loads below to clear previous readings.
-                if air.is_some() || terrain.is_some() {
+                if air.is_some() || !terrain.is_empty() {
                     let (v, w) = if air.is_some() { motion() } else { (ZERO, ZERO) };
                     let members = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?
                         .connected(&part, true)?;
                     let center = geometry::assembly_center_for_members(ctx, &part, &members)
                         .unwrap_or_else(|| read_part_frame(ctx, &part).unwrap_or_default().0);
-                    let gravity = if terrain.is_some() { read_gravity(ctx, &root) } else { 0. };
+                    let gravity = if !terrain.is_empty() { read_gravity(ctx, &root) } else { 0. };
                     for p in std::iter::once(part).chain(members) {
                         let aerodynamic = air.filter(|_| read_bool(ctx, &p, "EnableFluidForces") != Some(false));
-                        if aerodynamic.is_none() && terrain.is_none() { continue; }
+                        if aerodynamic.is_none() && terrain.is_empty() { continue; }
                         let (Some((pos, rot)), Some(size)) =
                             (read_part_frame(ctx, &p), read_part_size(ctx, &p))
                         else {
@@ -832,9 +832,8 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                             let local = air.at(pos, at);
                             load.sample(ctx, &p, &local, shape, half, rot, sub3(pos, center), v, w);
                         }
-                        if let Some(t) = &terrain {
-                            let wet =
-                                physics_water::immersion(ctx, t, &p, shape, pos, &rot, half, false);
+                        if !terrain.is_empty() {
+                            let wet=physics_water::pool_sample(ctx,&terrain,&p,shape,pos,&rot,half,None).1;
                             if wet.fraction > 0. {
                                 let force = [
                                     0.,

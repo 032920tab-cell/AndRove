@@ -46,7 +46,7 @@ pub(super) fn immersion(
     sample_part(ctx, terrain, id, shape, pos, rot, half, sensor, None)
 }
 
-struct MeshSpin {
+pub(super) struct MeshSpin {
     world: [f64; 3],
     omega: [f64; 3],
     load: Option<[f64; 3]>,
@@ -721,7 +721,8 @@ pub(crate) fn deep_enough(state: i32, fraction: f64) -> bool {
 }
 
 pub(super) struct Water<'a> {
-    pub(super) terrain: &'a str,
+    pub(super) pools: &'a [Arc<str>],
+    supports: Vec<usize>,
     resting: [u64; MAX_SIMULATED_ASSEMBLIES.div_ceil(64)],
     extra_resting: Vec<u64>,
     // Read shape and mesh volume only on the first wet substep. A single
@@ -735,11 +736,48 @@ pub(super) fn exerts_force(ctx: &world::WorldRef, terrain: &str) -> bool {
     water::present(ctx, terrain) && read_bool(ctx, terrain, "CanCollide") != Some(false)
 }
 
+pub(super) fn pools<'a>(ctx:&world::WorldRef,ids:&'a [Arc<str>])->std::borrow::Cow<'a,[Arc<str>]> {
+    if ids.len()<=1 {
+        return std::borrow::Cow::Borrowed(if ids.first().is_some_and(|id|exerts_force(ctx,id)) {ids} else {&[]});
+    }
+    std::borrow::Cow::Owned(ids.iter().filter(|id|exerts_force(ctx,id)).cloned().collect())
+}
+
+pub(super) fn pool_depth(ctx:&world::WorldRef,pools:&[Arc<str>],bounds:Aabb3)->(usize,f64) {
+    let mut best=(0,0.);
+    for (i,id) in pools.iter().enumerate() {
+        let f=water::sample(ctx,id,bounds.min,bounds.max,false).fraction;
+        if f>best.1 {best=(i,f);}
+        if f>=1. {break;}
+    }
+    best
+}
+
+// Select per member, not per assembly. Duplicate streamed lakes must not
+// multiply displacement. Partial overlap uses the larger wet sample.
+pub(super) fn pool_sample(ctx:&world::WorldRef,pools:&[Arc<str>],id:&str,shape:u8,
+    pos:[f64;3],rot:&[f64;9],half:[f64;3],mut spin:Option<&mut MeshSpin>)->(usize,water::Immersion) {
+    let mut best=(0,water::Immersion::default());
+    let mut load=None;
+    for (i,t) in pools.iter().enumerate() {
+        if let Some(s)=spin.as_mut() {s.load=None;}
+        let wet=sample_part(ctx,t,id,shape,pos,rot,half,false,spin.as_deref_mut());
+        if wet.fraction>best.1.fraction {
+            best=(i,wet);
+            load=spin.as_ref().and_then(|s|s.load);
+            if best.1.fraction>=1. {break;}
+        }
+    }
+    if let Some(s)=spin {s.load=load;}
+    best
+}
+
 impl<'a> Water<'a> {
-    pub(super) fn new(ctx: &world::WorldRef, terrain: &'a [Arc<str>]) -> Option<Self> {
-        let terrain = terrain.iter().find(|id| exerts_force(ctx, id))?;
+    pub(super) fn new(pools: &'a [Arc<str>]) -> Option<Self> {
+        if pools.is_empty() {return None;}
         Some(Self {
-            terrain,
+            pools,
+            supports: Vec::new(),
             resting: [0; MAX_SIMULATED_ASSEMBLIES.div_ceil(64)],
             extra_resting: Vec::new(),
             volumes: Vec::new(),
@@ -749,10 +787,14 @@ impl<'a> Water<'a> {
     pub(super) fn support(&self, index: usize) -> Option<&str> {
         let word = index / 64;
         let bits = self.resting.get(word).unwrap_or_else(|| &self.extra_resting[word - self.resting.len()]);
-        (bits & (1 << (index % 64)) != 0).then_some(self.terrain)
+        (bits & (1 << (index % 64)) != 0).then(|| self.pools[self.supports.get(index).copied().unwrap_or(0)].as_ref())
     }
 
-    fn mark_resting(&mut self, index: usize) {
+    fn mark_resting(&mut self, index: usize, pool:usize) {
+        if pool!=0 {
+            self.supports.resize(index+1,0);
+            self.supports[index]=pool;
+        }
         let word = index / 64;
         let inline = self.resting.len();
         let bits = self.resting.get_mut(word).unwrap_or_else(|| &mut self.extra_resting[word - inline]);
@@ -764,12 +806,12 @@ impl<'a> Water<'a> {
         // to ordinary per-step forces for large swept volumes.
         let span = sub3(area.max,area.min);
         span.iter().any(|&d| d > 32.) ||
-            water::sample(ctx,self.terrain,area.min,area.max,false).fraction > 0.
+            self.pools.iter().any(|id|water::sample(ctx,id,area.min,area.max,false).fraction>0.)
     }
 
     pub(super) fn depth(&self, ctx: &world::WorldRef, pos: [f64; 3], half: [f64; 3]) -> f64 {
         let bounds = Aabb3::from_center_extents(pos, half);
-        water::sample(ctx, self.terrain, bounds.min, bounds.max, false).fraction
+        pool_depth(ctx,self.pools,bounds).1
     }
 
     pub(super) fn settle(&self, bodies: &mut [SimulatedAssembly]) {
@@ -794,13 +836,15 @@ impl<'a> Water<'a> {
     ) {
         let mut i = 0;
         self.resting.fill(0);
+        self.supports.clear();
         self.extra_resting.clear();
         self.extra_resting.resize(bodies.len().div_ceil(64).saturating_sub(self.resting.len()), 0);
         for (index, body) in bodies.iter_mut().enumerate() {
             if body.humanoid_id.is_some() {
                 if let Some(gait) = &mut body.walk {
                     if gait.can_swim {
-                        gait.water(self.depth(ctx, body.pos, body.half_size), body.pos, h);
+                        let (pool,depth)=pool_depth(ctx,self.pools,Aabb3::from_center_extents(body.pos,body.half_size));
+                        gait.water(depth, body.pos, h);
                         // Driven walkers received gravity in the force pass.
                         // The swim controller supports their weight, so the
                         // velocity solver must see the same gravity-free
@@ -812,13 +856,14 @@ impl<'a> Water<'a> {
                         // Same terrain support journal as a buoy. Movement
                         // and a pending goal still keep the controller awake.
                         if body.movers.is_empty() && gait.resting_in_water() {
-                            self.mark_resting(index);
+                            self.mark_resting(index,pool);
                         }
                     }
                 }
                 continue;
             }
             let mut displaced = 0.;
+            let mut support=0;
             let mut gradient = 0.;
             let mut moment = [0.; 3];
             let mut spin_load = [0.; 3];
@@ -836,8 +881,8 @@ impl<'a> Water<'a> {
                     world: body.ang_vel,
                     omega: mul_mat_vec(&transpose_mat(&rot), body.ang_vel), load: None,
                 });
-                let wet = sample_part(ctx, self.terrain, part.id, part.shape, pos, &rot,
-                    part.half_size, false, spin.as_mut());
+                let (pool,wet)=pool_sample(ctx,self.pools,part.id,part.shape,pos,&rot,
+                    part.half_size,spin.as_mut());
                 if wet.fraction <= 0. {
                     continue;
                 }
@@ -850,6 +895,7 @@ impl<'a> Water<'a> {
                         geometry::part_mass_properties::volume(ctx, part.id, size);
                 }
                 let volume = self.volumes[index] * wet.fraction;
+                if displaced==0. {support=pool;}
                 gradient += self.volumes[index] * wet.gradient;
                 let arm = sub3(wet.center, center);
                 if spinning && volume > 0. {
@@ -891,7 +937,7 @@ impl<'a> Water<'a> {
                     && (1. - displaced / body.mass).abs() < 0.0002
                     && moment[0].abs() + moment[2].abs() < 1.0e-6 * displaced
                 {
-                    self.mark_resting(index);
+                    self.mark_resting(index,support);
                 }
             }
         }
@@ -1100,22 +1146,22 @@ fn respond(
 #[derive(Default)]
 pub(super) struct Watch {
     epoch: u64,
-    terrain: Option<Arc<str>>,
+    terrain: Vec<Arc<str>>,
     cursor: Option<(u64, u64)>,
     header: Option<world::HeaderMark>,
 }
 
 impl Watch {
     pub(super) fn present(&self) -> bool {
-        self.terrain.is_some()
+        !self.terrain.is_empty()
     }
 
     pub(super) fn idle(&self, w: &world::World, last: u64) -> bool {
-        self.epoch == w.nodes.terrain_epoch() && (self.terrain.is_none() || last == w.nodes.epoch())
+        self.epoch == w.nodes.terrain_epoch() && (self.terrain.is_empty() || last == w.nodes.epoch())
     }
 
     pub(super) fn published(&mut self, w: &world::World) {
-        if self.terrain.is_some() {
+        if !self.terrain.is_empty() {
             self.cursor = Some(w.nodes.sync_cursor());
         }
     }
@@ -1136,15 +1182,14 @@ pub(super) fn wake(
             .nodes
             .class_ids("Terrain")
             .into_iter()
-            .find(|tid| {
+            .filter(|tid| {
                 w.nodes.live_parent_str(tid).as_deref() == Some(root)
                     && exerts_force(ctx, tid)
             })
-            .and_then(|id| w.nodes.shared_id(&id));
+            .filter_map(|id| w.nodes.shared_id(&id)).collect();
     }
-    let Some(tid) = watch.terrain.as_deref() else {
-        return;
-    };
+    let pools=&watch.terrain;
+    if pools.is_empty() {return;}
     let mut consider = |id: &str, regions: &[Aabb3]| {
         if excluded == Some(id)
             || state.active_roots.contains(id)
@@ -1167,7 +1212,7 @@ pub(super) fn wake(
             }
         }
         let shape = geometry::simulation_shape(&w, id);
-        if immersion(ctx, tid, id, shape, pos, &rot, half, false).fraction > 0. {
+        if pools.iter().any(|tid|immersion(ctx,tid,id,shape,pos,&rot,half,false).fraction>0.) {
             state.active_roots.insert(id.to_owned());
         }
     };
@@ -1181,7 +1226,7 @@ pub(super) fn wake(
     let mut general = false;
     let known = !rescan && watch.cursor.is_some_and(|cursor| {
         w.nodes.physics_changes_since(cursor, |id, bounds| {
-            if id == tid {
+            if pools.iter().any(|tid|id==tid.as_ref()) {
                 if let Some(cells) = bounds {
                     regions.push(Aabb3::voxel_region(cells));
                 } else {

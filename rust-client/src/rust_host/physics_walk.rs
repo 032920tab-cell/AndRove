@@ -7,7 +7,7 @@ use crate::humanoid_motion::{self as motion, Dimensions, Input, Motion, Params};
 
 #[derive(Default)]
 pub(super) struct Nearby<'a> {
-    pub(super) water: Option<&'a str>,
+    pub(super) water: Option<&'a [Arc<str>]>,
     world: CollisionWorld,
     indices: Vec<usize>,
     scratch: Vec<u32>,
@@ -1029,10 +1029,10 @@ impl Nearby<'_> {
         for step in 0..steps {
             walk.coasting = walk.outcome.is_some();
             // Water::step already sampled the initial footprint.
-            if let Some(id) = water.filter(|_| step != 0) {
+            if let Some(pools) = water.filter(|_| step != 0) {
                 let bounds = Aabb3::from_center_extents(walk.motion.position, asm.half_size);
-                let wet = geometry::terrain_voxels::water::sample(ctx, id, bounds.min, bounds.max, false);
-                walk.water(wet.fraction, walk.motion.position, h / steps as f64);
+                let depth=physics_water::pool_depth(ctx,pools,bounds).1;
+                walk.water(depth, walk.motion.position, h / steps as f64);
                 swim_stroke = walk.input.mover_velocity;
                 if walk.input.mover_velocity.is_some() {
                     loose = false;
