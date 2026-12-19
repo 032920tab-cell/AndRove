@@ -13338,6 +13338,41 @@ fn passive_rope_keeps_impact_restitution_and_releases_inward_motion() {
 }
 
 #[test]
+fn pendulum_collision_refinement_preserves_distant_gravity_steps() {
+    run(r#"
+        workspace.Gravity=72
+        p.Anchored=true
+        for _,hz in {60,24,15} do
+            local bob,b=body(4)
+            local ball=body(0)
+            for _,part in {bob,ball} do
+                part.Shape=Enum.PartType.Ball
+                part.Size=Vector3.one*.3
+                part.CanCollide=true
+            end
+            local j=Instance.new("RodConstraint",workspace)
+            j.Attachment0,j.Attachment1=a,b
+            j.Length=4
+            bob.AssemblyLinearVelocity=v(0,0,360)
+            ball.Position=p.Position+v(4*math.cos(.75),-1,4*math.sin(.75))
+            ball.AssemblyLinearVelocity=v(0,120,0)
+            local distant=body(100)
+            distant.CanCollide=true
+            workspace:StepPhysics(1/hz)
+            local steps=math.ceil(60/hz)
+            local drop=72*(steps+1)/(2*steps*hz*hz)
+            near(distant.Position,v(100,50-drop,0),"distant gravity "..hz)
+            near(distant.AssemblyLinearVelocity,v(0,-72/hz,0),"distant speed")
+            assert(ball.AssemblyLinearVelocity.Z>1,"missed pendulum contact")
+            j:Destroy()
+            bob:Destroy()
+            ball:Destroy()
+            distant:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn fast_orbit_empty_interior_does_not_substep_unrelated_fall() {
     run(r#"
         workspace.Gravity=72

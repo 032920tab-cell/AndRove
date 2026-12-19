@@ -5728,7 +5728,8 @@ fn run_simulation(
     let first_joint = readings.len() - mech_constraints.len();
     let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, drive_count);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
-    let mut regular_steps = substep_count(dt);
+    let gravity_steps = substep_count(dt);
+    let mut regular_steps = gravity_steps;
     let mut boundaries = Vec::new();
     // A rotating pin can exhaust the slack and return within one
     // sample. Split at contact so the ordinary impulse and collision
@@ -5857,7 +5858,8 @@ fn run_simulation(
     // Preserve the ordinary semi-implicit gravity clock for isolated
     // free bodies. Extra impact times subdivide their drift, not the
     // gravity kick. Bodies near a contact still need every force sample.
-    let extra_steps = substeps > regular_steps && gravity != 0. && water.is_none() && atmosphere.is_none();
+    let gravity_h = dt / gravity_steps as f64;
+    let extra_steps = substeps > gravity_steps && gravity != 0. && water.is_none() && atmosphere.is_none();
     if extra_steps {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
         for i in 0..assemblies.len() {
@@ -5899,6 +5901,7 @@ fn run_simulation(
     let walkers = contact_order.iter().any(|&i| assemblies[i].walk.is_some());
     let track_visits = trace && signals::may_observe_touches(lua);
     let mut previous_h = 0.;
+    let mut gravity_clock = 0.;
     for substep in 0..substeps {
         let (end, h) = if let Some(&end) = boundaries.get(substep) {
             (end, end - elapsed)
@@ -5908,9 +5911,17 @@ fn run_simulation(
         // The part frames used for air loads still describe the start of
         // this substep. Sample gusts at that same instant, as sensors do.
         let air_time = start_time + elapsed;
-        let gravity_span = if !extra_steps { h }
-            else if (elapsed - (elapsed/regular_h).round()*regular_h).abs() <= TIME_EPS { regular_h }
-            else { 0. };
+        let gravity_span = if extra_steps {
+            // A refined arc segment may straddle one ordinary gravity
+            // boundary. Use the time-weighted speed of the two drifts
+            // without adding another collision step to the whole world.
+            let boundary = ((elapsed/gravity_h).floor()+1.)*gravity_h;
+            let clock = if substep+1 == substeps { dt }
+                else { boundary + gravity_h*((end-boundary)/h).max(0.) };
+            let span = clock-gravity_clock;
+            gravity_clock = clock;
+            span
+        } else { h };
         elapsed = end;
         // Velocity and position drives sample the end of each solver step.
         // Keep the authored base angle, not the previous sampled target.
