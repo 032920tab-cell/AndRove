@@ -61,6 +61,29 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
 }
 
 #[test]
+fn datatype_tostring_matches_roblox_format() {
+    let (lua, _ctx, _sched) = setup();
+    // Roblox prints each float with %.9g of the f32 value, CFrame as all
+    // twelve components (position then the 3x3 rotation), no %f padding.
+    let (v3, v3f, cf, v2): (String, String, String, String) = lua
+        .load(
+            r#"
+            return
+                tostring(Vector3.new(1, 2, 3)),
+                tostring(Vector3.new(1.2, 3, 4)),
+                tostring(CFrame.new(1, 2, 3)),
+                tostring(Vector2.new(0.1, 1))
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(v3, "1, 2, 3", "Vector3 integers");
+    assert_eq!(cf, "1, 2, 3, 1, 0, 0, 0, 1, 0, 0, 0, 1", "CFrame twelve components");
+    assert_eq!(v3f, "1.20000005, 3, 4", "Vector3 %.9g of f32");
+    assert_eq!(v2, "0.100000001, 1", "Vector2 %.9g of f32");
+}
+
+#[test]
 fn instance_metatable_is_locked_like_roblox() {
     let (lua, _ctx, _sched) = setup();
     // getmetatable on any Instance returns the locked-string sentinel, while

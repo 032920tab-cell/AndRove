@@ -1023,6 +1023,19 @@ fn install_vector3(lua: &Lua) -> Result<()> {
             Err::<(), _>(mlua::Error::RuntimeError(format!("{key} cannot be assigned to")))
         })?,
     )?;
+    // Roblox prints each component with %.9g of the f32 value ("1.20000005",
+    // not the VM's default 17-digit "1.2000000476837158"); match CFrame.
+    mt.set(
+        "__tostring",
+        lua.create_function(|lua, v: Vector| {
+            lua.create_string(format!(
+                "{}, {}, {}",
+                super::cframe::roblox_float_text(v.x() as f64),
+                super::cframe::roblox_float_text(v.y() as f64),
+                super::cframe::roblox_float_text(v.z() as f64),
+            ))
+        })?,
+    )?;
     mt.set_readonly(true);
     lua.set_type_metatable::<Vector>(Some(mt));
     let t = lua.create_table()?;
