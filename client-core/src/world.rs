@@ -1209,12 +1209,18 @@ const PENDING_ORDER_CHUNK_SIZE: usize = 256;
 const PENDING_ID_CHUNK_SIZE: usize = 64;
 
 #[derive(Clone)]
+enum PendingAttributes {
+    Snapshot(Value),
+    Edit(String, Option<Value>),
+}
+
+#[derive(Clone)]
 struct PendingSetEntry {
     ticket: u64,
     sequence: u64,
     fields: Map<String, Value>,
     shared_fields: Vec<SharedPropertyValue>,
-    attribute_snapshot: Option<Value>,
+    attributes: Option<PendingAttributes>,
     tag_snapshot: Option<Value>,
 }
 
@@ -1377,7 +1383,7 @@ impl PendingSets {
         sequence: u64,
         fields: Map<String, Value>,
         shared_fields: Vec<SharedPropertyValue>,
-        attribute_snapshot: Option<Value>,
+        attributes: Option<PendingAttributes>,
         tag_snapshot: Option<Value>,
     ) {
         while self.total >= MAX_PENDING_SETS {
@@ -1443,7 +1449,7 @@ impl PendingSets {
                 sequence,
                 fields,
                 shared_fields,
-                attribute_snapshot,
+                attributes,
                 tag_snapshot,
             }));
             key
@@ -1794,11 +1800,24 @@ impl WorldStore {
                                         && (node_value.get("collection_tags").is_some()
                                             || node_value.get("collection_tags_known").is_some()));
                                 let mut replayed_attrs = false;
+                                let mut edits = std::collections::HashMap::new();
                                 for chunk in &entries.chunks {
                                     for entry in chunk.iter() {
+                                        if let Some(PendingAttributes::Edit(name, value)) = &entry.attributes {
+                                            if !keep_attrs && node_value["attributes"].get(name).is_none() {
+                                                edits.insert(name.as_str(), value.as_ref());
+                                            }
+                                            continue;
+                                        }
                                         let fields = creation_gaps(&record, &entry.fields, keep_attrs, keep_tags);
-                                        let attrs = entry.attribute_snapshot.as_ref().filter(|_| !keep_attrs);
-                                        replayed_attrs |= attrs.is_some() || fields.contains_key("AttributesReplicate");
+                                        let attrs = match &entry.attributes {
+                                            Some(PendingAttributes::Snapshot(value)) if !keep_attrs => Some(value),
+                                            _ => None,
+                                        };
+                                        if attrs.is_some() || fields.contains_key("AttributesReplicate") {
+                                            replayed_attrs = true;
+                                            edits.clear();
+                                        }
                                         apply_set_to_record(
                                             &mut changed,
                                             &next,
@@ -1814,8 +1833,8 @@ impl WorldStore {
                                         )?;
                                     }
                                 }
-                                if replayed_attrs && !attrs_default && !keep_attrs {
-                                    overlay_creation_attributes(&mut changed, node_value)?;
+                                if replayed_attrs || !edits.is_empty() {
+                                    overlay_creation_attributes(&mut changed, node_value, edits)?;
                                 }
                                 next.replace_record(changed);
                             }
@@ -1891,7 +1910,7 @@ impl WorldStore {
                             sequence,
                             pending_fields,
                             shared_fields,
-                            attribute_snapshot,
+                            attribute_snapshot.map(PendingAttributes::Snapshot),
                             tag_snapshot,
                         );
                         continue;
@@ -1937,9 +1956,15 @@ impl WorldStore {
                         .get("known")
                         .and_then(Value::as_bool)
                         .ok_or("attribute known flag must be a boolean")?;
+                    let value = if known {
+                        Some(update.get("value").ok_or("known attribute lacks value")?)
+                    } else {
+                        None
+                    };
                     if let Some(record) = next.get(id).cloned() {
                         let mut changed = record.as_ref().clone();
                         let mut metadata = changed.metadata.unpack();
+                        metadata.remove("attributes_origin");
                         let mut attributes = metadata
                             .get("attributes")
                             .and_then(Value::as_object)
@@ -1949,8 +1974,7 @@ impl WorldStore {
                             .get("attributes_known")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        if known {
-                            let value = update.get("value").ok_or("known attribute lacks value")?;
+                        if let Some(value) = value {
                             if value.is_null() && was_known {
                                 attributes.remove(&name);
                             } else {
@@ -1963,6 +1987,11 @@ impl WorldStore {
                         metadata.insert("attributes_known".into(), Value::Bool(was_known && known));
                         changed.metadata = PackedMetadata::new(&metadata)?;
                         next.replace_record(changed);
+                    } else {
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        pending.push(id, sequence, Map::new(), Vec::new(),
+                            Some(PendingAttributes::Edit(name, value.cloned())), None);
                     }
                 }
                 "event" => {
@@ -2276,21 +2305,38 @@ const VELOCITY_PAIRS: [[&str; 2]; 2] = [
     ["AssemblyAngularVelocity", "RotVelocity"],
 ];
 
-fn overlay_creation_attributes(record: &mut NodeRecord, create: &Value) -> Result<(), String> {
+fn overlay_creation_attributes(
+    record: &mut NodeRecord,
+    create: &Value,
+    edits: std::collections::HashMap<&str, Option<&Value>>,
+) -> Result<(), String> {
     let partial = create["attributes"].as_object();
     let unknown = create["attributes_known"] == false;
-    if partial.is_none() && !unknown {
+    if partial.is_none() && !unknown && edits.is_empty() {
         return Ok(());
     }
     let mut metadata = record.metadata.unpack();
-    if unknown {
+    if !edits.is_empty() {
+        metadata.remove("attributes_origin");
+    }
+    if unknown || edits.values().any(Option::is_none) {
         metadata.insert("attributes_known".into(), Value::Bool(false));
     }
-    if let Some(values) = partial {
+    if partial.is_some() || !edits.is_empty() {
         let known = metadata.get("attributes_known").and_then(Value::as_bool) == Some(true);
+        metadata.insert("attributes_known".into(), Value::Bool(known));
         let merged = metadata.entry("attributes").or_insert_with(|| Value::Object(Map::new()))
             .as_object_mut().ok_or("attributes must be an object")?;
-        merged.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for (name, value) in edits {
+            if let Some(value) = value {
+                merged.insert(name.to_owned(), value.clone());
+            } else {
+                merged.remove(name);
+            }
+        }
+        if let Some(values) = partial {
+            merged.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         if known {
             merged.retain(|_, value| !value.is_null());
         }
@@ -5107,6 +5153,57 @@ mod tests {
         assert_eq!(cleared_shard_cap, 0, "cleared world must release all shard HashTable capacity");
         assert_eq!(store.data.order.storage_bytes(), 0, "cleared world must release ReceiptOrder chunks");
         assert!(store.retained_bytes() * 8 < peak_retained);
+    }
+
+    #[test]
+    fn pending_attribute_removal_rollback_and_id_reuse() {
+        use serde_json::json;
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"attribute","sequence":1,"id":"p","attribute_update":{"name":"Score","known":true,"value":7}},
+            {"kind":"attribute","sequence":2,"id":"q","attribute_update":{"name":"Score","known":true,"value":8}},
+            {"kind":"attribute","sequence":3,"id":"r","attribute_update":{"name":"Score","known":true,"value":9}}
+        ]})).unwrap();
+        let before = store.clone();
+        assert!(store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"create","sequence":4,"node":{"id":"p","class_name":"Folder"}},
+            {"kind":"attribute","sequence":5,"id":"missing","attribute_update":{"name":"Bad","known":true}}
+        ]})).is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+            {"kind":"remove","sequence":4,"id":"q"},
+            {"kind":"create","sequence":5,"node":{"id":"p","class_name":"Folder","received_creation_complete":true}},
+            {"kind":"create","sequence":6,"node":{"id":"q","class_name":"Folder","received_creation_complete":true}},
+            {"kind":"create","sequence":7,"node":{"id":"r","class_name":"Folder","attributes_known":true,"attributes":{}}}
+        ]})).unwrap();
+        for (id, expected) in [("p", json!({"Score":7})), ("q", json!({})), ("r", json!({}))] {
+            let node = store.view().read_only_node(id).unwrap();
+            assert_eq!(node.record_field("attributes"), Some(expected));
+            assert_eq!(node.record_field("attributes_known"), Some(json!(true)));
+        }
+        assert_eq!(store.pending_sets.total, 0);
+    }
+
+    #[test]
+    fn queued_attribute_edits_follow_snapshot_order_and_creation_precedence() {
+        use serde_json::json;
+        let actions = [
+            json!({"kind":"attribute","sequence":1,"id":"p","attribute_update":{"name":"Early","known":true,"value":1}}),
+            json!({"kind":"set","sequence":2,"id":"p","fields":{},"attribute_snapshot":{"attributes_known":true,"attributes":{"Gone":1,"Base":2}}}),
+            json!({"kind":"attribute","sequence":3,"id":"p","attribute_update":{"name":"Gone","known":true,"value":null}}),
+            json!({"kind":"attribute","sequence":4,"id":"p","attribute_update":{"name":"Late","known":true,"value":3}}),
+            json!({"kind":"attribute","sequence":5,"id":"p","attribute_update":{"name":"Base","known":false}}),
+            json!({"kind":"create","sequence":6,"node":{"id":"p","class_name":"Folder","attributes":{"Base":4}}}),
+        ];
+        for split in 1..=actions.len() {
+            let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+            for rows in actions.chunks(split) {
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows})).unwrap();
+            }
+            let p = store.view().read_only_node("p").unwrap();
+            assert_eq!(p.record_field("attributes"), Some(json!({"Base":4,"Late":3})));
+            assert_eq!(p.record_field("attributes_known"), Some(json!(true)));
+        }
     }
 
     #[test]
