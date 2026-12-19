@@ -103,7 +103,35 @@ impl Frame {
     // large inverse translation can erase the spacing between nearby parts.
     fn move_from(self, source: Self) -> mlua::Result<impl Fn(Frame) -> mlua::Result<Frame>> {
         let delta = self.mul(Frame { p: [0.; 3], ..source }.inv())?;
-        Ok(move |member: Frame| delta.mul(member.relative_to(source.p)))
+        Ok(move |member: Frame| {
+            let relative = member.relative_to(source.p);
+            let mut pose = super::super::cframe::compose_roblox(&delta.value(), &relative.value());
+            for (i, out) in pose.position.iter_mut().enumerate() {
+                // A distant target can cancel the rotated offset, exposing
+                // coordinates lost even before the float32 composition.
+                if out.is_finite() && delta.p[i].abs() <= out.abs() * 1024. {
+                    continue;
+                }
+                let mut sum = delta.p[i];
+                let mut tail = 0.;
+                for j in 0..3 {
+                    let r = delta.r[3 * i + j];
+                    for x in [member.p[j], -source.p[j]] {
+                        let term = r * x;
+                        let next = sum + term;
+                        tail += if sum.abs() >= term.abs() {
+                            (sum - next) + term
+                        } else {
+                            (term - next) + sum
+                        };
+                        tail += r.mul_add(x, -term);
+                        sum = next;
+                    }
+                }
+                *out = (sum + tail) as f32 as f64;
+            }
+            Self::from_cf(&pose)
+        })
     }
 
     // Cache the inverse basis, not an inverse translation rounded in world space.
@@ -972,28 +1000,27 @@ fn legacy_move(
         return Ok(MultiValue::new());
     }
     let ids = descendants(ctx, id)?;
-    let mut delta = Frame::identity();
-    let mut origin = [0.; 3];
+    let mut target = Frame::identity();
+    let mut source = Frame::identity();
     let mut exact = None;
     if primary_mode {
         let primary = primary(ctx, id)?.ok_or_else(|| err("Model:SetPrimaryPartCFrame() failed because no PrimaryPart has been set, or the PrimaryPart no longer exists. Please set Model.PrimaryPart before using this."))?;
         if !ids.contains(&primary) {
             return Err(err("PrimaryPart must be inside the model"));
         }
-        let target = Frame::from_cf(&cframe_arg(&args[0])?)?;
-        let source = frame(ctx, &primary, "CFrame")?;
-        origin = source.p;
-        delta = target.mul(Frame { p: [0.; 3], ..source }.inv())?;
-        exact = Some((primary, target));
+        target = Frame::from_cf(&cframe_arg(&args[0])?)?;
+        source = frame(ctx, &primary, "CFrame")?;
+        exact = Some(primary);
     } else {
-        delta.p = vector(&args[0], "TranslateBy")?;
+        target.p = vector(&args[0], "TranslateBy")?;
     }
+    let relocate = target.move_from(source)?;
     let mut next = records(ctx, &ids, true)?;
     for r in &mut next {
-        r.frame = if let Some((_, f)) = exact.as_ref().filter(|(id, _)| id == &r.id) {
-            *f
+        r.frame = if exact.as_ref() == Some(&r.id) {
+            target
         } else {
-            delta.mul(r.frame.relative_to(origin))?
+            relocate(r.frame)?
         };
     }
     let intent = if primary_mode {

@@ -232,6 +232,45 @@ fn bounds_preserve_extents_after_large_world_translations() {
 }
 
 #[test]
+fn primary_part_rotation_preserves_nearby_geometry_with_a_distant_root() {
+    run(r#"
+    local root=part(nil,CFrame.new(2^60,0,0))
+    local a=part(nil,CFrame.new(3,4,5))
+    local b=part(nil,CFrame.new(9,4,5))
+    m.PrimaryPart=root
+    local rotation=CFrame.Angles(.5,0,0)
+    m:SetPrimaryPartCFrame(root.CFrame*rotation)
+    same(a.CFrame,rotation*CFrame.new(3,4,5))
+    same(b.CFrame,rotation*CFrame.new(9,4,5))
+"#);
+}
+
+#[test]
+fn pivot_rotation_preserves_offsets_along_and_across_distant_axes() {
+    run(r#"
+    local far=2^60
+    local source=CFrame.new(far,0,0)
+    m.WorldPivot=source
+    local a=part(nil,CFrame.new(3,4,5))
+    local b=part(nil,CFrame.new(9,4,5))
+    local child=Instance.new("Model",m)
+    child.WorldPivot=CFrame.new(7,8,9)
+    local roll=CFrame.Angles(.5,0,0)
+    local quarter=CFrame.fromMatrix(Vector3.zero,Vector3.yAxis,-Vector3.xAxis,Vector3.zAxis)
+    for _,rotation in {roll,quarter} do
+        local shift=Vector3.new(0,0,11)
+        m:PivotTo(rotation*source+shift)
+        same(a.CFrame,rotation*CFrame.new(3,4,5)+shift)
+        same(b.CFrame,rotation*CFrame.new(9,4,5)+shift)
+        same(child:GetPivot(),rotation*CFrame.new(7,8,9)+shift)
+        m:PivotTo(source)
+        same(a.CFrame,CFrame.new(3,4,5))
+        same(b.CFrame,CFrame.new(9,4,5))
+    end
+"#);
+}
+
+#[test]
 fn pivot_translation_keeps_small_target_when_leaving_distant_origin() {
     run(r#"
     local far=CFrame.new(2^60,-2^60,2^60)
