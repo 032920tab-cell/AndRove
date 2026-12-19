@@ -153,10 +153,13 @@ end
 local function runOne(e)
     local t=e.case
     local ctx={}
-    local r={passed=0,failed=0,failures={}}
+    local r={passed=0,failed=0,failures={},context=ctx}
     function ctx:Skip(reason)
-        assert(e.running==r,"Not running")
-        r.skip=bounded(reason or "")
+        -- Compare the active context, not a captured run record. A saved
+        -- context must not keep failed values alive or skip a later run.
+        local active=e.running
+        assert(active and active.context==ctx,"Not running")
+        active.skip=bounded(reason or "")
         error(STOP,0)
     end
     local start=os.clock()

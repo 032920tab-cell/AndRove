@@ -1431,6 +1431,44 @@ fn registry_runs_real_callbacks_and_reports_checks() -> Result<()> {
 }
 
 #[test]
+fn test_runner_stale_context_neither_retains_failures_nor_skips_reruns() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local ts = game:GetService("TestService")
+        weakActual = setmetatable({}, {__mode="v"})
+        ts:RegisterTest("rerun", function(t, ctx)
+            if priorContext then
+                local ok, err = pcall(function() priorContext:Skip("wrong run") end)
+                assert(not ok and tostring(err):find("Not running",1,true))
+                ctx:Skip("current run")
+            end
+            priorContext = ctx
+            local actual = {payload=string.rep("x",65536)}
+            weakActual[1] = actual
+            t:Check(actual,false)
+        end)
+        firstRun = ts:RunTestsAsync()
+        weakRun = setmetatable({firstRun,firstRun:GetTests()[1],firstRun:GetTests()[1]:GetFailures()[1]}, {__mode="v"})
+        assert(firstRun.Failed == 1)
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        assert(weakActual[1] and firstRun:GetTests()[1]:GetFailures()[1]:GetActual() == weakActual[1])
+        firstRun = nil
+        local nextRun = game:GetService("TestService"):RunTestsAsync()
+        assert(nextRun.Skipped == 1 and nextRun:GetTests()[1].SkipReason == "current run")
+    "#).exec()?;
+    // Run, result and failure userdata each release their user tables
+    // during finalization, so nested objects may need separate cycles.
+    for _ in 0..8 { lua.gc_collect()?; }
+    lua.load(r#"
+        assert(next(weakRun) == nil, "discarded test objects are still reachable")
+        assert(weakActual[1] == nil, "discarded failure retained actual value")
+        assert(not pcall(function() priorContext:Skip() end))
+    "#).exec()
+}
+
+#[test]
 fn test_runner_results_release_callbacks_after_registry_reset() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
