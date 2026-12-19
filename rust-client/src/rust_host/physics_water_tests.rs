@@ -1132,6 +1132,18 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         assert!(part(shape,12.,true).touches,"{shape}");
     }
     let block = part(1,12.,false);
+    // The shoreline ends at z=4, cutting the wet half in two. A rotated
+    // cube has a different lift arm here than its enclosing world box.
+    let corner = physics_water::immersion(&ctx,"pond","probe",1,[0.,12.,4.],&rot,[1.;3],false);
+    assert!((corner.fraction-0.25).abs()<1e-9,"{corner:?}");
+    assert!((corner.center[0]-0.5*h).abs()<1e-9,"{corner:?}");
+    assert!((corner.center[1]-12.+0.5*h).abs()<1e-9,"{corner:?}");
+    assert!((corner.center[2]-3.5).abs()<1e-9,"{corner:?}");
+    assert!((corner.gradient-0.25*h).abs()<1e-9,"{corner:?}");
+    // In unit coordinates integrate y <= min(x,z) over z <= 1/2.
+    let identity = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
+    let wedge = physics_water::immersion(&ctx,"pond","probe",3,[0.,12.,4.],&identity,[1.;3],false);
+    assert!((wedge.fraction-5./24.).abs()<1e-9,"{wedge:?}");
     assert!((block.center[0]-0.5*h).abs()<1e-9);
     assert!((block.center[1]-12.+0.5*h).abs()<1e-9);
     let barrel = physics_water::immersion(&ctx,"pond","probe",2,[4.,11.,0.],&rot,[1.;3],false);

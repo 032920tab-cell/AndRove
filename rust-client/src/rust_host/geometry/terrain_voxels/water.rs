@@ -416,6 +416,10 @@ impl PoolMesh {
                 return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
                     shape,rotation,half,center,normal,height,omega));
             }
+            if mesh.is_none() {
+                let body=box_cut::Bounds {shape,center,axes,half};
+                if let Some(wet)=body.in_shell(self,omega) { return Some(wet); }
+            }
         }
         // Multiple intersecting boundaries use the same box integral as
         // local shell sampling. Fully immersed primitives retain their
@@ -1652,6 +1656,12 @@ pub(crate) fn sample_bounds(
             };
             if cost == 0 {
                 if let Some(cut) = plane_cut(high) { return cut; }
+                if !sensor {
+                    if let Some((center,rotation,half,shape))=oriented {
+                        let body=box_cut::Bounds {center,axes:axes_rot(&rotation),half,shape};
+                        if let Some(wet)=body.in_shell(shell,omega) { return wet; }
+                    }
+                }
             }
             // A second boundary or edit above the body can invalidate the
             // overhead test without changing contact. A partial cut already
