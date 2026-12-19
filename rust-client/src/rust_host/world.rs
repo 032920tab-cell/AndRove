@@ -11518,7 +11518,7 @@ fn enum_property(world: &World, class: &str, key: &str) -> bool {
 }
 
 /// Resolve an enum item by the schema's enum name for `class.key`.
-fn enum_item_for(class: &str, key: &str, value: i64) -> Option<Json> {
+pub(super) fn enum_item_for(class: &str, key: &str, value: i64) -> Option<Json> {
     let enum_name = class_chain(class)
         .iter()
         .find_map(|current| super::enums::property_enum_ref(current, key));

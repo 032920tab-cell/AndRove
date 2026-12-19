@@ -788,9 +788,20 @@ fn prepare_where<'a>(
                     initial(ctx, id, key, created.get(id).map(Cow::as_ref)).map(Cow::Owned)
                 }
             });
-            if !old
-                .as_ref()
-                .is_some_and(|old| property_equal(key, old, value))
+            if !old.as_ref().is_some_and(|old| {
+                if property_equal(key, old, value) { return true; }
+                // A raw enum ID and a tagged item can represent the same
+                // property. Only compare as enums for a declared enum field.
+                if old.get("$enum").is_none() && value.get("$enum").is_none() { return false; }
+                let Some(kind) = world::class_chain(&class).iter()
+                    .find_map(|base| super::enums::property_enum_ref(base, key))
+                else { return false; };
+                let code = |v: &Json| {
+                    if v.as_i64().is_none() && v.get("$enum").is_none() { return None; }
+                    super::client_data::enum_code(kind, v)
+                };
+                code(old).is_some_and(|n| code(value) == Some(n))
+            })
             {
                 if matches!((class.as_str(), key), ("Player", "UserId")
                     | ("DataModel", "PlaceId" | "GameId")) {
@@ -1111,6 +1122,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn numeric_material_receipts_preserve_mass_and_enum_equivalence() -> mlua::Result<()> {
+        use crate::rust_host::signals;
+        let actions = [
+            json!({"kind":"create","sequence":1,"node":{"id":"p","class_name":"Part","properties":{
+                "Size":{"$vector3":[2,2,2]},"Shape":1,"Material":256,"MaterialVariant":"",
+                "CustomPhysicalProperties":null}}}),
+            json!({"kind":"set","sequence":2,"id":"p","fields":{"Size":{"$vector3":[4,2,2]}}}),
+            json!({"kind":"set","sequence":3,"id":"p","fields":{"Material":{"$enum":{"type":"Material","value":256}}}}),
+            json!({"kind":"set","sequence":4,"id":"p","fields":{"Material":512}}),
+            json!({"kind":"set","sequence":5,"id":"p","fields":{"Material":512}}),
+        ];
+        for split in 0..actions.len() {
+            let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"initial_replication_complete":true,
+                "services":{"MaterialService":"ms"},"nodes":[
+                    {"id":"game","class_name":"DataModel","name":"game"},
+                    {"id":"ms","class_name":"MaterialService","parent":"game","received_creation_complete":true}
+                ]}),None).unwrap();
+            if split > 0 {
+                w.apply_delta(&json!({"version":1,"delta":true,"sequence":split,"actions":&actions[..split]}),None).unwrap();
+            }
+            let ctx = Rc::new(RefCell::new(w));
+            let lua = Lua::new();
+            signals::install(&lua, &ctx)?;
+            signals::connect_owned(&lua,&ctx,"p","property:Mass",lua.create_function(|_, (): ()| Ok(()))?,"test",false)?;
+            let receipt = prepare(&lua,&ctx,&actions,Some(split as u64));
+            for (key, expected) in [("Mass",vec![1,3]), ("Material",vec![3])] {
+                let mut events: Vec<_> = receipt.0.iter().filter(|(_, changes)| changes.iter().any(|c| c.key == key))
+                    .map(|(&i,_)| i).collect();
+                events.sort_unstable();
+                assert_eq!(events, expected.into_iter().filter(|i| *i >= split).collect::<Vec<_>>(), "{key} split={split}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

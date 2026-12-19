@@ -38,6 +38,16 @@ pub(crate) struct Observation {
     revisions: [u64; KEYS.len()],
 }
 impl Observation {
+    // Unlike capture(), create and set receipts have not gone through
+    // the world's schema-aware enum reader yet.
+    fn input(class: &str, key: &str, value: &Json) -> Json {
+        if key == "Material" {
+            if let Some(item) = value.as_i64().and_then(|n| world::enum_item_for(class, key, n)) {
+                return item;
+            }
+        }
+        value.clone()
+    }
     pub(crate) fn capture(ctx: &WorldRef, id: &str) -> mlua::Result<Self> {
         if !ctx.borrow().nodes.is_live(id) || !world::is_a(ctx, id, "BasePart") {
             return Err(err("Mass requires a live BasePart"));
@@ -78,7 +88,7 @@ impl Observation {
         let class = node["class_name"].as_str().unwrap_or("").to_owned();
         let received = node["server_owned"].as_bool().unwrap_or(true);
         let values = std::array::from_fn(|i| {
-            node["properties"].get(KEYS[i]).cloned().or_else(|| {
+            node["properties"].get(KEYS[i]).map(|v| Self::input(&class, KEYS[i], v)).or_else(|| {
                 let wire = world_aliases::wire_key(&class, KEYS[i])?;
                 world_aliases::from_wire(&class, wire, node["properties"].get(wire)?).ok().flatten()
             }).or_else(|| {
@@ -125,7 +135,7 @@ impl Observation {
         for (i, key) in KEYS.iter().enumerate() {
             // Schema-typed wire size is projected into Size before the host.
             // An untyped raw field must not change a public mass observation.
-            let value = fields.get(key).copied().cloned().or_else(|| {
+            let value = fields.get(key).map(|v| Self::input(&self.class, key, v)).or_else(|| {
                 let wire = world_aliases::wire_key(&self.class, key)?;
                 world_aliases::from_wire(&self.class, wire, fields.get(wire)?).ok().flatten()
             });
