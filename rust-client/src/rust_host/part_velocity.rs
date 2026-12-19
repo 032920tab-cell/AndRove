@@ -801,9 +801,10 @@ impl ParentMotion {
             let graph = Graph::build(ctx, Scope::Rigid).ok()?;
             let mut visited = std::collections::HashSet::default();
             let mut representatives = std::collections::BTreeSet::new();
+            let mut members = Vec::new();
             for p in &parts {
                 if visited.contains(p.as_str()) { continue; }
-                let Ok(members) = graph.connected_ids(p, &mut visited) else { continue };
+                if graph.connected_into(p, &mut visited, &mut members).is_err() { continue; }
                 if members.is_empty() { continue; }
                 representatives.insert(p.clone());
             }

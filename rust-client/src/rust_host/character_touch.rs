@@ -502,6 +502,7 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         let graph = std::cell::OnceCell::new();
         let mut labels = joint_graph::FastMap::default();
         let mut covered = Default::default();
+        let mut others = Vec::new();
         let mut joined = |a: &str, b: &str| {
             let Some(graph) = graph.get_or_init(||
                 joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
@@ -509,10 +510,10 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
             let Some((key,_)) = graph.incident.get_key_value(a) else { return false };
             if !graph.incident.contains_key(b) { return false; }
             if !labels.contains_key(a) {
-                let Ok(others) = graph.connected_ids(key, &mut covered) else { return false };
+                if graph.connected_into(key, &mut covered, &mut others).is_err() { return false; }
                 let label = labels.len();
                 labels.insert(key.as_str(), label);
-                labels.extend(others.into_iter().map(|part| (part,label)));
+                labels.extend(others.iter().map(|&part| (part,label)));
             }
             labels.get(a) == labels.get(b)
         };

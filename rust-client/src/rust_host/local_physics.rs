@@ -662,13 +662,14 @@ fn pinned_members(ctx: &world::WorldRef, scan: &WorkspaceScan) -> Vec<usize> {
         return pinned;
     };
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut parts = Vec::new();
     for id in graph.incident.keys() {
         if !scan.set.contains_key(id.as_str()) || covered.contains(id.as_str())
             || read_bool(ctx, id, "Anchored") != Some(true) {
             continue;
         }
-        if let Ok(parts) = graph.connected_ids(id, &mut covered) {
-            for part in parts {
+        if graph.connected_into(id, &mut covered, &mut parts).is_ok() {
+            for &part in &parts {
                 if let Some(&index) = scan.set.get(part) {
                     if index < scan.parts.len() && read_bool(ctx, part, "Anchored") == Some(false) {
                         pinned.push(index);
@@ -1694,6 +1695,7 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
         let graph = std::cell::OnceCell::new();
         let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
         let mut pinned = HashSet::<&str, foldhash::fast::RandomState>::default();
+        let mut parts = Vec::new();
         for id in &changed {
             if !w.nodes.is_live(id) || w.nodes.class_name(id) == Some("Humanoid")
                 || !in_world_root(&w, id, workspace)
@@ -1722,10 +1724,10 @@ fn refresh_sleepers(ctx: &world::WorldRef, state: &mut LocalPhysicsState, worksp
                         joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
                     }).as_ref() else { continue };
                     if !covered.contains(id.as_ref()) {
-                        if let Ok(parts) = g.connected_ids(id, &mut covered) {
+                        if g.connected_into(id, &mut covered, &mut parts).is_ok() {
                             if parts.iter().any(|p| read_bool(ctx, p, "Anchored") == Some(true)) {
                                 pinned.insert(id);
-                                pinned.extend(parts);
+                                pinned.extend(parts.iter().copied());
                             }
                         }
                     }
@@ -8752,13 +8754,14 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
         |s| s.set.contains_key(id),
     );
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut parts = Vec::new();
     let mut component_count = |id: &str, local: Option<&world::Node>| {
         if covered.contains(id) {
             return [0; 2];
         }
         if let Some((key, graph)) = graph.as_ref().and_then(|g|
             g.incident.get_key_value(id).map(|(key, _)| (key.as_str(), g))) {
-            if let Ok(parts) = graph.connected_ids(key, &mut covered) {
+            if graph.connected_into(key, &mut covered, &mut parts).is_ok() {
                 if !awake(id) || !parts.iter().all(|p| member(p) && awake(p)) { return [0; 2]; }
                 let n = 1 + parts.len() as i64;
                 let moves = motion && (moving(id) || parts.iter().any(|p| moving(p)));
@@ -9078,6 +9081,7 @@ fn process_touch_events(
     let existing = sample.map(|s| &s.pairs);
     let mut components = HashMap::<&str, usize, foldhash::fast::RandomState>::default();
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
+    let mut others = Vec::new();
     for (a, b) in existing.into_iter().flatten() {
         if !stepped.contains(a.as_str()) && !stepped.contains(b.as_str())
             && read_bool(ctx, a, "CanTouch") != Some(false)
@@ -9109,9 +9113,9 @@ fn process_touch_events(
             if rewired && graph.incident.contains_key(a) && graph.incident.contains_key(b) {
                 if !covered.contains(a.as_str()) {
                     let label = components.len();
-                    if let Ok(others) = graph.connected_ids(a, &mut covered) {
+                    if graph.connected_into(a, &mut covered, &mut others).is_ok() {
                         components.insert(a, label);
-                        for part in others { components.insert(part, label); }
+                        for &part in &others { components.insert(part, label); }
                     }
                 }
                 if components.get(a.as_str()).is_some_and(|label| Some(label) == components.get(b.as_str())) {
@@ -11636,6 +11640,46 @@ mod tests {
             assert(workspace:GetNumAwakeParts()==1 and stats.MovingPrimitivesCount==1,"independent anchor")
             weld.Enabled=true
             assert(workspace:GetNumAwakeParts()==0 and stats.MovingPrimitivesCount==0)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn activity_counts_follow_independent_sleeping_groups_through_split_and_wake() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(r#"
+            groups = {}
+            for i = 1, 8 do
+                local a = Instance.new("Part", workspace)
+                a.Size = Vector3.one * 2
+                a.Position = Vector3.new(i * 10, 3, 0)
+                a.CustomPhysicalProperties = PhysicalProperties.new(1,.5,0)
+                local b = a:Clone()
+                b.Position += Vector3.xAxis * 3
+                b.Parent = workspace
+                local weld = Instance.new("WeldConstraint", a)
+                weld.Part0, weld.Part1 = a, b
+                a.AssemblyLinearVelocity = -Vector3.yAxis
+                groups[i] = {a,b,weld}
+            end
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 60, 1./60.);
+        lua.load(r#"
+            local stats = game:GetService("Stats")
+            local function counts(n)
+                local awake = workspace:GetNumAwakeParts()
+                local moving = stats.MovingPrimitivesCount
+                assert(awake == n and moving == n, `{awake} awake, {moving} moving, expected {n}`)
+            end
+            counts(0)
+            for i, group in groups do
+                group[2].AssemblyLinearVelocity = Vector3.yAxis * 10
+                counts(i * 2)
+            end
+            for i, group in groups do
+                group[3].Enabled = false
+                group[1].Anchored = true
+                counts(16 - i)
+            end
         "#).exec().unwrap();
     }
 
