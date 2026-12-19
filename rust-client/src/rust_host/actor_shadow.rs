@@ -389,8 +389,16 @@ pub(crate) fn merge_actor_journal_traced(
                     .and_then(Json::as_str)
                     .ok_or_else(|| error("Actor set row needs a property"))?;
                 let base = base_revision(row)?;
+                // Moving or deleting the destination does not bump the child's
+                // revision. Recheck the live hierarchy before calling the setter.
+                let invalid_parent = property == "Parent"
+                    && row["value"]["$ref"].as_str().is_some_and(|parent| {
+                        !root_world.borrow().nodes.is_live(parent)
+                            || world::is_inside(root_world, parent, id)
+                    });
                 if !source_node_matches(actor_world, root_world, id, retiring(id))
                     || !revision_matches(root_world, id, base)
+                    || invalid_parent
                 {
                     clear_stale_override(actor_world, id, property);
                     report.first_conflict.get_or_insert(index);

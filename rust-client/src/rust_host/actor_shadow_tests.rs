@@ -661,6 +661,42 @@ fn revision_translation_does_not_accept_a_stale_actor_write_chain() {
 }
 
 #[test]
+fn actor_constructor_keeps_new_instance_unparented_when_destination_disappears() {
+    let (lua, root, worker, actor) = setup_worlds();
+    worker.load("fresh=Instance.new('Folder',workspace.Part)").exec().unwrap();
+    let journal = actor_journal(&actor);
+    let id = journal[0]["node"]["id"].as_str().unwrap();
+    lua.load("workspace.Part:Destroy()").exec().unwrap();
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert_eq!(report.applied, 1);
+    assert_eq!(report.first_conflict, Some(1));
+    assert!(root.borrow().nodes[id].parent.is_none());
+    worker.load("assert(fresh.Parent == nil)").exec().unwrap();
+}
+
+#[test]
+fn actor_parent_conflicts_do_not_abort_unrelated_writes() {
+    for change in ["workspace.Dest:Destroy()", "workspace.Dest.Parent=workspace.Part"] {
+        let (lua, root, worker, actor) = setup_worlds();
+        lua.load("Instance.new('Folder',workspace).Name='Dest'").exec().unwrap();
+        actor.borrow_mut().sync_actor_fork(&root.borrow());
+        worker.load(r#"
+            workspace.Part.Parent=workspace.Dest
+            workspace.Dest.Part.Name='Stale'
+            workspace:SetAttribute('Done',true)
+        "#).exec().unwrap();
+        lua.load(change).exec().unwrap();
+        let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.conflicts.len(), 2);
+        assert_eq!(report.first_conflict, Some(0));
+        for vm in [&lua, &worker] {
+            vm.load("assert(workspace.Part and workspace:GetAttribute('Done'))").exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn actor_destroy_cannot_follow_a_replicated_child_out_of_its_subtree() {
     let (lua, root, worker, actor) = setup_worlds();
     root.borrow_mut().apply_delta(&json!({
