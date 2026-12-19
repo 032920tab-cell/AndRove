@@ -815,6 +815,41 @@ fn concurrent_waiters_share_a_request_and_enforce_the_pending_limit() {
     );
 }
 #[test]
+fn sparse_preview_preserves_empty_frames_and_displaced_parents() {
+    let (lua, ctx, scheduler) = setup();
+    let mut clip = fixture();
+    clip["length"] = json!(128);
+    let pose = |path:Json, x:f64| json!({"path":path,"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]});
+    clip["keyframes"] = json!((0..128).map(|i| {
+        let name = format!("Joint{}", i/2);
+        let poses = if i%4==3 { vec![] } else {
+            vec![pose(json!([name,"Child"]),i as f64+0.1), pose(json!([name]),i as f64)]
+        };
+        json!({"time":i/2,"name":format!("Frame{i}"),"poses":poses,"markers":[]})
+    }).collect::<Vec<_>>());
+    let compiled=animation_clip::Clip::compile(&clip).unwrap();
+    assert_eq!(compiled.sparse_preview().unwrap().len(),192);
+    start(&lua, &scheduler, r#"
+        local seq=game:GetService("AnimationClipProvider"):GetAnimationClipAsync("asset")
+        assert(#seq:GetKeyframes()==128)
+        for i=0,127 do
+            local f=seq["Frame"..i]
+            if i%4==3 then
+                assert(#f:GetPoses()==0)
+            else
+                local root=f["Joint"..math.floor(i/2)]
+                assert(#f:GetPoses()==1 and root.CFrame.X==i)
+                assert(math.abs(root.Child.CFrame.X-i-.1)<.00001)
+            end
+        end
+        completed=true
+    "#);
+    complete(&lua,clip);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn equal_time_frames_keep_their_own_pose_sets() {
     let (lua, ctx, scheduler) = setup();
     let mut clip = fixture();

@@ -9,6 +9,7 @@ pub(super) struct Builder {
     frame_index: usize,
     frame: Option<String>,
     channel: usize,
+    sparse: Option<Vec<(u16,u16)>>,
     number: usize,
     marker: usize,
     paths: HashMap<Vec<String>, String>,
@@ -80,6 +81,7 @@ impl Builder {
             }
         }
         Ok(Self {
+            sparse: clip.sparse_preview(),
             clip,
             created: Vec::new(),
             root: None,
@@ -178,9 +180,17 @@ impl Builder {
                 return Ok(false);
             };
             let poses = clip.poses();
-            while let Some(channel) = poses.channels.get(self.channel) {
+            loop {
+                let index = if let Some(rows) = &self.sparse {
+                    let Some(&(frame, id)) = rows.get(self.channel) else { break };
+                    if usize::from(frame) != self.frame_index { break; }
+                    usize::from(id)
+                } else {
+                    self.channel
+                };
+                let Some(channel) = poses.channels.get(index) else { break };
                 let Some(key) = channel.key_at_frame(self.frame_index)
-                    .or_else(|| clip.displaced_key(self.channel, self.frame_index)) else {
+                    .or_else(|| clip.displaced_key(index, self.frame_index)) else {
                     self.channel += 1;
                     continue;
                 };
@@ -230,7 +240,7 @@ impl Builder {
             }
             self.frame_index += 1;
             self.frame = None;
-            self.channel = 0;
+            if self.sparse.is_none() { self.channel = 0; }
             self.number = 0;
             self.marker = 0;
             self.paths.clear();

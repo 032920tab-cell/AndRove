@@ -361,7 +361,6 @@ impl Keys {
             easing: easing.iter().any(|e| *e != 0).then(|| constant_or_all(&easing, |e| e)),
         })
     }
-    #[cfg(test)]
     fn len(&self) -> usize {
         match self {
             Self::Narrow(keys) => keys.frames.len(),
@@ -828,6 +827,30 @@ impl Clip {
     }
     pub fn event_indices(&self) -> Option<&[u32]> {
         self.event_indices.as_deref()
+    }
+    /// Only preview builds need this transpose. Loaded clips have at most
+    /// 20,000 frames and 4,096 channels. Keep dense clips allocation-free.
+    pub fn sparse_preview(&self) -> Option<Vec<(u16,u16)>> {
+        let poses = self.poses();
+        let frames = self.keyframes.len();
+        let visits = frames * poses.channels.len();
+        if visits < 4096 || frames > u16::MAX as usize { return None; }
+        let count = self.preview_keys.len()
+            + poses.channels.iter().map(|c| c.keys.len()).sum::<usize>();
+        if count > visits / 8 { return None; }
+        let mut rows = Vec::with_capacity(count);
+        for (id, channel) in poses.channels.iter().enumerate() {
+            match &channel.keys {
+                Keys::Narrow(keys) => rows.extend((0..keys.frames.len())
+                    .map(|i| (keys.frames.get(i).unwrap() as u16, id as u16))),
+                Keys::Wide(keys) => rows.extend(keys.iter().map(|k| (k.frame_index as u16, id as u16))),
+            }
+        }
+        rows.extend(self.preview_keys.iter().map(|(id,k)| (k.frame_index as u16, *id as u16)));
+        // Lexical channel order ensures parents precede children even when
+        // a later key at the same time displaced the original parent.
+        rows.sort_unstable();
+        Some(rows)
     }
     pub fn displaced_key(&self, channel: usize, frame: usize) -> Option<Key> {
         let index = self.preview_keys.binary_search_by_key(
