@@ -610,7 +610,6 @@ impl Motion {
 
         // Floor under the root.
         let rising = (v[1] > 1e-6 || (lifting && v[1] >= 0.)) && !was_grounded;
-        let reach = dims.leg + if was_grounded { GROUND_SNAP } else { LAND_TOLERANCE + fall };
         let support_at = |pos: Vec3, reach: f64, scratch: &mut Vec<u32>| {
             let floor = probe_floor(world, pos, dims, params, reach, scratch);
             if let Some((top, xz, half)) = input.floor_hint {
@@ -626,6 +625,13 @@ impl Motion {
             floor
         };
         let bottom = self.position[1] - dims.root_half[1];
+        // A grounded flag describes the previous step. If the footprint
+        // has cleared the edge, cast the full fall (including lateral
+        // transport) instead of limiting this step to stair snap distance.
+        let support = if was_grounded {
+            support_at(self.position, dims.leg + GROUND_SNAP, scratch)
+        } else { None };
+        let was_grounded = support.is_some();
 
         // Climbing: a truss in front of the body, pushed toward.
         // An upward jump should clear the ladder even if the player is
@@ -761,8 +767,9 @@ impl Motion {
             }
             floor
         };
-        let mut floor = if rising { None } else {
-            floor_along(self.position, v, fall_end, fall_dt, fall, reach, !was_grounded && fall > 0., scratch)
+        let mut floor = if was_grounded || rising { support } else {
+            floor_along(self.position, v, fall_end, fall_dt, fall,
+                dims.leg + LAND_TOLERANCE + fall, fall > 0., scratch)
         };
         // The foot cast assumes uninterrupted horizontal travel. Before
         // committing to a fast landing, check for walls that divert it.
@@ -2690,6 +2697,26 @@ mod tests {
         run(&world, &mut m, input([1.0, 0.0, 0.0]), 1.0);
         assert!((m.position[0] - 4.25).abs() < 0.01, "{:?}", m.position);
         assert!((m.position[1] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn first_unsupported_step_casts_past_snap_and_switches_belts_at_contact() {
+        let world = floor_world(vec![]);
+        let mut settings = Params::new(16., 0., 89.);
+        settings.launch_drift = [12., 0.];
+        let mut m = Motion::new([0., 5., 0.], [12., -180., 0.], true);
+        let dt = 1. / 60.;
+        let contact = m.step_with_contacts(&world, &r15(), &settings, &input([0.; 3]),
+            dt, &mut vec![], false, true, |floor| {
+                let x = if floor.is_some() { -6. } else { 0. };
+                ([x, 0., 0.], 0., [0.; 2])
+            }, |_, _| {}).expect("crossed a floor beyond ground snap");
+        assert!((contact.fraction - 2. / 3.).abs() < 1e-8);
+        assert_eq!(contact.velocity, [12., -180., 0.]);
+        assert!((m.position[0] - 0.1).abs() < 1e-8, "{m:?}");
+        assert_eq!(m.position[1], 3.);
+        assert_eq!(m.velocity, [-6., 0., 0.]);
+        assert!(m.grounded);
     }
 
     #[test]

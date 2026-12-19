@@ -1071,8 +1071,7 @@ impl Nearby<'_> {
             let was_grounded = m.grounded;
             // Keep takeoff velocity separate from the next support sample.
             // The foot cast needs it even if we land during this substep.
-            let airborne = !was_grounded && !loose;
-            if airborne {
+            if !loose {
                 params.launch_drift = [walk.base[0], walk.base[2]];
             }
             let [px, py, pz] = m.position;
@@ -1110,7 +1109,7 @@ impl Nearby<'_> {
                     if loose { (walk.base, turn.yaw, turn.drift) }
                     // Free walking already includes the inherited velocity.
                     // A line drive still needs the absolute steering base.
-                    else if airborne && input.mover_velocity.is_none() { ([0.; 3], 0., [0.; 2]) }
+                    else if input.mover_velocity.is_none() { ([0.; 3], 0., [0.; 2]) }
                     else { (walk.base, 0., [0.; 2]) }
                 },
                 |index, hit| {

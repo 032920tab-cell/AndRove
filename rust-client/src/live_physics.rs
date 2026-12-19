@@ -718,7 +718,7 @@ impl LivePhysicsSimulator {
         let mut params = *params;
         params.launch_drift = self.launch_drift;
         // Line movers also need the absolute steering base after the cast.
-        let [x, z] = if leaving || input.mover_velocity.is_some() { self.launch_drift } else { [0.; 2] };
+        let [x, z] = if input.mover_velocity.is_some() { self.launch_drift } else { [0.; 2] };
         let position = self.motion.position;
         let moving = &self.floor_motion;
         let sampled = &mut self.sampled_support;
