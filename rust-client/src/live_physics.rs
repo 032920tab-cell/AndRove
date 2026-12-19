@@ -9035,6 +9035,38 @@ mod tests {
     }
 
     #[test]
+    fn replay_rebinds_conveyor_after_unrelated_scene_rebuild() {
+        use prediction_rewind::Rewind;
+        for delayed in [false,true] {
+            let mut body = snapshot();
+            body.body.center = [0.,0.5,0.];
+            body.body.grounded = true;
+            let floor = body.surfaces[0];
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            let mut rewind = Rewind::default();
+            let belt = |id,speed| Arc::new(HashMap::from([(id,SurfaceMotion {
+                linear:[speed,0.,0.], spin:[0.;3], center:[0.;3],
+            })]));
+            sim.floor_motion = belt(0,12.);
+            rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+            rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+            let old = Arc::downgrade(&sim.surfaces);
+            sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&[
+                Aabb::new([20.;3],[21.;3]).unwrap(),floor,
+            ])));
+            assert!(old.upgrade().is_none());
+            sim.floor_motion = belt(1,-6.);
+            let step = if delayed {108} else {104};
+            rewind.advance(&mut sim,step,None,0.,|_,_|{}).unwrap();
+            let expected = sim.state;
+            rewind.advance(&mut sim,step,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+            assert_eq!(sim.state.center[..2],expected.center[..2],"delayed={delayed}");
+            assert_eq!(sim.state.center[2],1.);
+            assert_eq!(sim.state.velocity,expected.velocity);
+        }
+    }
+
+    #[test]
     fn replay_samples_original_conveyor_and_takeoff_motion() {
         use prediction_rewind::{Rewind, StepInput};
         for (stationary, tick) in [(false,100), (true,100), (false,104), (true,104)] {

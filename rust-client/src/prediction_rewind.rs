@@ -452,6 +452,8 @@ pub(super) struct Rewind {
     // Store only changes, without retaining the old scene or collider IDs.
     turns: VecDeque<(u32, Option<super::SurfaceMotion>)>,
     support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
+    // Only recently contacted shapes, never an owning reference to the scene.
+    support_shapes: VecDeque<(u32, crate::collision_world::Collider)>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
     /// Ground height and position of the server's last grounded pose.
@@ -655,6 +657,41 @@ impl Rewind {
         self.takeoffs.clear();
         self.turns.clear();
         self.support_scene = Default::default();
+        self.support_shapes.clear();
+    }
+
+    fn rebind_supports(&mut self, simulator: &mut LivePhysicsSimulator) {
+        let scene = &simulator.surfaces;
+        if self.support_scene.as_ptr() == std::sync::Arc::as_ptr(scene) { return; }
+        self.support_scene = std::sync::Arc::downgrade(scene);
+        if self.supports.is_empty() && self.transfers.is_empty() {
+            self.support_shapes.clear();
+            return;
+        }
+        // Resolve against the new spatial index. A reused slot, a changed
+        // shape, or multiple coincident candidates is not a safe match.
+        let mut remap = [(u32::MAX,u32::MAX);16];
+        let mut count = 0;
+        self.support_shapes.retain_mut(|(id,shape)| {
+            scene.query(shape.center,shape.center,&mut simulator.scratch);
+            let mut matches = simulator.scratch.iter().copied().filter(|&i| scene.collider(i)==shape);
+            let Some(new) = matches.next() else { return false; };
+            if matches.next().is_some() { return false; }
+            remap[count] = (*id,new);
+            count += 1;
+            *id = new;
+            true
+        });
+        let update = |contact: &mut super::SupportSample| {
+            let Some(&(_,new)) = remap[..count].iter().find(|row|row.0==contact.collider)
+                else {return false};
+            contact.collider = new;
+            true
+        };
+        for (_,sample) in &mut self.supports {
+            if sample.as_mut().is_some_and(|s| !update(s)) { *sample = None; }
+        }
+        self.transfers.retain_mut(|(_,s)|update(s));
     }
 
     fn seed_history(&mut self, step: u32, simulator: &LivePhysicsSimulator) {
@@ -776,10 +813,16 @@ impl Rewind {
         if self.turns.back().and_then(|row|row.1) != turn {
             self.turns.push_back((step,turn));
         }
-        if self.support_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces) {
-            self.supports.clear();
-            self.transfers.clear();
-            self.support_scene = std::sync::Arc::downgrade(&simulator.surfaces);
+        self.rebind_supports(simulator);
+        for sample in [simulator.sampled_support,simulator.sampled_transfer].into_iter().flatten() {
+            let id = sample.collider;
+            if id == u32::MAX || self.support_shapes.back().is_some_and(|row|row.0==id) {continue;}
+            if let Some(i) = self.support_shapes.iter().position(|row|row.0==id) {
+                self.support_shapes.remove(i);
+            } else if self.support_shapes.len()==16 {
+                self.support_shapes.pop_front();
+            }
+            self.support_shapes.push_back((id,*simulator.surfaces.collider(id)));
         }
         if self.supports.back().and_then(|row| row.1) != simulator.sampled_support {
             self.supports.push_back((step, simulator.sampled_support));
@@ -1303,17 +1346,12 @@ impl Rewind {
         }
         // Rebuild the affected contact history. A corrected path can land
         // on a different collider; only reuse samples on the original one.
-        let mut support = None;
-        let mut changes = VecDeque::new();
-        if self.support_scene.as_ptr() == std::sync::Arc::as_ptr(&simulator.surfaces) {
-            let split = self.supports.partition_point(|(at, _)| ahead(step_at, *at) >= 0);
-            changes = self.supports.split_off(split);
-            support = self.supports.back().and_then(|row| row.1);
-        }
-        let mut transfers = if self.support_scene.as_ptr() == std::sync::Arc::as_ptr(&simulator.surfaces) {
-            let split = self.transfers.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
-            self.transfers.split_off(split)
-        } else { VecDeque::new() };
+        self.rebind_supports(simulator);
+        let split = self.supports.partition_point(|(at, _)| ahead(step_at, *at) >= 0);
+        let mut changes = self.supports.split_off(split);
+        let mut support = self.supports.back().and_then(|row| row.1);
+        let split = self.transfers.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
+        let mut transfers = self.transfers.split_off(split);
         let mut water_change = self.water.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
         let mut pool_change = self.pools.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
         let mut restored_pool = None;
@@ -2020,6 +2058,28 @@ mod tests {
         assert_eq!(rewind.replayed_steps,16);
         assert_eq!(sim.state.velocity,expected.velocity);
         assert_eq!(sim.state.center[1],expected.center[1]);
+    }
+
+    #[test]
+    fn support_rebind_rejects_changed_or_ambiguous_geometry() {
+        use crate::collision_world::CollisionWorld;
+        use rove_client_core::physics::Aabb;
+        use std::sync::Arc;
+        let floor = Aabb::new([-10.,-1.,-10.],[10.,0.,10.]).unwrap();
+        let smaller = Aabb::new([-8.,-1.,-8.],[8.,0.,8.]).unwrap();
+        for replacement in [vec![smaller],vec![floor,floor]] {
+            let mut sim = test_simulator([0.,2.,0.]);
+            sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&[floor])));
+            let mut rewind = Rewind::default();
+            let contact = super::super::SupportSample {collider:0,motion:None};
+            rewind.supports.push_back((1,Some(contact)));
+            rewind.transfers.push_back((2,contact));
+            rewind.support_shapes.push_back((0,*sim.surfaces.collider(0)));
+            sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&replacement)));
+            rewind.rebind_supports(&mut sim);
+            assert_eq!(rewind.supports[0].1,None);
+            assert!(rewind.transfers.is_empty());
+        }
     }
 
     #[test]
