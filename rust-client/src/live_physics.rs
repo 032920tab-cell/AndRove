@@ -755,10 +755,15 @@ impl LivePhysicsSimulator {
                 if !grid.visit(cells(start), last, remaining, |a,b,h| {
                     remaining -= 1;
                     let (lower,upper) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
-                    overlap += (0..3).map(|i| {
-                        let length = end[i].min(upper[i]) - start[i].max(lower[i]);
-                        length.max(0.) / (2.*half[i])
+                    let min = [0,1,2].map(|i| start[i].max(lower[i]));
+                    let max = [0,1,2].map(|i| end[i].min(upper[i]));
+                    let fraction = (0..3).map(|i| {
+                        (max[i]-min[i]).max(0.) / (2.*half[i])
                     }).product::<f64>();
+                    // The shell pass already counted any three-way overlap.
+                    overlap += if wet_mesh && fraction > 0. {
+                        fraction * (1. - p.water_shell_fraction(min,max))
+                    } else { fraction };
                 }) {
                     // Never treat a partial intersection as the whole overlap.
                     return snapshot.max(streamed);
@@ -10555,15 +10560,33 @@ mod tests {
         let mut grid = crate::save_game::terrain::Liquid::default();
         grid.receive(&packet);
         let window = Arc::new(prediction_rewind::WaterWindow::capture(&grid, [0.,2.,2.]));
-        sim.streamed_water = Some(Arc::new(grid));
-        for replay in [false, true] {
-            if replay {
-                sim.streamed_water = None;
-                sim.replay_water = Some(Some(window.clone()));
+        // A snapshot tank covering the same half as the streamed tile
+        // must add only the area outside the sloping shell.
+        let mut water = CollisionWorld::new(vec![
+            Collider::from_aabb(Aabb::new([0.,0.,0.],[8.,8.,8.]).unwrap()).unwrap()
+        ]);
+        water.pools = sim.surfaces.water.as_ref().unwrap().pools.clone();
+        let mut scene = CollisionWorld::default();
+        scene.water = Some(Arc::new(water));
+        let scene = Arc::new(scene);
+        let grid = Arc::new(grid);
+        for mixed in [false,true] {
+            sim.replay_water = None;
+            if mixed {
+                sim.set_surfaces(scene.clone());
+                let depth = sim.immersion([0.,2.,2.],[1.;3]);
+                assert!((depth-0.625).abs()<1e-9,"mixed snapshot: {depth}");
             }
-            for (y, expected) in [(1.,0.875), (2.,0.625), (3.,0.5), (4.,0.5)] {
-                let actual = sim.immersion([0.,y,2.],[1.;3]);
-                assert!((actual-expected).abs()<1e-9, "replay={replay}, y={y}: {actual}");
+            sim.streamed_water = Some(grid.clone());
+            for replay in [false, true] {
+                if replay {
+                    sim.streamed_water = None;
+                    sim.replay_water = Some(Some(window.clone()));
+                }
+                for (y, expected) in [(1.,0.875), (2.,0.625), (3.,0.5), (4.,0.5)] {
+                    let actual = sim.immersion([0.,y,2.],[1.;3]);
+                    assert!((actual-expected).abs()<1e-9, "mixed={mixed}, replay={replay}, y={y}: {actual}");
+                }
             }
         }
     }
@@ -10714,20 +10737,27 @@ mod tests {
             "vertices":[[-128,0,0],[128,0,0],[128,128,0],[-128,0,32],[128,0,32],[128,128,32]],
             "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]});
         let shell = received_water_shell(&data, None).unwrap();
-        let mut water = CollisionWorld::default();
-        water.pools.push(PoolMesh::from_shell(&shell).unwrap());
-        let mut scene = CollisionWorld::default();
-        scene.water = Some(Arc::new(water));
-        sim.set_surfaces(Arc::new(scene));
         let layer = 4. * 128. / 255.;
         let overlap_area = (0..32).map(|i| {
             let y = f64::from(i)*4. + layer/2.;
             layer * (256. - 2.*y).min(128.)
         }).sum::<f64>();
-        for z in [128.,640.] {
-            let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
-            let expected = 0.5*128./255. + (128.*128. - overlap_area)*32./(512.*256.*2.*z);
-            assert!((depth-expected).abs() < 1e-9, "sloped pool z={z}: {depth} vs {expected}");
+        // Adding a tank wholly inside the slope must not change immersion,
+        // even when the streamed intersection exceeds the direct budget.
+        for nested in [false,true] {
+            let mut water = if nested {
+                CollisionWorld::new(vec![Collider::from_aabb(
+                    Aabb::new([0.,0.,0.],[128.,64.,32.]).unwrap()).unwrap()])
+            } else { CollisionWorld::default() };
+            water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Arc::new(water));
+            sim.set_surfaces(Arc::new(scene));
+            for z in [128.,640.] {
+                let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
+                let expected = 0.5*128./255. + (128.*128. - overlap_area)*32./(512.*256.*2.*z);
+                assert!((depth-expected).abs() < 1e-9, "nested={nested} z={z}: {depth} vs {expected}");
+            }
         }
     }
 
