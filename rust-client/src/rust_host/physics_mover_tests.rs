@@ -16667,10 +16667,29 @@ fn ball_socket_limits_swing_twist_and_bounces_only_at_outward_limit() {
 
 #[test]
 fn received_socket_torque_drives_physics_and_tracks_updates() {
-    let (lua, ctx, _sched) = tests::setup_world(vec![json!({
+    check_received_socket_torque(false);
+    check_received_socket_torque(true);
+}
+
+fn check_received_socket_torque(shared: bool) {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let schema = Schema { version:3, flags:0, enums:vec![], classes:vec![], properties:vec![], events:vec![],
+        strings:vec![], names:vec![], lr_types:vec![], parent_property_id:0, decoded_bytes:0 };
+    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
+    let (lua, ctx, sched) = tests::setup_world(vec![]);
+    ctx.borrow_mut().tolerate_unknown_sets = true;
+    let socket = json!({
         "id":"socket","class_name":"BallSocketConstraint","name":"Socket","parent":"ws",
-        "properties":{"Enabled":true,"MaxFrictionTorqueXml":32.0}
-    })]);
+        "properties":{"Enabled":true}
+    });
+    let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":3,"nodes":[socket]})).unwrap();
+    let view = SharedWorldView::projected(store.view(),context.clone());
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":3,"actions":[
+        {"kind":"set","sequence":1,"id":"socket","fields":{"MaxFrictionTorque":0}},
+        {"kind":"set","sequence":2,"id":"socket","fields":{"MaxFrictionTorqueXml":32}},
+        {"kind":"create","sequence":3,"node":socket}
+    ]}),shared.then_some(&view)).unwrap();
     lua.load(r#"
         workspace.Gravity=0
         joint=workspace.Socket
@@ -16685,24 +16704,40 @@ fn received_socket_torque_drives_physics_and_tracks_updates() {
         joint.Attachment0=Instance.new("Attachment",anchor)
         joint.Attachment1=Instance.new("Attachment",p)
         p.AssemblyAngularVelocity=Vector3.new(6,0,0)
+        torqueChanges=0
+        joint:GetPropertyChangedSignal("MaxFrictionTorque"):Connect(function() torqueChanges+=1 end)
         function check(torque, expected)
             workspace:StepPhysics(1/60)
             local speed=p.AssemblyAngularVelocity.X
             assert(math.abs(speed-expected)<.001,tostring(speed))
             assert(joint.MaxFrictionTorque==torque)
+            local copy=joint:Clone()
+            assert(copy.MaxFrictionTorque==torque)
+            copy:Destroy()
         end
         -- I = 8*(2^2+2^2)/12, so 32 units of torque remove .1 rad/s.
         check(32,5.9)
     "#).exec().unwrap();
-    for (sequence, torque, expected) in [(1,0,5.9),(2,64,5.7)] {
-        world::apply_delta_with_lua(&lua, &ctx, &json!({
+    for (sequence, key, torque, expected, changes) in [
+        (4,"MaxFrictionTorque",0,5.9,1),
+        (5,"MaxFrictionTorqueXml",64,5.7,2),
+        (6,"MaxFrictionTorque",64,5.5,2),
+        (7,"MaxFrictionTorqueXml",0,5.5,3),
+    ] {
+        let delta = json!({
             "version":1,"delta":true,"sequence":sequence,"actions":[
-                {"kind":"set","sequence":sequence,"id":"socket","fields":{"MaxFrictionTorqueXml":torque}}
+                {"kind":"set","sequence":sequence,"id":"socket","fields":{(key):torque}}
             ]
-        }), None).unwrap();
-        lua.load(format!("check({torque},{expected})")).exec().unwrap();
+        });
+        store.apply_delta(&delta).unwrap();
+        let view = SharedWorldView::projected(store.view(),context.clone());
+        world::apply_delta_with_lua(&lua,&ctx,&delta,shared.then_some(&view)).unwrap();
+        let report = crate::rust_host::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        lua.load(format!("check({torque},{expected}); assert(torqueChanges=={changes},torqueChanges)"))
+            .exec().unwrap_or_else(|e| panic!("shared={shared} sequence={sequence}: {e}"));
     }
-    lua.load("joint.MaxFrictionTorque=32; check(32,5.6)").exec().unwrap();
+    lua.load("joint.MaxFrictionTorque=32; check(32,5.4)").exec().unwrap();
 }
 
 #[test]
