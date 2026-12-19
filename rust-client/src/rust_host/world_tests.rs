@@ -1889,6 +1889,36 @@ fn audio_world_frames_follow_parent_and_explicit_position_sources() -> mlua::Res
 }
 
 #[test]
+fn audio_distance_accepts_partial_attachment_positions_without_inventing_rotation() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+        {"kind":"create","sequence":4,"node":{"id":"socket","class_name":"Attachment",
+         "name":"Socket","parent":"p","properties":{"CFrame":{"$cframe":{"position":[0,0,-2]}}}}}
+    ]}), None).unwrap();
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local p = workspace.Part
+        p.CFrame = CFrame.new(0,0,2)
+        local socket = p.Socket
+        local ear = Instance.new("Part",workspace)
+        ear.CFrame = CFrame.new(0,0,-8)
+        local e,l = Instance.new("AudioEmitter",socket),Instance.new("AudioListener",ear)
+        assert(socket.WorldPosition == Vector3.zero)
+        assert(e:GetWorldCFrame() == nil)
+        assert(e:GetAudibilityFor(l) == 0.5, "distance only")
+        local jaw = Instance.new("Bone",p)
+        socket.Parent = jaw
+        jaw.Transform = CFrame.new(0,0,-4)
+        assert(l:GetAudibilityFor(e) == 1, "animated parent")
+        e:SetAngleAttenuation({[0]=1,[180]=0})
+        assert(e:GetAudibilityFor(l) == 0, "missing direction")
+        socket.CFrame = CFrame.new(0,0,-2)
+        assert(e:GetAudibilityFor(l) == 1, "restored direction")
+    "#).exec()
+}
+
+#[test]
 fn audio_tracks_animated_source_and_listener_through_nested_sockets() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();

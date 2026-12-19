@@ -624,6 +624,16 @@ fn components(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     })
 }
 
+pub(crate) fn animated_point(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
+    // A bone's own Transform can translate along its rotated axes. It
+    // needs the full pose; only ordinary sockets can omit that rotation.
+    if !ctx.borrow().nodes.is_live(id) || !attachment(ctx, id) || world::is_a(ctx, id, "Bone") {
+        return None;
+    }
+    let raw = world::get_property(ctx, id, "CFrame").ok()?;
+    transformed_position(parent_frame(ctx, id, true).ok()?, &raw).ok()
+}
+
 fn transformed_position(parent: Frame, raw: &Json) -> mlua::Result<[f64; 3]> {
     let p = rotated(parent, position(raw)?);
     Ok(std::array::from_fn(|i| parent.p[i] + p[i]))
