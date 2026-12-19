@@ -61,6 +61,53 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
 }
 
 #[test]
+fn typeof_of_every_datatype_matches_roblox() {
+    let (lua, _ctx, _sched) = setup();
+    // typeof is a common anti-cheat/obfuscator check; the strings are stable
+    // and documented. Each pair is {value, expected}; mismatches are collected
+    // so one bad entry reports them all rather than aborting at the first.
+    let mismatches: String = lua
+        .load(
+            r#"
+            local cases = {
+                {Vector3.new(1, 2, 3), "Vector3"},
+                {Vector2.new(1, 2), "Vector2"},
+                {CFrame.new(), "CFrame"},
+                {Color3.new(0, 0, 0), "Color3"},
+                {UDim.new(0, 0), "UDim"},
+                {UDim2.new(), "UDim2"},
+                {Rect.new(0, 0, 1, 1), "Rect"},
+                {NumberRange.new(1), "NumberRange"},
+                {Ray.new(Vector3.new(), Vector3.new(0, 0, 1)), "Ray"},
+                {Region3.new(Vector3.new(), Vector3.new(1, 1, 1)), "Region3"},
+                {Random.new(), "Random"},
+                {TweenInfo.new(), "TweenInfo"},
+                {BrickColor.new("Bright red"), "BrickColor"},
+                {NumberSequence.new(1), "NumberSequence"},
+                {ColorSequence.new(Color3.new()), "ColorSequence"},
+                {Enum.Material.Plastic, "EnumItem"},
+                {Enum.Material, "Enum"},
+                {Enum, "Enums"},
+                {Instance.new("Part"), "Instance"},
+                {"s", "string"}, {1, "number"}, {1.5, "number"},
+                {true, "boolean"}, {print, "function"}, {{}, "table"},
+            }
+            local bad = {}
+            for _, case in cases do
+                local got = typeof(case[1])
+                if got ~= case[2] then
+                    table.insert(bad, `{case[2]} -> {got}`)
+                end
+            end
+            return table.concat(bad, "; ")
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(mismatches, "", "typeof mismatches (expected -> got)");
+}
+
+#[test]
 fn datatype_tostring_matches_roblox_format() {
     let (lua, _ctx, _sched) = setup();
     // Roblox prints each float with %.9g of the f32 value, CFrame as all
