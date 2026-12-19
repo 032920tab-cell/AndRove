@@ -16013,8 +16013,14 @@ mod tests {
             workspace:StepPhysics(.004,probes)
         "#).exec().unwrap();
         assert_eq!(contact_count(&lua,&ctx,"ws"),0);
-        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
-        assert!(result.errors.is_empty());
+        // All 8,450 callbacks must run exactly once, even if a busy host
+        // needs multiple scheduler turns to drain the ready queue.
+        for turn in 1..=20 {
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty(),"{:?}",result.errors);
+            if result.ready==0 { break; }
+            assert!(turn<20,"{} callbacks still queued",result.ready);
+        }
         lua.load(r#"
             for i=1,65 do
                 assert(entered[i]==65 and exited[i]==65, i..":"..entered[i].."/"..exited[i])
