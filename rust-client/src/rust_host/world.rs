@@ -5260,7 +5260,7 @@ fn child_wait_function(lua: &Lua) -> mlua::Result<mlua::Function> {
         return Ok(function.0.clone());
     }
     let register = lua.create_function(
-        |lua, (receiver, name, timeout): (AnyUserData, String, Value)| {
+        |lua, (receiver, name, timeout): (AnyUserData, mlua::LuaString, Value)| {
             let handle = receiver.borrow::<InstanceHandle>().map_err(|_| {
                 mlua::Error::RuntimeError("WaitForChild requires an Instance receiver".into())
             })?;
@@ -5270,6 +5270,7 @@ fn child_wait_function(lua: &Lua) -> mlua::Result<mlua::Function> {
                 Value::Number(n) => Some(n),
                 _ => None,
             };
+            let name = name_text_from_bytes(&name.as_bytes());
             begin_instance_wait(lua, &handle.world, &handle.id, Some(name), timeout)
         },
     )?;
@@ -10383,7 +10384,18 @@ impl UserData for InstanceHandle {
             // Only error paths need the key as text.
             let key_text_of = || raw_key.to_string_lossy().to_string();
             let result = (|| -> mlua::Result<Value> {
-            let raw_key = raw_key.to_str()?;
+            let raw_key = match raw_key.to_str() {
+                Ok(text) => text,
+                Err(error) => {
+                    let ctx = this.ctx()?;
+                    let name = name_text_from_bytes(&raw_key.as_bytes());
+                    let child = child_for_index(&ctx.borrow(), &this.id, &name);
+                    return match child {
+                        Some(id) => instance(lua, &ctx, &id),
+                        None => Err(error),
+                    };
+                }
+            };
             let raw_key: &str = &raw_key;
             let ctx = this.ctx()?;
             // Deprecated spellings (`:clone()`, `:destroy()`, `:getService()`)
@@ -11107,7 +11119,7 @@ impl UserData for InstanceHandle {
         methods.add_method(
             "FindFirstChild",
             |lua, this, (name, recursive): (RString, RBool)| {
-                let name = name.text(lua, 1)?;
+                let name = name.instance_name(lua, 1)?;
                 let recursive = recursive.get(lua)?;
                 let ctx = this.ctx()?;
                 // Roblox (checked): attributes are no children, so
@@ -11173,10 +11185,11 @@ impl UserData for InstanceHandle {
             name.text(lua, 1)?;
             Err(mlua::Error::RuntimeError("FindFirstDescendant is not enabled".into()))
         });
-        methods.add_method("GetFullName", |_, this, ()| {
+        methods.add_method("GetFullName", |lua, this, ()| {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
-            instance_full_name(&world, &this.id)
+            let path = instance_full_name(&world, &this.id)?;
+            lua.create_string(name_bytes(&path))
         });
         methods.add_method("IsDescendantOf", |lua, this, args: MultiValue| {
             // Roblox (checked): no argument is "Argument 1 missing or nil",
@@ -11285,7 +11298,7 @@ impl UserData for InstanceHandle {
             Ok(is_a(&this.ctx()?, &this.id, &class))
         });
         methods.add_method("FindFirstAncestor", |lua, this, name: RString| {
-            let name = name.text(lua, 1)?;
+            let name = name.instance_name(lua, 1)?;
             let ctx = this.ctx()?;
             let found = {
                 let world = ctx.borrow();

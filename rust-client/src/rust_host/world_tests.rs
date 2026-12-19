@@ -2132,6 +2132,42 @@ fn cyclic_ancestry_does_not_report_self_or_expand_full_names() -> mlua::Result<(
 }
 
 #[test]
+fn renamed_children_keep_byte_names_in_cached_searches_and_waits() -> mlua::Result<()> {
+    let ctx = fixture();
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched)?;
+    super::install_bindings(&lua, &ctx)?;
+    lua.load(r#"
+        parent = workspace.Part
+        item = Instance.new("Folder", parent)
+        leaf = Instance.new("Folder", item)
+        target = "Café" .. string.char(200, 255)
+        assert(parent:FindFirstChild("Folder") == item)
+        assert(not workspace:FindFirstChild(target, true))
+        task.spawn(function() waited = parent:WaitForChild(target, 10) end)
+    "#).exec()?;
+    let pump = || {
+        let report = super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    pump();
+    lua.load(r#"
+        item.Name = target
+        assert(item.Name == target)
+        assert(parent:FindFirstChild("Folder") == nil)
+        assert(parent:FindFirstChild(target) == item)
+        assert(workspace:FindFirstChild(target, true) == item)
+        assert(leaf:FindFirstAncestor(target) == item)
+        assert(parent[target] == item)
+        assert(item:GetFullName() == "Workspace.Part." .. target)
+        assert(parent:WaitForChild(target) == item)
+    "#).exec()?;
+    pump();
+    lua.load("assert(waited == item)").exec()
+}
+
+#[test]
 fn recursive_search_cache_separates_names_classes_and_roots() -> mlua::Result<()> {
     let lua = Lua::new();
     let world = fixture();
