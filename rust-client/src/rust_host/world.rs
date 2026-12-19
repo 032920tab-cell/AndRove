@@ -499,6 +499,9 @@ pub struct World {
     pub tolerate_unknown_sets: bool,
     /// Sets that arrived before their node; replayed once it exists.
     pending_sets: PendingSets,
+    // Snapshot-only Actor sync has no journal from which to recover the
+    // physics mask. Keep it sparse so projected records can remain stubs.
+    pub(super) received_motion_masks: HashMap<Arc<str>, u8>,
     // Tag lists replace one another as a unit, independently of property names.
     pending_tags: PendingSets,
     pending_attributes: PendingSets,
@@ -860,6 +863,7 @@ impl World {
             nodes: self.nodes.clone(),
             tolerate_unknown_sets: self.tolerate_unknown_sets,
             pending_sets: self.pending_sets.clone(),
+            received_motion_masks: HashMap::new(),
             pending_tags: self.pending_tags.clone(),
             pending_attributes: self.pending_attributes.clone(),
             pending_attribute_maps: self.pending_attribute_maps.clone(),
@@ -1361,6 +1365,7 @@ impl World {
             nodes: NodeMap::with_capacity(node_count),
             tolerate_unknown_sets,
             pending_sets: PendingSets::default(),
+            received_motion_masks: HashMap::new(),
             pending_tags: PendingSets::default(),
             pending_attributes: PendingSets::default(),
             pending_attribute_maps: PendingSets::default(),
@@ -1905,6 +1910,9 @@ impl World {
             .unwrap_or_default();
         let mut topology_changed = self.received_removal_topology;
         for (index, action) in delta["actions"].as_array().into_iter().flatten().enumerate() {
+            if action["sequence"].as_u64().unwrap_or(0) > before_sequence {
+                super::property_events::record_motion_mask(self, action);
+            }
             if action["sequence"].as_u64().unwrap_or(0) > before_sequence
                 && !matches!(action["kind"].as_str(), Some("remove" | "destroy"))
                 && !noop_topology_sets.contains(&index)
@@ -1958,6 +1966,7 @@ impl World {
     }
 
     fn release_instance_storage(&mut self, id: &str) {
+        self.received_motion_masks.remove(id);
         self.assets.remove(id);
         self.visuals.remove(id);
         self.scrolling.remove(id);
@@ -3677,7 +3686,7 @@ fn normalize_initial_motion(
     Ok(())
 }
 
-const MOTION_FIELDS: [&str; 5] = [
+pub(super) const MOTION_FIELDS: [&str; 5] = [
     "CFrame", "AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity",
 ];
 

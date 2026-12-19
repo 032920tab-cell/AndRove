@@ -404,6 +404,47 @@ pub(super) fn member_equal(class: &str, key: &str, left: &Json, right: &Json) ->
     code(left).is_some_and(|n| code(right) == Some(n))
 }
 
+fn motion_bit(key: &str) -> u8 {
+    world::MOTION_FIELDS.iter().position(|&field| field == key).map_or(0, |i| 1 << i)
+}
+
+// Run only after successful commit. Independent bits let an explicit pose
+// notify listeners even when velocities in that same packet are silent.
+pub(super) fn record_motion_mask(world: &mut world::World, action: &Json) {
+    if action["kind"] == "create" {
+        if let Some(id) = action["node"]["id"].as_str() { world.received_motion_masks.remove(id); }
+        return;
+    }
+    let Some(id) = action["id"].as_str() else { return };
+    let masked = action.get("_physics_fields").is_some();
+    if !masked && world.received_motion_masks.is_empty() { return; }
+    if !matches!(action["kind"].as_str(), Some("set" | "set_property")) { return; }
+    let old = world.received_motion_masks.get(id).copied().unwrap_or_default();
+    if !masked && old == 0 { return; }
+    let mut next = old;
+    let mut update = |key: &str| {
+        let bit = motion_bit(key);
+        if bit == 0 { return; }
+        if masked && physics_silent(action, key) { next |= bit; } else { next &= !bit; }
+    };
+    if let Some(fields) = action["fields"].as_object() {
+        for key in fields.keys() { update(key); }
+    }
+    if let Some(key) = action.get("property").or_else(|| action.get("key")).and_then(Json::as_str) {
+        update(key);
+    }
+    if next == old { return; }
+    if next == 0 {
+        world.received_motion_masks.remove(id);
+    } else if let Some(slot) = world.received_motion_masks.get_mut(id) {
+        *slot = next;
+    } else if world.nodes.live_class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")) {
+        if let Some(shared) = world.nodes.shared_id(id) {
+            world.received_motion_masks.insert(shared, next);
+        }
+    }
+}
+
 fn physics_silent(action: &Json, key: &str) -> bool {
     let mask_key = match key {
         "Position" | "Orientation" | "Rotation" => "CFrame",
@@ -485,9 +526,19 @@ impl Snapshot {
                     keys.extend(["Position","Orientation","Rotation"].map(String::from));
                 }
             }
+            let mask = root.received_motion_masks.get(id).copied().unwrap_or_default();
             for key in keys {
                 if fields.is_some_and(|fields| fields.solver_field(&key)) {
                     continue;
+                }
+                if mask != 0 {
+                    let source = match key.as_str() {
+                        "Position" | "Orientation" | "Rotation" => "CFrame",
+                        k => k,
+                    };
+                    if mask & motion_bit(source) != 0
+                        && !fields.is_some_and(|f| f.contains_key(source) || f.contains_key(&key))
+                    { continue; }
                 }
                 // Dedicated hierarchy, lifecycle, wiring and mass observers own these.
                 if matches!(key.as_str(), "Parent" | "ClassName" | "Mass" | "ReplicationPV")

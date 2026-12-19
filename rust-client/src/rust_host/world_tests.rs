@@ -1275,6 +1275,50 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn actor_snapshot_received_physics_is_silent_until_explicit_motion() -> mlua::Result<()> {
+    let root = fixture();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&actor)?;
+    lua.load(r#"
+        events = {}
+        workspace.Part.Changed:Connect(function(key) table.insert(events,key) end)
+        workspace.Part:GetPropertyChangedSignal("Position"):Connect(function() table.insert(events,"moved") end)
+    "#).exec()?;
+    let frame = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    let sync = |x:i32, expected:&str| -> mlua::Result<()> {
+        super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&[])?;
+        let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        assert_eq!(lua.load("return workspace.Part.Position.X").eval::<i32>()?, x);
+        let actual: String = lua.load("table.sort(events) local s=table.concat(events,',') events={} return s").eval()?;
+        assert_eq!(actual,expected,"x={x}");
+        Ok(())
+    };
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":4,"kind":"set","id":"p","fields":{"CFrame":frame(5),"AssemblyLinearVelocity":{"$vector3":[2,0,0]}},
+            "_physics_fields":["CFrame","AssemblyLinearVelocity"]},
+        {"sequence":5,"kind":"set","id":"p","fields":{"Anchored":true}}
+    ]}),None).unwrap();
+    sync(5,"Anchored")?;
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
+        {"sequence":6,"kind":"set","id":"p","fields":{"CFrame":frame(6),"AssemblyLinearVelocity":{"$vector3":[3,0,0]}},
+            "_physics_fields":["AssemblyLinearVelocity"]}
+    ]}),None).unwrap();
+    sync(6,"CFrame,Position,moved")?;
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
+        {"sequence":7,"kind":"set","id":"p","fields":{"CFrame":frame(7)},"_physics_fields":["CFrame"]}
+    ]}),None).unwrap();
+    sync(7,"")?;
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+        {"sequence":8,"kind":"set","id":"p","property":"CFrame","value":frame(8)}
+    ]}),None).unwrap();
+    sync(8,"CFrame,Position,moved")
+}
+
+#[test]
 fn actor_snapshot_solver_motion_stays_silent_but_script_motion_notifies() -> mlua::Result<()> {
     let root = fixture();
     let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
