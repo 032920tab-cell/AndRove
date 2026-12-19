@@ -15227,6 +15227,37 @@ mod tests {
     }
 
     #[test]
+    fn received_group_format_switch_replaces_local_service_edits() {
+        for binary_first in [true, false] {
+            let (lua, ctx, _) = setup_world(Vec::new());
+            let binary = ("CollisionGroupData", json!({"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"}));
+            let text = ("CollisionGroups", json!("Default^0^1\\Ghost^1^2"));
+            let ((key, initial), (next_key, next)) = if binary_first { (binary, text) } else { (text, binary) };
+            world::set_engine_property(&ctx, "ws", key, initial, None).unwrap();
+            lua.load(r#"
+                phys = game:GetService("PhysicsService")
+                workspace.Baseplate.CollisionGroup = "Ghost"
+                function check(allowed)
+                    assert(phys:CollisionGroupsAreCollidable("Default", "Ghost") == allowed)
+                    local ray = workspace:Raycast(Vector3.yAxis * 3, -Vector3.yAxis * 6)
+                    assert((ray ~= nil) == allowed)
+                end
+                check(false)
+                phys:CollisionGroupSetCollidable("Default", "Ghost", true)
+                check(true)
+            "#).exec().unwrap();
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":1,"actions":[
+                    {"kind":"set","sequence":1,"id":"ws","property":next_key,"value":next}
+                ]
+            }), None).unwrap();
+            lua.load("check(false)").exec().unwrap();
+            let bytes = crate::rust_host::services::collision_group_data(&ctx).unwrap();
+            assert_eq!((bytes[4], bytes[18]), (1, 2));
+        }
+    }
+
+    #[test]
     fn binary_collision_group_service_edits_reach_rays_and_saved_data() {
         let (lua, ctx, _) = setup_world(Vec::new());
         let data = json!({"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"});

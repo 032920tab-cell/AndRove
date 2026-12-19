@@ -3510,6 +3510,16 @@ fn compact_node_if_needed(ctx: &WorldRef, id: &str) {
     }
 }
 
+// Binary and legacy text are two representations of a single matrix.
+// A local edit in either format must not mask a later write in the other.
+fn other_group_format(key: &str) -> Option<&'static str> {
+    match key {
+        "CollisionGroups" => Some("CollisionGroupData"),
+        "CollisionGroupData" => Some("CollisionGroups"),
+        _ => None,
+    }
+}
+
 /// A committed received property supersedes its script value and linked aliases.
 fn clear_received_property_override(node: &mut Node, key: &str) {
     if node.data.is_none() {
@@ -3532,6 +3542,8 @@ fn clear_received_property_override(node: &mut Node, key: &str) {
         node.local_overrides.remove("CollisionGroupId");
     } else if key == "CollisionGroupId" {
         node.local_overrides.remove("CollisionGroup");
+    } else if let Some(other) = other_group_format(key) {
+        node.local_overrides.remove(other);
     }
     if let Some(canonical) = super::world_aliases::canonical_key(&node.class_name, key) {
         node.local_overrides.remove(canonical);
@@ -6720,6 +6732,9 @@ pub fn set_engine_property(
         // Header fields are unchanged: keep an untouched record shared.
         world.nodes.data_mut(id).ok_or_else(unknown)?
     };
+    if let Some(other) = other_group_format(key) {
+        data.local_overrides.remove(other);
+    }
     data.local_overrides.insert(key.into(), value);
     if let Some(revision) = revision {
         data.revisions.insert(key.into(), revision);
@@ -7288,6 +7303,8 @@ fn set_property_value_watched(
         let data = world.nodes.data_mut(id).unwrap();
         if key == "CollisionGroup" {
             data.local_overrides.remove("CollisionGroupId");
+        } else if let Some(other) = other_group_format(key) {
+            data.local_overrides.remove(other);
         }
         data.local_overrides.insert_ref(key, &value);
     }
