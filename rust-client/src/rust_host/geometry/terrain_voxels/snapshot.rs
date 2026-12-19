@@ -67,8 +67,10 @@ impl Cuts {
         let mut start = [0; 3];
         let mut shape = g.shape;
         let mut origin = g.origin;
-        let mut pending = needs_edges.then(Vec::new);
         let factor = split.iter().product::<usize>();
+        // Even below the memory limit an aligned edit may need no
+        // subdivision at all. Keep the direct path for native grids.
+        let pending = (needs_edges || factor > 1).then(Vec::new);
         if needs_edges || g.occupancy.len() > 1_000_000 / factor {
             let [_, ny, nz] = g.shape;
             let mut first = g.shape;
@@ -88,11 +90,6 @@ impl Cuts {
                 start = first;
                 shape = extent;
                 origin = shifted;
-            }
-            if shape.iter().product::<usize>() > 1_000_000 / factor {
-                // A large rectangular edit may align with whole source
-                // cells on one or more axes. Wait for its actual bounds.
-                pending = Some(Vec::new());
             }
         }
         Some(Self {
@@ -295,20 +292,20 @@ impl Cuts {
             return;
         };
         let key = "CollisionGeometry";
-        if node.local_overrides.get(key).is_none() {
-            let Some(value) = node.properties.get(key) else {
+        if self.split != [1; 3] || self.shape != self.source_shape {
+            // Build the new grid straight from the current receipt or
+            // override, without cloning both source arrays first.
+            let Some(source) = node.local_overrides.get(key).or_else(|| node.properties.get(key)) else {
                 return;
             };
-            node.local_overrides.insert(key.into(), value.clone());
-        }
-        let Some(data) = node.local_overrides.collision_geometry_mut() else {
-            return;
-        };
-        if self.split != [1; 3] || self.shape != self.source_shape {
+            let Some(fields) = source.as_object() else { return; };
+            let mut data = Json::Object(fields.iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "occupancy" | "materials"))
+                .map(|(k, v)| (k.clone(), v.clone())).collect());
             let [nx, ny, nz] = self.shape;
             let sz = self.split[2];
             for key in ["occupancy", "materials"] {
-                let Some(values) = data.get_mut(key).and_then(Json::as_array_mut) else {
+                let Some(values) = source.get(key).and_then(Json::as_array) else {
                     continue;
                 };
                 let mut refined = Vec::with_capacity(nx * ny * nz);
@@ -320,12 +317,17 @@ impl Cuts {
                         }
                     }
                 }
-                *values = refined;
+                data[key] = Json::Array(refined);
             }
             data["dimensions"] = json!(self.shape);
             data["origin"] = json!(self.origin);
             data["cell_size"] = json!(self.pitch);
+            node.local_overrides.insert(key.into(), data);
+        } else if node.local_overrides.get(key).is_none() {
+            let Some(value) = node.properties.get(key) else { return; };
+            node.local_overrides.insert(key.into(), value.clone());
         }
+        let Some(data) = node.local_overrides.collision_geometry_mut() else { return; };
         if target == MATERIAL_AIR {
             let Some(occupied) = data["occupancy"].as_array_mut() else {
                 return;

@@ -1869,6 +1869,37 @@ fn terrain_legacy_wedging_leaves_the_current_voxels_intact() -> mlua::Result<()>
 }
 
 #[test]
+fn aligned_terrain_edits_keep_native_resolution_until_a_partial_cut() -> mlua::Result<()> {
+    let (lua, world) = spatial_test_world(vec![json!({
+        "id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws",
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[0,0,0],"cell_size":[128,128,4],
+            "dimensions":[2,1,64],"occupancy":vec![true;128],"material":896
+        }}
+    })]);
+    let dimensions = || super::terrain_geometry(&world.borrow(),"terrain").unwrap()["dimensions"].clone();
+    lua.load(r#"
+        local t,v,m=workspace.Terrain,Vector3.new,Enum.Material
+        t:ReplaceMaterial(Region3.new(v(0,0,0),v(128,128,4)),4,m.Rock,m.Sand)
+        assert(workspace:Raycast(v(2,2,-4),v(0,0,7)).Material==m.Sand)
+    "#).exec()?;
+    assert_eq!(dimensions(), json!([2,1,64]));
+    lua.load(r#"
+        workspace.Terrain:FillBlock(CFrame.new(192,64,2),Vector3.new(128,128,4),Enum.Material.Air)
+        assert(not workspace:Raycast(Vector3.new(130,2,-4),Vector3.new(0,0,7)))
+    "#).exec()?;
+    assert_eq!(dimensions(), json!([2,1,64]));
+    lua.load(r#"
+        local t,v=workspace.Terrain,Vector3.new
+        t:FillBlock(CFrame.new(64,32,2),v(128,64,4),Enum.Material.Air)
+        assert(not workspace:Raycast(v(2,2,-4),v(0,0,7)))
+        assert(workspace:Raycast(v(2,70,-4),v(0,0,7)).Material==Enum.Material.Sand)
+    "#).exec()?;
+    assert_eq!(dimensions(), json!([2,2,64]));
+    Ok(())
+}
+
+#[test]
 fn coarse_snapshot_edits_use_the_required_subdivision_not_a_fixed_search_limit() -> mlua::Result<()> {
     for (width, x, divisions) in [(1028, 4, 257), (4096, 2048, 1024), (4096, 0, 2)] {
         let (lua, world) = spatial_test_world(vec![json!({
