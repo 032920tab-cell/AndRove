@@ -468,9 +468,14 @@ pub struct LivePhysicsSimulator {
     replay_pool: Option<Option<Arc<CollisionWorld>>>,
     sampled_support: Option<SupportSample>,
     replay_support: Option<SupportSample>,
+    sampled_transfer: Option<SupportSample>,
+    sampled_takeoff: Option<[f64;3]>,
+    replay_transfer: Option<SupportSample>,
     // Horizontal floor velocity at the end of the last simulated step.
     // The live motion map and character dimensions may already be newer.
     running_base: [f64; 2],
+    // Unlike running feedback, inherited transport excludes wall impulses.
+    exit_base: [f64; 2],
     /// The Humanoid controller's state machine and floor contact.
     motion: humanoid_motion::Motion,
     /// Hip height below the root (HipHeight; R6 adds its leg length).
@@ -564,7 +569,11 @@ impl LivePhysicsSimulator {
             replay_pool: None,
             sampled_support: None,
             replay_support: None,
+            sampled_transfer: None,
+            sampled_takeoff: None,
+            replay_transfer: None,
             running_base: [0.; 2],
+            exit_base: [0.; 2],
             motion,
             leg_height: 0.0,
             max_slope_angle: humanoid_motion::DEFAULT_MAX_SLOPE_ANGLE,
@@ -655,20 +664,117 @@ impl LivePhysicsSimulator {
     }
 
     fn immersion(&mut self, position: [f64; 3], half: [f64; 3]) -> f64 {
-        let snapshot = self.replay_pool.as_ref().unwrap_or(&self.surfaces.water)
-            .as_ref().map_or(0., |pool| pool.water_fraction(position, half, &mut self.scratch));
-        if let Some(window) = &self.replay_water {
-            let Some(window) = window else { return snapshot };
-            if let Some(depth) = window.sample(position,half) { return snapshot.max(depth); }
-        }
-        let Some(grid) = &self.streamed_water else { return snapshot };
+        let pool = self.replay_pool.as_ref().unwrap_or(&self.surfaces.water).as_ref();
+        let (snapshot, wet_mesh) = pool.map_or((0., false),
+            |pool| pool.water_fraction(position, half, &mut self.scratch));
+        if snapshot >= 1. { return snapshot; }
         let lo = [0,1,2].map(|i| position[i] - half[i]);
         let hi = [0,1,2].map(|i| position[i] + half[i]);
-        if snapshot >= 1. || !grid.may_overlap(lo, hi) { return snapshot; }
-        // The same pool can be present in both sources. Never count it twice.
-        let water = crate::rust_host::geometry::terrain_voxels::water::received(
-            grid, 1, position, &rove_client_core::physics::IDENTITY_ROTATION, half.map(|v| 2.*v));
-        snapshot.max(water.fraction)
+        // The initial snapshot query already found every tank that can
+        // overlap a streamed slab. Reuse short lists without re-querying
+        // the spatial index or visiting the same tank thousands of times.
+        let tanks = pool.filter(|_| !wet_mesh && self.scratch.len() <= 8);
+        let mut cached = [([0.;3], [0.;3]); 8];
+        let count = if let Some(p) = tanks {
+            for (entry, &index) in cached.iter_mut().zip(&self.scratch) {
+                let tank = p.collider(index);
+                *entry = (tank.minimum, tank.maximum);
+            }
+            self.scratch.len()
+        } else { 0 };
+        // Streamed slabs are disjoint. Count only the portion of each
+        // clipped slab that the snapshot doesn't already cover.
+        let mut extra = |a,b,h| {
+            let (start,end) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
+            let lower = [0,1,2].map(|i| lo[i].max(start[i]));
+            let span = [0,1,2].map(|i| (hi[i].min(end[i])-lower[i])*0.5);
+            if span.iter().any(|&x| x <= 0.) { return 0.; }
+            let fraction = (0..3).map(|i| span[i]/half[i]).product::<f64>();
+            if snapshot == 0. { return fraction; }
+            if count != 0 {
+                let mut uncovered = fraction;
+                for (min,max) in &cached[..count] {
+                    let overlap = (0..3).map(|i| {
+                        let length = hi[i].min(end[i]).min(max[i]) - lower[i].max(min[i]);
+                        length.max(0.) / (2.*half[i])
+                    }).product::<f64>();
+                    uncovered -= overlap;
+                }
+                return uncovered.max(0.);
+            }
+            let center = [0,1,2].map(|i| lower[i]+span[i]);
+            let overlap = pool.map_or(0., |p| p.water_fraction(center, span, &mut self.scratch).0);
+            fraction * (1. - overlap)
+        };
+        if let Some(window) = &self.replay_water {
+            let Some(window) = window else { return snapshot };
+            if let Some(depth) = window.sample(position,half,&mut extra) {
+                return (snapshot + depth).min(1.);
+            }
+        }
+        let Some(grid) = &self.streamed_water else { return snapshot };
+        if !grid.may_overlap(lo, hi) { return snapshot; }
+        let cells = |point: [f64;3]| point.map(|v| (v / 4.).floor() as i32);
+        let mut depth = snapshot;
+        // Use the aligned-box integral budget for simple tank intersections.
+        // Keep the smaller mesh budget for expensive shell cuts.
+        let budget = if count != 0 || snapshot == 0. { 16384 } else { 512 };
+        if grid.visit(cells(lo), cells(hi), budget, |a,b,h| depth += extra(a,b,h)) {
+            return depth.min(1.);
+        }
+        // Bound work for oversized roots on fragmented shores. Discard
+        // the partial sum before falling back to the sampled integral.
+        let sample = |center, size| crate::rust_host::geometry::terrain_voxels::water::received(
+            grid, 1, center, &rove_client_core::physics::IDENTITY_ROTATION, size).fraction;
+        let streamed = sample(position, half.map(|v| 2.*v));
+        if snapshot == 0. || streamed == 0. || streamed >= 1. { return snapshot.max(streamed); }
+        if count == 0 {
+            let Some(p) = pool else { return streamed };
+            let mut overlap = 0.;
+            if wet_mesh {
+                let mut cuts = 512;
+                let volume = 8. * half[0] * half[1] * half[2];
+                for shell in &p.pools {
+                    let Some(shared) = shell.streamed_overlap(grid, lo, hi, &mut cuts) else {
+                        return snapshot.max(streamed);
+                    };
+                    overlap += shared / volume;
+                }
+            }
+            // Per-slab queries reuse scratch, so recover the original tank
+            // list. Integrate each disjoint tank against just its own cells
+            // with one shared budget, not one whole-grid scan per tank.
+            p.query(lo, hi, &mut self.scratch);
+            let mut remaining = 32768usize;
+            for &index in &self.scratch {
+                let tank = p.collider(index);
+                let start = [0,1,2].map(|i| lo[i].max(tank.minimum[i]));
+                let end = [0,1,2].map(|i| hi[i].min(tank.maximum[i]));
+                if (0..3).any(|i| start[i] >= end[i]) || !grid.may_overlap(start,end) { continue; }
+                let last = end.map(|v| ((v / 4.).ceil() as i32).saturating_sub(1));
+                if !grid.visit(cells(start), last, remaining, |a,b,h| {
+                    remaining -= 1;
+                    let (lower,upper) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
+                    overlap += (0..3).map(|i| {
+                        let length = end[i].min(upper[i]) - start[i].max(lower[i]);
+                        length.max(0.) / (2.*half[i])
+                    }).product::<f64>();
+                }) {
+                    // Never treat a partial intersection as the whole overlap.
+                    return snapshot.max(streamed);
+                }
+            }
+            return (snapshot + streamed - overlap).clamp(snapshot.max(streamed), 1.);
+        }
+        let mut overlap = 0.;
+        for (min,max) in &cached[..count] {
+            let start = [0,1,2].map(|i| lo[i].max(min[i]));
+            let size = [0,1,2].map(|i| hi[i].min(max[i])-start[i]);
+            if size.iter().any(|&v| v <= 0.) { continue; }
+            let center = [0,1,2].map(|i| start[i]+0.5*size[i]);
+            overlap += sample(center, size) * (0..3).map(|i| size[i]/(2.*half[i])).product::<f64>();
+        }
+        (snapshot + streamed - overlap).clamp(snapshot.max(streamed), 1.)
     }
 
     fn step_motion(&mut self, dims: &humanoid_motion::Dimensions, params: &humanoid_motion::Params,
@@ -722,6 +828,11 @@ impl LivePhysicsSimulator {
         let sampled = &mut self.sampled_support;
         let replay = self.replay_support;
         let previous_state = self.motion.state;
+        // The exit velocity of a rotating deck is known only after the
+        // sweep. Keep the first wall inline and preserve corner hit order.
+        let may_exit = !moving.is_empty() || replay.is_some_and(|s| s.motion.is_some());
+        let mut first_wall = None;
+        let mut other_walls = Vec::new();
         self.motion.step_with_contacts(&self.surfaces, dims, &params, &input, self.stepper.step_seconds,
             &mut self.scratch, climb, false, |floor| {
                 if let Some(f) = floor {
@@ -734,21 +845,82 @@ impl LivePhysicsSimulator {
                 let base = if floor.is_none() { [x, 0., z] } else { [0.; 3] };
                 (base, 0., [0.; 2])
             }, |_, hit| {
-                if let Some(hit) = hit { hit.clip_launch(&mut self.launch_drift); }
+                if let Some(hit) = hit {
+                    hit.clip_launch(&mut self.launch_drift);
+                    if may_exit && hit.normal[1].abs() < 0.3 {
+                        if first_wall.is_none() { first_wall = Some(hit); }
+                        else { other_walls.push(hit); }
+                    }
+                }
             });
         if swimming {
             self.motion.grounded = false;
             self.motion.floor = None;
         }
         self.running_base = [0.; 2];
+        self.exit_base = [0.; 2];
+        self.sampled_transfer = None;
+        let mut left_support = false;
+        // Transport uses the starting contact. If its probe left that
+        // collider, running feedback belongs to the new coplanar floor.
+        if let Some(old) = self.motion.floor.filter(|f| f.collider != u32::MAX
+            && (may_exit || self.replay_transfer.is_some()))
+        {
+            let c = self.surfaces.collider(old.collider);
+            let point = old.support_point(self.motion.position, dims.root_half);
+            // Rotated decks and curved tops leave empty corners inside
+            // their world bounds. Only an unrotated block fills the box.
+            let left_bounds = [0,2].into_iter().any(|i| point[i] < c.minimum[i] || point[i] > c.maximum[i]);
+            let simple = c.kind == ShapeKind::Block && c.rotation == rove_client_core::physics::IDENTITY_ROTATION;
+            if left_bounds || (!simple && !c.contains(point)) {
+                let next = humanoid_motion::probe_floor(&self.surfaces, self.motion.position,
+                    dims, &params, dims.leg + 1e-5, &mut self.scratch);
+                if let Some(next) = next {
+                    if (next.height-old.height).abs() <= 1e-5 {
+                        self.motion.floor = Some(next);
+                    }
+                } else if input.forced.is_none() && input.floor_hint.is_none()
+                    && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED) {
+                    // A horizontal face can end inside its world bounds.
+                    // On a slope a missed same-height probe may instead
+                    // mean the next contact lies downhill within snap range.
+                    let flat_deck = old.normal[1] >= 1. - 1e-9
+                        && (c.kind == ShapeKind::Block
+                            || (c.kind == ShapeKind::Cylinder && c.rotation[3].abs() >= 1. - 1e-9));
+                    left_support = left_bounds || flat_deck;
+                }
+            }
+        }
         if let Some(floor) = self.motion.floor {
             // A motor may suppress transport, but running speed is still
             // relative to the floor. Record that contact for replay too.
-            let contact = SupportSample::resolve(floor.collider, moving, replay);
-            *sampled = Some(contact);
+            let contact = SupportSample::resolve(floor.collider, moving, self.replay_transfer
+                .filter(|s| s.collider == floor.collider).or(replay));
+            if sampled.is_some_and(|s| s.collider != floor.collider) {
+                self.sampled_transfer = Some(contact);
+            } else {
+                *sampled = Some(contact);
+            }
             if let Some(m) = contact.motion {
                 let [vx, _, vz] = m.at(floor.support_point(self.motion.position, dims.root_half));
                 self.running_base = [vx, vz];
+                self.exit_base = self.running_base;
+                // A wall hit on the previous belt must not cancel the
+                // velocity of a newly contacted belt at the end of a step.
+                if self.sampled_transfer.is_none() {
+                    for hit in first_wall.iter().chain(&other_walls) {
+                        hit.clip_launch(&mut self.exit_base);
+                    }
+                }
+            }
+            // The last foot has left the deck. Keep the belt contribution
+            // for airborne steering, but don't publish a stale support.
+            if left_support && contact.motion.is_some() {
+                if !input.keep_velocity { self.inherit_floor_motion(); }
+                self.running_base = [0.; 2];
+                self.exit_base = [0.; 2];
+                self.motion.clear_floor_after_pivot();
+                self.motion.set_state(humanoid_motion::FREEFALL);
             }
         }
         if self.motion.state != previous_state {
@@ -836,6 +1008,7 @@ impl LivePhysicsSimulator {
         self.state = body;
         self.stroke_pending = false;
         self.running_base = [0.; 2];
+        self.exit_base = [0.; 2];
         self.launch_drift = [0.; 2];
         self.velocity_pending = false;
         self.gravity = gravity;
@@ -1052,6 +1225,9 @@ impl LivePhysicsSimulator {
                         || prediction_rewind::Rewind::matches_floor(jump_floor, self.state.center, foot)
                     {
                         let [x, y, z] = self.takeoff_velocity(support);
+                        if support.is_some() || self.replay_support.is_some_and(|s| s.collider == u32::MAX) {
+                            self.sampled_takeoff = Some([x,y,z]);
+                        }
                         self.launch_drift = [x, z];
                         self.motion.jump(speed + y);
                         jumped = true;
@@ -1151,17 +1327,21 @@ impl LivePhysicsSimulator {
         if !self.free_motion && !self.velocity_pending && (self.vertical_free() || self.mover_axes.vertical_line())
             && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED)
         {
-            self.launch_drift = self.running_base;
+            self.launch_drift = self.exit_base;
         }
     }
 
     // Sample the actual contact, not a cached index that may refer to a
-    // different collider after streaming. Hinted floors have no velocity.
+    // different collider after streaming. Only a recorded takeoff can
+    // supply motion for a missing floor during prediction replay.
     fn takeoff_velocity(&mut self, support: Option<humanoid_motion::Floor>) -> [f64; 3] {
         if self.free_motion || !self.vertical_free() || self.velocity_pending
             || !matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED | humanoid_motion::FREEFALL)
         { return [0.; 3]; }
-        let Some(floor) = support else { return [0.; 3] };
+        let Some(floor) = support else {
+            return self.replay_support.filter(|s| s.collider == u32::MAX)
+                .and_then(|s| s.motion).map_or([0.;3], |m| m.linear);
+        };
         let contact = SupportSample::resolve(floor.collider, &self.floor_motion, self.replay_support);
         self.sampled_support = Some(contact);
         let Some(motion) = contact.motion else { return [0.; 3] };
@@ -1262,6 +1442,7 @@ impl LivePhysicsSimulator {
         { return Err(LivePhysicsError::InvalidIntent); }
         self.state.center=position;
         self.running_base = [0.; 2];
+        self.exit_base = [0.; 2];
         self.stroke_pending = false;
         self.launch_drift = [0.; 2];
         self.state.grounded=false;
@@ -5701,6 +5882,7 @@ impl LocalPrediction {
                 simulator.apply_humanoid_state(13);
                 simulator.motion.set_state(humanoid_motion::SEATED);
                 simulator.running_base = [0.; 2];
+                simulator.exit_base = [0.; 2];
                 simulator.launch_drift = [0.; 2];
                 simulator.state.center = position;
                 simulator.state.velocity = velocity;
@@ -8408,6 +8590,61 @@ mod tests {
     }
 
     #[test]
+    fn belt_exit_releases_diagonal_edges_and_circular_rims_inside_bounds() {
+        let h = 0.5_f64.sqrt();
+        let diagonal = Collider::new(ShapeKind::Block, [-5.*h,-0.5,-5.*h],
+            [h,0.,-h, 0.,1.,0., h,0.,h], [10.,1.,20.], false).unwrap();
+        let disk = Collider::new(ShapeKind::Cylinder, [0.,-0.5,0.],
+            [0.,-1.,0., 1.,0.,0., 0.,0.,1.], [1.,10.,10.], false).unwrap();
+        for (deck, start) in [(diagonal,-0.25), (disk,3.25)] {
+            let mut body = snapshot();
+            body.body.center = [start,0.5,start];
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.set_surfaces(Arc::new(CollisionWorld::new(vec![deck])));
+            sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+                linear:[120.,0.,120.], spin:[0.;3], center:[0.;3],
+            })]));
+            sim.step_once([0.;3],None,None).unwrap();
+            assert!(sim.state.grounded, "rear corner still supported on {:?}", deck.kind);
+            sim.step_once([0.;3],None,None).unwrap();
+            assert!(sim.state.center[0] < deck.maximum[0] && sim.state.center[2] < deck.maximum[2]);
+            assert!(!sim.state.grounded && sim.motion.floor.is_none(), "{:?}", deck.kind);
+            assert_eq!(sim.motion.state, humanoid_motion::FREEFALL);
+            assert_eq!(sim.launch_drift, [120.,120.]);
+        }
+    }
+
+    #[test]
+    fn belt_exit_releases_last_foot_on_crossing_step_and_replays_drift() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [-0.25,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces = vec![Aabb::new([-10.,-1.,-10.],[0.,0.,10.]).unwrap()];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[120.,0.,0.], spin:[0.;3], center:[0.;3],
+        })]));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        assert!(sim.state.grounded, "rear corners still supported");
+        rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center[0],0.75);
+        assert!(!sim.state.grounded && sim.motion.floor.is_none());
+        assert_eq!(sim.motion.state, humanoid_motion::FREEFALL);
+        assert_eq!(sim.launch_drift, [120.,0.]);
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        sim.floor_motion = Arc::default();
+        rewind.advance(&mut sim,104,Some(server_pose(100,[-0.25,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center[..2],expected.center[..2]);
+        assert_eq!(sim.state.center[2],1.);
+        assert_eq!(sim.state.velocity,expected.velocity);
+    }
+
+    #[test]
     fn walking_off_a_belt_retains_transport_but_not_released_steering() {
         let mut body = snapshot();
         body.body.center = [0., 4., 0.];
@@ -8427,6 +8664,133 @@ mod tests {
             sim.step_once([0.; 3], None, None).unwrap();
             assert_eq!([sim.state.velocity[0], sim.state.velocity[2]], [12., 3.]);
         }
+    }
+
+    #[test]
+    fn replay_jump_from_removed_belt_keeps_takeoff_speed_change() {
+        use prediction_rewind::{Rewind, StepInput};
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+        let pose = server_pose(102,[0.,0.5,1.],0.);
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[12.,3.,-7.], spin:[0.;3], center:[0.;3],
+        })]));
+        rewind.record_input(1,103,StepInput { direction:[0.;3], jump:Some(50.) });
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,110,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        assert_eq!(expected.velocity[0],12.);
+        rewind.advance(&mut sim,110,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert_eq!(sim.state.center[..2],expected.center[..2]);
+        assert!((sim.state.center[2]-expected.center[2]-1.).abs()<1e-6);
+    }
+
+    #[test]
+    fn earlier_ground_correction_replays_belt_until_removal_not_beyond() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let belt = |speed| Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[speed,0.,0.], spin:[0.;3], center:[0.;3],
+        })]));
+        sim.floor_motion = belt(12.);
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+        let mut pose = server_pose(102,sim.state.center,0.);
+        pose.center[2] += 1.;
+        pose.velocity = sim.state.velocity;
+        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
+        sim.floor_motion = belt(6.);
+        rewind.advance(&mut sim,106,None,0.,|_,_|{}).unwrap();
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,110,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        assert!(!expected.grounded);
+        rewind.advance(&mut sim,110,Some(pose),0.,|_,_|{}).unwrap();
+        assert!(!sim.state.grounded, "{:?}",sim.state);
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert_eq!(sim.state.center[..2],expected.center[..2]);
+        assert_eq!(sim.state.center[2],1.);
+    }
+
+    #[test]
+    fn delayed_ground_correction_does_not_recreate_removed_belt() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces.push(Aabb::new([0.52,-1.,-10.],[0.75,10.,10.]).unwrap());
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[12.,0.,7.], spin:[0.;3], center:[0.;3],
+        })]));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
+        rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
+        let mut pose = server_pose(102,sim.state.center,0.);
+        pose.center[2] += 1.;
+        pose.velocity = sim.state.velocity;
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,106,None,0.,|_,_|{}).unwrap();
+        let expected = sim.state;
+        assert!(!expected.grounded);
+        rewind.advance(&mut sim,106,Some(pose),0.,|_,_|{}).unwrap();
+        assert!(!sim.state.grounded, "{:?}",sim.state);
+        assert_eq!(sim.state.velocity,expected.velocity);
+        assert!((sim.state.center[2]-expected.center[2]-1.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn disappearing_belt_keeps_only_unblocked_transport_after_grounded_wall_hit() {
+        let mut body = snapshot();
+        body.body.center = [0.,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces.push(Aabb::new([0.52,-1.,-10.],[0.75,10.,10.]).unwrap());
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[12.,0.,7.], spin:[0.;3], center:[0.;3],
+        })]));
+        for _ in 0..2 {
+            sim.step_once([0.;3],None,None).unwrap();
+            assert!(sim.state.grounded && sim.state.velocity[0].abs() < 1e-6);
+            assert_eq!(sim.running_base, [12.,7.]);
+        }
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        sim.step_once([0.;3],None,None).unwrap();
+        assert!(!sim.state.grounded);
+        assert!(sim.state.velocity[0].abs() < 1e-6, "{:?}", sim.state);
+        assert!((sim.state.velocity[2] - 7.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn conveyor_exit_wall_does_not_restore_blocked_transport() {
+        let mut body = snapshot();
+        body.body.center = [-0.25,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces = vec![
+            Aabb::new([-10.,-1.,-10.],[0.,0.,10.]).unwrap(),
+            Aabb::new([1.25,-1.,-10.],[1.5,10.,10.]).unwrap(),
+        ];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+            linear:[360.,0.,7.], spin:[0.;3], center:[0.;3],
+        })]));
+        sim.step_once([0.;3],None,None).unwrap();
+        assert!(!sim.state.grounded && sim.state.velocity[0].abs() < 1e-6, "{:?}", sim.state);
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        sim.step_once([0.;3],None,None).unwrap();
+        assert!(sim.state.velocity[0].abs() < 1e-6, "{:?}", sim.state);
+        assert!((sim.state.velocity[2] - 7.).abs() < 1e-6);
     }
 
     #[test]
@@ -8509,6 +8873,63 @@ mod tests {
             prediction.simulator = Some(sim.clone());
             assert_eq!(prediction.feedback().unwrap()["running_speed"],0.);
         }
+    }
+
+    #[test]
+    fn replay_crosses_diagonal_conveyor_seam_inside_both_bounds() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [-0.75,0.5,0.];
+        body.body.grounded = true;
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let h = 0.5_f64.sqrt();
+        let rot = [h,0.,-h, 0.,1.,0., h,0.,h];
+        let belts = [-5.,5.].map(|d| Collider::new(ShapeKind::Block,
+            [d*h,-0.5,d*h],rot,[10.,1.,20.],false).unwrap());
+        sim.set_surfaces(Arc::new(CollisionWorld::new(belts.to_vec())));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        sim.floor_motion = Arc::new(HashMap::from([
+            (0, SurfaceMotion { linear:[360.,0.,0.], spin:[0.;3], center:[0.;3] }),
+            (1, SurfaceMotion { linear:[0.,0.,8.], spin:[0.;3], center:[0.;3] }),
+        ]));
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motion.floor.unwrap().collider, 1);
+        assert_eq!(sim.running_base, [0.,8.]);
+        sim.floor_motion = Arc::default();
+        rewind.advance(&mut sim,101,Some(server_pose(100,[-1.75,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center, [-0.25,0.5,1.]);
+        assert_eq!(sim.motion.floor.unwrap().collider, 1);
+        assert_eq!(sim.running_base, [0.,8.]);
+    }
+
+    #[test]
+    fn replay_keeps_both_conveyors_on_a_single_step_transfer() {
+        use prediction_rewind::Rewind;
+        let mut body = snapshot();
+        body.body.center = [-0.75,0.5,0.];
+        body.body.grounded = true;
+        body.surfaces = vec![
+            Aabb::new([-10.,-1.,-10.],[0.,0.,10.]).unwrap(),
+            Aabb::new([0.,-1.,-10.],[10.,0.,10.]).unwrap(),
+        ];
+        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+        let belts = |x,y| Arc::new(HashMap::from([
+            (0, SurfaceMotion { linear:[x,0.,0.], spin:[0.;3], center:[0.;3] }),
+            (1, SurfaceMotion { linear:[y,0.,0.], spin:[0.;3], center:[0.;3] }),
+        ]));
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        sim.floor_motion = belts(360.,6.);
+        rewind.advance(&mut sim,101,None,0.,|_,_|{}).unwrap();
+        assert_eq!(sim.motion.floor.unwrap().collider, 1);
+        assert_eq!(sim.running_base, [6.,0.]);
+        let expected = sim.state;
+        sim.floor_motion = belts(-12.,-20.);
+        rewind.advance(&mut sim,101,Some(server_pose(100,[-0.75,0.5,1.],0.)),0.,|_,_|{}).unwrap();
+        assert_eq!(sim.state.center[0], expected.center[0]);
+        assert_eq!(sim.state.velocity, expected.velocity);
+        assert_eq!(sim.running_base, [6.,0.]);
     }
 
     #[test]
@@ -10064,6 +10485,28 @@ mod tests {
             let fraction = sim.immersion(pos,[1.;3]);
             assert!((fraction-expected).abs()<1e-9,"{pos:?}: {fraction}");
         }
+        // A streamed tile fills x >= 0 here. The snapshot's diagonal
+        // overlaps it on the right, but also wets part of the left half.
+        let raw = [1u8,0,0,0,0,129,7,0];
+        let compressed = zstd::bulk::compress(&raw,1).unwrap();
+        let mut packet = vec![141,1,1,0,0,0];
+        packet.extend((compressed.len() as u32).to_le_bytes());
+        packet.extend((raw.len() as u32).to_le_bytes());
+        packet.extend(compressed);
+        let mut grid = crate::save_game::terrain::Liquid::default();
+        grid.receive(&packet);
+        let window = Arc::new(prediction_rewind::WaterWindow::capture(&grid, [0.,2.,2.]));
+        sim.streamed_water = Some(Arc::new(grid));
+        for replay in [false, true] {
+            if replay {
+                sim.streamed_water = None;
+                sim.replay_water = Some(Some(window.clone()));
+            }
+            for (y, expected) in [(1.,0.875), (2.,0.625), (3.,0.5), (4.,0.5)] {
+                let actual = sim.immersion([0.,y,2.],[1.;3]);
+                assert!((actual-expected).abs()<1e-9, "replay={replay}, y={y}: {actual}");
+            }
+        }
     }
 
     #[test]
@@ -10159,6 +10602,74 @@ mod tests {
         rewind.advance(&mut sim,116,Some(server_pose(104,[10.,4.,4.],0.)),0.,|_,_|{}).unwrap();
         assert!(sim.state.velocity[1] < expected.velocity[1]);
         assert!(sim.state.center[1] < expected.center[1]);
+    }
+
+    #[test]
+    fn fragmented_stream_and_snapshot_combine_across_large_swimmers() {
+        let mut raw = vec![6,0,0,0,0];
+        for _ in 0..1024 { raw.extend([193,128,255]); }
+        raw.push(0);
+        let mut grid = crate::save_game::terrain::Liquid::default();
+        for z in 0..5 {
+            raw[3] = z;
+            let compressed = zstd::bulk::compress(&raw,1).unwrap();
+            let mut packet = vec![141,1,1,0,0,0];
+            packet.extend((compressed.len() as u32).to_le_bytes());
+            packet.extend((raw.len() as u32).to_le_bytes());
+            packet.extend(compressed);
+            grid.receive(&packet);
+        }
+        assert!(!grid.visit([0;3],[63;3],512,|_,_,_|{}));
+        assert!(!grid.visit([0;3],[63,63,319],16384,|_,_,_|{}));
+        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
+        sim.streamed_water = Some(Arc::new(grid));
+        // The right half has a partial layer in every cell. The full
+        // snapshot extends from the left to various points in that layer.
+        for (edge, sections) in [(0.,1), (64.,1), (192.,1), (256.,1), (0.,16), (64.,16), (192.,16)] {
+            let tanks = (0..sections).map(|i| {
+                let x = |n| -256. + (256. + edge) * f64::from(n) / f64::from(sections);
+                Collider::from_aabb(Aabb::new([x(i),0.,0.],[x(i+1),256.,1280.]).unwrap()).unwrap()
+            }).collect();
+            let mut scene = CollisionWorld::default();
+            let mut water = CollisionWorld::new(tanks);
+            if sections == 16 || edge == 64. {
+                use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water::PoolMesh};
+                let data = serde_json::json!({"kind":"triangle_mesh","material":2048,
+                    "vertices":[[500,0,0],[508,0,0],[508,8,0],[500,0,8],[508,0,8],[508,8,8]],
+                    "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]});
+                let shell = received_water_shell(&data, None).unwrap();
+                water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+            }
+            scene.water = Some(Arc::new(water));
+            sim.set_surfaces(Arc::new(scene));
+            let expected = (256. + edge + (256. - edge)*128./255.) / 512.;
+            for z in [128.,640.] {
+                let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
+                assert!((depth-expected).abs() < 1e-9, "edge={edge}, z={z}, sections={sections}: {depth} vs {expected}");
+            }
+        }
+        // The sloped pool spans x = 2*y-128 .. 128. Only its positive
+        // half intersects streamed water, and only in the first 32 studs of Z.
+        use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water::PoolMesh};
+        let data = serde_json::json!({"kind":"triangle_mesh","material":2048,
+            "vertices":[[-128,0,0],[128,0,0],[128,128,0],[-128,0,32],[128,0,32],[128,128,32]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]});
+        let shell = received_water_shell(&data, None).unwrap();
+        let mut water = CollisionWorld::default();
+        water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+        let mut scene = CollisionWorld::default();
+        scene.water = Some(Arc::new(water));
+        sim.set_surfaces(Arc::new(scene));
+        let layer = 4. * 128. / 255.;
+        let overlap_area = (0..32).map(|i| {
+            let y = f64::from(i)*4. + layer/2.;
+            layer * (256. - 2.*y).min(128.)
+        }).sum::<f64>();
+        for z in [128.,640.] {
+            let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
+            let expected = 0.5*128./255. + (128.*128. - overlap_area)*32./(512.*256.*2.*z);
+            assert!((depth-expected).abs() < 1e-9, "sloped pool z={z}: {depth} vs {expected}");
+        }
     }
 
     #[test]

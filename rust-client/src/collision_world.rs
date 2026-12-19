@@ -1079,19 +1079,22 @@ fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
 
 impl CollisionWorld {
     /// Called on the isolated water index, never the solid scene.
-    pub(crate) fn water_fraction(&self, center: Vec3, half: Vec3, scratch: &mut Vec<u32>) -> f64 {
+    /// Returns the total wet fraction and whether any of it came from
+    /// a mesh. A dry mesh elsewhere must not change the local tank solver.
+    pub(crate) fn water_fraction(&self, center: Vec3, half: Vec3, scratch: &mut Vec<u32>) -> (f64, bool) {
         let lo = [0,1,2].map(|i| center[i] - half[i]);
         let hi = [0,1,2].map(|i| center[i] + half[i]);
         let pools = self.pools.iter().map(|pool| pool.fraction(lo,hi)).sum::<f64>().min(1.);
         self.query(lo, hi, scratch);
         // Runs of a voxel grid are disjoint; query emits each run once.
-        (pools + scratch.iter().map(|&index| {
+        let tanks = scratch.iter().map(|&index| {
             let c = self.collider(index);
             (0..3).map(|i| {
                 let extent = hi[i].min(c.maximum[i]) - lo[i].max(c.minimum[i]);
                 extent.max(0.) / (2. * half[i])
             }).product::<f64>()
-        }).sum::<f64>()).min(1.)
+        }).sum::<f64>();
+        ((pools + tanks).min(1.), pools > 0.)
     }
 
     /// A small set already culled by a simulation's own broad phase. Keep

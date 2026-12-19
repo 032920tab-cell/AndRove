@@ -1049,6 +1049,49 @@ fn concave_water_sweeps_cross_drained_bank_and_dry_notch() {
 }
 
 #[test]
+fn sloping_water_preserves_primitive_cuts_between_distant_edits() {
+    let (lua, ctx, _) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":[[-4,8,-4],[4,8,-4],[4,16,-4],[-4,8,4],[4,8,4],[4,16,4]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}
+    })]);
+    let rot = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
+    let probe = |shape| physics_water::immersion(&ctx, "pond", "probe", shape,
+        [0.,12.5,0.], &rot, [1.;3], false);
+    let before = [0,1,2,3,4].map(probe);
+    lua.load(format!("{SETUP}\n{}",r#"
+        for _,d in {-22,22} do
+            t:FillBlock(cf(d,12+d,d),v(4,4,4),Enum.Material.Rock)
+        end
+    "#)).exec().unwrap();
+    for (shape, expected) in before.into_iter().enumerate() {
+        let actual = probe(shape as u8);
+        assert!((actual.fraction - expected.fraction).abs() < 1e-9,
+            "{shape}: {actual:?} vs {expected:?}");
+        assert_eq!(actual.center, expected.center);
+        assert_eq!(actual.gradient, expected.gradient);
+    }
+    // A rock in the overhead sensor band cannot make a dry ball touch
+    // the bank, even when the ball's bounding box intersects the water.
+    lua.load(format!("{SETUP}\n{}",r#"
+        t:FillBlock(cf(2,18,2),v(4,4,4),Enum.Material.Rock)
+    "#)).exec().unwrap();
+    let sense = |y| physics_water::immersion(&ctx, "pond", "probe", 0,
+        [0.,y,0.], &rot, [1.;3], true);
+    assert!(!sense(13.5).touches);
+    assert!(sense(12. + 2_f64.sqrt()).touches);
+    assert!(!sense(12.5).submerged);
+    // A real override inside the probe still replaces the shell.
+    lua.load(format!("{SETUP}\n{}",r#"
+        t:FillBlock(cf(0,12,0),v(8,8,8),Enum.Material.Rock)
+    "#)).exec().unwrap();
+    for shape in 0..=4 {
+        assert_eq!(probe(shape).fraction, 0.);
+    }
+}
+
+#[test]
 fn sloping_water_shell_local_buoyancy_and_sensor() {
     let (lua,ctx,_) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,

@@ -161,6 +161,68 @@ pub(crate) struct PoolMesh {
     index: Vec<PoolBranch>,
 }
 
+// Small immutable shells in prediction history share vertices instead
+// of retaining a full spatial index and three vectors per triangle.
+#[derive(Debug)]
+pub(crate) struct ReplayShell {
+    vertices: Box<[Vector]>,
+    triangles: Box<[[u8;3]]>,
+    // Signed exclusive triangle ends: sign preserves each shell's winding,
+    // zero marks unused slots. Same footprint as a single f64 winding.
+    ends: [i8; 8],
+}
+
+impl ReplayShell {
+    pub(crate) fn capture(pools: &[PoolMesh]) -> Option<Self> {
+        let mut ends = [0; 8];
+        if pools.len() > ends.len() { return None; }
+        let total = pools.iter().map(|pool| pool.faces.len()).sum::<usize>();
+        if total > 32 { return None; }
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::with_capacity(total);
+        let mut end = 0;
+        for (slot, pool) in ends.iter_mut().zip(pools) {
+            if pool.faces.is_empty() || !pool.drained.is_empty() { return None; }
+            end += pool.faces.len() as i8;
+            *slot = if pool.winding < 0. { -end } else { end };
+        }
+        for face in pools.iter().flat_map(|pool| &pool.faces) {
+            let mut indices = [0;3];
+            for (slot, point) in indices.iter_mut().zip(face) {
+                let index = vertices.iter().position(|v| v == point).unwrap_or_else(|| {
+                    vertices.push(*point);
+                    vertices.len() - 1
+                });
+                if index >= 16 { return None; }
+                *slot = index as u8;
+            }
+            triangles.push(indices);
+        }
+        Some(Self { vertices: vertices.into_boxed_slice(),
+            triangles: triangles.into_boxed_slice(), ends })
+    }
+
+    pub(crate) fn restore(&self) -> Vec<PoolMesh> {
+        let mut start = 0;
+        self.ends.iter().copied().take_while(|&end| end != 0).map(|signed_end| {
+            let end = signed_end.unsigned_abs() as usize;
+            let winding = f64::from(signed_end.signum());
+            let mut low = [f64::INFINITY;3];
+            let mut high = [f64::NEG_INFINITY;3];
+            let faces = self.triangles[start..end].iter().map(|t| t.map(|index| {
+                let v = self.vertices[index as usize];
+                for i in 0..3 {
+                    low[i] = low[i].min(v[i]);
+                    high[i] = high[i].max(v[i]);
+                }
+                v
+            })).collect();
+            start = end;
+            PoolMesh { low, high, faces, winding, drained: Vec::new(), index: Vec::new() }
+        }).collect()
+    }
+}
+
 // Preorder layout: rejecting a branch skips both its faces and descendants.
 #[derive(Debug)]
 struct PoolBranch {
@@ -304,6 +366,27 @@ impl PoolMesh {
             }
             None
         }).flatten()
+    }
+
+    // Only visit streamed layers inside both the swimmer and this shell.
+    // Return physical volume so the caller can normalize all pools once.
+    pub(crate) fn streamed_overlap(&self, grid: &crate::save_game::terrain::Liquid,
+        lo: Vector, hi: Vector, remaining: &mut usize) -> Option<f64> {
+        let start = [0,1,2].map(|i| lo[i].max(self.low[i]));
+        let end = [0,1,2].map(|i| hi[i].min(self.high[i]));
+        if (0..3).any(|i| start[i] >= end[i]) || !grid.may_overlap(start, end) {
+            return Some(0.);
+        }
+        let (first, last) = aabb_cell_bounds(start, end)?;
+        let mut volume = 0.;
+        let complete = grid.visit(first, last, *remaining, |a,b,h| {
+            *remaining -= 1;
+            let (lower, upper) = slab(a,b,h);
+            let min = [0,1,2].map(|i| lower[i].max(start[i]));
+            let max = [0,1,2].map(|i| upper[i].min(end[i]));
+            volume += self.columns::<false>(min, max).volume;
+        });
+        complete.then_some(volume)
     }
 
     pub(crate) fn fraction(&self, lo: [f64;3], hi: [f64;3]) -> f64 {
@@ -1179,13 +1262,30 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
     let mut half=size.map(|v|v*0.5);
     if shape==0 { half=[half[0].min(half[1]).min(half[2]);3]; }
     if shape==2 { half[1]=half[1].min(half[2]); half[2]=half[1]; }
-    let axes=axes_rot(rotation);
+    let mut axes=axes_rot(rotation);
+    // A received f32 cosine can round to one while the transverse
+    // components still move the rim across a water boundary. Snap only
+    // quarter-turn noise, and use the same axle for bounds and clipping.
+    let cylinder_axis = if shape == 2 {
+        let axis = axes[0];
+        let cardinal = (0..3).find(|&i| (axis[i].abs()-1.).abs() < 1e-12
+            && axis[(i+1)%3].abs() < 1e-7 && axis[(i+2)%3].abs() < 1e-7);
+        if let Some(i) = cardinal {
+            axes[0] = [0.; 3];
+            axes[0][i] = axis[i].signum();
+        } else {
+            let norm = dot3(axis, axis).sqrt();
+            if norm > 0. { axes[0] = scale3(axis, norm.recip()); }
+        }
+        cardinal
+    } else { None };
     let body=box_cut::Bounds {shape,center,axes,half};
     // The fallback grid must not rotate or grow with a sphere's spin
     // or a cylinder's roll. Project the disk perpendicular to its axis.
     let ext:[f64;3]=match shape {
         0=>half,
-        2=>axes[0].map(|v|half[0]*v.abs()+half[1]*(1.-v*v).max(0.).sqrt()),
+        2=>std::array::from_fn(|i| half[0]*axes[0][i].abs()
+            + half[1]*axes[0][(i+1)%3].hypot(axes[0][(i+2)%3])),
         _=>std::array::from_fn(|i| (0..3).map(|k|axes[k][i].abs()*half[k]).sum()),
     };
     let Some((lo,hi))=aabb_cell_bounds(sub3(center,ext),add3(center,ext)) else { return Immersion::default() };
@@ -1202,9 +1302,7 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
     let budget=if aligned {aligned_budget} else {cut_budget};
     // A cylinder aligned with a world axis has a constant disk section.
     // Use the same analytic cut as terrain brushes, even while rolling.
-    let disk=if shape==2 {
-        axes[0].iter().position(|v|v.abs()==1.).map(|axis|(axis,scale3(ext,2.)))
-    } else {None};
+    let disk=cylinder_axis.map(|axis|(axis,scale3(ext,2.)));
     let add=|ball:&mut sphere::Cut,drum:&mut CylinderCut,poly:&mut box_cut::Cut,a,b| {
         match shape {
             0=>ball.add(center,half[0],a,b,1.),
@@ -1431,41 +1529,76 @@ pub(crate) fn sample_bounds(
         }
         let local_cost = cost;
         if let Some(Pool::Shell(shell)) = &pool {
-            if shell.drains(lo,hi).next().is_some() { cost += 1; }
-        }
-        if let (Some(Pool::Shell(shell)),Some(cut)) = (&pool,primitive_cut) {
-            if cost == 0 {
-                let margin = pad.max(1e-9);
-                let center = scale3(add3(min,max),0.5);
-                if let Some((normal,height)) = shell.single_plane(center,
-                    min.map(|v| v-margin), high.map(|v| v+margin)) {
-                    return cut(normal,height);
+            if shell.drains(lo,hi).next().is_some() {
+                cost += 1;
+            } else if cost > 0 && (primitive_cut.is_some() || sphere.is_some()) {
+                // The grid estimate counts empty space between sparse edits.
+                // Only a real override in the probe (including sensor headroom)
+                // should disable the exact plane cut.
+                if let Some(grid) = grid {
+                    let mut overlaps = false;
+                    for_each_cell_in_grid_aabb(grid, low, high, |_, _| {
+                        overlaps = true;
+                        false
+                    });
+                    if !overlaps { cost = 0; }
                 }
             }
         }
-        if let (Some(Pool::Shell(shell)),Some((center,r))) = (&pool,sphere) {
-            if cost == 0 && r > 0. {
+        if let Some(Pool::Shell(shell)) = &pool {
+            let plane_cut = |upper: Vector| {
                 let margin = pad.max(1e-9);
                 let lower = min.map(|v| v-margin);
-                let upper = high.map(|v| v+margin);
-                if let Some((normal,height)) = shell.single_plane(center,lower,upper) {
-                    let f = (0.5+0.5*height/r).clamp(0.,1.);
-                    let mut cap = Immersion {
-                        fraction: f*f*(3.-2.*f),
-                        center: sub3(center,scale3(normal,3.*r*(1.-f).powi(2)/(3.-2.*f))),
-                        gradient: 3.*f*(1.-f)*normal[1].max(0.)/r,
-                        touches: height >= -r-pad,
-                        shape_clipped: true,
-                        ..Immersion::default()
-                    };
-                    if sensor && height >= r {
-                        // The overhead sensor covers a disk swept vertically
-                        // from the ball's top, not the corners of its AABB.
-                        let reach = r*normal[0].hypot(normal[2])
-                            + r*normal[1]+CELL_SIZE*normal[1].max(0.);
-                        cap.submerged = height >= reach;
+                let upper = upper.map(|v| v+margin);
+                if let Some(cut) = primitive_cut {
+                    let center = scale3(add3(min,max),0.5);
+                    let (normal,height) = shell.single_plane(center,lower,upper)?;
+                    return Some(cut(normal,height));
+                }
+                let (center,r) = sphere?;
+                if r <= 0. { return None; }
+                let (normal,height) = shell.single_plane(center,lower,upper)?;
+                let f = (0.5+0.5*height/r).clamp(0.,1.);
+                let mut cap = Immersion {
+                    fraction: f*f*(3.-2.*f),
+                    center: sub3(center,scale3(normal,3.*r*(1.-f).powi(2)/(3.-2.*f))),
+                    gradient: 3.*f*(1.-f)*normal[1].max(0.)/r,
+                    touches: height >= -r-pad,
+                    shape_clipped: true,
+                    ..Immersion::default()
+                };
+                if sensor && height >= r {
+                    // The overhead sensor covers a disk swept vertically
+                    // from the ball's top, not the corners of its AABB.
+                    let reach = r*normal[0].hypot(normal[2])
+                        + r*normal[1]+CELL_SIZE*normal[1].max(0.);
+                    cap.submerged = height >= reach;
+                }
+                Some(cap)
+            };
+            if cost == 0 {
+                if let Some(cut) = plane_cut(high) { return cut; }
+            }
+            // A second boundary or edit above the body can invalidate the
+            // overhead test without changing contact. A partial cut already
+            // rules out full submersion; a full cut still needs headroom.
+            if sensor && (primitive_cut.is_some() || sphere.is_some()) {
+                let top = max.map(|v| v+pad);
+                let mut clear = true;
+                if cost > 0 {
+                    let end = aabb_cell_bounds(low, top).map_or(hi, |(_, end)| end);
+                    clear = shell.drains(lo,end).next().is_none();
+                    if let Some(grid) = grid {
+                        for_each_cell_in_grid_aabb(grid, low, top, |_, _| {
+                            clear = false;
+                            false
+                        });
                     }
-                    return cap;
+                }
+                if clear {
+                    if let Some(cut) = plane_cut(top) {
+                        if cut.fraction < 1. { return cut; }
+                    }
                 }
             }
         }

@@ -408,6 +408,75 @@ fn crowded_transfer_keeps_nearby_stop_across_bin_boundary() {
     }
 }
 
+#[test]
+fn crowded_transfer_skips_nearer_unreachable_island() {
+    let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
+    lua.load(r#"
+        for _,spec in {{-0.75,0.5},{1.25,2}} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(spec[2],2,1),Vector3.new(spec[1],-1,1)
+        end
+    "#).exec().unwrap();
+    let params = AgentParameters::default();
+    let bounds = Bounds { low: [-16.; 3], high: [16.; 3] };
+    let mut nav = NavWorld::build(&ctx, &params, bounds).unwrap();
+    let stop = |x| Stop { pos: [x, 0., 1.], cost: 1., label: String::new() };
+    for x in (0..16).map(|i| -0.75 + i as f64 * 0.01).chain([1.9, 0.3]) {
+        nav.links.push(Link {
+            stops: [stop(x), stop(-0.9)],
+            cost: 1.,
+            label: String::new(),
+            both: false,
+        });
+    }
+    let graph = Graph::build(&nav, &params, [0.; 3], 2., bounds, |_, _| ColumnLayers::default());
+    for (a, b) in [(16, 17), (17, 16)] {
+        let edges = graph.from(key(a, 0));
+        assert!(edges.iter().any(|edge| edge.to == key(b, 0)));
+        assert!(!edges.iter().any(|edge| edge.action == ACTION_WALK && edge.to.gx < 16));
+    }
+}
+
+#[test]
+fn crowded_transfer_dense_decks() {
+    let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
+    lua.load(r#"
+        for _,x in {-0.75,0.75} do
+            local p=Instance.new("Part",workspace)
+            p.Anchored,p.Size,p.Position=true,Vector3.new(1,2,1),Vector3.new(x,-1,1)
+        end
+    "#).exec().unwrap();
+    let params = AgentParameters::default();
+    let bounds = Bounds { low: [-16.; 3], high: [16.; 3] };
+    let mut nav = NavWorld::build(&ctx, &params, bounds).unwrap();
+    let stop = |x| Stop { pos: [x, 0., 1.], cost: 1., label: String::new() };
+    for i in 0..MAX_LINKS {
+        let x = if i < MAX_LINKS - 1 { -0.75 + i as f64 * 0.0001 } else { 0.75 };
+        nav.links.push(Link {
+            stops: [stop(x), stop(-0.85)],
+            cost: 1.,
+            label: String::new(),
+            both: false,
+        });
+    }
+    let graph = Graph::build(&nav, &params, [0.; 3], 2., bounds, |_, _| ColumnLayers::default());
+    assert_eq!(graph.from(key(MAX_LINKS - 2, 0)).len(), 17);
+    assert_eq!(graph.from(key(MAX_LINKS - 1, 0)).len(), 1);
+}
+
+// A level walk with just one interior sample tests the same midpoint
+// and the same step up/down in either direction. Longer walks track
+// support in traversal order; drops and floor exclusions are directional.
+fn transfer_walks(nav: &NavWorld, params: &AgentParameters, a: [f64; 3], b: [f64; 3]) -> (bool, bool) {
+    let forward = check_walk_step(nav, params, a, b);
+    if a[1] == b[1] && !nav.forbidden_floors && nav.reduced_clearance.is_empty()
+        && walk_samples(nav, params, a, b) == 2
+    {
+        return (forward, forward);
+    }
+    (forward, check_walk_step(nav, params, b, a))
+}
+
 impl Graph {
     fn connect(&mut self, from: NodeKey, to: NodeKey, position: [f64; 3], cost: f32, action: i32) {
         self.edges.entry(from).or_default().push(Edge {
@@ -477,32 +546,51 @@ impl Graph {
                             continue;
                         };
                         for &(prior, peer) in group {
-                            if prior.gx == here.gx
-                                || (peer.pos[1] - stop.pos[1]).abs() > step_reach
+                            // A link restricts its custom action, not an ordinary
+                            // walk between its endpoints. Either stop may also
+                            // be the shared hub for an unrelated connecting ride.
+                            if (peer.pos[1] - stop.pos[1]).abs() > step_reach
                                 || (peer.pos[0] - stop.pos[0]).hypot(peer.pos[2] - stop.pos[2])
                                     > cell
                             {
                                 continue;
                             }
-                            candidates.push((prior, peer));
+                            candidates.push((prior, peer, distance(peer.pos, stop.pos)));
                         }
                     }
                 }
-                // Bin order is unrelated to reachability. Keep the nearest
-                // candidates when crowded, with deterministic ties.
-                if candidates.len() > 16 {
-                    candidates.select_nth_unstable_by(16, |(ka,a),(kb,b)| {
-                        distance(a.pos,stop.pos).total_cmp(&distance(b.pos,stop.pos))
-                            .then_with(|| (ka.gx,ka.gz).cmp(&(kb.gx,kb.gz)))
-                    });
-                    candidates.truncate(16);
-                }
-                for &(prior, peer) in &candidates {
-                    if check_walk_step(nav, params, peer.pos, stop.pos) {
-                        graph.connect(prior, here, stop.pos, stop.cost as f32, ACTION_WALK);
+                // Only reachable peers spend the edge budget. Partition in
+                // batches so a dense, open deck needs no full sort.
+                let mut remaining = 16;
+                let mut pending = candidates.as_mut_slice();
+                let mut first_batch = true;
+                while remaining > 0 && !pending.is_empty() {
+                    let count = if first_batch { remaining.min(pending.len()) } else { pending.len() };
+                    let by_distance = |(ka, _, da): &(NodeKey, &Stop, f32), (kb, _, db): &(NodeKey, &Stop, f32)| {
+                        da.total_cmp(db).then_with(|| (ka.gx, ka.gz).cmp(&(kb.gx, kb.gz)))
+                    };
+                    if first_batch && count < pending.len() {
+                        pending.select_nth_unstable_by(count, by_distance);
+                    } else if !first_batch {
+                        // Sort the fallback once, not a fresh partition for
+                        // every miss when only one more edge is needed.
+                        pending.sort_unstable_by(by_distance);
                     }
-                    if check_walk_step(nav, params, stop.pos, peer.pos) {
-                        graph.connect(here, prior, peer.pos, peer.cost as f32, ACTION_WALK);
+                    first_batch = false;
+                    let (batch, rest) = pending.split_at_mut(count);
+                    pending = rest;
+                    for &(prior, peer, _) in batch.iter() {
+                        let (inbound, outbound) = transfer_walks(nav, params, peer.pos, stop.pos);
+                        if inbound {
+                            graph.connect(prior, here, stop.pos, stop.cost as f32, ACTION_WALK);
+                        }
+                        if outbound {
+                            graph.connect(here, prior, peer.pos, peer.cost as f32, ACTION_WALK);
+                        }
+                        if inbound || outbound {
+                            remaining -= 1;
+                            if remaining == 0 { break; }
+                        }
                     }
                 }
                 stops.entry(bin).or_default().push((here, stop));
@@ -529,10 +617,11 @@ impl Graph {
                                 continue;
                             }
                             let grid = NodeKey { gx, gz, layer: layer as u16 };
-                            if check_walk_step(nav, params, p, stop.pos) {
+                            let (inbound, outbound) = transfer_walks(nav, params, p, stop.pos);
+                            if inbound {
                                 graph.connect(grid, here, stop.pos, stop.cost as f32, ACTION_WALK);
                             }
-                            if check_walk_step(nav, params, stop.pos, p) {
+                            if outbound {
                                 graph.connect(here, grid, p, floor.cost, ACTION_WALK);
                             }
                         }

@@ -932,6 +932,43 @@ fn pathfinding_links_join_separate_docks_in_the_allowed_direction() -> mlua::Res
 }
 
 #[test]
+fn pathfinding_one_way_link_does_not_block_walking_back_on_a_transfer_deck() -> mlua::Result<()> {
+    let (lua, _world, _sched) = setup();
+    lua.load(r#"
+        local function deck(x, width)
+            local p = Instance.new("Part", workspace)
+            p.Anchored, p.Size, p.Position = true, Vector3.new(width,2,width), Vector3.new(x,-1,0)
+            return function(dx)
+                local a = Instance.new("Attachment",p)
+                a.Position = Vector3.new(dx,1,0)
+                return a
+            end
+        end
+        local function link(a,b,label)
+            local l = Instance.new("PathfindingLink",workspace)
+            l.Attachment0, l.Attachment1, l.Label, l.IsBidirectional = a,b,label,false
+        end
+        local mid = deck(1,1)
+        local a, b = mid(-0.25), mid(0.25)
+        local start, goal = deck(-32,12)(0), deck(32,12)(0)
+        link(b,a,"Reverse")
+        link(start,a,"Arrival")
+        link(b,goal,"Departure")
+        local path = game:GetService("PathfindingService"):CreatePath({
+            AgentCanJump=false, WaypointSpacing=math.huge
+        })
+        path:ComputeAsync(start.WorldPosition,goal.WorldPosition)
+        assert(path.Status == Enum.PathStatus.Success, "missing walk across deck")
+        local points = path:GetWaypoints()
+        assert(#points == 4 and points[1].Label == "Arrival" and points[3].Label == "Departure")
+        assert(points[2].Action == Enum.PathWaypointAction.Walk and points[2].Position == a.WorldPosition)
+        assert(path:CheckOcclusionAsync(1) == -1)
+        path:ComputeAsync(goal.WorldPosition,start.WorldPosition)
+        assert(path.Status == Enum.PathStatus.NoPath)
+    "#).exec()
+}
+
+#[test]
 fn pathfinding_links_choose_affordable_routes_and_preserve_transfers() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(

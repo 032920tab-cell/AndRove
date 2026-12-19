@@ -3741,6 +3741,12 @@ fn probe_stride(nav: &NavWorld, radius: f64, usual: f64, from: [f64;3], to: [f64
     stride
 }
 
+fn walk_samples(nav: &NavWorld, params: &AgentParameters, p1: [f64; 3], p2: [f64; 3]) -> usize {
+    let dist_xz = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
+    let step = probe_stride(nav, params.radius, (params.radius * 0.6).clamp(0.45, 1.0), p1, p2);
+    ((dist_xz / step).ceil() as usize).max(2)
+}
+
 fn check_walk_step(
     nav: &NavWorld,
     params: &AgentParameters,
@@ -3752,9 +3758,7 @@ fn check_walk_step(
     if dy > rise + 1e-4 || dy < -MAX_SAFE_DROP {
         return false;
     }
-    let dist_xz = (p2[0] - p1[0]).hypot(p2[2] - p1[2]);
-    let step = probe_stride(nav, params.radius, (params.radius * 0.6).clamp(0.45, 1.0), p1, p2);
-    let samples = ((dist_xz / step).ceil() as usize).max(2);
+    let samples = walk_samples(nav, params, p1, p2);
     let step_band = params.step_band();
 
     if dy >= -STEP_CLIMB - 1e-4 {
@@ -3763,8 +3767,11 @@ fn check_walk_step(
         let mut support = p1[1];
         for i in 1..samples {
             let t = i as f64 / samples as f64;
-            let sx = p1[0] + t * (p2[0] - p1[0]);
-            let sz = p1[2] + t * (p2[2] - p1[2]);
+            let (sx, sz) = if samples == 2 {
+                ((p1[0] + p2[0]) * 0.5, (p1[2] + p2[2]) * 0.5)
+            } else {
+                (p1[0] + t * (p2[0] - p1[0]), p1[2] + t * (p2[2] - p1[2]))
+            };
             let interp_y = p1[1] + t * dy;
             // Ensure upper body cylinder is clear all along the step (prevents thin-wall tunneling & corner clipping).
             if !nav.cylinder_clear(

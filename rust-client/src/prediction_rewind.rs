@@ -88,6 +88,7 @@ pub(super) struct StepInput {
 struct Predicted {
     consumed_jump: Option<u64>,
     motion_state: u8,
+    real_support: bool,
     grip: Option<[f64; 2]>,
     sliding: bool,
     reactions: Option<Box<[crate::rust_host::frame_phases::local_physics::ReactionState]>>,
@@ -98,6 +99,7 @@ struct Predicted {
     rotation: [f64; 9],
     /// Ground contact velocity or airborne launch drift, excluding steering.
     transport: [f32; 2],
+    exit_base: [f32; 2],
 }
 
 #[derive(Debug)]
@@ -220,7 +222,7 @@ pub(super) struct WaterWindow {
 }
 
 impl WaterWindow {
-    fn capture(grid: &crate::save_game::terrain::Liquid, center: [f64;3]) -> Self {
+    pub(super) fn capture(grid: &crate::save_game::terrain::Liquid, center: [f64;3]) -> Self {
         let mut slabs = Vec::new();
         let low = center.map(|v| ((v-12.) / 4.).floor() as i32);
         let high = center.map(|v| ((v+12.) / 4.).floor() as i32);
@@ -237,15 +239,9 @@ impl WaterWindow {
         Self { revision:grid.revision, center, slabs, cells }
     }
 
-    pub(super) fn sample(&self, p: [f64;3], half: [f64;3]) -> Option<f64> {
+    pub(super) fn sample(&self, p: [f64;3], half: [f64;3],
+        mut volume: impl FnMut([i32;3], [i32;3], [u8;2]) -> f64) -> Option<f64> {
         if (0..3).any(|i| (p[i]-self.center[i]).abs()+half[i] > 12.) { return None; }
-        let volume = |a,b,h| {
-            let (lo,hi) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
-            (0..3).map(|i| {
-                let extent = hi[i].min(p[i]+half[i]) - lo[i].max(p[i]-half[i]);
-                extent.max(0.) / (2.*half[i])
-            }).product::<f64>()
-        };
         let mut wet = 0.;
         if let Some(cells) = &self.cells {
             let low = self.center.map(|v| ((v-12.) / 4.).floor() as i32);
@@ -264,10 +260,80 @@ impl WaterWindow {
     }
 }
 
+type PoolIndex = std::sync::Arc<crate::collision_world::CollisionWorld>;
+
+#[derive(Debug)]
+enum PoolFrame {
+    Dry,
+    Index(PoolIndex),
+    Tanks(Box<[rove_client_core::physics::Aabb]>),
+    Mixed(Box<(Box<[rove_client_core::physics::Aabb]>,
+        crate::rust_host::geometry::terrain_voxels::water::ReplayShell)>),
+    Expired,
+}
+
+impl PoolFrame {
+    fn compact(index: &PoolIndex) -> Self {
+        // Bound both the work per eviction and the retained history size.
+        // Only merge complete coincident faces: never bridge a dry channel
+        // or turn a stepped shoreline into a solid rectangular pool.
+        if index.pools.len() > 8 || index.len() > 256 {
+            return Self::Expired;
+        }
+        let mut boxes = index.aabbs();
+        for axis in 0..3 {
+            if boxes.len() <= 1 || index.len() <= 8 { break; }
+            let u = (axis + 1) % 3;
+            let v = (axis + 2) % 3;
+            boxes.sort_unstable_by(|a,b| {
+                a.minimum[u].total_cmp(&b.minimum[u])
+                    .then_with(|| a.maximum[u].total_cmp(&b.maximum[u]))
+                    .then_with(|| a.minimum[v].total_cmp(&b.minimum[v]))
+                    .then_with(|| a.maximum[v].total_cmp(&b.maximum[v]))
+                    .then_with(|| a.minimum[axis].total_cmp(&b.minimum[axis]))
+            });
+            boxes.dedup_by(|next, prior| {
+                if prior.maximum[axis] == next.minimum[axis]
+                    && [u,v].into_iter().all(|i| prior.minimum[i] == next.minimum[i]
+                        && prior.maximum[i] == next.maximum[i])
+                {
+                    prior.maximum[axis] = next.maximum[axis];
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        if boxes.len() > 8 { return Self::Expired; }
+        let bounds = boxes.into_boxed_slice();
+        if !index.pools.is_empty() {
+            use crate::rust_host::geometry::terrain_voxels::water::ReplayShell;
+            let Some(shell) = ReplayShell::capture(&index.pools) else { return Self::Expired };
+            return Self::Mixed(Box::new((bounds, shell)));
+        }
+        Self::Tanks(bounds)
+    }
+
+    fn restore(&self) -> Option<Option<PoolIndex>> {
+        match self {
+            Self::Dry => Some(None),
+            Self::Index(pool) => Some(Some(pool.clone())),
+            Self::Mixed(scene) => {
+                let mut water = crate::collision_world::CollisionWorld::from_aabbs(&scene.0);
+                water.pools = scene.1.restore();
+                Some(Some(std::sync::Arc::new(water)))
+            }
+            Self::Tanks(bounds) => Some(Some(std::sync::Arc::new(
+                crate::collision_world::CollisionWorld::from_aabbs(bounds)))),
+            Self::Expired => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rewind {
     // Only the immutable water index, never the entire solid scene.
-    pools: VecDeque<(u32, Option<std::sync::Arc<crate::collision_world::CollisionWorld>>)>,
+    pools: VecDeque<(u32, PoolFrame)>,
     water: VecDeque<(u32, Option<std::sync::Arc<WaterWindow>>)>,
     step: Option<u32>,
     inputs: VecDeque<RecordedInput>,
@@ -276,6 +342,9 @@ pub(super) struct Rewind {
     // Keep only changes to the contacted surface, never a whole moving-world
     // map per tick. Collider indices are valid only within one scene.
     supports: VecDeque<(u32, Option<super::SupportSample>)>,
+    transfers: VecDeque<(u32, super::SupportSample)>,
+    // Sparse impulses survive scene replacement without retaining colliders.
+    takeoffs: VecDeque<(u32, [f64;3])>,
     support_scene: std::sync::Weak<crate::collision_world::CollisionWorld>,
     // Sparse change points on simulation steps, independent of input restamping.
     movers: VecDeque<(u32, Mover, f64, Option<[f64; 3]>, Option<[[f64; 3]; 3]>, Option<std::sync::Arc<super::MotorGroup>>)>,
@@ -450,12 +519,15 @@ impl Rewind {
         Predicted {
             consumed_jump: self.consumed_jump,
             motion_state: simulator.motion.state,
+            real_support: simulator.motion.floor.is_some_and(|f| f.collider != u32::MAX
+                || simulator.replay_support.is_some_and(|s| s.collider == u32::MAX && s.motion.is_some())),
             grip: simulator.motion.grip,
             sliding: simulator.motion.sliding,
             step, body: simulator.state, rotation: simulator.rotation,
             motor_rate: simulator.motor_rate,
             motor_elapsed: simulator.motor_elapsed,
             reactions: (!simulator.reactions.is_empty()).then(|| simulator.reactions.clone().into_boxed_slice()),
+            exit_base: simulator.exit_base.map(|v| v as f32),
             transport: if simulator.state.grounded { simulator.running_base }
                 else { simulator.launch_drift }.map(|v| v as f32),
         }
@@ -473,6 +545,8 @@ impl Rewind {
         self.movers.clear();
         self.controllers.clear();
         self.supports.clear();
+        self.transfers.clear();
+        self.takeoffs.clear();
         self.support_scene = Default::default();
     }
 
@@ -520,6 +594,12 @@ impl Rewind {
             while self.supports.len() > 1 && ahead(oldest, self.supports[1].0) >= 0 {
                 self.supports.pop_front();
             }
+            while self.transfers.front().is_some_and(|row| ahead(oldest,row.0) >= 0) {
+                self.transfers.pop_front();
+            }
+            while self.takeoffs.front().is_some_and(|row| ahead(oldest,row.0) >= 0) {
+                self.takeoffs.pop_front();
+            }
             while self.movers.len() > 1 && ahead(oldest, self.movers[1].0) >= 0 {
                 self.movers.pop_front();
             }
@@ -554,6 +634,8 @@ impl Rewind {
         }
         let hint = if self.mapped_floor { None } else { self.floor };
         simulator.sampled_support = None;
+        simulator.sampled_transfer = None;
+        simulator.sampled_takeoff = None;
         let jumped = if let Some(RecordedInput { step: at, launch: Some(sample), .. }) = entry {
             // Unlike movement, the seat release is a one-step event.
             let release = *at == step && simulator.motion.allows_state(crate::humanoid_motion::JUMPING);
@@ -571,14 +653,21 @@ impl Rewind {
         };
         if jumped {
             self.consumed_jump = entry.map(|e| e.tick);
+            if let Some(speed) = simulator.sampled_takeoff {
+                self.takeoffs.push_back((step,speed));
+            }
         }
         self.apply_block(simulator, &input);
         if self.support_scene.as_ptr() != std::sync::Arc::as_ptr(&simulator.surfaces) {
             self.supports.clear();
+            self.transfers.clear();
             self.support_scene = std::sync::Arc::downgrade(&simulator.surfaces);
         }
         if self.supports.back().and_then(|row| row.1) != simulator.sampled_support {
             self.supports.push_back((step, simulator.sampled_support));
+        }
+        if let Some(contact) = simulator.sampled_transfer {
+            self.transfers.push_back((step, contact));
         }
         if jumped {
             self.jumping = true;
@@ -707,6 +796,7 @@ impl Rewind {
         simulator.state.center = pose.center;
         simulator.motion.clear_floor_after_pivot();
         simulator.running_base = [0.; 2];
+        simulator.exit_base = [0.; 2];
         simulator.launch_drift = [0.; 2];
         simulator.state.velocity = pose.velocity;
         simulator.state.grounded = grounded;
@@ -915,7 +1005,33 @@ impl Rewind {
         self.observe_block(server_step, &pose, grounded, simulator.walk_speed);
         self.last_server = Some((server_step, pose.center, pose.velocity[1]));
         let mut pose = pose;
+        // A removed deck may have supported several steps after the
+        // correction. Limit its substitute to the recorded level run.
+        let mut deck_end = None;
+        let mut deck_jump = None;
+        if grounded && !confirmed_teleport && error <= SMOOTH_LIMIT
+            && self.history[index].real_support
+            && (pose.center[1] - self.history[index].body.center[1]).abs() < FLOOR_SNAP
+        {
+            let height = self.history[index].body.center[1];
+            let end = self.history.iter().enumerate().skip(index + 1).find(|(_,p)|
+                !p.real_support || !p.body.grounded || (p.body.center[1]-height).abs() > 1e-5);
+            if let Some((i, next)) = end {
+                let jump = self.takeoffs.iter().rev().find(|row| row.0 == next.step).copied();
+                if !next.body.grounded && (next.motion_state == crate::humanoid_motion::FREEFALL || jump.is_some())
+                    && !Self::has_support(simulator, pose.center, pose.center[1]-simulator.state.half_size[1])
+                {
+                    deck_end = Some(i);
+                    deck_jump = jump;
+                }
+            }
+        }
         match self.floor {
+            _ if deck_end.is_some() => {
+                self.floor = None;
+                self.mapped_floor = false;
+                self.fallback_scene = Default::default();
+            }
             // Settling on the floor: put it on the floor's top.
             Some((top, _)) if settled => pose.center[1] = top + simulator.state.half_size[1],
             _ if grounded => {
@@ -983,6 +1099,8 @@ impl Rewind {
         // would feed the label error back into every later comparison.
         let step_at = server_step;
         let at_step = at_step.clone();
+        let deck = deck_end.map(|end| self.history.range(index+1..end)
+            .map(|p| p.exit_base).collect::<Vec<_>>()).unwrap_or_default();
         self.adopt(simulator, &pose, grounded, at_step.rotation);
         let live_rate = simulator.motor_rate;
         let live_elapsed = simulator.motor_elapsed;
@@ -1006,6 +1124,7 @@ impl Rewind {
         // on a normal jump or carry it through a landing or teleport.
         if !confirmed_teleport && grounded && at_step.body.grounded && error <= SMOOTH_LIMIT {
             simulator.running_base = at_step.transport.map(f64::from);
+            simulator.exit_base = at_step.exit_base.map(f64::from);
         }
         if !confirmed_teleport && !grounded && !at_step.body.grounded && at_step.transport != [0.; 2]
             && error <= SMOOTH_LIMIT && self.mover_at(step_at)
@@ -1033,6 +1152,9 @@ impl Rewind {
             controller_change = self.controllers.len();
         } else {
             self.history.truncate(index);
+            while self.takeoffs.back().is_some_and(|row| ahead(row.0, step_at) > 0) {
+                self.takeoffs.pop_back();
+            }
         }
         self.push_history(self.snapshot(step_at, simulator));
         let live = current_mover(simulator);
@@ -1058,13 +1180,19 @@ impl Rewind {
             changes = self.supports.split_off(split);
             support = self.supports.back().and_then(|row| row.1);
         }
+        let mut transfers = if self.support_scene.as_ptr() == std::sync::Arc::as_ptr(&simulator.surfaces) {
+            let split = self.transfers.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
+            self.transfers.split_off(split)
+        } else { VecDeque::new() };
         let mut water_change = self.water.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
         let mut pool_change = self.pools.partition_point(|(at,_)| ahead(step_at,*at) >= 0);
+        let mut restored_pool = None;
         let mut step = step_at;
         while ahead(current, step) > 0 {
             step = step.wrapping_add(1);
             if self.pools.get(pool_change).is_some_and(|row| row.0 == step) {
                 pool_change += 1;
+                restored_pool = None;
             }
             if self.water.get(water_change).is_some_and(|row| row.0 == step) {
                 water_change += 1;
@@ -1094,6 +1222,21 @@ impl Rewind {
                 support = changes.pop_front().unwrap().1;
             }
             simulator.replay_support = support;
+            let deck_velocity = deck_jump.filter(|row| row.0 == step).map(|row| row.1)
+                .or_else(|| deck.get(step.wrapping_sub(step_at).wrapping_sub(1) as usize)
+                    .map(|&[x,z]| [f64::from(x),0.,f64::from(z)]));
+            if let Some(linear) = deck_velocity {
+                self.floor = Some((pose.center[1]-simulator.state.half_size[1], [pose.center[0],pose.center[2]]));
+                simulator.replay_support = Some(super::SupportSample {
+                    collider: u32::MAX,
+                    motion: Some(super::SurfaceMotion {
+                        linear, spin:[0.;3], center:[0.;3],
+                    }),
+                });
+            }
+            if transfers.front().is_some_and(|row| row.0 == step) {
+                simulator.replay_transfer = transfers.pop_front().map(|row| row.1);
+            }
             if !confirmed_teleport {
                 // Reconciliation runs before recording this frame's scene.
                 // No entries means all previous steps were dry, even when
@@ -1101,15 +1244,19 @@ impl Rewind {
                 simulator.replay_pool = if self.pools.is_empty() {
                     Some(None)
                 } else {
-                    self.pools.get(pool_change.wrapping_sub(1)).map(|row| row.1.clone())
+                    restored_pool.get_or_insert_with(|| {
+                        self.pools.get(pool_change.wrapping_sub(1)).and_then(|row| row.1.restore())
+                    }).clone()
                 };
                 simulator.replay_water = Some(self.water.get(water_change.wrapping_sub(1))
                     .and_then(|row| row.1.clone()));
             }
             let result = self.simulate(simulator, step, transition);
+            if deck_velocity.is_some() { self.floor = None; }
             simulator.replay_pool = None;
             simulator.replay_water = None;
             simulator.replay_support = None;
+            simulator.replay_transfer = None;
             if let Err(error) = result {
                 live_controller.restore(simulator);
                 simulator.vertical_accel = live_lift;
@@ -1247,15 +1394,26 @@ impl Rewind {
         if ahead(target, current) > 0 {
             self.record_mover(current.wrapping_add(1), simulator);
             let pool = &simulator.surfaces.water;
-            let prior = self.pools.back().and_then(|(_, old)| old.as_ref());
+            let prior = self.pools.back().and_then(|(_, old)| match old {
+                PoolFrame::Index(index) => Some(index),
+                _ => None,
+            });
             if prior.map(std::sync::Arc::as_ptr) != pool.as_ref().map(std::sync::Arc::as_ptr) {
                 // Allocate no water history for permanently dry scenes.
                 if self.pools.is_empty() {
-                    self.pools.push_back((self.history.front().map_or(current, |p| p.step), None));
+                    self.pools.push_back((self.history.front().map_or(current, |p| p.step), PoolFrame::Dry));
                 }
-                self.pools.push_back((current.wrapping_add(1), pool.clone()));
-                // Bound retention even during continuous terrain edits.
-                if self.pools.len() > 8 { self.pools.pop_front(); }
+                self.pools.push_back((current.wrapping_add(1),
+                    pool.clone().map_or(PoolFrame::Dry, PoolFrame::Index)));
+                // Retain at most eight complete scene indices. Older small
+                // rectangular pools need only their bounds until history
+                // expires. Rebuild once per replay interval, not per step.
+                if let Some(i) = self.pools.len().checked_sub(9) {
+                    let frame = &mut self.pools[i].1;
+                    if let PoolFrame::Index(index) = frame {
+                        *frame = PoolFrame::compact(index);
+                    }
+                }
             }
         }
         while ahead(target, current) > 0 {
@@ -1563,6 +1721,102 @@ mod tests {
         assert_eq!(rewind.replayed_steps,16);
         assert_eq!(sim.state.center[1],expected);
         assert_eq!(sim.motion.state,crate::humanoid_motion::SWIMMING);
+    }
+
+    #[test]
+    fn compact_replay_preserves_sloped_water_and_separate_tanks() {
+        use crate::collision_world::CollisionWorld;
+        use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water::PoolMesh};
+        use rove_client_core::physics::Aabb;
+        use std::sync::Arc;
+        let data = serde_json::json!({"kind":"triangle_mesh","material":2048,
+            "vertices":[[-4,-2,-4],[4,-2,-4],[4,6,-4],[-4,-2,4],[4,-2,4],[4,6,4]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]});
+        let shell = received_water_shell(&data, None).unwrap();
+        let mut water = CollisionWorld::from_aabbs(&[Aabb::new([8.,0.,0.],[12.,4.,4.]).unwrap()]);
+        water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+        // A second, oppositely wound shell shares the frame's geometry
+        // budget. Its slope must not cancel the first pool's volume.
+        let mut other = data.clone();
+        for point in other["vertices"].as_array_mut().unwrap() {
+            point[0] = serde_json::json!(point[0].as_i64().unwrap() - 16);
+        }
+        for face in other["triangles"].as_array_mut().unwrap() {
+            face.as_array_mut().unwrap().swap(0, 1);
+        }
+        let second = received_water_shell(&other, None).unwrap();
+        water.pools.push(PoolMesh::from_shell(&second).unwrap());
+        let original = Arc::new(water);
+        let frame = PoolFrame::compact(&original);
+        assert_eq!(Arc::strong_count(&original), 1);
+        let restored = frame.restore().expect("lost sloped pool").unwrap();
+        assert_eq!(restored.pools.len(), 2);
+        for (p, expected) in [([0.,2.,0.],0.5), ([0.,3.,0.],0.125),
+            ([-16.,2.,0.],0.5), ([-16.,3.,0.],0.125), ([-8.,2.,0.],0.),
+            ([0.,1.,0.],0.875), ([6.,2.,2.],0.), ([10.,2.,2.],1.)] {
+            let (fraction, _) = restored.water_fraction(p, [1.;3], &mut Vec::new());
+            assert!((fraction - expected).abs() < 1e-9, "{p:?}: {fraction}");
+        }
+    }
+
+    #[test]
+    fn replay_preserves_tiled_pools_and_dry_channels() {
+        use crate::collision_world::CollisionWorld;
+        use rove_client_core::physics::Aabb;
+        use std::sync::Arc;
+        let mut sim = test_simulator([0.,10.,0.]);
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        for tick in 101..=110 {
+            let mut tiles = Vec::new();
+            for z in (0..4).rev() {
+                for y in 0..2 {
+                    for x in [-8., 2., -5., 5.] {
+                        let start = [x, 2.+8.*y as f64, -8.+4.*z as f64];
+                        tiles.push(Aabb::new(start, [x+3.,start[1]+8.,start[2]+4.]).unwrap());
+                    }
+                }
+            }
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Arc::new(CollisionWorld::from_aabbs(&tiles)));
+            sim.set_surfaces(Arc::new(scene));
+            rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
+        }
+        let frame = &rewind.pools.iter().find(|row| row.0 == 101).unwrap().1;
+        let pool = frame.restore().expect("lost tiled scene").unwrap();
+        assert_eq!(pool.len(), 2);
+        for (x, fraction) in [(-5.,1.), (0.,0.), (2.,0.5), (5.,1.)] {
+            assert_eq!(pool.water_fraction([x,10.,0.], [1.;3], &mut Vec::new()).0, fraction);
+        }
+    }
+
+    #[test]
+    fn replay_keeps_early_swimming_steps_across_repeated_pool_rebuilds() {
+        use crate::collision_world::{Collider, CollisionWorld, ShapeKind};
+        use std::sync::Arc;
+        let mut sim = test_simulator([0.,10.,0.]);
+        sim.state.grounded = false;
+        let mut rewind = Rewind::default();
+        rewind.advance(&mut sim,100,None,0.,|_,_|{}).unwrap();
+        for tick in 101..=112 {
+            let pool = Collider::new(ShapeKind::Block, [0.,10.,0.], sim.rotation,
+                [tick as f64,16.,16.], false).unwrap();
+            let mut scene = CollisionWorld::default();
+            scene.water = Some(Arc::new(CollisionWorld::new(vec![pool])));
+            sim.set_surfaces(Arc::new(scene));
+            rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
+        }
+        assert_eq!(sim.motion.state, crate::humanoid_motion::SWIMMING);
+        sim.set_surfaces(Arc::new(CollisionWorld::default()));
+        rewind.advance(&mut sim,116,None,0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.pools.iter().filter(|(_, f)| matches!(f, PoolFrame::Tanks(_))).count(), 5);
+        assert!(rewind.pools.iter().filter(|(_, f)| matches!(f, PoolFrame::Index(_))).count() <= 8);
+        let expected = sim.state;
+        let pose = ServerPose { step:Some(100), center:[2.,10.,0.], velocity:[0.;3], rotation:None };
+        rewind.advance(&mut sim,116,Some(pose),0.,|_,_|{}).unwrap();
+        assert_eq!(rewind.replayed_steps,16);
+        assert_eq!(sim.state.center[1],expected.center[1]);
+        assert_eq!(sim.state.velocity,expected.velocity);
     }
 
     #[test]
