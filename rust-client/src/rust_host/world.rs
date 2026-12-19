@@ -6337,6 +6337,18 @@ fn workspace_physics_setting(world: &World, key: &str) -> Option<Json> {
     }
 }
 
+/// Extra motion and size fields received before the shared record existed.
+/// Spatial readers must prefer the current projection, including derived
+/// aliases and explicit nil, just like get_property_from_projected.
+pub(super) fn queued_spatial_field<'a>(node: &'a Node, key: &str) -> Option<&'a Json> {
+    let view = node.projected.as_ref()?;
+    let value = node.properties.local(key)?;
+    if view.has_property(key) || view.property(key).ok()?.is_some() {
+        return None;
+    }
+    Some(value)
+}
+
 fn get_property_from_projected(
     world: &World,
     class_name: &str,

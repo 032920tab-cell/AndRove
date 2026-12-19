@@ -1975,11 +1975,13 @@ fn read_node_part_pose(
     let local_size = node
         .local_overrides
         .get("Size")
-        .or_else(|| joint_field("Size"));
+        .or_else(|| joint_field("Size"))
+        .or_else(|| world::queued_spatial_field(node, "Size"));
     let local_cf = node
         .local_overrides
         .get("CFrame")
-        .or_else(|| joint_field("CFrame"));
+        .or_else(|| joint_field("CFrame"))
+        .or_else(|| world::queued_spatial_field(node, "CFrame"));
 
     if let Some(proj) = &node.projected {
         if local_size.is_none() && local_cf.is_none() {

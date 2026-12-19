@@ -5777,13 +5777,16 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
         let lua = Lua::new();
         super::install_bindings(&lua,&ctx)?;
         for (seq,x) in [(5,4.),(6,12.)] {
-            let fields = if seq == 5 { json!({}) } else { json!({"ReplicationPV":frame(x)}) };
+            let mut fields = json!({"Anchored":true,
+                "CanQuery":true,"CanCollide":true,"Shape":1,"Material":256});
+            if seq == 6 { fields["ReplicationPV"] = frame(x); }
             let node = json!({"id":"late","name":"Late","class_name":"Part","parent":"ws","properties":fields});
             let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":seq,"nodes":[
                 {"id":"ws","class_name":"Workspace","properties":{}},node]})).unwrap();
             let view = SharedWorldView::projected(store.view(),projection.clone());
             let actions = if seq == 5 {
-                json!([{"sequence":4,"kind":"set","id":"late","property":key,"value":frame(x)},
+                json!([{"sequence":4,"kind":"set","id":"late","property":key,"value":frame(x),
+                    "fields":{"Size":{"$vector3":[2.,2.,2.]}}},
                     {"sequence":5,"kind":"create","node":node}])
             } else {
                 json!([{"sequence":6,"kind":"set","id":"late","fields":fields}])
@@ -5796,6 +5799,20 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
                 assert(p.CFrame.Position.X == expected)
                 assert(p.Position == p.CFrame.Position, tostring(p.Position))
                 assert(p.Orientation == Vector3.zero and p.Rotation == Vector3.zero)
+                local origin = Vector3.new(expected,10,3)
+                local hit = workspace:Raycast(origin,Vector3.new(0,-20,0))
+                assert(hit and hit.Instance == p, "missed queued part at "..expected)
+                assert(math.abs(hit.Position.Y-3)<0.001, tostring(hit.Position))
+                local nearby = workspace:GetPartBoundsInBox(p.CFrame,Vector3.one)
+                assert(table.find(nearby,p), "bounds missing queued part")
+                local camera = Instance.new("Camera")
+                camera.CFrame = CFrame.new(origin)
+                local hidden = camera:GetPartsObscuringTarget({Vector3.new(expected,-5,3)})
+                assert(table.find(hidden,p), "camera missed queued part")
+                camera:Destroy()
+                if expected==12 then
+                    assert(not workspace:Raycast(Vector3.new(4,10,3),Vector3.new(0,-20,0)))
+                end
             "#).exec()?;
             if seq == 6 {
                 let w = ctx.borrow();

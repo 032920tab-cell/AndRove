@@ -2540,12 +2540,15 @@ fn read_node_size_and_frame(
     let local_size = fields.packed_vector("Size").map(|size| {
         size.iter().all(|v| *v > 0. && *v <= f32::MAX as f64).then_some(size)
     }).or_else(|| {
-        fields.get("Size").or_else(|| received_joint_field(node, "Size")).map(parse_size_ref)
+        fields.get("Size").or_else(|| received_joint_field(node, "Size"))
+            .or_else(|| world::queued_spatial_field(node, "Size"))
+            .map(parse_size_ref)
     });
     let local_cf = fields.packed_frame().map(|(pos, rot)| {
         validate_rotation(&rot).ok().map(|identity| (pos, rot, identity))
     }).or_else(|| {
         fields.get("CFrame").or_else(|| received_joint_field(node, "CFrame"))
+            .or_else(|| world::queued_spatial_field(node, "CFrame"))
             .map(|v| parse_frame_ref(v, false))
     });
     if let Some(proj) = &node.projected {
