@@ -166,6 +166,7 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
                 .filter(|id| touched.contains_key(id))
             {
                 let flag = action["node"]["attributes_known"].as_bool();
+                let default_attrs = action["node"]["attributes_origin"] == "constructor_default";
                 let mut known = flag.unwrap_or(false);
                 let names = touched[id].as_ref();
                 let mut values = Map::new();
@@ -184,7 +185,7 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
                     let first = consumed.insert(id);
                     let snapshot = snapshots.remove(id);
                     let mut updates = pending.remove(id).unwrap_or_default();
-                    if !known {
+                    if !known || default_attrs {
                         let saved = first && snapshot.is_none();
                         let snapshot = snapshot.or_else(|| saved.then(|| world.queued_attribute_map(id)).flatten());
                         if saved {
@@ -204,7 +205,7 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
                             // Only these keys can fire, but an unavailable edit to
                             // any other key can make the entire baseline partial.
                             let attrs = action["node"]["attributes"].as_object();
-                            known = flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true));
+                            known = world::early_attributes_known(flag, default_attrs, snapshot);
                             if known {
                                 let unavailable = |key: &str, edit: &Json| edit["known"] != true
                                     && !attrs.is_some_and(|map| map.contains_key(key));
@@ -224,7 +225,7 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
                                 }
                             }
                         } else {
-                            known = world::merge_early_attributes(&mut values, flag, snapshot, updates.into_iter());
+                            known = world::merge_early_attributes(&mut values, flag, default_attrs, snapshot, updates.into_iter());
                         }
                     }
                 }

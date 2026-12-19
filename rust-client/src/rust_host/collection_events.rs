@@ -470,6 +470,8 @@ pub(super) fn prepare_received(
                 } else { None };
                 let values = if record["collection_tags_known"].as_bool() == Some(false) {
                     Vec::new()
+                } else if record["collection_tags_origin"] == "constructor_default" {
+                    earlier.unwrap_or_default()
                 } else if tolerate && record.get("collection_tags").is_none() && earlier.is_some()
                     && !shared.and_then(|view| view.lookup_node(&id)).is_some_and(|p|
                         p.raw().record_field("collection_tags_known") == Some(Json::Bool(true)))

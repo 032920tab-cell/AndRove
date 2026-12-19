@@ -2154,7 +2154,8 @@ impl World {
                     let saved_tags = self.queued_tags(id_str).filter(|_| !consumed.contains(id_str));
                     let queued_tags = staged_tags.remove(id_str)
                         .map(|update| update.map(|(_, v)| v)).unwrap_or(saved_tags);
-                    let inherit_tags = queued_tags.is_some() && !record.contains_key("collection_tags")
+                    let default_tags = a["node"]["collection_tags_origin"] == "constructor_default";
+                    let inherit_tags = queued_tags.is_some() && (default_tags || !record.contains_key("collection_tags"))
                         && record.get("collection_tags_known").and_then(Json::as_bool) != Some(false);
                     let prior = self.pending_sets.by_id.get(id_str)
                         .filter(|_| !consumed.contains(id_str));
@@ -2187,17 +2188,18 @@ impl World {
                             && !projected.as_ref().is_some_and(|p| p.has_property(key))
                     });
                     let known_flag = create_attributes_known(&a["node"], projected.as_ref());
+                    let default_attrs = a["node"]["attributes_origin"] == "constructor_default";
                     let mut attributes_known = known_flag.unwrap_or(false);
                     // A complete map supersedes all previous values, including
                     // keys absent from it. Partial maps only supersede named keys.
-                    let attr_map = attr_map.filter(|_| !attributes_known);
-                    if attributes_known {
+                    let attr_map = attr_map.filter(|_| default_attrs || !attributes_known);
+                    if attributes_known && !default_attrs {
                         pending_attrs.clear();
                     }
                     let collection_tags_known = inherit_tags || create_tags_known(&a["node"], projected.as_ref());
-                    let inherited = if inherit_tags && !projected.as_ref().is_some_and(|p|
+                    let inherited = if inherit_tags && (default_tags || !projected.as_ref().is_some_and(|p|
                         p.raw().record_field("collection_tags_known") == Some(Json::Bool(true))
-                    ) {
+                    )) {
                         Some(validate_tags(queued_tags.and_then(Json::as_array).unwrap(), true)?)
                     } else { None };
                     let attrs_empty = record
@@ -2321,7 +2323,7 @@ impl World {
                     let collection_tags = inherited.unwrap_or_else(|| create_tags(&a["node"], projected.as_ref()));
                     let mut attributes = create_attributes(&a["node"], projected.as_ref());
                     if attr_map.is_some() || !pending_attrs.is_empty() {
-                        attributes_known = merge_early_attributes(&mut attributes, known_flag, attr_map,
+                        attributes_known = merge_early_attributes(&mut attributes, known_flag, default_attrs, attr_map,
                             pending_attrs.iter().map(|(&k, &(_, v))| (k, v)));
                         if attributes.len() > 1024 { return Err("attribute count limit exceeded".into()); }
                     }
@@ -3045,11 +3047,11 @@ fn validate_attribute_snapshot(snapshot: &Json) -> Result<(&JsonMap<String, Json
 // A complete create wins outright. A partial create wins by key, followed
 // by individual edits since the last snapshot, then the snapshot itself.
 pub(super) fn merge_early_attributes<'a>(
-    values: &mut JsonMap<String, Json>, flag: Option<bool>, snapshot: Option<&Json>,
+    values: &mut JsonMap<String, Json>, flag: Option<bool>, default_attrs: bool, snapshot: Option<&Json>,
     edits: impl Iterator<Item = (&'a str, &'a Json)>,
 ) -> bool {
-    if flag == Some(true) { return true; }
-    let mut known = flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true));
+    if flag == Some(true) && !default_attrs { return true; }
+    let mut known = early_attributes_known(flag, default_attrs, snapshot);
     let base = snapshot.and_then(|s| s["attributes"].as_object());
     let mut removed = std::collections::HashSet::new();
     for (key, update) in edits {
@@ -3070,6 +3072,15 @@ pub(super) fn merge_early_attributes<'a>(
     }
     if known { values.retain(|_, value| !value.is_null()); }
     known
+}
+
+// An empty constructor map is a complete baseline only when no snapshot arrived.
+pub(super) fn early_attributes_known(flag: Option<bool>, default_attrs: bool, snapshot: Option<&Json>) -> bool {
+    if default_attrs {
+        snapshot.is_none_or(|s| s["attributes_known"] == true)
+    } else {
+        flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true))
+    }
 }
 
 fn validate_tag_snapshot(snapshot: &Json) -> Result<(bool, Vec<String>), String> {
