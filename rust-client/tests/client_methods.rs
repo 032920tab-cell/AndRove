@@ -1666,6 +1666,37 @@ fn catalog_details_validate_snapshot_and_provider_records_consistently() {
 }
 
 #[test]
+fn wire_creator_and_asset_metadata_agree_across_services() {
+    let mut data = snapshot();
+    data["nodes"][0]["properties"]["PlaceId"] = json!(71);
+    data["client_api"] = json!({"productInfo":{"Asset":{
+        "71":{"assetTypeId":9,"assetId":71,"name":"Lobby","universeId":12,
+              "creator":{"id":8,"creatorTargetId":33,"creatorType":"Group","name":"Studio",
+                         "hasVerifiedBadge":false,"private":true}},
+        "72":{"name":"Hat","assetTypeId":8,"productId":41,"priceInRobux":0,"description":"Blue"},
+        "73":{"Name":"Conflict","AssetId":73,"assetId":74},
+        "74":{"Name":"Wrong kind","infoType":"Bundle"},
+        "75":{"Name":"Wrong target","targetId":76}
+    }}});
+    let mut vm = Runtime::new(data, 32).unwrap();
+    run(&mut vm, r#"
+        assert(game.CreatorId==33 and game.CreatorType==Enum.CreatorType.Group)
+        local m=game:GetService("MarketplaceService")
+        local c=m:GetProductInfo(71).Creator
+        assert(c.Id==8 and c.CreatorTargetId==33 and c.CreatorType=="Group")
+        assert(c.Name=="Studio" and c.HasVerifiedBadge==false and c.private==nil)
+        local a=game:GetService("AvatarEditorService")
+        local ty=Enum.AvatarItemType.Asset
+        local p=a:GetItemDetailsAsync(71,ty)
+        assert(p.CreatorTargetId==33 and p.CreatorType=="Group" and p.CreatorName=="Studio")
+        assert(p.CreatorHasVerifiedBadge==false and p.Creator==nil)
+        local rows=a:GetBatchItemDetailsAsync({72,73,74,75},ty)
+        assert(#rows==1 and rows[1].AssetType=="Hat" and rows[1].Description=="Blue")
+        assert(rows[1].Price==0 and rows[1].ProductId==41 and m:GetProductInfo(72).ProductId==41)
+    "#);
+}
+
+#[test]
 fn avatar_catalog_uses_typed_marketplace_rows_for_missing_details() {
     let mut initial=snapshot();
     initial["client_api"].as_object_mut().unwrap().remove("items");

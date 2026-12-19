@@ -94,36 +94,40 @@ fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
 // itself consult the catalog). A supplied but unusable record is a miss,
 // not permission to retry against the web.
 fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json> {
+    use product_info::{field, page_field};
     product_info::metadata(lua, ctx, kind, id, |row| {
-        let Some(name) = row["Name"].as_str() else { return Json::Null };
+        let Some(name) = field(row, "Name", "name").as_str() else { return Json::Null };
         if product_info::validate_target(row, kind, id).is_err() {
             return Json::Null;
         }
         let mut out = json!({"Id":id,"ItemType":kind,"Name":name});
-        let creator = &row["Creator"];
+        let creator = field(row, "Creator", "creator");
         for (key, v) in [
-            ("Description", &row["Description"]),
-            ("PriceStatus", &row["PriceStatus"]),
-            ("CreatorName", &creator["Name"]),
-            ("CreatorType", &creator["CreatorType"]),
-            ("CollectibleItemId", &row["CollectibleItemId"]),
+            ("Description", field(row, "Description", "description")),
+            ("PriceStatus", field(row, "PriceStatus", "priceStatus")),
+            ("CreatorName", field(creator, "Name", "name")),
+            ("CreatorType", field(creator, "CreatorType", "creatorType")),
+            ("CollectibleItemId", field(row, "CollectibleItemId", "collectibleItemId")),
         ] {
             if v.is_string() { out[key] = v.clone(); }
         }
         for (key, v) in [
-            ("Price", &row["PriceInRobux"]),
-            ("ProductId", &row["ProductId"]),
-            ("CreatorTargetId", creator.get("CreatorTargetId").unwrap_or(&creator["Id"])),
+            ("Price", field(row, "PriceInRobux", "priceInRobux")),
+            ("ProductId", field(row, "ProductId", "productId")),
+            ("CreatorTargetId", page_field(creator, "CreatorTargetId", "creatorTargetId")
+                .unwrap_or_else(|| field(creator, "Id", "id"))),
         ] {
             if v.as_i64().is_some_and(|n| (0..=9_007_199_254_740_991).contains(&n)) {
                 out[key] = v.clone();
             }
         }
-        if let Some(flag) = creator["HasVerifiedBadge"].as_bool() {
+        if let Some(flag) = field(creator, "HasVerifiedBadge", "hasVerifiedBadge").as_bool() {
             out["CreatorHasVerifiedBadge"] = flag.into();
         }
         if kind == "Asset" {
-            if let Some(ty) = row["AssetTypeId"].as_i64().and_then(|v| enums::catalog_name("AssetType", v)) {
+            if let Some(ty) = field(row, "AssetTypeId", "assetTypeId").as_i64()
+                .and_then(|v| enums::catalog_name("AssetType", v))
+            {
                 out["AssetType"] = ty.into();
             }
         }
