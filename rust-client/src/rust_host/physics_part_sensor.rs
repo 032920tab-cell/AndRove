@@ -662,6 +662,32 @@ mod checks {
     }
 
     #[test]
+    fn ladder_sensor_tracks_slanted_cylinder_rungs() {
+        let (lua, _, _) = tests::setup_world(vec![]);
+        lua.load(r#"
+            local function rung(y)
+                local p=Instance.new("Part",workspace)
+                p.Shape=Enum.PartType.Cylinder
+                p.Anchored,p.Size=true,Vector3.new(8,.0625,.0625)
+                p.CFrame=CFrame.new(0,y,-2)*CFrame.Angles(0,0,.4)
+                return p
+            end
+            local lo,hi=rung(21),rung(22)
+            local root=Instance.new("Part",workspace)
+            local s=Instance.new("ControllerPartSensor",root)
+            s.SensorMode=Enum.SensorMode.Ladder
+            s.SearchDistance,s.LadderSearchHeight,s.LadderSearchOffset=4,6,0
+            for _,x in {0,.5,-.5} do
+                root.Position=Vector3.new(x,20,0)
+                assert(s.SensedPart==lo,"missed cylinder at "..x)
+                assert(math.abs(s.HitFrame.Position.Y-21-math.tan(.4)*x)<.02)
+            end
+            hi.Position=Vector3.new(0,24,-2)
+            assert(not s.SensedPart)
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn slanted_rungs_use_the_height_at_the_sensor() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"

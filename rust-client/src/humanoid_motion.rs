@@ -2025,6 +2025,31 @@ const LADDER_RAY_SPACING: f64 = 0.25;
 pub(crate) const LADDER_MAX_GAP: f64 = 2.0;
 pub(crate) const LADDER_MIN_GAP: f64 = 0.3;
 
+/// Launch heights tangent to the cylinder barrel. The signed distance
+/// between the ray and cylinder axis varies linearly with launch height.
+/// Near an end cap or the reach limit, fall back to the clipped box scan.
+pub(crate) fn cylinder_rung(
+    origin: Vec3, dir: Vec3, reach: f64, center: Vec3, rot: [f64;9], half: Vec3,
+) -> Option<[f64;2]> {
+    let a = [rot[0],rot[3],rot[6]];
+    let n = [dir[1]*a[2]-dir[2]*a[1], dir[2]*a[0]-dir[0]*a[2], dir[0]*a[1]-dir[1]*a[0]];
+    if n[1].abs() < 1e-8 { return None; }
+    let x = origin[0]-center[0];
+    let z = origin[2]-center[2];
+    let mid = -(x*n[0]+z*n[2])/n[1];
+    let norm2 = n[0]*n[0]+n[1]*n[1]+n[2]*n[2];
+    let span = half[1].min(half[2])*norm2.sqrt()/n[1].abs();
+    let cosine = dir[0]*a[0]+dir[1]*a[1]+dir[2]*a[2];
+    for y in [mid-span,mid+span] {
+        let along = x*a[0]+y*a[1]+z*a[2];
+        let depth = (along*cosine-(x*dir[0]+y*dir[1]+z*dir[2]))/norm2;
+        if !(0. ..=reach).contains(&depth) || (along+depth*cosine).abs()>half[0] {
+            return None;
+        }
+    }
+    Some([center[1]+mid-span, center[1]+mid+span])
+}
+
 /// Launch heights that enter a near-vertical box face. In part space the
 /// distance to each face is affine in launch height. Clip it to the ray
 /// length and the other two slabs, without allocating a polygon.
@@ -2149,7 +2174,12 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
         let c = world.collider(id);
         let tilted = c.rotation[3].abs().max(c.rotation[5].abs()) > 1e-7;
         let mut add = |y| { insert_ladder_cut(&mut cuts, &mut n, y); };
-        if tilted && c.kind == crate::collision_world::ShapeKind::Block {
+        if c.kind == crate::collision_world::ShapeKind::Cylinder && tilted {
+            let [lo,hi] = cylinder_rung(p,dir,reach,c.center,c.rotation,c.half)
+                .unwrap_or([c.minimum[1],c.maximum[1]]);
+            add(lo);
+            add(hi);
+        } else if tilted && c.kind == crate::collision_world::ShapeKind::Block {
             for y in rung_faces(p, dir, reach, c.center, c.rotation, c.half).flatten() {
                 add(y);
             }
@@ -3351,6 +3381,20 @@ mod tests {
         let expected = Some([0., 0., 1.]);
         assert_eq!(ladder_ahead(&world, p, &r15(), dir, &mut scratch), expected);
         assert_eq!(truss_ahead(&world, p, &r15(), &input(dir), false, &mut scratch), expected);
+    }
+
+    #[test]
+    fn slanted_cylinder_rungs_follow_the_axis_at_the_character() {
+        let (s,c) = 0.4_f64.sin_cos();
+        let rot = [c,-s,0.,s,c,0.,0.,0.,1.];
+        let rung = |y| Collider::new(ShapeKind::Cylinder,[0.,y,-1.25],rot,[8.,0.0625,0.0625],false).unwrap();
+        for (gap, expected) in [(1.,true), (0.25,false), (2.25,false)] {
+            let world = floor_world(vec![rung(1.),rung(1.+gap)]);
+            for x in [0.,0.5,-0.5] {
+                let hit = ladder_ahead(&world,[x,3.,0.],&r15(),[0.,0.,-1.],&mut vec![]);
+                assert_eq!(hit.is_some(),expected,"x={x} spacing={gap}");
+            }
+        }
     }
 
     #[test]
