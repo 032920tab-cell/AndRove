@@ -863,9 +863,15 @@ impl LivePhysicsSimulator {
                     if (next.height-old.height).abs() <= 1e-5 {
                         self.motion.floor = Some(next);
                     }
-                } else if left_bounds && input.forced.is_none() && input.floor_hint.is_none()
+                } else if input.forced.is_none() && input.floor_hint.is_none()
                     && matches!(self.motion.state, humanoid_motion::RUNNING | humanoid_motion::LANDED) {
-                    left_support = true;
+                    // A horizontal face can end inside its world bounds.
+                    // On a slope a missed same-height probe may instead
+                    // mean the next contact lies downhill within snap range.
+                    let flat_deck = old.normal[1] >= 1. - 1e-9
+                        && (c.kind == ShapeKind::Block
+                            || (c.kind == ShapeKind::Cylinder && c.rotation[3].abs() >= 1. - 1e-9));
+                    left_support = left_bounds || flat_deck;
                 }
             }
         }
@@ -8545,6 +8551,32 @@ mod tests {
             assert!(!rider.apply_jump(50.).unwrap());
             rider.step_once([0.; 3], None, None).unwrap();
             assert_eq!(rider.launch_drift, [12., -3.]);
+        }
+    }
+
+    #[test]
+    fn belt_exit_releases_diagonal_edges_and_circular_rims_inside_bounds() {
+        let h = 0.5_f64.sqrt();
+        let diagonal = Collider::new(ShapeKind::Block, [-5.*h,-0.5,-5.*h],
+            [h,0.,-h, 0.,1.,0., h,0.,h], [10.,1.,20.], false).unwrap();
+        let disk = Collider::new(ShapeKind::Cylinder, [0.,-0.5,0.],
+            [0.,-1.,0., 1.,0.,0., 0.,0.,1.], [1.,10.,10.], false).unwrap();
+        for (deck, start) in [(diagonal,-0.25), (disk,3.25)] {
+            let mut body = snapshot();
+            body.body.center = [start,0.5,start];
+            body.body.grounded = true;
+            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
+            sim.set_surfaces(Arc::new(CollisionWorld::new(vec![deck])));
+            sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
+                linear:[120.,0.,120.], spin:[0.;3], center:[0.;3],
+            })]));
+            sim.step_once([0.;3],None,None).unwrap();
+            assert!(sim.state.grounded, "rear corner still supported on {:?}", deck.kind);
+            sim.step_once([0.;3],None,None).unwrap();
+            assert!(sim.state.center[0] < deck.maximum[0] && sim.state.center[2] < deck.maximum[2]);
+            assert!(!sim.state.grounded && sim.motion.floor.is_none(), "{:?}", deck.kind);
+            assert_eq!(sim.motion.state, humanoid_motion::FREEFALL);
+            assert_eq!(sim.launch_drift, [120.,120.]);
         }
     }
 
