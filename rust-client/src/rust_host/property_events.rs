@@ -760,7 +760,7 @@ fn prepare_where<'a>(
                         match key {
                             "Parent" => (),
                             "Name" => {
-                                if node.get("name").is_none() && value.is_string() {
+                                if (node.get("name").is_none() || node["_default_name"] == true) && value.is_string() {
                                     node.to_mut()["name"] = value.into_owned();
                                 }
                             }

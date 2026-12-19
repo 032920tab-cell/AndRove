@@ -2169,11 +2169,13 @@ impl World {
                     }
                     let early_name = early.remove("Name");
                     let early_parent = early.remove("Parent");
-                    let name_str = record
-                        .get("name")
-                        .and_then(Json::as_str)
-                        .or_else(|| early_name.as_ref()?.1.as_str())
-                        .unwrap_or(class_str);
+                    let received_name = record.get("name").and_then(Json::as_str);
+                    let queued_name = early_name.as_ref().and_then(|(_, v)| v.as_str());
+                    let name_str = if a["node"]["_default_name"] == true {
+                        queued_name.or(received_name)
+                    } else {
+                        received_name.or(queued_name)
+                    }.unwrap_or(class_str);
                     let parent_str = record.get("parent")
                         .or_else(|| early_parent.as_ref().map(|(_, value)| value.as_ref()))
                         .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));

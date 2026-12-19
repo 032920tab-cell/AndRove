@@ -449,6 +449,14 @@ impl RuntimeDeltaNormalizer {
                     let node = action
                         .get_mut("node")
                         .ok_or("create action node is missing")?;
+                    // Both worker formats synthesize a display name. Let the host
+                    // distinguish that fallback from an explicit rename on creation.
+                    if source_node.get("name").is_none()
+                        && source_node["properties"].get("Name").is_none()
+                        && !record.world_delta.has_shared_field(action_index, "Name")
+                    {
+                        node["_default_name"] = Value::Bool(true);
+                    }
                     // Mirror canonical creation semantics before compacting the
                     // VM view. Explicit malformed blobs must remain unknown.
                     let mut fresh_origin_cached: Option<bool> = None;
@@ -1570,6 +1578,7 @@ mod tests {
         for result in [full, compact] {
             let node = &result.worker_delta["actions"][0]["node"];
             assert_eq!(node["attributes"], json!({"Score":42}));
+            assert_eq!(node["_default_name"], true);
             assert!(node.get("attributes_known").is_none());
             assert!(node.get("attributes_origin").is_none());
         }

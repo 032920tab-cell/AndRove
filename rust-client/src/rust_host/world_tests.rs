@@ -2713,7 +2713,7 @@ fn transaction_state(world: &WorldRef) -> Json {
 #[test]
 fn early_parent_notifies_waiters_and_hierarchy_together() -> mlua::Result<()> {
     use std::time::{Duration, Instant};
-    for same_batch in [false, true] {
+    for (same_batch, normalized) in [(false, false), (true, false), (false, true), (true, true)] {
         let ctx = fixture();
         ctx.borrow_mut().tolerate_unknown_sets = true;
         let lua = Lua::new();
@@ -2741,7 +2741,11 @@ fn early_parent_notifies_waiters_and_hierarchy_together() -> mlua::Result<()> {
         };
         step();
         let early = json!({"kind":"set","sequence":4,"id":"late","fields":{"Name":"Late","Parent":{"$ref":"p"}}});
-        let create = json!({"kind":"create","sequence":5,"node":{"id":"late","class_name":"Folder"}});
+        let mut create = json!({"kind":"create","sequence":5,"node":{"id":"late","class_name":"Folder"}});
+        if normalized {
+            create["node"]["name"] = json!("Folder");
+            create["node"]["_default_name"] = json!(true);
+        }
         let actions = if same_batch { vec![early, create] } else {
             super::world::apply_delta_with_lua(&lua, &ctx, &json!({
                 "version":1,"delta":true,"sequence":4,"actions":[early]

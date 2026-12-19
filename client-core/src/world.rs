@@ -2355,7 +2355,7 @@ fn creation_gaps<'a>(
     keep_attrs: bool, keep_tags: bool,
 ) -> std::borrow::Cow<'a, Map<String, Value>> {
     let supplied = |key: &str| match key {
-        "Name" => created.flags() & NAME_PRESENT != 0,
+        "Name" => created.flags() & NAME_PRESENT != 0 || created.properties.contains_key("Name"),
         "Parent" => created.flags() & PARENT_PRESENT != 0,
         "AttributesReplicate" => keep_attrs,
         "Tags" => keep_tags,
@@ -5182,6 +5182,25 @@ mod tests {
             assert_eq!(node.record_field("attributes_known"), Some(json!(true)));
         }
         assert_eq!(store.pending_sets.total, 0);
+    }
+
+    #[test]
+    fn queued_name_only_fills_an_omitted_creation_name() {
+        use serde_json::json;
+        for (props, expected) in [(json!({}), "Early"), (json!({"Name":"Explicit"}), "Explicit")] {
+            let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+                {"sequence":1,"kind":"set","id":"p","fields":{"Name":"Early"}},
+                {"sequence":2,"kind":"create","node":{"id":"p","class_name":"Folder","properties":props}}
+            ]})).unwrap();
+            let node = store.view().read_only_node("p").unwrap();
+            let name = match node.name() {
+                ReadOnlyField::Value(name) => json!(name),
+                ReadOnlyField::Missing => node.property("Name").unwrap(),
+                ReadOnlyField::Null => panic!("unexpected null name"),
+            };
+            assert_eq!(name, expected);
+        }
     }
 
     #[test]
