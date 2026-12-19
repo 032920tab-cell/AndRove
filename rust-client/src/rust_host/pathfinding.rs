@@ -28,6 +28,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
+#[cfg(test)]
+thread_local! {
+    static ROUTE_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 const MAX_EXPANDED_NODES: usize = 16_384;
 const MAX_SEARCH_DISTANCE: f64 = 1_024.0;
 const MAX_OBSTACLES_IN_QUERY: usize = 8_192;
@@ -2234,6 +2238,26 @@ fn snap_ring(ring: i32) -> impl Iterator<Item = (i32, i32)> {
 }
 
 #[test]
+fn maximum_length_flat_route_keeps_both_endpoints_without_grid_search() {
+    let (lua, ctx, _) = super::pathfinding_tests::setup();
+    lua.load(r#"
+        local p=Instance.new("Part",workspace)
+        p.Anchored,p.Size,p.Position=true,Vector3.new(1100,2,40),Vector3.new(0,-1,0)
+    "#).exec().unwrap();
+    let mut params = AgentParameters::default();
+    params.waypoint_spacing = 4.;
+    ROUTE_EXPANSIONS.with(|n| n.set(0));
+    let (status, points) = navigation_compute(&ctx, &params, [-512.,2.,0.], [512.,2.,0.]);
+    assert_eq!(status, "Success");
+    assert_eq!(points.len(),257);
+    for (i,point) in points.iter().enumerate() {
+        assert_eq!(point.position, [i as f64 * 4. - 512., 0., 0.]);
+        assert_eq!(point.action,"Walk");
+    }
+    assert_eq!(ROUTE_EXPANSIONS.with(|n| n.get()),0);
+}
+
+#[test]
 fn snap_rings_keep_original_tie_order_without_interior_points() {
     for ring in 1..=32i32 {
         let reference = (-ring..=ring).flat_map(|x| {
@@ -4091,6 +4115,25 @@ fn run_compute(
         );
     }
 
+    // A single horizontal rectangle is convex. Both snapped endpoints
+    // have passed clearance, so the straight segment stays on the same
+    // support. Keep raw routes and alternate traversal choices on A*.
+    if smooth && start_column.is_none() && finish_column.is_none()
+        && nav.zones.is_empty() && nav.links.is_empty()
+        && matches!(nav.solids.as_slice(), [SolidObstacle {
+            geom: ShapeGeometry::AxisAlignedYBox { .. }, ..
+        }])
+        && start_snapped[1] == finish_snapped[1]
+        && start_cost == finish_cost && start_label == finish_label
+        && params.covered_edge(start_snapped, finish_snapped)
+    {
+        let direct = [
+            RawNode { pos: start_snapped, action: ACTION_WALK, cost: start_cost, label: start_label },
+            RawNode { pos: finish_snapped, action: ACTION_WALK, cost: finish_cost, label: finish_label },
+        ];
+        return (PathStatusKind::Success, subdivide_waypoints(&direct, params.waypoint_spacing));
+    }
+
     let cell = params.radius.min(2.0).clamp(1.0, 4.0);
     let origin_x = start_snapped[0];
     let origin_z = start_snapped[2];
@@ -4249,6 +4292,8 @@ fn run_compute(
             break;
         }
         expanded += 1;
+        #[cfg(test)]
+        ROUTE_EXPANSIONS.with(|n| n.set(n.get()+1));
         if expanded >= MAX_EXPANDED_NODES {
             break;
         }
