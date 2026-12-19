@@ -1945,6 +1945,39 @@ fn recommendation_chunks_follow_the_selected_context_and_deduplicate() {
 }
 
 #[test]
+fn named_catalog_results_fill_missing_filters_without_replacing_inline_fields() {
+    let mut data=snapshot();
+    data["client_api"]=json!({
+        "avatarCatalog":[
+            {"id":7,"name":"Current","Price":0},
+            {"id":8,"Name":"Pricey","assetType":8},
+            {"Id":9,"Name":"Masked","CreatorName":null,"AssetTypeId":8},
+            {"Id":10,"Name":"Independent"},
+            {"Id":11,"Name":"Bundle","ItemType":"Bundle"}
+        ],
+        "items":{
+            "7":{"id":7,"name":"Older","price":35,"assetType":8,"creatorName":"Sky","debug":"private"},
+            "8":{"id":8,"price":50,"assetType":9,"creatorName":"Sky"},
+            "9":{"id":9,"price":5,"assetType":9,"creatorName":"Sky"},
+            "10":{"id":99,"price":85,"creatorName":"Wrong"}
+        },
+        "bundles":{"11":{"id":11,"bundleType":1,"price":12,"creatorName":"Sky"}}
+    });
+    let mut vm=Runtime::new(data,32).unwrap();
+    run(&mut vm,r#"
+        local a=game:GetService("AvatarEditorService")
+        local rows=a:SearchCatalogAsync({CreatorName="Sky",MaxPrice=10}):GetCurrentPage()
+        assert(#rows==1 and rows[1].Name=="Current" and rows[1].Price==0)
+        assert(rows[1].AssetType=="Hat" and rows[1].Debug==nil)
+        local all=a:SearchCatalog():GetCurrentPage()
+        assert(#all==5 and all[2].Price==50 and all[2].AssetType=="Hat")
+        assert(all[3].CreatorName==nil and all[3].AssetType==nil and all[3].AssetTypeId==8)
+        assert(all[4].Price==nil and all[4].CreatorName==nil)
+        assert(all[5].BundleType=="BodyParts" and all[5].Price==12)
+    "#);
+}
+
+#[test]
 fn catalog_search_hydrates_partial_references_before_filtering() {
     let mut data=snapshot();
     data["client_api"]=json!({

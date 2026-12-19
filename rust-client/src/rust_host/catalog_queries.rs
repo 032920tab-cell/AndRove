@@ -167,6 +167,59 @@ fn local_list(
     Ok(Value::Table(out))
 }
 
+// Named search rows stand on their own. Supplement only public search
+// fields, never copy an entire optional detail record into the result.
+fn fill_search_fields(
+    lua: &Lua, item: &mlua::Table, source: &Json, detail: &Json, kind: &str,
+) -> Result<()> {
+    use product_info::page_field;
+    let present = |key, alias| page_field(source, key, alias).is_some();
+    let (ty, alias, ty_id, id_alias) = if kind == "Bundle" {
+        ("BundleType", "bundleType", "BundleTypeId", "bundleTypeId")
+    } else {
+        ("AssetType", "assetType", "AssetTypeId", "assetTypeId")
+    };
+    if !present(ty,alias) && !present(ty_id,id_alias) {
+        if let Some(value) = page_field(detail,ty,alias).or_else(|| page_field(detail,ty_id,id_alias)) {
+            if let Some(name) = value.as_str().or_else(|| enums::catalog_name(ty,value.as_i64()?)) {
+                item.raw_set(ty,name)?;
+            }
+        }
+    }
+    if !present("Price","price") && !present("LowestPrice","lowestPrice") {
+        for (key,alias) in [("Price","price"),("LowestPrice","lowestPrice")] {
+            if let Some(n) = page_field(detail,key,alias).and_then(Json::as_u64)
+                .filter(|n| *n < 1<<53) {
+                item.raw_set(key,n)?;
+            }
+        }
+    }
+    if !present("CreatorId","creatorId") && !present("CreatorTargetId","creatorTargetId") {
+        if let Some(n) = page_field(detail,"CreatorTargetId","creatorTargetId")
+            .or_else(|| page_field(detail,"CreatorId","creatorId"))
+            .and_then(Json::as_i64).filter(|n| (1..1<<53).contains(n)) {
+            item.raw_set("CreatorTargetId",n)?;
+        }
+    }
+    for (key,alias) in [
+        ("CreatorName","creatorName"), ("CreatorType","creatorType"),
+        ("PriceStatus","priceStatus"), ("IsOffSale","isOffSale"), ("IsForSale","isForSale"),
+        ("IsPremium","isPremium"), ("CollectibleItemId","collectibleItemId"),
+        ("ItemRestrictions","itemRestrictions"), ("ItemStatus","itemStatus"),
+    ] {
+        if present(key,alias) { continue; }
+        let Some(v) = page_field(detail,key,alias) else { continue };
+        let valid = match key {
+            "IsPremium" | "IsOffSale" | "IsForSale" => v.is_boolean(),
+            "ItemRestrictions" | "ItemStatus" => v.as_array().is_some_and(|a| a.iter().all(Json::is_string)),
+            "CreatorType" => v.is_string() || v.is_i64(),
+            _ => v.is_string(),
+        };
+        if valid { item.raw_set(key,convert(lua,v,2)?)?; }
+    }
+    Ok(())
+}
+
 fn append_rows(
     lua: &Lua,
     ctx: &WorldRef,
@@ -177,6 +230,8 @@ fn append_rows(
 ) -> Result<()> {
     let world = ctx.borrow();
     let api = &world.snapshot["client_api"];
+    let has_fallback = fixed.is_none()
+        && (api.get("productInfo").is_some() || client_data::installed(lua));
     let identity = |row: &Json| {
         row.get("Id")
             .or_else(|| row.get("id"))
@@ -247,8 +302,11 @@ fn append_rows(
             }));
         let host;
         let mut row = source;
-        if reference {
-            let topic = if kind == "Bundle" { "bundles" } else { "items" };
+        let mut supplement = None;
+        let topic = if kind == "Bundle" { "bundles" } else { "items" };
+        if reference || (search && inline_name.is_some_and(Json::is_string)
+            && (has_fallback || api.get(topic).is_some()))
+        {
             let key = id.to_string();
             let detail = if let Some(records) = api.get(topic) {
                 records.get(&key)
@@ -258,13 +316,13 @@ fn append_rows(
                 host.as_ref()
             };
             if let Some(detail) = detail {
-                if !product_info::matches_catalog_item(detail, kind, id)
-                    || kind_of(detail).is_some_and(|v| v != kind)
-                {
+                if product_info::matches_catalog_item(detail, kind, id)
+                    && kind_of(detail).is_none_or(|v| v == kind) {
+                    if reference { row = detail; } else { supplement = Some(detail); }
+                } else if reference {
                     continue;
                 }
-                row = detail;
-            } else if source.is_number() || fixed.is_none() {
+            } else if reference && (source.is_number() || search) {
                 continue;
             }
         }
@@ -276,6 +334,9 @@ fn append_rows(
             continue;
         };
         if let Some(name) = name {
+            if let Some(detail) = supplement {
+                fill_search_fields(lua, &item, source, detail, kind)?;
+            }
             if reference && source.is_object() {
                 convert_into(lua, source, 1, Some(item.clone()))?;
             }

@@ -593,8 +593,10 @@ pub trait Provider: 'static {
     /// below. For `recommendedAssetPages` use "Type:context" (e.g.
     /// "Hat:0") and cursor as key and subkey; `recommendedBundlePages`
     /// uses the decimal bundle ID and cursor. `avatarCatalog` accepts
-    /// public rows, numeric asset IDs, or {Id, ItemType} references into
-    /// `items` or `bundles`. It can also return {data, nextPageCursor}
+    /// public rows, numeric asset IDs, or references by AssetId, BundleId
+    /// or {Id, ItemType} into `items` or `bundles`. Named rows can fill
+    /// absent search fields from matching details; inline values and nulls
+    /// take precedence. It can also return {data, nextPageCursor}
     /// with `avatarCatalogPages` keyed by cursor. Global sorting and
     /// filtering cover up to 10,000 input rows and 1,024 continuations.
     /// `audioCatalog`, `freeModels`
