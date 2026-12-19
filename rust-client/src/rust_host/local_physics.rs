@@ -5798,7 +5798,7 @@ fn run_simulation(
             if regular_steps + boundaries.len() >= cap { break; }
             let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders,
                 sensors, dt, gravity, &mut boundaries,
-                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt)));
+                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt,gravity)));
             regular_steps = regular_steps.max(required.min(cap - boundaries.len()));
         }
         // Staggered turnarounds need separate sweeps: a chord alone can
@@ -5813,7 +5813,7 @@ fn run_simulation(
             if used >= rail_cap { break; }
             slider::crossings(&mech_constraints[index], &assemblies, dt, gravity, &mut boundaries,
                 rail_cap.min(cap.max(used+1)) - regular_steps, colliders, sensors,
-                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt)));
+                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt,gravity)));
         }
         rail_budget_full = regular_steps + boundaries.len() >= cap;
     }
@@ -5897,7 +5897,7 @@ fn run_simulation(
                 let area = Aabb3::from_center_extents(body.center(),[extent;3])
                     .swept(scale3(body.lin_vel,dt)).swept(scale3(acceleration,dt*dt));
                 if check_contacts && rod::sweep_candidate(body,&assemblies,[Some(i),None],colliders,sensors,dt,gravity,
-                    force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt)),
+                    force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt,gravity)),
                     area, |bounds| area.overlaps(bounds,TOUCH_MARGIN)) { continue; }
                 // Buoyancy needs every gravity kick, including for a
                 // noncolliding body entering the water mid-frame.

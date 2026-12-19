@@ -3355,6 +3355,49 @@ fn rail_turnaround_hits_a_body_accelerating_into_the_sweep() {
 }
 
 #[test]
+fn rail_reversal_avoids_a_motorized_crossing_beyond_the_stop() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("PrismaticConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.Restitution=true,1
+        j.LowerLimit,j.UpperLimit=-1,1
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        local anchor,ref=body(1.5)
+        anchor.Anchored=true
+        local target,att=body(1.5)
+        target.Size,target.CanCollide=Vector3.one*.25,true
+        ref.Axis,att.Axis=Vector3.yAxis,Vector3.yAxis
+        ref.SecondaryAxis,att.SecondaryAxis=Vector3.zAxis,Vector3.zAxis
+        for _,class in {"PrismaticConstraint","CylindricalConstraint"} do
+            local drive=Instance.new(class,workspace)
+            drive.MotorMaxForce,drive.MotorMaxAcceleration=1e6,1e6
+            drive.ServoMaxForce,drive.Speed=1e6,120
+            for _,reverse in {false,true} do
+                drive.Attachment0,drive.Attachment1=if reverse then att else ref,if reverse then ref else att
+                drive.Velocity=if reverse then 120 else -120
+                drive.TargetPosition=drive.Velocity
+                for _,mode in {Enum.ActuatorType.Motor,Enum.ActuatorType.Servo} do
+                    drive.ActuatorType=mode
+                    q.CFrame=p.CFrame
+                    q.AssemblyLinearVelocity=v(120,0,0)
+                    q.AssemblyAngularVelocity=Vector3.zero
+                    target.CFrame=p.CFrame+v(1.5,1.5,0)
+                    target.AssemblyLinearVelocity=Vector3.zero
+                    target.AssemblyAngularVelocity=Vector3.zero
+                    step()
+                    local label=class.." "..tostring(mode).." reversed="..tostring(reverse)
+                    near(q.Position,p.Position,label.." rebound")
+                    near(target.Position,p.Position+v(1.5,-.5,0),label.." crossing")
+                end
+            end
+            drive:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn rail_turnaround_hits_a_body_pulled_by_a_constraint() {
     run(r#"
         p.Anchored=true

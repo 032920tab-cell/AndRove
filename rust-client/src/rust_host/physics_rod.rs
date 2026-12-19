@@ -452,11 +452,28 @@ pub(super) fn sweep_steps(
 // Build once per frame, not once per candidate pair. A world force has
 // a known direction; a thrust in a turning frame can point anywhere.
 pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[MechanicalConstraintSpec],
-                           dt: f64) -> Vec<Aabb3> {
+                           dt: f64, gravity: f64) -> Vec<Aabb3> {
     let mut travel = Vec::new();
     let zero = Aabb3 { min: [0.;3], max: [0.;3] };
     for mc in constraints {
         let (first, reaction) = match mc.kind {
+            ConstraintKind::Prismatic { actuator_type: 1 | 2, limits_enabled, lower_limit, upper_limit, .. }
+                if !limits_enabled || lower_limit != upper_limit => {
+                let (p, r, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
+                let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
+                let axis = normalize3(col0(&r));
+                let station = dot3(sub3(q, p), axis);
+                let Some(drive) = slider::drive_limits(&mc.kind, station, dt) else { continue };
+                let inverse = ma + mb;
+                if inverse <= 0. { continue; }
+                // Gravity is swept separately. Add only the motor impulse,
+                // split between the endpoints according to inverse mass.
+                let kick = slider::relative_gravity(mc, bodies, axis[1], gravity * dt);
+                let speed = dot3(sub3(u, v), axis) + kick;
+                let change = drive.applied_change(speed, inverse, kick);
+                if change == 0. { continue; }
+                (scale3(axis, -change / inverse), true)
+            }
             ConstraintKind::Line(line) => {
                 let Some((_, _, impulse)) = line.sample(mc, bodies, dt) else { continue };
                 (impulse, line.reaction)
