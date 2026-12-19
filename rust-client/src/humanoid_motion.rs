@@ -181,6 +181,26 @@ pub(crate) enum MoverLimit {
 }
 
 impl MoverLimit {
+    // Only an independent world-Y budget can be integrated as a scalar
+    // ramp. A shared force cap or a tilted basis couples it to lateral motion.
+    fn vertical_ramp_cap(self, axes: MoverAxes, dt: f64) -> Option<f64> {
+        if !matches!(axes, MoverAxes::Full | MoverAxes::Plane([_, 0., _])) && !axes.vertical_line() {
+            return None;
+        }
+        let vertical = |[x, _, z]: Vec3| x == 0. && z == 0.;
+        let responsive = |gain: f64| gain == 0. || gain * dt >= 1.;
+        match self {
+            Self::Magnitude(cap) if axes.vertical_line() => Some(cap),
+            Self::PlaneAndLine { normal, line, line_gain, .. }
+                if vertical(normal) && line_gain.is_none_or(responsive) => line,
+            Self::Axes { basis, caps, gains } => {
+                let i = basis.into_iter().position(vertical)?;
+                caps[i].filter(|_| gains.is_none_or(|g| responsive(g[i])))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn valid(self) -> bool {
         match self {
             Self::Magnitude(a) => a.is_finite() && a >= 0.,
@@ -594,19 +614,21 @@ impl Motion {
         let forced = requested.is_some();
         let mut acceleration = [0., if input.no_gravity { 0. } else { -params.gravity }, 0.];
         let mut v = self.velocity;
+        let mut independent_lift = false;
         if let Some(target) = input.mover_velocity {
             let driven = input.mover_axes.apply(v, target);
             let free = input.mover_axes.apply(acceleration, [0.; 3]);
             if let Some(limit) = input.mover_max_accel {
                 limit.drive(&mut v, &mut acceleration, driven, free, dt);
                 // The equivalent full-step ramp preserves displacement but
-                // shifts the turning point. A reversing vertical line already
+                // shifts the turning point. A reversing independent lift already
                 // has a separate coast phase below, so retain its true ramp.
-                if let MoverLimit::Magnitude(cap) = limit {
+                if let Some(cap) = limit.vertical_ramp_cap(input.mover_axes, dt)
+                    .filter(|_| self.velocity[1] < 0. && target[1] > 0.)
+                {
                     let rate = cap + if input.no_gravity { 0. } else { -params.gravity };
-                    if input.mover_axes.vertical_line() && self.velocity[1] < 0. && target[1] > 0.
-                        && rate * dt > target[1] - self.velocity[1]
-                    {
+                    independent_lift = rate > 0.;
+                    if rate * dt > target[1] - self.velocity[1] {
                         v[1] = self.velocity[1];
                         acceleration[1] = rate;
                     }
@@ -863,7 +885,7 @@ impl Motion {
         // trajectory. Floor contact cancels the downward speed earlier.
         // A hover or downward target must not rebound from braking alone.
         let interrupted = floor.is_some() && gravity < 0. && v[1] < 0.
-            && input.mover_velocity.is_none_or(|target| vertical_line && target[1] > 0.);
+            && input.mover_velocity.is_none_or(|target| (vertical_line || independent_lift) && target[1] > 0.);
         if (reversing || interrupted) && dt > 0. {
             let (fraction, position, impact_speed) = if let Some(surface) = floor.take() {
                 let contact = surface.touchdown(self.position, dims, v, end_vy, dt);
@@ -882,7 +904,7 @@ impl Motion {
                 (fall_dt / dt, low, 0.)
             };
             end_vy = (-gravity * dt * (1. - fraction)).min(speed_limit);
-            if vertical_line {
+            if vertical_line || independent_lift {
                 if let Some(target) = input.mover_velocity.filter(|target| target[1] > 0.) {
                     end_vy = end_vy.min(target[1]);
                 }
@@ -3411,6 +3433,39 @@ mod tests {
             assert!((hit.fraction - fraction).abs() < 1e-6);
             assert!((hit.position[1] - 13.75).abs() < 1e-6);
             assert!((hit.velocity[1] - (200. - 400. * fraction)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn independent_vertical_budgets_preserve_the_true_reversal_and_coast() {
+        let cap = params().gravity + 4000.;
+        let world = CollisionWorld::new(vec![block([0., 10.3, 0.], [10., 0.2, 10.])]);
+        for limit in [
+            MoverLimit::Axes {
+                basis: [[0., 0., 1.], [1., 0., 0.], [0., -1., 0.]],
+                caps: [Some(1.), Some(2.), Some(cap)], gains: None,
+            },
+            MoverLimit::PlaneAndLine {
+                normal: [0., -1., 0.], plane: 5., line: Some(cap), line_gain: None,
+            },
+        ] {
+            for axes in [MoverAxes::Full, MoverAxes::Line([0., 1., 0.])] {
+                let mut cmd = input([0.; 3]);
+                cmd.mover_velocity = Some([0., 100., 0.]);
+                cmd.mover_axes = axes;
+                cmd.mover_max_accel = Some(limit);
+                // Start beside the roof and move beneath it during the drop.
+                let mut m = Motion::new([-6., 10., 0.], [60., -200., 0.], false);
+                let mut roof = None;
+                m.step_with_contacts(&world, &r15(), &params(), &cmd, 0.1,
+                    &mut vec![], false, true, |_| ([0.; 3], 0., [0.; 2]), |_, hit| {
+                        if roof.is_none() && hit.as_ref().is_some_and(|c| c.normal[1] < -0.99) { roof = hit; }
+                    });
+                // 50 ms to stop at y=5, 25 ms to reach y=6.25, then 19.5 ms at 100.
+                let hit = roof.expect("ceiling on the coast");
+                assert!((hit.fraction - 0.945).abs() < 1e-6, "{axes:?} {limit:?}: {}", hit.fraction);
+                assert!((hit.velocity[1] - 100.).abs() < 1e-6);
+            }
         }
     }
 
