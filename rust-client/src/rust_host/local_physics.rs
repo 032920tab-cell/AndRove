@@ -6406,7 +6406,7 @@ fn run_simulation(
 
     // The world still contains the starting poses. A script may have
     // separated a pair between frames before this step swept it back.
-    if track_visits && has_contacts && !visits.last.is_empty() {
+    if observe_touches && has_contacts {
         if let Some(sample)=state_rc.borrow().active_touches.get(world_root_id) {
             visits.check_start_contacts(ctx,&scene,world_root_id,sample);
         }
@@ -9641,7 +9641,7 @@ fn persistent_pair(w:&world::World,a:&str,b:&str)->Option<PersistentPair> {
 
 struct ContactSample {
     boundary_hits: BTreeSet<PersistentPair>,
-    pose_epoch: u64,
+    pose_cursor: (u64, u64),
     live_count: std::cell::Cell<Option<(u64, usize, i64)>>,
     topology: (u64, usize),
     pairs: BTreeSet<PersistentPair>,
@@ -9731,10 +9731,24 @@ impl SensorVisits {
     fn check_start_contacts(&mut self,ctx:&world::WorldRef,scene:&Scene,root:&str,
         sample:&ContactSample) {
         // A frame without intervening edits starts at the published poses.
-        if sample.pose_epoch==ctx.borrow().nodes.epoch() {return;}
+        // A teleport can change sensors without any subsequent travel.
+        // Recheck only pairs with an edited endpoint, unless the change
+        // log rolled over. Keep the common single-edit case allocation free.
+        let world = ctx.borrow();
+        let mut first = None;
+        let mut more = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
+        let known = world.nodes.physics_changes_with_pose_since(sample.pose_cursor, |id, _| {
+            if first.as_deref()==Some(id) || more.contains(id) {return;}
+            let Some(key)=world.nodes.shared_id(id) else {return;};
+            if first.is_none() {first=Some(key);} else {more.insert(key);}
+        });
+        drop(world);
+        if known && first.is_none() {return;}
+        let edited = |id:&str| first.as_deref()==Some(id) || more.contains(id);
         // Avoid reusing meshes posed at the start after simulation writeback.
         let meshes=RefCell::new(precise::MeshCache::default());
         for pair in &sample.pairs {
+            if known && !edited(&pair.0) && !edited(&pair.1) {continue;}
             let entry=self.last.get(pair).map(|visit|visit.2);
             if entry.is_some_and(|t|t<=0.) {continue;}
             let (a,b)=pair;
@@ -10012,7 +10026,7 @@ fn process_touch_events(
                 !stepped.contains(pair.0.as_ref()) && !stepped.contains(pair.1.as_ref())
                     && new_overlaps.contains(*pair)).cloned());
         }
-        let sample = ContactSample { boundary_hits, pose_epoch:ctx.borrow().nodes.epoch(), topology,
+        let sample = ContactSample { boundary_hits, pose_cursor:ctx.borrow().nodes.sync_cursor(), topology,
             pairs: new_overlaps, controller_contacts, live_count: Default::default() };
         if let Some(slot) = st.active_touches.get_mut(world_root_id) {
             *slot = sample;
@@ -16300,8 +16314,9 @@ mod tests {
 
     #[test]
     fn moved_sensor_separates_old_contact_before_crossing_again() {
-        for finish in [-5,-2,0,10] {
+        for (start,finish) in [(-5,-5),(-10,-5),(-10,-2),(-10,0),(-10,10)] {
             let (lua,_ctx,sched)=setup_world(Vec::new());
+            lua.globals().set("start",start).unwrap();
             lua.globals().set("finish",finish).unwrap();
             lua.load(r#"
                 workspace.Gravity=0
@@ -16323,8 +16338,8 @@ mod tests {
                 p.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
                 workspace:StepPhysics(.004,{p})
                 assert(#p:GetTouchingParts()==1)
-                p.Position=Vector3.new(-10,30,0)
-                p.AssemblyLinearVelocity=Vector3.xAxis*((finish+10)/.004)
+                p.Position=Vector3.new(start,30,0)
+                p.AssemblyLinearVelocity=Vector3.xAxis*((finish-start)/.004)
                 workspace:StepPhysics(.004,{p})
                 assert(#p:GetTouchingParts()==(if finish==0 or finish==-5 then 1 else 0))
             "#).exec().unwrap();
@@ -16336,7 +16351,7 @@ mod tests {
                 0=>"+A-A+B-B+A",
                 _=>"+A-A+B-B+A-A",
             };
-            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"finish={finish}");
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"start={start} finish={finish}");
         }
     }
 
