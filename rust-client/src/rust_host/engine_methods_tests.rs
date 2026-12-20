@@ -3580,6 +3580,54 @@ fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
 }
 
 #[test]
+fn offline_virtual_touch_tracks_independent_contacts_and_cancellation() -> Result<()> {
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        layer=Instance.new("ScreenGui",game.Players.LocalPlayer.PlayerGui)
+        layer.IgnoreGuiInset=true
+        button=Instance.new("TextButton",layer)
+        button.Size=UDim2.fromOffset(160,140)
+        touches,ended,clicks={},{},0
+        button.InputBegan:Connect(function(i) table.insert(touches,i) end)
+        button.InputChanged:Connect(function(i) moved=i end)
+        button.InputEnded:Connect(function(i) table.insert(ended,i) end)
+        button.Activated:Connect(function(i,n) clicked=i; clicks+=n end)
+    "#).exec()?;
+    let root = super::world::instance_id(&lua.globals().get::<mlua::Value>("layer")?).unwrap();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"virtualInputRoot":{"$ref":root}});
+    w.borrow_mut().snapshot["offline_sandbox"] = serde_json::json!(true);
+    lua.load(r#"
+        input=game:GetService("UserInputService"):CreateVirtualInput()
+        S=Enum.UserInputState
+        pos=v(50,80)
+        input:SendTouch(4,S.Begin,pos)
+        input:SendTouch(9,S.Begin,pos)
+        assert(not pcall(input.SendTouch,input,4,S.Begin,pos))
+        assert(not pcall(input.SendTouch,input,9,S.None,pos))
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load(r#"
+        assert(#touches==2 and touches[1]~=touches[2])
+        assert(touches[1]:IsA("InputObject") and touches[1].UserInputType==Enum.UserInputType.Touch)
+        input:SendTouch(4,S.Change,v(60,75))
+        input:SendTouch(9,S.Cancel,pos)
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load(r#"
+        assert(moved==touches[1] and moved.Delta==p(10,-5,0) and moved.Position==p(60,75,0))
+        assert(ended[1]==touches[2] and ended[1].UserInputState==S.Cancel and clicks==0)
+        input:SendTouch(4,S.End,pos)
+        input:SendTouch(9,S.Begin,pos)
+        input:SendTouch(9,S.End,v(200,200))
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load("assert(#ended==3 and clicks==1 and clicked==touches[1])").exec()?;
+    w.borrow_mut().snapshot["offline_sandbox"] = serde_json::json!(false);
+    lua.load("assert(not pcall(input.SendTouch,input,4,S.Begin,pos))").exec()
+}
+
+#[test]
 fn drag_style_constraints_sensor_payloads_and_local_button_input() -> Result<()> {
     use crate::rust_host::input;
     use serde_json::json;

@@ -1123,6 +1123,15 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                     _ => (true, false),
                 })
             })?)
+        } else if slot == "Rove.InterfaceInput" {
+            let weak = std::rc::Rc::downgrade(ctx);
+            Some(lua.create_function(move |lua, ()| {
+                let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+                if ctx.borrow().snapshot["offline_sandbox"] != true {
+                    return Err(mlua::Error::runtime("Virtual input unavailable"));
+                }
+                world::create_internal_instance(lua, &ctx, "InputObject", None)
+            })?)
         } else if slot == "Rove.AnimatedImages" {
             let weak = std::rc::Rc::downgrade(ctx);
             Some(lua.create_function(move |lua, (provider, key): (Value, String)| {

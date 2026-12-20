@@ -1,4 +1,4 @@
-local fire,_,owned,state,object,read,_,_,_,callbacks=...
+local fire,set,owned,state,object,read,_,_,_,callbacks,_,newTouch=...
 local M={}
 local bindings,pressed={},{}
 local function code(k)
@@ -161,6 +161,43 @@ function M.CreateVirtualInput()
         if item then fire(item,"MouseMoved",at.X,at.Y) end
     end
     function data.SendMouseDelta(self,delta) data.SendMousePosition(self,pos+delta) end
+    local touches,active={},0
+    function data.SendTouch(self,id,phase,at)
+        check(self)
+        assert(type(id)=="number" and id%1==0 and id>=-2147483648 and id<=2147483647,"Expected touch id")
+        local states=Enum.UserInputState
+        assert(phase==states.Begin or phase==states.Change or phase==states.End or phase==states.Cancel,"Invalid touch state")
+        assert(typeof(at)=="Vector2" and math.abs(at.X)<math.huge and math.abs(at.Y)<math.huge,"Expected finite Vector2")
+        local touch=touches[id]
+        if phase==states.Begin then
+            assert(not touch and active<32,"Duplicate touch or too many touches")
+            local item=hit(at)
+            touch={item=item,last=at}
+            if item then
+                local input=newTouch()
+                set(input,"UserInputType",Enum.UserInputType.Touch)
+                set(input,"KeyCode",Enum.KeyCode.None)
+                touch.input=input
+            end
+            touches[id]=touch
+            active+=1
+        else
+            assert(touch,"Touch has not begun")
+        end
+        local finish=phase==states.End or phase==states.Cancel
+        if finish then touches[id]=nil; active-=1 end
+        local item,input=touch.item,touch.input
+        if not item or not owned(item) or not item:IsDescendantOf(target) then return end
+        local delta=at-touch.last
+        touch.last=at
+        set(input,"Position",Vector3.new(at.X,at.Y,0))
+        set(input,"Delta",Vector3.new(delta.X,delta.Y,0))
+        set(input,"UserInputState",phase)
+        fire(item,if finish then "InputEnded" elseif phase==states.Begin then "InputBegan" else "InputChanged",input)
+        if phase==states.End and item:IsA("GuiButton") and item.Active and hit(at)==item then
+            fire(item,"Activated",input,1)
+        end
+    end
     function data.SendMouseButton(self,at,button,isDown,count)
         check(self)
         assert(button==Enum.UserInputType.MouseButton1 or button==Enum.UserInputType.MouseButton2,"Expected mouse button")
