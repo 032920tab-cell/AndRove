@@ -1126,6 +1126,13 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
             "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}
     })]);
     let wet = geometry::terrain_voxels::water::sample(&ctx,"pond",[-1.,11.,-1.],[1.,13.,1.],false);
+    // The sloping shore and the Z bank cut two different faces. A fitted
+    // box with the same centroid would miss the XY product of inertia.
+    let corner = geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",[-1.,11.,3.],[1.,13.,5.],false,None,None,None,None,Some([1.,2.,-3.]),None);
+    assert!((corner.fraction-0.25).abs()<1e-10,"{corner:?}");
+    let load=corner.spin_load.unwrap();
+    assert!(len3(sub3(load,[1./12.,0.5,-4./3.]))<1e-10,"{load:?}");
     assert!((wet.fraction-0.5).abs()<1e-10,"{wet:?}");
     assert!((wet.gradient-0.5).abs()<1e-10,"{wet:?}");
     for (a,b) in wet.center.into_iter().zip([1./3.,12.-1./3.,0.]) {

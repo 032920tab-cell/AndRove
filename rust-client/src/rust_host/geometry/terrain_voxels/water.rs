@@ -612,12 +612,18 @@ impl PoolMesh {
         // Over-budget boundaries use the same box integral as local
         // shell sampling. Fully immersed primitives retain their
         // own center of mass and inertia, including tilted wedges.
+        let spin = omega.filter(|_| shape == 1 && mesh.is_none()
+            && rotation.iter().all(|v| *v == 0. || v.abs() == 1.));
         for (lower,upper,_) in tiles {
             let start=std::array::from_fn(|i|lo[i].max(lower[i]));
             let end=std::array::from_fn(|i|hi[i].min(upper[i]));
-            let shared=self.columns::<true>(start,end);
+            let shared=self.integrate_columns::<true>(start,end,spin.map(|w|(w,center)));
             let span=sub3(end,start);
             let volume=span.into_iter().product::<f64>();
+            if let Some(w)=spin {
+                let mid=add3(sub3(start,center),scale3(span,0.5));
+                cuts.load=add3(cuts.load,sub3(scale3(box_load(w,mid,span),volume),shared.load));
+            }
             let extra=volume-shared.volume;
             cuts.volume+=extra;
             cuts.moment=add3(cuts.moment,add3(scale3(sub3(start,lo),extra),
@@ -625,7 +631,7 @@ impl PoolMesh {
             if end[1]<hi[1] && start[1]==lo[1] { cuts.area+=span[0]*span[2]; }
             if start[1]==lo[1] { cuts.area-=shared.area; }
         }
-        let base=self.columns::<true>(lo,hi);
+        let base=self.integrate_columns::<true>(lo,hi,spin.map(|w|(w,center)));
         if base.volume<=0. {return None;}
         let total=8.*ext.into_iter().product::<f64>();
         let volume=base.volume+cuts.volume;
@@ -634,9 +640,12 @@ impl PoolMesh {
             return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
                 shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega));
         }
+        let moment=add3(base.moment,cuts.moment);
         Some(Immersion {
             fraction,
-            center:add3(lo,scale3(add3(base.moment,cuts.moment),volume.recip())),
+            spin_load:spin.map(|w|center_load(w,add3(base.load,cuts.load),
+                add3(moment,scale3(sub3(lo,center),volume)),volume)),
+            center:add3(lo,scale3(moment,volume.recip())),
             gradient:(base.area+cuts.area).max(0.)/total,
             ..Default::default()
         })
@@ -671,6 +680,12 @@ impl PoolMesh {
     }
 
     fn columns<const MOMENTS: bool>(&self, lo: Vector, hi: Vector) -> Columns {
+        self.integrate_columns::<MOMENTS>(lo, hi, None)
+    }
+
+    fn integrate_columns<const MOMENTS: bool>(&self, lo: Vector, hi: Vector,
+        spin: Option<(Vector,Vector)>) -> Columns {
+        let spin = spin.map(|(omega, origin)| (omega, sub3(lo, origin)));
         let mut result = Columns::default();
         if (0..3).any(|i| hi[i] <= self.low[i] || lo[i] >= self.high[i] || hi[i] <= lo[i]) {
             return result;
@@ -695,14 +710,15 @@ impl PoolMesh {
             let mut above = poly;
             if poly[..n].iter().any(|p| p[1] > size[1]) {
                 let count = box_cut::Cut::clip(&mut above,n,&[([0.,-1.,0.],-size[1])]);
-                result.add::<MOMENTS>(&above[..count],Some(size[1]));
+                result.add::<MOMENTS>(&above[..count],Some(size[1]),spin);
             }
             let count = box_cut::Cut::clip(&mut poly,n,&[([0.,1.,0.],size[1])]);
-            result.add::<MOMENTS>(&poly[..count],None);
+            result.add::<MOMENTS>(&poly[..count],None,spin);
         }
         if result.volume < 0. {
             result.volume = -result.volume;
             result.moment = scale3(result.moment,-1.);
+            result.load = scale3(result.load,-1.);
             result.area = -result.area;
         }
         result
@@ -713,11 +729,19 @@ impl PoolMesh {
 struct Columns {
     volume: f64,
     moment: Vector,
+    load: Vector,
     area: f64,
 }
 
+// Per-volume angular momentum of a rectangular slab about the chosen
+// reference point. A vertical line uses zero width in X and Z.
+fn box_load(omega: Vector, [x,y,z]: Vector, [a,b,c]: Vector) -> Vector {
+    disk_load(omega, [x*x+a*a/12.,y*y+b*b/12.,z*z+c*c/12.,x*y,x*z,y*z])
+}
+
 impl Columns {
-    fn add<const MOMENTS: bool>(&mut self, poly: &[Vector], cap: Option<f64>) {
+    fn add<const MOMENTS: bool>(&mut self, poly: &[Vector], cap: Option<f64>,
+        spin: Option<(Vector,Vector)>) {
         let Some((&p,rest)) = poly.split_first() else { return };
         for pair in rest.windows(2) {
             let [q,r] = [pair[0],pair[1]];
@@ -734,6 +758,23 @@ impl Columns {
                     self.moment[i] += area/12.*((p[i]+q[i]+r[i])*sum+p[i]*u+q[i]*v+r[i]*w);
                 }
                 self.moment[1] += area/24.*(sum*sum+u*u+v*v+w*w);
+                if let Some((omega, offset)) = spin {
+                    // The height-weighted second moments are cubic in
+                    // projected coordinates. The four-point triangle rule
+                    // integrates them exactly, including cross-axis terms.
+                    let column = |[x,h,z]: Vector| {
+                        let mid = add3(offset,[x,h*0.5,z]);
+                        scale3(box_load(omega,mid,[0.,h,0.]),h)
+                    };
+                    let vertices = [[p[0],u,p[2]],[q[0],v,q[2]],[r[0],w,r[2]]];
+                    let total = add3(add3(vertices[0],vertices[1]),vertices[2]);
+                    let mut load = scale3(column(scale3(total,1./3.)),-27.);
+                    for point in vertices {
+                        let at = scale3(add3(total,scale3(point,2.)),0.2);
+                        load = add3(load,scale3(column(at),25.));
+                    }
+                    self.load = add3(self.load,scale3(load,area/48.));
+                }
                 if cap.is_none() { self.area += area; }
             }
         }
@@ -2360,6 +2401,9 @@ pub(crate) fn sample_bounds(
             center, axes: axes_rot(&rotation), half, shape,
         });
         let has_shell = matches!(pool,Some(Pool::Shell(_)));
+        let shell_spin = omega.filter(|_| has_shell && !sensor && sphere.is_none()
+            && cylinder_axis.is_none() && oriented.is_none() && mesh.is_none());
+        let mut shell_load = [0.;3];
         if !sensor && cost > direct_limit && !has_shell {
             return stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size,
                 sphere, cylinder_axis, oriented, omega,
@@ -2382,7 +2426,10 @@ pub(crate) fn sample_bounds(
             let mut accumulate = |a: Vector, b: Vector, sign: f64| {
                 let start = std::array::from_fn(|i| min[i].max(a[i]));
                 let end = std::array::from_fn(|i| max[i].min(b[i]));
-                let cut = shell.columns::<true>(start,end);
+                let cut = shell.integrate_columns::<true>(start,end,shell_spin.map(|w|(w,p)));
+                if shell_spin.is_some() {
+                    shell_load = add3(shell_load,scale3(cut.load,sign));
+                }
                 volume += sign*cut.volume;
                 for i in 0..3 {
                     wet.center[i] += sign*(cut.moment[i]+(start[i]-p[i])*cut.volume);
@@ -2509,6 +2556,10 @@ pub(crate) fn sample_bounds(
                 let part = area * (y1 - y0);
                 volume += part;
                 let mid = [(x0-p[0]) + (x1-p[0]), (y0-p[1]) + (y1-p[1]), (z0-p[2]) + (z1-p[2])];
+                if let Some(w)=shell_spin {
+                    let load=box_load(w,scale3(mid,0.5),[x1-x0,y1-y0,z1-z0]);
+                    shell_load=add3(shell_load,scale3(load,part));
+                }
                 for (m, c) in wet.center.iter_mut().zip(mid) {
                     *m += c * 0.5 * part;
                 }
@@ -2526,6 +2577,7 @@ pub(crate) fn sample_bounds(
         if volume > 0. {
             wet.fraction = (volume / total).min(1.);
             wet.gradient = (wet.gradient / total).max(0.);
+            wet.spin_load = shell_spin.map(|w|center_load(w,shell_load,wet.center,volume));
             wet.center = std::array::from_fn(|i| p[i] + wet.center[i] / volume);
             const FULL: f64 = 1. - 1e-9;
             let shaped = cylinder_axis.is_some() || oriented.is_some() || mesh.is_some();

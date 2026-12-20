@@ -595,6 +595,29 @@ mod tests {
     }
 
     #[test]
+    fn clipped_ramp_columns_integrate_spin_in_both_windings() {
+        use super::super::center_load;
+        let omega = [1.,2.,-3.];
+        for reverse in [false,true] {
+            let pool = ramp(0.,reverse);
+            let origin = [2.,2.,0.];
+            let cut = pool.integrate_columns::<true>([1.,1.,-1.],[3.,3.,1.],Some((omega,origin)));
+            // Uniform triangular prism y<=x: Var(x)=Var(y)=2/9,
+            // Cov(x,y)=1/9 and the one-stud depth has variance 1/12.
+            let expected = [1./12., 0.5, -4./3.];
+            let moment = sub3(cut.moment,[cut.volume;3]);
+            assert!((cut.volume-2.).abs()<1e-10);
+            let load = center_load(omega,cut.load,moment,cut.volume);
+            assert!(length(sub3(load,expected))<1e-10,"{load:?}");
+            // The entire clipped window lies below the sloping face.
+            let full = pool.integrate_columns::<true>([2.,0.,0.],[4.,1.,2.],Some((omega,origin)));
+            let moment = add3(full.moment,scale3([0.,-2.,0.],full.volume));
+            let load = center_load(omega,full.load,moment,full.volume);
+            assert!(length(sub3(load,[5./12.,4./3.,-1.25]))<1e-10,"{load:?}");
+        }
+    }
+
+    #[test]
     fn distant_shores_do_not_change_corner_displacement() {
         for reverse in [false, true] {
             let mut big = ramp(0., reverse);
