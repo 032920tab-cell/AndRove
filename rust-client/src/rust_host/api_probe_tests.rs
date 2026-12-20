@@ -140,6 +140,32 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn video_input_configuration_does_not_imply_camera_readiness() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local folder = Instance.new("Folder")
+        local input = Instance.new("VideoDeviceInput", folder)
+        assert(input.Active == false and input.CameraId == "" and input.IsReady == false)
+        assert(input.CaptureQuality == Enum.VideoDeviceCaptureQuality.Default)
+        input.CameraId = "offline-test"
+        input.CaptureQuality = Enum.VideoDeviceCaptureQuality.High
+        input.Active = true
+        assert(input.Active and input.IsReady == false)
+        assert(not pcall(function() input.IsReady = true end))
+        local copy = folder:Clone().VideoDeviceInput
+        assert(copy.CameraId == "offline-test" and copy.Active and copy.IsReady == false)
+        assert(copy.CaptureQuality == Enum.VideoDeviceCaptureQuality.High)
+        for _,key in {"CameraId","CaptureQuality","Active"} do
+            input:ResetPropertyToDefault(key)
+            assert(not input:IsPropertyModified(key))
+        end
+        assert(input.CameraId == "" and not input.Active)
+        assert(input.CaptureQuality == Enum.VideoDeviceCaptureQuality.Default)
+        assert(copy.CameraId == "offline-test" and copy.Active)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn custom_face_controls_inherit_facial_defaults_and_clone_independently() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
@@ -228,7 +254,7 @@ fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
     let script = lua.load(r#"
         -- Exercise the access checks as a normal game script.
         setthreadidentity(2)
-        for _,class in {"AvatarAbilityRules","StateMachineDefinition","TrackerStreamAnimation"} do
+        for _,class in {"AvatarAbilityRules","StateMachineDefinition","TrackerStreamAnimation","VideoDeviceInput","CustomFaceControls"} do
             local ok,why = pcall(Instance.new,class)
             assert(not ok and string.find(tostring(why),"lacking capability RobloxScript",1,true))
         end

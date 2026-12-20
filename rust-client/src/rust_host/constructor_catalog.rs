@@ -51,10 +51,12 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
     static RULES: OnceLock<Value> = OnceLock::new();
     static MACHINE: OnceLock<Value> = OnceLock::new();
     static STREAM: OnceLock<Value> = OnceLock::new();
+    static VIDEO_INPUT: OnceLock<Value> = OnceLock::new();
     let restricted = match name {
         "AvatarAbilityRules" => Some(&RULES),
         "StateMachineDefinition" => Some(&MACHINE),
         "TrackerStreamAnimation" => Some(&STREAM),
+        "VideoDeviceInput" => Some(&VIDEO_INPUT),
         _ => None,
     };
     if let Some(slot) = restricted {
@@ -70,6 +72,11 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
                         "value":value,"writable":!property.read_only()
                     });
                 }
+            }
+            // Active requests capture; it does not establish that a camera
+            // supplied a frame. Readiness is runtime-only and not serialized.
+            if name == "VideoDeviceInput" {
+                record["properties"]["IsReady"] = serde_json::json!({"value":false,"writable":false});
             }
             record
         }));
