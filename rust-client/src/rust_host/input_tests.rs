@@ -37,6 +37,46 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn touch_samples_keep_each_fingers_position_through_focus_cancellation() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=install(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"TouchEnabled":true}))?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    lua.load(r#"
+        started,ended={},{}
+        uis.TouchStarted:Connect(function(i) table.insert(started,i) end)
+        uis.TouchEnded:Connect(function(i) ended[i]=i.Position end)
+    "#).exec()?;
+    let send=|events| {
+        input::action(&lua,&ctx,&events)?;
+        let step=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        Ok::<_,mlua::Error>(())
+    };
+    send(json!([
+        {"input_type":"Touch","phase":"begin","input_id":"a","position":[10,40,0]},
+        {"input_type":"Touch","phase":"begin","input_id":"b","position":[80,20,0]}
+    ]))?;
+    lua.load("v=vector.create; started[1].Position=v(999,999,0)").exec()?;
+    send(json!([
+        {"input_type":"Touch","phase":"change","input_id":"b","position":[90,30,0],"delta":[3,2,0]},
+        {"input_type":"Touch","phase":"change","input_id":"a","position":[16,32,0]}
+    ]))?;
+    lua.load(r#"
+        assert(started[1].Delta==v(6,-8,0),"missing inferred movement")
+        assert(started[2].Delta==v(3,2,0),"explicit delta lost")
+    "#).exec()?;
+    send(json!([{"input_type":"Focus","phase":"end"}]))?;
+    lua.load(r#"
+        assert(ended[started[1]]==v(16,32,0) and ended[started[2]]==v(90,30,0))
+        for _,i in started do
+            assert(i.UserInputState==Enum.UserInputState.Cancel and i.Delta==v(0,0,0))
+        end
+    "#).exec()
+}
+
+#[test]
 fn mouse_delta_accumulates_only_mouse_motion_and_expires_between_frames() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();
@@ -657,7 +697,7 @@ fn pointer_actions_keep_touch_slots_and_reset_only_frame_deltas() -> mlua::Resul
     input::action(&lua,&ctx,&json!([
         {"phase":"end","input_type":"MouseButton1"},
         {"phase":"cancel","input_type":"Touch","input_id":"a"},
-        {"phase":"change","input_type":"Touch","input_id":"b","position":[16,49,0],"delta":[4,7,0]}
+        {"phase":"change","input_type":"Touch","input_id":"b","position":[16,49,0]}
     ]))?;
     lua.load(r#"
         assert(not click:GetState() and first:GetState().Magnitude==0)

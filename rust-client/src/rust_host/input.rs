@@ -47,6 +47,7 @@ struct Contact {
     pressure: f64,
     order: u64,
     touch_slot: Option<usize>,
+    touch_position: Option<[f32;3]>,
 }
 
 fn button_key(input_type:&str)->Option<&'static str>{
@@ -1055,10 +1056,26 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                     "input must begin before change or end".into(),
                 ));
             }
+            let mut touch_position=None;
             if input_type=="Touch" {
-                touch_slot=s.contacts.get(&identity).and_then(|c|c.touch_slot).or_else(|| {
+                let contact=s.contacts.get(&identity);
+                touch_slot=contact.and_then(|c|c.touch_slot).or_else(|| {
                     (0..MAX_HELD).find(|i| !s.contacts.values().any(|c|c.touch_slot==Some(*i)))
                 });
+                // Use device coordinates, not the script-writable InputObject.
+                // Focus loss and device removal send a phase without a point.
+                let previous=contact.and_then(|c|c.touch_position);
+                if let Some(point)=event.get("position") {
+                    let current=[0,1,2].map(|i|point[i].as_f64().unwrap_or_default() as f32);
+                    if let Some(old)=previous.filter(|_|event.get("delta").is_none()) {
+                        let delta=[0,1,2].map(|i|(current[i]-old[i]).clamp(f32::MIN,f32::MAX));
+                        event["delta"]=json!(delta);
+                    }
+                    touch_position=Some(current);
+                } else if let Some(old)=previous {
+                    event["position"]=json!(old);
+                    touch_position=Some(old);
+                }
             }
             let mut pad_position = [0.;3];
             let existing = if let Some((slot, code)) = controller {
@@ -1140,6 +1157,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                         driving: driving && can_drive && (input_type == "Keyboard" ||
                             (controller.is_some() && matches!(key.as_str(), "ButtonL2" | "ButtonR2"))),
                         touch_slot,
+                        touch_position,
                         order,
                         pressure,
                         id: id.clone(),
