@@ -291,13 +291,19 @@ function M.GetTestControlSchema(o,p)
     for k,v in assert(defaults[p],"Unknown test controls provider") do out[k]={Type=type(v),Default=v} end
     return out
 end
-function M.GetTestControls(o,p) return table.clone(controls(o,p)) end
+function M.GetTestControls(o,p)
+    if p=="TestService" then
+        local snapshot={}
+        for k in defaults.TestService do snapshot[k]=o[k] end
+        return snapshot
+    end
+    return table.clone(controls(o,p))
+end
 function M.SetTestControl(o,p,k,v)
-    local t=controls(o,p)
+    local t=assert(defaults[p],"Unknown test controls provider")
     assert(t[k]~=nil and type(t[k])==type(v),"Invalid test control or type")
     if type(v)=="number" then assert(v>=0 and v<=86400,"Out of range") end
-    if p=="TestService" then o[k]=v end
-    t[k]=v
+    if p=="TestService" then o[k]=v else controls(o,p)[k]=v end
 end
 function M.ResetTestControl(o,p,k)
     return M.SetTestControl(o,p,k,defaults[p][k])
@@ -308,7 +314,7 @@ function M.FetchTestControlsAsync(o,p)
 end
 function M.getTestSessionProviderStats(o,p)
     local count=0
-    for _ in controls(o,p) do count+=1 end
+    for _ in assert(defaults[p],"Unknown test controls provider") do count+=1 end
     return {ControlCount=count,Active=internal(o).session==true,Elapsed=M.ScopeTime(o).Elapsed}
 end
 function M.isFeatureEnabled(o,k)

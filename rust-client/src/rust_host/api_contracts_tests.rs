@@ -990,6 +990,29 @@ fn status_queries_use_session_values_and_independent_memory_counters() -> Result
 }
 
 #[test]
+fn test_service_controls_reflect_live_properties_across_sessions() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local t=game:GetService("TestService")
+        t:SetTestControl("TestService","Timeout",4)
+        t.Timeout=7
+        t.AutoRuns=false
+        t.SimulateSecondsLag=0.25
+        local controls=t:GetTestControls("TestService")
+        assert(controls.Timeout==7 and not controls.AutoRuns and controls.SimulateSecondsLag==0.25)
+        controls.Timeout=99
+        assert(t.Timeout==7)
+        t:StartTestSession()
+        local ok,live=t:FetchTestControlsAsync("TestService")
+        assert(ok and live.Timeout==t.Timeout and live.AutoRuns==false)
+        assert(t:GetTestControlSchema("TestService").Timeout.Default==10)
+        t:ResetTestControl("TestService","Timeout")
+        assert(t.Timeout==10 and t:GetTestControls("TestService").Timeout==10)
+        t:StopTestSession()
+    "#).exec()
+}
+
+#[test]
 fn profiles_control_resets_and_threshold_failures() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(
