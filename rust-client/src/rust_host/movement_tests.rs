@@ -625,6 +625,35 @@ fn humanoid_move_and_move_to_preserve_local_intent_shapes() {
 }
 
 #[test]
+fn move_to_full_queue_keeps_first_rotation_and_sends_latest_pose() {
+    let (lua, world) = runtime();
+    world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
+        {"kind":"set","sequence":12,"id":"loose","fields":{
+            "CFrame":{"$cframe":{"position":[7,2,-3]}}
+        }}
+    ]}), None).unwrap();
+    lua.load(r#"
+        h=workspace.Character.Humanoid
+        h:MoveTo(Vector3.new(7,4,-3), workspace.Loose)
+        workspace.Loose.CFrame=CFrame.new(8,2,-3)*CFrame.Angles(math.pi/2,0,0)
+    "#).exec().unwrap();
+    super::limit_actor_intents(&lua, 0);
+    super::flush_move_to_target(&lua, &world).unwrap();
+    lua.load("assert((h.WalkToPoint-Vector3.new(0,0,-2)).Magnitude < 1e-5)").exec().unwrap();
+    let queue = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert!(queue.as_array().unwrap().iter().all(|row| row["kind"] != "MoveToTarget"));
+    super::limit_actor_intents(&lua, 256);
+    lua.load("workspace.Loose.CFrame=CFrame.new(10,2,-3)").exec().unwrap();
+    super::flush_move_to_target(&lua, &world).unwrap();
+    let updates = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    let row = updates.as_array().unwrap().iter().find(|row| row["kind"]=="MoveToTarget").unwrap();
+    assert_eq!(row["cframe"]["$cframe"]["position"], json!([10.,2.,-3.]));
+    assert!((row["bound_offset"][2].as_f64().unwrap()+2.).abs()<1e-5);
+    super::flush_move_to_target(&lua, &world).unwrap();
+    assert!(!world.borrow().effects.contains_key("movement_intents"));
+}
+
+#[test]
 fn move_to_rejects_degenerate_bases_until_a_valid_rotation_arrives() {
     let (lua, world) = runtime();
     for (sequence, rotation) in [

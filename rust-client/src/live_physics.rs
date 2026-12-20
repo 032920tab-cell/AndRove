@@ -4995,7 +4995,16 @@ impl LocalPrediction {
                     intent["instance_id"].as_str()==Some(humanoid.as_str())
                     && intent["request_sequence"].as_u64()==Some(target.sequence)
                     && intent["part_id"].as_str()==target.part.as_deref()) {
-                    target.local = prediction_move_target::TargetPose::parse(intent, view)?;
+                    let pose = prediction_move_target::TargetPose::parse(intent, view)?;
+                    if let Some(offset) = intent.get("bound_offset") {
+                        // The VM may have observed a turn while its queue was full.
+                        // Keep the first binding even if prediction saw a later pose.
+                        target.target = received_vector_ref(Some(offset))
+                            .filter(|v| v.iter().all(|x| x.abs() < 1e9))
+                            .ok_or(LivePhysicsError::InvalidIntent)?;
+                        target.pending_rotation = false;
+                    }
+                    target.local = pose;
                 }
                 continue;
             }
@@ -8379,6 +8388,28 @@ mod tests {
             .unwrap();
         assert_eq!(prediction.report()["accepted_jumps"], 1);
         assert_eq!(prediction.report()["rejected_jumps"], 0);
+    }
+
+    #[test]
+    fn move_to_delayed_offset_applies_only_to_matching_walk() {
+        let world = received_world(7.);
+        let mut prediction = LocalPrediction::default();
+        let start = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5",
+            "part_id":"1:7","vector":[8,0,0],"pending_rotation":true});
+        let update = |sequence, request, offset| serde_json::json!({
+            "sequence":sequence,"request_sequence":request,"kind":"MoveToTarget",
+            "instance_id":"1:5","part_id":"1:7","received_sequence":10,
+            "use_received":true,"bound_offset":offset
+        });
+        for (time, command, expected) in [
+            (1., start, [8.,0.,0.]),
+            (1.02, update(2,1,[0.,0.,-8.]), [0.,0.,-8.]),
+            (1.04, update(3,0,[0.,0.,8.]), [0.,0.,-8.]),
+        ] {
+            prediction.advance(&world.view(), &test_parents(), "1:2", 42, 7, true,
+                &[command], time).unwrap();
+            assert_eq!(prediction.move_to.as_ref().unwrap().target, expected);
+        }
     }
 
     #[test]

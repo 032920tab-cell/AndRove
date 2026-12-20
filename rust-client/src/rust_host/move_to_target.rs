@@ -12,12 +12,19 @@ enum Sample {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Binding {
+    Waiting([f64; 3]),
+    Unsent([f64; 3]),
+    Done,
+}
+
 struct Watch {
     humanoid: String,
     part: String,
     sequence: u64,
     received: bool,
-    pending: Cell<Option<[f64; 3]>>,
+    binding: Cell<Binding>,
     last: RefCell<Sample>,
 }
 #[derive(Default)]
@@ -37,9 +44,10 @@ pub(super) fn accepted(lua: &Lua, ctx: &WorldRef, intent: &Json, sequence: u64) 
         Some("MoveTo") => {
             *state.0.borrow_mut() = intent["part_id"].as_str().map(|part| Rc::new(Watch {
                 humanoid: id.into(), part: part.into(), sequence,
-                pending: Cell::new(if intent["pending_rotation"] == true {
-                    serde_json::from_value(intent["vector"].clone()).ok()
-                } else { None }),
+                binding: Cell::new(if intent["pending_rotation"] == true {
+                    serde_json::from_value(intent["vector"].clone())
+                        .map(Binding::Waiting).unwrap_or(Binding::Done)
+                } else { Binding::Done }),
                 received: ctx.borrow().nodes.get(part).is_some_and(|node| node.server_owned),
                 last: RefCell::new(Sample::Received),
             }));
@@ -68,7 +76,10 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         lua.app_data_ref::<State>().unwrap().0.borrow_mut().take();
         return Ok(());
     }
-    if remaining_intents(lua, ctx) == 0 { return Ok(()); }
+    // A pose can be coalesced, but the first valid rotation cannot.
+    let full = remaining_intents(lua, ctx) == 0;
+    let waiting = matches!(watch.binding.get(), Binding::Waiting(_));
+    if full && !waiting { return Ok(()); }
     let expected = workspace(ctx, character.as_deref().unwrap());
     let actual = workspace(ctx, &watch.part);
     let live = ctx.borrow().nodes.is_live(&watch.part);
@@ -76,17 +87,18 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let use_received = available && watch.received
         && world::raw_property_origin(ctx, &watch.part, "CFrame").ok().as_deref() != Some("local");
     // Bind the offset and report the override from the same validated pose.
-    let frame = if available && (!use_received || watch.pending.get().is_some()) {
+    let frame = if available && (!use_received || waiting) {
         property(ctx, &watch.part, "CFrame").ok().and_then(|v| cframe_from_json(&v).ok())
             .filter(|v| v.rotation_known && v.position.iter().all(|x| x.is_finite() && x.abs()<1e9)
                 && crate::physics_sender::validate_rotation(v.rotation))
             .map(|v| (v.position, v.rotation))
     } else { None };
-    if let (Some(delta), Some((_, rotation))) = (watch.pending.get(), frame) {
+    if let (Binding::Waiting(delta), Some((_, rotation))) = (watch.binding.get(), frame) {
         let offset = crate::movement_math::part_offset(&rotation, delta);
         world::set_engine_property(ctx, &watch.humanoid, "WalkToPoint", json!({"$vector3":offset}), None)?;
-        watch.pending.set(None);
+        watch.binding.set(Binding::Unsent(offset));
     }
+    if full { return Ok(()); }
     let saved = if use_received {
         Sample::Received
     } else {
@@ -94,7 +106,9 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             .filter_map(|key| world::get_property_revision(ctx,&watch.part,key)).max().unwrap_or(0);
         Sample::Override { pose: frame, workspace: expected, revision }
     };
-    if saved == *watch.last.borrow() { return Ok(()); }
+    if saved == *watch.last.borrow() && !matches!(watch.binding.get(), Binding::Unsent(_)) {
+        return Ok(());
+    }
     let mut sample = match &saved {
         Sample::Received => json!({"use_received":true}),
         Sample::Override { pose, workspace, revision } => {
@@ -108,7 +122,13 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     sample["part_id"] = json!(watch.part);
     sample["request_sequence"] = json!(watch.sequence);
     sample["received_sequence"] = json!(ctx.borrow().sequence);
+    if let Binding::Unsent(offset) = watch.binding.get() {
+        sample["bound_offset"] = json!(offset);
+    }
     queue_intent(lua, ctx, sample)?;
+    if matches!(watch.binding.get(), Binding::Unsent(_)) {
+        watch.binding.set(Binding::Done);
+    }
     *watch.last.borrow_mut() = saved;
     Ok(())
 }
