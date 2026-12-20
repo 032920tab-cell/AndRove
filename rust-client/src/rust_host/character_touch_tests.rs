@@ -496,6 +496,40 @@ fn character_loss_does_not_end_unrelated_movers_or_emit_stale_limb_events() {
 }
 
 #[test]
+fn received_owner_change_retires_mover_contacts_and_does_not_rearm() {
+    let mut body=part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);
+    body["server_owned"]=json!(true);
+    body["properties"]["NetworkOwnerV3"]=json!(7);
+    let (lua,ctx,sched)=setup_with(true,vec![body]);
+    note_owned_mover(&lua,&ctx,"body");
+    lua.load(r#"
+        events=""
+        local s=workspace.Sensor
+        s.Touched:Connect(function(p) if p==workspace.Body then events..="+" end end)
+        s.TouchEnded:Connect(function(p) if p==workspace.Body then events..="-" end end)
+        function check(n)
+            assert(#s:GetTouchingParts()==n,"query")
+            assert(game:GetService("Stats").ContactsCount==n,"stats")
+        end
+    "#).exec().unwrap();
+    let check=|n:usize,events:&str| {
+        lua.load(format!("check({n})")).exec().unwrap();
+        for _ in 0..2 { step(&lua,&ctx).unwrap(); }
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+        assert!(result.errors.is_empty());
+        assert_eq!(eval::<String>(&lua,"return events"),events);
+    };
+    check(1,"+");
+    for (seq,owner) in [(1,8),(2,7)] {
+        world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":seq,
+            "actions":[{"kind":"set","sequence":seq,"id":"body","fields":{"NetworkOwnerV3":owner}}]}),None).unwrap();
+        check(0,"+-");
+    }
+    note_owned_mover(&lua,&ctx,"body");
+    check(1,"+-+");
+}
+
+#[test]
 fn owned_movers_are_unique_and_scoped_to_their_world() {
     let body = part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);
     let (lua,first,_) = setup_with(false,vec![body.clone()]);
@@ -579,10 +613,10 @@ fn polling_one_sensor_tracks_movers_entering_and_leaving_cached_bounds() {
     assert!(active().is_empty());
     lua.load("workspace.Moving77.Anchored=true").exec().unwrap();
     assert!(active().is_empty());
-    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains("moving77"));
+    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains_key("moving77"));
     lua.load("workspace.Moving78.Parent=game.Store").exec().unwrap();
     assert!(active().is_empty());
-    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains("moving78"));
+    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains_key("moving78"));
     lua.load(r#"
         local terrain = workspace.Terrain
         terrain:FillBlock(CFrame.new(1502,82,2),Vector3.one*4,Enum.Material.Rock)

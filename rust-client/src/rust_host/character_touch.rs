@@ -23,7 +23,7 @@
 use super::super::{geometry::{self, FixedGeometry, PosedPrimitive}, joint_graph, signals, world};
 use super::local_physics;
 use mlua::{Lua, MultiValue};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -259,10 +259,10 @@ pub(super) fn additional_contacts(
     if w.services.get("Workspace").map(String::as_str) != Some(workspace) || world::uses_actor_namespace(ctx) {
         return 0;
     }
-    let movers=lua.app_data_ref::<OwnedMovers>().filter(|m|m.world==w.uid).map_or(0,|m|m.ids.len());
+    let movers=lua.app_data_ref::<OwnedMovers>().filter(|m|m.world==w.uid).map_or(0,|m|m.revision);
     if movers==0 && w.snapshot.get("local_player").and_then(|v|v.as_str()).is_none() {return 0;}
     let stamp=[w.uid,w.nodes.nonvisual_epoch(),w.snapshot_revision,w.joint_topology_revision,
-        w.snapshot.workspace_revision,w.sequence,movers as u64,solver.map_or(0,|(s,_)|s.len() as u64)];
+        w.snapshot.workspace_revision,w.sequence,movers,solver.map_or(0,|(s,_)|s.len() as u64)];
     drop(w);
     let cached=match solver {
         Some((_,cache))=>cache.0.get(),
@@ -302,32 +302,68 @@ pub(crate) fn append_contacts(lua: &Lua, ctx: &world::WorldRef, id: &str, ids: &
     }
 }
 
+// A touch observation belongs to one received part and owner, not just
+// its ID. Local property overrides cannot extend the observation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MoverReceipt {
+    created: Option<u64>,
+    owner: Option<u32>,
+}
+
+fn mover_receipt(w: &world::World, id: &str) -> Option<MoverReceipt> {
+    w.nodes.with_node(id, |node| {
+        if node.destroyed { return None; }
+        let (created, owner) = if let Some(p) = &node.projected {
+            (p.raw().created_sequence(), p.raw().property("NetworkOwnerV3"))
+        } else {
+            (None, node.properties.get("NetworkOwnerV3").cloned())
+        };
+        let owner = match owner {
+            Some(value) => Some(crate::rust_host::instance_helpers::parse_owner_peer(&value)? as u32),
+            None => None,
+        };
+        Some(MoverReceipt { created, owner })
+    })?
+}
+
 /// A Lua state can outlive the world and see the same instance IDs again.
 struct OwnedMovers {
     world: u64,
-    ids: BTreeSet<Arc<str>>,
+    ids: BTreeMap<Arc<str>, MoverReceipt>,
+    revision: u64,
     next_cleanup: usize,
     validated: Option<(u64, (u64,u64), Option<String>, String)>,
+}
+
+impl OwnedMovers {
+    fn changed(&mut self) {
+        // A removed and a newly tracked mover can leave the same count.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.validated = None;
+    }
 }
 
 /// Remember a received part this client owns that a script just moved, so its
 /// contacts with listening parts fire Touched and TouchEnded locally.
 pub(crate) fn note_owned_mover(lua: &Lua, ctx: &world::WorldRef, id: &str) {
     let world = ctx.borrow();
+    let Some(receipt) = mover_receipt(&world, id) else { return };
     let mut movers = lua.remove_app_data::<OwnedMovers>()
         .filter(|m|m.world == world.uid)
         .unwrap_or_else(|| OwnedMovers {
-            world: world.uid, ids: BTreeSet::new(), next_cleanup: 256, validated: None,
+            world: world.uid, ids: BTreeMap::new(), revision: 0, next_cleanup: 256, validated: None,
         });
-    if !movers.ids.contains(id) {
+    if movers.ids.get(id) != Some(&receipt) {
         if let Some(shared) = world.nodes.shared_id(id) {
-            movers.ids.insert(shared);
-            movers.validated = None;
+            movers.ids.insert(shared, receipt);
+            movers.changed();
         }
         // Without listeners there is no frame scan. Reclaim destroyed
         // IDs on geometric growth instead of scanning on every write.
         if movers.ids.len() >= movers.next_cleanup {
-            movers.ids.retain(|id| world.nodes.is_live(id));
+            movers.ids.retain(|id, old| mover_receipt(&world,id)==Some(*old));
             movers.next_cleanup = movers.ids.len().saturating_mul(2).max(256);
         }
     }
@@ -354,8 +390,9 @@ fn listener_region(ctx: &world::WorldRef, listeners: &BTreeSet<&str>, count: usi
 
 fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Option<&str>,
     poll: bool, listeners: &BTreeSet<&str>) -> Vec<Arc<str>> {
-    let eligible = |id: &Arc<str>| {
-        local_physics::in_world_root_except(&ctx.borrow(), id, workspace, character)
+    let eligible = |id: &Arc<str>, receipt: &MoverReceipt| {
+        mover_receipt(&ctx.borrow(), id)==Some(*receipt)
+            && local_physics::in_world_root_except(&ctx.borrow(), id, workspace, character)
             && local_physics::read_bool(ctx, id, "Anchored") != Some(true)
     };
     if poll {
@@ -364,10 +401,10 @@ fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Op
         let region = listener_region(ctx,listeners,movers.ids.len());
         let w = ctx.borrow();
         let bounds = region.map(|(low,high)| (geometry::RayCache::navigation_rows(&w),low,high));
-        return movers.ids.iter().filter(|id| {
+        return movers.ids.iter().filter(|(id, receipt)| {
             bounds.as_ref().is_none_or(|(rows,low,high)| rows.may_touch_bounds(id,*low,*high))
-                && eligible(id) && can_touch(ctx,id)
-        }).cloned().collect();
+                && eligible(id,receipt) && can_touch(ctx,id)
+        }).map(|(id,_)|id.clone()).collect();
     }
     let Some(mut movers) = lua.remove_app_data::<OwnedMovers>()
         .filter(|m|m.world == ctx.borrow().uid) else { return Vec::new() };
@@ -378,10 +415,12 @@ fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Op
     let reusable = movers.validated.as_ref().is_some_and(|(epoch,cursor,owner,root)| {
         if *epoch != header || owner.as_deref() != character || root != workspace { return false; }
         let mut changed = false;
-        w.nodes.general_changes_since(*cursor,|id| changed |= movers.ids.contains(id)) && !changed
+        w.nodes.general_changes_since(*cursor,|id| changed |= movers.ids.contains_key(id)) && !changed
     });
     if !reusable {
-        movers.ids.retain(eligible);
+        let old_len = movers.ids.len();
+        movers.ids.retain(|id,receipt| eligible(id,receipt));
+        if old_len != movers.ids.len() { movers.changed(); }
         movers.validated = Some((header,w.nodes.sync_cursor(),character.map(str::to_owned),workspace.to_owned()));
     } else if let Some(state) = &mut movers.validated {
         state.1 = w.nodes.sync_cursor();
@@ -390,7 +429,7 @@ fn owned_movers(lua: &Lua, ctx: &world::WorldRef, workspace: &str, character: Op
     // CanTouch may be disabled temporarily without ending ownership.
     let region = listener_region(ctx,listeners,movers.ids.len());
     let bounds = region.map(|(low,high)| (geometry::RayCache::navigation_rows(&w),low,high));
-    let live = movers.ids.iter().filter(|id|
+    let live = movers.ids.keys().filter(|id|
         bounds.as_ref().is_none_or(|(rows,low,high)| rows.may_touch_bounds(id,*low,*high))
             && can_touch(ctx,id)).cloned().collect();
     if !movers.ids.is_empty() { lua.set_app_data(movers); }
