@@ -4178,6 +4178,13 @@ impl MoveToState {
         }
         let frame = received::frame(view, part)?;
         let position = received_vector_ref(frame.get("position"))?;
+        // The part origin is rotation-independent. A position-only update
+        // can resolve it, but never substitute an identity for invalid data.
+        if self.target == [0.; 3] && frame.get("rotation").is_none()
+            && frame.get("rotation_id").is_none() && frame.get("packed_rotation").is_none()
+        {
+            return position.iter().all(|v| v.is_finite() && v.abs() < 1e9).then_some(position);
+        }
         let rotation = parse_frame_rotation(&frame)?;
         let goal = std::array::from_fn(|i| position[i]
             + (0..3).map(|j| rotation[i * 3 + j] * self.target[j]).sum::<f64>());
@@ -7617,6 +7624,32 @@ mod tests {
         assert_eq!(surfaces.len(), 1, "preview floor shouldn't collide");
         let target = MoveToState { climbed: false, target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
         assert!(target.resolve(&view, &parents, "1:4").is_none());
+    }
+
+    #[test]
+    fn relative_move_to_center_works_before_rotation_arrives() {
+        let mut world = received_world(7.);
+        let mut target = MoveToState { climbed: false, target: [0.;3], part: Some("1:7".into()),
+            local: None, started_at: 1., sequence: 1 };
+        let parents = test_parents();
+        let resolve = |target: &MoveToState, world: &rove_client_core::world::WorldStore|
+            target.resolve(&world.view(), &parents, "1:4");
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
+            {"kind":"set","sequence":11,"id":"1:7","fields":{"CFrame":{"position":[7,2,-3]}}}
+        ]})).unwrap();
+        assert_eq!(resolve(&target, &world), Some([7.,2.,-3.]));
+        assert_eq!(target.resolve(&world.view(), &parents, "other"), None);
+        target.target = [1.,0.,0.];
+        assert_eq!(resolve(&target, &world), None);
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"set","sequence":12,"id":"1:7","fields":{"CFrame":{"position":[8,2,-3],"rotation_id":2}}}
+        ]})).unwrap();
+        assert_eq!(resolve(&target, &world), Some([9.,2.,-3.]));
+        target.target = [0.;3];
+        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":13,"actions":[
+            {"kind":"set","sequence":13,"id":"1:7","fields":{"CFrame":{"position":[8,2,-3],"rotation":[0,0,0]}}}
+        ]})).unwrap();
+        assert_eq!(resolve(&target, &world), None);
     }
 
     #[test]
