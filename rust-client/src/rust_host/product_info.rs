@@ -39,17 +39,14 @@ pub(in crate::rust_host) fn start(
             _ => return Err(invalid()),
         })),
         std::rc::Rc::new(move |lua, row| {
-            let identifier = |key, alias| field(row, key, alias).as_i64()
-                .filter(|n| (1..=9_007_199_254_740_991).contains(n));
             let info = match kind {
                 "Bundle" => catalog_info(lua, row, kind, id)?,
-                "Asset" if identifier("AssetId", "assetId") == Some(id)
+                "Asset" if positive(row, "AssetId") == Some(id)
                     && catalog_fields_match(row, kind, id) => public_info(lua, row, kind, id)?,
                 // A pass's ProductId is a separate identifier, not the pass ID.
-                "GamePass" if identifier("TargetId", "targetId")
-                    .or_else(|| identifier("GamePassId", "gamePassId")) == Some(id)
-                    && identifier("ProductId", "productId").is_some() => public_info(lua, row, kind, id)?,
-                "Product" if identifier("ProductId", "productId") == Some(id) => {
+                "GamePass" if positive(row, "TargetId").or_else(|| positive(row, "GamePassId")) == Some(id)
+                    && positive(row, "ProductId").is_some() => public_info(lua, row, kind, id)?,
+                "Product" if positive(row, "ProductId") == Some(id) => {
                     let ctx = weak.upgrade().ok_or_else(invalid)?;
                     if !matches_universe(row, scoped_user::experience(&ctx)) { return Err(invalid()); }
                     public_info(lua, row, kind, id)?
@@ -101,69 +98,71 @@ pub(in crate::rust_host) fn field<'a>(row: &'a Json, key: &str, alias: &str) -> 
     page_field(row, key, alias).unwrap_or(&Json::Null)
 }
 
-// Absence permits fallback to another source. An explicit null or
-// conflicting alias is present and must not reveal an older name.
-pub(in crate::rust_host) fn product_name(row: &Json) -> Option<&Json> {
-    page_field(row, "Name", "name")
-        .or_else(|| page_field(row, "DisplayName", "displayName"))
-}
-
 fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
     let target = validate_target(row, kind, id)?;
     let out = lua.create_table()?;
-    out.raw_set("Name", product_name(row).and_then(Json::as_str).ok_or_else(invalid)?)?;
+    let name = page_field(row, "Name", "name").unwrap_or(&row["DisplayName"]);
+    out.raw_set("Name", name.as_str().ok_or_else(invalid)?)?;
     out.raw_set(target, id)?;
     out.raw_set("TargetId", id)?;
     if let Some(description) = page_field(row, "Description", "description").and_then(Json::as_str) {
         out.raw_set("Description", description)?;
     }
-    for (key, alias) in [
-        ("ProductType", "productType"),
-        ("Created", "created"),
-        ("Updated", "updated"),
-        ("CollectibleItemId", "collectibleItemId"),
-        ("CollectibleProductId", "collectibleProductId"),
-        ("SaleLocationType", "saleLocationType"),
-        ("PriceStatus", "priceStatus"),
+    for key in [
+        "ProductType",
+        "Created",
+        "Updated",
+        "CollectibleItemId",
+        "CollectibleProductId",
+        "SaleLocationType",
+        "PriceStatus",
     ] {
-        if let Some(value) = field(row, key, alias).as_str() {
+        if let Some(value) = row[key].as_str() {
             out.raw_set(key, value)?;
         }
     }
-    for (key, alias) in [
-        ("AssetId", "assetId"),
-        ("ProductId", "productId"),
-        ("DeveloperProductId", "developerProductId"),
-        ("AssetTypeId", "assetTypeId"),
-        ("IconImageAssetId", "iconImageAssetId"),
-        ("PriceInRobux", "priceInRobux"),
-        ("PriceInTickets", "priceInTickets"),
-        ("Sales", "sales"),
-        ("Remaining", "remaining"),
-        ("MinimumMembershipLevel", "minimumMembershipLevel"),
-        ("ContentRatingTypeId", "contentRatingTypeId"),
-        ("UserBasePriceInRobux", "userBasePriceInRobux"),
-        ("PriceDiscountPercentage", "priceDiscountPercentage"),
-        ("UniverseId", "universeId"),
+    for key in [
+        "AssetId",
+        "ProductId",
+        "DeveloperProductId",
+        "AssetTypeId",
+        "IconImageAssetId",
+        "PriceInRobux",
+        "PriceInTickets",
+        "Sales",
+        "Remaining",
+        "MinimumMembershipLevel",
+        "ContentRatingTypeId",
+        "UserBasePriceInRobux",
+        "PriceDiscountPercentage",
+        "UniverseId",
     ] {
-        let field = page_field(row, key, alias);
+        let field = match key {
+            "ProductId" => page_field(row, key, "productId"),
+            "AssetTypeId" => page_field(row, key, "assetTypeId"),
+            "UniverseId" => page_field(row, key, "universeId"),
+            "DeveloperProductId" => page_field(row, key, "developerProductId"),
+            "IconImageAssetId" => page_field(row, key, "iconImageAssetId"),
+            "PriceInRobux" => page_field(row, key, "priceInRobux"),
+            _ => row.get(key),
+        };
         if let Some(value) = field.and_then(Json::as_i64)
             .filter(|v| (0..=9_007_199_254_740_991).contains(v))
         {
             out.raw_set(key, value)?;
         }
     }
-    for (key, alias) in [
-        ("IsForSale", "isForSale"),
-        ("IsPublicDomain", "isPublicDomain"),
-        ("IsLimited", "isLimited"),
-        ("IsLimitedUnique", "isLimitedUnique"),
-        ("IsNew", "isNew"),
-        ("IsContentDeleted", "isContentDeleted"),
-        ("IsRegionalPricingEnabled", "isRegionalPricingEnabled"),
-        ("CanBeSoldInThisGame", "canBeSoldInThisGame"),
+    for key in [
+        "IsForSale",
+        "IsPublicDomain",
+        "IsLimited",
+        "IsLimitedUnique",
+        "IsNew",
+        "IsContentDeleted",
+        "IsRegionalPricingEnabled",
+        "CanBeSoldInThisGame",
     ] {
-        if let Some(value) = field(row, key, alias).as_bool() {
+        if let Some(value) = row[key].as_bool() {
             out.raw_set(key, value)?;
         }
     }
@@ -243,26 +242,16 @@ pub(super) fn creator_property(
     }))
 }
 
-pub(in crate::rust_host) fn catalog_id(row: &Json, kind: &str) -> Option<i64> {
-    page_field(row, "Id", "id").or_else(|| match kind {
-        "Asset" => page_field(row, "AssetId", "assetId"),
-        "Bundle" => page_field(row, "BundleId", "bundleId"),
-        _ => None,
-    })?.as_i64()
-}
-
 pub(in crate::rust_host) fn matches_catalog_item(row: &Json, kind: &str, id: i64) -> bool {
-    catalog_id(row, kind) == Some(id)
+    row.get("Id").or_else(|| row.get("id")).and_then(Json::as_i64) == Some(id)
         && catalog_fields_match(row, kind, id)
 }
 
 // Inline list entries may carry only an AssetId or a nested Item.
 pub(in crate::rust_host) fn catalog_fields_match(row: &Json, kind: &str, id: i64) -> bool {
     let (target, alias) = if kind == "Asset" {
-        if page_field(row, "BundleId", "bundleId").is_some() { return false; }
         ("AssetId", "assetId")
     } else {
-        if page_field(row, "AssetId", "assetId").is_some() { return false; }
         ("BundleId", "bundleId")
     };
     let item_type = if kind == "Asset" { 1 } else { 2 };
@@ -277,82 +266,35 @@ pub(in crate::rust_host) fn catalog_fields_match(row: &Json, kind: &str, id: i64
             .all(|key| row.get(*key).is_none_or(|v| v == kind))
 }
 
-// Shared projection for marketplace, bundle summaries and recommendations.
-// Keep explicit nulls distinct from absent keys until all aliases are resolved.
-pub(in crate::rust_host) fn catalog_field<'a>(row: &'a Json, key: &str, alias: &str) -> &'a Json {
-    catalog_value(row, key, alias).unwrap_or(&Json::Null)
-}
-
-pub(in crate::rust_host) fn catalog_value<'a>(row: &'a Json, key: &str, alias: &str) -> Option<&'a Json> {
-    if let Some(value) = page_field(row, key, alias) {
-        return Some(value);
-    }
-    let nested = |key, alias| page_field(row, key, alias).map(|v| {
-        if v.is_object() { v } else { &Json::Null }
-    });
-    let product = || nested("Product", "product");
-    let creator = || nested("Creator", "creator");
-    let child = |parent: &'a Json, key, alias| {
-        if parent.is_null() { Some(&Json::Null) } else { page_field(parent, key, alias) }
-    };
-    match key {
-        "Price" => page_field(row, "PriceInRobux", "priceInRobux")
-            .or_else(|| child(product()?, "PriceInRobux", "priceInRobux")),
-        "ProductId" => {
-            let p = product()?;
-            child(p, key, alias).or_else(|| child(p, "Id", "id"))
-        }
-        "CreatorTargetId" => page_field(row, "CreatorId", "creatorId").or_else(|| {
-            let c = creator()?;
-            child(c, key, alias).or_else(|| child(c, "CreatorId", "creatorId"))
-                .or_else(|| child(c, "Id", "id"))
-        }),
-        "CreatorType" => {
-            let c = creator()?;
-            child(c, key, alias).or_else(|| child(c, "Type", "type"))
-        }
-        "CreatorName" => child(creator()?, "Name", "name"),
-        "CreatorHasVerifiedBadge" => child(creator()?, "HasVerifiedBadge", "hasVerifiedBadge"),
-        "PriceStatus" => child(product()?, "NoPriceText", "noPriceText"),
-        "CollectibleItemId" => child(nested("CollectibleItemDetail", "collectibleItemDetail")?, key, alias),
-        "IsForSale" | "OffSaleDeadline" | "PremiumPrice" => child(product()?, key, alias),
-        _ => None,
-    }
-}
-
 // Project catalog detail rows into the existing public product schema.
 // Do not forward host dictionaries, ownership flags, or bundled contents.
 fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table> {
+    let field = |name: &str, alias: &str| row.get(name).unwrap_or(&row[alias]);
     if !matches_catalog_item(row, kind, id) {
         return Err(invalid());
     }
-    let product = field(row, "Product", "product");
+    let product = field("Product", "product");
+    let creator = field("Creator", "creator");
     let mut info = serde_json::json!({});
-    let name = product_name(row).and_then(Json::as_str).ok_or_else(invalid)?;
-    info["Name"] = name.into();
-    for (key, alias) in [
+    for (name, alias) in [
+        ("Name", "name"),
         ("Description", "description"),
+        ("ProductId", "productId"),
+        ("PriceInRobux", "priceInRobux"),
         ("PriceStatus", "priceStatus"),
         ("IsForSale", "isForSale"),
-        ("IsLimited", "isLimited"),
-        ("IsLimitedUnique", "isLimitedUnique"),
-        ("IsPublicDomain", "isPublicDomain"),
-        ("Sales", "sales"),
-        ("Remaining", "remaining"),
-        ("IconImageAssetId", "iconImageAssetId"),
         ("Created", "created"),
         ("Updated", "updated"),
         ("CollectibleItemId", "collectibleItemId"),
         ("CollectibleProductId", "collectibleProductId"),
     ] {
-        let value = catalog_field(row, key, alias);
+        let value = field(name, alias);
         if value.is_string() || value.is_boolean() || value.is_number() {
-            info[key] = value.clone();
+            info[name] = value.clone();
         }
     }
     if kind == "Asset" {
-        let ty = page_field(row, "AssetTypeId", "assetTypeId")
-            .unwrap_or_else(|| field(row, "AssetType", "assetType"));
+        let ty = field("AssetType", "assetType");
         if let Some(code) = ty.as_i64().or_else(|| {
             let name = ty.as_str()?;
             crate::rust_host::enums::catalog_iter("AssetType")?
@@ -362,23 +304,40 @@ fn catalog_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Tabl
             info["AssetTypeId"] = code.into();
         }
     }
-    // Only absent fields may fall back to a nested product or creator.
-    let price = page_field(row, "PriceInRobux", "priceInRobux")
-        .or_else(|| page_field(row, "Price", "price"))
-        .or_else(|| page_field(product, "PriceInRobux", "priceInRobux"));
-    let product_id = catalog_field(row, "ProductId", "productId");
-    for (key, value) in [("PriceInRobux", price), ("ProductId", Some(product_id))] {
-        if let Some(n) = value.and_then(Json::as_i64) {
-            info[key] = n.into();
+    for (name, value) in [
+        ("PriceInRobux", field("Price", "price")),
+        ("PriceInRobux", product.get("PriceInRobux").unwrap_or(&product["priceInRobux"])),
+        ("ProductId", product.get("Id").unwrap_or(&product["id"])),
+    ] {
+        if info[name].is_null() && value.is_i64() {
+            info[name] = value.clone();
         }
     }
-    for (key, flat, alias) in [
-        ("CreatorTargetId", "CreatorTargetId", "creatorTargetId"),
-        ("CreatorType", "CreatorType", "creatorType"),
-        ("Name", "CreatorName", "creatorName"),
-        ("HasVerifiedBadge", "CreatorHasVerifiedBadge", "creatorHasVerifiedBadge"),
+    for (key, flat, alias, nested) in [
+        (
+            "CreatorTargetId",
+            "CreatorTargetId",
+            "creatorTargetId",
+            "id",
+        ),
+        ("CreatorType", "CreatorType", "creatorType", "type"),
+        ("Name", "CreatorName", "creatorName", "name"),
+        (
+            "HasVerifiedBadge",
+            "CreatorHasVerifiedBadge",
+            "creatorHasVerifiedBadge",
+            "hasVerifiedBadge",
+        ),
     ] {
-        let v = catalog_field(row, flat, alias);
+        let v = field(flat, alias);
+        let v = if v.is_null() {
+            let title = match nested {
+                "id" => "Id",
+                "type" => "Type",
+                _ => key,
+            };
+            creator.get(key).or_else(|| creator.get(title)).unwrap_or(&creator[nested])
+        } else { v };
         if v.is_string() || v.is_boolean() || v.is_number() {
             info["Creator"][key] = v.clone();
         }
@@ -441,7 +400,7 @@ pub(super) fn lookup(
             }
             matched = true;
             if !valid_experience_row(row, kind, id, game)
-                || !product_name(row).and_then(Json::as_str).is_some_and(|s| !s.is_empty())
+                || !page_field(row, "Name", "name").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
             {
                 return Ok(true);
             }
@@ -461,7 +420,7 @@ pub(super) fn lookup(
         if client_data::visit_list(lua, ctx, game, "developerProducts", |row| {
             if page_field(row, "ProductId", "productId").and_then(Json::as_i64) == Some(id)
                 && valid_experience_row(row, kind, id, game)
-                && product_name(row).and_then(Json::as_str).is_some_and(|s| !s.is_empty())
+                && page_field(row, "Name", "name").and_then(Json::as_str).is_some_and(|s| !s.is_empty())
             {
                 found = Some(public_info(lua, row, kind, id)?);
             }

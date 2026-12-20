@@ -321,49 +321,8 @@ fn clipped_box(out: &mut Vec<Face>, lo: Vector, hi: Vector, n: Vector, d: f64) {
     }
 }
 
-impl PoolMesh {
-    // Join only overlapping bounds at scene construction. Unrelated lakes
-    // keep their own spatial indexes and don't consume the clipping budget.
-    pub(crate) fn join_swimmer_pools(pools: &mut Vec<Self>) {
-        let mut comparisons = 65536usize;
-        let mut work = 2_000_000usize;
-        let mut i = 0;
-        while i < pools.len() {
-            let mut j = i + 1;
-            while j < pools.len() {
-                if comparisons == 0 || work == 0 { return; }
-                comparisons -= 1;
-                if !pools[i].overlaps(pools[j].low,pools[j].high)
-                    || pools[i].faces.len() + pools[j].faces.len() > 32768 {
-                    j += 1;
-                    continue;
-                }
-                let Some(left) = work.checked_sub(pools[i].faces.len()+pools[j].faces.len()) else {
-                    return;
-                };
-                work = left;
-                let mut joined = OwnedPool::default();
-                joined.shell = Some(pools[i].clone());
-                if joined.add_shell_bounded(pools[j].clone(), &mut work).is_none() {
-                    j += 1;
-                    continue;
-                }
-                pools[i] = joined.shell.unwrap();
-                pools.swap_remove(j);
-                // The new bounds may now reach a previously disjoint lake.
-                j = i + 1;
-            }
-            i += 1;
-        }
-    }
-}
-
 impl OwnedPool {
-    pub(crate) fn add_shell(&mut self, next: PoolMesh) -> Option<()> {
-        self.add_shell_bounded(next, &mut 2_000_000)
-    }
-
-    fn add_shell_bounded(&mut self, mut next: PoolMesh, budget: &mut usize) -> Option<()> {
+    pub(crate) fn add_shell(&mut self, mut next: PoolMesh) -> Option<()> {
         let Some(old) = &mut self.shell else {
             self.shell = Some(next);
             return Some(());
@@ -380,8 +339,9 @@ impl OwnedPool {
         // A common wall has zero volume but is still an internal boundary.
         if (0..3).all(|i| old.low[i] <= next.high[i] && old.high[i] >= next.low[i]) {
             let mut faces = Vec::new();
-            exterior(old, &next, true, &mut faces, budget)?;
-            exterior(&next, old, false, &mut faces, budget)?;
+            let mut budget = 2_000_000usize;
+            exterior(old, &next, true, &mut faces, &mut budget)?;
+            exterior(&next, old, false, &mut faces, &mut budget)?;
             if faces.is_empty() {
                 return None;
             }
@@ -595,29 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn clipped_ramp_columns_integrate_spin_in_both_windings() {
-        use super::super::center_load;
-        let omega = [1.,2.,-3.];
-        for reverse in [false,true] {
-            let pool = ramp(0.,reverse);
-            let origin = [2.,2.,0.];
-            let cut = pool.integrate_columns::<true>([1.,1.,-1.],[3.,3.,1.],Some((omega,origin)));
-            // Uniform triangular prism y<=x: Var(x)=Var(y)=2/9,
-            // Cov(x,y)=1/9 and the one-stud depth has variance 1/12.
-            let expected = [1./12., 0.5, -4./3.];
-            let moment = sub3(cut.moment,[cut.volume;3]);
-            assert!((cut.volume-2.).abs()<1e-10);
-            let load = center_load(omega,cut.load,moment,cut.volume);
-            assert!(length(sub3(load,expected))<1e-10,"{load:?}");
-            // The entire clipped window lies below the sloping face.
-            let full = pool.integrate_columns::<true>([2.,0.,0.],[4.,1.,2.],Some((omega,origin)));
-            let moment = add3(full.moment,scale3([0.,-2.,0.],full.volume));
-            let load = center_load(omega,full.load,moment,full.volume);
-            assert!(length(sub3(load,[5./12.,4./3.,-1.25]))<1e-10,"{load:?}");
-        }
-    }
-
-    #[test]
     fn distant_shores_do_not_change_corner_displacement() {
         for reverse in [false, true] {
             let mut big = ramp(0., reverse);
@@ -777,14 +714,6 @@ mod tests {
             .iter()
             .any(|face| face.iter().all(|p| p[0] == 4.)));
         assert!((shell.fraction([0.; 3], [8., 4., 4.]) - 0.5).abs() < 1e-10);
-    }
-
-    #[test]
-    fn swimmer_union_rechecks_lakes_connected_by_a_later_shore() {
-        let mut pools = vec![ramp(0.,false), ramp(4.,false), ramp(2.,true)];
-        PoolMesh::join_swimmer_pools(&mut pools);
-        assert_eq!(pools.len(),1);
-        assert!((pools[0].fraction([0.;3],[8.,4.,4.])-20./32.).abs()<1e-9);
     }
 
     #[test]

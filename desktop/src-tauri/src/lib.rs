@@ -10,6 +10,8 @@ mod util;
 #[cfg(windows)]
 mod windows_private;
 mod vault;
+#[path = "ProxyConfig.rs"]
+mod ProxyConfig;
 /// Load tests of a creator's own experience.
 mod loadtest;
 mod loadtest_desktop;
@@ -294,6 +296,21 @@ struct AccountPatch {
     group: Option<String>,
     color: Option<String>,
     favorite: Option<bool>,
+    proxy: Option<ProxyPatch>,
+    device: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProxyPatch {
+    Enabled: bool,
+    Protocol: Option<String>,
+    Host: Option<String>,
+    Port: Option<u16>,
+    Username: Option<String>,
+    Password: Option<String>,
+    Path: Option<String>,
+    RemoteDns: Option<bool>,
+    Bypass: Option<Vec<String>>,
 }
 
 #[tauri::command]
@@ -315,6 +332,30 @@ fn accounts_update(state: State<'_, AppState>, ids: Vec<String>, patch: AccountP
             }
             if let Some(favorite) = patch.favorite {
                 account.favorite = favorite;
+            }
+            if let Some(Device) = &patch.device {
+                account.device = vault::NormalizeDevice(Device);
+            }
+            if let Some(ProxyIn) = &patch.proxy {
+                let Protocol = ProxyIn.Protocol.as_deref()
+                    .and_then(crate::ProxyConfig::ProxyProtocol::FromStr)
+                    .unwrap_or(crate::ProxyConfig::ProxyProtocol::Http);
+                let mut Next = account.proxy.clone().unwrap_or_default();
+                Next.Enabled = ProxyIn.Enabled;
+                Next.Protocol = Protocol;
+                if let Some(Host) = &ProxyIn.Host { Next.Host = Host.trim().chars().take(253).collect(); }
+                if let Some(Port) = ProxyIn.Port { Next.Port = Port; }
+                if let Some(Username) = &ProxyIn.Username { Next.Username = Username.chars().take(256).collect(); }
+                match &ProxyIn.Password {
+                    None => {}
+                    Some(Pw) if Pw.is_empty() => Next.Password.clear(),
+                    Some(Pw) => Next.Password = Pw.chars().take(256).collect(),
+                }
+                if let Some(Path) = &ProxyIn.Path { Next.Path = Path.chars().take(512).collect(); }
+                if let Some(RemoteDns) = ProxyIn.RemoteDns { Next.RemoteDns = RemoteDns; }
+                if let Some(Bypass) = &ProxyIn.Bypass { Next.Bypass = Bypass.clone(); }
+                Next.Validate()?;
+                account.proxy = if Next.Enabled { Some(Next) } else if Next.Host.is_empty() { None } else { Some(Next) };
             }
         }
         vault.save()?;
@@ -570,6 +611,8 @@ fn launch(app: tauri::AppHandle, state: State<'_, AppState>, request: LaunchRequ
                     private_link: None,
                     game_name: Some("Local sandbox".into()),
                     options: request.options.clone(),
+                    proxy: None,
+                    device: None,
                 },
                 None,
             ));
@@ -597,6 +640,8 @@ fn launch(app: tauri::AppHandle, state: State<'_, AppState>, request: LaunchRequ
                         private_link: target.private_link.clone(),
                         game_name: target.game_name.clone(),
                         options: request.options.clone(),
+                        proxy: account.proxy.clone(),
+                        device: Some(vault::NormalizeDevice(&account.device)),
                     },
                     Some(account.cookie.clone()),
                 ));

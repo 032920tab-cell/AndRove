@@ -109,16 +109,12 @@ pub(super) struct Counts {
     liquid: u32,
     pure: u32,
     slabs: std::cell::OnceCell<Option<std::rc::Rc<[box_cut::Slab]>>>,
-    overrides: std::cell::OnceCell<Option<Box<[box_cut::Slab]>>>,
     disks: RefCell<Vec<DiskRegion>>,
 }
 
 impl Counts {
     pub(super) fn change(&mut self, cell: [i32; 3], old: Option<Voxel>, new: Option<Voxel>) {
         if old == new { return; }
-        // Adding or removing dry rock changes the replacement mask even
-        // when the local liquid itself is unchanged.
-        if old.is_some() != new.is_some() { self.overrides.take(); }
         if let Some(v) = old { self.remove(v); }
         if let Some(v) = new { self.add(v); }
         if old.and_then(layer) == new.and_then(layer) { return; }
@@ -227,7 +223,7 @@ impl OwnedPool {
         let mut slabs:Option<Vec<box_cut::Slab>>=None;
         let mut union=|extra:Vec<box_cut::Slab>|->Option<()> {
             let old=slabs.take().unwrap_or_else(||nearby.by_ref().map(|(a,b)|(a,b,1.)).collect());
-            slabs=Some(box_cut::union_slabs(old,extra)?);
+            slabs=Some(box_cut::replace_slabs(old,extra.clone(),extra)?);
             Some(())
         };
         for region in regions {
@@ -306,9 +302,7 @@ impl ReplayShell {
         let mut ends = [0; 8];
         if pools.len() > ends.len() { return None; }
         let total = pools.iter().map(|pool| pool.faces.len()).sum::<usize>();
-        // Intersecting shores split triangles along the shared boundary.
-        // Keep compact history bounded even after that retriangulation.
-        if total > 64 { return None; }
+        if total > 32 { return None; }
         let mut vertices = Vec::new();
         let mut triangles = Vec::with_capacity(total);
         let mut end = 0;
@@ -324,7 +318,7 @@ impl ReplayShell {
                     vertices.push(*point);
                     vertices.len() - 1
                 });
-                if index >= 32 { return None; }
+                if index >= 16 { return None; }
                 *slot = index as u8;
             }
             triangles.push(indices);
@@ -489,9 +483,7 @@ impl PoolMesh {
     fn candidates(&self, lo: [f64;3], hi: [f64;3]) -> impl Iterator<Item=&[[f64;3];3]> {
         let (mut pos,mut start) = (0,0);
         std::iter::from_fn(move || {
-            // Removing every wet cell leaves an empty, unindexed shell.
-            // Never yield its empty slice repeatedly to flatten().
-            if self.index.is_empty() && start < self.faces.len() {
+            if self.index.is_empty() && start == 0 {
                 start = self.faces.len();
                 return Some(self.faces.as_slice());
             }
@@ -614,18 +606,12 @@ impl PoolMesh {
         // Over-budget boundaries use the same box integral as local
         // shell sampling. Fully immersed primitives retain their
         // own center of mass and inertia, including tilted wedges.
-        let spin = omega.filter(|_| shape == 1 && mesh.is_none()
-            && rotation.iter().all(|v| *v == 0. || v.abs() == 1.));
         for (lower,upper,_) in tiles {
             let start=std::array::from_fn(|i|lo[i].max(lower[i]));
             let end=std::array::from_fn(|i|hi[i].min(upper[i]));
-            let shared=self.integrate_columns::<true>(start,end,spin.map(|w|(w,center)));
+            let shared=self.columns::<true>(start,end);
             let span=sub3(end,start);
             let volume=span.into_iter().product::<f64>();
-            if let Some(w)=spin {
-                let mid=add3(sub3(start,center),scale3(span,0.5));
-                cuts.load=add3(cuts.load,sub3(scale3(box_load(w,mid,span),volume),shared.load));
-            }
             let extra=volume-shared.volume;
             cuts.volume+=extra;
             cuts.moment=add3(cuts.moment,add3(scale3(sub3(start,lo),extra),
@@ -633,7 +619,7 @@ impl PoolMesh {
             if end[1]<hi[1] && start[1]==lo[1] { cuts.area+=span[0]*span[2]; }
             if start[1]==lo[1] { cuts.area-=shared.area; }
         }
-        let base=self.integrate_columns::<true>(lo,hi,spin.map(|w|(w,center)));
+        let base=self.columns::<true>(lo,hi);
         if base.volume<=0. {return None;}
         let total=8.*ext.into_iter().product::<f64>();
         let volume=base.volume+cuts.volume;
@@ -642,12 +628,9 @@ impl PoolMesh {
             return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
                 shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega));
         }
-        let moment=add3(base.moment,cuts.moment);
         Some(Immersion {
             fraction,
-            spin_load:spin.map(|w|center_load(w,add3(base.load,cuts.load),
-                add3(moment,scale3(sub3(lo,center),volume)),volume)),
-            center:add3(lo,scale3(moment,volume.recip())),
+            center:add3(lo,scale3(add3(base.moment,cuts.moment),volume.recip())),
             gradient:(base.area+cuts.area).max(0.)/total,
             ..Default::default()
         })
@@ -682,12 +665,6 @@ impl PoolMesh {
     }
 
     fn columns<const MOMENTS: bool>(&self, lo: Vector, hi: Vector) -> Columns {
-        self.integrate_columns::<MOMENTS>(lo, hi, None)
-    }
-
-    fn integrate_columns<const MOMENTS: bool>(&self, lo: Vector, hi: Vector,
-        spin: Option<(Vector,Vector)>) -> Columns {
-        let spin = spin.map(|(omega, origin)| (omega, sub3(lo, origin)));
         let mut result = Columns::default();
         if (0..3).any(|i| hi[i] <= self.low[i] || lo[i] >= self.high[i] || hi[i] <= lo[i]) {
             return result;
@@ -712,15 +689,14 @@ impl PoolMesh {
             let mut above = poly;
             if poly[..n].iter().any(|p| p[1] > size[1]) {
                 let count = box_cut::Cut::clip(&mut above,n,&[([0.,-1.,0.],-size[1])]);
-                result.add::<MOMENTS>(&above[..count],Some(size[1]),spin);
+                result.add::<MOMENTS>(&above[..count],Some(size[1]));
             }
             let count = box_cut::Cut::clip(&mut poly,n,&[([0.,1.,0.],size[1])]);
-            result.add::<MOMENTS>(&poly[..count],None,spin);
+            result.add::<MOMENTS>(&poly[..count],None);
         }
         if result.volume < 0. {
             result.volume = -result.volume;
             result.moment = scale3(result.moment,-1.);
-            result.load = scale3(result.load,-1.);
             result.area = -result.area;
         }
         result
@@ -731,19 +707,11 @@ impl PoolMesh {
 struct Columns {
     volume: f64,
     moment: Vector,
-    load: Vector,
     area: f64,
 }
 
-// Per-volume angular momentum of a rectangular slab about the chosen
-// reference point. A vertical line uses zero width in X and Z.
-fn box_load(omega: Vector, [x,y,z]: Vector, [a,b,c]: Vector) -> Vector {
-    disk_load(omega, [x*x+a*a/12.,y*y+b*b/12.,z*z+c*c/12.,x*y,x*z,y*z])
-}
-
 impl Columns {
-    fn add<const MOMENTS: bool>(&mut self, poly: &[Vector], cap: Option<f64>,
-        spin: Option<(Vector,Vector)>) {
+    fn add<const MOMENTS: bool>(&mut self, poly: &[Vector], cap: Option<f64>) {
         let Some((&p,rest)) = poly.split_first() else { return };
         for pair in rest.windows(2) {
             let [q,r] = [pair[0],pair[1]];
@@ -760,23 +728,6 @@ impl Columns {
                     self.moment[i] += area/12.*((p[i]+q[i]+r[i])*sum+p[i]*u+q[i]*v+r[i]*w);
                 }
                 self.moment[1] += area/24.*(sum*sum+u*u+v*v+w*w);
-                if let Some((omega, offset)) = spin {
-                    // The height-weighted second moments are cubic in
-                    // projected coordinates. The four-point triangle rule
-                    // integrates them exactly, including cross-axis terms.
-                    let column = |[x,h,z]: Vector| {
-                        let mid = add3(offset,[x,h*0.5,z]);
-                        scale3(box_load(omega,mid,[0.,h,0.]),h)
-                    };
-                    let vertices = [[p[0],u,p[2]],[q[0],v,q[2]],[r[0],w,r[2]]];
-                    let total = add3(add3(vertices[0],vertices[1]),vertices[2]);
-                    let mut load = scale3(column(scale3(total,1./3.)),-27.);
-                    for point in vertices {
-                        let at = scale3(add3(total,scale3(point,2.)),0.2);
-                        load = add3(load,scale3(column(at),25.));
-                    }
-                    self.load = add3(self.load,scale3(load,area/48.));
-                }
                 if cap.is_none() { self.area += area; }
             }
         }
@@ -826,46 +777,7 @@ pub(in crate::rust_host::geometry) fn edited_shell(ctx: &WorldRef,id: &str) -> O
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static SHORE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 impl PoolMesh {
-    // Build a temporary closed surface for force and contact queries. A local voxel
-    // replaces the entire received cell, even for a partial refill.
-    fn edited_shore(&self, grid: Option<&TerrainGrid>, min: Vector, max: Vector,
-        lo: [i32;3], hi: [i32;3]) -> Option<Self> {
-        #[cfg(test)]
-        SHORE_BUILDS.with(|n| n.set(n.get()+1));
-        let mut cells: Vec<_> = self.drains(lo,hi).take(513).collect();
-        let mut tiles = Vec::new();
-        if let Some(grid) = grid {
-            for_each_cell_in_grid_aabb(grid,min,max,|cell,voxel| {
-                cells.push(cell);
-                if let Some((base,top)) = layer(voxel) {
-                    let [x,y,z] = cell.map(|v| f64::from(v)*CELL_SIZE);
-                    let a = [x,y+base,z];
-                    let b = [x+CELL_SIZE,y+top,z+CELL_SIZE];
-                    if (0..3).all(|i| a[i]<max[i] && b[i]>min[i]) {
-                        tiles.push((a,b,1.));
-                    }
-                }
-                cells.len() <= 512
-            });
-        }
-        if cells.len()>512 { return None; }
-        cells.sort_unstable();
-        cells.dedup();
-        let center = scale3(add3(min,max),0.5);
-        let ext = scale3(sub3(max,min),0.5);
-        let local = if self.faces.len()>128 { Some(self.local_shore(center,ext)?) } else { None };
-        let cut = local.as_ref().unwrap_or(self).without_edits(&cells)?;
-        if tiles.is_empty() { return Some(cut); }
-        box_cut::merge_slabs(&mut tiles,1);
-        cut.corner_tiles(center,ext,&tiles)
-    }
-
     pub(in crate::rust_host::geometry) fn sweep_edits(&self,ctx: &WorldRef,id: &str,
         low: Vector,high: Vector) -> Vec<[i32;3]> {
         let Some((lo,hi)) = aabb_cell_bounds(low,high) else { return Vec::new() };
@@ -1344,15 +1256,10 @@ fn local_slabs(grid: &TerrainGrid) -> Option<std::rc::Rc<[box_cut::Slab]>> {
 }
 
 fn local_runs(grid: &TerrainGrid, include: impl Fn(&mut Vector, &mut Vector) -> bool) -> Option<Vec<box_cut::Slab>> {
-    grid_runs(grid, layer, include)
-}
-
-fn grid_runs(grid: &TerrainGrid, interval: impl Fn(Voxel) -> Option<(f64,f64)>,
-    include: impl Fn(&mut Vector, &mut Vector) -> bool) -> Option<Vec<box_cut::Slab>> {
     let mut runs = Vec::new();
     for (&[x, y, z], &voxel) in &grid.cells {
-        let Some((base, top)) = interval(voxel) else { continue };
-        let same = |k| grid.cells.get(&[x, y, k]).copied().and_then(&interval) == Some((base, top));
+        let Some((base, top)) = layer(voxel) else { continue };
+        let same = |k| grid.cells.get(&[x, y, k]).copied().and_then(layer) == Some((base, top));
         if z.checked_sub(1).is_some_and(same) { continue; }
         let mut end = z;
         while let Some(next) = end.checked_add(1).filter(|&k| same(k)) {
@@ -1528,20 +1435,6 @@ fn water_edits_only_retire_intersecting_cached_regions() {
     // The cached margin and overhead are part of the coverage guarantee.
     grid.set_voxel([11, 8, 0], MATERIAL_WATER, 255).unwrap();
     assert!(!Rc::ptr_eq(&middle, &sample(&grid, 0.)));
-}
-
-#[test]
-fn dry_override_changes_invalidate_the_mask_but_not_liquid_runs() {
-    let mut grid = TerrainGrid::default();
-    let cell = [1,2,3];
-    grid.set_voxel(cell,256,255).unwrap();
-    let dry = local_slabs(&grid).unwrap();
-    let runs = grid_runs(&grid, |_| Some((0.,CELL_SIZE)), |_,_| true).unwrap();
-    assert_eq!(runs.len(),1);
-    grid.water.overrides.set(Some(runs.into_boxed_slice())).unwrap();
-    grid.set_voxel(cell,MATERIAL_AIR,0).unwrap();
-    assert!(grid.water.overrides.get().is_none());
-    assert!(std::rc::Rc::ptr_eq(&dry,&local_slabs(&grid).unwrap()));
 }
 
 #[test]
@@ -1873,7 +1766,7 @@ fn water_runs(
     let corner = |p: [usize; 3]| {
         std::array::from_fn(|i| g.origin[i] + p[i] as f64 * g.cell_size[i])
     };
-    let mut runs: Vec<box_cut::Slab> = Vec::new();
+    let mut runs = Vec::new();
     for x in xs {
         for y in ys.clone() {
             let row = (x * g.shape[1] + y) * g.shape[2];
@@ -1883,38 +1776,19 @@ fn water_runs(
                     z += 1;
                     continue;
                 }
+                if runs.len() == 8192 {
+                    return None;
+                }
                 let start = z;
                 z += 1;
                 while z < zs.end && lake.wet(row + z) {
                     z += 1;
                 }
-                let low = corner([x, y, start]);
-                let high = corner([x + 1, y + 1, z]);
-                // Collapse continuous columns as we scan. A solid lake
-                // should not spend one fragment per row before clipping.
-                if let Some((a,b,_)) = runs.last_mut() {
-                    if a[0] == low[0] && b[0] == high[0] && b[1] == low[1]
-                        && a[2] == low[2] && b[2] == high[2] {
-                        b[1] = high[1];
-                        continue;
-                    }
-                }
-                if runs.len() == 8192 {
-                    // Parallel channels and single-layer lakes can also
-                    // coalesce across X. Bound repeated sorts on noisy grids.
-                    box_cut::merge_slabs(&mut runs, 1);
-                    if runs.len() > 7168 { return None; }
-                }
-                runs.push((low,high,1.));
+                runs.push((corner([x, y, start]), corner([x + 1, y + 1, z]), 1.));
             }
         }
     }
     Some(runs)
-}
-
-fn tank_slabs(boxes: &[Tank], low: Vector, high: Vector) -> Vec<box_cut::Slab> {
-    boxes.iter().copied().filter(|(a,b)|
-        (0..3).all(|i| a[i]<high[i] && b[i]>low[i])).map(|(a,b)| (a,b,1.)).collect()
 }
 
 // Resolve edits within each terrain before combining terrains: a dry edit
@@ -1928,7 +1802,8 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
         water_runs(&lake,ranges)?
     } else {
         match pool(ctx,id) {
-            Some(Pool::Boxes(boxes))=>tank_slabs(&boxes,low,high),
+            Some(Pool::Boxes(boxes))=>boxes.iter().copied().filter(|(a,b)|
+                (0..3).all(|i|a[i]<high[i] && b[i]>low[i])).map(|(a,b)|(a,b,1.)).collect(),
             Some(Pool::Shell(shell)) if shell.overlaps(low,high)=>{
                 let edits=shell.sweep_edits(ctx,id,low,high);
                 if edits.is_empty() {
@@ -1942,73 +1817,23 @@ fn pool_slabs(ctx:&WorldRef,id:&str,low:Vector,high:Vector,
             _=>Vec::new(),
         }
     };
-    with_grid(ctx,id,|grid| apply_water_edits(source,grid,low,high))
-}
-
-// A single lake and a union of lakes must apply the same replacement
-// masks, including large fills that span many more cells than slabs.
-fn apply_water_edits(source: Vec<box_cut::Slab>, grid: Option<&TerrainGrid>,
-    low: Vector, high: Vector) -> Option<Vec<box_cut::Slab>> {
-    let Some(grid) = grid else {
-        let mut runs = source;
-        box_cut::merge_slabs(&mut runs,1);
-        return Some(runs);
-    };
-    let mut edits=Vec::new();
-    let mut liquid=Vec::new();
-    // With no snapshot slabs to subtract, only the final liquid
-    // matters. Reuse the grid's edit-invalidated runs, but never
-    // scan a whole large grid just for a small, cold query.
-    let cached = |slabs: &[box_cut::Slab]| slabs.iter().copied()
-        .filter(|(a,b,_)| (0..3).all(|i| a[i]<high[i] && b[i]>low[i]))
-        .collect::<Vec<_>>();
-    if source.is_empty() {
-        if let Some(Some(slabs)) = grid.water.slabs.get() {
-            return Some(cached(slabs));
+    with_grid(ctx,id,|grid|{
+        let mut edits=Vec::new();
+        let mut liquid=Vec::new();
+        if let Some(grid)=grid {
+            for_each_cell_in_grid_aabb(grid,low,high,|cell,voxel|{
+                let a=cell.map(|n|f64::from(n)*CELL_SIZE);
+                edits.push((a,a.map(|v|v+CELL_SIZE),1.));
+                if let Some((base,top))=layer(voxel) {
+                    let [x,y,z]=a;
+                    liquid.push(([x,y+base,z],[x+CELL_SIZE,y+top,z+CELL_SIZE],1.));
+                }
+                edits.len()<=4096
+            });
+            if edits.len()>4096 {return None;}
         }
-    } else if let (Some(Some(mask)),Some(Some(slabs))) =
-        (grid.water.overrides.get(),grid.water.slabs.get()) {
-        return box_cut::replace_slabs(source,cached(mask),cached(slabs));
-    }
-    for_each_cell_in_grid_aabb(grid,low,high,|cell,voxel|{
-        let a=cell.map(|n|f64::from(n)*CELL_SIZE);
-        if !source.is_empty() {
-            edits.push((a,a.map(|v|v+CELL_SIZE),1.));
-        }
-        if let Some((base,top))=layer(voxel) {
-            let [x,y,z]=a;
-            liquid.push(([x,y+base,z],[x+CELL_SIZE,y+top,z+CELL_SIZE],1.));
-        }
-        edits.len().max(liquid.len())<=4096
-    });
-    if edits.len()>4096 {
-        // All edits replace the entire received cell, even when
-        // only part of it contains liquid. Merge the replacement
-        // mask separately so dry solids still displace old water.
-        drop(edits);
-        drop(liquid);
-        let overlaps = |a:&mut Vector,b:&mut Vector|
-            (0..3).all(|i| a[i]<high[i] && b[i]>low[i]);
-        let mask = grid.water.overrides.get_or_init(|| {
-            let runs = grid_runs(grid, |_| Some((0.,CELL_SIZE)), |_,_| true)?;
-            (runs.len()<=512).then(|| runs.into_boxed_slice())
-        });
-        let mask = if let Some(runs) = mask {
-            cached(runs)
-        } else {
-            grid_runs(grid, |_| Some((0.,CELL_SIZE)), overlaps)?
-        };
-        let water = if let Some(slabs) = local_slabs(grid) {
-            cached(&slabs)
-        } else {
-            local_runs(grid, overlaps)?
-        };
-        return box_cut::replace_slabs(source,mask,water);
-    }
-    if liquid.len()>4096 {
-        return local_slabs(grid).map(|slabs| cached(&slabs));
-    }
-    box_cut::replace_slabs(source,edits,liquid)
+        box_cut::replace_slabs(source,edits,liquid)
+    })
 }
 
 // Share the merged boundary between sensors and solver substeps. Edits
@@ -2067,7 +1892,7 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
         let extra=pool_slabs(ctx,id,low,high,&mut shells)?;
         if shells.len()>ids.len() {ids.push(id.clone());}
         if extra.is_empty() {continue;}
-        slabs=box_cut::union_slabs(slabs,extra)?;
+        slabs=box_cut::replace_slabs(slabs,extra.clone(),extra)?;
         if slabs.len()>8192 {return None;}
     }
     if slabs.len()>512 {return None;}
@@ -2178,6 +2003,7 @@ pub(crate) fn sample_bounds(
             }
             cost = cost.min(grid.len() as u64);
         }
+        let local_cost = cost;
         if let Some(Pool::Shell(shell)) = &pool {
             if shell.drains(lo,hi).next().is_some() {
                 cost += 1;
@@ -2196,12 +2022,6 @@ pub(crate) fn sample_bounds(
             }
         }
         if let Some(Pool::Shell(shell)) = &pool {
-            let needs_shape = sphere.is_some() || cylinder_axis.is_some()
-                || oriented.is_some() || mesh.is_some();
-            let edited = if cost>0 && !sensor && needs_shape {
-                shell.edited_shore(grid,min,max,lo,hi)
-            } else { None };
-            let shell = edited.as_ref().unwrap_or(shell);
             let plane_cut = |upper: Vector, headroom:bool| {
                 let margin = pad.max(1e-9);
                 let lower = min.map(|v| v-margin);
@@ -2245,16 +2065,9 @@ pub(crate) fn sample_bounds(
                 }
                 Some(cap)
             };
-            if cost == 0 || edited.is_some() {
+            if cost == 0 {
                 if let Some(cut) = plane_cut(high,true) { return cut; }
                 if !sensor {
-                    // Spend the face budget on the nearby shore, not distant
-                    // islands. Aligned boxes already use indexed columns.
-                    let local = if needs_shape && shell.faces.len() > 128 {
-                        shell.local_shore(scale3(add3(min,max),0.5),scale3(size,0.5))
-                            .filter(|shore| shore.faces.len() < shell.faces.len())
-                    } else { None };
-                    let shell = local.as_ref().unwrap_or(shell);
                     if let Some((center,r))=sphere {
                         if let Some(wet)=sphere::shell(shell,center,r,omega) { return wet; }
                     }
@@ -2380,7 +2193,7 @@ pub(crate) fn sample_bounds(
         // Wide aligned lakes can exceed the per-cell budget even for a
         // single flat sheet. Use bounded row runs there too, preserving
         // narrow shores and subtracting local edits before sampling.
-        let use_runs = lake.is_some()
+        let use_runs = lake.is_some() && local_cost <= 4096
             && (!aligned || cost > if grid.is_some() { 8192 } else { 4096 });
         let limit = if use_runs {
             262_144
@@ -2415,16 +2228,33 @@ pub(crate) fn sample_bounds(
             cost = slabs.len() as u64;
         } else if (mesh.is_some() || (needs_shape && cost > direct_limit))
             && (sensor || cost > 512)
-            && ((2..=limit).contains(&cost) || !tanks.is_empty())
+            && (2..=limit).contains(&cost)
+            && tanks.is_empty()
         {
-            compact = if !tanks.is_empty() {
-                // Rectilinear mesh pools already have disjoint boxes.
-                // Overlay edits before sampling, including extensions
-                // outside the original shell and cuts inside its banks.
-                apply_water_edits(tank_slabs(tanks,low,high),grid,low,high)
-            } else if let (Some((l, ranges)), true) = (&lake, use_runs) {
-                water_runs(l, ranges.clone())
-                    .and_then(|source| apply_water_edits(source,grid,low,high))
+            compact = if let (Some((l, ranges)), true) = (&lake, use_runs) {
+                water_runs(l, ranges.clone()).and_then(|source| {
+                    let Some(grid) = grid else {
+                        let mut slabs = source;
+                        box_cut::merge_slabs(&mut slabs, 1);
+                        return Some(slabs);
+                    };
+                    let mut edits = Vec::new();
+                    let mut liquid = Vec::new();
+                    for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
+                        let a = cell.map(|n| f64::from(n) * CELL_SIZE);
+                        edits.push((a, a.map(|v| v + CELL_SIZE), 1.));
+                        if let Some((base, top)) = layer(voxel) {
+                            let [x, y, z] = a;
+                            liquid.push((
+                                [x, y + base, z],
+                                [x + CELL_SIZE, y + top, z + CELL_SIZE],
+                                1.,
+                            ));
+                        }
+                        true
+                    });
+                    box_cut::replace_slabs(source, edits, liquid)
+                })
             } else {
                 let mut slabs = Vec::with_capacity(cost as usize);
                 raw_visit(&mut |a, b, sign| slabs.push((a, b, sign)));
@@ -2455,9 +2285,6 @@ pub(crate) fn sample_bounds(
             center, axes: axes_rot(&rotation), half, shape,
         });
         let has_shell = matches!(pool,Some(Pool::Shell(_)));
-        let shell_spin = omega.filter(|_| has_shell && !sensor && sphere.is_none()
-            && cylinder_axis.is_none() && oriented.is_none() && mesh.is_none());
-        let mut shell_load = [0.;3];
         if !sensor && cost > direct_limit && !has_shell {
             return stratified(grid, lake.as_ref().map(|(l, _)| *l), tanks, min, size,
                 sphere, cylinder_axis, oriented, omega,
@@ -2470,12 +2297,6 @@ pub(crate) fn sample_bounds(
         let mut above = 0.;
         let mut contact = [0.; 2];
         let mut shell_touch = None;
-        // Contact and headroom belong to one sensor read. Build the edited
-        // surface lazily and drop it with the query, including failed builds.
-        let sensor_shore = std::cell::OnceCell::new();
-        let edited_surface = |source: &PoolMesh| {
-            sensor_shore.get_or_init(|| source.edited_shore(grid,low,high,lo,hi)).as_ref()
-        };
         // Accumulate moments relative to the body, not the world origin.
         // Otherwise summing many cells can turn a symmetric raft off-center.
         let p: [f64; 3] = std::array::from_fn(|i| min[i] + size[i] * 0.5);
@@ -2486,10 +2307,7 @@ pub(crate) fn sample_bounds(
             let mut accumulate = |a: Vector, b: Vector, sign: f64| {
                 let start = std::array::from_fn(|i| min[i].max(a[i]));
                 let end = std::array::from_fn(|i| max[i].min(b[i]));
-                let cut = shell.integrate_columns::<true>(start,end,shell_spin.map(|w|(w,p)));
-                if shell_spin.is_some() {
-                    shell_load = add3(shell_load,scale3(cut.load,sign));
-                }
+                let cut = shell.columns::<true>(start,end);
                 volume += sign*cut.volume;
                 for i in 0..3 {
                     wet.center[i] += sign*(cut.moment[i]+(start[i]-p[i])*cut.volume);
@@ -2524,23 +2342,7 @@ pub(crate) fn sample_bounds(
             // A partially wet bounding box can enclose a dry part.
             // Keep the exact surface test separate from the volume
             // integral: a tangent point or edge has no displaced volume.
-            let check_surface = sensor && volume < total
-                && (sphere.is_some() || cylinder_axis.is_some() || oriented.is_some() || mesh.is_some());
-            // If the overhead region exhausts the geometry budget, still
-            // try the smaller body region for exact tangent contacts.
-            let shared = if check_surface && cost>0 { edited_surface(shell) } else { None };
-            let edited = if check_surface && cost>0 && shared.is_none_or(|s| s.faces.len()>512) {
-                let top = max.map(|v| v+pad);
-                let end = aabb_cell_bounds(low,top).map_or(hi,|(_,end)|end);
-                shell.edited_shore(grid,low,top,lo,end)
-            } else { None };
-            let local = if check_surface && cost==0 && shell.faces.len()>512 {
-                shell.local_shore(p,scale3(size,0.5))
-            } else { None };
-            let shell = edited.as_ref().or(shared).or(local.as_ref()).unwrap_or(shell);
-            if check_surface && shell.faces.len()<=512
-                && (edited.is_some() || shared.is_some() || (cost==0 && contact[0]>0.)) {
-                if shell.faces.is_empty() { return Immersion::default(); }
+            if sensor && cost==0 && shell.faces.len()<=512 && contact[0]>0. && volume<total {
                 shell_touch = if let Some((part,center,rotation,half))=mesh {
                     box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
                         .and_then(|probe|probe.touches_shell(shell))
@@ -2561,7 +2363,6 @@ pub(crate) fn sample_bounds(
                     };
                     part.and_then(|part|part_queries::shell_contact(&shell.faces,part_queries::ShellProbe::Part(&part)))
                 };
-                if shell_touch == Some(false) { return Immersion::default(); }
             }
             intersects |= volume > 0.;
         }
@@ -2633,10 +2434,6 @@ pub(crate) fn sample_bounds(
                 let part = area * (y1 - y0);
                 volume += part;
                 let mid = [(x0-p[0]) + (x1-p[0]), (y0-p[1]) + (y1-p[1]), (z0-p[2]) + (z1-p[2])];
-                if let Some(w)=shell_spin {
-                    let load=box_load(w,scale3(mid,0.5),[x1-x0,y1-y0,z1-z0]);
-                    shell_load=add3(shell_load,scale3(load,part));
-                }
                 for (m, c) in wet.center.iter_mut().zip(mid) {
                     *m += c * 0.5 * part;
                 }
@@ -2654,7 +2451,6 @@ pub(crate) fn sample_bounds(
         if volume > 0. {
             wet.fraction = (volume / total).min(1.);
             wet.gradient = (wet.gradient / total).max(0.);
-            wet.spin_load = shell_spin.map(|w|center_load(w,shell_load,wet.center,volume));
             wet.center = std::array::from_fn(|i| p[i] + wet.center[i] / volume);
             const FULL: f64 = 1. - 1e-9;
             let shaped = cylinder_axis.is_some() || oriented.is_some() || mesh.is_some();
@@ -2685,56 +2481,6 @@ pub(crate) fn sample_bounds(
             };
             if sensor {
                 let mut covered = above >= size[0] * size[2] * CELL_SIZE * FULL;
-                // In a mesh pool the slab visitor contains only local edits.
-                // Test the body and its projected column against the same
-                // closed surface, including overrides above the body.
-                if let Some(Pool::Shell(source)) = &pool {
-                    if wet.touches && above > 0. && (shaped || sphere.is_some())
-                        && (!covered || wet.fraction < FULL) {
-                        let exact = || -> Option<bool> {
-                            let edited;
-                            let midpoint = scale3(add3(low,high),0.5);
-                            let shore = if cost > 0 {
-                                edited_surface(source)?
-                            } else if source.faces.len()>128 {
-                                edited = source.local_shore(midpoint,scale3(sub3(high,low),0.5))?;
-                                &edited
-                            } else { source.as_ref() };
-                            let (shape,rotation,half) = if let Some(b) = oriented {
-                                (b.shape,std::array::from_fn(|i|b.axes[i%3][i/3]),b.half)
-                            } else if let Some((_,_,rot,h)) = mesh {
-                                (1,rot,h)
-                            } else if let Some(axis) = cylinder_axis {
-                                let mut rot = IDENTITY_ROT;
-                                for row in [0,3,6] { rot.swap(row,row+axis); }
-                                let mut h = scale3(size,0.5);
-                                h.swap(0,axis);
-                                (2,rot,h)
-                            } else { (0,IDENTITY_ROT,scale3(size,0.5)) };
-                            let local = match mesh {
-                                Some((id,..)) => Some(FixedGeometry::local(ctx,id)?),
-                                None => None,
-                            };
-                            if wet.fraction < FULL {
-                                let body = shore.owned_with_slabs(&Default::default(),shape,p,
-                                    &rotation,scale3(half,2.),local.as_ref(),None,&[])?;
-                                if body.fraction < FULL { return Some(false); }
-                            }
-                            if covered { return Some(true); }
-                            if sphere.is_some() || cylinder_axis == Some(1) {
-                                let top = [p[0],max[1]+CELL_SIZE*0.5,p[2]];
-                                return tilted::shell(shore,top,[0.,1.,0.],CELL_SIZE*0.5,half[1],None)
-                                    .map(|column|column.fraction>=FULL);
-                            }
-                            let body = box_cut::Bounds {shape,center:p,axes:axes_rot(&rotation),half};
-                            body.shell_overhead(local.as_ref(),max[1],shore,&[],scale3(size,0.5))
-                        };
-                        if let Some(submerged) = exact() {
-                            wet.submerged = submerged;
-                            return wet;
-                        }
-                    }
-                }
                 if !covered && above > 0. && cost <= 512 && (sphere.is_some() || cylinder_axis == Some(1)) {
                     // The overhead column has the same disk as the silhouette.
                     let top = [p[0], max[1] + CELL_SIZE * 0.5, p[2]];

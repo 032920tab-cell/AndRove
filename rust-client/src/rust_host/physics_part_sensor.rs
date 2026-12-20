@@ -104,26 +104,6 @@ fn floor_offsets(ctx: &world::WorldRef, part: &str, rot: [f64; 9], size: Point)
     (bottom, offsets)
 }
 
-// Only when a closer support is still possible. These points lie inside
-// the existing search envelope, even for a quarter-turned block.
-fn edge_midpoints(shape: u8, rot: [f64;9], size: Point) -> impl Iterator<Item=Point> {
-    let mut axes = [[0.;3];2];
-    if shape == 1 {
-        if let Some(vertical) = (0..3).find(|&i| rot[i].abs()<1e-7 && rot[6+i].abs()<1e-7) {
-            for (j,axis) in axes.iter_mut().enumerate() {
-                let i = (vertical+j+1)%3;
-                *axis = scale3([rot[i],0.,rot[6+i]],size[i]*0.45);
-            }
-        }
-    } else if shape == 2 && rot[3].abs()<1e-7 {
-        // Use the axle and its horizontal perpendicular, not the local
-        // Y/Z directions, so the rays do not move with barrel spin.
-        axes[0] = scale3([rot[0],0.,rot[6]],size[0]*0.45);
-        axes[1] = scale3([-rot[6],0.,rot[0]],size[1].min(size[2])*0.45);
-    }
-    axes.into_iter().filter(|v| *v != [0.;3]).flat_map(|v| [v,scale3(v,-1.)])
-}
-
 struct MeshFootprint {
     center: bool,
     bottom: f64,
@@ -230,7 +210,7 @@ fn probe(ctx: &world::WorldRef, id: &str) -> mlua::Result<Option<Hit>> {
     if !world::is_a(ctx, &part, "BasePart") {
         return Ok(None);
     }
-    let Some(root) = joint_graph::sensor_root(ctx, &part)? else {
+    let Some(root) = joint_graph::world_root(ctx, &part) else {
         return Ok(None);
     };
     let Some((p, rot)) = read_part_frame(ctx, &part) else {
@@ -270,8 +250,6 @@ pub(super) fn probe_at(
     };
     let mut ray = geometry::sensor_rays(ctx, root, filter, reach, moving)?;
     let mut cast = |origin, dir, corner| -> mlua::Result<Option<Hit>> {
-        #[cfg(test)]
-        FLOOR_RAYS.with(|n| n.set(n.get()+1));
         Ok(ray(origin, dir, corner)?.map(|hit| {
             let pos = add3(origin, scale3(dir, hit.distance));
             (hit, pos)
@@ -288,9 +266,10 @@ pub(super) fn probe_at(
         for (i, y) in cuts[..=count].iter_mut().enumerate() {
             *y = base + height * i as f64 / count as f64;
         }
-        let (n, has_truss) = geometry::ladder_cuts(ctx, root, filter, [p[0],base,p[2]], dir, reach,
-            moving, &mut cuts, count+1)?;
-        let cuts = &cuts[..n];
+        let (extra, has_truss) = geometry::ladder_cuts(ctx, [p[0],base,p[2]], dir, reach, height,
+            moving, &mut cuts[count+1..]);
+        let cuts = &mut cuts[..=count+extra];
+        if extra > 0 { cuts.sort_unstable_by(f64::total_cmp); }
         let mut scan = LadderScan::new(has_truss);
         for pair in cuts.windows(2) {
             let spacing = pair[1] - pair[0];
@@ -329,83 +308,30 @@ pub(super) fn probe_at(
         single = load_mesh(ctx, part).and_then(|m| project_mesh(&m, rot));
         single.as_ref()
     } else { None };
-    let mut best = if mesh.is_none_or(|m| m.center) { cast(p, down, false)? } else { None };
+    if mesh.is_none_or(|m| m.center) {
+        if let Some(hit) = cast(p, down, false)? {
+            return Ok(Some(hit));
+        }
+    }
     let Some(size) = read_part_size(ctx, &part) else {
-        return Ok(best);
+        return Ok(None);
     };
-    // A longer search must not hide a nearer ledge. Stop as soon as
-    // the foot touches a floor: any higher corner hit is a side wall.
-    let touching = |bottom: f64, best: &Option<Hit>| best.as_ref()
-        .is_some_and(|b| b.0.distance <= bottom + 1e-7 * bottom.max(1.));
-    // Include the exact search limit after a miss. Only a level
-    // center hit can safely shorten the footprint query.
-    let lower = |bottom: f64, best: &Option<Hit>| match best {
-        None => Some(p[1]-reach),
-        Some((hit,point)) if hit.normal == [0.,1.,0.] =>
-            Some(point[1]+5e-8*bottom.max(1.)),
-        _ => None,
-    };
-    let mut check = |bottom: f64, offset: Point, best: &mut Option<Hit>| -> mlua::Result<()> {
+    let mut best: Option<Hit> = None;
+    let mut check = |bottom: f64, offset: Point| -> mlua::Result<()> {
         if let Some(hit) = cast([p[0] + offset[0], p[1], p[2] + offset[2]], down, true)? {
-            let eps = 1e-7 * bottom.max(1.);
-            if hit.0.distance + eps >= bottom && best.as_ref().is_none_or(|b| {
-                let n = b.0.normal;
-                if n[1] > 1e-6 && n[1] < 1. - 1e-9 && dot3(hit.0.normal,n) > 1. - 1e-7 {
-                    // Parallel ramps can be split across parts or terrain
-                    // cells. Compare plane separation, not the rise between
-                    // ray origins. Allow float32 pose error along the normal.
-                    let scale = (0..3).map(|i| n[i].abs() * b.1[i].abs().max(hit.1[i].abs()))
-                        .sum::<f64>();
-                    dot3(sub3(hit.1,b.1),n) > eps.max(2. * f32::EPSILON as f64 * scale)
-                } else {
-                    hit.0.distance + eps < b.0.distance
-                }
-            }) {
-                *best = Some(hit);
+            if hit.0.distance + 1e-7 * bottom.max(1.) >= bottom
+                && best.as_ref().is_none_or(|b| hit.0.distance < b.0.distance)
+            {
+                best = Some(hit);
             }
         }
         Ok(())
     };
     if let Some(mesh) = mesh {
-        if touching(mesh.bottom,&best) { return Ok(best); }
-        if let Some(y) = lower(mesh.bottom,&best) {
-            // Collision vertices can extend beyond the authored part size.
-            // Bound exactly the rays we are about to cast.
-            let mut low = [f64::INFINITY,y,f64::INFINITY];
-            let mut high = [f64::NEG_INFINITY,p[1],f64::NEG_INFINITY];
-            for offset in &mesh.points[..mesh.count] {
-                for axis in [0,2] {
-                    let x = p[axis] + offset[axis];
-                    low[axis] = low[axis].min(x);
-                    high[axis] = high[axis].max(x);
-                }
-            }
-            if !filter.may_have_floor(ctx,low,high,moving) { return Ok(best); }
-        }
-        for &offset in &mesh.points[..mesh.count] {
-            if touching(mesh.bottom,&best) { break; }
-            check(mesh.bottom, offset, &mut best)?;
-        }
+        for &offset in &mesh.points[..mesh.count] { check(mesh.bottom, offset)?; }
     } else {
         let (bottom, offsets) = floor_offsets(ctx, part, rot, size);
-        if touching(bottom,&best) { return Ok(best); }
-        if let Some(y) = lower(bottom,&best) {
-            let span = world_extents(&rot,scale3(size,0.5));
-            let low = [p[0]-span[0],y,p[2]-span[2]];
-            let high = [p[0]+span[0],p[1],p[2]+span[2]];
-            if !filter.may_have_floor(ctx,low,high,moving) { return Ok(best); }
-        }
-        for offset in offsets {
-            if touching(bottom,&best) { return Ok(best); }
-            check(bottom, offset, &mut best)?;
-        }
-        if !touching(bottom,&best) {
-            let shape = geometry::simulation_shape(&ctx.borrow(), part);
-            for offset in edge_midpoints(shape,rot,size) {
-                check(bottom, offset, &mut best)?;
-                if touching(bottom,&best) { break; }
-            }
-        }
+        for offset in offsets { check(bottom, offset)?; }
     }
     Ok(best)
 }
@@ -416,7 +342,6 @@ thread_local! {
     pub(super) static MESH_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LADDER_RAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static FLOOR_RAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
@@ -511,36 +436,6 @@ pub(super) fn install(ctx: &world::WorldRef) {
 #[cfg(test)]
 mod checks {
     use super::*;
-    #[test]
-    fn ladder_dimensions_clamp_before_readback_and_change_notifications() {
-        let (lua, ctx, sched) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local p=Instance.new("Part",workspace)
-            p.Anchored=true
-            p.Position=Vector3.new(0,20,0)
-            local s=Instance.new("ControllerPartSensor",p)
-            assert(s.LadderSearchHeight==6 and s.LadderSearchOffset==5)
-            events={}
-            for _,key in {"LadderSearchHeight","LadderSearchOffset"} do
-                events[key]=0
-                s:GetPropertyChangedSignal(key):Connect(function() events[key]+=1 end)
-                s[key]=-3
-                assert(s[key]==0,key.." read back "..tostring(s[key]))
-                s[key]=-10
-                assert(s[key]==0)
-            end
-            s.SensorMode=Enum.SensorMode.Ladder
-            s.SearchDistance=4
-            local lo,hi=s:GetExtents()
-            assert(lo==p.Position and hi==p.Position)
-            s.LadderSearchHeight=2.5
-            lo,hi=s:GetExtents()
-            assert(lo.Y==20 and hi.Y==22.5)
-        "#).exec().unwrap();
-        tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
-        lua.load("assert(events.LadderSearchHeight==2 and events.LadderSearchOffset==1)").exec().unwrap();
-    }
-
     #[test]
     fn extents_follow_floor_and_ladder_search_geometry() {
         let (lua, _, _) = tests::setup_world(vec![]);
@@ -682,30 +577,6 @@ mod checks {
     }
 
     #[test]
-    fn empty_ladder_skips_rays_until_a_truss_enters_range() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local root = Instance.new("Part",workspace)
-            root.Anchored,root.Position = true,Vector3.new(0,30,0)
-            sensor = Instance.new("ControllerPartSensor",root)
-            sensor.SensorMode = Enum.SensorMode.Ladder
-            sensor.LadderSearchOffset,sensor.SearchDistance,sensor.LadderSearchHeight = 2,5,5
-        "#).exec().unwrap();
-        LADDER_RAYS.with(|n| n.set(0));
-        lua.load("assert(sensor.SensedPart == nil)").exec().unwrap();
-        assert_eq!(LADDER_RAYS.with(|n| n.get()),0);
-        lua.load(r#"
-            truss = Instance.new("TrussPart",workspace)
-            truss.Anchored,truss.Size,truss.Position = true,Vector3.new(2,8,2),Vector3.new(0,30,-3)
-            assert(sensor.SensedPart == truss)
-            truss.Position = Vector3.new(10,30,-3)
-        "#).exec().unwrap();
-        LADDER_RAYS.with(|n| n.set(0));
-        lua.load("assert(sensor.SensedPart == nil)").exec().unwrap();
-        assert_eq!(LADDER_RAYS.with(|n| n.get()),0);
-    }
-
-    #[test]
     fn ladder_scan_stops_at_rungs_when_truss_is_out_of_reach() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"
@@ -762,109 +633,6 @@ mod checks {
     }
 
     #[test]
-    fn tapered_rungs_use_the_thin_end_at_the_sensor() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local root=Instance.new("Part",workspace)
-            local s=Instance.new("ControllerPartSensor",root)
-            s.SensorMode=Enum.SensorMode.Ladder
-            s.SearchDistance,s.LadderSearchHeight,s.LadderSearchOffset=4,6,0
-            for class,sign in {WedgePart=1,CornerWedgePart=-1} do
-                local function rung(y)
-                    local p=Instance.new(class,workspace)
-                    p.Anchored,p.Size=true,Vector3.new(.25,1,2)
-                    p.CFrame=CFrame.new(0,y,-2)*CFrame.Angles(0,sign*math.pi/2,0)
-                    return p
-                end
-                local lo,hi=rung(21.5),rung(22.5)
-                for _,x in {-.94,-.8,.94,-1.01} do
-                    root.Position=Vector3.new(x,20,0)
-                    local expected=if x>=-1 and x<0 then lo else nil
-                    assert(s.SensedPart==expected,class.." at "..x)
-                end
-                lo:Destroy()
-                hi:Destroy()
-            end
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn ball_ladder_tracks_pitch_lateral_offset_and_reach() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local function rung(y)
-                local p=Instance.new("Part",workspace)
-                p.Shape=Enum.PartType.Ball
-                p.Anchored,p.Size,p.Position=true,Vector3.new(.125,.125,.125),Vector3.new(0,y,-2)
-                return p
-            end
-            local lo,hi=rung(21),rung(22)
-            local root=Instance.new("Part",workspace)
-            local s=Instance.new("ControllerPartSensor",root)
-            s.SensorMode=Enum.SensorMode.Ladder
-            s.LadderSearchHeight,s.LadderSearchOffset=6,0
-            for _,slope in {0,.25,-.25} do
-                for _,x in {0,.04,-.06,.07} do
-                    root.CFrame=CFrame.new(x,20,0)*CFrame.Angles(math.atan(slope),0,0)
-                    s.SearchDistance=3
-                    local expected=if math.abs(x)<.0625 then lo else nil
-                    assert(s.SensedPart==expected,"slope "..slope.." x "..x)
-                    s.SearchDistance=1.9
-                    assert(not s.SensedPart)
-                end
-            end
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn cylinder_ladder_does_not_depend_on_sample_grid_alignment() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local function rung(y)
-                local p=Instance.new("Part",workspace)
-                p.Shape=Enum.PartType.Cylinder
-                p.Anchored,p.Size,p.Position=true,Vector3.new(4,.125,.125),Vector3.new(0,y,-2)
-                return p
-            end
-            local lo,hi=rung(21),rung(22)
-            local root=Instance.new("Part",workspace)
-            local s=Instance.new("ControllerPartSensor",root)
-            s.SensorMode=Enum.SensorMode.Ladder
-            s.SearchDistance,s.LadderSearchHeight,s.LadderSearchOffset=4,6,0
-            for i=-8,8 do
-                root.Position=Vector3.new(0,20+i/128,0)
-                assert(s.SensedPart==lo,"missed round rung at offset "..i)
-            end
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn ladder_sensor_tracks_slanted_cylinder_rungs() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local function rung(y)
-                local p=Instance.new("Part",workspace)
-                p.Shape=Enum.PartType.Cylinder
-                p.Anchored,p.Size=true,Vector3.new(8,.0625,.0625)
-                p.CFrame=CFrame.new(0,y,-2)*CFrame.Angles(0,0,.4)
-                return p
-            end
-            local lo,hi=rung(21),rung(22)
-            local root=Instance.new("Part",workspace)
-            local s=Instance.new("ControllerPartSensor",root)
-            s.SensorMode=Enum.SensorMode.Ladder
-            s.SearchDistance,s.LadderSearchHeight,s.LadderSearchOffset=4,6,0
-            for _,x in {0,.5,-.5} do
-                root.Position=Vector3.new(x,20,0)
-                assert(s.SensedPart==lo,"missed cylinder at "..x)
-                assert(math.abs(s.HitFrame.Position.Y-21-math.tan(.4)*x)<.02)
-            end
-            hi.Position=Vector3.new(0,24,-2)
-            assert(not s.SensedPart)
-        "#).exec().unwrap();
-    }
-
-    #[test]
     fn slanted_rungs_use_the_height_at_the_sensor() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"
@@ -915,85 +683,6 @@ mod checks {
                         assert(not s.SensedPart, "accepted oversized gap")
                     end
                 end
-            end
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn ladder_sensor_resolves_thin_rungs_inside_a_single_mesh() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local v=Vector3.new
-            local model=Instance.new("Model")
-            for _,y in {-0.5,0.5} do
-                local p=Instance.new("Part",model)
-                p.Anchored,p.Size,p.Position=true,v(4,.0625,.5),v(0,y,0)
-            end
-            local ladder=game:GetService("GeometryService"):BakeToMeshAsync(model)
-            ladder.Anchored,ladder.Parent=true,workspace
-            local root=Instance.new("Part",workspace)
-            root.Anchored=true
-            local s=Instance.new("ControllerPartSensor",root)
-            s.LadderSearchHeight,s.LadderSearchOffset,s.SearchDistance=64,0,4
-            for _,angle in {0,.65} do
-                root.CFrame=CFrame.new(0,20,0)*CFrame.Angles(0,angle,0)
-                ladder.CFrame=root.CFrame*CFrame.new(0,1.5,-2)
-                for _,mode in {Enum.SensorMode.Ladder,Enum.SensorMode.ClassicLadder} do
-                    s.SensorMode=mode
-                    assert(s.SensedPart==ladder,"missed mesh rungs")
-                    assert(math.abs(s.HitFrame.Position.Y-21)<.032)
-                end
-                ladder.CFrame=root.CFrame*CFrame.new(0,1.5,-6)
-                assert(s.SensedPart==nil)
-            end
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn diagonal_ladder_scan_skips_side_clutter() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local v=Vector3.new
-            local function part(x,y,z)
-                local p=Instance.new("Part",workspace)
-                p.Anchored,p.Size,p.Position=true,v(1,.0625,.25),v(x,y,z)
-                return p
-            end
-            local root=part(0,20,0)
-            root.CFrame=CFrame.lookAt(root.Position,v(3,20,-4))
-            for i=1,100 do part(2,26+i*.25,-.25) end
-            local lower=part(1.5,21,-2)
-            part(1.5,22,-2)
-            local s=Instance.new("ControllerPartSensor",root)
-            s.SensorMode=Enum.SensorMode.Ladder
-            s.LadderSearchHeight,s.LadderSearchOffset,s.SearchDistance=64,0,4
-            assert(s.SensedPart==lower,"off-axis blocks crowded out diagonal ladder")
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn ladder_scan_ignores_decorations_and_repeated_edges_before_thin_rungs() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local v=Vector3.new
-            local function part(x,y,z)
-                local p=Instance.new("Part",workspace)
-                p.Anchored,p.Size,p.Position=true,v(3,.0625,.5),v(x,y,z)
-                return p
-            end
-            for i,kind in {"ghost","stack"} do
-                local x=i*20
-                local root=part(x,20,0)
-                for j=1,100 do
-                    local p=part(x,if kind=="ghost" then 26+j*.25 else 35,-2)
-                    p.CanCollide=kind=="stack"
-                end
-                local lower=part(x,21,-2)
-                part(x,22,-2)
-                local s=Instance.new("ControllerPartSensor",root)
-                s.SensorMode=Enum.SensorMode.Ladder
-                s.LadderSearchHeight,s.LadderSearchOffset,s.SearchDistance=64,0,4
-                assert(s.SensedPart==lower,"missed thin rung: "..kind)
             end
         "#).exec().unwrap();
     }
@@ -1104,40 +793,6 @@ mod checks {
     }
 
     #[test]
-    fn split_mesh_foot_skips_empty_space_and_refreshes_without_a_center_ray() {
-        let (lua, _, _) = tests::setup_world(vec![json!({
-            "id":"feet","class_name":"UnionOperation","name":"Feet","parent":"ws",
-            "properties":{"Anchored":true,"Size":{"$vector3":[24,2,8]},
-                "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}}
-        })]);
-        lua.load(r#"
-            local foot=workspace.Feet
-            foot.CFrame=CFrame.new(0,20,0)*CFrame.Angles(0,.4,0)
-            sensor=Instance.new("ControllerPartSensor",foot)
-            sensor.SearchDistance=5
-        "#).exec().unwrap();
-        FLOOR_RAYS.with(|n| n.set(0));
-        lua.load("assert(sensor.SensedPart==nil)").exec().unwrap();
-        assert_eq!(FLOOR_RAYS.with(|n| n.get()),0);
-        lua.load(r#"
-            local foot=workspace.Feet
-            edge=Instance.new("Part",workspace)
-            edge.Anchored=true
-            edge.Size=Vector3.one
-            edge.Position=foot.CFrame*Vector3.new(12,-5.5,4)
-            assert(sensor.SensedPart==edge,"new support at reach boundary")
-            edge.Position=Vector3.new(0,18,0)
-            assert(sensor.SensedPart==nil,"gap")
-            edge.Position=foot.CFrame*Vector3.new(-12,-2,-4)
-            assert(sensor.SensedPart==edge,"moved support")
-            edge:Destroy()
-        "#).exec().unwrap();
-        FLOOR_RAYS.with(|n| n.set(0));
-        lua.load("assert(sensor.SensedPart==nil)").exec().unwrap();
-        assert_eq!(FLOOR_RAYS.with(|n| n.get()),0);
-    }
-
-    #[test]
     fn mesh_floor_sensor_skips_gaps_and_tracks_rotated_feet() {
         let (lua, _, _) = tests::setup_world(vec![json!({
             "id":"feet","class_name":"UnionOperation","name":"Feet","parent":"ws",
@@ -1243,183 +898,6 @@ mod checks {
     }
 
     #[test]
-    fn airborne_sensor_skips_empty_space_but_keeps_reach_boundary_and_weld_filters() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local foot=Instance.new("Part",workspace)
-            foot.Anchored=true
-            foot.Size=Vector3.new(4,2,4)
-            foot.Position=Vector3.new(0,20,0)
-            sensor=Instance.new("ControllerPartSensor",foot)
-            sensor.SearchDistance=5
-            for i=1,12 do
-                local child=Instance.new("Part",workspace)
-                child.Size=Vector3.one*.2
-                child.Position=foot.Position-Vector3.yAxis*(1+i*.25)
-                local weld=Instance.new("WeldConstraint",child)
-                weld.Part0,weld.Part1=foot,child
-            end
-        "#).exec().unwrap();
-        FLOOR_RAYS.with(|n| n.set(0));
-        lua.load("assert(sensor.SensedPart==nil)").exec().unwrap();
-        assert_eq!(FLOOR_RAYS.with(|n| n.get()),1);
-        lua.load(r#"
-            local edge=Instance.new("Part",workspace)
-            edge.Size=Vector3.new(.2,1,.2)
-            edge.Anchored=true
-            edge.Position=Vector3.new(1.8,14.5,0)
-            assert(sensor.SensedPart==edge,"exact reach")
-            edge.Position-=Vector3.yAxis*.01
-            assert(sensor.SensedPart==nil,"beyond reach")
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn flat_floor_uses_one_ray_until_a_moving_ledge_enters_the_footprint() {
-        let (lua, ctx, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            foot=Instance.new("Part",workspace)
-            foot.Anchored=true
-            foot.Size=Vector3.new(4,2,4)
-            foot.Position=Vector3.new(0,5,0)
-            sensor=Instance.new("ControllerPartSensor",foot)
-            sensor.SearchDistance=6
-            tile=Instance.new("Part",workspace)
-            tile.Size=Vector3.new(.2,1,.2)
-            tile.Position=Vector3.new(80,3.5,0)
-        "#).exec().unwrap();
-        let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
-        let (sensor,foot,tile) = (id("sensor"),id("foot"),id("tile"));
-        let mut scene = geometry::SensorScene::default();
-        scene.displaced.insert(&tile);
-        scene.poses.push(geometry::SensorPose {
-            id:&tile, owner:1, member:0, pos:[80.,3.5,0.], rot:IDENTITY_ROT, radius:1.,
-        });
-        let mut cache = None;
-        for x in [80.,1.8,80.] {
-            scene.poses[0].pos[0]=x;
-            FLOOR_RAYS.with(|n| n.set(0));
-            let (hit,_) = probe_at(&ctx,&sensor,"ws",&foot,[0.,5.,0.],IDENTITY_ROT,
-                Some((&scene,0,&mut cache,None))).unwrap().unwrap();
-            if x==80. {
-                assert_eq!(hit.id,"floor");
-                assert_eq!(FLOOR_RAYS.with(|n| n.get()),1);
-            } else {
-                assert_eq!(hit.id,tile);
-            }
-        }
-    }
-
-    #[test]
-    fn continuous_ramp_seams_keep_the_center_material_until_a_real_step() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local v=Vector3.new
-            local function block(size,material)
-                local p=Instance.new("Part",workspace)
-                p.Anchored=true
-                p.Size=size
-                p.Material=material
-                return p
-            end
-            local foot=block(v(4,2,4),Enum.Material.Plastic)
-            local a=block(v(8,1,10),Enum.Material.Slate)
-            local b=block(a.Size,Enum.Material.Wood)
-            local s=Instance.new("ControllerPartSensor",foot)
-            s.SearchDistance=6
-            for _,x in {0,1024} do
-                for _,sign in {-1,1} do
-                    local frame=CFrame.new(x,20,0)*CFrame.Angles(0,0,sign*.25)
-                    foot.Position=v(x,24,0)
-                    a.CFrame=frame*CFrame.new(-3*sign,-.5,0)
-                    b.CFrame=frame*CFrame.new(5*sign,-.5,0)
-                    assert(s.SensedPart==a and s.SensedMaterial==Enum.Material.Slate,"coplanar seam")
-                    assert((s.HitFrame.Position-v(x,20,0)).Magnitude<.0002)
-                    b.CFrame+=v(0,.02,0)
-                    assert(s.SensedPart==b and s.SensedMaterial==Enum.Material.Wood,"raised seam")
-                    b.CFrame-=v(0,.04,0)
-                    assert(s.SensedPart==a,"downward step hidden by slope")
-                    a.CFrame=frame*CFrame.new(3*sign,-.5,0)
-                    b.CFrame=frame*CFrame.new(-5*sign,-.5,0)+v(0,.02,0)
-                    assert(s.SensedPart==b,"upward step on downhill side")
-                end
-            end
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn closer_foot_support_wins_over_lower_center_floor() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local v=Vector3.new
-            local foot=Instance.new("Part",workspace)
-            foot.Anchored=true
-            foot.Size=v(4,2,4)
-            foot.Position=v(0,5,0)
-            local sensor=Instance.new("ControllerPartSensor",foot)
-            sensor.SearchDistance=6
-            local function tile(x,y,z)
-                local p=Instance.new("Part",workspace)
-                p.Anchored=true
-                p.Size=v(.25,1,.25)
-                p.Position=v(x,y-.5,z)
-                p.Material=Enum.Material.Slate
-                return p
-            end
-            local corner=tile(1.8,2,1.8)
-            assert(sensor.SensedPart==corner,"corner above center")
-            local edge=tile(1.8,4,0)
-            assert(sensor.SensedPart==edge,"edge above corner")
-            assert(sensor.HitFrame.Position.Y==4 and sensor.SensedMaterial==Enum.Material.Slate)
-            edge.CanCollide=false
-            assert(sensor.SensedPart==corner)
-            corner.Position=v(1.8,-.5,1.8)
-            assert(sensor.SensedPart==workspace.Baseplate and sensor.HitFrame.Position==Vector3.zero)
-            corner.Position=v(1.8,4,1.8)
-            assert(sensor.SensedPart==workspace.Baseplate,"side wall")
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn narrow_support_under_edge_midpoints_tracks_rotated_feet_and_weld_filters() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local v=Vector3.new
-            local foot=Instance.new("Part",workspace)
-            local support=Instance.new("Part",workspace)
-            foot.Anchored,support.Anchored=true,false
-            support.Size=v(.2,1,.2)
-            local sensor=Instance.new("ControllerPartSensor",foot)
-            sensor.SearchDistance=4
-            local weld=Instance.new("WeldConstraint",foot)
-            weld.Enabled=false
-            weld.Part0,weld.Part1=foot,support
-            for _,mode in {Enum.SensorMode.Floor,Enum.SensorMode.ClassicFloor} do
-                sensor.SensorMode=mode
-                for _,shape in {Enum.PartType.Block,Enum.PartType.Cylinder} do
-                    foot.Shape=shape
-                    foot.Size=v(6,2,2)
-                    for _,yaw in {0,.7} do
-                        local pose=CFrame.new(0,20,0)*CFrame.Angles(0,yaw,0)
-                        foot.CFrame=pose
-                        for _,offset in {v(2.7,0,0),v(-2.7,0,0),v(0,0,.9),v(0,0,-.9)} do
-                            support.Position=pose*offset-v(0,1.5,0)
-                            assert(sensor.SensedPart==support,tostring(shape).." "..tostring(offset))
-                            assert((sensor.HitFrame.Position-(pose*offset-v(0,1,0))).Magnitude<.001)
-                            weld.Enabled=true
-                            assert(support.AssemblyRootPart==foot,"weld not active")
-                            assert(sensor.SensedPart==nil,"own assembly")
-                            weld.Enabled=false
-                            support.Position=pose*offset-v(0,1,0)
-                            assert(sensor.SensedPart==nil,"side wall")
-                        end
-                    end
-                end
-            end
-        "#).exec().unwrap();
-    }
-
-    #[test]
     fn tipped_floor_sensor_uses_world_down_and_the_supporting_face() {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(r#"
@@ -1449,54 +927,6 @@ mod checks {
                 check(v(4,2,2), CFrame.Angles(-math.pi/2,0,0))
             end
         "#).exec().unwrap();
-    }
-
-    #[test]
-    fn moving_ladder_reuses_local_mesh_but_resamples_each_pose() {
-        let (lua, ctx, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            local v=Vector3.new
-            local model=Instance.new("Model")
-            for _,y in {-.5,.5} do
-                local p=Instance.new("Part",model)
-                p.Size,p.Position=v(4,.0625,.5),v(0,y,0)
-            end
-            ladder=game:GetService("GeometryService"):BakeToMeshAsync(model)
-            ladder.CFrame=CFrame.new(60,30,10)*CFrame.Angles(0,1,0)
-            ladder.Parent=workspace
-            root=Instance.new("Part",workspace)
-            root.Position=v(0,20,0)
-            sensor=Instance.new("ControllerPartSensor",root)
-            sensor.SensorMode=Enum.SensorMode.Ladder
-            sensor.LadderSearchHeight,sensor.LadderSearchOffset,sensor.SearchDistance=64,0,4
-        "#).exec().unwrap();
-        let id = |name: &str| world::instance_id(&lua.globals().get::<Value>(name).unwrap()).unwrap();
-        let (sensor, root, ladder) = (id("sensor"), id("root"), id("ladder"));
-        geometry::LADDER_DECODES.with(|n| n.set(0));
-        for step in 1..=2 {
-            let mut scene = geometry::SensorScene::default();
-            scene.displaced.insert(&ladder);
-            scene.poses.push(geometry::SensorPose {
-                id: &ladder, owner: 1, member: 0, pos: [0.,21.5,-2.],
-                rot: IDENTITY_ROT, radius: 2.2,
-            });
-            let mut filter = None;
-            for x in [50.,0.,0.,50.,0.] {
-                scene.poses[0].pos[0] = x;
-                scene.poses[0].pos[1] += 1.;
-                let hit = probe_at(&ctx, &sensor, "ws", &root, [0.,20.,0.], IDENTITY_ROT,
-                    Some((&scene,0,&mut filter,None))).unwrap();
-                if x != 0. {
-                    assert!(hit.is_none());
-                } else {
-                    let (hit,point) = hit.expect("missed moving ladder");
-                    assert_eq!(hit.id,ladder);
-                    assert!((point[1]-scene.poses[0].pos[1]+0.5).abs()<0.032);
-                }
-                let expected = if scene.poses[0].pos[1] == 22.5 { step-1 } else { step };
-                assert_eq!(geometry::LADDER_DECODES.with(|n| n.get()),expected);
-            }
-        }
     }
 
     #[test]

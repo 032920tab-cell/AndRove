@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Rove" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#F5A623</item>
+        <item name="colorSecondary">#2A2A2E</item>
+        <item name="android:statusBarColor">#121214</item>
+        <item name="android:navigationBarColor">#121214</item>
+        <item name="android:windowBackground">#121214</item>
+    </style>
+</resources>

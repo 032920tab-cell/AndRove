@@ -7,8 +7,8 @@ use super::{
 use mlua::{Lua, MultiValue, Result, Value};
 use serde_json::Value as Json;
 use std::{
-    cell::{OnceCell, RefCell},
-    collections::{HashMap, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -38,8 +38,6 @@ const PORTS: &[(&str, Pins, Pins)] = &[
     ("AudioDeviceInput", &[], OUT),
     ("AudioListener", &[], OUT),
     ("AudioPlayer", &[], OUT),
-    ("AudioStreamWriter", &[], OUT),
-    ("AudioStreamReader", IN, &[]),
     ("AudioWindSynthesizer", &[], OUT),
     ("VideoPlayer", &[], OUT),
     ("VideoDisplay", IN, &[]),
@@ -113,54 +111,7 @@ fn candidate(w: &World, wire: &str) -> Option<Edge> {
     })
 }
 
-// Immutable wire order keeps signal and mix ordering deterministic. Each
-// direction costs four bytes per accepted wire, only when first queried.
-struct Graph {
-    wires: Box<[(String, Edge)]>,
-    by_target: OnceCell<Box<[u32]>>,
-    by_source: OnceCell<Box<[u32]>>,
-}
-
-impl FromIterator<(String, Edge)> for Graph {
-    fn from_iter<T: IntoIterator<Item=(String, Edge)>>(iter: T) -> Self {
-        let mut wires: Box<[_]> = iter.into_iter().collect();
-        wires.sort_unstable_by(|a,b| a.0.cmp(&b.0));
-        Self { wires, by_target: OnceCell::new(), by_source: OnceCell::new() }
-    }
-}
-
-impl Graph {
-    fn get(&self, id: &str) -> Option<&Edge> {
-        self.wires.binary_search_by(|(wire,_)| wire.as_str().cmp(id))
-            .ok().map(|i| &self.wires[i].1)
-    }
-
-    fn index(&self, source: bool) -> &[u32] {
-        let slot = if source { &self.by_source } else { &self.by_target };
-        slot.get_or_init(|| {
-            #[cfg(test)]
-            INDEX_BUILDS.with(|n| n.set(n.get()+1));
-            // The world's node limit is well below u32::MAX.
-            let mut order: Box<[_]> = (0..self.wires.len() as u32).collect();
-            order.sort_unstable_by_key(|&i| (self.endpoint(i,source),i));
-            order
-        })
-    }
-
-    fn endpoint(&self, i: u32, source: bool) -> &str {
-        let edge = &self.wires[i as usize].1;
-        if source { &edge.source } else { &edge.target }
-    }
-
-    fn at(&self, id: &str, source: bool) -> impl Iterator<Item=&(String, Edge)> {
-        let order = self.index(source);
-        let start = order.partition_point(|&i| self.endpoint(i,source) < id);
-        let rest = &order[start..];
-        let count = rest.partition_point(|&i| self.endpoint(i,source) == id);
-        rest[..count].iter().map(|&i| &self.wires[i as usize])
-    }
-}
-
+type Graph = BTreeMap<String, Edge>;
 pub(super) struct Snapshot(Rc<Graph>);
 
 /// Snapshot only live input edges, including the graph's cycle rejection.
@@ -168,57 +119,21 @@ pub(super) fn audio_inputs(lua: &Lua, ctx: &WorldRef) -> Snapshot {
     Snapshot(graph(lua, ctx))
 }
 impl Snapshot {
-    pub(super) fn inputs(&self, id: &str) -> impl Iterator<Item = (&str, &'static str, &'static str)> {
-        self.0.at(id,false).map(|(_,edge)| (edge.source.as_str(), edge.input, edge.output))
-    }
-
-    pub(super) fn targets(&self) -> impl Iterator<Item=&str> {
-        let mut previous = None;
-        self.0.index(false).iter().filter_map(move |&i| {
-            let id = self.0.endpoint(i,false);
-            (previous.replace(id) != Some(id)).then_some(id)
-        })
+    pub(super) fn inputs(&self) -> impl Iterator<Item = (&str, &str, &'static str, &'static str)> {
+        self.0.values().map(|edge| (
+            edge.target.as_str(), edge.source.as_str(), edge.input, edge.output
+        ))
     }
 }
 struct Cache {
     owner: Weak<RefCell<World>>,
     epoch: u64,
-    marks: Option<(world::SyncCursor, world::HeaderMark)>,
     edges: Rc<Graph>,
-}
-
-impl Cache {
-    fn unchanged(&self, w: &World) -> bool {
-        let Some((cursor, headers)) = self.marks else { return false };
-        // Pins and endpoint references live on Wire. Endpoint volume,
-        // motion and other property edits cannot change the graph.
-        let mut wire_edit = false;
-        let known = w.nodes.general_changes_since(cursor, |id| {
-            if !wire_edit && w.nodes.class_name(id) == Some("Wire") {
-                // Renames and attributes leave the selected pins unchanged.
-                wire_edit = candidate(w, id).as_ref() != self.edges.get(id);
-            }
-        });
-        // Include late endpoints and removals, even if the old node no
-        // longer has a class. An expired journal always forces a rebuild.
-        known && !wire_edit && w.nodes.header_changes_since(headers, |id| {
-            match w.nodes.class_name(id) {
-                None => true,
-                Some("Wire") => self.edges.get(id).is_none(),
-                Some(class) if affects(class) => true,
-                // A create can reuse the ID of a wire or endpoint.
-                Some(_) => self.edges.get(id).is_some()
-                    || self.edges.at(id, true).next().is_some()
-                    || self.edges.at(id, false).next().is_some(),
-            }
-        }) == Some(false)
-    }
 }
 
 #[cfg(test)]
 thread_local! {
     pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -316,17 +231,11 @@ fn graph(lua: &Lua, ctx: &WorldRef) -> Rc<Graph> {
     if let Some(cache) = old.as_ref().filter(|cache| cache.epoch == epoch) {
         return cache.edges.clone();
     }
-    let edges = match old.as_ref() {
-        Some(cache) if cache.unchanged(&w) => cache.edges.clone(),
-        _ => Rc::new(build(&w, old.as_ref().map(|cache| cache.edges.as_ref()))),
-    };
-    // Don't start a mutation journal for worlds with no connected wires.
-    let marks = (!edges.wires.is_empty()).then(|| (w.nodes.sync_cursor(),w.nodes.header_mark()));
+    let edges = Rc::new(build(&w, old.as_ref().map(|cache| cache.edges.as_ref())));
     drop(old);
     lua.set_app_data(Cache {
         owner,
         epoch,
-        marks,
         edges: edges.clone(),
     });
     edges
@@ -346,8 +255,7 @@ fn watched(lua: &Lua) -> bool {
     lua.app_data_ref::<Observed>().is_some()
 }
 fn affects(class: &str) -> bool {
-    // Video endpoints use the same wire graph and disconnect signals.
-    class == "Wire" || PORTS.iter().any(|p| p.0 == class)
+    class == "Wire" || class.starts_with("Audio") && PORTS.iter().any(|p| p.0 == class)
 }
 pub(super) fn before_edit(
     lua: &Lua,
@@ -372,11 +280,6 @@ pub(super) fn before_destroy(lua: &Lua, ctx: &WorldRef, ids: &[String]) -> Optio
         .any(|id| w.nodes.class_name(id).is_some_and(affects))
         .then(|| Snapshot(graph(lua, ctx)))
 }
-// An Actor can refresh directly from the root without an action journal.
-pub(super) fn before_actor_sync(lua: &Lua, ctx: &WorldRef) -> Option<Snapshot> {
-    watched(lua).then(|| Snapshot(graph(lua, ctx)))
-}
-
 pub(super) fn before_delta(
     lua: &Lua,
     ctx: &WorldRef,
@@ -393,8 +296,7 @@ pub(super) fn before_delta(
             a["sequence"].as_u64().unwrap_or(0) > seq
                 && match a["kind"].as_str() {
                     Some("remove" | "destroy") => true, // any subtree can contain a wire
-                    Some("create") => a["node"]["class_name"].as_str().is_some_and(affects)
-                        || a["node"]["id"].as_str().and_then(|id| w.nodes.class_name(id)).is_some_and(affects),
+                    Some("create") => a["node"]["class_name"].as_str().is_some_and(affects),
                     Some("set" | "set_property") => {
                         a["id"].as_str().and_then(|id| w.nodes.class_name(id)) == Some("Wire")
                     }
@@ -433,31 +335,20 @@ pub(super) fn publish(lua: &Lua, ctx: &WorldRef, old: Option<Snapshot>) -> Resul
         return Ok(());
     };
     let after = graph(lua, ctx);
-    if Rc::ptr_eq(&before, &after) {
-        return Ok(());
-    }
-    // Both snapshots are sorted by wire ID. Trim unchanged runs once,
-    // then merge in each direction so all disconnects precede connects.
-    let mut old = before.wires.as_ref();
-    let mut new = after.wires.as_ref();
-    let prefix = old.iter().zip(new).take_while(|(a,b)| a == b).count();
-    old = &old[prefix..];
-    new = &new[prefix..];
-    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a,b)| a == b).count();
-    old = &old[..old.len()-suffix];
-    new = &new[..new.len()-suffix];
-    for (connected, current, mut other) in [(false,old,new),(true,new,old)] {
-        for (wire, edge) in current {
-            while other.first().is_some_and(|(id,_)| id < wire) {
-                other = &other[1..];
-            }
-            if let Some((_, peer)) = other.first().filter(|(id,_)| id == wire) {
-                // Retargeting changes the peers but not Wire.Connected.
-                if peer == edge { continue; }
-            } else if connected || ctx.borrow().nodes.live_class_name(wire) == Some("Wire") {
+    for (wire, edge) in before.iter() {
+        if after.get(wire) != Some(edge) {
+            if !after.contains_key(wire) && ctx.borrow().nodes.is_live(wire) {
                 world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
             }
-            notify(lua, ctx, wire, edge, connected)?;
+            notify(lua, ctx, wire, edge, false)?;
+        }
+    }
+    for (wire, edge) in after.iter() {
+        if before.get(wire) != Some(edge) {
+            if !before.contains_key(wire) {
+                world::emit_property_changed_direct(lua, ctx, wire, "Connected")?;
+            }
+            notify(lua, ctx, wire, edge, true)?;
         }
     }
     Ok(())
@@ -471,19 +362,10 @@ fn connected_wires(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Res
     };
     let pin = pin.as_bytes();
     let out = lua.create_table()?;
-    let w = ctx.borrow();
-    let class = w.nodes.class_name(id);
-    let Some((_,inputs,outputs)) = PORTS.iter().find(|p| Some(p.0)==class) else {
-        return Ok(MultiValue::from_vec(vec![Value::Table(out)]));
-    };
-    let source = outputs.iter().any(|p| p.as_bytes()==pin.as_ref());
-    if !source && !inputs.iter().any(|p| p.as_bytes()==pin.as_ref()) {
-        return Ok(MultiValue::from_vec(vec![Value::Table(out)]));
-    }
-    drop(w);
-    for (wire, edge) in graph(lua, ctx).at(id,source) {
-        let name = if source { edge.output } else { edge.input };
-        if name.as_bytes() == pin.as_ref() {
+    for (wire, edge) in graph(lua, ctx).iter() {
+        if edge.source == id && edge.output.as_bytes() == pin.as_ref()
+            || edge.target == id && edge.input.as_bytes() == pin.as_ref()
+        {
             out.raw_push(world::instance(lua, ctx, wire)?)?;
         }
     }
@@ -501,6 +383,6 @@ pub(super) fn install(ctx: &WorldRef) {
         world::register_method(ctx, class, "GetConnectedWires", connected_wires);
     }
     world::register_class_keyed_getter(ctx, "Wire", "Connected", |lua, ctx, id, _| {
-        Ok(Some(Value::Boolean(graph(lua, ctx).get(id).is_some())))
+        Ok(Some(Value::Boolean(graph(lua, ctx).contains_key(id))))
     });
 }

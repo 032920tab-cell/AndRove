@@ -1195,34 +1195,6 @@ fn rotated_children_measure_in_layout_space_in_an_automatically_sized_frame() {
 }
 
 #[test]
-fn pointer_capture_keeps_its_input_across_interleaved_clicks() {
-    let (lua, ctx, sched) = setup_lua_gui_world();
-    lua.load(r#"
-        local screen=Instance.new("ScreenGui",game.Players.tester.PlayerGui)
-        button=Instance.new("TextButton",screen)
-        button.Size=UDim2.fromOffset(120,40)
-        presses,ends,activations={},{},{}
-        button.InputBegan:Connect(function(i) table.insert(presses,i) end)
-        button.InputEnded:Connect(function(i) table.insert(ends,i) end)
-        button.Activated:Connect(function(i) table.insert(activations,i) end)
-    "#).exec().unwrap();
-    let frame = render_view(&ctx,false).unwrap();
-    let id = frame["gui"][0]["id"].as_str().unwrap();
-    for kind in ["pointer_down","click","pointer_cancel","pointer_down","pointer_up"] {
-        super::super::input::action(&lua,&ctx,&json!({"kind":kind,"id":id})).unwrap();
-        let step=super::super::scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_millis(100));
-        assert!(step.errors.is_empty(),"{:?}",step.errors);
-    }
-    lua.load(r#"
-        assert(#presses==2 and #ends==2 and #activations==2)
-        assert(presses[1]==ends[1] and presses[2]==ends[2])
-        assert(ends[1]~=ends[2] and activations[1]~=ends[1],"unrelated actions shared an input")
-        assert(ends[1].UserInputState==Enum.UserInputState.Cancel)
-        assert(activations[2]==ends[2] and ends[2].UserInputState==Enum.UserInputState.End)
-    "#).exec().unwrap();
-}
-
-#[test]
 fn canceling_a_button_releases_the_press_without_clicking_and_active_only_gates_activated() {
     let (lua, ctx, sched) = setup_lua_gui_world();
     lua.load(r#"

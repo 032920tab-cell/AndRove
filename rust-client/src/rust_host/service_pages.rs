@@ -238,11 +238,9 @@ pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result
         }
         let numbers = [("PriceInRobux","priceInRobux"), ("IconImageAssetId","iconImageAssetId"),
             ("DeveloperProductId","developerProductId")];
-        let inline_name = product_info::product_name(source);
         let project = |record: &Json| {
             let get = |key, alias| page_field(source, key, alias).or_else(|| page_field(record, key, alias));
-            let name = inline_name.or_else(|| product_info::product_name(record))?
-                .as_str().filter(|s| !s.is_empty())?;
+            let name = get("Name", "name")?.as_str().filter(|s| !s.is_empty())?;
             if place {
                 return Some(json!({"PlaceId":id,"Name":name}));
             }
@@ -257,7 +255,7 @@ pub(super) fn experience(lua: &Lua, ctx: &WorldRef, topic: &str) -> mlua::Result
             }
             Some(item)
         };
-        let complete = inline_name.is_some()
+        let complete = page_field(source, "Name", "name").is_some()
             && (place || (page_field(source, "Description", "description").is_some()
                 && numbers.iter().all(|&(k,a)| page_field(source,k,a).is_some())));
         let entry = if complete {

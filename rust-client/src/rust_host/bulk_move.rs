@@ -250,20 +250,8 @@ fn commit(
     // Capacity and coordinate checks precede the whole atomic pose transaction.
     let movement = character_transform::prepare_batch(lua, ctx, &prepared.writes)?;
     let command = if actor {
-        // A rejected worker edit may leave the pose fingerprint unchanged.
-        // Track all input members, including welded followers and held parts,
-        // for dependency checks without rejecting unrelated root properties.
-        let w = ctx.borrow();
-        let mut bases = serde_json::Map::new();
-        for member in prepared.writes.iter().chain(&prepared.unchanged) {
-            let revision = w.nodes.local_revision(&member.id)
-                .ok_or_else(|| err("bulk move input is unavailable"))?;
-            bases.insert(member.id.clone(), json!(revision));
-        }
         Some(
             json!({"kind":"bulk_move","receiver":root,"cframe_only":cframe_only,
-        "_base_local_revisions":bases,
-        "_batch_results":batch_results(ctx, &prepared.writes),
         "requests":requests.iter().map(|r|json!({"id":r.id,"target":r.target.json()})).collect::<Vec<_>>(),
         "affected":prepared.writes.iter().map(|w|&w.id).collect::<Vec<_>>(),"fingerprint":prepared.fingerprint}),
         )
@@ -339,7 +327,6 @@ pub(crate) fn replay(
     ctx: &WorldRef,
     actor: &WorldRef,
     row: &Json,
-    revisions: &mut HashMap<(String, u64), u64>,
 ) -> mlua::Result<bool> {
     let root = row["receiver"]
         .as_str()
@@ -384,9 +371,8 @@ pub(crate) fn replay(
         }
         return Ok(false);
     }
-    let mut prepared = prepared?;
-    let changes = world::apply_pose_batch(ctx, &mut prepared.writes, mode)?;
-    reconcile_batch(ctx, actor, &prepared.writes, &row["_batch_results"], revisions);
+    let prepared = prepared?;
+    let changes = world::apply_pose_batch(ctx, prepared.writes, mode)?;
     world::pose_events(lua, ctx, changes)?;
     Ok(true)
 }

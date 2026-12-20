@@ -15,7 +15,6 @@ pub(super) fn install(ctx: &world::WorldRef) {
 #[cfg(test)]
 thread_local! {
     pub(super) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static POOL_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn probe(ctx: &world::WorldRef, id: &str) -> Option<[bool; 2]> {
@@ -33,24 +32,18 @@ fn probe(ctx: &world::WorldRef, id: &str) -> Option<[bool; 2]> {
         };
         if matches!(class, "Workspace" | "WorldModel") {
             let mut out = [false; 2];
-            let mut ids = w.nodes.live_class_ids("Terrain");
-            ids.retain(|tid| w.nodes.live_parent_str(tid).as_deref() == Some(cur.as_ref()));
-            if ids.is_empty() { return Some(out); }
-            let (pos, rot) = read_part_frame(ctx, &part)?;
-            let half = scale3(read_part_size(ctx, &part)?, 0.5);
-            let shape = geometry::simulation_shape(&w, &part);
+            let mut ids=w.nodes.class_ids("Terrain");
+            ids.retain(|tid|w.nodes.live_parent_str(tid).as_deref()==Some(cur.as_ref()));
             for tid in &ids {
-                #[cfg(test)]
-                POOL_SAMPLES.with(|n| n.set(n.get() + 1));
-                let wet = physics_water::immersion(ctx, tid, &part, shape, pos, &rot, half, true);
+                let wet = physics_water::probe_part(ctx, tid, &part, true)?;
                 out[0] |= wet.touches;
                 out[1] |= wet.submerged;
-                if out == [true, true] { return Some(out); }
             }
             if ids.len()>1 && out[0] && !out[1] {
-                // Even a pool that doesn't touch the part may supply overhead water.
-                ids.sort_unstable();
                 let pools=ids.iter().filter_map(|tid|w.nodes.shared_id(tid)).collect::<Vec<_>>();
+                let (pos,rot)=read_part_frame(ctx,&part)?;
+                let half=scale3(read_part_size(ctx,&part)?,0.5);
+                let shape=geometry::simulation_shape(&w,&part);
                 out[1]=geometry::terrain_voxels::water::combined_sample(ctx,&pools,Some(&part),
                     shape,pos,&rot,half,None,true).is_some_and(|wet|wet.submerged);
             }
@@ -118,30 +111,6 @@ fn set(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str, value: Value) -> m
 fn sense(lua: &Lua, ctx: &world::WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     update(lua, ctx, id)?;
     Ok(MultiValue::new())
-}
-
-#[test]
-fn one_complete_pool_finishes_the_probe_but_dry_reads_check_all() {
-    let pools = (0..12).map(|i| json!({
-        "id":format!("lake{i}"),"class_name":"Terrain","parent":"ws","server_owned":true,
-        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[-8,8,-8],
-            "cell_size":[16,24,16],"dimensions":[1,1,1],"occupancy":[true],"materials":[2048]}}
-    })).collect();
-    let (lua, _ctx, _sched) = tests::setup_world(pools);
-    POOL_SAMPLES.with(|n| n.set(0));
-    lua.load(r#"
-        p = Instance.new("Part", workspace)
-        p.Anchored = true
-        p.Position = Vector3.new(0, 20, 0)
-        s = Instance.new("BuoyancySensor", p)
-        assert(s.FullySubmerged and s.TouchingSurface)
-    "#).exec().unwrap();
-    assert_eq!(POOL_SAMPLES.with(|n| n.replace(0)), 1);
-    lua.load(r#"
-        p.Position = Vector3.new(0, 60, 0)
-        assert(not s.TouchingSurface and not s.FullySubmerged)
-    "#).exec().unwrap();
-    assert_eq!(POOL_SAMPLES.with(|n| n.get()), 12);
 }
 
 #[test]

@@ -724,90 +724,17 @@ pub(super) type Slab = (V,V,f64);
 // Subtract whole edited cell footprints before adding back their liquid.
 // Each intersecting box leaves at most two disjoint strips per axis.
 pub(super) fn replace_slabs(
-    water: Vec<Slab>,
+    mut water: Vec<Slab>,
     mut edits: Vec<Slab>,
     mut liquid: Vec<Slab>,
 ) -> Option<Vec<Slab>> {
-    merge_slabs(&mut edits, 1);
-    liquid.extend(subtract_slabs(water, &mut edits)?);
-    merge_slabs(&mut liquid, 1);
-    Some(liquid)
-}
-
-// For additive pools the edit mask is the incoming water itself. Borrow
-// the merged regions while cutting, then reuse their allocation for output.
-pub(super) fn union_slabs(water: Vec<Slab>, mut incoming: Vec<Slab>) -> Option<Vec<Slab>> {
-    merge_slabs(&mut incoming, 1);
-    if water.is_empty() { return Some(incoming); }
-    let remaining = subtract_slabs(water, &mut incoming)?;
-    if !remaining.is_empty() {
-        incoming.extend(remaining);
-        merge_slabs(&mut incoming, 1);
-    }
-    Some(incoming)
-}
-
-fn subtract_slabs(mut water: Vec<Slab>, edits: &mut [Slab]) -> Option<Vec<Slab>> {
     merge_slabs(&mut water, 1);
+    merge_slabs(&mut edits, 1);
     let mut next = Vec::new();
     let mut work = 32768usize;
-    // For large walks sweep along the axis with the narrowest relative
-    // edit spans. A fragment can only shrink, so once its upper edge is
-    // behind the sweep it cannot intersect a later edit.
-    let mut pending = Vec::new();
-    let mut finished = Vec::new();
-    let sweep = water.len().saturating_mul(edits.len()) > 4096;
-    let mut axis = 0;
-    if sweep {
-        if water.len() > 8192 { return None; }
-        let mut best = 0.;
-        for i in 0..3 {
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            let mut span = 0.;
-            for &(a,b,_) in edits.iter() {
-                lo = lo.min(a[i]);
-                hi = hi.max(b[i]);
-                span += b[i] - a[i];
-            }
-            let score = (hi - lo) / span;
-            if score > best { best = score; axis = i; }
-        }
-        edits.sort_unstable_by(|a,b| a.0[axis].total_cmp(&b.0[axis]));
-        water.sort_unstable_by(|a,b| b.0[axis].total_cmp(&a.0[axis]));
-        pending = std::mem::take(&mut water);
-    }
-    for (index, &(min, max, _)) in edits.iter().enumerate() {
-        if sweep {
-            // Lower edges advance monotonically, but the upper edge can
-            // retreat after a wide layer. Defer distant fragments again
-            // instead of charging them against every subsequent strip.
-            if index > 0 && max[axis] < edits[index-1].1[axis] {
-                let before = pending.len();
-                water.retain(|s| {
-                    if s.0[axis] < max[axis] { return true; }
-                    pending.push(*s);
-                    false
-                });
-                if pending.len() != before {
-                    // The old prefix is already sorted. Only fragments
-                    // reaching past the previous edge can overlap it.
-                    let farthest = pending[before..].iter()
-                        .map(|s| s.0[axis]).fold(f64::NEG_INFINITY, f64::max);
-                    let start = pending[..before].partition_point(|s| s.0[axis] > farthest);
-                    pending[start..].sort_unstable_by(|a,b| b.0[axis].total_cmp(&a.0[axis]));
-                }
-            }
-            while pending.last().is_some_and(|s| s.0[axis] < max[axis]) {
-                water.push(pending.pop().unwrap());
-            }
-        }
+    for (min, max, _) in edits {
         work = work.checked_sub(water.len())?;
         for (mut a, mut b, sign) in water.drain(..) {
-            if sweep && b[axis] <= min[axis] {
-                finished.push((a,b,sign));
-                continue;
-            }
             if (0..3).any(|i| b[i] <= min[i] || a[i] >= max[i]) {
                 next.push((a, b, sign));
                 continue;
@@ -827,108 +754,17 @@ fn subtract_slabs(mut water: Vec<Slab>, edits: &mut [Slab]) -> Option<Vec<Slab>>
                 }
             }
         }
-        if next.len() + finished.len() + pending.len() > 8192 {
+        if next.len() > 8192 {
             return None;
         }
         std::mem::swap(&mut water, &mut next);
-        if water.is_empty() && pending.is_empty() {
+        if water.is_empty() {
             break;
         }
     }
-    if sweep {
-        pending.extend(finished);
-        pending.extend(water);
-        return Some(pending);
-    }
-    Some(water)
-}
-
-#[test]
-fn alternating_water_widths_preserve_split_fragments() {
-    let water: Vec<_> = (0..240).map(|i| {
-        let x = i as f64 * 4.;
-        ([x,0.,0.], [x+3.,2.,1.], 1.)
-    }).collect();
-    let mut edits = Vec::new();
-    for i in 0..40 {
-        let x = i as f64 * 24.;
-        edits.push(([x,1.,0.], [x+18.,2.,1.], 1.));
-        edits.push(([x+1.,0.,0.], [x+2.,1.,1.], 1.));
-        edits.push(([x+18.,0.,0.], [x+19.,1.,1.], 1.));
-    }
-    let remaining = subtract_slabs(water, &mut edits).unwrap();
-    for x in 0..960 {
-        for y in 0..2 {
-            let p = [x as f64+0.5, y as f64+0.5, 0.5];
-            let count = remaining.iter().filter(|(a,b,_)|
-                (0..3).all(|i| a[i] <= p[i] && p[i] < b[i])).count();
-            let cut = if y == 1 { x%24 < 18 } else { matches!(x%24, 1 | 18) };
-            assert_eq!(count, usize::from(x%4 < 3 && !cut), "at {p:?}");
-        }
-    }
-}
-
-#[test]
-fn wide_water_layer_does_not_exhaust_the_strip_sweep() {
-    for reverse in [false, true] {
-        let mut pool = OwnedPool::default();
-        for shift in if reverse { [0.5, 0.] } else { [0., 0.5] } {
-            let mut runs: Vec<_> = (0..300).map(|i| {
-                let x = 2. * i as f64 + shift;
-                ([x,0.,0.], [x+1.,1.,1.])
-            }).collect();
-            if shift != 0. {
-                runs.push(([-1.,1.,0.], [601.,2.,1.]));
-            }
-            pool.add_grid(runs);
-        }
-        let wet = pool.owned(&Default::default(), 1, [300.,1.,0.5], &IDENTITY_ROT,
-            [600.,2.,1.], None, None).expect("wide layer lost map water");
-        // A full upper layer over a lower layer with 75% coverage.
-        assert!((wet.fraction - 0.875).abs() < 1e-10);
-        assert!((wet.center[1] - 15./14.).abs() < 1e-10);
-    }
-}
-
-#[test]
-fn dense_water_strips_preserve_buoyancy_across_overlapping_grids() {
-    for axis in [0, 2] {
-        for reverse in [false, true] {
-            let mut pool = OwnedPool::default();
-            for shift in if reverse { [0.5, 0.] } else { [0., 0.5] } {
-                pool.add_grid((0..200).map(|i| {
-                    let mut lo = [0.; 3];
-                    lo[axis] = 2. * i as f64 + shift;
-                    (lo, add3(lo, [1.; 3]))
-                }).collect());
-            }
-            let mut center = [0.5; 3];
-            center[axis] = 200.;
-            let mut size = [1.; 3];
-            size[axis] = 400.;
-            let wet = pool.owned(&Default::default(), 1, center, &IDENTITY_ROT, size,
-                None, Some([0., 1., 0.])).expect("sparse overlap lost map water");
-            center[axis] -= 0.25;
-            assert!((wet.fraction - 0.75).abs() < 1e-10);
-            assert!(length3(sub3(wet.center, center)) < 1e-9);
-            assert!(wet.spin_load.unwrap()[1] > 0.);
-        }
-    }
-}
-
-#[test]
-fn additive_water_preserves_volume_and_reuses_the_first_pool() {
-    let incoming = vec![([1.;3], [2.,3.,3.], 1.), ([2.,1.,1.], [3.;3], 1.)];
-    let allocation = incoming.as_ptr();
-    let first = union_slabs(Vec::new(), incoming).unwrap();
-    assert_eq!(first.as_ptr(), allocation);
-    assert_eq!(first, vec![([1.;3], [3.;3], 1.)]);
-    let combined = union_slabs(vec![([0.;3], [2.;3], 1.)], first).unwrap();
-    let volume = |slabs: &[Slab]| slabs.iter().map(|&(a,b,s)|
-        s * sub3(b,a).into_iter().product::<f64>()).sum::<f64>();
-    assert_eq!(volume(&combined), 15.);
-    let repeated = union_slabs(combined, vec![([1.;3], [3.;3], 1.)]).unwrap();
-    assert_eq!(volume(&repeated), 15.);
+    liquid.extend(water);
+    merge_slabs(&mut liquid, 1);
+    Some(liquid)
 }
 
 #[test]
@@ -955,18 +791,8 @@ fn water_partial_refill_preserves_disjoint_snapshot_remainders() {
 }
 
 pub(super) fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
-    // Joining along Z can make previously staggered X sections identical.
-    // Revisit only invalidated axes. Bound the extra sorting work even
-    // when a staircase of edits exposes just one new join per pass.
-    let mut dirty = 0b111u8;
-    let mut budget = slabs.len().saturating_mul(6);
-    // Finish the original X/Y/Z pass before spending work on retries.
-    for axis in (0usize..3).cycle() {
-        if dirty == 0 || slabs.len() <= limit || slabs.len() > budget { break; }
-        if dirty & (1 << axis) == 0 { continue; }
-        dirty &= !(1 << axis);
-        let before = slabs.len();
-        budget -= before;
+    for axis in 0..3 {
+        if slabs.len() <= limit { break; }
         let u = (axis+1)%3;
         let v = (axis+2)%3;
         let section = |&(lo,hi,sign): &Slab| [sign,lo[u],hi[u],lo[v],hi[v]];
@@ -980,9 +806,6 @@ pub(super) fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
             prev.1[axis] = next.1[axis];
             true
         });
-        if slabs.len() < before {
-            dirty |= 0b111 & !(1 << axis);
-        }
     }
 }
 
@@ -1243,40 +1066,6 @@ fn mesh_water_plane_preserves_spin_gradient_and_reversed_winding() {
         assert!(probe.plane(WORLD[1], 5., 4., None).unwrap().submerged);
         for tri in &mut probe.triangles { tri.swap(1,2); }
     }
-}
-
-#[test]
-fn staggered_water_columns_match_one_pool_for_dense_meshes() {
-    let mesh = FixedGeometry::from_hulls(vec![
-        (0..8).map(|i| std::array::from_fn(|j| if i & (1<<j) == 0 { -1. } else { 1. })).collect()
-    ]);
-    let faces = mesh.water_faces().unwrap();
-    // Subdivide each triangle without changing its winding or volume.
-    let mut triangles = faces.to_vec();
-    for _ in 0..3 {
-        triangles = triangles.into_iter().flat_map(|[a,b,c]| {
-            let ab = scale3(add3(a,b),0.5);
-            let bc = scale3(add3(b,c),0.5);
-            let ca = scale3(add3(c,a),0.5);
-            [[a,ab,ca],[ab,b,bc],[ca,bc,c],[ab,bc,ca]]
-        }).collect();
-    }
-    let sample = |split: bool| integrate([0.;3], triangles.iter().copied().map(Some),
-        Some([1.,2.,3.]), |add| {
-            if !split { return add([-1.;3], [1.,0.,1.], 1.); }
-            for i in 0..160 {
-                let x = |j| j as f64 / 80. - 1.;
-                let z = if i%2 == 0 { -0.25 } else { 0.25 };
-                add([x(i),-1.,-1.], [x(i+1),0.,z], 1.);
-                add([x(i),-1.,z], [x(i+1),0.,1.], 1.);
-            }
-        }).unwrap();
-    let whole = sample(false);
-    let split = sample(true);
-    assert!((split.fraction - 0.5).abs() < 1e-10);
-    assert!(length3(sub3(split.center, whole.center)) < 1e-10);
-    assert!((split.gradient - whole.gradient).abs() < 1e-10);
-    assert!(length3(sub3(split.spin_load.unwrap(),whole.spin_load.unwrap())) < 1e-10);
 }
 
 #[test]

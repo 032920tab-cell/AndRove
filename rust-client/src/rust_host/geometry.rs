@@ -1841,7 +1841,7 @@ pub(crate) struct RayCache {
 
 // Consecutive camera, ground and pointer rays often occupy one small
 // region. Retain row numbers in original order, not hits or filters. The
-// backing table may swap rows on removal; mirror the swap in the window.
+// backing table may swap rows on removal; any refresh invalidates the list.
 #[derive(Default)]
 struct RayWindow {
     region: Option<WorldAabb>,
@@ -1853,47 +1853,6 @@ struct RayWindow {
 impl RayWindow {
     const MIN_PARTS: usize = 512;
     const MAX_ROWS: usize = 512;
-
-    fn includes(&self, part: &CachedPart) -> bool {
-        Self::includes_in(part, self.region.unwrap(), self.strict)
-    }
-
-    fn includes_in(part: &CachedPart, region: WorldAabb, strict: bool) -> bool {
-        // Non-default groups can require a slow-path check before culling.
-        part.flags & (PREP_POSE | PREP_DEFAULT_GROUP) != (PREP_POSE | PREP_DEFAULT_GROUP)
-            || (strict && (part.strict_shape < 0 || part.part_class() == PartClass::TriangleMesh
-                || part.pos.iter().any(|v| v.abs() > f32::MAX as f64)))
-            || region.overlaps_center_extents(part.pos, part.ext)
-    }
-
-    fn can_patch(&mut self, old_len: usize) -> bool {
-        if !self.populated || self.region.is_none() { return false; }
-        // Check the pre-edit limit: even appending a distant part can
-        // raise the cap and make a formerly truncated list look complete.
-        if self.rows.len() >= Self::MAX_ROWS.min(old_len / 2) {
-            self.region = None;
-            return false;
-        }
-        true
-    }
-
-    fn swap_remove(&mut self, old_len: usize, index: usize) {
-        if !self.can_patch(old_len) { return; }
-        let last = (old_len - 1) as u32;
-        let included = self.rows.last() == Some(&last);
-        if included { self.rows.pop(); }
-        if index as u32 != last {
-            self.set_membership(index as u32, included);
-        }
-    }
-
-    fn set_membership(&mut self, row: u32, included: bool) {
-        match (included, self.rows.binary_search(&row)) {
-            (true, Err(at)) => self.rows.insert(at, row),
-            (false, Ok(at)) => { self.rows.remove(at); }
-            _ => {}
-        }
-    }
 
     fn select(&mut self, parts: &[CachedPart], query: WorldAabb, strict: bool) -> bool {
         if !self.region.is_some_and(|b| (0..3).all(|i| {
@@ -1913,29 +1872,19 @@ impl RayWindow {
             self.populated = true;
             self.strict = strict;
             self.rows.clear();
+            let region = self.region.unwrap();
             let limit = Self::MAX_ROWS.min(parts.len() / 2);
-            let wide = self.region.unwrap();
-            let mut narrowed = false;
             for (row, part) in parts.iter().enumerate() {
-                if self.includes(part) {
+                // Non-default groups can require a slow-path check before
+                // culling, even for a part outside the spatial region.
+                if part.flags & (PREP_POSE | PREP_DEFAULT_GROUP) != (PREP_POSE | PREP_DEFAULT_GROUP)
+                    || (strict && (part.strict_shape < 0 || part.part_class() == PartClass::TriangleMesh
+                        || part.pos.iter().any(|v| v.abs() > f32::MAX as f64)))
+                    || region.overlaps_center_extents(part.pos, part.ext)
+                {
                     self.rows.push(row as u32);
                     if self.rows.len() == limit {
-                        // Crowding in the padding alone shouldn't force full scans.
-                        // Stay inside the old bounds so no earlier row needs revisiting.
-                        if !narrowed {
-                            let tight = WorldAabb {
-                                low: std::array::from_fn(|i| wide.low[i].max(query.low[i] - 8.)),
-                                high: std::array::from_fn(|i| wide.high[i].min(query.high[i] + 8.)),
-                            };
-                            self.rows.retain(|&r| Self::includes_in(&parts[r as usize], tight, strict));
-                            self.region = Some(tight);
-                            narrowed = true;
-                        }
-                        if self.rows.len() == limit {
-                            // Keep the wider fallback area to avoid rebuilding on jitter.
-                            self.region = Some(wide);
-                            break;
-                        }
+                        break;
                     }
                 }
             }
@@ -1956,8 +1905,6 @@ struct CachedPart {
     strict_shape: i8,
     class: u8,
     flags: u8,
-    // Fits in row padding. Only fallback candidates populate it.
-    geometry_ready: std::cell::OnceCell<bool>,
 }
 
 /// The row has a pose (otherwise it always takes the exact, slow path).
@@ -2005,7 +1952,6 @@ impl CachedPart {
         let mut part = Self {
             id: id.into(), pos: [0.; 3], ext: [0.; 3], size: [0.; 3],
             rot: None, shape: 0, strict_shape: -1, class: 0, flags: 0,
-            geometry_ready: Default::default(),
         };
         part.store(class, prep);
         part
@@ -2023,7 +1969,6 @@ impl CachedPart {
 
     /// Write `prep` into this row, reusing its rotation box.
     fn store(&mut self, class: PartClass, prep: RayPrep) {
-        self.geometry_ready.take();
         self.class = encode_part_class(class);
         match prep {
             RayPrep::Fallback => {
@@ -2093,22 +2038,6 @@ enum RayPrep {
 }
 
 impl RayCache {
-    // Camera, path and contact queries ignore ray collision groups and CanQuery. Share only
-    // the conservative bounds and keep unprepared meshes and terrain.
-    pub(super) fn spatial_rows(
-        world: &world::World, low: [f64; 3], high: [f64; 3],
-    ) -> (std::cell::Ref<'_, Self>, bool) {
-        Self::refresh(world);
-        let windowed = Self::select_window(world, WorldAabb { low, high }, false);
-        (world.ray_cache.borrow(), windowed)
-    }
-
-    pub(super) fn spatial_candidates(
-        &self, windowed: bool, low: [f64; 3], high: [f64; 3],
-    ) -> impl Iterator<Item = &str> {
-        self.blast_candidates(windowed, WorldAabb { low, high }).map(|row| row.id.as_ref())
-    }
-
     /// Borrow the engine's existing broad phase for repeated navigation
     /// queries. Rows without a reliable box (terrain, detailed meshes and
     /// incomplete parts) stay in the candidate list for full validation.
@@ -2133,17 +2062,19 @@ impl RayCache {
         })
     }
 
-    // Keep the cursor in full-cache coordinates: a second batch can
-    // acquire a window even if the first batch used the full list.
-    pub(super) fn spatial_from(
-        &self, windowed: bool, start: usize, low: [f64; 3], high: [f64; 3],
+    pub(super) fn navigation_candidates(
+        &self,
+        low: [f64; 3],
+        high: [f64; 3],
+    ) -> impl Iterator<Item = &str> {
+        self.navigation_from(0,low,high).map(|(_,id)| id)
+    }
+
+    pub(super) fn navigation_from(
+        &self, start: usize, low: [f64; 3], high: [f64; 3],
     ) -> impl Iterator<Item = (usize, &str)> {
         let bounds = WorldAabb { low, high };
-        let rows = windowed.then(|| self.window.as_ref().unwrap().rows.as_slice());
-        let first = rows.map_or(start, |r| r.partition_point(|&i| (i as usize) < start));
-        (first..rows.map_or(self.parts.len(), |r| r.len())).filter_map(move |offset| {
-            let index = rows.map_or(offset, |r| r[offset] as usize);
-            let part = &self.parts[index];
+        self.parts.iter().enumerate().skip(start).filter_map(move |(index,part)| {
             (part.flags & PREP_POSE == 0 || bounds.overlaps_center_extents(part.pos, part.ext))
                 .then_some((index,part.id.as_ref()))
         })
@@ -2214,36 +2145,18 @@ impl RayCache {
             .map(|&i| i as usize)
     }
 
-    fn update_window(&mut self, index: usize) {
-        if let Some(window) = self.window.as_deref_mut() {
-            if window.can_patch(self.parts.len()) {
-                window.set_membership(index as u32, window.includes(&self.parts[index]));
-            }
-        }
-    }
-
     fn set(&mut self, world: &world::World, id: &str) {
         match (Self::prep(world, id), self.find(id)) {
             (Some((part_class, prep)), Some(i)) => {
                 self.parts[i].store(part_class, prep);
-                self.update_window(i);
             }
             (Some((part_class, prep)), None) => {
                 let Ok(row) = u32::try_from(self.parts.len()) else { return };
-                let part = CachedPart::prepared(id, part_class, prep);
-                if let Some(window) = self.window.as_deref_mut() {
-                    if window.can_patch(self.parts.len()) && window.includes(&part) {
-                        window.rows.push(row);
-                    }
-                }
-                self.parts.push(part);
+                self.parts.push(CachedPart::prepared(id, part_class, prep));
                 let (parts, hasher) = (&self.parts, &self.hasher);
                 self.index.insert_unique(hasher.hash_one(id), row, |&i| hasher.hash_one(&*parts[i as usize].id));
             }
             (None, Some(i)) => {
-                if let Some(window) = self.window.as_deref_mut() {
-                    window.swap_remove(self.parts.len(), i);
-                }
                 let hasher = &self.hasher;
                 if let Ok(entry) = self.index.find_entry(hasher.hash_one(id), |&row| row as usize == i) {
                     entry.remove();
@@ -2267,6 +2180,9 @@ impl RayCache {
         if cache.ready && cache.epoch == epoch {
             return;
         }
+        if let Some(window) = cache.window.as_deref_mut() {
+            window.region = None;
+        }
         match world.nodes.take_changes() {
             Some(changed) if cache.ready => {
                 for (id, pose) in changed.iter() {
@@ -2276,7 +2192,6 @@ impl RayCache {
                         // turn a joint or attachment into a part.
                         let Some(i) = cache.find(id) else { continue };
                         if cache.parts[i].move_to_local_pose(world) {
-                            cache.update_window(i);
                             continue;
                         }
                     }
@@ -2284,7 +2199,6 @@ impl RayCache {
                 }
             }
             _ => {
-                cache.window = None;
                 cache.index.clear();
                 cache.parts.clear();
                 for id in world.nodes.ids() {
@@ -2534,19 +2448,6 @@ fn read_projected_size_and_frame(
     class_name: &str,
     server_owned: bool,
 ) -> Option<([f64; 3], [f64; 3], [f64; 9], bool)> {
-    projected_pose_with_overrides(world, proj, class_name, server_owned, None, None)
-}
-
-// A local field can complete a streamed pose. Do not require the snapshot
-// to also contain the field already supplied by the overlay.
-pub(super) fn projected_pose_with_overrides(
-    world: &world::World,
-    proj: &crate::engine_world_projection::ProjectedNode,
-    class_name: &str,
-    server_owned: bool,
-    size_override: Option<[f64; 3]>,
-    frame_override: Option<([f64; 3], [f64; 9], bool)>,
-) -> Option<([f64; 3], [f64; 3], [f64; 9], bool)> {
     let raw = proj.raw();
     let mut complete_cached: Option<bool> = None;
     let mut is_complete = || {
@@ -2561,9 +2462,7 @@ pub(super) fn projected_pose_with_overrides(
             .then_some(s)
     };
 
-    let size = if let Some(size) = size_override {
-        size
-    } else if let Some(key) = proj.size_key().ok()? {
+    let size = if let Some(key) = proj.size_key().ok()? {
         raw.property_vec3(key).and_then(check_size)?
     } else if class_name == "Terrain" {
         [2048., 512., 2048.]
@@ -2580,9 +2479,7 @@ pub(super) fn projected_pose_with_overrides(
         }
     };
 
-    let (pos, rot, is_identity) = if let Some(frame) = frame_override {
-        frame
-    } else if !raw.has_property("ReplicationPV") {
+    let (pos, rot, is_identity) = if !raw.has_property("ReplicationPV") {
         if raw.has_property("CFrame") {
             if let Some((pos, opt_rot)) = proj.property_cframe("CFrame") {
                 if !pos.iter().all(|x| x.is_finite()) {
@@ -2643,23 +2540,26 @@ fn read_node_size_and_frame(
     let local_size = fields.packed_vector("Size").map(|size| {
         size.iter().all(|v| *v > 0. && *v <= f32::MAX as f64).then_some(size)
     }).or_else(|| {
-        fields.get("Size").or_else(|| received_joint_field(node, "Size"))
-            .or_else(|| world::queued_spatial_field(node, "Size"))
-            .map(parse_size_ref)
+        fields.get("Size").or_else(|| received_joint_field(node, "Size")).map(parse_size_ref)
     });
     let local_cf = fields.packed_frame().map(|(pos, rot)| {
         validate_rotation(&rot).ok().map(|identity| (pos, rot, identity))
     }).or_else(|| {
         fields.get("CFrame").or_else(|| received_joint_field(node, "CFrame"))
-            .or_else(|| world::queued_spatial_field(node, "CFrame"))
             .map(|v| parse_frame_ref(v, false))
     });
     if let Some(proj) = &node.projected {
-        return projected_pose_with_overrides(
-            world, proj, class_name, node.server_owned,
-            match local_size { Some(size) => Some(size?), None => None },
-            match local_cf { Some(frame) => Some(frame?), None => None },
-        );
+        let read = || read_projected_size_and_frame(world, proj, class_name, node.server_owned);
+        let (size, transform) = match (local_size, local_cf) {
+            (None, None) => return read(),
+            (Some(size), Some(frame)) => (size?, frame?),
+            (None, Some(frame)) => (read()?.0, frame?),
+            (Some(size), None) => {
+                let (_, p, r, id) = read()?;
+                (size?, (p, r, id))
+            }
+        };
+        return Some((size, transform.0, transform.1, transform.2));
     }
 
     let defaults = !node.server_owned || node.received_creation_complete || world.tolerate_unknown_sets;
@@ -3159,85 +3059,49 @@ fn in_ray_root<'w>(
     in_root_fast(world, id, root, known, work)
 }
 
-// Leaves can independently satisfy either include list. Keep the last
-// parent's result and the inherited result above it separate, so changing
-// branches cannot leak one folder's exclusions into its siblings.
-#[derive(Default, Clone, Copy)]
-struct FilterMatches {
-    excluded: bool,
-    included: bool,
-    legacy: bool,
-}
-
-impl FilterMatches {
-    fn visit(&mut self, node: &str, cf: &CompiledFilter<'_>) -> bool {
-        if !cf.exact_exclude && cf.exclude.contains(node) {
-            self.excluded = true;
-            return true;
-        }
-        if cf.legacy.contains(node) {
-            if !cf.legacy_include {
-                self.excluded = true;
-                return true;
-            }
-            self.legacy = true;
-        }
-        if cf.include_active && cf.include.contains(node) { self.included = true; }
-        (cf.exact_exclude || cf.exclude.is_empty())
-            && (!cf.include_active || self.included)
-            && (cf.legacy.is_empty() || self.legacy)
-    }
-}
-
-#[derive(Default)]
-struct FilterPath<'w> {
-    parent: Option<&'w str>,
-    local: FilterMatches,
-    above: Option<(&'w str, FilterMatches)>,
-}
-
-fn instance_passes_ancestor_filters<'w>(
-    world: &'w world::World,
+fn instance_passes_ancestor_filters(
+    world: &world::World,
     id: &str,
     cf: &CompiledFilter<'_>,
-    path: &mut FilterPath<'w>,
 ) -> bool {
-    if cf.exclude.contains(id) { return false; }
-    let included = !cf.include_active || cf.include.contains(id);
-    let legacy = cf.legacy.contains(id);
-    if legacy && !cf.legacy_include { return false; }
-    if included && (cf.exact_exclude || cf.exclude.is_empty())
-        && (cf.legacy.is_empty() || (legacy && cf.legacy_include)) {
-        return true;
-    }
-    let parent = world.nodes.ancestry_ref(id).and_then(|(_, _, p)| p);
-    if path.parent != parent {
-        path.parent = parent;
-        path.local = FilterMatches::default();
-        if let Some(folder) = parent.filter(|node| !path.local.visit(node, cf)) {
-            if let Some((_, _, Some(start))) = world.nodes.ancestry_ref(folder) {
-                let inherited = match path.above {
-                    Some((key, matches)) if key == start => matches,
-                    _ => {
-                        let mut matches = FilterMatches::default();
-                        let mut node = start;
-                        for _ in 0..world.nodes.len() {
-                            if matches.visit(node, cf) { break; }
-                            let Some((_, _, Some(next))) = world.nodes.ancestry_ref(node) else { break };
-                            node = next;
-                        }
-                        path.above = Some((start, matches));
-                        matches
-                    }
-                };
-                path.local.excluded |= inherited.excluded;
-                path.local.included |= inherited.included;
-                path.local.legacy |= inherited.legacy;
+    let mut hit_include = !cf.include_active;
+    let mut hit_legacy = false;
+    let need_legacy = !cf.legacy.is_empty();
+
+    let mut cur = id;
+    let mut steps = 0usize;
+
+    loop {
+        if (!cf.exact_exclude || steps == 0) && cf.exclude.contains(cur) {
+            return false;
+        }
+        if !hit_include && cf.include.contains(cur) {
+            hit_include = true;
+        }
+        if need_legacy && !hit_legacy && cf.legacy.contains(cur) {
+            hit_legacy = true;
+            if !cf.legacy_include {
+                return false;
             }
         }
+        // Early exit if no exclusion sets exist and all positive requirements are satisfied.
+        if (cf.exact_exclude || cf.exclude.is_empty())
+            && hit_include
+            && (!need_legacy || (cf.legacy_include && hit_legacy))
+        {
+            break;
+        }
+        steps += 1;
+        if steps > 100_000 {
+            break;
+        }
+        let Some((_, _, Some(parent))) = world.nodes.ancestry_ref(cur) else {
+            break;
+        };
+        cur = parent;
     }
-    !path.local.excluded && (included || path.local.included)
-        && ((legacy || path.local.legacy) == cf.legacy_include)
+
+    hit_include && (hit_legacy == cf.legacy_include)
 }
 
 fn read_bool_prop_fast(world: &world::World, id: &str, key: &str) -> Option<bool> {
@@ -3365,17 +3229,16 @@ fn read_collision_group_cow<'w>(
         .unwrap_or(std::borrow::Cow::Borrowed("Default"))
 }
 
-fn filtered_in_world<'w>(
-    world: &'w world::World,
+fn filtered_in_world(
+    world: &world::World,
     id: &str,
     class_name: &str,
     cf: &CompiledFilter<'_>,
-    path: &mut FilterPath<'w>,
 ) -> mlua::Result<bool> {
     if cf.impossible {
         return Ok(false);
     }
-    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf, path) {
+    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf) {
         return Ok(false);
     }
     if cf.brute_force {
@@ -3500,7 +3363,7 @@ fn cast_ray_in_world(
     work: &mut usize,
 ) -> mlua::Result<Option<RayPick<Option<Json>>>> {
     let cf = CompiledFilter::new(filter, groups)?;
-    match cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |row| query_geometry_available(world, row))? {
+    match cast_ray_selected(ctx, world, root, origin, direction, length, &cf, work, |_| true)? {
         RayScan::Clear(hit) => Ok(hit),
         RayScan::Blocked => Ok(None),
     }
@@ -3677,7 +3540,6 @@ fn cast_ray_rows<'a>(
     let mut membership = std::collections::HashMap::new();
     let mut first_parent = None;
     let mut root_work = 0usize;
-    let mut path = FilterPath::default();
 
     // Most hits use the part's own material. Resolve it only for the
     // winner; terrain cells and mesh overrides keep their exact values.
@@ -3740,10 +3602,10 @@ fn cast_ray_rows<'a>(
                 // modes. Instance filters still depend on current parents.
                 let common = PREP_SOLID | PREP_DEFAULT_GROUP;
                 if default_passes && part.flags & common == common {
-                    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf, &mut path) {
+                    if cf.has_instance_filters && !instance_passes_ancestor_filters(world, id, cf) {
                         continue;
                     }
-                } else if !filtered_in_world(world, id, class_name(), cf, &mut path)? {
+                } else if !filtered_in_world(world, id, class_name(), cf)? {
                     continue;
                 }
                 // Replicated hulls fit the cached bounds. Decode only after
@@ -3798,7 +3660,7 @@ fn cast_ray_rows<'a>(
                 if !in_ray_root(world, id, root, &mut first_parent, &mut membership, &mut root_work)? {
                     continue;
                 }
-                if !filtered_in_world(world, id, class_name(), cf, &mut path)? {
+                if !filtered_in_world(world, id, class_name(), cf)? {
                     continue;
                 }
                 if part_class == PartClass::Terrain {
@@ -3946,19 +3808,18 @@ fn raycast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Res
     } else {
         Filter::default()
     };
-    let length = full_length.min(MAX_DISTANCE);
     if filter.margin != 0. {
         part_queries::validate_root(ctx, root, "Raycast")?;
         // A ray has no intrinsic size for SizeGradient to scale.
         let radius = filter.margin;
         let filter = Filter { margin: 0., size_gradient: 0., ..filter };
-        // Reuse the sphere geometry, but clip displacement using the ray limit.
-        let displacement = scale3(direction, length / full_length);
-        return part_queries::sweep_sphere(lua, ctx, root, origin, radius, displacement, length, filter);
+        return part_queries::sweep_sphere(lua, ctx, root, origin, radius, direction, filter);
     }
     for x in &mut direction {
         *x /= full_length
     }
+    let length = full_length.min(MAX_DISTANCE);
+
     let best = {
         let world = ctx.borrow();
         part_queries::validate_root_in_world(&world, root, "Raycast")?;
@@ -4029,45 +3890,6 @@ pub(crate) struct SensorPose<'a> {
 pub(crate) struct SensorScene<'a> {
     pub poses: Vec<SensorPose<'a>>,
     pub displaced: std::collections::HashSet<&'a str, foldhash::fast::RandomState>,
-    ladder_meshes: RefCell<LadderMeshes>,
-}
-
-// One scene spans the controller substeps of one solve. Only local geometry
-// is stable across those probes; poses and face intersections change.
-#[derive(Default)]
-struct LadderMeshes {
-    entries: std::collections::HashMap<Box<str>, Option<Rc<FixedGeometry>>>,
-    bytes: usize,
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static LADDER_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-impl SensorScene<'_> {
-    fn ladder_mesh(&self, ctx: &WorldRef, id: &str) -> Option<Rc<FixedGeometry>> {
-        const LIMIT: usize = 1024 * 1024;
-        let mut cache = self.ladder_meshes.borrow_mut();
-        if let Some(entry) = cache.entries.get(id) {
-            return entry.clone();
-        }
-        #[cfg(test)]
-        LADDER_DECODES.with(|n| n.set(n.get()+1));
-        let mut mesh = FixedGeometry::local(ctx,id);
-        if cache.entries.len() >= 64 { return mesh.map(Rc::new); }
-        let remaining = LIMIT - cache.bytes;
-        if let Some(mesh) = &mut mesh {
-            if mesh.contact_piece_count() > 64 { mesh.index_triangles(remaining); }
-        }
-        let bytes = mesh.as_ref().map_or(0, FixedGeometry::cache_reservation);
-        let mesh = mesh.map(Rc::new);
-        if bytes <= remaining {
-            cache.entries.insert(id.into(), mesh.clone());
-            cache.bytes += bytes;
-        }
-        mesh
-    }
 }
 
 // Owned only for the duration of a probe or a single controller solve.
@@ -4134,41 +3956,6 @@ pub(crate) fn sensor_filter(ctx: &WorldRef, root: &str, part: &str) -> mlua::Res
 }
 
 impl SensorFilter {
-    // Rule out remaining contacts with one conservative query over the foot.
-    // Unknown bounds (including terrain) still require individual rays.
-    pub(crate) fn may_have_floor(
-        &self, ctx: &WorldRef, low: [f64;3], high: [f64;3],
-        moving: Option<(&SensorScene<'_>,usize)>,
-    ) -> bool {
-        if self.filter.collision_group != "Default" { return true; }
-        let bounds = WorldAabb { low, high };
-        if let Some((scene,owner)) = moving {
-            if scene.poses.iter().any(|p| p.owner != owner
-                && bounds.overlaps_center_extents(p.pos,[p.radius;3])) {
-                return true;
-            }
-        }
-        let world = ctx.borrow();
-        // A split mesh may not have cast a center ray. Refresh before
-        // selecting its footprint; this is an epoch check on a warm cache.
-        RayCache::refresh(&world);
-        let windowed = RayCache::select_window(&world,bounds,false);
-        let cache = world.ray_cache.borrow();
-        let mut candidates = cache.candidates(windowed);
-        candidates.any(|row| {
-            if row.flags & PREP_POSE != 0 && !bounds.overlaps_center_extents(row.pos,row.ext) {
-                return false;
-            }
-            if moving.is_some_and(|(scene,_)| scene.displaced.contains(row.id.as_ref())) {
-                return false;
-            }
-            match &self.filter.exclude {
-                FilterIds::Local(ids) => !ids.iter().any(|id| id == row.id.as_ref()),
-                FilterIds::Shared(ids) => !ids.contains_id(&row.id),
-            }
-        })
-    }
-
     pub(crate) fn exclude_character(&mut self, character: String) {
         self.filter.legacy.push(character);
     }
@@ -4181,151 +3968,51 @@ fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: 
     Collider::from_half(ShapeKind::of("Part", Some(shape)), center, rotation, half, false).contains(origin)
 }
 
-// Intersect each triangle with the vertical plane of the scan. In that
-// plane the coordinates are ray distance and starting height, even when
-// the sensor looks uphill. Only keep the segment within the ray's reach.
-fn ladder_face_cuts(face: [[f64;3];3], origin: [f64;3], dir: [f64;3], reach: f64,
-    cut: &mut impl FnMut(f64) -> bool) -> bool {
-    let horizontal = dir[0]*dir[0] + dir[2]*dir[2];
-    if horizontal < 1e-16 { return true; }
-    let points = face.map(|p| {
-        let x = p[0]-origin[0];
-        let z = p[2]-origin[2];
-        let t = (x*dir[0]+z*dir[2])/horizontal;
-        [x*dir[2]-z*dir[0], t, p[1]-t*dir[1]]
-    });
-    let mut first = None;
-    for i in 0..3 {
-        let a = points[i];
-        let b = points[(i+1)%3];
-        if (a[0] < 0.) == (b[0] < 0.) { continue; }
-        let u = a[0]/(a[0]-b[0]);
-        let t = a[1]+u*(b[1]-a[1]);
-        let y = a[2]+u*(b[2]-a[2]);
-        if let Some((t0,y0)) = first {
-            if (t < 0. && t0 < 0.) || (t > reach && t0 > reach) { return true; }
-            if t == t0 { return cut(y0) && cut(y); }
-            let height = |d: f64| y0+(y-y0)*((d.clamp(0.,reach)-t0)/(t-t0));
-            return cut(height(t0)) && cut(height(t));
-        }
-        first = Some((t,y));
-    }
-    true
-}
-
 /// Split ladder scans at nearby part boundaries. The caller's
 /// regular grid still samples curved surfaces and gaps inside mesh bounds.
 /// Also report whether a truss could intersect this scan. If the boundary
 /// budget runs out, unseen candidates can still include a truss.
-/// Return zero cuts when no eligible geometry can intersect the scan.
 pub(crate) fn ladder_cuts(
-    ctx: &WorldRef, root: &str, query: &SensorFilter, origin: [f64; 3], dir: [f64; 3], reach: f64,
-    moving: Option<(&SensorScene<'_>, usize)>, cuts: &mut [f64], mut n: usize,
-) -> mlua::Result<(usize, bool)> {
+    ctx: &WorldRef, origin: [f64; 3], dir: [f64; 3], reach: f64, height: f64,
+    moving: Option<(&SensorScene<'_>, usize)>, cuts: &mut [f64],
+) -> (usize, bool) {
     let world = ctx.borrow();
-    let mut cf = CompiledFilter::new(&query.filter, Some(&query.groups))?;
-    cf.exact_exclude = true;
-    let mut membership = std::collections::HashMap::new();
-    let mut first_parent = None;
-    let mut root_work = 0;
-    let mut path = FilterPath::default();
     let any_truss = world.nodes.class_count(&["TrussPart"]) != 0;
     RayCache::refresh(&world);
     let mut bounds = WorldAabb::from_ray(origin, dir, reach);
-    bounds.high[1] += cuts[n-1] - origin[1];
+    bounds.high[1] += height;
     let window = RayCache::select_window(&world, bounds, false);
     let cache = world.ray_cache.borrow();
+    let mut n = 0;
     let mut nearby = false;
-    // Some collision group queries bypass the spatial window during casts.
-    // Keep their regular samples even if the window has no candidates.
-    let mut needs_samples = cf.blocks_fast_cull();
-    let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3], displaced: bool| -> mlua::Result<bool> {
-        if !query_geometry_available(&world, row) { return Ok(true); }
-        if row.flags & PREP_POSE != 0 && (!bounds.overlaps_center_extents(pos, ext)
-            || !crate::humanoid_motion::ladder_strip_overlaps(origin, dir, pos, ext))
-        {
-            return Ok(true);
-        }
-        let class = world.nodes.class_name(&row.id).unwrap_or_default();
-        if !in_ray_root(&world, &row.id, root, &mut first_parent, &mut membership, &mut root_work)?
-            || !filtered_in_world(&world, &row.id, class, &cf, &mut path)? {
-            return Ok(true);
-        }
-        needs_samples = true;
-        nearby |= class == "TrussPart";
-        if row.part_class() == PartClass::TriangleMesh && moving_mesh(&world, &row.id) {
-            let (pos,rot) = if displaced || row.flags & PREP_POSE != 0 {
-                (pos,rot)
-            } else {
-                let frame = read_frame(&world::get_property_from_world(&world, &row.id, "CFrame")?)?;
-                let half = scale3(point(&world::get_property_from_world(&world,&row.id,"Size")?)?,0.5);
-                if !bounds.overlaps_center_extents(frame.position, obb_world_extents(&frame.rotation,half,false)) {
-                    return Ok(true);
-                }
-                (frame.position,frame.rotation)
-            };
-            let single;
-            let shared;
-            let mesh = if let Some((scene,_)) = moving {
-                shared = scene.ladder_mesh(ctx, &row.id);
-                shared.as_deref()
-            } else {
-                single = FixedGeometry::local(ctx, &row.id);
-                single.as_ref()
-            };
-            if let Some(mesh) = mesh {
-                let mut room = true;
-                let transform = |v: [f64;3]| std::array::from_fn(|i|
-                    pos[i]+rot[i*3]*v[0]+rot[i*3+1]*v[1]+rot[i*3+2]*v[2]);
-                let center = scale3(add3(bounds.low,bounds.high),0.5);
-                let half = scale3(sub3(bounds.high,bounds.low),0.5);
-                let local = mul_t(rot,sub3(center,pos));
-                let extent = std::array::from_fn(|i|
-                    rot[i].abs()*half[0]+rot[3+i].abs()*half[1]+rot[6+i].abs()*half[2]);
-                if mesh.walk_faces(sub3(local,extent),add3(local,extent),1e-7, |face| {
-                    if room {
-                        room = ladder_face_cuts(face.map(transform),origin,dir,reach,
-                            &mut |y| crate::humanoid_motion::insert_ladder_cut(cuts,&mut n,y));
-                    }
-                }) { return Ok(room); }
-            }
-        }
+    let mut add = |row: &CachedPart, pos: [f64;3], rot: [f64;9], ext: [f64;3]| {
         if row.flags & PREP_POSE == 0 {
-            return Ok(true);
+            nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
+            return true;
         }
-        let mut cut = |y| crate::humanoid_motion::insert_ladder_cut(cuts, &mut n, y);
-        if matches!(row.shape,3|4) {
-            use crate::collision_world::{Collider, ShapeKind};
-            let wedge = Collider::from_half(ShapeKind::of("Part",Some(row.shape)),
-                pos,rot,scale3(row.size,0.5),false);
-            return Ok(wedge.wedge_scan(origin,dir,reach,cut));
-        }
-        if row.shape == 0 {
-            return Ok(crate::humanoid_motion::ball_rung(
-                origin,dir,reach,pos,scale3(row.size,0.5),cut));
-        }
-        if row.shape == 2 {
-            if let Some(mut edges) = crate::humanoid_motion::cylinder_rung(
-                origin,dir,reach,pos,rot,scale3(row.size,0.5))
-            {
-                return Ok(edges.all(cut));
-            }
-        }
-        Ok(if dir[1] != 0. || rot[3].abs().max(rot[5].abs()) > 1e-7 {
+        if !bounds.overlaps_center_extents(pos, ext) { return true; }
+        nearby |= any_truss && world.nodes.class_name(&row.id) == Some("TrussPart");
+        let mut cut = |y: f64| {
+            if y <= origin[1] || y >= origin[1]+height { return true; }
+            if n == cuts.len() { return false; }
+            cuts[n] = y;
+            n += 1;
+            true
+        };
+        if dir[1] != 0. || rot[3].abs().max(rot[5].abs()) > 1e-7 {
             crate::humanoid_motion::rung_faces(origin, dir, reach, pos, rot, scale3(row.size, 0.5))
                 .flatten().all(cut)
         } else {
             cut(pos[1]-ext[1]) && cut(pos[1]+ext[1])
-        })
+        }
     };
     if let Some((scene, owner)) = moving {
         for pose in &scene.poses {
             if pose.owner == owner { continue; }
-            if !bounds.overlaps_center_extents(pose.pos, [pose.radius;3]) { continue; }
             let Some(i) = cache.find(pose.id) else { continue };
             let row = &cache.parts[i];
-            if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false), true)? {
-                return Ok((n, any_truss));
+            if !add(row, pose.pos, pose.rot, obb_world_extents(&pose.rot, scale3(row.size, 0.5), false)) {
+                return (n, any_truss);
             }
         }
     }
@@ -4333,21 +4020,9 @@ pub(crate) fn ladder_cuts(
         if moving.is_some_and(|(s,_)| s.displaced.contains(row.id.as_ref())) {
             continue;
         }
-        if !add(row, row.pos, row.rotation(), row.ext, false)? { return Ok((n, any_truss)); }
+        if !add(row, row.pos, row.rotation(), row.ext) { return (n, any_truss); }
     }
-    Ok((if needs_samples { n } else { 0 }, nearby))
-}
-
-// A streamed part can enter the hierarchy before its spatial fields arrive.
-// Skip these candidates until the next update. Keep terrain, validated fast poses,
-// and present-but-malformed fields on their normal paths.
-fn query_geometry_available(world: &world::World, row: &CachedPart) -> bool {
-    row.flags & PREP_POSE != 0 || row.part_class() == PartClass::Terrain
-        || *row.geometry_ready.get_or_init(|| {
-            ["Size", "CFrame"].iter().all(|key| {
-                world::get_property_from_world(world, &row.id, key).is_ok()
-            })
-        })
+    (n, nearby)
 }
 
 /// Share the compiled filter and geometry budget across a sensor's full
@@ -4365,8 +4040,7 @@ pub(crate) fn sensor_rays<'a>(
     Ok(move |origin, direction, corner| {
         cf.require_clear_origin = corner;
         let RayScan::Clear(mut hit) = cast_ray_selected(ctx, &world, root, origin, direction, length.min(MAX_DISTANCE),
-            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref()))
-                && query_geometry_available(&world, p))?
+            &cf, &mut work, |p| moving.is_none_or(|(scene, _)| !scene.displaced.contains(p.id.as_ref())))?
         else { return Ok(None) };
         if let Some((scene, owner)) = moving.filter(|_| !cf.impossible) {
             // Map the ray into each moving part's original frame. This keeps
@@ -4378,7 +4052,6 @@ pub(crate) fn sensor_rays<'a>(
                 if !bounds.overlaps_center_extents(pose.pos, [pose.radius; 3]) { continue; }
                 let Some(i) = cache.find(pose.id) else { continue };
                 let row = &cache.parts[i];
-                if !query_geometry_available(&world, row) { continue; }
                 let rotate = |r: [f64; 9], v: [f64; 3]| {
                     std::array::from_fn(|j| r[j*3]*v[0]+r[j*3+1]*v[1]+r[j*3+2]*v[2])
                 };
@@ -5614,43 +5287,6 @@ fn sphere_box_rot(
     dist <= radius_sq
 }
 
-// Cache order changes after swap-removals. Keep the smallest IDs, not
-// the first rows visited, and still validate every candidate.
-struct OverlapHits<'a> {
-    ids: Vec<&'a str>,
-    limit: usize,
-}
-
-impl<'a> OverlapHits<'a> {
-    fn new(limit: usize) -> Self {
-        Self { ids: Vec::new(), limit }
-    }
-
-    fn push(&mut self, id: &'a str) {
-        if self.limit == 1 && !self.ids.is_empty() {
-            self.ids[0] = self.ids[0].min(id);
-            return;
-        }
-        self.ids.push(id);
-        if self.limit > 0 && self.ids.len() / 2 >= self.limit {
-            self.trim();
-        }
-    }
-
-    fn trim(&mut self) {
-        if self.limit > 0 && self.ids.len() > self.limit {
-            self.ids.select_nth_unstable(self.limit);
-            self.ids.truncate(self.limit);
-        }
-    }
-
-    fn finish(mut self) -> Vec<String> {
-        self.trim();
-        self.ids.sort_unstable();
-        self.ids.into_iter().map(str::to_owned).collect()
-    }
-}
-
 fn overlap_query(
     lua: &Lua,
     ctx: &WorldRef,
@@ -5734,8 +5370,7 @@ fn overlap_query(
             let force_fallback_for_group = cf_filter.blocks_fast_cull();
             let mut membership = std::collections::HashMap::new();
             let mut root_work = 0usize;
-            let mut path = FilterPath::default();
-            let mut matched = OverlapHits::new(max_parts);
+            let mut matched: Vec<&str> = Vec::new();
 
             RayCache::refresh(&world);
             let cache;
@@ -5752,7 +5387,7 @@ fn overlap_query(
                 cache = world.ray_cache.borrow();
                 for row in cache.candidates(windowed) {
                     let id = row.id.as_ref();
-                    if id == root || !query_geometry_available(&world, row) { continue; }
+                    if id == root { continue; }
                     let cull = RayCache::bounds_cull(
                         &world, row, query_aabb, check_default_group, force_fallback_for_group,
                     );
@@ -5765,7 +5400,7 @@ fn overlap_query(
                             if !in_root_fast(&world, id, root, &mut membership, &mut root_work)? {
                                 continue;
                             }
-                            if !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)? {
+                            if !filtered_in_world(&world, id, class_name, &cf_filter)? {
                                 continue;
                             }
                             if sphere_box_rot(
@@ -5781,7 +5416,7 @@ fn overlap_query(
                         }
                         FastCull::Fallback => {
                             if !in_root_fast(&world, id, root, &mut membership, &mut root_work)?
-                                || !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)?
+                                || !filtered_in_world(&world, id, class_name, &cf_filter)?
                             {
                                 continue;
                             }
@@ -5838,7 +5473,7 @@ fn overlap_query(
                 cache = world.ray_cache.borrow();
                 for row in cache.candidates(windowed) {
                     let id = row.id.as_ref();
-                    if id == root || !query_geometry_available(&world, row) { continue; }
+                    if id == root { continue; }
                     let cull = RayCache::bounds_cull(
                         &world, row, query_aabb, check_default_group, force_fallback_for_group,
                     );
@@ -5851,7 +5486,7 @@ fn overlap_query(
                             if !in_root_fast(&world, id, root, &mut membership, &mut root_work)? {
                                 continue;
                             }
-                            if !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)? {
+                            if !filtered_in_world(&world, id, class_name, &cf_filter)? {
                                 continue;
                             }
                             let bh = pose.half();
@@ -5875,7 +5510,7 @@ fn overlap_query(
                         }
                         FastCull::Fallback => {
                             if !in_root_fast(&world, id, root, &mut membership, &mut root_work)?
-                                || !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)?
+                                || !filtered_in_world(&world, id, class_name, &cf_filter)?
                             {
                                 continue;
                             }
@@ -5910,7 +5545,13 @@ fn overlap_query(
                 }
             }
 
-            matched.finish()
+            if matched.len() > 1 {
+                matched.sort_unstable();
+            }
+            if max_parts > 0 && matched.len() > max_parts {
+                matched.truncate(max_parts);
+            }
+            matched.into_iter().map(str::to_owned).collect()
         }
     };
 
@@ -5984,13 +5625,8 @@ fn region_query(
             f.exclude = ids.into()
         }
     } else if let Some(v) = args.get(1).filter(|v| !matches!(v, Value::Nil)) {
-        let id = world::instance_id_in(v, ctx).ok_or_else(|| {
-            if world::instance_id(v).is_some() {
-                err("ignored Instance belongs to another world")
-            } else {
-                err("ignoreDescendantsInstance requires an Instance or nil")
-            }
-        })?;
+        let id = world::instance_id(v)
+            .ok_or_else(|| err("ignoreDescendantsInstance requires an Instance or nil"))?;
         if !ctx.borrow().nodes.contains_key(&id) {
             return Err(err("ignored Instance belongs to another world"));
         }
@@ -6038,8 +5674,7 @@ fn region_query(
             let force_fallback_for_group = cf_filter.blocks_fast_cull();
             let mut membership = std::collections::HashMap::new();
             let mut root_work = 0usize;
-            let mut path = FilterPath::default();
-            let mut matched = OverlapHits::new(limit);
+            let mut matched: Vec<&str> = Vec::new();
 
             RayCache::refresh(&world);
             let windowed = !force_fallback_for_group
@@ -6047,7 +5682,7 @@ fn region_query(
             let cache = world.ray_cache.borrow();
             for row in cache.candidates(windowed) {
                 let id = row.id.as_ref();
-                if id == root || !query_geometry_available(&world, row) { continue; }
+                if id == root { continue; }
                 let cull = RayCache::bounds_cull(
                     &world, row, query_aabb, check_default_group, force_fallback_for_group,
                 );
@@ -6061,7 +5696,7 @@ fn region_query(
                         if !in_root_fast(&world, id, root, &mut membership, &mut root_work)? {
                             continue;
                         }
-                        if !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)? {
+                        if !filtered_in_world(&world, id, class_name, &cf_filter)? {
                             continue;
                         }
                         matched.push(id);
@@ -6071,7 +5706,7 @@ fn region_query(
                     }
                     FastCull::Fallback => {
                         if !in_root_fast(&world, id, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, id, class_name, &cf_filter, &mut path)?
+                            || !filtered_in_world(&world, id, class_name, &cf_filter)?
                         {
                             continue;
                         }
@@ -6100,7 +5735,13 @@ fn region_query(
                     }
                 }
             }
-            matched.finish()
+            if !empty && matched.len() > 1 {
+                matched.sort_unstable();
+            }
+            if !empty && limit > 0 && matched.len() > limit {
+                matched.truncate(limit);
+            }
+            matched.into_iter().map(str::to_owned).collect()
         }
     };
 
@@ -6847,10 +6488,6 @@ fn groups_from_source(
             complete: independent,
         });
     };
-    decode_group_table(&raw, legacy)
-}
-
-pub(super) fn decode_group_table(raw: &Json, legacy: bool) -> mlua::Result<GroupTable> {
     let bytes = if legacy {
         Vec::new()
     } else if let Some(data) = raw.as_str() {
@@ -7045,7 +6682,7 @@ fn can_collide_with(
     // An incomplete matrix treats unknown groups as Default (see above).
     Ok(MultiValue::from_vec(vec![Value::Boolean(t.collidable(&g1,&g2))]))
 }
-pub(super) fn numeric_group_name(table: &GroupTable, number: u8) -> &str {
+fn numeric_group_name(table: &GroupTable, number: u8) -> &str {
     if number == 0 { return "Default"; }
     table.rows.iter().find(|row| row.id == number)
         .map_or("Default", |row| row.name.as_str())
@@ -7097,18 +6734,13 @@ pub(super) fn current_group_id(ctx: &WorldRef, id: &str) -> mlua::Result<i64> {
 pub(super) fn group_id_for_name(ctx: &WorldRef, id: &str, name: &str) -> mlua::Result<i64> {
     if name == "Default" { return Ok(0); }
     let t = group_table(ctx, id)?;
-    Ok(group_id_in_table(&t, name))
-}
-
-pub(super) fn group_id_in_table(t: &GroupTable, name: &str) -> i64 {
-    if name == "Default" { return 0; }
     // Without the place's group definitions a named group has no id, the same answer as
     // for a name the definitions do not list. A property read never fails on one part
     // and succeeds on the next.
     if !t.complete {
-        return -1;
+        return Ok(-1);
     }
-    t.rows.iter().find(|r| r.name == name).map_or(-1, |r| i64::from(r.id))
+    Ok(t.rows.iter().find(|r| r.name == name).map_or(-1, |r| i64::from(r.id)))
 }
 fn no_collision_constraints(
     lua: &Lua,

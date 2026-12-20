@@ -118,30 +118,10 @@ struct Contact {
     transport: V,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ManualFrame {
-    point: V,
-    normal: V,
-}
-
-pub(super) struct ManualSample {
-    pub(super) support: String,
-    pub(super) scene: String,
-    point: V,
-    normal: V,
-    local: ManualFrame,
-}
-
 fn floor_motion(ctx: &world::WorldRef, floor: &str, point: V) -> (V, V) {
     support_point_motion(ctx, floor, point, || {
         read_part_frame(ctx, floor).map_or(point, |(p, _)| p)
     })
-}
-
-enum SwimTurn {
-    Full([f64; 9]),
-    FacingOnly,
-    Limited { rates: V, torques: V },
 }
 
 enum Mode {
@@ -149,7 +129,10 @@ enum Mode {
         contact: Option<Contact>,
         force: f64,
     },
-    Swim(SwimTurn),
+    Swim {
+        rates: V,
+        torques: V,
+    },
     Air {
         force: f64,
         coast: bool,
@@ -199,8 +182,6 @@ pub(super) struct Drive {
     pub(super) root: String,
     arc: Option<(V, V)>,
     sensor: Option<Probe>,
-    manual_support: Option<(String, String)>,
-    manual_inactive: bool,
     mode: Mode,
     up: V,
     facing: V,
@@ -252,16 +233,6 @@ pub(super) fn sensor_scene<'a>(
     scene
 }
 
-fn cached_frame(
-    lua: &Lua, ctx: &world::WorldRef, sensor: &str, floor: &str, scene: &str, point: V, normal: V,
-) -> Option<ManualFrame> {
-    let state = lua.app_data_ref::<LocalPhysicsRef>()?;
-    let state = state.0.try_borrow().ok()?;
-    let sample = state.manual_samples.get(sensor)?;
-    (state.world_uid == ctx.borrow().uid && sample.support == floor && sample.scene == scene
-        && sample.point == point && sample.normal == normal).then_some(sample.local)
-}
-
 impl Drive {
     pub(super) fn needs_probe(&self) -> bool {
         self.sensor.is_some()
@@ -282,7 +253,6 @@ impl Drive {
     }
 
     pub(super) fn active(&self) -> bool {
-        if self.manual_inactive { return false; }
         match self.mode {
             Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact.is_some(),
             _ => true,
@@ -327,8 +297,6 @@ impl Drive {
         let mut facing = normalize3(read_vec3_prop(ctx, id, "FacingDirection").unwrap_or_default());
         let climbing = world::is_a(ctx, &active, "ClimbController");
         let mut automatic = None;
-        let mut manual_support = None;
-        let mut manual_inactive = false;
         let speed = read_number(ctx, id, "BaseMoveSpeed").unwrap_or(16.).max(0.)
             * prop("MoveSpeedFactor", 1.);
         let mut input = bounded(read_vec3_prop(ctx, id, "MovingDirection").unwrap_or_default(), 1.);
@@ -343,31 +311,26 @@ impl Drive {
             };
         }
         let mode = if swimming {
-            Mode::Swim(if rigid && facing != [0.; 3] {
-                let right = cross3(facing, up);
-                if len3(right) > f32::EPSILON as f64 {
-                    let [x, y, z] = normalize3(right);
-                    let [u, v, w] = cross3([x, y, z], facing);
-                    SwimTurn::Full([x, u, -facing[0], y, v, -facing[1], z, w, -facing[2]])
+            Mode::Swim {
+                rates: if rigid {
+                    [f64::INFINITY; 3]
                 } else {
-                    SwimTurn::FacingOnly
-                }
-            } else if rigid {
-                SwimTurn::Limited { rates: [f64::INFINITY; 3], torques: [f64::INFINITY; 3] }
-            } else {
-                SwimTurn::Limited {
-                    rates: [
+                    [
                         turn * prop("PitchSpeedFactor", 1.),
                         turn,
                         turn * prop("RollSpeedFactor", 1.),
-                    ],
-                    torques: [
+                    ]
+                },
+                torques: if rigid {
+                    [f64::INFINITY; 3]
+                } else {
+                    [
                         prop("PitchMaxTorque", 10000.),
                         f64::INFINITY,
                         prop("RollMaxTorque", 10000.),
-                    ],
-                }
-            })
+                    ]
+                },
+            }
         } else if world::is_a(ctx, &active, "AirController") {
             Mode::Air {
                 force: prop("MoveMaxForce", 1000.),
@@ -404,45 +367,26 @@ impl Drive {
                 material: -1,
                 coefficient: 0.,
             };
-            let manual = read_enum_val(ctx, &sensor, "UpdateType") == Some(1);
-            let sensed = read_ref(ctx, &sensor, "SensedPart");
-            let contact = sensed.as_deref().and_then(|floor| {
-                // A manual sample can outlive a weld edit. Reject support
-                // anywhere in the driven assembly without clearing the sample.
-                if floor == root || connected.iter().any(|part| part == floor)
-                    || joint_graph::world_root(ctx, floor).as_ref() != Some(&scene)
-                {
+            let contact = read_ref(ctx, &sensor, "SensedPart").and_then(|floor| {
+                if floor == root || joint_graph::world_root(ctx, &floor).as_ref() != Some(&scene) {
                     return None;
                 }
                 let (point, _) =
                     parse_cframe_json(&world::get_property(ctx, &sensor, "HitFrame").ok()?)?;
                 let normal = normalize3(read_vec3_prop(ctx, &sensor, "HitNormal").unwrap_or(up));
-                // A cached manual contact can face a different direction now.
-                // Keep the original sample for matching and substep refresh,
-                // even if the original normal no longer agrees with manager up.
-                let current = if manual {
-                    cached_frame(lua, ctx, &sensor, floor, &scene, point, normal)
-                        .and_then(|frame| read_part_frame(ctx, floor)
-                            .map(|(_, rot)| normalize3(mul_mat_vec(&rot, frame.normal))))
-                        .unwrap_or(normal)
-                } else { normal };
                 if climbing {
-                    facing = scale3(normalize3(plane(current, up)), -1.);
+                    facing = scale3(normalize3(plane(normal, up)), -1.);
                     if facing == [0.; 3] {
-                        if !manual { return None; }
-                        manual_inactive = true;
+                        return None;
                     }
+                } else if dot3(normal, up) <= 1e-6 {
+                    return None;
                 } else {
-                    if dot3(current, up) <= 1e-6 {
-                        if !manual { return None; }
-                        // The same sample may become usable during this solve.
-                        manual_inactive = true;
-                    }
-                    traction.sample(ctx, floor, read_enum_val(ctx, &sensor, "SensedMaterial").unwrap_or(-1));
+                    traction.sample(ctx, &floor, read_enum_val(ctx, &sensor, "SensedMaterial").unwrap_or(-1));
                 }
-                let (base, spin) = floor_motion(ctx, floor, point);
-                let transport = if spin != [0.; 3] && read_bool(ctx, floor, "Anchored") == Some(false) {
-                    read_vec3_prop(ctx, floor, "AssemblyLinearVelocity").unwrap_or_default()
+                let (base, spin) = floor_motion(ctx, &floor, point);
+                let transport = if spin != [0.; 3] && read_bool(ctx, &floor, "Anchored") == Some(false) {
+                    read_vec3_prop(ctx, &floor, "AssemblyLinearVelocity").unwrap_or_default()
                 } else {
                     [0.; 3]
                 };
@@ -454,9 +398,7 @@ impl Drive {
                     transport,
                 })
             });
-            if manual {
-                manual_support = sensed.map(|floor| (sensor, floor));
-            } else {
+            if read_enum_val(ctx, &sensor, "UpdateType") != Some(1) {
                 automatic = ctx
                     .borrow()
                     .nodes
@@ -491,15 +433,13 @@ impl Drive {
         } else {
             return Ok(None);
         };
-        if !matches!(mode, Mode::Swim(_)) {
+        if !matches!(mode, Mode::Swim { .. }) {
             facing = normalize3(plane(facing, up));
         }
         Ok(Some(Self {
             root,
             arc: None,
             sensor: automatic.map(|(id, mount)| Probe { id, mount, filter: None }),
-            manual_support,
-            manual_inactive,
             mode,
             up,
             input,
@@ -525,75 +465,6 @@ impl Drive {
                 prop("BalanceMaxTorque", 10000.)
             },
         }))
-    }
-
-    // Keep the sample in the sensed member's coordinates, not the assembly
-    // root's: the latter can change when a weld joins or splits the platform.
-    pub(super) fn manual_frame(
-        &mut self, ctx: &world::WorldRef, scene: &str, lookup: &MemberLookup<'_>, bodies: &[SimulatedAssembly],
-        samples: &mut HashMap<String, ManualSample>,
-    ) -> Option<(usize, usize, ManualFrame)> {
-        let (sensor, support) = self.manual_support.as_ref()?;
-        let moving = lookup.get(support.as_str()).copied();
-        let c = match self.mode {
-            Mode::Ground { contact, .. } | Mode::Climb { contact, .. } => contact?,
-            _ => return None,
-        };
-        let (pos, rot) = match moving {
-            Some((index, member)) => Self::frame(&bodies[index], member),
-            None => read_part_frame(ctx, support)?,
-        };
-        let local = if let Some(old) = samples.get(sensor).filter(|old|
-            old.support == *support && old.scene == scene && old.point == c.point && old.normal == c.normal
-        ) {
-            old.local
-        } else {
-            let inverse = transpose_mat(&rot);
-            let local = ManualFrame {
-                point: mul_mat_vec(&inverse, sub3(c.point, pos)),
-                normal: mul_mat_vec(&inverse, c.normal),
-            };
-            samples.insert(sensor.clone(), ManualSample {
-                support: support.clone(), scene: scene.to_owned(), point: c.point, normal: c.normal, local,
-            });
-            local
-        };
-        if let Some((index, member)) = moving {
-            return Some((index, member, local));
-        }
-        // Anchors and bodies excluded from this solve keep a fixed pose
-        // throughout the step, but scripts can move them between steps.
-        let point = add3(pos, mul_mat_vec(&rot, local.point));
-        let normal = normalize3(mul_mat_vec(&rot, local.normal));
-        let base = add3(c.base, cross3(c.spin, sub3(point, c.point)));
-        self.apply_manual_contact(Contact { point, normal, base, ..c });
-        None
-    }
-
-    pub(super) fn refresh_manual(&mut self, floor: &SimulatedAssembly, member: usize, frame: &ManualFrame) {
-        let (pos, rot) = Self::frame(floor, member);
-        let point = add3(pos, mul_mat_vec(&rot, frame.point));
-        let normal = normalize3(mul_mat_vec(&rot, frame.normal));
-        let sample = Contact {
-            point, normal, transport: floor.lin_vel, spin: floor.ang_vel,
-            base: add3(floor.lin_vel, cross3(floor.ang_vel, sub3(point, floor.center()))),
-        };
-        self.apply_manual_contact(sample);
-    }
-
-    fn apply_manual_contact(&mut self, sample: Contact) {
-        self.manual_inactive = false;
-        let normal = sample.normal;
-        match &mut self.mode {
-            Mode::Ground { contact, .. } => {
-                *contact = (dot3(normal, self.up) > 1e-6).then_some(sample);
-            }
-            Mode::Climb { contact, .. } => {
-                self.facing = scale3(normalize3(plane(normal, self.up)), -1.);
-                *contact = (self.facing != [0.; 3]).then_some(sample);
-            }
-            _ => {}
-        }
     }
 
     // During a long explicit step the world still holds the starting
@@ -668,27 +539,7 @@ impl Drive {
     pub(super) fn apply(&mut self, b: &mut SimulatedAssembly, member: usize, h: f64, gravity: f64) {
         let (pos, rot) = Self::frame(b, member);
         match self.mode {
-            Mode::Swim(SwimTurn::Full(ref target)) => {
-                // Independent Euler errors are not an angular velocity vector.
-                b.ang_vel = slider::rotation_error(&rot, target)
-                    .map_or([0.; 3], |(axis, angle)| scale3(axis, angle / h));
-            }
-            Mode::Swim(SwimTurn::FacingOnly) => {
-                // Parallel facing and up constrain only the look direction.
-                // Take the shortest arc; at a reversal pitch about body right.
-                let look = [-rot[2], -rot[5], -rot[8]];
-                let axis = cross3(look, self.facing);
-                let sine = len3(axis);
-                let cosine = dot3(look, self.facing);
-                b.ang_vel = if sine > f32::EPSILON as f64 {
-                    scale3(axis, sine.atan2(cosine) / (sine * h))
-                } else if cosine < 0. {
-                    scale3([rot[0], rot[3], rot[6]], std::f64::consts::PI / h)
-                } else {
-                    [0.; 3]
-                };
-            }
-            Mode::Swim(SwimTurn::Limited { rates, torques }) => self.swim_turn(b, &rot, h, rates, torques),
+            Mode::Swim { rates, torques } => self.swim_turn(b, &rot, h, rates, torques),
             Mode::Air { torque, spin, .. } => self.turn_body(b, rot, h, torque, spin),
             _ => self.turn_body(b, rot, h, self.torque, false),
         }
@@ -734,7 +585,7 @@ impl Drive {
                 let lift = dot3(delta, self.up).clamp(0., cap);
                 add3(original, add3(side, scale3(self.up, lift)))
             }
-            Mode::Swim(_) => exit,
+            Mode::Swim { .. } => exit,
         };
         self.arc = Some((b.lin_vel, exit));
     }
@@ -771,16 +622,13 @@ impl Drive {
                 let change = bounded(sub3(target, b.lin_vel), cap);
                 b.lin_vel = add3(b.lin_vel, change);
                 let rate = len3(spin);
-                if rate * h > 1e-8 {
+                if self.sensor.is_some() && rate * h > 1e-8 {
                     let axis = scale3(spin, rate.recip());
-                    // Sideways climbing changes the speed around the ladder.
-                    // Curve the achieved velocity, excluding straight transport
-                    // and motion along the spin axis, within the remaining force.
-                    let v = plane(sub3(b.lin_vel, transport), axis);
+                    let v = plane(sub3(base, transport), axis);
                     self.follow_arc(b, axis, rate * h, v, cap - len3(change));
                 }
             }
-            Mode::Swim(_) => {
+            Mode::Swim { .. } => {
                 b.lin_vel = desired;
             }
             Mode::Air { force, coast, .. } => {
@@ -810,7 +658,8 @@ impl Drive {
                 };
                 let alignment = dot3(normal, up);
                 let rate = dot3(spin, up);
-                let rotating = alignment >= 1. - 1e-9 && rate.abs() * h > 1e-8;
+                let rotating = alignment >= 1. - 1e-9 && self.sensor.is_some()
+                    && rate.abs() * h > 1e-8;
                 // An offset foot or a corner ray locates the support, but
                 // the drive controls the root's orbit, not the ray's radius.
                 let base = if rotating {
@@ -841,18 +690,11 @@ impl Drive {
                 };
                 let grip_rate = traction.coefficient * stand / b.mass;
                 let grip = grip_rate * h;
-                // Stand force supplies a contact impulse, but timed steering
-                // cannot spend the airborne part of the step accelerating.
-                // An untimed drive may use the impulse even at final contact.
-                let grounded = (h - airborne).max(0.);
-                let budget = |rate: f64| {
-                    if rate.is_infinite() { grip } else { (rate * grounded).min(grip) }
-                };
-                let accel = budget(acceleration_limit);
-                let brake = budget(braking_limit);
+                let accel = acceleration_limit.min(grip_rate);
+                let brake = braking_limit.min(grip_rate);
                 let delta = sub3(desired, current);
                 let distance = len3(delta);
-                let mut limit = accel;
+                let mut limit = accel * h;
                 if accel != brake && distance > 0. {
                     // Along current + t*delta the speed falls until the
                     // velocity is perpendicular to delta. This can happen
@@ -860,10 +702,10 @@ impl Drive {
                     let projection = -dot3(current, delta);
                     if projection > 0. {
                         let slowing = projection / distance;
-                        limit = if slowing >= distance || slowing >= brake {
-                            brake
+                        limit = if slowing >= distance || slowing >= brake * h {
+                            brake * h
                         } else {
-                            slowing + accel * (1. - slowing / brake)
+                            slowing + accel * (h - slowing / brake)
                         };
                     }
                 }
@@ -906,12 +748,14 @@ impl Drive {
                 // A planted foot follows the rotating velocity field. Sweep
                 // the chord through collision detection and keep the exit
                 // tangent for the next step, including an immediate jump.
-                let angle = rate * grounded;
-                if rotating && gap <= tolerance && traction.coefficient > 0. {
+                let angle = rate * (h - airborne);
+                if rotating && gap <= tolerance && traction.coefficient > 0.
+                    && len3(sub3(lateral, desired)) < 1e-8
+                {
                     let v = plane(sub3(b.lin_vel, transport), up);
-                    // A timed drive can still have grip left before it reaches
-                    // the requested speed. Only slip that exhausts the budget
-                    // prevents the support from bending the current trajectory.
+                    // Picking up belt speed and following its curvature both
+                    // consume traction. The integrated turn costs speed times
+                    // swept angle, even if the final tangent wraps around.
                     self.follow_arc(b, up, angle, v, grip - len3(change));
                 }
                 if landing {
@@ -929,12 +773,9 @@ impl Drive {
         let up = self.up;
         let current_up = [rot[1], rot[4], rot[7]];
         let mut axis = cross3(current_up, up);
-        let sine = len3(axis);
-        let angle = sine.atan2(dot3(current_up, up));
-        if angle > 3. && sine <= f32::EPSILON as f64 {
-            // At inversion any horizontal axis can restore balance. Roll
-            // about the heading so balance alone cannot reverse the look.
-            axis = plane([-rot[2], -rot[5], -rot[8]], up);
+        let angle = len3(axis).atan2(dot3(current_up, up));
+        if angle > 3. && len3(axis) < 1e-9 {
+            axis = [rot[0], rot[3], rot[6]];
         }
         let tilt = scale3(normalize3(axis), (angle / h).min(self.balance));
         let mut impulse = bounded(
@@ -946,12 +787,7 @@ impl Drive {
                 // Brake toward rest, never interpret signed zero as a half turn.
                 0.
             } else {
-                let mut look = plane([-rot[2], -rot[5], -rot[8]], up);
-                if dot3(look, look) <= (f32::EPSILON as f64).powi(2) {
-                    // A vertical CFrame can retain float32 pitch roundoff.
-                    // Recover the heading that leveling about right would give.
-                    look = cross3(up, [rot[0], rot[3], rot[6]]);
-                }
+                let look = normalize3(plane([-rot[2], -rot[5], -rot[8]], up));
                 let yaw = dot3(up, cross3(look, self.facing)).atan2(dot3(look, self.facing));
                 (yaw / h).clamp(-self.turn, self.turn)
             };
@@ -966,20 +802,17 @@ impl Drive {
         let inverse = transpose_mat(rot);
         let [x, y, z] = mul_mat_vec(&inverse, self.facing);
         let [ux, uy, _] = mul_mat_vec(&inverse, self.up);
-        // At a pole, float32 CFrame roundoff can flip the sign of the
-        // projected axis and request a half turn instead of no rotation.
-        let horizontal = x.hypot(z);
-        let yaw = if horizontal > f32::EPSILON as f64 {
+        let yaw = if x.hypot(z) > 1e-9 {
             (-x).atan2(-z)
         } else {
             0.
         };
-        let roll = if ux.hypot(uy) > f32::EPSILON as f64 {
+        let roll = if ux.hypot(uy) > 1e-9 {
             (-ux).atan2(uy)
         } else {
             0.
         };
-        let angles = [y.atan2(horizontal), yaw, roll];
+        let angles = [y.atan2(x.hypot(z)), yaw, roll];
         let local: V = std::array::from_fn(|i| (angles[i] / h).clamp(-rates[i], rates[i]));
         let change = sub3(mul_mat_vec(rot, local), b.ang_vel);
         let impulse = mul_mat_vec(&inverse, b.momentum(change));
@@ -1013,37 +846,6 @@ mod checks {
         let (lua, _, _) = tests::setup_world(vec![]);
         lua.load(format!("{SETUP}\n{body}")).exec().unwrap();
     }
-    #[test]
-    fn controller_and_collision_queries_require_live_ancestry() {
-        let (lua, ctx, _) = tests::setup_world(vec![
-            json!({"id":"rig","class_name":"Model","name":"Rig","parent":"ws"}),
-            json!({"id":"drivers","class_name":"Folder","name":"Drivers","parent":"ws"}),
-        ]);
-        lua.load(format!(r#"{SETUP}
-            p.Parent = workspace.Rig
-            m.Parent = workspace.Drivers
-            m.ActiveController = a
-            local floor = workspace.Baseplate
-            function checkRoots(active, collidable)
-                assert(a.Active == active, "controller activity")
-                local ok, result = pcall(function() return p:CanCollideWith(floor) end)
-                assert(ok == collidable and (not ok or result), "collision membership")
-            end
-            checkRoots(true, true)
-        "#)).exec().unwrap();
-        for (id, expected) in [
-            ("drivers", "checkRoots(false, true)"),
-            ("rig", "checkRoots(false, false)"),
-        ] {
-            ctx.borrow_mut().nodes.get_mut(id).unwrap().destroyed = true;
-            lua.load(expected).exec().unwrap();
-            ctx.borrow_mut().nodes.get_mut(id).unwrap().destroyed = false;
-            lua.load("checkRoots(true, true)").exec().unwrap();
-        }
-        ctx.borrow_mut().nodes.get_mut("rig").unwrap().parent = Some("rig".into());
-        lua.load("checkRoots(false, false)").exec().unwrap();
-    }
-
     #[test]
     fn manager_climb_catches_truss_during_fall_only_with_automatic_sensor() {
         for mode in ["Manual", "OnRead"] {
@@ -1120,44 +922,6 @@ mod checks {
     }
 
     #[test]
-    fn rotating_truss_steering_spends_only_remaining_climb_force() {
-        run(r#"
-            workspace.Gravity=0
-            local c=Instance.new("ClimbController",m)
-            m.ActiveController=c
-            s.SensorMode=Enum.SensorMode.Ladder
-            m.ClimbSensor=s
-            c.MoveSpeedFactor=.5
-            local ladder=Instance.new("TrussPart",workspace)
-            ladder.Anchored=true
-            ladder.Size=v(2,30,2)
-            ladder.Position=v(0,15,-2.5)
-            local h=1/240
-            for _, spin in {-4,4} do
-                ladder.AssemblyAngularVelocity=v(0,spin,0)
-                for _, cap in {.25,.55,2} do
-                    p.CFrame=CFrame.new(0,3,0)
-                    p.AssemblyAngularVelocity=Vector3.zero
-                    m.MovingDirection=v(.8,.6,0)
-                    local target=v(2.5*spin+4.8,3.6,0)
-                    local incoming=target-v(.5,0,0)
-                    p.AssemblyLinearVelocity=incoming
-                    c.MoveMaxForce=p.AssemblyMass*cap/h
-                    workspace:StepPhysics(h)
-                    local speed=incoming.X+math.min(.5,cap)
-                    local angle=math.sign(spin)*math.min(math.abs(spin)*h,math.max(0,cap-.5)/math.abs(speed))
-                    local exit=v(speed*math.cos(angle),3.6,-speed*math.sin(angle))
-                    assert((p.AssemblyLinearVelocity-exit).Magnitude<.0001,
-                        tostring(p.AssemblyLinearVelocity).." expected "..tostring(exit))
-                    assert((p.AssemblyLinearVelocity-incoming).Magnitude<=cap+.0001)
-                    local chord=angle==0 and exit or v(speed*math.sin(angle)/angle,3.6,speed*(math.cos(angle)-1)/angle)
-                    assert((p.Position-v(0,3,0)-chord*h).Magnitude<.00001,tostring(p.Position))
-                end
-            end
-        "#)
-    }
-
-    #[test]
     fn manager_climb_requires_contact_and_tracks_moving_truss() {
         run(r#"
             local c=Instance.new("ClimbController",m)
@@ -1211,105 +975,6 @@ mod checks {
             assert(p.AssemblyLinearVelocity.Magnitude<.001)
             m.ActiveController=nil
             assert(not swim.Active)
-        "#)
-    }
-
-    #[test]
-    fn rigid_swim_parallel_up_aligns_facing_without_twist() {
-        run(r#"
-            workspace.Gravity=0
-            local swim=Instance.new("SwimController",m)
-            swim.BalanceRigidityEnabled=true
-            m.ActiveController=swim
-            m.MovingDirection=Vector3.zero
-            m.UpDirection=v(1,2,-3).Unit
-            for _, sign in {-1,1} do
-                p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(.3,-.7,.4)
-                p.AssemblyAngularVelocity=Vector3.zero
-                local before=p.CFrame.LookVector
-                m.FacingDirection=m.UpDirection*sign
-                workspace:StepPhysics(1/240)
-                assert((p.CFrame.LookVector-m.FacingDirection).Magnitude<.001,tostring(p.CFrame))
-                assert(math.abs(p.AssemblyAngularVelocity:Dot(before))<.001)
-                local right=p.CFrame.RightVector
-                workspace:StepPhysics(1/240)
-                assert(p.AssemblyAngularVelocity.Magnitude<.001)
-                m.FacingDirection=-m.FacingDirection
-                workspace:StepPhysics(1/240)
-                assert((p.CFrame.LookVector-m.FacingDirection).Magnitude<.001)
-                assert((p.CFrame.RightVector-right).Magnitude<.001)
-            end
-        "#)
-    }
-
-    #[test]
-    fn rigid_swim_reaches_combined_orientation_in_one_substep() {
-        run(r#"
-            workspace.Gravity=0
-            local swim=Instance.new("SwimController",m)
-            swim.BalanceRigidityEnabled=true
-            m.ActiveController=swim
-            m.MovingDirection=Vector3.zero
-            for _, target in {
-                CFrame.Angles(.35,-.4,.25),
-                CFrame.Angles(-.2,.5,-.3),
-                CFrame.fromAxisAngle(v(1,2,3).Unit,math.pi)
-            } do
-                p.CFrame=CFrame.new(0,12,0)
-                p.AssemblyAngularVelocity=Vector3.zero
-                m.FacingDirection=target.LookVector
-                m.UpDirection=target.UpVector+target.LookVector*.3
-                workspace:StepPhysics(1/240)
-                assert((p.CFrame.LookVector-target.LookVector).Magnitude<.001,tostring(p.CFrame))
-                assert((p.CFrame.UpVector-target.UpVector).Magnitude<.001,tostring(p.CFrame))
-                workspace:StepPhysics(1/240)
-                assert(p.AssemblyAngularVelocity.Magnitude<.001,tostring(p.AssemblyAngularVelocity))
-            end
-        "#)
-    }
-
-    #[test]
-    fn manager_swim_vertical_start_can_pitch_forward_without_yaw() {
-        run(r#"
-            workspace.Gravity=0
-            local swim=Instance.new("SwimController",m)
-            m.ActiveController=swim
-            m.MovingDirection=Vector3.zero
-            m.BaseTurnSpeed=4
-            swim.PitchSpeedFactor=1
-            swim.PitchMaxTorque=10000
-            for _, sign in {-1,1} do
-                p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(sign*math.pi/2,0,0)
-                p.AssemblyAngularVelocity=Vector3.zero
-                m.FacingDirection=-Vector3.zAxis
-                workspace:StepPhysics(1/240)
-                local omega=p.AssemblyAngularVelocity
-                assert((omega+Vector3.xAxis*sign*4).Magnitude<.001,tostring(omega))
-            end
-        "#)
-    }
-
-    #[test]
-    fn manager_swim_vertical_heading_preserves_roll_and_responds_to_tilt() {
-        run(r#"
-            workspace.Gravity=0
-            local swim=Instance.new("SwimController",m)
-            m.ActiveController=swim
-            m.MovingDirection=Vector3.zero
-            m.BaseTurnSpeed=4
-            swim.RollSpeedFactor=1
-            swim.RollMaxTorque=10000
-            for _, sign in {-1,1} do
-                p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(sign*math.pi/2,0,0)
-                p.AssemblyAngularVelocity=Vector3.zero
-                m.FacingDirection=Vector3.yAxis*sign
-                workspace:StepPhysics(1/240)
-                assert(p.AssemblyAngularVelocity.Magnitude<.001,tostring(p.AssemblyAngularVelocity))
-                m.UpDirection=Vector3.yAxis+Vector3.xAxis*.0001
-                workspace:StepPhysics(1/240)
-                assert(p.CFrame.UpVector.X>.01,tostring(p.CFrame.UpVector))
-                m.UpDirection=Vector3.yAxis
-            end
         "#)
     }
 
@@ -1735,40 +1400,6 @@ mod checks {
     }
 
     #[test]
-    fn timed_ground_drive_uses_only_contact_time_on_a_moving_belt() {
-        run(r#"
-            workspace.Gravity=0
-            m.ActiveController=g
-            local h=1/240
-            local belt=workspace.Baseplate
-            belt.AssemblyLinearVelocity=v(4,0,0)
-            g.StandForce=p.AssemblyMass*100/h
-            g.AccelerationTime=1
-            g.DecelerationTime=.25
-            for _, fraction in {.25,.5,.75} do
-                local ground=h*(1-fraction)
-                for _, start in {0,9,-.025} do
-                    p.Position=v(0,3+24*h*fraction,0)
-                    p.AssemblyLinearVelocity=v(4+start,-24,0)
-                    workspace:StepPhysics(h)
-                    local exit
-                    if start>6 then
-                        exit=start-24*ground
-                    elseif start<0 then
-                        local stop=-start/24
-                        exit=math.min(0,start+24*ground)+6*math.max(0,ground-stop)
-                    else
-                        exit=6*ground
-                    end
-                    assert(math.abs(p.AssemblyLinearVelocity.X-4-exit)<.0001,
-                        tostring(p.AssemblyLinearVelocity).." expected "..(4+exit))
-                    assert(math.abs(p.Position.X-(4+start)*h*fraction-(4+exit)*ground)<.00001)
-                end
-            end
-        "#)
-    }
-
-    #[test]
     fn halfway_landing_keeps_exit_velocity_separate_from_travel() {
         run(r#"
             workspace.Gravity=0
@@ -1930,41 +1561,6 @@ mod checks {
             assert((p.Position-belt.Position-radius).Magnitude<.004,tostring(p.Position))
             local velocity=v(12,0,0)+v(0,3,0):Cross(radius)
             assert((p.AssemblyLinearVelocity-velocity).Magnitude<.004,tostring(p.AssemblyLinearVelocity))
-        "#)
-    }
-
-    #[test]
-    fn timed_turntable_reversal_preserves_support_motion_during_steering() {
-        run(r#"
-            workspace.Gravity=0
-            local belt=workspace.Baseplate
-            belt.CustomPhysicalProperties=PhysicalProperties.new(1,1,0,1,1)
-            m.ActiveController=g
-            m.MovingDirection=Vector3.xAxis
-            g.AccelerationTime=1
-            g.DecelerationTime=.25
-            g.Friction=1
-            local h=1/240
-            for _, spin in {-6,6} do
-                belt.AssemblyAngularVelocity=v(0,spin,0)
-                for _, cap in {.12, 4} do
-                    g.StandForce=p.AssemblyMass*cap/h
-                    for _, initial in {0,-.05,9} do
-                        p.Position=v(6,3,0)
-                        p.AssemblyLinearVelocity=v(initial,0,-6*spin)
-                        workspace:StepPhysics(h)
-                        local after=initial==0 and 6*h or initial==9 and 9-24*h or 6*(h-.05/24)
-                        local tangent=v(after,0,-6*spin)
-                        local remaining=cap-math.abs(after-initial)
-                        local angle=math.sign(spin)*math.min(math.abs(spin)*h,remaining/tangent.Magnitude)
-                        local exit=CFrame.Angles(0,angle,0)*tangent
-                        local chord=(tangent*math.sin(angle)+Vector3.yAxis:Cross(tangent)*(1-math.cos(angle)))/angle
-                        assert((p.AssemblyLinearVelocity-exit).Magnitude<.0001,
-                            tostring(p.AssemblyLinearVelocity).." expected "..tostring(exit))
-                        assert((p.Position-v(6,3,0)-chord*h).Magnitude<.00001,tostring(p.Position))
-                    end
-                end
-            end
         "#)
     }
 
@@ -2132,365 +1728,6 @@ mod checks {
     }
 
     #[test]
-    fn manual_support_rechecks_rigid_membership_on_weld_changes() {
-        for climb in [false, true] {
-            run(&format!(r#"
-                workspace.Gravity=0
-                local support=Instance.new("Part",workspace)
-                support.Position=v(0,3,-8)
-                support.CanCollide=false
-                local link=Instance.new("Part",workspace)
-                link.Position=v(0,3,-4)
-                link.CanCollide=false
-                local function weld(a,b)
-                    local w=Instance.new("WeldConstraint",a)
-                    w.Part0,w.Part1=a,b
-                    return w
-                end
-                weld(p,link)
-                local controller=g
-                s.UpdateType=Enum.SensorUpdateType.Manual
-                if {climb} then
-                    controller=Instance.new("ClimbController",m)
-                    m.ClimbSensor=s
-                    s.SensorMode=Enum.SensorMode.Ladder
-                end
-                s.SensedPart=support
-                s.HitFrame=CFrame.new()
-                s.HitNormal={climb} and Vector3.zAxis or Vector3.yAxis
-                m.ActiveController=controller
-                assert(controller.Active,"independent support")
-                local joint=weld(link,support)
-                assert(not controller.Active,"indirect self contact")
-                workspace:StepPhysics(.05)
-                assert(p.AssemblyLinearVelocity.Magnitude<.001,"self propulsion")
-                assert(s.SensedPart==support,"manual sample lost")
-                joint.Enabled=false
-                assert(controller.Active,"released support")
-                joint.Enabled=true
-                assert(not controller.Active,"rejoined support")
-                joint:Destroy()
-                assert(controller.Active,"destroyed weld")
-            "#))
-        }
-    }
-
-    #[test]
-    fn manual_climb_recovers_as_ladder_rotates_out_of_horizontal() {
-        for steps in [1, 4, 60] {
-            let dt = 0.25 / steps as f64;
-            let first = dt / substep_count(dt) as f64;
-            run(&format!(r#"
-                workspace.Gravity=0
-                local ladder=Instance.new("Part",workspace)
-                ladder.Size=v(2,2,2)
-                ladder.Position=v(0,10,0)
-                ladder.CanCollide=false
-                p.Position=ladder.Position
-                local c=Instance.new("ClimbController",m)
-                c.MoveSpeedFactor=.5
-                c.MoveMaxForce=100000
-                s.UpdateType=Enum.SensorUpdateType.Manual
-                s.SensorMode=Enum.SensorMode.Ladder
-                s.SensedPart=ladder
-                s.HitFrame=ladder.CFrame
-                s.HitNormal=Vector3.yAxis
-                m.ClimbSensor=s
-                m.ActiveController=c
-                assert(not c.Active)
-                ladder.AssemblyAngularVelocity=v(math.pi*2,0,0)
-                for i=1,{steps} do workspace:StepPhysics(.25/{steps}) end
-                assert(c.Active)
-                -- Only the first substep has no climbable face.
-                assert(math.abs(p.Position.X-6*(.25-{first}))<.001,tostring(p.Position))
-                assert((p.AssemblyLinearVelocity-v(6,0,0)).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
-                assert(s.HitNormal==Vector3.yAxis)
-            "#))
-        }
-    }
-
-    #[test]
-    fn inactive_manual_drive_sleeps_and_wakes_when_support_recovers() {
-        let (lua, ctx, sched) = tests::setup_world(vec![]);
-        lua.load(format!("{SETUP}\n{}", r#"
-            workspace.Gravity=0
-            s.UpdateType=Enum.SensorUpdateType.Manual
-            s.SensedPart=workspace.Baseplate
-            s.HitFrame=CFrame.identity
-            s.HitNormal=-Vector3.yAxis
-            m.ActiveController=g
-            sensor=s
-            body=p
-            assert(not g.Active)
-        "#)).exec().unwrap();
-        tests::pump_frames(&lua, &ctx, &sched, 4, 1./60.);
-        let before = simulation_runs(&lua);
-        tests::pump_frames(&lua, &ctx, &sched, 12, 1./60.);
-        assert_eq!(simulation_runs(&lua), before, "inactive controller kept solver awake");
-        lua.load("sensor.HitNormal=Vector3.yAxis").exec().unwrap();
-        tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
-        lua.load("assert(body.Position.X>.1, tostring(body.Position))").exec().unwrap();
-    }
-
-    #[test]
-    fn manual_controller_recovers_when_floor_turns_upright_mid_step() {
-        for steps in [1, 4, 60] {
-            run(&format!(r#"
-                workspace.Gravity=0
-                local floor=Instance.new("Part",workspace)
-                floor.Size=v(2,2,2)
-                floor.Position=v(0,10,0)
-                floor.CanCollide=false
-                p.Position=v(0,13,0)
-                s.UpdateType=Enum.SensorUpdateType.Manual
-                s.SensedPart=floor
-                s.HitFrame=CFrame.new(0,10,0)
-                s.HitNormal=Vector3.yAxis
-                m.MovingDirection=Vector3.zero
-                m.ActiveController=g
-                workspace:StepPhysics(.01)
-                floor.CFrame=CFrame.new(0,10,0)*CFrame.Angles(math.pi,0,0)
-                floor.AssemblyAngularVelocity=v(4*math.pi,0,0)
-                workspace.Gravity=20
-                assert(not g.Active)
-                m.MovingDirection=Vector3.xAxis
-                for i=1,{steps} do workspace:StepPhysics(.25/{steps}) end
-                assert(g.Active,"support did not return")
-                assert(p.Position.X>0 and p.Position.X<.8,tostring(p.Position))
-                assert(p.AssemblyLinearVelocity.X>0,tostring(p.AssemblyLinearVelocity))
-                assert(s.HitNormal==Vector3.yAxis)
-            "#))
-        }
-    }
-
-    #[test]
-    fn manual_floor_rotates_with_manager_up_before_contact_validation() {
-        for anchored in [false, true] {
-            run(&format!(r#"
-                workspace.Gravity=0
-                local floor=Instance.new("Part",workspace)
-                floor.Size=v(12,1,12)
-                floor.Position=v(0,10,0)
-                floor.Anchored={anchored}
-                p.Position=v(0,13.5,0)
-                s.UpdateType=Enum.SensorUpdateType.Manual
-                s.SensedPart=floor
-                s.HitFrame=CFrame.new(0,10.5,0)
-                s.HitNormal=Vector3.yAxis
-                m.MovingDirection=Vector3.zero
-                m.ActiveController=g
-                workspace:StepPhysics(.01)
-                floor.CFrame=CFrame.new(0,10,0)*CFrame.Angles(0,0,-math.pi/2)
-                p.Position=v(3.5,10,0)
-                assert(not g.Active,"vertical floor")
-                m.UpDirection=Vector3.xAxis
-                m.MovingDirection=Vector3.zAxis
-                assert(g.Active,"new up direction matches rotated support")
-                workspace:StepPhysics(.05)
-                assert(math.abs(p.AssemblyLinearVelocity.Z-6)<.001,tostring(p.AssemblyLinearVelocity))
-                assert(s.HitNormal==Vector3.yAxis)
-            "#))
-        }
-    }
-
-    #[test]
-    fn anchored_manual_floor_carries_contact_across_pose_and_anchor_changes() {
-        for anchored in [false, true] {
-            run(&format!(r#"
-                workspace.Gravity=0
-                local floor=Instance.new("Part",workspace)
-                floor.Size=v(12,1,12)
-                floor.Position=v(0,10,0)
-                floor.Anchored={anchored}
-                p.Position=v(0,13.5,0)
-                s.UpdateType=Enum.SensorUpdateType.Manual
-                s.SensedPart=floor
-                s.HitFrame=CFrame.new(0,10.5,0)
-                s.HitNormal=Vector3.yAxis
-                m.MovingDirection=Vector3.zero
-                m.ActiveController=g
-                workspace:StepPhysics(.01)
-                floor.Anchored=true
-                floor.CFrame=CFrame.new(0,10,0)*CFrame.Angles(math.pi,0,0)
-                m.MovingDirection=Vector3.xAxis
-                assert(not g.Active,"flipped floor still active")
-                workspace:StepPhysics(.05)
-                assert(p.AssemblyLinearVelocity.Magnitude<.001,"inactive floor drove rider")
-                floor.CFrame=CFrame.new(0,11,0)
-                assert(g.Active,"upright support not restored")
-                workspace:StepPhysics(.1)
-                assert(p.Position.Y>14.45 and p.Position.X>.4,tostring(p.Position))
-                assert(s.HitFrame.Position==v(0,10.5,0))
-            "#))
-        }
-    }
-
-    #[test]
-    fn manual_floor_active_tracks_tilt_without_consuming_notifications() {
-        let (lua, _, sched) = tests::setup_world(vec![]);
-        lua.load(format!("{SETUP}\n{}", r#"
-            workspace.Gravity=0
-            floor=Instance.new("Part",workspace)
-            floor.Size=v(4,1,4)
-            floor.Position=v(0,10,0)
-            p.Position=v(0,13.5,0)
-            s.UpdateType=Enum.SensorUpdateType.Manual
-            s.SensedPart=floor
-            s.HitFrame=CFrame.new(0,10.5,0)
-            s.HitNormal=Vector3.yAxis
-            m.MovingDirection=Vector3.zero
-            m.ActiveController=g
-            workspace:StepPhysics(.01)
-            assert(g.Active)
-            ground=g
-            readings={}
-            g:GetPropertyChangedSignal("Active"):Connect(function()
-                table.insert(readings,tostring(g.Active))
-            end)
-        "#)).exec().unwrap();
-        for angle in [180, 180, 0] {
-            lua.load(format!(r#"
-                floor.CFrame=CFrame.new(0,10,0)*CFrame.Angles(0,0,math.rad({angle}))
-                assert(ground.Active==({angle}==0),"stale support normal")
-                workspace:StepPhysics(.01)
-                assert(ground.Active==({angle}==0))
-            "#)).exec().unwrap();
-            let report = crate::rust_host::scheduler::step(
-                &lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100),
-            );
-            assert!(report.errors.is_empty(), "{:?}", report.errors);
-        }
-        lua.load("assert(table.concat(readings,',')=='false,true',table.concat(readings,','))").exec().unwrap();
-    }
-
-    #[test]
-    fn manual_contact_survives_unrelated_edits_and_retires_on_detach() {
-        let (lua, _, _) = tests::setup_world(vec![]);
-        lua.load(format!("{SETUP}\n{}", r#"
-            workspace.Gravity=0
-            local floor=Instance.new("Part",workspace)
-            floor.Size=v(30,1,30)
-            floor.Position=v(0,10,0)
-            floor.AssemblyLinearVelocity=v(4,10,0)
-            p.Position=v(0,14.5,0)
-            s.UpdateType=Enum.SensorUpdateType.Manual
-            s.SensedPart=floor
-            s.HitFrame=CFrame.new(0,10.5,0)
-            s.HitNormal=Vector3.yAxis
-            m.MovingDirection=Vector3.zero
-            m.ActiveController=g
-            g.StandForce=p.AssemblyMass*10000
-            workspace:StepPhysics(.05)
-            s.Name="Elevator"
-            s.SearchDistance=8
-            workspace:StepPhysics(.1)
-            assert((p.Position-v(.2,15,0)).Magnitude<.002,tostring(p.Position))
-            sensor=s
-            elevator=floor
-        "#)).exec().unwrap();
-        let state = ensure_state(&lua);
-        assert_eq!(state.borrow().manual_samples.len(), 1);
-        lua.load("sensor.SensedPart=nil").exec().unwrap();
-        assert!(state.borrow().manual_samples.is_empty());
-        lua.load("sensor.SensedPart=elevator; workspace:StepPhysics(.01)").exec().unwrap();
-        assert_eq!(state.borrow().manual_samples.len(), 1);
-        lua.load("elevator.Parent=nil").exec().unwrap();
-        assert!(state.borrow().manual_samples.is_empty());
-    }
-
-    #[test]
-    fn manual_elevator_closes_the_gap_before_carrying_the_rider() {
-        for steps in [1, 5, 60] {
-            run(&format!(r#"
-            workspace.Gravity=0
-            local floor=Instance.new("Part",workspace)
-            floor.Size=v(30,1,30)
-            floor.Position=v(0,10,0)
-            floor.AssemblyLinearVelocity=v(4,10,0)
-            p.Position=v(0,14.5,0)
-            s.UpdateType=Enum.SensorUpdateType.Manual
-            s.SensedPart=floor
-            s.HitFrame=CFrame.new(0,10.5,0)
-            s.HitNormal=Vector3.yAxis
-            m.MovingDirection=Vector3.zero
-            m.ActiveController=g
-            g.StandForce=p.AssemblyMass*10000
-            for i=1,{steps} do workspace:StepPhysics(.25/{steps}) end
-            -- One stud of clearance: 0.1 s airborne, 0.15 s of carriage.
-            assert((p.Position-v(.6,16,0)).Magnitude<.002,tostring(p.Position))
-            assert((p.AssemblyLinearVelocity-v(4,10,0)).Magnitude<.002,tostring(p.AssemblyLinearVelocity))
-            assert(s.HitFrame.Position==v(0,10.5,0) and s.HitNormal==Vector3.yAxis)
-            s.HitFrame=CFrame.new(0,8,0)
-            p.AssemblyLinearVelocity=Vector3.zero
-            workspace:StepPhysics(.01)
-            assert(p.AssemblyLinearVelocity.Magnitude<.001,"stale manual support")
-        "#))
-        }
-    }
-
-    #[test]
-    fn manual_floor_tracks_translating_rotation_without_moving_hit_frame() {
-        run(r#"
-            workspace.Gravity=0
-            local floor=Instance.new("Part",workspace)
-            floor.Size=v(30,1,30)
-            floor.Position=v(0,10,0)
-            floor.AssemblyLinearVelocity=v(5,0,-2)
-            floor.AssemblyAngularVelocity=v(0,3,0)
-            p.Position=v(6,13.5,0)
-            p.AssemblyLinearVelocity=v(5,0,-20)
-            s.UpdateType=Enum.SensorUpdateType.Manual
-            s.SensedPart=floor
-            s.HitFrame=CFrame.new(0,10.5,0)
-            s.HitNormal=Vector3.yAxis
-            m.MovingDirection=Vector3.zero
-            m.ActiveController=g
-            workspace:StepPhysics(.5)
-            local arm=v(6*math.cos(1.5),3.5,-6*math.sin(1.5))
-            local exit=v(5,0,-2)+v(0,3,0):Cross(arm)
-            assert((p.Position-floor.Position-arm).Magnitude<.002,tostring(p.Position))
-            assert((p.AssemblyLinearVelocity-exit).Magnitude<.002,tostring(p.AssemblyLinearVelocity))
-            assert(s.HitFrame.Position==v(0,10.5,0))
-        "#)
-    }
-
-    #[test]
-    fn manual_sensors_preserve_samples_while_following_rotation() {
-        for climb in [false, true] {
-            run(&format!(r#"
-                workspace.Gravity=0
-                local floor=workspace.Baseplate
-                local controller=g
-                m.MovingDirection=Vector3.zero
-                s.UpdateType=Enum.SensorUpdateType.Manual
-                s.HitFrame=CFrame.new(1,0,0)
-                s.HitNormal=Vector3.yAxis
-                if {climb} then
-                    controller=Instance.new("ClimbController",m)
-                    controller.MoveMaxForce=100000
-                    m.ClimbSensor=s
-                    s.SensorMode=Enum.SensorMode.Ladder
-                    s.HitNormal=Vector3.zAxis
-                end
-                g.StandForce=100000
-                s.SensedPart=floor
-                m.ActiveController=controller
-                for _, rate in {{-2,2}} do
-                    p.Position=v(6,3,0)
-                    floor.AssemblyAngularVelocity=v(0,rate,0)
-                    p.AssemblyLinearVelocity=v(0,0,-6*rate)
-                    workspace:StepPhysics(.25)
-                    local arm=v(6*math.cos(rate*.25),3,-6*math.sin(rate*.25))
-                    local exit=v(0,rate,0):Cross(arm)
-                    assert((p.Position-arm).Magnitude<.001,tostring(p.Position))
-                    assert((p.AssemblyLinearVelocity-exit).Magnitude<.001,tostring(p.AssemblyLinearVelocity))
-                    assert(s.HitFrame.Position==v(1,0,0) and s.SensedPart==floor)
-                end
-            "#))
-        }
-    }
-
-    #[test]
     fn manager_ground_conveyor_support_and_manual_sensor() {
         run(r#"
             m.ActiveController=g
@@ -2578,50 +1815,6 @@ mod checks {
             m.MovingDirection=v(.0001,0,0)
             workspace:StepPhysics(.1)
             assert(math.abs(p.AssemblyLinearVelocity.X-.0012)<.0001)
-        "#)
-    }
-
-    #[test]
-    fn inverted_air_balance_preserves_heading_with_turning_disabled() {
-        run(r#"
-            workspace.Gravity=0
-            m.ActiveController=a
-            m.MovingDirection=Vector3.zero
-            a.TurnMaxTorque=0
-            a.BalanceSpeed=16
-            for _, rigid in {true,false} do
-                a.BalanceRigidityEnabled=rigid
-                for _, sign in {-1,1} do
-                    p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(0,.6,0)*CFrame.Angles(sign*math.pi,0,0)
-                    p.AssemblyAngularVelocity=Vector3.zero
-                    local heading=p.CFrame.LookVector
-                    m.FacingDirection=heading
-                    workspace:StepPhysics(if rigid then 1/240 else .25)
-                    assert(p.CFrame.UpVector.Y>.999)
-                    assert(p.CFrame.LookVector:Dot(heading)>.999,tostring(p.CFrame.LookVector))
-                end
-            end
-        "#)
-    }
-
-    #[test]
-    fn air_controller_steers_from_vertical_look_using_body_right() {
-        run(r#"
-            workspace.Gravity=0
-            m.ActiveController=a
-            m.MovingDirection=Vector3.zero
-            m.BaseTurnSpeed=5
-            a.TurnMaxTorque=10000
-            for _, pitch in {-math.pi/2,math.pi/2} do
-                for _, sign in {-1,1} do
-                    p.CFrame=CFrame.new(0,12,0)*CFrame.Angles(pitch,0,0)
-                    p.AssemblyAngularVelocity=Vector3.zero
-                    m.FacingDirection=Vector3.xAxis*sign
-                    workspace:StepPhysics(1/240)
-                    local yaw=p.AssemblyAngularVelocity.Y
-                    assert(math.abs(yaw+sign*5)<.001,tostring(yaw))
-                end
-            end
         "#)
     }
 

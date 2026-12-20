@@ -36,7 +36,6 @@ impl Motion {
             return Ok(());
         }
         fields.write_frame(self.position, self.rotation);
-        fields.mark_solver("CFrame");
         // A preceding script move may have left explicit, now stale aliases.
         for (i, key) in ALIASES.into_iter().enumerate() {
             if mask & (1 << i) == 0 {
@@ -50,13 +49,10 @@ impl Motion {
                         part_euler_angles(self.rotation, i == 1)
                     },
                 );
-                fields.mark_solver(key);
             }
         }
         fields.write_vector("AssemblyLinearVelocity", self.linear);
         fields.write_vector("AssemblyAngularVelocity", self.angular);
-        fields.mark_solver("AssemblyLinearVelocity");
-        fields.mark_solver("AssemblyAngularVelocity");
         Ok(())
     }
 }

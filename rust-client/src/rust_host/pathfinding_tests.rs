@@ -1187,116 +1187,6 @@ fn respects_pathfinding_modifier_passthrough_labels_and_costs() -> mlua::Result<
 }
 
 #[test]
-fn unsupported_and_duplicate_stops_do_not_crowd_out_a_working_ferry() -> mlua::Result<()> {
-    let (lua, world, _sched) = setup();
-    lua.load(r#"
-        local function stop(x)
-            local dock = Instance.new("Part", workspace)
-            dock.Anchored = true
-            dock.Size = Vector3.new(16,2,16)
-            dock.Position = Vector3.new(x,-1,0)
-            local point = Instance.new("Attachment", dock)
-            point.Position = Vector3.yAxis
-            return point
-        end
-        west, east = stop(-24), stop(24)
-        floating = Instance.new("Attachment", west.Parent)
-        floating.Position = Vector3.new(24,1,0)
-        for i=1,513 do
-            local link = Instance.new("PathfindingLink", workspace)
-            link.Attachment0, link.Attachment1 = floating, east
-        end
-    "#).exec()?;
-    // Link selection uses lexical IDs, not creation order.
-    let last = world.borrow().nodes.class_ids_unordered(&["PathfindingLink"]).iter().max().unwrap().to_owned();
-    lua.globals().set("ferry",super::world::instance(&lua,&world,&last)?)?;
-    lua.load(r#"
-        local path = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
-        ferry.Attachment0 = west
-        path:ComputeAsync(west.WorldPosition,east.WorldPosition)
-        assert(path.Status == Enum.PathStatus.Success, "missed ferry")
-        assert(path:CheckOcclusionAsync(1) == -1)
-        ferry.Attachment0 = floating
-        assert(path:CheckOcclusionAsync(1) == 2)
-        ferry.Attachment0 = west
-        assert(path:CheckOcclusionAsync(1) == -1)
-
-        -- Reverse-only copies cannot substitute for the final outbound service.
-        for _,link in workspace:GetChildren() do
-            if link:IsA("PathfindingLink") then
-                link.IsBidirectional = false
-                link.Attachment0, link.Attachment1 = east, west
-            end
-        end
-        ferry.Attachment0, ferry.Attachment1 = west, east
-        assert(path:CheckOcclusionAsync(1) == -1, "duplicates displaced outbound service")
-        local n = 0
-        for _,link in workspace:GetChildren() do
-            if link:IsA("PathfindingLink") and link ~= ferry then
-                n += 1
-                link.Label = "Return" .. n
-            end
-        end
-        assert(n == 512)
-        assert(path:CheckOcclusionAsync(1) == -1, "unrelated crossings hid an active ferry")
-        ferry.Attachment0 = floating
-        assert(path:CheckOcclusionAsync(1) == 2)
-        ferry.Attachment0 = west
-        assert(path:CheckOcclusionAsync(1) == -1, "restored ferry still blocked")
-        path:ComputeAsync(west.WorldPosition,east.WorldPosition)
-        assert(path.Status == Enum.PathStatus.Success, "parallel returns displaced outbound search")
-        -- The winning label must be selected per agent, not per map.
-        local discounted = game:GetService("PathfindingService"):CreatePath({
-            AgentCanJump=false, Costs={Return512=0.2}
-        })
-        discounted:ComputeAsync(east.WorldPosition,west.WorldPosition)
-        assert(discounted:GetWaypoints()[1].Label == "Return512")
-        assert(discounted:CheckOcclusionAsync(1) == -1)
-        -- 32 x 16 distinct inbound pairs, followed by the only way out.
-        local function markers(dock,count)
-            local points = {}
-            for i=1,count do
-                local p = Instance.new("Attachment",dock.Parent)
-                p.Position = Vector3.new(0,1,i*0.25-4)
-                points[i] = p
-            end
-            return points
-        end
-        local starts,ends = markers(east,32),markers(west,16)
-        n = 0
-        for _,link in workspace:GetChildren() do
-            if link:IsA("PathfindingLink") and link ~= ferry then
-                link.Attachment0 = starts[n%32+1]
-                link.Attachment1 = ends[math.floor(n/32)+1]
-                n += 1
-            end
-        end
-        path:ComputeAsync(west.WorldPosition,east.WorldPosition)
-        assert(path.Status == Enum.PathStatus.Success, "missing 513th distinct ferry")
-        assert(path:CheckOcclusionAsync(1) == -1)
-        for _,link in workspace:GetChildren() do
-            if link:IsA("PathfindingLink") then
-                link.Label = ""
-                if link ~= ferry then link.Attachment0, link.Attachment1 = east, west end
-            end
-        end
-        path:ComputeAsync(east.WorldPosition,west.WorldPosition)
-        assert(path.Status == Enum.PathStatus.Success, "lost reverse service")
-        -- Identical stops may still have different prices.
-        ferry.Attachment0, ferry.Attachment1 = east, west
-        ferry.Label = "Express"
-        local cheap = game:GetService("PathfindingService"):CreatePath({
-            AgentCanJump=false, Costs={Express=0.1}
-        })
-        cheap:ComputeAsync(east.WorldPosition,west.WorldPosition)
-        assert(cheap:GetWaypoints()[1].Label == "Express", "lost cheaper crossing")
-        ferry:Destroy()
-        assert(cheap:CheckOcclusionAsync(1) == 2)
-        assert(path:CheckOcclusionAsync(1) == -1)
-    "#).exec()
-}
-
-#[test]
 fn pathfinding_links_join_separate_docks_in_the_allowed_direction() -> mlua::Result<()> {
     let (lua, _world, _sched) = setup();
     lua.load(
@@ -1676,40 +1566,6 @@ fn pathfinding_sees_terrain_edits_material_costs_and_carved_gaps() -> mlua::Resu
 }
 
 #[test]
-fn pathfinding_reuses_local_bounds_and_tracks_distant_walls_entering_the_route() -> mlua::Result<()> {
-    let (lua, world, _) = setup();
-    lua.load(r#"
-        local v = Vector3.new
-        local floor = Instance.new("Part", workspace)
-        floor.Anchored, floor.Size, floor.Position = true, v(80,2,20), v(0,-1,0)
-        for i=1,600 do
-            wall = Instance.new("Part", workspace)
-            wall.Anchored, wall.Size, wall.Position = true, v(4,24,40), v(0,12,1000+i)
-        end
-        route = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
-        function compute(open)
-            route:ComputeAsync(v(-24,1,0), v(24,1,0))
-            assert(route.Status == (open and Enum.PathStatus.Success or Enum.PathStatus.NoPath))
-        end
-        compute(true)
-    "#).exec()?;
-    {
-        let w = world.borrow();
-        let (rows, windowed) = super::geometry::RayCache::spatial_rows(&w, [-24.,0.,0.], [24.,1.,0.]);
-        assert!(windowed, "route did not seed a reusable spatial window");
-        assert_eq!(rows.spatial_from(windowed,0,[-24.,0.,0.],[24.,1.,0.]).count(),1);
-    }
-    lua.load(r#"
-        wall.Position = Vector3.new(0,12,0)
-        assert(route:CheckOcclusionAsync(1) > 0)
-        compute(false)
-        wall.Position = Vector3.new(0,12,1600)
-        compute(true)
-        assert(route:CheckOcclusionAsync(1) == -1)
-    "#).exec()
-}
-
-#[test]
 fn pathfinding_signals_follow_moving_obstacles_without_polling() -> mlua::Result<()> {
     let (lua, world, sched) = setup();
     let frame = || -> mlua::Result<()> {
@@ -1837,44 +1693,6 @@ fn pathfinding_drops_do_not_insert_floating_waypoints() -> mlua::Result<()> {
 }
 
 #[test]
-fn navigation_generator_coverage_tracks_position_only_receipts() -> mlua::Result<()> {
-    let nodes = vec![
-        json!({"id":"game","class_name":"DataModel","name":"game","parent":null}),
-        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}),
-        json!({"id":"base","class_name":"Part","name":"Base","parent":"ws","properties":{
-            "CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}},
-            "Size":{"$vector3":[1,1,1]},"CanCollide":false,"Anchored":true}}),
-        json!({"id":"g","class_name":"NavigationGenerator","name":"Region","parent":"base",
-            "properties":{"Enabled":true,"Radius":12,"CFrame":{"$cframe":{"position":[30,0,0]}}}}),
-    ];
-    for projected in [false,true] {
-        let (lua, _world, _sched) = navigation_snapshot(projected, nodes.clone());
-        lua.load(r#"
-            local nav = game:GetService("NavigationService")
-            local floor = Instance.new("Part",workspace)
-            floor.Anchored, floor.Size, floor.Position = true, Vector3.new(100,2,100), Vector3.new(0,-1,0)
-            local base, cfg = workspace.Base, Instance.new("NavigationMeshConfiguration")
-            base.Region:AddNavigationMeshConfiguration(cfg)
-            local opts = {AutoGenerateNavigation=false, NavigationMeshConfiguration=cfg}
-            local function check(center, outside)
-                assert((base.Region.WorldPosition-center).Magnitude < .001)
-                assert(nav:ProjectToNavMesh(center,opts) ~= nil,"uncovered center")
-                assert(nav:ProjectToNavMesh(outside,opts) == nil,"stale coverage")
-                local path = nav:FindPathAsync(center,center+Vector3.new(5,0,0),opts)
-                assert(path.status.Name == "Success")
-            end
-            local x, z = Vector3.new(30,0,0), Vector3.new(0,0,-30)
-            check(x,z)
-            base.CFrame = CFrame.Angles(0,math.pi/2,0)
-            check(z,x)
-            base.Region.Enabled = false
-            assert(nav:ProjectToNavMesh(z,opts) == nil)
-        "#).exec()?;
-    }
-    Ok(())
-}
-
-#[test]
 fn pathfinding_reads_received_links_and_local_edits_without_expanding_the_map() -> mlua::Result<()> {
     let part = |id: &str, x: i32| json!({
         "id":id,"name":id,"class_name":"Part","parent":"ws",
@@ -1896,24 +1714,6 @@ fn pathfinding_reads_received_links_and_local_edits_without_expanding_the_map() 
             "IsBidirectional":false},"received_creation_complete":true}),
     ];
     for projected in [true, false] {
-        // A stop needs the leaf's translation and its parents' frames,
-        // not a rotation that has not yet arrived for the leaf itself.
-        let mut partial = nodes.clone();
-        partial[4]["properties"]["CFrame"] = json!({"$cframe":{"position":[0,1,0]}});
-        partial[4]["received_creation_complete"] = json!(false);
-        let (lua, _world, _sched) = navigation_snapshot(projected, partial);
-        lua.load(r#"
-            local a = workspace.West.A
-            assert(a.WorldPosition == Vector3.new(-24,0,0))
-            local path = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
-            path:ComputeAsync(a.WorldPosition,workspace.East.B.WorldPosition)
-            assert(path.Status == Enum.PathStatus.Success, "position-only stop")
-            assert(path:CheckOcclusionAsync(1) == -1)
-            workspace.West.Position = Vector3.new(-26,-1,0)
-            assert(path:CheckOcclusionAsync(1) == 2, "moved stop")
-            workspace.West.Position = Vector3.new(-24,-1,0)
-            assert(path:CheckOcclusionAsync(1) == -1, "restored stop")
-        "#).exec()?;
         let (lua, world, _sched) = navigation_snapshot(projected, nodes.clone());
         lua.load(r#"
             service = game:GetService("PathfindingService")

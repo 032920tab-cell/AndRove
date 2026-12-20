@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AndRove</string>
+    <string name="profiles">Profiles</string>
+    <string name="add_profile">Add profile</string>
+    <string name="edit_profile">Edit profile</string>
+    <string name="save">Save</string>
+    <string name="proxy_section">Proxy (this profile only)</string>
+    <string name="proxy_enabled">Enable proxy</string>
+    <string name="proxy_protocol">Protocol</string>
+    <string name="proxy_host">Host / IP</string>
+    <string name="proxy_port">Port</string>
+    <string name="proxy_username">Username</string>
+    <string name="proxy_password">Password</string>
+    <string name="proxy_path">Path (optional)</string>
+    <string name="proxy_remote_dns">Resolve DNS through proxy</string>
+    <string name="proxy_hint">When enabled, every byte of this profile goes through the proxy. Other profiles are unaffected.</string>
+    <string-array name="proxy_protocols">
+        <item>http</item>
+        <item>https</item>
+        <item>socks5</item>
+        <item>socks4</item>
+    </string-array>
+    <string name="device_section">Device (User-Agent)</string>
+    <string-array name="device_options">
+        <item>windows</item>
+        <item>macos</item>
+        <item>android</item>
+        <item>ios</item>
+    </string-array>
+</resources>

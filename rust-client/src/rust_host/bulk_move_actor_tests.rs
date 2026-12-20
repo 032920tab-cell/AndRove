@@ -21,40 +21,6 @@ fn merge(lua: &Lua, root: &WorldRef, actor: &WorldRef) -> MergeReport {
 }
 
 #[test]
-fn bulk_moves_cannot_depend_on_rejected_welded_member_edits() {
-    for conflict in [true, false] {
-        let (lua, root, worker, actor) = setup_worlds();
-        rig(&lua, &root, &actor);
-        worker.load(r#"
-            workspace.B:SetAttribute("Offset",10)
-            local x=workspace.B:GetAttribute("Offset")
-            workspace:BulkMoveTo({workspace.A,workspace.C},{CFrame.new(x,0,0),CFrame.new(x+20,0,0)})
-            workspace.C.Transparency=.75
-            workspace.Part.Anchored=true
-        "#).exec().unwrap();
-        if conflict {
-            lua.load("workspace.B:SetAttribute('Offset',99)").exec().unwrap();
-        } else {
-            lua.load("workspace.C:SetAttribute('Unrelated',true)").exec().unwrap();
-        }
-        let report = merge(&lua, &root, &actor);
-        assert_eq!(report.applied, if conflict { 1 } else { 4 }, "{report:?}");
-        for vm in [&lua, &worker] {
-            vm.load(if conflict { r#"
-                assert(workspace.B:GetAttribute("Offset")==99)
-                assert(workspace.A.Position.X==1 and workspace.B.Position.X==5)
-                assert(workspace.C.Position.X==20 and workspace.C.Transparency==0)
-                assert(workspace.Part.Anchored)
-            "# } else { r#"
-                assert(workspace.A.Position.X==10 and workspace.B.Position.X==14)
-                assert(workspace.C.Position.X==30 and workspace.C.Transparency==.75)
-                assert(workspace.C:GetAttribute("Unrelated") and workspace.Part.Anchored)
-            "# }).exec().unwrap();
-        }
-    }
-}
-
-#[test]
 fn bulk_budget_failure_preserves_every_component_and_last_pose() {
     let (lua, root, _, actor) = setup_worlds();
     rig(&lua, &root, &actor);

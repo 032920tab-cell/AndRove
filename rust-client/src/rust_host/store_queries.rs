@@ -325,33 +325,6 @@ fn audio_record(lua: &Lua, ctx: &WorldRef, id: i64) -> Result<Option<Value>> {
     ))
 }
 
-// Both tables have already passed the audio identity and public field checks.
-// A supplied alias (even null) owns the whole field group for this search.
-fn fill_audio_details(row: &Json, item: &Table, details: Table) -> Result<()> {
-    let supplied = |keys: &[&str]| keys.iter().any(|key| row.get(*key).is_some());
-    for pair in details.pairs::<String, Value>() {
-        let (key, value) = pair?;
-        let present = match key.as_str() {
-            "Id" => true,
-            "Title" | "Name" => supplied(&["Title", "title", "Name", "name"]),
-            "Duration" | "DurationInSeconds" => supplied(&[
-                "Duration", "duration", "DurationInSeconds", "durationInSeconds", "durationSeconds",
-            ]),
-            "AudioType" | "AudioSubType" => supplied(&["AudioType", "audioType", "AudioSubType", "audioSubType"]),
-            "Created" | "CreateTime" => supplied(&["Created", "created", "CreateTime", "createTime"]),
-            _ => {
-                let mut alias = key.clone();
-                alias[..1].make_ascii_lowercase();
-                supplied(&[&key, &alias])
-            }
-        };
-        if !present {
-            item.raw_set(key, value)?;
-        }
-    }
-    Ok(())
-}
-
 fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Option<MultiValue>> {
     let mut seen = std::collections::HashSet::new();
     let out = lua.create_table()?;
@@ -370,16 +343,6 @@ fn audio_list(lua: &Lua, ctx: &WorldRef, rows: &Json) -> Result<Option<MultiValu
                 let Some(item) = local_audio(lua, row, None)? else {
                     continue;
                 };
-                if let Some(id) = item.raw_get::<Option<i64>>("Id")? {
-                    if seen.contains(&id) {
-                        continue;
-                    }
-                    if row.get("asset").is_none() {
-                        if let Some(Value::Table(details)) = audio_record(lua, ctx, id)? {
-                            fill_audio_details(row, &item, details)?;
-                        }
-                    }
-                }
                 item
             };
             if let Some(id) = item.raw_get::<Option<i64>>("Id")? {
@@ -452,72 +415,48 @@ fn available_free(row: &Json) -> bool {
         .all(|v| v.as_f64() == Some(0.))
 }
 
-fn free_row<'a>(
-    row: &'a Json,
+fn free_row(
+    row: &Json,
     expected: i64,
     reference: Option<i64>,
     legacy: bool,
-    details: Option<&'a Json>,
-) -> Option<FreeEntry<'a>> {
+) -> Option<FreeEntry<'_>> {
     let AssetIdentity(id) = asset_identity(row, expected, reference)?;
     if !available_free(row) {
         return None;
     }
+    let priced = ["PriceInRobux", "priceInRobux", "Price", "price"]
+        .iter()
+        .any(|k| row.get(*k).is_some());
     if row.get("asset").is_some() {
         return FreeEntry::store(row, expected);
     }
-    let mut base = &Json::Null;
-    let mut store = None;
-    if let Some(record) = details {
-        asset_identity(record, expected, id)?;
-        if !available_free(record) {
-            return None;
-        }
-        if record.get("asset").is_some() {
-            store = Some(FreeEntry::store(record, expected)?);
-        } else {
-            base = record;
-        }
-    }
-    let priced = ["PriceInRobux", "priceInRobux", "Price", "price"]
-        .iter()
-        .any(|k| row.get(*k).is_some() || base.get(*k).is_some());
     // Named snapshot entries predate typed store metadata and are already
     // curated. For all other sources require explicit type and zero price.
-    let field = |name: &str, alias: &str| {
-        row.get(name).or_else(|| row.get(alias))
-            .or_else(|| base.get(name)).unwrap_or(&base[alias])
-    };
-    if !legacy && store.is_none()
+    let field = |name: &str, alias: &str| row.get(name).unwrap_or(&row[alias]);
+    if !legacy
         && (!priced
             || id.is_none()
             || field("AssetTypeId", "assetTypeId").as_i64() != Some(expected))
     {
         return None;
     }
-    let supplied = |keys: &[&str]| keys.iter().any(|key| row.get(*key).is_some());
-    let source = if supplied(&["Name", "name", "AssetName", "assetName"]) { row } else { base };
-    let asset_name = source.get("AssetName").unwrap_or(&source["assetName"]).as_str();
-    let name = source.get("Name").unwrap_or(&source["name"]).as_str()
+    let asset_name = field("AssetName", "assetName").as_str();
+    let name = field("Name", "name")
+        .as_str()
         .or(asset_name)
-        .or_else(|| if source.is_null() { store.as_ref().map(|s| s.name) } else { None })
         .filter(|s| !s.is_empty())?;
-    let inline_creator = supplied(&["CreatorName", "creatorName", "Creator", "creator"]);
-    let author = if inline_creator { row } else { base };
-    let creator = author.get("Creator").unwrap_or(&author["creator"]);
+    let creator = field("Creator", "creator");
     Some(FreeEntry {
         id,
         name,
         include_id: field("Id", "id").is_number() || field("Id", "id").is_string(),
         asset_name,
-        creator: author.get("CreatorName").unwrap_or(&author["creatorName"])
+        creator: field("CreatorName", "creatorName")
             .as_str()
             .or_else(|| creator["Name"].as_str())
-            .or_else(|| creator["name"].as_str())
-            .or_else(|| store.as_ref().filter(|_| !inline_creator)?.creator),
-        version: store_id(field("AssetVersionId", "assetVersionId")).or_else(|| {
-            store.as_ref().filter(|_| !supplied(&["AssetVersionId", "assetVersionId"]))?.version
-        }),
+            .or_else(|| creator["name"].as_str()),
+        version: store_id(field("AssetVersionId", "assetVersionId")),
     })
 }
 
@@ -546,7 +485,12 @@ fn free_list(
             if reference.is_some_and(|id| seen.contains(&id)) {
                 continue;
             }
-            let mut append = |item: FreeEntry<'_>| -> Result<()> {
+            let mut append = |record: &Json| -> Result<()> {
+                let Some(item) =
+                    free_row(record, expected, reference, legacy && reference.is_none())
+                else {
+                    return Ok(());
+                };
                 // First valid record wins even if a duplicate has a different name.
                 if item.id.is_some_and(|id| !seen.insert(id)) {
                     return Ok(());
@@ -568,17 +512,9 @@ fn free_list(
                 Ok(())
             };
             if let Some(id) = reference {
-                asset_record(lua, ctx, id, |record| {
-                    free_row(record, expected, reference, false, None).map(&mut append).transpose()
-                }).transpose()?;
-            } else if let Some(item) = free_row(row, expected, None, legacy, None) {
-                append(item)?;
-            } else if row.get("asset").is_none() && available_free(row) {
-                if let Some(AssetIdentity(Some(id))) = asset_identity(row, expected, None) {
-                    asset_record(lua, ctx, id, |record| {
-                        free_row(row, expected, Some(id), false, Some(record)).map(&mut append).transpose()
-                    }).transpose()?;
-                }
+                asset_record(lua, ctx, id, append).transpose()?;
+            } else {
+                append(row)?;
             }
         }
         Ok(out.raw_len() < 21)

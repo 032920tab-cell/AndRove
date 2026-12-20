@@ -1209,18 +1209,12 @@ const PENDING_ORDER_CHUNK_SIZE: usize = 256;
 const PENDING_ID_CHUNK_SIZE: usize = 64;
 
 #[derive(Clone)]
-enum PendingAttributes {
-    Snapshot(Value),
-    Edit(String, Option<Value>),
-}
-
-#[derive(Clone)]
 struct PendingSetEntry {
     ticket: u64,
     sequence: u64,
     fields: Map<String, Value>,
     shared_fields: Vec<SharedPropertyValue>,
-    attributes: Option<PendingAttributes>,
+    attribute_snapshot: Option<Value>,
     tag_snapshot: Option<Value>,
 }
 
@@ -1383,7 +1377,7 @@ impl PendingSets {
         sequence: u64,
         fields: Map<String, Value>,
         shared_fields: Vec<SharedPropertyValue>,
-        attributes: Option<PendingAttributes>,
+        attribute_snapshot: Option<Value>,
         tag_snapshot: Option<Value>,
     ) {
         while self.total >= MAX_PENDING_SETS {
@@ -1449,7 +1443,7 @@ impl PendingSets {
                 sequence,
                 fields,
                 shared_fields,
-                attributes,
+                attribute_snapshot,
                 tag_snapshot,
             }));
             key
@@ -1759,7 +1753,6 @@ impl WorldStore {
                         node.property("AttributesReplicate").as_ref(),
                         !existing_present
                             && node_value.get("attributes_known").is_none()
-                            && node_value.get("attributes").is_none()
                             && node_value["received_creation_complete"] == Value::Bool(true),
                     );
                     let tags = crate::received_tags::creation(
@@ -1790,51 +1783,22 @@ impl WorldStore {
                         if let Some(entries) = pending.take(&node_id) {
                             if let Some(record) = next.get(&node_id).cloned() {
                                 let mut changed = record.as_ref().clone();
-                                // Constructor defaults fill gaps; only received data supersedes
-                                // a queued snapshot (including one encoded as a raw property).
-                                let attrs_default = node_value["attributes_origin"] == "constructor_default";
-                                let keep_attrs = record.properties.contains_key("AttributesReplicate")
-                                    || (!attrs_default && node_value["attributes_known"] == true);
-                                let keep_tags = record.properties.contains_key("Tags")
-                                    || (node_value["collection_tags_origin"] != "constructor_default"
-                                        && (node_value.get("collection_tags").is_some()
-                                            || node_value.get("collection_tags_known").is_some()));
-                                let mut replayed_attrs = false;
-                                let mut edits = std::collections::HashMap::new();
                                 for chunk in &entries.chunks {
                                     for entry in chunk.iter() {
-                                        if let Some(PendingAttributes::Edit(name, value)) = &entry.attributes {
-                                            if !keep_attrs && node_value["attributes"].get(name).is_none() {
-                                                edits.insert(name.as_str(), value.as_ref());
-                                            }
-                                            continue;
-                                        }
-                                        let fields = creation_gaps(&record, &entry.fields, keep_attrs, keep_tags);
-                                        let attrs = match &entry.attributes {
-                                            Some(PendingAttributes::Snapshot(value)) if !keep_attrs => Some(value),
-                                            _ => None,
-                                        };
-                                        if attrs.is_some() || fields.contains_key("AttributesReplicate") {
-                                            replayed_attrs = true;
-                                            edits.clear();
-                                        }
                                         apply_set_to_record(
                                             &mut changed,
                                             &next,
                                             &mut self.pool,
                                             entry.sequence,
-                                            &fields,
+                                            &entry.fields,
                                             shared,
                                             &mut |key| {
                                                 find_shared_field(&entry.shared_fields, key)
                                             },
-                                            attrs,
-                                            entry.tag_snapshot.as_ref().filter(|_| !keep_tags),
+                                            entry.attribute_snapshot.as_ref(),
+                                            entry.tag_snapshot.as_ref(),
                                         )?;
                                     }
-                                }
-                                if replayed_attrs || !edits.is_empty() {
-                                    overlay_creation_attributes(&mut changed, node_value, edits)?;
                                 }
                                 next.replace_record(changed);
                             }
@@ -1910,7 +1874,7 @@ impl WorldStore {
                             sequence,
                             pending_fields,
                             shared_fields,
-                            attribute_snapshot.map(PendingAttributes::Snapshot),
+                            attribute_snapshot,
                             tag_snapshot,
                         );
                         continue;
@@ -1956,15 +1920,9 @@ impl WorldStore {
                         .get("known")
                         .and_then(Value::as_bool)
                         .ok_or("attribute known flag must be a boolean")?;
-                    let value = if known {
-                        Some(update.get("value").ok_or("known attribute lacks value")?)
-                    } else {
-                        None
-                    };
                     if let Some(record) = next.get(id).cloned() {
                         let mut changed = record.as_ref().clone();
                         let mut metadata = changed.metadata.unpack();
-                        metadata.remove("attributes_origin");
                         let mut attributes = metadata
                             .get("attributes")
                             .and_then(Value::as_object)
@@ -1974,7 +1932,8 @@ impl WorldStore {
                             .get("attributes_known")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        if let Some(value) = value {
+                        if known {
+                            let value = update.get("value").ok_or("known attribute lacks value")?;
                             if value.is_null() && was_known {
                                 attributes.remove(&name);
                             } else {
@@ -1987,11 +1946,6 @@ impl WorldStore {
                         metadata.insert("attributes_known".into(), Value::Bool(was_known && known));
                         changed.metadata = PackedMetadata::new(&metadata)?;
                         next.replace_record(changed);
-                    } else {
-                        let pending = next_pending
-                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
-                        pending.push(id, sequence, Map::new(), Vec::new(),
-                            Some(PendingAttributes::Edit(name, value.cloned())), None);
                     }
                 }
                 "event" => {
@@ -2227,33 +2181,10 @@ fn find_shared_field(
     Some((Arc::clone(&entry.payload), entry.force_bytes))
 }
 
-/// Public name first (wins ties), followed by the serialized spelling.
-/// Shared by the store and host so both order mixed-format receipts alike.
-pub fn ordered_numeric_aliases(class: &str) -> &'static [(&'static str, &'static [&'static str])] {
-    match class {
-        "IntConstrainedValue" => &[("IntConstrainedValue", &["Value", "value"])],
-        "DoubleConstrainedValue" => &[("DoubleConstrainedValue", &["Value", "value"])],
-        "BallSocketConstraint" => &[("BallSocketConstraint", &["MaxFrictionTorque", "MaxFrictionTorqueXml"])],
-        "Fire" => &[("Fire", &["Heat", "heat_xml"]), ("Fire", &["Size", "size_xml"])],
-        "Smoke" => &[
-            ("Smoke", &["Opacity", "opacity_xml"]),
-            ("Smoke", &["RiseVelocity", "riseVelocity_xml"]),
-            ("Smoke", &["Size", "size_xml"]),
-        ],
-        "Sound" => &[
-            ("Sound", &["RollOffMinDistance", "xmlRead_MinDistance_3"]),
-            ("Sound", &["RollOffMaxDistance", "xmlRead_MaxDistance_3"]),
-        ],
-        _ => &[],
-    }
-}
-
 fn is_revision_tracked_property(key: &str) -> bool {
     matches!(
         key,
-        "Archivable"
-            | "archivable"
-            | "CFrame"
+        "CFrame"
             | "ReplicationPV"
             | "Position"
             | "Orientation"
@@ -2275,6 +2206,8 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "Material"
             | "MaterialVariant"
             | "MaterialVariantSerialized"
+            | "MaxFrictionTorque"
+            | "MaxFrictionTorqueXml"
             | "CollisionGroup"
             | "CollisionGroupReplicate"
             | "CollisionGroupId"
@@ -2300,124 +2233,6 @@ fn is_revision_tracked_property(key: &str) -> bool {
     )
 }
 
-const VELOCITY_PAIRS: [[&str; 2]; 2] = [
-    ["AssemblyLinearVelocity", "Velocity"],
-    ["AssemblyAngularVelocity", "RotVelocity"],
-];
-
-fn overlay_creation_attributes(
-    record: &mut NodeRecord,
-    create: &Value,
-    edits: std::collections::HashMap<&str, Option<&Value>>,
-) -> Result<(), String> {
-    let partial = create["attributes"].as_object();
-    let unknown = create["attributes_known"] == false;
-    if partial.is_none() && !unknown && edits.is_empty() {
-        return Ok(());
-    }
-    let mut metadata = record.metadata.unpack();
-    if !edits.is_empty() {
-        metadata.remove("attributes_origin");
-    }
-    if unknown || edits.values().any(Option::is_none) {
-        metadata.insert("attributes_known".into(), Value::Bool(false));
-    }
-    if partial.is_some() || !edits.is_empty() {
-        let known = metadata.get("attributes_known").and_then(Value::as_bool) == Some(true);
-        metadata.insert("attributes_known".into(), Value::Bool(known));
-        let merged = metadata.entry("attributes").or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut().ok_or("attributes must be an object")?;
-        for (name, value) in edits {
-            if let Some(value) = value {
-                merged.insert(name.to_owned(), value.clone());
-            } else {
-                merged.remove(name);
-            }
-        }
-        if let Some(values) = partial {
-            merged.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        if known {
-            merged.retain(|_, value| !value.is_null());
-        }
-        if merged.len() > 1024 {
-            return Err("attribute count limit exceeded".into());
-        }
-    }
-    record.metadata = PackedMetadata::new(&metadata)?;
-    Ok(())
-}
-
-// Compare with the original create, not the accumulating record: two
-// queued writes to a missing field must still replay in receipt order.
-fn creation_gaps<'a>(
-    created: &NodeRecord, fields: &'a Map<String, Value>,
-    keep_attrs: bool, keep_tags: bool,
-) -> std::borrow::Cow<'a, Map<String, Value>> {
-    let supplied = |key: &str| match key {
-        "Name" => created.flags() & NAME_PRESENT != 0 || created.properties.contains_key("Name"),
-        "Parent" => created.flags() & PARENT_PRESENT != 0,
-        "AttributesReplicate" => keep_attrs,
-        "Tags" => keep_tags,
-        _ => created.properties.contains_key(key),
-    };
-    if !fields.keys().any(|key| supplied(key)) {
-        return std::borrow::Cow::Borrowed(fields);
-    }
-    let mut gaps: Map<String, Value> = fields.iter().filter(|(key, _)| !supplied(key))
-        .map(|(key, value)| (key.clone(), value.clone())).collect();
-    // A newer pose can omit either velocity. Keep only the missing
-    // components of an otherwise superseded packet at their old revision.
-    if let Some(early) = fields.get("ReplicationPV").filter(|_| supplied("ReplicationPV")) {
-        if let Some(current) = created.property("ReplicationPV") {
-            for (index, pair) in VELOCITY_PAIRS.iter().enumerate() {
-                if !crate::runtime_snapshot::velocity_missing(&current, index) { continue; }
-                let Ok(Some(sample)) = crate::runtime_snapshot::received_velocity(early, pair[0]) else { continue };
-                for &key in pair {
-                    if !supplied(key) && !fields.contains_key(key) {
-                        gaps.insert(key.into(), sample.clone());
-                    }
-                }
-            }
-        }
-    }
-    std::borrow::Cow::Owned(gaps)
-}
-
-// A PV is a pose plus optional independent velocity samples. Before replacing
-// the packed record, preserve only samples that would otherwise disappear.
-fn carry_velocity_samples(
-    changed: &mut NodeRecord, fields: &Map<String, Value>,
-) -> Result<(u8, u64), String> {
-    let Some(pv) = fields.get("ReplicationPV") else { return Ok((0, 0)) };
-    if !changed.properties.contains_key("ReplicationPV") || crate::lightweight::omitted("ReplicationPV") {
-        return Ok((0, 0));
-    }
-    let mut previous = None;
-    let mut mask = 0;
-    let mut sequence = 0;
-    for (i, pair) in VELOCITY_PAIRS.iter().enumerate() {
-        if pair.iter().all(|key| fields.contains_key(*key))
-            || !crate::runtime_snapshot::velocity_missing(pv, i)
-        { continue; }
-        if previous.is_none() {
-            previous = changed.property("ReplicationPV");
-            sequence = changed.metadata.get_path_u64("property_revisions", "ReplicationPV")
-                .unwrap_or_else(|| changed.created_sequence_value());
-        }
-        let Some(old) = &previous else { break };
-        let Ok(Some(sample)) = crate::runtime_snapshot::received_velocity(old, pair[0]) else { continue };
-        for (j, &key) in pair.iter().enumerate() {
-            if fields.contains_key(key) || crate::lightweight::omitted(key) { continue; }
-            if changed.properties.contains_key(key) && changed.metadata.get_path_u64("property_revisions", key)
-                .unwrap_or_else(|| changed.created_sequence_value()) >= sequence { continue; }
-            changed.set_property_ref_with_shared(key, &sample, None)?;
-            mask |= 1 << (2 * i + j);
-        }
-    }
-    Ok((mask, sequence))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_set_to_record<'a>(
     changed: &mut NodeRecord,
@@ -2430,7 +2245,6 @@ fn apply_set_to_record<'a>(
     attribute_snapshot: Option<&Value>,
     tag_snapshot: Option<&Value>,
 ) -> Result<(), String> {
-    let (carried, sample_sequence) = carry_velocity_samples(changed, fields)?;
     for (key, value) in fields {
         if crate::lightweight::omitted(key) {
             take_compact(key);
@@ -2464,16 +2278,8 @@ fn apply_set_to_record<'a>(
     // Stamp only non-omitted tracked dependencies; unrelated properties need no
     // new per-field metadata.
     let mut revision_keys = Vec::new();
-    let numeric = ordered_numeric_aliases(&changed.class_name);
     for key in fields.keys() {
         let material_override = changed.class_name.as_ref() == "MaterialService" && key.ends_with("Name");
-        // Only competing spellings need ordering. Avoid adding metadata
-        // to unrelated Color properties (lights, effects, and sequences).
-        let color_alias = match key.as_str() {
-            "Color" => changed.properties.contains_key("Color3uint8"),
-            "Color3uint8" => changed.properties.contains_key("Color"),
-            _ => false,
-        };
         let weld_endpoint = changed.class_name.as_ref() == "WeldConstraint"
             && matches!(key.as_str(), "Part0" | "Part1" | "Part0Internal" | "Part1Internal");
         // BodyMovers can switch between modern and legacy spellings without
@@ -2488,9 +2294,7 @@ fn apply_set_to_record<'a>(
             | ("BodyPosition", "position")
             | ("BodyVelocity", "velocity")
         );
-        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override
-            || weld_endpoint || mover_alias || color_alias
-            || numeric.iter().any(|(_, pair)| pair.contains(&key.as_str()))) {
+        if !crate::lightweight::omitted(key) && (is_revision_tracked_property(key) || material_override || weld_endpoint || mover_alias) {
             revision_keys.push(key);
         }
     }
@@ -2504,16 +2308,6 @@ fn apply_set_to_record<'a>(
         || !revision_keys.is_empty()
     {
         let mut metadata = changed.metadata.unpack();
-        if has_attrs || attribute_snapshot.is_some_and(|s| {
-            s.get("attributes").is_some() || s.get("attributes_known").is_some()
-        }) {
-            metadata.remove("attributes_origin");
-        }
-        if has_tags || tag_snapshot.is_some_and(|s| {
-            s.get("collection_tags").is_some() || s.get("collection_tags_known").is_some()
-        }) {
-            metadata.remove("collection_tags_origin");
-        }
         if has_attrs {
             metadata.extend(crate::received_attributes::snapshot(
                 &changed.property("AttributesReplicate").unwrap_or(Value::Null),
@@ -2552,25 +2346,6 @@ fn apply_set_to_record<'a>(
                 .ok_or("property_revisions must be an object")?;
             for key in revision_keys {
                 revisions.insert(key.clone(), Value::from(sequence));
-            }
-            if carried != 0 {
-                for (i, key) in VELOCITY_PAIRS.into_iter().flatten().enumerate() {
-                    if carried & (1 << i) != 0 {
-                        revisions.insert(key.into(), Value::from(sample_sequence));
-                    }
-                }
-            }
-            if carried != 0 || metadata.contains_key("origins") {
-                let origins = metadata.entry("origins").or_insert_with(|| Value::Object(Map::new()));
-                if let Some(origins) = origins.as_object_mut() {
-                    for (i, key) in VELOCITY_PAIRS.into_iter().flatten().enumerate() {
-                        if carried & (1 << i) != 0 {
-                            origins.insert(key.into(), Value::from("derived_received"));
-                        } else if fields.contains_key(key) && origins.get(key).is_some_and(|v| v == "derived_received") {
-                            origins.insert(key.into(), Value::from("received"));
-                        }
-                    }
-                }
             }
         }
         changed.metadata = PackedMetadata::new(&metadata)?;
@@ -5153,160 +4928,6 @@ mod tests {
         assert_eq!(cleared_shard_cap, 0, "cleared world must release all shard HashTable capacity");
         assert_eq!(store.data.order.storage_bytes(), 0, "cleared world must release ReceiptOrder chunks");
         assert!(store.retained_bytes() * 8 < peak_retained);
-    }
-
-    #[test]
-    fn pending_attribute_removal_rollback_and_id_reuse() {
-        use serde_json::json;
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
-            {"kind":"attribute","sequence":1,"id":"p","attribute_update":{"name":"Score","known":true,"value":7}},
-            {"kind":"attribute","sequence":2,"id":"q","attribute_update":{"name":"Score","known":true,"value":8}},
-            {"kind":"attribute","sequence":3,"id":"r","attribute_update":{"name":"Score","known":true,"value":9}}
-        ]})).unwrap();
-        let before = store.clone();
-        assert!(store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
-            {"kind":"create","sequence":4,"node":{"id":"p","class_name":"Folder"}},
-            {"kind":"attribute","sequence":5,"id":"missing","attribute_update":{"name":"Bad","known":true}}
-        ]})).is_err());
-        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":[
-            {"kind":"remove","sequence":4,"id":"q"},
-            {"kind":"create","sequence":5,"node":{"id":"p","class_name":"Folder","received_creation_complete":true}},
-            {"kind":"create","sequence":6,"node":{"id":"q","class_name":"Folder","received_creation_complete":true}},
-            {"kind":"create","sequence":7,"node":{"id":"r","class_name":"Folder","attributes_known":true,"attributes":{}}}
-        ]})).unwrap();
-        for (id, expected) in [("p", json!({"Score":7})), ("q", json!({})), ("r", json!({}))] {
-            let node = store.view().read_only_node(id).unwrap();
-            assert_eq!(node.record_field("attributes"), Some(expected));
-            assert_eq!(node.record_field("attributes_known"), Some(json!(true)));
-        }
-        assert_eq!(store.pending_sets.total, 0);
-    }
-
-    #[test]
-    fn queued_name_only_fills_an_omitted_creation_name() {
-        use serde_json::json;
-        for (props, expected) in [(json!({}), "Early"), (json!({"Name":"Explicit"}), "Explicit")] {
-            let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
-            store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
-                {"sequence":1,"kind":"set","id":"p","fields":{"Name":"Early"}},
-                {"sequence":2,"kind":"create","node":{"id":"p","class_name":"Folder","properties":props}}
-            ]})).unwrap();
-            let node = store.view().read_only_node("p").unwrap();
-            let name = match node.name() {
-                ReadOnlyField::Value(name) => json!(name),
-                ReadOnlyField::Missing => node.property("Name").unwrap(),
-                ReadOnlyField::Null => panic!("unexpected null name"),
-            };
-            assert_eq!(name, expected);
-        }
-    }
-
-    #[test]
-    fn queued_attribute_edits_follow_snapshot_order_and_creation_precedence() {
-        use serde_json::json;
-        let actions = [
-            json!({"kind":"attribute","sequence":1,"id":"p","attribute_update":{"name":"Early","known":true,"value":1}}),
-            json!({"kind":"set","sequence":2,"id":"p","fields":{},"attribute_snapshot":{"attributes_known":true,"attributes":{"Gone":1,"Base":2}}}),
-            json!({"kind":"attribute","sequence":3,"id":"p","attribute_update":{"name":"Gone","known":true,"value":null}}),
-            json!({"kind":"attribute","sequence":4,"id":"p","attribute_update":{"name":"Late","known":true,"value":3}}),
-            json!({"kind":"attribute","sequence":5,"id":"p","attribute_update":{"name":"Base","known":false}}),
-            json!({"kind":"create","sequence":6,"node":{"id":"p","class_name":"Folder","attributes":{"Base":4}}}),
-        ];
-        for split in 1..=actions.len() {
-            let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
-            for rows in actions.chunks(split) {
-                store.apply_delta(&json!({"version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows})).unwrap();
-            }
-            let p = store.view().read_only_node("p").unwrap();
-            assert_eq!(p.record_field("attributes"), Some(json!({"Base":4,"Late":3})));
-            assert_eq!(p.record_field("attributes_known"), Some(json!(true)));
-        }
-    }
-
-    #[test]
-    fn queued_metadata_respects_complete_partial_and_default_creation() {
-        use serde_json::json;
-        for split in [false, true] {
-            for (create, attrs, known, tags) in [
-                (json!({"received_creation_complete":true,"attributes":{"Score":null}}),
-                    json!({"Team":"Blue"}),true,json!(["old"])),
-                (json!({"properties":{"AttributesReplicate":"bad","Tags":{"$bytes_hex":"ff"}}}),
-                    json!({}),false,json!([])),
-                (json!({"attributes_known":true,"attributes":{},"collection_tags_known":true,"collection_tags":[]}),
-                    json!({}),true,json!([])),
-                (json!({"attributes_known":false,"attributes":{"Score":42},"collection_tags_known":true,"collection_tags":["new"]}),
-                    json!({"Score":42,"Team":"Blue"}),false,json!(["new"])),
-                (json!({"properties":{"AttributesReplicate":"","Tags":"new"}}),json!({}),true,json!(["new"])),
-                (json!({"received_creation_complete":true}),json!({"Score":7,"Team":"Blue"}),true,json!(["old"])),
-            ] {
-                let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
-                let mut node = json!({"id":"p","class_name":"Part","properties":{}});
-                node.as_object_mut().unwrap().extend(create.as_object().unwrap().clone());
-                let actions = [
-                    json!({"kind":"set","sequence":1,"id":"p","fields":{"Tags":"old","AttributesReplicate":"","Transparency":0.5},
-                        "attribute_snapshot":{"attributes_known":true,"attributes":{"Score":7,"Team":"Blue"}},
-                        "tag_snapshot":{"collection_tags_known":true,"collection_tags":["old"]}}),
-                    json!({"kind":"create","sequence":2,"node":node})
-                ];
-                for rows in actions.chunks(if split {1} else {2}) {
-                    store.apply_delta(&json!({"version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows})).unwrap();
-                }
-                let p = store.view().read_only_node("p").unwrap();
-                assert_eq!(p.record_field("attributes"),Some(attrs),"{create}");
-                assert_eq!(p.record_field("attributes_known"),Some(json!(known)),"{create}");
-                assert_eq!(p.record_field("collection_tags"),Some(tags),"{create}");
-                assert_eq!(p.property("Transparency"),Some(json!(0.5)));
-                if create["attributes_known"] == true {
-                    assert_eq!(p.property("AttributesReplicate"), None);
-                }
-                if create["collection_tags_known"] == true {
-                    assert_eq!(p.property("Tags"), None);
-                }
-                if create.get("received_creation_complete").is_some() {
-                    assert_eq!(p.record_field("attributes_origin"),None);
-                    assert_eq!(p.record_field("collection_tags_origin"),None);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pending_motion_fills_gaps_without_overwriting_creation_fields() {
-        use serde_json::json;
-        use crate::runtime_snapshot::{project_node_property, project_node_revision};
-        let pv = |x| json!({"position":[x,0,0],"rotation":1});
-        let mut moving = pv(1);
-        moving["decoded_velocities"] = json!([[7,0,0],[0,9,0]]);
-        for split in 0..=2 {
-            let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
-            let actions = [
-                json!({"kind":"set","sequence":1,"id":"p","fields":{"ReplicationPV":moving,"Name":"Old",
-                    "Anchored":false,"Size":{"$vector3":[1,1,1]},"Parent":"old","Transparency":0.25}}),
-                json!({"kind":"set","sequence":2,"id":"p","fields":{"AssemblyLinearVelocity":{"$vector3":[3,0,0]},
-                    "Transparency":0.5}}),
-                json!({"kind":"create","sequence":3,"node":{"id":"p","name":"New","parent":null,
-                    "class_name":"Part","properties":{"ReplicationPV":pv(12),"Anchored":true,
-                    "Size":{"$vector3":[2,2,2]},"AssemblyLinearVelocity":{"$vector3":[11,0,0]}}}})
-            ];
-            for rows in [&actions[..split], &actions[split..]] {
-                if let Some(last) = rows.last() {
-                    store.apply_delta(&json!({"version":1,"delta":true,"sequence":last["sequence"],"actions":rows})).unwrap();
-                }
-            }
-            let node = store.view().read_only_node("p").unwrap();
-            let read = |key| project_node_property(&node,None,key).unwrap().unwrap();
-            assert_eq!(read("Position")["$vector3"][0],12);
-            assert_eq!(read("AssemblyLinearVelocity")["$vector3"][0],11);
-            assert_eq!(read("AssemblyAngularVelocity")["$vector3"][1],9);
-            assert_eq!(project_node_revision(&node,None,"AssemblyAngularVelocity").unwrap(),Some(json!(1)));
-            assert_eq!(read("Anchored"),true);
-            assert_eq!(read("Size")["$vector3"][0],2);
-            assert_eq!(read("Transparency"),0.5);
-            assert!(matches!(node.name(), ReadOnlyField::Value("New")));
-            assert!(matches!(node.parent(), ReadOnlyField::Null));
-        }
     }
 
     #[test]

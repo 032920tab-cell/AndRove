@@ -34,6 +34,7 @@ enum Command {
         physics: bool,
         lightweight: bool,
         afk: bool,
+        proxy_file: Option<PathBuf>,
     },
 }
 
@@ -54,6 +55,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let mut no_physics = false;
     let mut lightweight = false;
     let mut afk = false;
+    let mut proxy_file = None;
     let mut seen = std::collections::HashSet::new();
     let mut options = args[1..].iter();
     while let Some(flag) = options.next() {
@@ -146,6 +148,10 @@ fn parse(args: &[String]) -> Result<Command, String> {
                         .ok_or("Lua memory limit must be 8..1536 MiB")?,
                 );
             }
+            ("auth" | "join", "--proxy-file") => {
+                if value.is_empty() { return Err("proxy file path is empty".into()); }
+                proxy_file = Some(value.into());
+            }
             _ => return Err("unknown command or option".into()),
         }
     }
@@ -200,6 +206,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 physics,
                 lightweight,
                 afk,
+                proxy_file,
             })
         }
         _ => Err(usage()),
@@ -233,7 +240,11 @@ pub fn run(args: &[String]) -> Result<Value, String> {
             physics,
             lightweight,
             afk,
+            proxy_file,
         } => {
+            if let Some(Path) = proxy_file.as_ref() {
+                std::env::set_var("ROVE_PROXY_FILE", Path.to_string_lossy().as_ref());
+            }
             // This CLI owns a fresh process and configures storage before any
             // world or VM worker is constructed.
             if afk {

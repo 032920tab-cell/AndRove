@@ -103,37 +103,21 @@ fn emitter_gain(ctx: &WorldRef, id: &str, distance: f64) -> f64 {
     }
 }
 
-struct AudioPoint {
-    position: [f64; 3],
-    look: Option<[f64; 3]>,
-}
-
-fn audio_point(ctx: &WorldRef, id: &str) -> Option<AudioPoint> {
-    let target = position_target(ctx, id)?;
-    if let Some(frame) = movement::animated_spatial_frame(ctx, &target) {
-        return Some(AudioPoint {
-            position: frame.position,
-            look: Some(std::array::from_fn(|i| -frame.rotation[3*i+2])),
-        });
-    }
-    Some(AudioPoint { position: movement::animated_point(ctx, &target)?, look: None })
-}
-
 fn angle_gain(
     ctx: &WorldRef,
     id: &str,
-    origin: &AudioPoint,
-    other: &AudioPoint,
+    origin: &CFrameValue,
+    other: &CFrameValue,
     distance: f64,
 ) -> f64 {
     let points = curve_points(ctx, id, Curve::Angle);
     if points.is_empty() {
         return 1.;
     }
+    // LookVector is -Z, the negated third column of the world rotation.
     let angle = if distance > 0. {
-        let Some(look) = origin.look else { return 0. };
         let dot: f64 = (0..3)
-            .map(|i| look[i] * (other.position[i] - origin.position[i]))
+            .map(|i| -origin.rotation[3 * i + 2] * (other.position[i] - origin.position[i]))
             .sum();
         (dot / distance).clamp(-1., 1.).acos().to_degrees()
     } else {
@@ -150,7 +134,7 @@ pub(in crate::rust_host) fn gain(ctx: &WorldRef, emitter: &str, listener: &str) 
     if !same_group(ctx, emitter, listener) {
         return 0.;
     }
-    let (Some(from), Some(to)) = (audio_point(ctx, emitter), audio_point(ctx, listener)) else {
+    let (Some(from), Some(to)) = (pose(ctx, emitter), pose(ctx, listener)) else {
         return 0.;
     };
     let d = (0..3)

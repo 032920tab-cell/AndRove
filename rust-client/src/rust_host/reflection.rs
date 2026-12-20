@@ -174,7 +174,7 @@ impl Property {
     }
 
     /// Roblox's default for this property, when the table has one.
-    pub(super) fn default_value(&self) -> Option<Json> {
+    fn default_value(&self) -> Option<Json> {
         let text = self.default?;
         if self.category == Category::Enum {
             let value = enums::catalog_iter(self.type_name)?
@@ -223,7 +223,7 @@ impl Property {
         !self.flags.contains('n')
     }
 
-    pub(super) fn read_only(&self) -> bool {
+    fn read_only(&self) -> bool {
         self.flags.contains('r')
     }
 

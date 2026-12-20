@@ -819,40 +819,6 @@ fn collection_membership_recreated_id_uses_updates_after_removal() {
 }
 
 #[test]
-fn collection_membership_and_attributes_survive_constructor_defaults() {
-    for split in [false, true] {
-        let (lua, ctx, sched) = collection_runtime();
-        ctx.borrow_mut().tolerate_unknown_sets = true;
-        lua.load(r#"
-            game.ChildAdded:Connect(function(item)
-                if item.Name == 'Late' then
-                    observed = item:GetAttributes().Score
-                    tagged = item:HasTag('watch')
-                end
-            end)
-        "#).exec().unwrap();
-        let actions = [
-            json!({"kind":"set_tags","sequence":2,"id":"late","tags":["watch"]}),
-            json!({"kind":"attribute","sequence":3,"id":"late","attribute_update":{"name":"Score","known":true,"value":17}}),
-            json!({"kind":"create","sequence":4,"node":{"id":"late","class_name":"Folder","name":"Late","parent":"game",
-                "attributes":{},"attributes_known":true,"attributes_origin":"constructor_default",
-                "collection_tags":[],"collection_tags_known":true,"collection_tags_origin":"constructor_default"}}),
-        ];
-        for rows in actions.chunks(if split { 2 } else { 3 }) {
-            world::apply_delta_with_lua(&lua, &ctx, &json!({
-                "version":1,"delta":true,"sequence":rows.last().unwrap()["sequence"],"actions":rows
-            }), None).unwrap();
-        }
-        collection_pump(&lua, &sched);
-        lua.load(r#"
-            assert(observed == 17 and game.Late:GetAttribute('Score') == 17, 'Score lost')
-            assert(tagged and collection:GetTagged('watch')[1] == game.Late, 'tag lost')
-            assert(table.concat(events, ',') == '+Late', 'missing or duplicate event')
-        "#).exec().unwrap();
-    }
-}
-
-#[test]
 fn collection_membership_pending_snapshot_replaces_only_tags() {
     let (lua, ctx, sched) = collection_runtime();
     ctx.borrow_mut().tolerate_unknown_sets = true;

@@ -10,14 +10,15 @@ pub(super) struct Builder {
     frame_index: usize,
     frame: Option<String>,
     channel: usize,
-    frame_start: usize,
-    layout_row: usize,
-    ancestors: Vec<usize>,
     sparse: Option<Vec<(u16,u16)>>,
     number: usize,
     marker: usize,
     paths: HashMap<Vec<String>, String>,
     face_folders: HashMap<Vec<String>, String>,
+}
+
+pub(super) fn attribute_key(class: &str, path: &[String]) -> String {
+    serde_json::to_string(&(class, path)).expect("string path")
 }
 
 fn object(value: Json) -> serde_json::Map<String, Json> {
@@ -81,7 +82,7 @@ impl Builder {
         }
         if !editable_curves {
             for frame in clip.keyframes() {
-                count += frame.preview_number_count(clip.local_attributes && frame.field("preview_layout").is_some())?;
+                count += frame.preview_number_count()?;
                 if count > 65_536 {
                     return Err(err("animation number pose limit exceeded"));
                 }
@@ -89,7 +90,7 @@ impl Builder {
         }
         Ok(Self {
             editable_curves,
-            sparse: if editable_curves || !clip.authored_rows.is_empty() { None } else { clip.sparse_preview() },
+            sparse: if editable_curves { None } else { clip.sparse_preview() },
             clip,
             created: Vec::new(),
             root: None,
@@ -97,9 +98,6 @@ impl Builder {
             frame_index: 0,
             frame: None,
             channel: 0,
-            frame_start: 0,
-            layout_row: 0,
-            ancestors: Vec::new(),
             number: 0,
             marker: 0,
             paths: HashMap::new(),
@@ -204,31 +202,8 @@ impl Builder {
                 return Ok(false);
             };
             let poses = clip.poses();
-            let layout = frame.field("preview_layout").filter(|_| clip.local_attributes)
-                .and_then(Json::as_str).map(str::as_bytes);
-            let next = layout.and_then(|bytes| bytes.get(self.layout_row*2..self.layout_row*2+2));
-            let kind = next.map(|row| row[0]);
-            let parent = if let Some(row) = next {
-                let depth = row[1].checked_sub(b'!').ok_or_else(|| err("invalid preview depth"))? as usize;
-                self.ancestors.truncate(depth);
-                if self.ancestors.len() != depth { return Err(err("missing preview parent")); }
-                let parent = self.ancestors.last().map(|&i| &self.created[i]).unwrap_or(&frame_id).clone();
-                self.ancestors.push(self.created.len());
-                self.layout_row += 1;
-                Some(parent)
-            } else { None };
-            if kind == Some(b'F') {
-                self.create(lua,ctx,"Folder","FaceControls",parent.as_deref(),json!({}),
-                    attrs.and_then(|a|a.get(format!("folder:{}",self.layout_row-1))))?;
-                return Ok(false);
-            }
-            while layout.is_none() || kind == Some(b'P') {
-                let rows = if clip.authored_rows.is_empty() {
-                    self.sparse.as_deref()
-                } else {
-                    Some(clip.authored_rows.as_ref())
-                };
-                let index = if let Some(rows) = rows {
+            loop {
+                let index = if let Some(rows) = &self.sparse {
                     let Some(&(frame, id)) = rows.get(self.channel) else { break };
                     if usize::from(frame) != self.frame_index { break; }
                     usize::from(id)
@@ -236,42 +211,35 @@ impl Builder {
                     self.channel
                 };
                 let Some(channel) = poses.channels.get(index) else { break };
-                let Some(mut key) = clip.repeated_key(self.channel)
-                    .or_else(|| channel.key_at_frame(self.frame_index))
+                let Some(key) = channel.key_at_frame(self.frame_index)
                     .or_else(|| clip.displaced_key(index, self.frame_index)) else {
                     self.channel += 1;
                     continue;
                 };
-                let parent = match &parent {
-                    Some(id) => id.clone(),
-                    None => {
-                        let Some(id) = self.pose_parent(lua, ctx, &frame_id, &channel.path[..channel.path.len() - 1])?
-                            else { return Ok(false) };
-                        id
-                    }
+                let Some(parent) = self.pose_parent(lua, ctx, &frame_id, &channel.path[..channel.path.len() - 1])? else {
+                    return Ok(false);
                 };
-                clip.restore_authored_values(self.channel, &mut key);
                 let id = self.create(lua, ctx, "Pose", channel.path.last().unwrap(), Some(&parent),
                     json!({"CFrame":{"$cframe":{"position":key.frame.position,"rotation":key.frame.rotation}},
                     "Weight":key.weight,"MaskWeight":key.mask_weight,"EasingStyle":enum_value("PoseEasingStyle", key.style as i64),
                     "EasingDirection":enum_value("PoseEasingDirection", key.direction as i64)}),
-                    attrs.and_then(|a|a.get(format!("pose:{}", self.channel - self.frame_start))))?;
-                if layout.is_none() { self.paths.insert(channel.path.clone(), id); }
+                    attrs.and_then(|a|a.get(attribute_key("Pose",&channel.path))))?;
+                self.paths.insert(channel.path.clone(), id);
                 self.channel += 1;
                 return Ok(false);
             }
-            if let Some(number) = (layout.is_none() || kind == Some(b'N'))
-                .then(|| frame.number_row(&poses.numbers, self.number)).flatten() {
+            if let Some(number) = frame.number_row(&poses.numbers, self.number) {
                 let path = path(&number["path"])?;
                 let folder_path = &path[..path.len() - 1];
                 // A body joint may also be named FaceControls. It cannot
                 // substitute for the sibling folder holding facial values.
-                let Some(folder) = parent.or_else(||self.face_folders.get(folder_path).cloned()) else {
+                let Some(folder) = self.face_folders.get(folder_path).cloned() else {
                     let Some(parent) = self.pose_parent(lua, ctx, &frame_id, &path[..path.len() - 2])? else {
                         return Ok(false);
                     };
                     let id =
-                        self.create(lua, ctx, "Folder", "FaceControls", Some(&parent), json!({}), None)?;
+                        self.create(lua, ctx, "Folder", "FaceControls", Some(&parent), json!({}),
+                            attrs.and_then(|a|a.get(attribute_key("Folder",folder_path))))?;
                     self.face_folders.insert(folder_path.to_vec(), id);
                     return Ok(false);
                 };
@@ -279,11 +247,11 @@ impl Builder {
                     json!({"Value":finite(&number["value"],0.)?,"Weight":finite(&number["weight"],1.)?,
                     "EasingStyle":enum_value("PoseEasingStyle",easing(&number["easing_style"],5)?),
                     "EasingDirection":enum_value("PoseEasingDirection",easing(&number["easing_direction"],2)?)}),
-                    attrs.and_then(|a|a.get(format!("number:{}",self.number))))?;
+                    attrs.and_then(|a|a.get(attribute_key("NumberPose",&path))))?;
                 self.number += 1;
                 return Ok(false);
             }
-            if let Some(marker) = frame.markers().get(self.marker).filter(|_| layout.is_none() || kind == Some(b'M')) {
+            if let Some(marker) = frame.markers().get(self.marker) {
                 self.create(
                     lua,
                     ctx,
@@ -296,13 +264,9 @@ impl Builder {
                 self.marker += 1;
                 return Ok(false);
             }
-            if kind.is_some() { return Err(err("incomplete animation preview layout")); }
-            self.layout_row = 0;
-            self.ancestors.clear();
             self.frame_index += 1;
             self.frame = None;
-            if self.sparse.is_none() && clip.authored_rows.is_empty() { self.channel = 0; }
-            self.frame_start = self.channel;
+            if self.sparse.is_none() { self.channel = 0; }
             self.number = 0;
             self.marker = 0;
             self.paths.clear();

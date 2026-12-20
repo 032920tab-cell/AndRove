@@ -14,33 +14,6 @@ fn identity() -> CFrameValue {
 }
 
 #[test]
-fn query_readiness_is_lazy_and_invalidated_by_streamed_geometry() {
-    use super::{CachedPart, RayCache, query_geometry_available};
-    #[cfg(target_pointer_width = "64")]
-    assert!(std::mem::size_of::<CachedPart>() <= 112);
-    let mut w = World::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
-        {"id":"p","class_name":"Part","name":"P","properties":{}}
-    ]}), None).unwrap();
-    for seq in 0..=2 {
-        if seq != 0 {
-            let fields = if seq == 1 { json!({"Size":{"$vector3":[1,1,1]}}) }
-                else { json!({"CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}}}) };
-            w.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
-                {"kind":"set","sequence":seq,"id":"p","fields":fields}
-            ]}), None).unwrap();
-        }
-        RayCache::refresh(&w);
-        let cache = w.ray_cache.borrow();
-        let row = &cache.parts[cache.find("p").unwrap()];
-        assert!(row.geometry_ready.get().is_none());
-        for _ in 0..32 {
-            assert_eq!(query_geometry_available(&w, row), seq == 2);
-        }
-        if seq < 2 { assert_eq!(row.geometry_ready.get(), Some(&false)); }
-    }
-}
-
-#[test]
 fn floor_grid_clips_material_storage_and_looks_inside_support_edges() {
     let mut data = json!({"kind":"voxel_grid","dimensions":[8,3,6],
         "origin":[-8,-3,-6],"cell_size":[2,1,2],
@@ -142,57 +115,6 @@ fn projected_collision_group_queries_handle_default_and_named_records() {
         assert_eq!(super::read_collision_group_cow(&w, id, "Part", &table), expected);
         assert!(!w.nodes.is_materialized(id));
     }
-}
-
-#[test]
-fn streamed_collision_groups_filter_queries_in_receipt_order() -> mlua::Result<()> {
-    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
-    use rove_client_core::{schema::Schema, world::WorldStore};
-    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
-        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
-    let projection = ProjectionContext::new(&schema, Default::default()).unwrap();
-    for shared in [false,true] {
-        for (early,late,reset) in [
-            (json!({"CollisionGroup":"Default"}),json!({"CollisionGroupId":1}),json!({"CollisionGroupReplicate":"\0"})),
-            (json!({"CollisionGroupId":0}),json!({"CollisionGroupReplicate":"\u{1}Ghost"}),json!({"CollisionGroup":"Default"})),
-            (json!({"CollisionGroupReplicate":"\0"}),json!({"CollisionGroup":"Ghost"}),json!({"CollisionGroupId":0})),
-        ] {
-            let (lua,ctx) = spatial_test_world(vec![]);
-            ctx.borrow_mut().tolerate_unknown_sets = true;
-            let mut props = json!({"Shape":1,"Anchored":true,"CanQuery":true,"CanCollide":true,
-                "Material":256,"Size":{"$vector3":[2,2,2]},
-                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}});
-            for seq in [3,4] {
-                if seq == 4 { props.as_object_mut().unwrap().extend(reset.as_object().unwrap().clone()); }
-                let node = json!({"id":"late","class_name":"Part","name":"Late","parent":"ws","properties":props});
-                let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":seq,"nodes":[node]})).unwrap();
-                let view = SharedWorldView::projected(store.view(),projection.clone());
-                let actions = if seq == 3 {
-                    json!([{"sequence":1,"kind":"set","id":"late","fields":early},
-                        {"sequence":2,"kind":"set","id":"late","fields":late},
-                        {"sequence":3,"kind":"create","node":node}])
-                } else {
-                    json!([{"sequence":4,"kind":"set","id":"late","fields":reset}])
-                };
-                ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions}),
-                    shared.then_some(&view)).unwrap();
-                lua.globals().set("ghost",seq == 3)?;
-                lua.load(r#"
-                    local p = workspace.Late
-                    assert(p.CollisionGroup == (ghost and "Ghost" or "Default"), tostring(p.CollisionGroup))
-                    assert(p.CollisionGroupId == (ghost and 1 or 0))
-                    local copy = p:Clone()
-                    assert(copy.CollisionGroup == p.CollisionGroup, "clone group "..copy.CollisionGroup)
-                    assert(copy.CollisionGroupId == p.CollisionGroupId, "clone group id")
-                    copy:Destroy()
-                    local hit = workspace:Raycast(Vector3.new(0,5,0),Vector3.new(0,-10,0))
-                    assert((hit ~= nil) == not ghost)
-                    assert((#workspace:GetPartBoundsInBox(CFrame.identity,Vector3.one) == 0) == ghost)
-                "#).exec()?;
-            }
-        }
-    }
-    Ok(())
 }
 
 #[test]
@@ -1040,82 +962,6 @@ fn query_groups_follow_edits_and_do_not_shadow_other_roots() -> mlua::Result<()>
 }
 
 #[test]
-fn projected_camera_and_casts_accept_a_locally_completed_pose() -> mlua::Result<()> {
-    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
-    use rove_client_core::{schema::Schema, world::WorldStore};
-    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
-        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
-    let size = json!({"$vector3":[2,2,2]});
-    let frame = json!({"$cframe":{"position":[0,0,-6],"rotation":[1,0,0,0,1,0,0,0,1]}});
-    for (received, initial, missing, value) in [("Size", &size, "CFrame", &frame), ("CFrame", &frame, "Size", &size)] {
-        let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
-            {"id":"game","class_name":"DataModel","name":"game"},
-            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
-            {"id":"p","class_name":"Part","name":"P","parent":"ws","server_owned":true,
-             "properties":{(received):initial,"Shape":1,"CanCollide":true,"CanQuery":true,"Transparency":0}}
-        ]})).unwrap();
-        let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
-        let w = Rc::new(RefCell::new(World::from_snapshot(&json!({"version":1,"sequence":1,
-            "services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap()));
-        let lua = mlua::Lua::new();
-        super::super::install_bindings(&lua, &w)?;
-        lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;
-        lua.load(r#"
-            cam=Instance.new("Camera",ws)
-            cam.CFrame=CFrame.new()
-            d=Vector3.new(0,0,-12)
-            assert(#cam:GetPartsObscuringTarget({d},{})==0)
-        "#).exec()?;
-        super::world::set_engine_property(&w, "p", missing, value.clone(), None)?;
-        lua.load(r#"
-            assert(cam:GetPartsObscuringTarget({d},{})[1]==ws.P)
-            assert(ws:Raycast(Vector3.zero,d).Instance==ws.P)
-        "#).exec()?;
-    }
-    Ok(())
-}
-
-#[test]
-fn public_casts_skip_partial_parts_until_their_geometry_arrives() -> mlua::Result<()> {
-    let (lua, w) = spatial_test_world(vec![json!({
-        "id":"near","class_name":"Part","name":"Near","parent":"ws",
-        "server_owned":true,"properties":{"Shape":1,"CanQuery":true,"CanCollide":true,"Material":256}
-    })]);
-    lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;
-    lua.load(r#"
-        local far=Instance.new("Part",ws)
-        far.Size=Vector3.new(4,4,4)
-        far.CFrame=CFrame.new(0,0,-14)
-        function check(ready)
-            local target=if ready then ws.Near else far
-            local d=Vector3.new(0,0,-20)
-            assert(ws:Raycast(Vector3.zero,d).Instance==target)
-            assert(ws:FindPartOnRay(Ray.new(Vector3.zero,d))==target)
-            assert(ws:Spherecast(Vector3.zero,.5,d).Instance==target)
-            assert(ws:Blockcast(CFrame.new(),Vector3.one,d).Instance==target)
-            local n=if ready then 2 else 1
-            assert(#ws:GetPartBoundsInBox(CFrame.new(0,0,-10),Vector3.new(8,8,20))==n)
-            assert(#ws:GetPartBoundsInRadius(Vector3.new(0,0,-10),10)==n)
-            far.CFrame=CFrame.new(0,0,-6)
-            assert(#ws:GetPartsInPart(far)==n-1)
-            assert(ws:ArePartsTouchingOthers({far},0)==ready)
-            far.CFrame=CFrame.new(0,0,-14)
-        end
-        check(false)
-    "#).exec()?;
-    for (seq, fields) in [
-        (1, json!({"CFrame":{"$cframe":{"position":[0,0,-6],"rotation_id":2}}})),
-        (2, json!({"Size":{"$vector3":[2,2,2]}})),
-    ] {
-        w.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
-            {"kind":"set","sequence":seq,"id":"near","fields":fields}
-        ]}), None).unwrap();
-        lua.load(format!("check({})", seq == 2)).exec()?;
-    }
-    Ok(())
-}
-
-#[test]
 fn raycast_rechecks_local_solid_and_query_flags_after_pose_edits() -> mlua::Result<()> {
     let (lua, w) = spatial_test_world(vec![]);
     lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;
@@ -1557,40 +1403,6 @@ fn shapecast_handles_empty_terrain_before_and_after_edits() -> mlua::Result<()> 
 }
 
 #[test]
-fn long_margin_rays_keep_ray_distance_limits_and_filtering() -> mlua::Result<()> {
-    let (lua, _ctx) = spatial_test_world(vec![]);
-    lua.load(r#"
-        local function target(x)
-            local part = Instance.new("Part", workspace)
-            part.Anchored = true
-            part.Size = Vector3.new(2, 2, 2)
-            part.Position = Vector3.new(x, 1.6, 0)
-            return part
-        end
-        local near, far = target(14990), target(15010)
-        local params = RaycastParams.new()
-        params.Margin = 1
-        local function cast(length)
-            return workspace:Raycast(Vector3.zero, Vector3.new(length, 0, 0), params)
-        end
-        assert(cast(14000) == nil)
-        for _, length in {15000, 20000, 40000} do
-            local hit = cast(length)
-            assert(hit and hit.Instance == near)
-            assert(math.abs(hit.Distance - 14988.2) < 0.01, hit.Distance)
-        end
-        params.ExcludeInstances = {near}
-        assert(cast(40000) == nil)
-        far.Position = Vector3.new(3000, 4000, 0)
-        local hit = workspace:Raycast(Vector3.zero, Vector3.new(12000, 16000, 0), params)
-        assert(hit and hit.Instance == far and math.abs(hit.Distance - 4997.6) < 0.1)
-        assert(not pcall(function()
-            workspace:Spherecast(Vector3.zero, 1, Vector3.new(1025, 0, 0), params)
-        end))
-    "#).exec()
-}
-
-#[test]
 fn raycast_margin_sweeps_a_sphere_and_preserves_filtering() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![]);
     lua.load(r#"
@@ -1816,113 +1628,6 @@ fn raycast_skips_the_part_it_starts_inside() -> mlua::Result<()> {
         )
         .eval()?;
     assert!(ok);
-    Ok(())
-}
-
-#[test]
-fn interleaved_filter_branches_keep_local_rules_separate() -> mlua::Result<()> {
-    let mut nodes = Vec::new();
-    for i in 0..256 {
-        let parent = if i == 0 { "ws".to_owned() } else { format!("n{}", i-1) };
-        nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","parent":parent}));
-    }
-    for i in 0..64 {
-        nodes.push(json!({"id":format!("branch{i}"),"class_name":"Folder","parent":"n255"}));
-    }
-    for i in 0..512 {
-        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("P{i}"),
-            "parent":format!("branch{}",i%64),"properties":{"Size":{"$vector3":[2,2,2]},"Shape":1,
-                "CFrame":{"$cframe":{"position":[6,0,0],"rotation_id":2}}}}));
-    }
-    let (lua, ctx) = spatial_test_world(nodes);
-    for id in ["n0","n254","branch0","branch1","p0","p1","p2"] {
-        lua.globals().set(id, super::world::instance(&lua, &ctx, id)?)?;
-    }
-    let start = std::time::Instant::now();
-    lua.load(r#"
-        local params = OverlapParams.new()
-        params.IncludeInstances = {n0}
-        params.FilterType = Enum.RaycastFilterType.Include
-        params.FilterDescendantsInstances = {n254}
-        params.ExcludeInstances = {branch0, p2}
-        local function query()
-            return workspace:GetPartBoundsInRadius(Vector3.xAxis*6, 3, params)
-        end
-        for i=1,8 do
-            local hits = query()
-            assert(#hits == 503 and table.find(hits, p1))
-            assert(not table.find(hits, p0) and not table.find(hits, p2))
-        end
-        params.IncludeInstances = {branch0, branch1, p2}
-        params.ExcludeInstances = {p1}
-        assert(#query() == 16)
-        params.FilterDescendantsInstances = {branch1, p0}
-        assert(#query() == 8)
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        assert(#query() == 8)
-        branch1.Parent = branch0
-        params.ExcludeInstances = {branch0}
-        local hits = query()
-        assert(#hits == 1 and hits[1] == p2)
-    "#).exec()?;
-    eprintln!("interleaved filter queries: {:?}", start.elapsed());
-    Ok(())
-}
-
-#[test]
-fn sibling_filters_keep_individual_exclusions_and_inherited_requirements() -> mlua::Result<()> {
-    let mut nodes = Vec::new();
-    for i in 0..256 {
-        let parent = if i == 0 { "ws".to_owned() } else { format!("n{}", i-1) };
-        nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","parent":parent}));
-    }
-    for i in 0..512 {
-        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("P{i}"),
-            "parent":"n255","properties":{"Size":{"$vector3":[2,2,2]},"Shape":1,
-                "CFrame":{"$cframe":{"position":[6,0,0],"rotation_id":2}}}}));
-    }
-    let (lua, ctx) = spatial_test_world(nodes);
-    for (key,id) in [("outer","n0"),("inner","n254"),("first","p0"),("last","p511")] {
-        lua.globals().set(key, super::world::instance(&lua, &ctx, id)?)?;
-    }
-    let start = std::time::Instant::now();
-    lua.load(r#"
-        local ray, overlap = RaycastParams.new(), OverlapParams.new()
-        local dir = Vector3.xAxis * 12
-        for _, p in {ray, overlap} do
-            p.IncludeInstances = {outer}
-            p.FilterType = Enum.RaycastFilterType.Include
-            p.FilterDescendantsInstances = {inner}
-            p.ExcludeInstances = {first, last}
-        end
-        for i = 1, 8 do
-            local hits = workspace:GetPartBoundsInRadius(dir/2, 3, overlap)
-            assert(#hits == 510 and not table.find(hits,first) and not table.find(hits,last))
-            local hit = workspace:Raycast(Vector3.zero, dir, ray)
-            assert(hit and hit.Instance ~= first and hit.Instance ~= last)
-        end
-        ray.IncludeInstances = {last}
-        ray.ExcludeInstances = nil
-        local function checkMaterial(expected)
-            local sphere = workspace:Spherecast(Vector3.zero, .25, dir, ray)
-            local box = workspace:Blockcast(CFrame.identity, Vector3.one, dir, ray)
-            ray.Margin = .25
-            local thick = workspace:Raycast(Vector3.zero, dir, ray)
-            ray.Margin = 0
-            for _, hit in {sphere, box, thick, workspace:Raycast(Vector3.zero, dir, ray)} do
-                assert(hit.Instance == last and hit.Material == expected)
-            end
-            assert(sphere and box and thick)
-        end
-        checkMaterial(Enum.Material.Plastic)
-        last.Material = Enum.Material.Metal
-        checkMaterial(Enum.Material.Metal)
-        ray.ExcludeInstances = {outer}
-        assert(workspace:Raycast(Vector3.zero, dir, ray) == nil)
-        overlap.FilterType = Enum.RaycastFilterType.Exclude
-        assert(#workspace:GetPartBoundsInBox(CFrame.new(dir/2), Vector3.one*6, overlap) == 0)
-    "#).exec()?;
-    eprintln!("nested filter queries: {:?}", start.elapsed());
     Ok(())
 }
 
@@ -3555,54 +3260,6 @@ fn raycast_sweeps_and_part_bounds_queries_hit_sparse_terrain_and_respect_ignore_
 }
 
 #[test]
-fn region_ignore_rejects_matching_ids_from_another_world() -> mlua::Result<()> {
-    let (lua, _local) = spatial_test_world(vec![]);
-    let (_other_lua, other) = spatial_test_world(vec![]);
-    lua.globals().set("foreign", super::world::instance(&lua, &other, "ws")?)?;
-    lua.load(r#"
-        local region = Region3.new(-Vector3.one, Vector3.one)
-        for _, name in ipairs({"FindPartsInRegion3", "IsRegion3Empty"}) do
-            local ok, message = pcall(workspace[name], workspace, region, foreign)
-            assert(not ok and string.find(tostring(message), "another world"), name)
-            workspace[name](workspace, region, workspace)
-        end
-    "#).exec()
-}
-
-#[test]
-fn capped_overlap_queries_keep_the_sorted_prefix() -> mlua::Result<()> {
-    let (lua, _ctx) = spatial_test_world(vec![]);
-    lua.load(r#"
-        local size = Vector3.one * 8
-        local region = Region3.new(-size, size)
-        local source = Instance.new("Part", workspace)
-        source.Size = size
-        for i=1,100 do
-            local p = Instance.new("Part", workspace)
-            p.CFrame = CFrame.new()
-        end
-        local params = OverlapParams.new()
-        for _, query in ipairs({
-            function() return workspace:GetPartsInPart(source, params) end,
-            function() return workspace:GetPartBoundsInBox(CFrame.new(), size, params) end,
-            function() return workspace:GetPartBoundsInRadius(Vector3.zero, 8, params) end,
-            function() return workspace:FindPartsInRegion3(region, nil,
-                params.MaxParts == 0 and math.huge or params.MaxParts) end,
-        }) do
-            params.MaxParts = 0
-            local all = query()
-            assert(#all >= 100)
-            for _, limit in ipairs({1, 3, 20, 99, 110}) do
-                params.MaxParts = limit
-                local capped = query()
-                assert(#capped == math.min(limit, #all))
-                for i, part in ipairs(capped) do assert(part == all[i]) end
-            end
-        end
-    "#).exec()
-}
-
-#[test]
 fn cached_bounds_queries_follow_moves_limits_and_deletion() -> mlua::Result<()> {
     let (lua, ctx) = spatial_test_world(vec![]);
     lua.load(r#"
@@ -4477,112 +4134,6 @@ fn camera_obscuring_clips_each_target_at_solid_terrain() -> mlua::Result<()> {
         t:FillBlock(CFrame.new(2,2,2), v(4,4,4), Enum.Material.Rock)
         assert(not table.find(cam:GetPartsObscuringTarget({a}, {}), back))
     "#).exec()
-}
-
-#[test]
-fn spatial_window_tracks_streamed_insertions_and_swap_removals() -> mlua::Result<()> {
-    use super::RayCache;
-    let part = |id: &str, x: i32| json!({
-        "id":id,"name":id,"parent":"ws","class_name":"Part","properties":{
-            "Size":{"$vector3":[2,2,2]},"Shape":1,
-            "CFrame":{"$cframe":{"position":[x,0,0],"rotation_id":2}}
-        }
-    });
-    let (_, ctx) = spatial_test_world((0..2048).map(|i| part(&format!("p{i}"), 500+i)).collect());
-    let query = || {
-        let world = ctx.borrow();
-        let (cache, windowed) = RayCache::spatial_rows(&world, [-5.;3], [5.;3]);
-        let ids = cache.spatial_candidates(windowed, [-5.;3], [5.;3]).map(str::to_owned).collect::<Vec<_>>();
-        (windowed, ids)
-    };
-    query();
-    assert!(query().0);
-    let mut sequence = 0;
-    let mut change = |id: &str, x: Option<i32>| {
-        sequence += 1;
-        let action = match x {
-            Some(x) => json!({"kind":"create","sequence":sequence,"node":part(id,x)}),
-            None => json!({"kind":"remove","sequence":sequence,"id":id}),
-        };
-        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[action]}),None).unwrap();
-        query()
-    };
-    let start = std::time::Instant::now();
-    let mut reused = 0;
-    for i in 0..50 {
-        let id = format!("insert{i}");
-        let (cached, hits) = change(&id, Some(1));
-        assert_eq!(hits, [id.as_str()]);
-        reused += usize::from(cached);
-        let (cached, hits) = change(&id, None);
-        assert!(hits.is_empty());
-        reused += usize::from(cached);
-    }
-    eprintln!("100 streamed edits and queries: {:?}, reused {reused}", start.elapsed());
-    for (id, x) in [("a",Some(0)),("b",Some(300)),("c",Some(1)),("b",None),
-                    ("d",Some(2)),("a",None),("e",Some(400)),("c",None),("d",None)] {
-        let (cached, hits) = change(id, x);
-        let world = ctx.borrow();
-        let cache = world.ray_cache.borrow();
-        let full = cache.spatial_candidates(false, [-5.;3], [5.;3]).collect::<Vec<_>>();
-        assert_eq!(hits, full, "{id}");
-        assert!(cached, "{id}");
-    }
-    assert_eq!(reused, 100);
-    Ok(())
-}
-
-#[test]
-fn camera_window_reuses_nearby_parts_and_refreshes_after_motion() -> mlua::Result<()> {
-    let nodes = (0..2048).map(|i| json!({
-        "id":format!("p{i}"), "name":format!("P{i}"), "parent":"ws", "class_name":"Part",
-        "properties":{"Size":{"$vector3":[2,2,2]},"Shape":1,"CanCollide":true,"Transparency":0,
-            "CFrame":{"$cframe":{"position":[200+i,0,-4],"rotation_id":2}}}
-    })).collect();
-    let (lua, w) = spatial_test_world(nodes);
-    lua.load(r#"
-        cam=Instance.new("Camera",workspace)
-        cam.Focus=CFrame.new(0,0,-20)
-        cam.CFrame=CFrame.new()
-        wall=Instance.new("Part",workspace)
-        wall.Size=Vector3.new(4,4,2)
-        wall.CFrame=CFrame.new(0,0,-10)
-        function query()
-            local hits=cam:GetPartsObscuringTarget({Vector3.new(0,0,-20)},{})
-            assert(#hits==1 and hits[1]==wall)
-            assert(math.abs(cam:GetLargestCutoffDistance({})-11)<.001)
-        end
-        query()
-    "#).exec()?;
-    let start = std::time::Instant::now();
-    lua.load("for i=1,100 do query() end").exec()?;
-    eprintln!("100 camera query pairs: {:?}", start.elapsed());
-    let start = std::time::Instant::now();
-    lua.load(r#"
-        local mover=workspace.P0
-        for i=1,100 do
-            mover.CFrame=CFrame.new(200+i,0,-4)
-            query()
-        end
-    "#).exec()?;
-    eprintln!("100 moving camera query pairs: {:?}", start.elapsed());
-    assert!(w.borrow().ray_cache.borrow().window.as_ref().is_some_and(|window| {
-        window.populated && window.rows.len() == 1
-    }));
-    lua.load(r#"
-        local p=workspace.P2047
-        p.CFrame=CFrame.new(0,0,-4)
-        assert(#cam:GetPartsObscuringTarget({Vector3.new(0,0,-20)},{})==2)
-        p.CFrame=CFrame.new(200,0,-4)
-        query()
-        p.CFrame=CFrame.new(0,0,-4)
-        assert(#cam:GetPartsObscuringTarget({Vector3.new(0,0,-20)},{})==2)
-        assert(math.abs(cam:GetLargestCutoffDistance({})-11)<.001)
-        wall:Destroy()
-        assert(math.abs(cam:GetLargestCutoffDistance({})-5)<.001)
-        assert(cam:GetLargestCutoffDistance({p})==0)
-    "#).exec()?;
-    Ok(())
 }
 
 #[test]
@@ -5730,42 +5281,6 @@ fn shared_and_one_shot_spatial_filters_match_at_index_boundaries() {
 }
 
 #[test]
-fn dense_window_narrows_around_local_queries() {
-    let parts = (0..2048).map(|i| {
-        let x = if i == 0 { 0 } else { 20 + i % 40 };
-        json!({"id":format!("p{i}"),"name":format!("P{i}"),"class_name":"Part","parent":"ws",
-            "properties":{"Size":{"$vector3":[2,2,2]},"Shape":1,
-                "CFrame":{"$cframe":{"position":[x,0,0],"rotation_id":2}}}})
-    }).collect();
-    let (_lua, ctx) = spatial_test_world(parts);
-    let query = |x: f64| {
-        let w = ctx.borrow();
-        let low = [x - 1., -5., -1.];
-        let high = [x + 1., 5., 1.];
-        let (cache, windowed) = super::RayCache::spatial_rows(&w, low, high);
-        let count = cache.spatial_candidates(windowed, low, high).count();
-        (windowed, count)
-    };
-    query(0.);
-    query(0.);
-    let start = std::time::Instant::now();
-    let mut reused = 0;
-    for i in 0..1000 {
-        let (cached, count) = query((i % 2) as f64);
-        assert_eq!(count, 1);
-        reused += usize::from(cached);
-    }
-    eprintln!("dense camera: {reused} reused in {:?}", start.elapsed());
-    assert_eq!(reused, 1000);
-    ctx.borrow_mut().nodes.pose_data_mut("p1").unwrap().local_overrides
-        .write_frame([0.; 3], super::IDENTITY_ROT);
-    assert_eq!(query(0.), (true, 2));
-    let full = query(40.);
-    assert!(!full.0 && full.1 > 1);
-    assert_eq!(query(40.).1, full.1);
-}
-
-#[test]
 fn a_full_ray_window_always_falls_back_without_hiding_later_candidates() -> mlua::Result<()> {
     // Identical poses force a dense window. The first N entries are not
     // necessarily the nearest hit, and must never become the search set.
@@ -5792,16 +5307,6 @@ fn a_full_ray_window_always_falls_back_without_hiding_later_candidates() -> mlua
     }
     let cache = w.ray_cache.borrow();
     assert_eq!(cache.window.as_ref().unwrap().rows.len(), super::RayWindow::MAX_ROWS);
-    let first = cache.parts[0].id.to_string();
-    drop(cache);
-    drop(w);
-    // Removing one row from a truncated window must not hide the tail.
-    ctx.borrow_mut().nodes.pose_data_mut(&first).unwrap().local_overrides
-        .write_frame([500., 0., 0.], super::IDENTITY_ROT);
-    let w = ctx.borrow();
-    let hit = super::cast_ray_in_world(&ctx, &w, "ws", [0., 10., 0.], [0., -1., 0.],
-        20., &filter, Some(&groups), &mut 0)?;
-    assert_eq!(hit.unwrap().id, last);
     Ok(())
 }
 
@@ -5845,8 +5350,6 @@ fn repeated_ray_windows_match_full_scans_after_moves_filters_and_removals() -> m
     ctx.borrow_mut().nodes.pose_data_mut("part0").unwrap().local_overrides
         .write_frame([310., 6., 190.], id);
     assert_eq!(cast(310., 190., &filter)?.unwrap().0, "part0");
-    // The very first query after motion should reuse the populated window.
-    assert!(ctx.borrow().ray_cache.borrow().window.as_ref().unwrap().populated);
     assert_eq!(compare(310., 190., &filter)?.as_deref(), Some("part0"));
     ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
         {"kind":"remove","sequence":1,"id":"part0"}

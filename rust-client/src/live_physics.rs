@@ -755,15 +755,10 @@ impl LivePhysicsSimulator {
                 if !grid.visit(cells(start), last, remaining, |a,b,h| {
                     remaining -= 1;
                     let (lower,upper) = crate::rust_host::geometry::terrain_voxels::water::slab(a,b,h);
-                    let min = [0,1,2].map(|i| start[i].max(lower[i]));
-                    let max = [0,1,2].map(|i| end[i].min(upper[i]));
-                    let fraction = (0..3).map(|i| {
-                        (max[i]-min[i]).max(0.) / (2.*half[i])
+                    overlap += (0..3).map(|i| {
+                        let length = end[i].min(upper[i]) - start[i].max(lower[i]);
+                        length.max(0.) / (2.*half[i])
                     }).product::<f64>();
-                    // The shell pass already counted any three-way overlap.
-                    overlap += if wet_mesh && fraction > 0. {
-                        fraction * (1. - p.water_shell_fraction(min,max))
-                    } else { fraction };
                 }) {
                     // Never treat a partial intersection as the whole overlap.
                     return snapshot.max(streamed);
@@ -2583,26 +2578,10 @@ struct SeatMount {
 impl ColliderMemo {
     fn finish_world(&mut self, surfaces: Vec<Collider>) -> Arc<CollisionWorld> {
         let mut world = CollisionWorld::new(surfaces);
-        // A collision index is local to one build. Keep the compact source
-        // key alongside each part, including all pieces of a mesh floor.
-        if !self.parts.is_empty() && world.len() != 0 {
-            for (id,part) in &self.parts {
-                if part.floor_index == u32::MAX { continue; }
-                let Some(key) = received_instance_key(id) else { continue };
-                world.set_support_key(part.floor_index,key);
-                if let Some(mesh) = self.mesh_floors.get(&part.floor_index) {
-                    for i in mesh.extra.clone() { world.set_support_key(i,key); }
-                }
-            }
-        }
         world.floor_grids = std::mem::take(&mut self.floor_grids);
         if !self.water_runs.is_empty() || !self.pools.is_empty() {
             let mut water = CollisionWorld::new(std::mem::take(&mut self.water_runs));
-            if self.terrain_ids.len() > 1 && water.len() > 1 {
-                water = water.disjoint_water();
-            }
             water.pools = std::mem::take(&mut self.pools);
-            crate::rust_host::geometry::terrain_voxels::water::PoolMesh::join_swimmer_pools(&mut water.pools);
             world.water = Some(Arc::new(water));
         }
         let world = Arc::new(world);
@@ -4149,7 +4128,6 @@ struct WalkWindow {
 
 #[derive(Clone, Debug)]
 struct MoveToState {
-    pending_rotation: bool,
     climbed: bool,
     target: [f64; 3],
     part: Option<String>,
@@ -4159,19 +4137,11 @@ struct MoveToState {
 }
 
 impl MoveToState {
-    fn resolve(&mut self, view: &WorldView, parents: &HashMap<String, String>, workspace: &str) -> Option<[f64; 3]> {
+    fn resolve(&self, view: &WorldView, parents: &HashMap<String, String>, workspace: &str) -> Option<[f64; 3]> {
         let Some(part) = self.part.as_deref() else { return Some(self.target); };
-        let origin = self.target == [0.; 3];
-        let mut bind = |rotation: &[f64; 9]| {
-            if self.pending_rotation {
-                self.target = crate::movement_math::part_offset(rotation, self.target);
-                self.pending_rotation = false;
-            }
-            self.target
-        };
         if let Some(local) = self.local.as_ref().filter(|pose| !pose.received) {
-            if view.class_name(part).is_some() || local.workspace.as_deref()!=Some(workspace) { return None; }
-            return local.resolve(bind(&local.frame?.1));
+            return (view.class_name(part).is_none() && local.workspace.as_deref()==Some(workspace))
+                .then(|| local.resolve(self.target)).flatten();
         }
         let mut class = view.class_name(part)?;
         for _ in 0..64 {
@@ -4182,22 +4152,14 @@ impl MoveToState {
             return None;
         }
         if let Some(local) = self.local.as_ref().filter(|pose| !pose.stale(view,part)) {
-            if local.workspace.as_deref()!=Some(workspace) { return None; }
-            return local.resolve(bind(&local.frame?.1));
+            return (local.workspace.as_deref()==Some(workspace))
+                .then(|| local.resolve(self.target)).flatten();
         }
         let frame = received::frame(view, part)?;
         let position = received_vector_ref(frame.get("position"))?;
-        // The part origin is rotation-independent. A position-only update
-        // can resolve it, but never substitute an identity for invalid data.
-        if origin && frame.get("rotation").is_none()
-            && frame.get("rotation_id").is_none() && frame.get("packed_rotation").is_none()
-        {
-            return position.iter().all(|v| v.is_finite() && v.abs() < 1e9).then_some(position);
-        }
         let rotation = parse_frame_rotation(&frame)?;
-        let offset = bind(&rotation);
         let goal = std::array::from_fn(|i| position[i]
-            + (0..3).map(|j| rotation[i * 3 + j] * offset[j]).sum::<f64>());
+            + (0..3).map(|j| rotation[i * 3 + j] * self.target[j]).sum::<f64>());
         goal.iter().all(|v| v.is_finite() && v.abs() < 1e9).then_some(goal)
     }
 }
@@ -4995,16 +4957,7 @@ impl LocalPrediction {
                     intent["instance_id"].as_str()==Some(humanoid.as_str())
                     && intent["request_sequence"].as_u64()==Some(target.sequence)
                     && intent["part_id"].as_str()==target.part.as_deref()) {
-                    let pose = prediction_move_target::TargetPose::parse(intent, view)?;
-                    if let Some(offset) = intent.get("bound_offset") {
-                        // The VM may have observed a turn while its queue was full.
-                        // Keep the first binding even if prediction saw a later pose.
-                        target.target = received_vector_ref(Some(offset))
-                            .filter(|v| v.iter().all(|x| x.abs() < 1e9))
-                            .ok_or(LivePhysicsError::InvalidIntent)?;
-                        target.pending_rotation = false;
-                    }
-                    target.local = pose;
+                    target.local = prediction_move_target::TargetPose::parse(intent, view)?;
                 }
                 continue;
             }
@@ -5086,7 +5039,6 @@ impl LocalPrediction {
                         .ok_or(LivePhysicsError::InvalidIntent)?.to_owned()),
                 };
                 self.move_to = Some(MoveToState {
-                    pending_rotation: intent["pending_rotation"] == true,
                     climbed: false,
                     target: received_vector_ref(intent.get("vector"))
                         .ok_or(LivePhysicsError::InvalidIntent)?,
@@ -5752,7 +5704,7 @@ impl LocalPrediction {
         let mut server_arrival = None;
         let mut walk_window = None;
         let mut walk_goal = None;
-        if let Some(target) = self.move_to.as_mut().filter(|target| {
+        if let Some(target) = self.move_to.as_ref().filter(|target| {
             let deadline = target.started_at + 8.;
             !expired || server_cutoff.is_some() || (!server_authority && !pivoted && simulator.last_frame_at.is_some_and(|last|
                 last.max(now_monotonic - MAX_DELTA_SECONDS) < deadline))
@@ -6837,9 +6789,6 @@ mod tests {
                 p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[], t).unwrap();
             }
             assert!(p.simulator.as_ref().unwrap().motion.floor.is_some());
-            let sim = p.simulator.as_ref().unwrap();
-            let index = sim.motion.floor.unwrap().collider as usize;
-            assert_eq!(sim.surfaces.support_key(index as u32),received_instance_key("1:7").unwrap());
             for (seq, speed, spin) in [(11, 6., 0.), (12, -4., 0.), (13, 0., 0.),
                 (14, 0., 2.), (15, 0., 0.), (16, 0., 0.)] {
                 let pos = if seq == 16 { 100. } else { x };
@@ -7642,58 +7591,14 @@ mod tests {
         let view = world.view();
         let surfaces = received_surfaces_excluding(&view, &parents, Some("1:3"), Some("1:6"));
         assert_eq!(surfaces.len(), 1, "preview floor shouldn't collide");
-        let mut target = MoveToState { pending_rotation: false, climbed: false, target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
+        let target = MoveToState { climbed: false, target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
         assert!(target.resolve(&view, &parents, "1:4").is_none());
-    }
-
-    #[test]
-    fn relative_move_to_binds_the_first_received_rotation_once() {
-        let mut world = received_world(7.);
-        let mut target = MoveToState { pending_rotation: true, climbed: false,
-            target: [0.,2.,0.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
-        for (sequence, selector, expected) in [
-            (11, 3, [8.,4.,-3.]), (12, 2, [8.,2.,-5.])
-        ] {
-            world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":sequence,"actions":[
-                {"kind":"set","sequence":sequence,"id":"1:7","fields":{
-                    "CFrame":{"position":[8,2,-3],"rotation_id":selector}
-                }}
-            ]})).unwrap();
-            assert_eq!(target.resolve(&world.view(), &test_parents(), "1:4"), Some(expected));
-            assert_eq!(target.target, [0.,0.,-2.]);
-        }
-    }
-
-    #[test]
-    fn relative_move_to_center_works_before_rotation_arrives() {
-        let mut world = received_world(7.);
-        let mut target = MoveToState { pending_rotation: false, climbed: false, target: [0.;3], part: Some("1:7".into()),
-            local: None, started_at: 1., sequence: 1 };
-        let parents = test_parents();
-        let resolve = |target: &mut MoveToState, world: &rove_client_core::world::WorldStore|
-            target.resolve(&world.view(), &parents, "1:4");
-        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
-            {"kind":"set","sequence":11,"id":"1:7","fields":{"CFrame":{"position":[7,2,-3]}}}
-        ]})).unwrap();
-        assert_eq!(resolve(&mut target, &world), Some([7.,2.,-3.]));
-        assert_eq!(target.resolve(&world.view(), &parents, "other"), None);
-        target.target = [1.,0.,0.];
-        assert_eq!(resolve(&mut target, &world), None);
-        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
-            {"kind":"set","sequence":12,"id":"1:7","fields":{"CFrame":{"position":[8,2,-3],"rotation_id":2}}}
-        ]})).unwrap();
-        assert_eq!(resolve(&mut target, &world), Some([9.,2.,-3.]));
-        target.target = [0.;3];
-        world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":13,"actions":[
-            {"kind":"set","sequence":13,"id":"1:7","fields":{"CFrame":{"position":[8,2,-3],"rotation":[0,0,0]}}}
-        ]})).unwrap();
-        assert_eq!(resolve(&mut target, &world), None);
     }
 
     #[test]
     fn relative_move_to_requires_a_valid_received_part_pose_in_the_same_workspace() {
         let mut world = received_world(7.);
-        let mut target = MoveToState { pending_rotation: false, climbed: false, target: [2., 3., 4.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
+        let mut target = MoveToState { climbed: false, target: [2., 3., 4.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
         assert_eq!(target.resolve(&world.view(), &test_parents(), "1:4"), Some([2., 2.5, 4.]));
         assert_eq!(target.resolve(&world.view(), &test_parents(), "other"), None);
         target.part = Some("1:3".into());
@@ -8391,28 +8296,6 @@ mod tests {
     }
 
     #[test]
-    fn move_to_delayed_offset_applies_only_to_matching_walk() {
-        let world = received_world(7.);
-        let mut prediction = LocalPrediction::default();
-        let start = serde_json::json!({"sequence":1,"kind":"MoveTo","instance_id":"1:5",
-            "part_id":"1:7","vector":[8,0,0],"pending_rotation":true});
-        let update = |sequence, request, offset| serde_json::json!({
-            "sequence":sequence,"request_sequence":request,"kind":"MoveToTarget",
-            "instance_id":"1:5","part_id":"1:7","received_sequence":10,
-            "use_received":true,"bound_offset":offset
-        });
-        for (time, command, expected) in [
-            (1., start, [8.,0.,0.]),
-            (1.02, update(2,1,[0.,0.,-8.]), [0.,0.,-8.]),
-            (1.04, update(3,0,[0.,0.,8.]), [0.,0.,-8.]),
-        ] {
-            prediction.advance(&world.view(), &test_parents(), "1:2", 42, 7, true,
-                &[command], time).unwrap();
-            assert_eq!(prediction.move_to.as_ref().unwrap().target, expected);
-        }
-    }
-
-    #[test]
     fn move_to_tracks_targets_arrival_and_move_cancellation() {
         let world = received_world(7.0);
         let target = [
@@ -8869,40 +8752,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_turntable_replays_rotation_at_corrected_contact_until_release() {
-        use prediction_rewind::Rewind;
-        let run = |correct: bool| {
-            let mut body = snapshot();
-            body.body.center = [0.,0.5,if correct {0.} else {1.}];
-            body.body.grounded = true;
-            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
-            let mut rewind = Rewind::default();
-            let start = sim.state.center;
-            rewind.advance(&mut sim,100,Some(server_pose(96,start,0.)),0.,|_,_|{}).unwrap();
-            rewind.advance(&mut sim,102,None,0.,|_,_|{}).unwrap();
-            for (step,spin) in [(105,3.),(108,-2.)] {
-                sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
-                    linear:[2.,0.,0.], spin:[0.,spin,0.], center:[0.;3],
-                })]));
-                rewind.advance(&mut sim,step,None,0.,|_,_|{}).unwrap();
-            }
-            sim.set_surfaces(Arc::new(CollisionWorld::default()));
-            rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
-            if correct {
-                rewind.advance(&mut sim,112,Some(server_pose(102,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
-            }
-            assert!(!sim.state.grounded);
-            sim.state
-        };
-        let expected = run(false);
-        let actual = run(true);
-        for i in 0..3 {
-            assert!((expected.center[i]-actual.center[i]).abs()<1e-6,"{expected:?} vs {actual:?}");
-            assert!((expected.velocity[i]-actual.velocity[i]).abs()<1e-6);
-        }
-    }
-
-    #[test]
     fn earlier_ground_correction_replays_belt_until_removal_not_beyond() {
         use prediction_rewind::Rewind;
         let mut body = snapshot();
@@ -9143,223 +8992,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_rejects_replacement_conveyor_with_identical_geometry() {
-        use prediction_rewind::Rewind;
-        let mut body = snapshot();
-        body.body.center = [0.,0.5,0.];
-        body.body.grounded = true;
-        let floor = body.surfaces[0];
-        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
-        let mut rewind = Rewind::default();
-        let scene = |id:u64| {
-            let mut scene = CollisionWorld::from_aabbs(&[floor]);
-            scene.set_support_key(0,id);
-            Arc::new(scene)
-        };
-        sim.set_surfaces(scene(11));
-        sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
-            linear:[12.,0.,0.], spin:[0.;3], center:[0.;3],
-        })]));
-        rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
-        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
-        sim.set_surfaces(scene(11 | (1<<52)));
-        rewind.advance(&mut sim,104,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
-        assert_eq!(sim.state.center,[0.,0.5,1.]);
-        assert_eq!(sim.state.velocity,[0.;3]);
-    }
-
-    #[test]
-    fn replay_preserves_takeoff_when_elevator_moves_after_launch() {
-        use prediction_rewind::{Rewind, StepInput};
-        for rise in [-0.125,0.125] {
-            let mut body = snapshot();
-            body.body.center = [0.,0.5,0.];
-            body.body.grounded = true;
-            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
-            let lift = |height| {
-                let mut scene = CollisionWorld::from_aabbs(&[
-                    Aabb::new([-8.,height-0.0625,-8.],[8.,height,8.]).unwrap()
-                ]);
-                scene.set_support_key(0,42);
-                Arc::new(scene)
-            };
-            sim.set_surfaces(lift(0.));
-            sim.floor_motion = Arc::new(HashMap::from([(0, SurfaceMotion {
-                linear:[3.,rise*24.,0.], spin:[0.;3], center:[0.;3],
-            })]));
-            let mut rewind = Rewind::default();
-            rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
-            rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
-            let mut pose = server_pose(104,sim.state.center,0.);
-            pose.center[2] += 1.;
-            rewind.record_input(1,105,StepInput { direction:[0.;3], jump:Some(50.) });
-            rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
-            let expected = sim.state;
-            assert!(expected.velocity[1]>35.);
-            sim.set_surfaces(lift(rise));
-            rewind.advance(&mut sim,112,Some(pose),0.,|_,_|{}).unwrap();
-            assert_eq!(sim.state.velocity,expected.velocity,"rise={rise}");
-            assert_eq!(sim.state.center[..2],expected.center[..2]);
-            assert_eq!(sim.state.center[2],1.);
-        }
-    }
-
-    #[test]
-    fn replay_preserves_takeoff_on_spinning_rollers_and_balls() {
-        use prediction_rewind::{Rewind, StepInput};
-        for kind in [ShapeKind::Cylinder, ShapeKind::Ball] {
-            let run = |rotate: bool| {
-                let mut body = snapshot();
-                body.body.center = [0.,0.5,0.];
-                body.body.grounded = true;
-                let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
-                let scene = |rot| {
-                    let floor = Collider::new(kind,[0.,-8.,0.],rot,[16.;3],false).unwrap();
-                    let mut world = CollisionWorld::new(vec![floor]);
-                    world.set_support_key(0,87);
-                    Arc::new(world)
-                };
-                sim.set_surfaces(scene([1.,0.,0.,0.,1.,0.,0.,0.,1.]));
-                sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
-                    linear:[4.,0.,0.], spin:[0.5,0.,0.], center:[0.,-8.,0.],
-                })]));
-                let mut rewind = Rewind::default();
-                let origin = sim.state.center;
-                rewind.advance(&mut sim,100,Some(server_pose(96,origin,0.)),0.,|_,_|{}).unwrap();
-                rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
-                let mut pose = server_pose(104,sim.state.center,0.);
-                pose.center[0] += 0.25;
-                rewind.record_input(1,105,StepInput { direction:[0.;3], jump:Some(50.) });
-                rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
-                if rotate {
-                    let (s,c) = 0.03_f64.sin_cos();
-                    sim.set_surfaces(scene(if kind == ShapeKind::Cylinder {
-                        [1.,0.,0.,0.,c,-s,0.,s,c]
-                    } else {
-                        [c,0.,s,0.,1.,0.,-s,0.,c]
-                    }));
-                }
-                sim.floor_motion = Arc::default();
-                rewind.advance(&mut sim,112,Some(pose),0.,|_,_|{}).unwrap();
-                sim.state
-            };
-            let expected = run(false);
-            assert!(expected.velocity[0] > 3. && expected.velocity[2] > 3., "{kind:?}: {expected:?}");
-            let actual = run(true);
-            for i in 0..3 {
-                assert!((actual.velocity[i]-expected.velocity[i]).abs()<1e-8, "{kind:?}: {actual:?} vs {expected:?}");
-                assert!((actual.center[i]-expected.center[i]).abs()<1e-8);
-            }
-        }
-    }
-
-    #[test]
-    fn replay_tracks_rotating_block_and_cylinder_decks_across_rebuilds() {
-        use prediction_rewind::Rewind;
-        for kind in [ShapeKind::Block,ShapeKind::Cylinder] {
-            let run = |correct: bool| {
-                let mut body = snapshot();
-                body.body.center = [0.,0.5,if correct {0.} else {1.}];
-                body.body.grounded = true;
-                let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
-                let mut rewind = Rewind::default();
-                for (tick,yaw,spin) in [(104,0_f64,4.),(108,0.06,-2.),(112,0.03,0.)] {
-                    let (s,c) = yaw.sin_cos();
-                    let (rot,size) = if kind==ShapeKind::Block {
-                        ([c,0.,s,0.,1.,0.,-s,0.,c],[20.,1.,12.])
-                    } else {
-                        ([0.,-c,s,1.,0.,0.,0.,s,c],[1.,16.,16.])
-                    };
-                    let deck = Collider::new(kind,[0.,-0.5,0.],rot,size,false).unwrap();
-                    let mut scene = CollisionWorld::new(vec![deck]);
-                    scene.set_support_key(0,77);
-                    sim.set_surfaces(Arc::new(scene));
-                    sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
-                        linear:[0.;3],spin:[0.,spin,0.],center:[0.;3],
-                    })]));
-                    if tick==104 {
-                        let start = sim.state.center;
-                        rewind.advance(&mut sim,100,Some(server_pose(96,start,0.)),0.,|_,_|{}).unwrap();
-                    }
-                    rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
-                }
-                if correct {
-                    rewind.advance(&mut sim,112,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
-                }
-                sim.state
-            };
-            let expected = run(false);
-            let actual = run(true);
-            assert!(expected.center[0]>0.03);
-            for i in 0..3 {
-                assert!((expected.center[i]-actual.center[i]).abs()<1e-8,"{kind:?}: {expected:?} vs {actual:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn replay_tracks_the_same_translating_floor_across_speed_changes() {
-        use prediction_rewind::Rewind;
-        let mut body = snapshot();
-        body.body.center = [0.,0.5,0.];
-        body.body.grounded = true;
-        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
-        let mut rewind = Rewind::default();
-        for (tick,x,speed) in [(104,0.,12.),(108,0.25,-6.),(112,0.125,9.)] {
-            let mut scene = CollisionWorld::from_aabbs(&[
-                Aabb::new([x-10.,-1.,-10.],[x+10.,0.,10.]).unwrap()
-            ]);
-            scene.set_support_key(0,77);
-            sim.set_surfaces(Arc::new(scene));
-            sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
-                linear:[speed,0.,0.],spin:[0.;3],center:[x,0.,0.],
-            })]));
-            if tick == 104 {
-                rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
-            }
-            rewind.advance(&mut sim,tick,None,0.,|_,_|{}).unwrap();
-        }
-        let expected = sim.state;
-        rewind.advance(&mut sim,112,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
-        assert_eq!(sim.state.velocity,expected.velocity);
-        assert!((sim.state.center[0]-expected.center[0]).abs()<1e-9,"{:?} vs {:?}",sim.state,expected);
-        assert_eq!(sim.state.center[1],expected.center[1]);
-        assert_eq!(sim.state.center[2],1.);
-    }
-
-    #[test]
-    fn replay_rebinds_conveyor_after_unrelated_scene_rebuild() {
-        use prediction_rewind::Rewind;
-        for delayed in [false,true] {
-            let mut body = snapshot();
-            body.body.center = [0.,0.5,0.];
-            body.body.grounded = true;
-            let floor = body.surfaces[0];
-            let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
-            let mut rewind = Rewind::default();
-            let belt = |id,speed| Arc::new(HashMap::from([(id,SurfaceMotion {
-                linear:[speed,0.,0.], spin:[0.;3], center:[0.;3],
-            })]));
-            sim.floor_motion = belt(0,12.);
-            rewind.advance(&mut sim,100,Some(server_pose(96,[0.,0.5,0.],0.)),0.,|_,_|{}).unwrap();
-            rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
-            let old = Arc::downgrade(&sim.surfaces);
-            sim.set_surfaces(Arc::new(CollisionWorld::from_aabbs(&[
-                Aabb::new([20.;3],[21.;3]).unwrap(),floor,
-            ])));
-            assert!(old.upgrade().is_none());
-            sim.floor_motion = belt(1,-6.);
-            let step = if delayed {108} else {104};
-            rewind.advance(&mut sim,step,None,0.,|_,_|{}).unwrap();
-            let expected = sim.state;
-            rewind.advance(&mut sim,step,Some(server_pose(100,[0.,0.5,1.],0.)),0.,|_,_|{}).unwrap();
-            assert_eq!(sim.state.center[..2],expected.center[..2],"delayed={delayed}");
-            assert_eq!(sim.state.center[2],1.);
-            assert_eq!(sim.state.velocity,expected.velocity);
-        }
-    }
-
-    #[test]
     fn replay_samples_original_conveyor_and_takeoff_motion() {
         use prediction_rewind::{Rewind, StepInput};
         for (stationary, tick) in [(false,100), (true,100), (false,104), (true,104)] {
@@ -9537,41 +9169,6 @@ mod tests {
         rewind.record_input(2, target, StepInput { direction: [-1.0, 0.0, 0.0], jump: None });
         rewind.advance(&mut sim, target + 24, None, 1.0 / 60.0, |_, _| {}).unwrap();
         assert!(sim.state.center[0] < 0.5 - 20.0 * speed);
-    }
-
-    #[test]
-    fn replay_preserves_takeoff_on_laterally_shifted_ramp() {
-        use prediction_rewind::{Rewind, StepInput};
-        let mut body = snapshot();
-        body.body.center = [10.,8.,0.];
-        body.body.half_size = [1.,3.,0.5];
-        body.body.grounded = true;
-        let mut sim = LivePhysicsSimulator::from_received(body).unwrap();
-        sim.set_humanoid_shape(2.,45.);
-        let ramp = |z| {
-            let rot = [0.,0.,1.,0.,1.,0.,-1.,0.,0.];
-            let wedge = Collider::new(ShapeKind::Wedge,[10.,5.,z],rot,[10.,10.,20.],false).unwrap();
-            let mut scene = CollisionWorld::new(vec![wedge]);
-            scene.set_support_key(0,123);
-            Arc::new(scene)
-        };
-        sim.set_surfaces(ramp(0.));
-        sim.floor_motion = Arc::new(HashMap::from([(0,SurfaceMotion {
-            linear:[0.,0.,6.],spin:[0.;3],center:[10.,5.,0.],
-        })]));
-        let mut rewind = Rewind::default();
-        rewind.advance(&mut sim,100,Some(server_pose(96,[10.,8.,0.],0.)),0.,|_,_|{}).unwrap();
-        rewind.advance(&mut sim,104,None,0.,|_,_|{}).unwrap();
-        let mut pose = server_pose(104,sim.state.center,0.);
-        pose.center[2] += 1.;
-        rewind.record_input(1,105,StepInput { direction:[0.;3],jump:Some(50.) });
-        rewind.advance(&mut sim,112,None,0.,|_,_|{}).unwrap();
-        let expected = sim.state;
-        assert_eq!(expected.velocity[2],6.);
-        sim.set_surfaces(ramp(0.25));
-        rewind.advance(&mut sim,112,Some(pose),0.,|_,_|{}).unwrap();
-        assert_eq!(sim.state.velocity,expected.velocity);
-        assert!((sim.state.center[2]-expected.center[2]-1.).abs()<1e-8);
     }
 
     #[test]
@@ -10958,33 +10555,15 @@ mod tests {
         let mut grid = crate::save_game::terrain::Liquid::default();
         grid.receive(&packet);
         let window = Arc::new(prediction_rewind::WaterWindow::capture(&grid, [0.,2.,2.]));
-        // A snapshot tank covering the same half as the streamed tile
-        // must add only the area outside the sloping shell.
-        let mut water = CollisionWorld::new(vec![
-            Collider::from_aabb(Aabb::new([0.,0.,0.],[8.,8.,8.]).unwrap()).unwrap()
-        ]);
-        water.pools = sim.surfaces.water.as_ref().unwrap().pools.clone();
-        let mut scene = CollisionWorld::default();
-        scene.water = Some(Arc::new(water));
-        let scene = Arc::new(scene);
-        let grid = Arc::new(grid);
-        for mixed in [false,true] {
-            sim.replay_water = None;
-            if mixed {
-                sim.set_surfaces(scene.clone());
-                let depth = sim.immersion([0.,2.,2.],[1.;3]);
-                assert!((depth-0.625).abs()<1e-9,"mixed snapshot: {depth}");
+        sim.streamed_water = Some(Arc::new(grid));
+        for replay in [false, true] {
+            if replay {
+                sim.streamed_water = None;
+                sim.replay_water = Some(Some(window.clone()));
             }
-            sim.streamed_water = Some(grid.clone());
-            for replay in [false, true] {
-                if replay {
-                    sim.streamed_water = None;
-                    sim.replay_water = Some(Some(window.clone()));
-                }
-                for (y, expected) in [(1.,0.875), (2.,0.625), (3.,0.5), (4.,0.5)] {
-                    let actual = sim.immersion([0.,y,2.],[1.;3]);
-                    assert!((actual-expected).abs()<1e-9, "mixed={mixed}, replay={replay}, y={y}: {actual}");
-                }
+            for (y, expected) in [(1.,0.875), (2.,0.625), (3.,0.5), (4.,0.5)] {
+                let actual = sim.immersion([0.,y,2.],[1.;3]);
+                assert!((actual-expected).abs()<1e-9, "replay={replay}, y={y}: {actual}");
             }
         }
     }
@@ -11135,87 +10714,20 @@ mod tests {
             "vertices":[[-128,0,0],[128,0,0],[128,128,0],[-128,0,32],[128,0,32],[128,128,32]],
             "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]});
         let shell = received_water_shell(&data, None).unwrap();
+        let mut water = CollisionWorld::default();
+        water.pools.push(PoolMesh::from_shell(&shell).unwrap());
+        let mut scene = CollisionWorld::default();
+        scene.water = Some(Arc::new(water));
+        sim.set_surfaces(Arc::new(scene));
         let layer = 4. * 128. / 255.;
         let overlap_area = (0..32).map(|i| {
             let y = f64::from(i)*4. + layer/2.;
             layer * (256. - 2.*y).min(128.)
         }).sum::<f64>();
-        // Adding a tank wholly inside the slope must not change immersion,
-        // even when the streamed intersection exceeds the direct budget.
-        for nested in [false,true] {
-            let mut water = if nested {
-                CollisionWorld::new(vec![Collider::from_aabb(
-                    Aabb::new([0.,0.,0.],[128.,64.,32.]).unwrap()).unwrap()])
-            } else { CollisionWorld::default() };
-            water.pools.push(PoolMesh::from_shell(&shell).unwrap());
-            let mut scene = CollisionWorld::default();
-            scene.water = Some(Arc::new(water));
-            sim.set_surfaces(Arc::new(scene));
-            for z in [128.,640.] {
-                let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
-                let expected = 0.5*128./255. + (128.*128. - overlap_area)*32./(512.*256.*2.*z);
-                assert!((depth-expected).abs() < 1e-9, "nested={nested} z={z}: {depth} vs {expected}");
-            }
-        }
-    }
-
-    #[test]
-    fn overlapping_sloped_water_sources_share_volume_in_prediction_and_replay() {
-        use crate::rust_host::geometry::{received_water_shell, terrain_voxels::water::{PoolMesh, ReplayShell}};
-        let ramp = |x: f64, reverse: bool| {
-            let vertices = vec![[x,0.,0.],[x+4.,0.,0.],[x+4.,4.,0.],
-                [x,0.,4.],[x+4.,0.,4.],[x+4.,4.,4.]];
-            let mut faces = vec![[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]];
-            if reverse { for f in &mut faces { f.swap(1,2); } }
-            let data = serde_json::json!({"kind":"triangle_mesh","material":2048,
-                "vertices":vertices,"triangles":faces});
-            PoolMesh::from_shell(&received_water_shell(&data,None).unwrap()).unwrap()
-        };
-        for shift in [0.,2.] {
-            for reversed in [false,true] {
-                let mut memo = ColliderMemo::default();
-                memo.pools = vec![ramp(0.,false),ramp(shift,true),ramp(10.,false)];
-                if reversed { memo.pools.reverse(); }
-                let scene = memo.finish_world(Vec::new());
-                let water = scene.water.as_ref().unwrap();
-                let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
-                sim.set_surfaces(scene.clone());
-                for replay in [false,true] {
-                    if replay {
-                        let mut restored = CollisionWorld::default();
-                        restored.pools = ReplayShell::capture(&water.pools).unwrap().restore();
-                        sim.replay_pool = Some(Some(Arc::new(restored)));
-                    }
-                    let wet = sim.immersion([3.,2.,2.],[3.,2.,2.]);
-                    let expected = if shift==0. {8./24.} else {14./24.};
-                    assert!((wet-expected).abs()<1e-9,"shift={shift} replay={replay}: {wet}");
-                    assert_eq!(sim.immersion([8.,2.,2.],[1.;3]),0.);
-                    assert!((sim.immersion([12.,2.,2.],[2.;3])-0.5).abs()<1e-9);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn overlapping_water_sources_count_shared_tanks_once() {
-        let mut sim = LivePhysicsSimulator::from_received(snapshot()).unwrap();
-        for reverse in [false,true] {
-            let mut memo = ColliderMemo::default();
-            let mut boxes = [
-                ([0.;3],[6.,4.,4.]),
-                ([2.,2.,2.],[8.,6.,6.]),
-                ([2.,2.,2.],[8.,6.,6.]),
-            ];
-            if reverse { boxes.reverse(); }
-            memo.terrain_ids = vec!["a".into(), "b".into(), "c".into()];
-            for (lo,hi) in boxes {
-                memo.water_runs.push(Collider::from_aabb(Aabb::new(lo,hi).unwrap()).unwrap());
-            }
-            sim.set_surfaces(memo.finish_world(Vec::new()));
-            let wet = sim.immersion([4.;3],[4.;3]);
-            assert!((wet-(96.+96.-16.)/512.).abs()<1e-12,"reverse={reverse}: {wet}");
-            assert_eq!(sim.immersion([4.,3.,3.],[1.;3]),1.);
-            assert_eq!(sim.immersion([1.,5.,5.],[1.;3]),0.);
+        for z in [128.,640.] {
+            let depth = sim.immersion([0.,128.,z],[256.,128.,z]);
+            let expected = 0.5*128./255. + (128.*128. - overlap_area)*32./(512.*256.*2.*z);
+            assert!((depth-expected).abs() < 1e-9, "sloped pool z={z}: {depth} vs {expected}");
         }
     }
 
@@ -11666,8 +11178,7 @@ mod tests {
         assert!((settled.position[1] - 2.0).abs() < 1e-5);
 
         // MoveToState::resolve also decodes non-identity rotation_id on target BaseParts.
-        let mut rel = MoveToState {
-            pending_rotation: false,
+        let rel = MoveToState {
             climbed: false,
             target: [1.0, 2.0, 3.0],
             part: Some("1:7".into()),

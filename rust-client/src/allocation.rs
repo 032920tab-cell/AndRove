@@ -85,6 +85,40 @@ trait HttpTransport: Send + Sync {
     ) -> Result<WireResponse, SessionError>;
 }
 
+fn load_proxy_url_from_env() -> Option<String> {
+    if let Ok(Url) = std::env::var("ROVE_PROXY_URL") {
+        let Url = Url.trim().to_owned();
+        if !Url.is_empty() { return Some(Url); }
+    }
+    if let Ok(Path) = std::env::var("ROVE_PROXY_FILE") {
+        if let Ok(Raw) = std::fs::read_to_string(&Path) {
+            if let Ok(Value) = serde_json::from_str::<serde_json::Value>(Raw.trim()) {
+                if Value.get("Enabled").and_then(|V| V.as_bool()) == Some(true) {
+                    if let (Some(Host), Some(Port)) = (
+                        Value.get("Host").and_then(|V| V.as_str()),
+                        Value.get("Port").and_then(|V| V.as_u64()),
+                    ) {
+                        if !Host.is_empty() && Port > 0 && Port <= 65535 {
+                            let Protocol = Value.get("Protocol").and_then(|V| V.as_str()).unwrap_or("http");
+                            let User = Value.get("Username").and_then(|V| V.as_str()).unwrap_or("");
+                            let Pass = Value.get("Password").and_then(|V| V.as_str()).unwrap_or("");
+                            let Auth = if User.is_empty() { String::new() } else { format!("{User}:{Pass}@") };
+                            return Some(format!("{Protocol}://{Auth}{Host}:{Port}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for Key in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "all_proxy", "https_proxy", "http_proxy"] {
+        if let Ok(Url) = std::env::var(Key) {
+            let Url = Url.trim().to_owned();
+            if !Url.is_empty() { return Some(Url); }
+        }
+    }
+    None
+}
+
 struct UreqTransport(ureq::Agent);
 const HTTPS_BUDGET: Duration = Duration::from_secs(20);
 const CONNECT_LIMIT: Duration = Duration::from_secs(8);
@@ -135,14 +169,23 @@ fn read_retry<T>(read_only: bool, mut send: impl FnMut(Duration) -> Result<T, Se
 }
 
 impl UreqTransport {
-    fn new() -> Self {
-        Self(
-            ureq::AgentBuilder::new()
-                .timeout_connect(CONNECT_LIMIT)
-                .timeout(HTTPS_BUDGET)
-                .redirects(0)
-                .build(),
-        )
+    fn new() -> Self { Self::WithProxy(None) }
+    fn WithProxy(ProxyUrl: Option<&str>) -> Self {
+        let mut Builder = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_LIMIT)
+            .timeout(HTTPS_BUDGET)
+            .redirects(0);
+        if let Some(Url) = ProxyUrl.filter(|U| !U.is_empty()) {
+            match Url.parse::<ureq::Proxy>() {
+                Ok(Proxy) => { Builder = Builder.proxy(Proxy); }
+                Err(_) => {
+                    if let Ok(Proxy) = "http://127.0.0.1:1".parse::<ureq::Proxy>() {
+                        Builder = Builder.proxy(Proxy);
+                    }
+                }
+            }
+        }
+        Self(Builder.build())
     }
 }
 impl HttpTransport for UreqTransport {
@@ -249,7 +292,10 @@ impl fmt::Debug for RobloxSession {
 }
 impl RobloxSession {
     pub fn new(cookie: &str) -> Result<Self, SessionError> {
-        Self::with_transport(cookie, Box::new(UreqTransport::new()))
+        Self::WithOptionalProxy(cookie, load_proxy_url_from_env())
+    }
+    pub fn WithOptionalProxy(cookie: &str, ProxyUrl: Option<String>) -> Result<Self, SessionError> {
+        Self::with_transport(cookie, Box::new(UreqTransport::WithProxy(ProxyUrl.as_deref())))
     }
     /// A second session for the same account with its own connection pool
     /// (one for asset delivery while this one keeps joining, after a teleport).
@@ -257,7 +303,7 @@ impl RobloxSession {
     /// it, so Save game's lookups went out without the game and the game's
     /// private animations, sounds and meshes came back 403.
     pub fn fork(&self) -> Result<Self, SessionError> {
-        let mut fork = Self::new(self.cookie.expose())?;
+        let mut fork = Self::WithOptionalProxy(self.cookie.expose(), load_proxy_url_from_env())?;
         fork.asset_place_id = self.asset_place_id;
         Ok(fork)
     }

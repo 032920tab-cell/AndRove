@@ -69,6 +69,10 @@ pub struct LaunchSpec {
     pub private_link: Option<String>,
     pub game_name: Option<String>,
     pub options: LaunchOptions,
+    #[serde(default)]
+    pub proxy: Option<crate::ProxyConfig::ProxyConfig>,
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 pub use crate::logbook::LogLine;
@@ -721,6 +725,35 @@ impl Manager {
             util::create_private_file(&path, cookie.as_bytes())?;
             command.arg("--credential-file").arg(&path);
             handoff = Some(path);
+        }
+        command.env_remove("ROVE_CLIENT_PLATFORM");
+        if let Some(Device) = spec.device.as_ref().filter(|D| !D.is_empty()) {
+            command.env("ROVE_CLIENT_PLATFORM", Device);
+        }
+        command.env_remove("ROVE_PROXY_FILE");
+        command.env_remove("ROVE_PROXY_URL");
+        command.env_remove("ALL_PROXY");
+        command.env_remove("HTTPS_PROXY");
+        command.env_remove("HTTP_PROXY");
+        command.env_remove("all_proxy");
+        command.env_remove("https_proxy");
+        command.env_remove("http_proxy");
+        if let Some(Proxy) = spec.proxy.as_ref().filter(|P| P.Enabled) {
+            Proxy.Validate()?;
+            util::private_handoff_dir(&handoff_dir)?;
+            let ProxyPath = handoff_dir.join(format!("{}.proxy", uuid::Uuid::new_v4().simple()));
+            let Json = Proxy.ToHandoffJson()?;
+            util::create_private_file(&ProxyPath, Json.as_bytes())?;
+            let ProxyUrl = Proxy.ToUrl()?;
+            command.env("ROVE_PROXY_FILE", &ProxyPath);
+            command.env("ROVE_PROXY_URL", &ProxyUrl);
+            command.env("ALL_PROXY", &ProxyUrl);
+            command.env("HTTPS_PROXY", &ProxyUrl);
+            command.env("HTTP_PROXY", &ProxyUrl);
+            command.env("all_proxy", &ProxyUrl);
+            command.env("https_proxy", &ProxyUrl);
+            command.env("http_proxy", &ProxyUrl);
+            command.arg("--proxy-file").arg(&ProxyPath);
         }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
@@ -1912,7 +1945,7 @@ mod tests {
         let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
         let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
         let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: true, place_id: None, job_id: None,
-            private_link: None, game_name: None, options };
+            private_link: None, game_name: None, options, proxy: None, device: None };
         let id = manager.spawn(spec, None).unwrap();
         (manager, dir, id)
     }
@@ -1951,7 +1984,7 @@ echo '{"kind":"finished","report":{"ok":true,"stopped_by_user":true}}'
         }), script, dir.join("handoff"));
         let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: true, endless: false };
         let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: true, place_id: None, job_id: None,
-            private_link: None, game_name: None, options };
+            private_link: None, game_name: None, options, proxy: None, device: None };
         manager.spawn(spec, None).unwrap();
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         {
@@ -2283,7 +2316,7 @@ done
         let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
         let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
         let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: true, place_id: None, job_id: None,
-            private_link: None, game_name: None, options };
+            private_link: None, game_name: None, options, proxy: None, device: None };
         let id = manager.spawn(spec, None).unwrap();
         wait("readiness", || manager.views().iter().any(|v| v.id == id && v.luau_ready));
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -2361,7 +2394,7 @@ done
         let manager = Manager::new(Arc::new(|_, _| {}), script, dir.join("handoff"));
         let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
         let spec = LaunchSpec { account_id: None, label: "fake".into(), sandbox: false, place_id: Some(1), job_id: None,
-            private_link: None, game_name: None, options };
+            private_link: None, game_name: None, options, proxy: None, device: None };
         let id = manager.spawn(spec, Some("cookie".into())).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         runtime.block_on(async {
@@ -2398,7 +2431,7 @@ done
         let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
         let id = manager
             .spawn(LaunchSpec { account_id: None, label: "sandbox".into(), sandbox: true, place_id: None, job_id: None,
-                private_link: None, game_name: Some("Local sandbox".into()), options }, None)
+                private_link: None, game_name: Some("Local sandbox".into()), options, proxy: None, device: None }, None)
             .unwrap();
         // Queued before Luau is ready, then flushed on readiness.
         let early = manager.execute(&[id], "print('queued early')");

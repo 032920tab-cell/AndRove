@@ -48,93 +48,6 @@ fn body_mover_legacy_snapshots_and_received_changes_share_force() {
 }
 
 #[test]
-fn queued_body_mover_aliases_drive_the_same_force_as_luau() {
-    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
-    use rove_client_core::{schema::Schema, world::WorldStore};
-    let schema = Schema { version:3, flags:0, enums:vec![], classes:vec![], properties:vec![], events:vec![],
-        strings:vec![], names:vec![], lr_types:vec![], parent_property_id:0, decoded_bytes:0 };
-    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
-    for shared in [false,true] {
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
-            {"id":"game","class_name":"DataModel","name":"game"},
-            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":0}}
-        ]})).unwrap();
-        let mut session = Session::new();
-        let mut snapshot = store.to_snapshot();
-        snapshot["services"] = json!({"Workspace":"ws"});
-        let view = SharedWorldView::projected(store.view(),context.clone());
-        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}),shared.then_some(&view)).unwrap();
-        session.with_host_world(|_,ctx| {
-            ctx.borrow_mut().tolerate_unknown_sets = true;
-            Ok(())
-        }).unwrap().unwrap();
-        let create = json!({"kind":"create","sequence":4,"node":{"id":"f","name":"F","parent":"ws",
-            "class_name":"BodyForce","properties":{},"received_creation_complete":true}});
-        let queued = json!({"version":1,"delta":true,"sequence":4,"actions":[
-            {"kind":"set","sequence":2,"id":"f","fields":{"Force":{"$vector3":[0,0,0]}}},
-            {"kind":"set","sequence":3,"id":"f","fields":{"force":{"$vector3":[480,0,0]}}},create]});
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[create]})).unwrap();
-        let next = SharedWorldView::projected(store.view(),context.clone());
-        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":queued}),shared.then_some(&next)).unwrap();
-        assert_eq!(update["ok"],true,"{}",update["error"]);
-        let vm = session.vm.as_ref().unwrap();
-        vm.lua.load(r#"
-            f=workspace.F
-            body=Instance.new("Part",workspace)
-            body.Size=Vector3.new(2,2,2)
-            body.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
-            body.CanCollide=false
-            f.Parent=body
-            function step(force)
-                assert(f.Force.X == force and f.force.X == force, tostring(f.Force))
-                assert(f:Clone().Force == f.Force)
-                -- Session updates can advance physics. Isolate one fixed step.
-                body.AssemblyLinearVelocity = Vector3.zero
-                workspace:StepPhysics(1/60)
-                assert(math.abs(body.AssemblyLinearVelocity.X-force/480)<.001,tostring(body.AssemblyLinearVelocity))
-            end
-            step(480)
-        "#).exec().unwrap();
-        let delta = json!({"version":1,"delta":true,"sequence":5,"actions":[
-            {"kind":"set","id":"f","sequence":5,"fields":{"Force":{"$vector3":[-480,0,0]}}}]});
-        store.apply_delta(&delta).unwrap();
-        let next = SharedWorldView::projected(store.view(),context.clone());
-        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
-        assert_eq!(update["ok"],true,"{}",update["error"]);
-        session.vm.as_ref().unwrap().lua.load("step(-480)").exec().unwrap();
-        // Mix old and new spellings on both sides of creation. Check the
-        // remaining movers without attaching them to the simulated body.
-        let mut actions = Vec::new();
-        let mut creates = Vec::new();
-        let mut checks = String::new();
-        for (i, &(class,keys)) in super::super::world_aliases::MOVER_FIELDS.iter().enumerate() {
-            let id = format!("mover{i}");
-            let value = |x| if keys[0] == "CFrame" {
-                json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})
-            } else { json!({"$vector3":[x,0,0]}) };
-            let seq = 6 + 3*i;
-            actions.push(json!({"kind":"set","sequence":seq,"id":id,"fields":{(keys[0]):value(1)}}));
-            actions.push(json!({"kind":"set","sequence":seq+1,"id":id,"fields":{(keys[1]):value(2)}}));
-            let props = if i%2 == 0 { json!({(keys[0]):value(3)}) } else { json!({}) };
-            let create = json!({"kind":"create","sequence":seq+2,"node":{"id":id,"name":id,
-                "class_name":class,"parent":"ws","properties":props,"received_creation_complete":true}});
-            actions.push(create.clone());
-            creates.push(create);
-            let expected = if i%2 == 0 {3} else {2};
-            checks.push_str(&format!("do local m=workspace.{id}; assert(m.{}.X=={expected} and m.{}==m.{} and m:Clone().{}==m.{},'{class}.{}') end\n",
-                keys[0],keys[1],keys[0],keys[0],keys[0],keys[0]));
-        }
-        let seq = 5+actions.len();
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":creates})).unwrap();
-        let next = SharedWorldView::projected(store.view(),context.clone());
-        let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":actions});
-        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
-        assert_eq!(update["ok"],true,"{}",update["error"]);
-        session.vm.as_ref().unwrap().lua.load(checks).exec().unwrap();
-    }
-}
-
-#[test]
 fn body_mover_legacy_properties_share_the_solver_value() {
     let mut session = Session::new();
     let init = command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
@@ -355,28 +268,6 @@ fn constrained_values_deliver_each_received_number_in_order() {
             return i.Value,d.Value,z.Value,table.concat(ints,","),table.concat(doubles,","),count
         "#}));
         assert_eq!(result["values"], json!([9.0,0.75,2.0,"5,8,9","0.5,0.75",3.0]), "shared={shared}: {result}");
-        // A public field wins a tie, but must not shadow subsequent wire
-        // updates. Changed carries each intermediate number, including zero.
-        let delta = json!({"version":1,"delta":true,"sequence":16,"actions":[
-            {"kind":"set","sequence":9,"id":"i","fields":{"value":0}},
-            {"kind":"set","sequence":10,"id":"d","fields":{"Value":0.125}},
-            {"kind":"set","sequence":11,"id":"i","fields":{"Value":0}},
-            {"kind":"set","sequence":12,"id":"d","fields":{"value":0.125}},
-            {"kind":"set","sequence":13,"id":"i","fields":{"value":6}},
-            {"kind":"set","sequence":14,"id":"d","fields":{"value":0.625}},
-            {"kind":"set","sequence":15,"id":"i","fields":{"value":6}},
-            {"kind":"set","sequence":16,"id":"d","fields":{"value":0.625}}
-        ]});
-        store.apply_delta(&delta).unwrap();
-        let next = SharedWorldView::projected(store.view(), context.clone());
-        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
-        assert_eq!(update["ok"],true,"{}",update["error"]);
-        let result = command(&mut session,json!({"op":"execute","source":r#"
-            return i.Value,d.Value,i:Clone().Value,d:Clone().Value,
-                table.concat(ints,","),table.concat(doubles,","),count
-        "#}));
-        assert_eq!(result["values"],json!([6.,0.625,6.,0.625,"5,8,9,0,6","0.5,0.75,0.125,0.625",5.]),
-            "shared={shared}: {}",result["error"]);
     }
 }
 
@@ -441,36 +332,6 @@ fn received_effect_properties_replace_local_edits_and_deduplicate_events() {
             assert_eq!(update["ok"], true, "{update}");
             let result = command(&mut session, json!({"op":"execute","source":"return table.concat(counts,','),read()"}));
             assert_eq!(result["values"], json!(["1,1,0,1,1,1,1",5.0,8.0,0.75,4.0,2.0,6.0,150.0]), "shared={shared}: {result}");
-        }
-        for (seq,fire,smoke,sound,expected) in [
-            (8,json!({"Heat":2,"Size":5}),json!({"Opacity":0.5,"Size":8,"RiseVelocity":6}),
-                json!({"RollOffMinDistance":8,"RollOffMaxDistance":100}),
-                json!(["2,2,1,2,2,2,2",2.,5.,0.5,8.,6.,8.,100.])),
-            (11,json!({"heat_xml":4,"size_xml":9}),json!({"opacity_xml":0.25,"size_xml":7,"riseVelocity_xml":2}),
-                json!({"xmlRead_MinDistance_3":3,"xmlRead_MaxDistance_3":150}),
-                json!(["3,3,2,3,3,3,3",4.,9.,0.25,7.,2.,3.,150.])),
-            (14,json!({"Heat":4,"Size":9}),json!({"Opacity":0.25,"Size":7,"RiseVelocity":2}),
-                json!({"RollOffMinDistance":3,"RollOffMaxDistance":150}),
-                json!(["3,3,2,3,3,3,3",4.,9.,0.25,7.,2.,3.,150.])),
-        ] {
-            let delta = json!({"version":1,"delta":true,"sequence":seq+2,"actions":[
-                {"kind":"set","sequence":seq,"id":"f","fields":fire},
-                {"kind":"set","sequence":seq+1,"id":"s","fields":smoke},
-                {"kind":"set","sequence":seq+2,"id":"a","fields":sound}
-            ]});
-            store.apply_delta(&delta).unwrap();
-            let next = SharedWorldView::projected(store.view(), context.clone());
-            let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}), shared.then_some(&next)).unwrap();
-            assert_eq!(update["ok"],true,"{}",update["error"]);
-            let result = command(&mut session,json!({"op":"execute","source":r#"
-                for _,p in fields do
-                    local copy = p[1]:Clone()
-                    assert(copy[p[2]] == p[1][p[2]], "clone mismatch: "..p[2])
-                    copy:Destroy()
-                end
-                return table.concat(counts,','),read()
-            "#}));
-            assert_eq!(result["values"],expected,"shared={shared} seq={seq}: {}",result["error"]);
         }
     }
 }
@@ -827,80 +688,6 @@ fn received_mesh_and_part_fields_track_geometry_and_public_signals() {
 }
 
 #[test]
-fn streamed_weld_endpoints_retarget_detach_and_reconnect() {
-    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
-    use rove_client_core::{schema::Schema, world::WorldStore};
-    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
-        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
-    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
-    let part = |id: &str, mass: i32| json!({"id":id,"class_name":"Part","name":id,"parent":"ws",
-        "received_creation_complete":true,"properties":{"Anchored":false,"Massless":false,"Mass":mass}});
-    for shared in [false,true] {
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
-            {"id":"game","class_name":"DataModel","name":"game"},
-            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
-            part("a",1),part("b",2),part("c",4),
-            {"id":"j","class_name":"WeldConstraint","name":"Joint","parent":"ws",
-             "received_creation_complete":true,"properties":{"Enabled":true,"Part0":{"$ref":"a"},"Part1":{"$ref":"b"}}}
-        ]})).unwrap();
-        let mut session = Session::new();
-        let view = SharedWorldView::projected(store.view(), context.clone());
-        let mut snapshot = store.to_snapshot();
-        snapshot["services"] = json!({"Workspace":"ws"});
-        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":snapshot}),shared.then_some(&view)).unwrap();
-        let result = command(&mut session,json!({"op":"execute","source":r#"
-            j=workspace.Joint
-            changes=0
-            for _,key in {"Part0","Part1"} do
-                j:GetPropertyChangedSignal(key):Connect(function() changes+=1 end)
-            end
-            function state()
-                local copy = j:Clone()
-                assert(copy.Part0 == j.Part0 and copy.Part1 == j.Part1, "stale cloned endpoint")
-                copy:Destroy()
-                return j.Part0 and j.Part0.Name or "-", j.Part1 and j.Part1.Name or "-",
-                    workspace.a.AssemblyMass,workspace.b.AssemblyMass,workspace.c.AssemblyMass,changes
-            end
-            return state()
-        "#}));
-        assert_eq!(result["values"],json!(["a","b",3.,3.,4.,0.]),"{}",result["error"]);
-        for (sequence,fields,expected) in [
-            (2,json!({"Part1Internal":{"$ref":"c"}}),json!(["a","c",5.,2.,5.,1.])),
-            (3,json!({"Part0Internal":null}),json!(["-","c",1.,2.,4.,2.])),
-            (4,json!({"Part0":{"$ref":"b"}}),json!(["b","c",1.,6.,6.,3.])),
-            (5,json!({"Part1":{"$ref":"a"}}),json!(["b","a",3.,3.,4.,4.])),
-            (6,json!({"Part1Internal":{"$ref":"a"}}),json!(["b","a",3.,3.,4.,4.])),
-            (7,json!({"Part0":{"$ref":"a"},"Part0Internal":null}),json!(["-","a",1.,2.,4.,5.])),
-        ] {
-            let delta = json!({"version":1,"delta":true,"sequence":sequence,"actions":[
-                {"kind":"set","sequence":sequence,"id":"j","fields":fields}]});
-            store.apply_delta(&delta).unwrap();
-            let next = SharedWorldView::projected(store.view(), context.clone());
-            let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
-            assert_eq!(update["ok"],true,"{}",update["error"]);
-            let result = command(&mut session,json!({"op":"execute","source":"return state()"}));
-            assert_eq!(result["values"],expected,"shared={shared} seq={sequence}: {}",result["error"]);
-        }
-        session.with_host_world(|_,ctx| {
-            ctx.borrow_mut().tolerate_unknown_sets = true;
-            Ok(())
-        }).unwrap().unwrap();
-        let create = json!({"sequence":10,"kind":"create","node":{"id":"late","class_name":"WeldConstraint",
-            "name":"Late","parent":"ws","properties":{"Enabled":true},"received_creation_complete":true}});
-        let delta = json!({"version":1,"delta":true,"sequence":10,"actions":[
-            {"sequence":8,"kind":"set","id":"late","fields":{"Part0":{"$ref":"c"},"Part1Internal":null}},
-            {"sequence":9,"kind":"set","id":"late","fields":{"Part0Internal":{"$ref":"a"},"Part1":{"$ref":"b"}}},
-            create]});
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":[create]})).unwrap();
-        let next = SharedWorldView::projected(store.view(), context.clone());
-        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
-        assert_eq!(update["ok"],true,"{}",update["error"]);
-        let result = command(&mut session,json!({"op":"execute","source":"j=workspace.Late; return state()"}));
-        assert_eq!(result["values"],json!(["a","b",3.,3.,4.,5.]),"shared={shared}: {}",result["error"]);
-    }
-}
-
-#[test]
 fn serialized_material_variant_drives_density_and_mass_updates() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
@@ -953,56 +740,6 @@ fn serialized_material_variant_drives_density_and_mass_updates() {
             let result = command(&mut session, json!({"op":"execute","source":"return check()"}));
             assert_eq!(result["values"], json!([name,count,count]), "shared={shared}: {result}");
         }
-        // The shared create snapshot can lack updates sent before the part.
-        // Both spellings may occur in the queue, in either order.
-        session.with_host_world(|_,ctx| {
-            ctx.borrow_mut().tolerate_unknown_sets = true;
-            Ok(())
-        }).unwrap().unwrap();
-        let mut actions = Vec::new();
-        for (id,first,last) in [("a","MaterialVariant","MaterialVariantSerialized"),
-                                ("b","MaterialVariantSerialized","MaterialVariant")] {
-            for (key,value) in [(first,""),(last,"Dense")] {
-                actions.push(json!({"kind":"set","sequence":5+actions.len(),"id":id,
-                    "property":key,"value":value}));
-            }
-            actions.push(json!({"kind":"create","sequence":5+actions.len(),"node":{
-                "id":id,"class_name":"Part","name":id,"parent":"ws","received_creation_complete":true,
-                "properties":{"shape":1,"Size":{"$vector3":[2,2,2]},"CustomPhysicalProperties":null,
-                    "Material":{"$enum":{"type":"Material","value":256}}}}}));
-        }
-        let delta = json!({"version":1,"delta":true,"sequence":10,"actions":actions});
-        let creates = json!({"version":1,"delta":true,"sequence":10,"actions":[actions[2],actions[5]]});
-        store.apply_delta(&creates).unwrap();
-        let next = SharedWorldView::projected(store.view(), context.clone());
-        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}), shared.then_some(&next)).unwrap();
-        assert_eq!(update["ok"], true, "{update}");
-        let result = command(&mut session, json!({"op":"execute","source":r#"
-            function checkStreamed(name,density)
-                for _, part in {workspace.a,workspace.b} do
-                    assert(part.MaterialVariant == name, part.Name..":"..part.MaterialVariant)
-                    assert(math.abs(part.CurrentPhysicalProperties.Density-density)<.001)
-                    assert(math.abs(part:GetMass()-8*density)<.001)
-                    local copy = part:Clone()
-                    assert(copy.MaterialVariant == name, "clone variant "..tostring(copy.MaterialVariant))
-                    assert(math.abs(copy:GetMass()-8*density)<.001)
-                    copy:Destroy()
-                end
-                return true
-            end
-            return checkStreamed("Dense",2)
-        "#}));
-        assert_eq!(result["values"], json!([true]), "shared={shared}: {result}");
-        let delta = json!({"version":1,"delta":true,"sequence":12,"actions":[
-            {"kind":"set","sequence":11,"id":"a","fields":{"MaterialVariant":""}},
-            {"kind":"set","sequence":12,"id":"b","fields":{"MaterialVariantSerialized":""}}
-        ]});
-        store.apply_delta(&delta).unwrap();
-        let next = SharedWorldView::projected(store.view(), context.clone());
-        let update = session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}), shared.then_some(&next)).unwrap();
-        assert_eq!(update["ok"], true, "{update}");
-        let result = command(&mut session, json!({"op":"execute","source":r#"return checkStreamed("",.7)"#}));
-        assert_eq!(result["values"], json!([true]), "shared={shared}: {result}");
     }
 }
 
@@ -1431,56 +1168,6 @@ fn received_player_aliases_track_changes_in_shared_and_eager_worlds() {
 }
 
 #[test]
-fn streamed_part_color_tracks_wire_changes_and_brick_palette() {
-    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
-    use rove_client_core::{schema::Schema, world::WorldStore};
-    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
-        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
-    let context = ProjectionContext::new(&schema, Default::default()).unwrap();
-    for shared in [false,true] {
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
-            {"id":"game","class_name":"DataModel","name":"game"},
-            {"id":"p","class_name":"Part","name":"Target","parent":"game","received_creation_complete":true,
-                "properties":{"Color":{"$color3":[1,0,0]}}}
-        ]})).unwrap();
-        let view = SharedWorldView::projected(store.view(), context.clone());
-        let mut session = Session::new();
-        session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":store.to_snapshot()}), shared.then_some(&view)).unwrap();
-        let initial = command(&mut session,json!({"op":"execute","source":r#"
-            p=game.Target
-            colors, bricks = 0, 0
-            p:GetPropertyChangedSignal("Color"):Connect(function() colors+=1 end)
-            p:GetPropertyChangedSignal("BrickColor"):Connect(function() bricks+=1 end)
-            function checkColor(r,g,b)
-                local expected=Color3.fromRGB(r,g,b)
-                local copy=p:Clone()
-                assert(copy.Color == p.Color and copy.BrickColor == p.BrickColor, "stale clone color")
-                copy:Destroy()
-                return p.Color == expected,p.BrickColor == BrickColor.new(expected),colors,bricks
-            end
-        "#}));
-        assert_eq!(initial["ok"],true,"{}",initial["error"]);
-        for (sequence,fields,rgb,colors,bricks) in [
-            (2,json!({"Color3uint8":[0,0,255]}),"0,0,255",1.,1.),
-            (3,json!({"Color":{"$color3":[0,1,0]}}),"0,255,0",2.,2.),
-            (4,json!({"Color3uint8":{"$color3":[0,1,0]}}),"0,255,0",2.,2.),
-            (5,json!({"Color3uint8":[0,254,0]}),"0,254,0",3.,2.),
-            (6,json!({"Color":{"$color3":[1,0,0]},"Color3uint8":[0,0,255]}),"255,0,0",4.,3.),
-            (7,json!({"Color3uint8":{"r":0,"g":0,"b":255}}),"0,0,255",5.,4.),
-        ] {
-            let delta=json!({"version":1,"delta":true,"sequence":sequence,"actions":[
-                {"kind":"set","sequence":sequence,"id":"p","fields":fields}]});
-            store.apply_delta(&delta).unwrap();
-            let next=SharedWorldView::projected(store.view(),context.clone());
-            let update=session.request_value_with_world(&json!({"op":"update","timeout_ms":100,"delta":delta}),shared.then_some(&next)).unwrap();
-            assert_eq!(update["ok"],true,"{}",update["error"]);
-            let result=command(&mut session,json!({"op":"execute","source":format!("return checkColor({rgb})")}));
-            assert_eq!(result["values"],json!([true,true,colors,bricks]),"shared={shared} seq={sequence}: {}",result["error"]);
-        }
-    }
-}
-
-#[test]
 fn received_archivable_alias_tracks_server_changes_in_shared_and_eager_worlds() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
@@ -1500,23 +1187,20 @@ fn received_archivable_alias_tracks_server_changes_in_shared_and_eager_worlds() 
         let initial=command(&mut session,json!({"op":"execute","source":
             format!("p=game.Display;assert(p.Archivable and p.archivable);assert(p.Transparency=={});assert(not pcall(function() return game.Unknown.Archivable end));assert(not pcall(function() return game.Unknown.Transparency end)); changes=0;p:GetPropertyChangedSignal('Archivable'):Connect(function() changes+=1 end)", if omitted {0.0} else {0.4})}));
         assert_eq!(initial["ok"],true,"{initial}");
-        for sequence in 2..=5 {
+        for sequence in 2..=3 {
             if sequence==3 {
                 let changed=command(&mut session,json!({"op":"execute","source":"p.Archivable=true;assert(p.Archivable)"}));
                 assert_eq!(changed["ok"],true,"{changed}");
             }
             let delta=json!({"version":1,"delta":true,"sequence":sequence,"actions":[
-                {"kind":"set","sequence":sequence,"id":"p","fields":if sequence==4 {
-                    json!({"Archivable":true})
-                } else { json!({"archivable":false}) }}
+                {"kind":"set","sequence":sequence,"id":"p","fields":{"archivable":false}}
             ]});
             store.apply_delta(&delta).unwrap();
             let next=SharedWorldView::projected(store.view(),context.clone());
             let update=session.request_value_with_world(&json!({"op":"update","timeout_ms":50,"delta":delta}),shared.then_some(&next)).unwrap();
             assert_eq!(update["ok"],true,"{update}");
-            let result=command(&mut session,json!({"op":"execute","source":"return p.Archivable,p.archivable,changes,p:Clone() ~= nil"}));
-            let enabled = sequence == 4;
-            assert_eq!(result["values"],json!([enabled,enabled,if sequence==2 {1.} else {sequence as f64},enabled]),"shared={shared} seq={sequence} {}",result["error"]);
+            let result=command(&mut session,json!({"op":"execute","source":"return p.Archivable,p.archivable,changes"}));
+            assert_eq!(result["values"],json!([false,false,if sequence==2 {1.} else {3.}]),"{result}");
         }
     }
     assert!(super::super::world_aliases::from_wire("Part","archivable",&json!("false")).is_err());

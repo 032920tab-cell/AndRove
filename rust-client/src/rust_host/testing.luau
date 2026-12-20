@@ -7,11 +7,7 @@ local function result(class,t)
     return object(t)
 end
 local function bounded(text)
-    if type(text)=="string" then return text:sub(1,4096) end
-    -- A failing __tostring must not abort the rest of the suite.
-    local ok,message=pcall(tostring,text)
-    if not ok or type(message)~="string" then return "<unprintable "..type(text)..">" end
-    return message:sub(1,4096)
+    return tostring(text):sub(1,4096)
 end
 local function registry(o)
     assert(typeof(o)=="Instance" and o:IsA("TestService") and o.Enabled,"TestService is not enabled")
@@ -21,14 +17,12 @@ local function registry(o)
     end
     return s
 end
-local defaults={TestService={Timeout=10,SimulateSecondsLag=0,AutoRuns=true},Runner={Enabled=true,TimeoutSec=30}}
-local function options(t,suite,state)
+local function options(t,defaults)
     t=t or {}
     assert(type(t)=="table","Expected options")
-    local runner=state and state.controls and state.controls.Runner or defaults.Runner
-    local timeout=t.TimeoutSec or (suite and suite.TimeoutSec) or runner.TimeoutSec
+    local timeout=t.TimeoutSec or (defaults and defaults.TimeoutSec) or 30
     assert(type(timeout)=="number" and timeout>=0 and timeout<=86400,"Invalid timeout")
-    local tags=if suite then suite:GetTestTags() else {}
+    local tags=if defaults then defaults:GetTestTags() else {}
     local l=t.Tags or {}
     assert(type(l)=="table" and #l<=128,"Invalid tags")
     local count=0
@@ -55,7 +49,7 @@ local function register(o,suite,name,fn,opts)
     local owner=if suite then suite.SuiteName else ""
     local key=owner.."\0"..name
     assert(not s.ids[key] and #s.tests<2048,"Duplicate test name or registry full")
-    local timeout,tags=options(opts,suite,s)
+    local timeout,tags=options(opts,suite)
     s.serial+=1
     local entry={fn=fn,tags=tags}
     local fields={TestName=name,SuiteName=owner,TestId=tostring(s.serial),TimeoutSec=timeout}
@@ -96,11 +90,10 @@ function M.RegisterTest(o,name,fn,opts) return register(o,nil,name,fn,opts) end
 function M.RegisterSuite(o,name,opts)
     local s=registry(o)
     validName(name)
+    local timeout,tags=options(opts)
     local existing=s.suites[name]
-    local timeout,tags=options(opts,nil,s)
     if existing then
         if opts and next(opts) then
-            if opts.TimeoutSec==nil then timeout=existing.TimeoutSec end
             local prior=existing:GetTestTags()
             assert(timeout==existing.TimeoutSec and #tags==#prior,"Conflicting suite options")
             for i,v in tags do assert(v==prior[i],"Conflicting suite options") end
@@ -128,9 +121,6 @@ end
 function M.ResetTestRegistry(o)
     local s=registry(o)
     assert(not s.running,"Test run in progress")
-    -- Saved TestCase and execution context handles can outlive registration.
-    -- They need the case metadata, never the old callback or its captures.
-    for _,entry in s.tests do entry.fn=nil end
     s.suites,s.tests,s.ids,s.suiteCount={},{},{},0
     fire(o,"TestRegistryChanged")
 end
@@ -160,19 +150,16 @@ end
 local function runOne(e)
     local t=e.case
     local ctx={}
-    local r={passed=0,failed=0,failures={},context=ctx}
+    local r={passed=0,failed=0,failures={}}
     function ctx:Skip(reason)
-        -- Compare the active context, not a captured run record. A saved
-        -- context must not keep failed values alive or skip a later run.
-        local active=e.running
-        assert(active and active.context==ctx,"Not running")
-        active.skip=bounded(reason or "")
+        assert(e.running==r,"Not running")
+        r.skip=bounded(reason or "")
         error(STOP,0)
     end
     local start=os.clock()
     e.running=r
     local control=result("TestExecutionContext",ctx)
-    local complete,ok,err,timed,cancelled=false
+    local complete,ok,err,timed=false
     local function invoke()
         ok,err=pcall(e.fn,t,control)
         complete=true
@@ -182,29 +169,23 @@ local function runOne(e)
     end
     if task and coroutine.isyieldable() and t.TimeoutSec>0 then
         local thread=task.spawn(invoke)
-        while not complete and coroutine.status(thread)~="dead" and not expired() do task.wait() end
-        if not complete then
-            cancelled=coroutine.status(thread)=="dead"
-            if not cancelled then timed=true; pcall(task.cancel,thread) end
-        end
+        while not complete and not expired() do task.wait() end
+        if not complete then timed=true; pcall(task.cancel,thread) end
     elseif task and runSync and t.TimeoutSec>0 then
-        timed,cancelled=runSync(invoke,t.TimeoutSec)
+        timed=runSync(invoke,t.TimeoutSec)
     else
         invoke()
     end
     timed=timed or expired()
     e.running=nil
     local status=Enum.TestCaseStatus
-    local uncaught=if not ok and err~=STOP and not timed and not cancelled then bounded(err) else ""
+    local uncaught=if not ok and err~=STOP and not timed then bounded(err) else ""
     local failed=(not ok and err~=STOP) or r.failed>0
-    local outcome=if cancelled then status.Cancelled elseif timed then status.TimedOut elseif failed then status.Fail elseif r.skip then status.Skipped else status.Pass
+    local outcome=if timed then status.TimedOut elseif failed then status.Fail elseif r.skip then status.Skipped else status.Pass
     local res={TestName=t.TestName,TestId=t.TestId,SuiteName=t.SuiteName,Duration=os.clock()-start,
         FailedChecks=r.failed,PassedChecks=r.passed,UncaughtError=uncaught,Status=outcome,SkipReason=r.skip or ""}
-    -- Tags and failures are finalized here. Keep only these arrays, not
-    -- the live case and execution state, reachable from a saved result.
-    local tags,failures=e.tags,r.failures
-    function res:GetTestTags() return table.clone(tags) end
-    function res:GetFailures() return table.clone(failures) end
+    function res:GetTestTags() return t:GetTestTags() end
+    function res:GetFailures() return table.clone(r.failures) end
     return result("TestResult",res)
 end
 function M.RunTestsAsync(o,filter)
@@ -215,7 +196,7 @@ function M.RunTestsAsync(o,filter)
     local results={}
     local start=os.clock()
     s.running=true
-    local r={Total=0,Passed=0,Failed=0,Skipped=0,TimedOut=0,Cancelled=0,Unsupported=0}
+    local r={Total=0,Passed=0,Failed=0,Skipped=0,TimedOut=0}
     local ok,why=pcall(function()
         for _,e in entries do
             if pick(e) then
@@ -225,8 +206,6 @@ function M.RunTestsAsync(o,filter)
                 if res.Status==Enum.TestCaseStatus.Pass then r.Passed+=1
                 elseif res.Status==Enum.TestCaseStatus.Skipped then r.Skipped+=1
                 elseif res.Status==Enum.TestCaseStatus.TimedOut then r.TimedOut+=1
-                elseif res.Status==Enum.TestCaseStatus.Cancelled then r.Cancelled+=1
-                elseif res.Status==Enum.TestCaseStatus.Unsupported then r.Unsupported+=1
                 else r.Failed+=1 end
             end
         end
@@ -237,22 +216,15 @@ function M.RunTestsAsync(o,filter)
         error(why,0)
     end
     local status=Enum.TestRunStatus
-    r.Status=if r.Total==0 then status.NoTests elseif r.Failed+r.TimedOut+r.Cancelled>0 then status.Fail elseif r.Skipped+r.Unsupported==r.Total then status.Skipped else status.Pass
+    r.Status=if r.Total==0 then status.NoTests elseif r.Failed+r.TimedOut>0 then status.Fail elseif r.Skipped==r.Total then status.Skipped else status.Pass
     r.Duration=os.clock()-start
     r.Summary=string.format("%d tests: %d passed, %d failed, %d timed out, %d skipped",r.Total,r.Passed,r.Failed,r.TimedOut,r.Skipped)
-    if r.Cancelled>0 then r.Summary..=string.format(", %d cancelled",r.Cancelled) end
-    if r.Unsupported>0 then r.Summary..=string.format(", %d unsupported",r.Unsupported) end
     function r:GetTests() return table.clone(results) end
     o:Message(r.Summary)
     return result("TestRunResult",r)
 end
 
-function M.Done(o)
-    local s=internal(o)
-    -- StopTestSession also calls Done. Teardown after Done or Fail
-    -- must not extend the measured duration of a finished session.
-    if not s.done then s.done=os.clock() end
-end
+function M.Done(o) internal(o).done=os.clock() end
 function M.Checkpoint(o,text,source,line) o:Message(text,source,line) end
 function M.Error(o,text,source,line) bump(o,"ErrorCount"); o:Message(text,source,line) end
 function M.Fail(o,text,source,line) M.Error(o,text,source,line); M.Done(o); error(text,2) end
@@ -284,6 +256,7 @@ function M.StopTestSession(o)
     s.session=false
     M.Done(o)
 end
+local defaults={TestService={Timeout=10,SimulateSecondsLag=0,AutoRuns=true},Runner={Enabled=true,TimeoutSec=30}}
 local function controls(o,provider)
     local s=internal(o)
     s.controls=s.controls or {}
@@ -296,19 +269,13 @@ function M.GetTestControlSchema(o,p)
     for k,v in assert(defaults[p],"Unknown test controls provider") do out[k]={Type=type(v),Default=v} end
     return out
 end
-function M.GetTestControls(o,p)
-    if p=="TestService" then
-        local snapshot={}
-        for k in defaults.TestService do snapshot[k]=o[k] end
-        return snapshot
-    end
-    return table.clone(controls(o,p))
-end
+function M.GetTestControls(o,p) return table.clone(controls(o,p)) end
 function M.SetTestControl(o,p,k,v)
-    local t=assert(defaults[p],"Unknown test controls provider")
+    local t=controls(o,p)
     assert(t[k]~=nil and type(t[k])==type(v),"Invalid test control or type")
     if type(v)=="number" then assert(v>=0 and v<=86400,"Out of range") end
-    if p=="TestService" then o[k]=v else controls(o,p)[k]=v end
+    if p=="TestService" then o[k]=v end
+    t[k]=v
 end
 function M.ResetTestControl(o,p,k)
     return M.SetTestControl(o,p,k,defaults[p][k])
@@ -319,7 +286,7 @@ function M.FetchTestControlsAsync(o,p)
 end
 function M.getTestSessionProviderStats(o,p)
     local count=0
-    for _ in assert(defaults[p],"Unknown test controls provider") do count+=1 end
+    for _ in controls(o,p) do count+=1 end
     return {ControlCount=count,Active=internal(o).session==true,Elapsed=M.ScopeTime(o).Elapsed}
 end
 function M.isFeatureEnabled(o,k)

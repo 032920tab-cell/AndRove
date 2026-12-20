@@ -1116,15 +1116,8 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                 let outcome = super::scheduler::callback_with_timeout(
                     lua, invoke, MultiValue::new(), std::time::Duration::from_secs_f64(seconds),
                 )?;
-                use super::scheduler::TaskOutcome;
-                Ok(match outcome {
-                    TaskOutcome::Completed(_) => (false, false),
-                    TaskOutcome::Cancelled => (false, true),
-                    _ => (true, false),
-                })
+                Ok(!matches!(outcome, super::scheduler::TaskOutcome::Completed(_)))
             })?)
-        } else if slot == "Rove.InterfaceInput" {
-            Some(interaction::touch_factory(lua, ctx)?)
         } else if slot == "Rove.AnimatedImages" {
             let weak = std::rc::Rc::downgrade(ctx);
             Some(lua.create_function(move |lua, (provider, key): (Value, String)| {

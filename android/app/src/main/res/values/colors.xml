@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="rove_bg">#121214</color>
+    <color name="rove_surface">#1C1C1F</color>
+    <color name="rove_accent">#F5A623</color>
+    <color name="rove_text">#F2F2F2</color>
+    <color name="rove_muted">#9A9AA0</color>
+    <color name="ic_launcher_background">#121214</color>
+</resources>

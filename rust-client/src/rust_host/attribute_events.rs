@@ -78,47 +78,6 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
     prepare_received(ctx, actions, previous, &Default::default())
 }
 
-/// Compare final snapshot values only for surviving listeners. A single-key
-/// listener must not force materialization of a projected instance's full map.
-pub(super) fn prepare_snapshot(
-    lua: &Lua, ctx: &WorldRef, actor: &world::World, root: &world::World,
-    listened: &std::collections::HashSet<std::sync::Arc<str>>,
-) -> Receipt {
-    let mut changes = Vec::new();
-    for id in listened {
-        if actor.nodes.same_entry(id, &root.nodes) { continue; }
-        let Some(class) = actor.nodes.live_class_name(id) else { continue };
-        if root.nodes.live_class_name(id) != Some(class) { continue; }
-        let all = super::signals::attribute_interest(lua, ctx, id, |key| {
-            let read = |w: &world::World| w.nodes.attribute(id, key)
-                .or_else(|| (w.nodes.attributes_known(id) == Some(true)).then_some(Json::Null));
-            if !equal(read(actor).as_ref(), read(root).as_ref()) {
-                changes.push((id.to_string(), key.to_owned()));
-            }
-        });
-        if all && (actor.nodes.may_have_attributes_or_tags(id) || root.nodes.may_have_attributes_or_tags(id)) {
-            actor.nodes.with_node(id, |before| {
-                root.nodes.with_node(id, |after| {
-                    let names: BTreeSet<_> = before.attributes.keys().chain(after.attributes.keys()).collect();
-                    for name in names {
-                        let old = before.attributes.get(name).or(before.attributes_known.then_some(&Json::Null));
-                        let new = after.attributes.get(name).or(after.attributes_known.then_some(&Json::Null));
-                        if !equal(old, new) {
-                            changes.push((id.to_string(), name.to_string()));
-                        }
-                    }
-                });
-            });
-        }
-    }
-    let mut receipt = Receipt::default();
-    if !changes.is_empty() {
-        changes.sort_unstable();
-        receipt.0.insert(0, changes);
-    }
-    receipt
-}
-
 pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
     hierarchy: &super::hierarchy_events::Receipt) -> Receipt {
     let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
@@ -166,7 +125,6 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
                 .filter(|id| touched.contains_key(id))
             {
                 let flag = action["node"]["attributes_known"].as_bool();
-                let default_attrs = action["node"]["attributes_origin"] == "constructor_default";
                 let mut known = flag.unwrap_or(false);
                 let names = touched[id].as_ref();
                 let mut values = Map::new();
@@ -185,7 +143,7 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
                     let first = consumed.insert(id);
                     let snapshot = snapshots.remove(id);
                     let mut updates = pending.remove(id).unwrap_or_default();
-                    if !known || default_attrs {
+                    if !known {
                         let saved = first && snapshot.is_none();
                         let snapshot = snapshot.or_else(|| saved.then(|| world.queued_attribute_map(id)).flatten());
                         if saved {
@@ -205,7 +163,7 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
                             // Only these keys can fire, but an unavailable edit to
                             // any other key can make the entire baseline partial.
                             let attrs = action["node"]["attributes"].as_object();
-                            known = world::early_attributes_known(flag, default_attrs, snapshot);
+                            known = flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true));
                             if known {
                                 let unavailable = |key: &str, edit: &Json| edit["known"] != true
                                     && !attrs.is_some_and(|map| map.contains_key(key));
@@ -225,7 +183,7 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
                                 }
                             }
                         } else {
-                            known = world::merge_early_attributes(&mut values, flag, default_attrs, snapshot, updates.into_iter());
+                            known = world::merge_early_attributes(&mut values, flag, snapshot, updates.into_iter());
                         }
                     }
                 }

@@ -87,27 +87,7 @@ pub(crate) fn apply_pose_command(
     cframe_only: bool,
     command: Option<Json>,
 ) -> mlua::Result<Vec<(String, String)>> {
-    commit_pose(ctx, writes.as_mut(), cframe_only, command, None)
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) enum ModelMove {
-    Pivot,
-    SetWorldPivot,
-    Translate,
-    Primary(String),
-    MoveTo([f64; 3]),
-}
-
-pub(crate) fn apply_model_pose(
-    ctx: &WorldRef,
-    mut writes: Vec<PoseWrite>,
-    root: &str,
-    digest: Option<String>,
-    operation: ModelMove,
-) -> mlua::Result<Vec<(String, String)>> {
-    let cframe_only = matches!(operation, ModelMove::Pivot);
-    commit_pose(ctx, &mut writes, cframe_only, None, digest.map(|d| (root, d, operation)))
+    commit_pose(ctx, writes.as_mut(), cframe_only, command)
 }
 
 fn commit_pose(
@@ -115,7 +95,6 @@ fn commit_pose(
     writes: &mut [PoseWrite],
     cframe_only: bool,
     command: Option<Json>,
-    model_move: Option<(&str, String, ModelMove)>,
 ) -> mlua::Result<Vec<(String, String)>> {
     let error = |s: &str| mlua::Error::RuntimeError(s.into());
     // Roblox takes a NaN or infinite CFrame write without error (the object
@@ -161,10 +140,6 @@ fn commit_pose(
         Vec::with_capacity(writes.iter().map(|w| w.fields.len()).sum::<usize>().min(max_rows))
     };
     let mut actor_writes = Vec::new();
-    let mut actor_revision = world.local_revision;
-    let joint = actor && command.as_ref().and_then(|c| c["kind"].as_str())
-        .is_some_and(|kind| kind.starts_with("joint_"));
-    let mut joint_results = JsonMap::new();
     let mut has_attachments = false;
     let multiple = writes.len() > 1;
     if multiple {
@@ -311,51 +286,15 @@ fn commit_pose(
                     rows.push(Json::Object(row));
                 }
             }
-            if actor && (command.is_none() || joint) {
-                // Match the per-field revision allocation in the commit loop.
-                // Later worker writes may depend on any member of this batch.
-                for _ in &write.fields {
-                    actor_revision = actor_revision.wrapping_add(1).max(1);
-                }
-                if joint {
-                    joint_results.insert(write.id.clone(), json!(actor_revision));
-                    continue;
-                }
-                actor_writes.push(json!({
-                    "id":write.id, "fields":write.fields,
-                    "_base_local_revision":entry.local_revision(),
-                    "_result_local_revision":actor_revision,
-                }));
+            if actor && command.is_none() {
+                actor_writes.push(json!({"id":write.id,"fields":write.fields,"_base_local_revision":entry.local_revision()}));
             }
         }
     }
     if actor && (!writes.is_empty() || command.is_some()) {
-        let mut command = command;
-        if let Some(row) = command.as_mut().filter(|_| joint) {
-            // A stationary root or animation guard can supply a rejected
-            // input even when the solver never writes its pose.
-            let mut bases = JsonMap::new();
-            for key in ["affected", "members", "joints", "guards"] {
-                for id in row[key].as_array().into_iter().flatten().filter_map(Json::as_str) {
-                    if !bases.contains_key(id) {
-                        if let Some(revision) = world.nodes.local_revision(id) {
-                            bases.insert(id.to_owned(), json!(revision));
-                        }
-                    }
-                }
-            }
-            row["_base_local_revisions"] = Json::Object(bases);
-            row["_batch_results"] = Json::Object(joint_results);
-        }
-        rows.push(command.unwrap_or_else(|| {
-            let mut row = json!({"kind":"pose_batch","writes":actor_writes,"cframe_only":cframe_only});
-            if let Some((root, digest, operation)) = model_move {
-                row["pose_digest"] = Json::String(digest);
-                row["move_root"] = json!(root);
-                row["operation"] = json!(operation);
-            }
-            row
-        }));
+        rows.push(command.unwrap_or_else(
+            || json!({"kind":"pose_batch","writes":actor_writes,"cframe_only":cframe_only}),
+        ));
     }
     let existing = match world.effects.get("mutations") {
         None => None,

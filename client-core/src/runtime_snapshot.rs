@@ -554,7 +554,7 @@ impl<'a> NodeBuilder<'a> {
                 Some(_) => return Err("world node name must be a string when present".into()),
                 None => {
                     let derived = match properties.and_then(|fields| fields.get("Name")) {
-                        None => crate::default_names::default_name(class_name).to_owned(),
+                        None => class_name.to_owned(),
                         Some(Value::String(name)) => name.clone(),
                         Some(Value::Object(encoded))
                             if encoded.len() == 1 && encoded.contains_key("$bytes_hex") =>
@@ -664,10 +664,10 @@ impl<'a> NodeBuilder<'a> {
             }
             ReadOnlyField::Missing => {
                 let derived = if prop_count == 0 {
-                    Cow::Borrowed(crate::default_names::default_name(class_name))
+                    Cow::Borrowed(class_name)
                 } else {
                     match ro_node.property("Name") {
-                        None => Cow::Borrowed(crate::default_names::default_name(class_name)),
+                        None => Cow::Borrowed(class_name),
                         Some(Value::String(name)) => Cow::Owned(name),
                         Some(Value::Object(encoded))
                             if encoded.len() == 1 && encoded.contains_key("$bytes_hex") =>
@@ -1182,21 +1182,6 @@ pub(crate) fn received_velocity(pv: &Value, key: &str) -> Result<Option<Value>, 
         "AssemblyAngularVelocity" | "RotVelocity" => 1,
         _ => return Ok(None),
     };
-    velocity_sample(pv, index, |raw| wrap_vector3(raw.clone()), |v| {
-        wrap_vector3(Value::Array(v.into_iter().map(Value::from).collect()))
-    })
-}
-
-// The store needs only presence, not a newly allocated vector, when a
-// complete packet supersedes the previous one.
-pub(crate) fn velocity_missing(pv: &Value, index: usize) -> bool {
-    matches!(velocity_sample(pv, index, |_| (), |_| ()), Ok(None))
-}
-
-fn velocity_sample<T>(
-    pv: &Value, index: usize, decoded: impl FnOnce(&Value) -> T,
-    compact: impl FnOnce([f64; 3]) -> T,
-) -> Result<Option<T>, String> {
     let pv = pv.get("$cframe").unwrap_or(pv);
     let Some(velocities) = pv.get("decoded_velocities").filter(|v| !v.is_null()) else {
         if pv.get("velocity_mode").is_some_and(|mode| mode != "compact") {
@@ -1204,12 +1189,13 @@ fn velocity_sample<T>(
         }
         let Some(pair) = pv.get("packed_velocities").and_then(Value::as_array)
             .filter(|pair| pair.len() == 2) else { return Ok(None) };
-        return Ok(crate::physics::compact_velocity(&pair[index]).map(compact));
+        return Ok(crate::physics::compact_velocity(&pair[index])
+            .map(|v| wrap_vector3(Value::Array(v.into_iter().map(Value::from).collect()))));
     };
     let values = velocities.as_array().filter(|v| v.len() == 2)
         .ok_or("received PV velocities must contain two vectors")?;
     validate_vector3(&values[index], "received PV velocity")?;
-    Ok(Some(decoded(&values[index])))
+    Ok(Some(wrap_vector3(values[index].clone())))
 }
 
 fn projected_velocity(node: &ReadOnlyNode, key: &str) -> Result<Option<(Value, u64)>, String> {
@@ -2378,28 +2364,6 @@ mod tests {
         let streamed = build_runtime_snapshot_from_view(&schema, &store.view(), &RuntimeSnapshotMetadata::default(), false, |_| Ok(())).unwrap();
         assert_eq!(streamed["nodes"].as_array().unwrap().len(), 20_501);
         assert_eq!(streamed["services"]["Workspace"], "w");
-    }
-
-    #[test]
-    fn startup_names_match_streamed_constructor_defaults_and_explicit_overrides() {
-        let raw = json!({"version":1,"sequence":1,"nodes":[
-            {"id":"a","class_name":"BlurEffect"},
-            {"id":"b","class_name":"BindableEvent","properties":{}},
-            {"id":"c","class_name":"StringValue","properties":{"Value":"test"}},
-            {"id":"d","class_name":"StringValue","properties":{"Name":"StringValue"}},
-            {"id":"e","class_name":"BlurEffect","name":"Custom","properties":{"Name":"Other"}},
-            {"id":"f","class_name":"BindableEvent","properties":{"Name":{"$bytes_hex":"50696e67"}}}
-        ]});
-        let schema = fixture_schema();
-        let meta = RuntimeSnapshotMetadata::default();
-        let store = crate::world::WorldStore::from_snapshot(&raw).unwrap();
-        let eager = build_runtime_snapshot(&schema, &raw, &meta).unwrap();
-        let streamed = build_runtime_snapshot_from_view(&schema, &store.view(), &meta, true, |_| Ok(())).unwrap();
-        for output in [eager, streamed] {
-            let names = output["nodes"].as_array().unwrap().iter()
-                .map(|node| node["name"].as_str().unwrap()).collect::<Vec<_>>();
-            assert_eq!(names, ["Blur", "Event", "Value", "StringValue", "Custom", "Ping"]);
-        }
     }
 
     #[test]

@@ -95,6 +95,11 @@ impl PublicTrust {
     /// binary. Both copies are pinned to the same hashes, so a present but
     /// modified file is still rejected.
     pub fn from_files(table_path: &Path, provenance_path: &Path) -> Result<Self> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = (table_path, provenance_path);
+            return Self::bundled();
+        }
         if !table_path.exists() && !provenance_path.exists() {
             return Self::bundled();
         }

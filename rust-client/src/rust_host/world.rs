@@ -36,7 +36,7 @@ pub(crate) mod live_collections;
 #[path = "live_collection_tests.rs"]
 mod live_collection_tests;
 pub(crate) use world_pose_batch::{
-    apply_model_pose, apply_pose_batch, apply_pose_command, pose_events, ModelMove, PoseWrite, EXPLICIT_PIVOT,
+    apply_pose_batch, apply_pose_command, pose_events, PoseWrite, EXPLICIT_PIVOT,
 };
 #[path = "world_frame_poses.rs"]
 mod world_frame_poses;
@@ -334,7 +334,7 @@ impl PendingSets {
         }
     }
 
-    fn replace_fields<V: std::borrow::Borrow<Json>>(&mut self, staged: HashMap<&str, HashMap<&str, (u64, V)>>) {
+    fn replace_fields(&mut self, staged: HashMap<&str, HashMap<&str, (u64, &Json)>>) {
         // Credit every replaced field before charging any new one. Otherwise
         // hash iteration order could evict unrelated fields during a shrink.
         for (&id, fields) in &staged {
@@ -353,7 +353,7 @@ impl PendingSets {
         }
         for (id, fields) in staged {
             for (key, (seq, value)) in fields {
-                self.insert_new(id, key, seq, value.borrow());
+                self.insert_new(id, key, seq, value);
             }
         }
     }
@@ -499,9 +499,6 @@ pub struct World {
     pub tolerate_unknown_sets: bool,
     /// Sets that arrived before their node; replayed once it exists.
     pending_sets: PendingSets,
-    // Snapshot-only Actor sync has no journal from which to recover the
-    // physics mask. Keep it sparse so projected records can remain stubs.
-    pub(super) received_motion_masks: HashMap<Arc<str>, u8>,
     // Tag lists replace one another as a unit, independently of property names.
     pending_tags: PendingSets,
     pending_attributes: PendingSets,
@@ -738,11 +735,6 @@ impl World {
                 if key == "Parent" {
                     Some(json!(self.nodes.parent(id).flatten()))
                 } else {
-                    let key = match key {
-                        "Part0Internal" => "Part0",
-                        "Part1Internal" => "Part1",
-                        _ => key,
-                    };
                     super::joint_graph::property_in_world(self, id, key).ok()
                 }
             })
@@ -863,7 +855,6 @@ impl World {
             nodes: self.nodes.clone(),
             tolerate_unknown_sets: self.tolerate_unknown_sets,
             pending_sets: self.pending_sets.clone(),
-            received_motion_masks: HashMap::new(),
             pending_tags: self.pending_tags.clone(),
             pending_attributes: self.pending_attributes.clone(),
             pending_attribute_maps: self.pending_attribute_maps.clone(),
@@ -1041,9 +1032,7 @@ impl World {
         let mut merged = root.nodes.clone();
         for actor_node in self.nodes.materialized_values() {
             let id = &actor_node.id;
-            if actor_node.local_overrides.is_empty()
-                || root.nodes.live_class_name(id) != Some(actor_node.class_name.as_str())
-            {
+            if !root.nodes.contains_key(id) || actor_node.local_overrides.is_empty() {
                 continue;
             }
             // Root's own record (shared, or an older copy of root's overrides)
@@ -1276,7 +1265,6 @@ impl World {
         let Some(actor_node) = actor_entry
             .peek_node()
             .filter(|node| !node.local_overrides.is_empty())
-            .filter(|node| root.nodes.live_class_name(id) == Some(node.class_name.as_str()))
         else {
             return false;
         };
@@ -1365,7 +1353,6 @@ impl World {
             nodes: NodeMap::with_capacity(node_count),
             tolerate_unknown_sets,
             pending_sets: PendingSets::default(),
-            received_motion_masks: HashMap::new(),
             pending_tags: PendingSets::default(),
             pending_attributes: PendingSets::default(),
             pending_attribute_maps: PendingSets::default(),
@@ -1448,8 +1435,8 @@ impl World {
                 .or_else(|| projected.as_ref().map(ProjectedNode::class_name))
                 .ok_or("world node class_name must be a string")?
                 .to_owned();
-            let name = match received_instance_name(record)? {
-                Some(name) => name.into_owned(),
+            let name = match obj.get("name").and_then(Json::as_str) {
+                Some(name) => name.to_owned(),
                 None => projected
                     .as_ref()
                     .and_then(|p| p.name().ok())
@@ -1476,7 +1463,7 @@ impl World {
             let attributes = create_attributes(record, projected.as_ref());
             let cleared_attributes = clears_shared_attributes(record, projected.as_ref());
             let cleared_tags = clears_shared_tags(record, projected.as_ref());
-            let mut revisions = revisions_from_json(obj.get("property_revisions"));
+            let revisions = revisions_from_json(obj.get("property_revisions"));
             let mut properties = if projected.is_some() {
                 JsonMap::new()
             } else {
@@ -1486,7 +1473,6 @@ impl World {
                     .unwrap_or_default()
             };
             if projected.is_none() {
-                normalize_initial_motion(&mut properties, &mut revisions)?;
                 received_complete_create_defaults(obj, &class_name, &mut properties);
             }
             let collection_tags = create_tags(record, projected.as_ref());
@@ -1910,9 +1896,6 @@ impl World {
             .unwrap_or_default();
         let mut topology_changed = self.received_removal_topology;
         for (index, action) in delta["actions"].as_array().into_iter().flatten().enumerate() {
-            if action["sequence"].as_u64().unwrap_or(0) > before_sequence {
-                super::property_events::record_motion_mask(self, action);
-            }
             if action["sequence"].as_u64().unwrap_or(0) > before_sequence
                 && !matches!(action["kind"].as_str(), Some("remove" | "destroy"))
                 && !noop_topology_sets.contains(&index)
@@ -1966,7 +1949,6 @@ impl World {
     }
 
     fn release_instance_storage(&mut self, id: &str) {
-        self.received_motion_masks.remove(id);
         self.assets.remove(id);
         self.visuals.remove(id);
         self.scrolling.remove(id);
@@ -2021,7 +2003,7 @@ impl World {
         let root = delta.as_object().ok_or("world delta must be an object")?;
         let display = super::camera::display_update(root)?;
         // Stage changes until even the service references have been validated.
-        let mut staged = HashMap::<&str, QueuedFields<'_>>::new();
+        let mut staged = HashMap::<&str, HashMap<&str, (u64, &Json)>>::new();
         let mut rearm_rockets = Vec::new();
         // None cancels a prior queued tag list without declaring an empty known list.
         let mut staged_tags = HashMap::<&str, Option<(u64, &Json)>>::new();
@@ -2154,8 +2136,7 @@ impl World {
                     let saved_tags = self.queued_tags(id_str).filter(|_| !consumed.contains(id_str));
                     let queued_tags = staged_tags.remove(id_str)
                         .map(|update| update.map(|(_, v)| v)).unwrap_or(saved_tags);
-                    let default_tags = a["node"]["collection_tags_origin"] == "constructor_default";
-                    let inherit_tags = queued_tags.is_some() && (default_tags || !record.contains_key("collection_tags"))
+                    let inherit_tags = queued_tags.is_some() && !record.contains_key("collection_tags")
                         && record.get("collection_tags_known").and_then(Json::as_bool) != Some(false);
                     let prior = self.pending_sets.by_id.get(id_str)
                         .filter(|_| !consumed.contains(id_str));
@@ -2164,25 +2145,20 @@ impl World {
                     }
                     if let Some(fields) = prior {
                         for (key, saved) in fields {
-                            early.entry(key.as_ref()).or_insert((saved.sequence, std::borrow::Cow::Borrowed(saved.value.as_ref())));
+                            early.entry(key.as_ref()).or_insert((saved.sequence, saved.value.as_ref()));
                         }
                     }
                     let early_name = early.remove("Name");
                     let early_parent = early.remove("Parent");
-                    let received_name = received_instance_name(&a["node"])?;
-                    let queued_name = early_name.as_ref().and_then(|(_, v)| v.as_str());
-                    let name_str = if a["node"]["_default_name"] == true {
-                        queued_name.or(received_name.as_deref())
-                    } else {
-                        received_name.as_deref().or(queued_name)
-                    }.unwrap_or_else(|| default_instance_name(class_str));
+                    let name_str = record
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .or_else(|| early_name.as_ref()?.1.as_str())
+                        .unwrap_or(class_str);
                     let parent_str = record.get("parent")
-                        .or_else(|| early_parent.as_ref().map(|(_, value)| value.as_ref()))
+                        .or_else(|| early_parent.map(|(_, value)| value))
                         .and_then(|v| v.as_str().or_else(|| v["$ref"].as_str()));
                     let projected = shared.and_then(|v| v.lookup_node(id_str));
-                    // Resolve alternate spellings before losing queue order.
-                    // A create providing any spelling supersedes the whole set.
-                    resolve_queued_aliases(&mut early, &a["node"], projected.as_ref());
                     // A projected create can omit fields sent before its record
                     // existed. Keep only those gaps, never shadow explicit nil.
                     early.retain(|key, _| {
@@ -2190,18 +2166,17 @@ impl World {
                             && !projected.as_ref().is_some_and(|p| p.has_property(key))
                     });
                     let known_flag = create_attributes_known(&a["node"], projected.as_ref());
-                    let default_attrs = a["node"]["attributes_origin"] == "constructor_default";
                     let mut attributes_known = known_flag.unwrap_or(false);
                     // A complete map supersedes all previous values, including
                     // keys absent from it. Partial maps only supersede named keys.
-                    let attr_map = attr_map.filter(|_| default_attrs || !attributes_known);
-                    if attributes_known && !default_attrs {
+                    let attr_map = attr_map.filter(|_| !attributes_known);
+                    if attributes_known {
                         pending_attrs.clear();
                     }
                     let collection_tags_known = inherit_tags || create_tags_known(&a["node"], projected.as_ref());
-                    let inherited = if inherit_tags && (default_tags || !projected.as_ref().is_some_and(|p|
+                    let inherited = if inherit_tags && !projected.as_ref().is_some_and(|p|
                         p.raw().record_field("collection_tags_known") == Some(Json::Bool(true))
-                    )) {
+                    ) {
                         Some(validate_tags(queued_tags.and_then(Json::as_array).unwrap(), true)?)
                     } else { None };
                     let attrs_empty = record
@@ -2261,63 +2236,9 @@ impl World {
                             .unwrap_or_default()
                     };
                     let mut revisions = revisions_from_json(record.get("property_revisions"));
-                    // A mass report and the inputs used to derive it can
-                    // arrive on opposite sides of create. Date the fields in
-                    // the create packet, without overriding explicit revisions
-                    // or stamping later changes already in the shared view.
-                    if !early.is_empty() && class_is_a(class_str, "BasePart") {
-                        let mass_field = |key: &str| {
-                            super::geometry::part_mass_properties::is_input(key)
-                                || matches!(key, "AssemblyMass" | "AssemblyCenterOfMass" | "CenterOfMass" | "UnscaledCofm")
-                        };
-                        let assembly_input = |key: &str| matches!(key,
-                            "Anchored" | "Massless" | "RootPriority" | "CFrame" | "ReplicationPV"
-                            | "Position" | "Orientation" | "Rotation");
-                        // Pose alone can expire the world-space center, not
-                        // the mass. Only track these inputs for assembly reports.
-                        let assembly = ["AssemblyMass", "AssemblyCenterOfMass"].iter().any(|key|
-                            early.contains_key(*key) || record.get("properties").is_some_and(|p| p.get(*key).is_some()));
-                        let relevant = |key: &str| mass_field(key) || (assembly && assembly_input(key));
-                        if early.keys().any(|key| relevant(key)) {
-                            if let Some(fields) = record.get("properties").and_then(Json::as_object) {
-                                for key in fields.keys().filter(|key| relevant(key)) {
-                                    if !revisions.contains_key(key)
-                                        && !projected.as_ref().is_some_and(|p| p.revision(key).ok().flatten().is_some())
-                                    {
-                                        revisions.insert(key.clone(), action_sequence);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Queued fields carry their original sequence. A create
-                    // often omits per-field revisions; its own motion values
-                    // must still outrank older, differently named aliases.
-                    if !early.is_empty()
-                        && (early.contains_key("ReplicationPV") || properties.contains_key("ReplicationPV"))
-                    {
-                        for key in MOTION_FIELDS.into_iter().chain(["ReplicationPV", "Position", "Orientation", "Rotation"]) {
-                            if properties.contains_key(key) && !revisions.contains_key(key) {
-                                revisions.insert(key.to_owned(), action_sequence);
-                            }
-                        }
-                    }
                     for (key, (seq, value)) in early {
                         revisions.insert(key.to_owned(), seq);
-                        properties.insert(key.to_owned(), value.into_owned());
-                    }
-                    // The shared view may omit a pre-create motion packet.
-                    // Keep only its derived fields not supplied by that view.
-                    if properties.contains_key("ReplicationPV") {
-                        normalize_initial_motion(&mut properties, &mut revisions)?;
-                        if let Some(view) = &projected {
-                            for key in MOTION_FIELDS {
-                                if view.has_property(key) || view.property(key)?.is_some() {
-                                    properties.remove(key);
-                                    revisions.remove(key);
-                                }
-                            }
-                        }
+                        properties.insert(key.to_owned(), value.clone());
                     }
                     if projected.is_none() {
                         received_complete_create_defaults(record, &class_name, &mut properties);
@@ -2325,7 +2246,7 @@ impl World {
                     let collection_tags = inherited.unwrap_or_else(|| create_tags(&a["node"], projected.as_ref()));
                     let mut attributes = create_attributes(&a["node"], projected.as_ref());
                     if attr_map.is_some() || !pending_attrs.is_empty() {
-                        attributes_known = merge_early_attributes(&mut attributes, known_flag, default_attrs, attr_map,
+                        attributes_known = merge_early_attributes(&mut attributes, known_flag, attr_map,
                             pending_attrs.iter().map(|(&k, &(_, v))| (k, v)));
                         if attributes.len() > 1024 { return Err("attribute count limit exceeded".into()); }
                     }
@@ -2386,13 +2307,12 @@ impl World {
                             let fields = staged.entry(target_id).or_default();
                             if let Some(map) = set_fields {
                                 for (key, value) in map {
-                                    fields.insert(key, (action_sequence, std::borrow::Cow::Borrowed(value)));
+                                    fields.insert(key, (action_sequence, value));
                                 }
                             }
                             if let (Some(key), Some(value)) = (single_key, single_val) {
-                                fields.insert(key, (action_sequence, std::borrow::Cow::Borrowed(value)));
+                                fields.insert(key, (action_sequence, value));
                             }
-                            queue_motion_samples(fields, action_sequence);
                             continue;
                         }
                         return Err("set references unknown node".to_string());
@@ -2543,16 +2463,6 @@ impl World {
                         }
                         if projected.is_some() {
                             if node.data.is_some() {
-                                for &(class, keys) in received_field_aliases(&node.class_name) {
-                                    if node.revisions.is_empty() { break; }
-                                    if keys.contains(&key.as_str()) && class_is_a(&node.class_name, class) {
-                                        for &other in keys {
-                                            if other != key && node.revisions.remove(other).is_some() {
-                                                node.properties.remove(other);
-                                            }
-                                        }
-                                    }
-                                }
                                 if node.revisions.contains_key(key) {
                                     node.properties.remove(key);
                                 }
@@ -2562,27 +2472,6 @@ impl World {
                         } else {
                             node.properties.insert(key.clone(), value.clone());
                             node.revisions.insert(key.clone(), action_sequence);
-                        }
-                    }
-                    // A later projected PV replaces queued fallback fields
-                    // even though their individual names aren't in this row.
-                    // Keep velocities when the new packet carries only a frame.
-                    if let Some(view) = projected.as_ref().filter(|_| {
-                        fields.contains_key("ReplicationPV") && !node.revisions.is_empty()
-                    }) {
-                        for key in MOTION_FIELDS {
-                            if node.revisions.contains_key(key) && node.properties.local(key).is_some()
-                                && (view.has_property(key) || view.property(key)?.is_some())
-                            {
-                                node.properties.remove(key);
-                                node.revisions.remove(key);
-                            }
-                        }
-                        compact_node_data(node);
-                    }
-                    if projected.is_none() && !keeps_local_pose {
-                        if let Some(pv) = fields.get("ReplicationPV") {
-                            apply_received_motion(node, pv, action_sequence)?;
                         }
                     }
                     if let Some(snapshot) = a.get("attribute_snapshot") {
@@ -2949,9 +2838,9 @@ impl World {
         if self.tolerate_unknown_sets { self.nodes.is_live(id) } else { self.nodes.contains_key(id) }
     }
 
-    pub(super) fn queued_properties(&self, id: &str) -> impl Iterator<Item = (&str, (u64, &Json))> {
+    pub(super) fn queued_properties(&self, id: &str) -> impl Iterator<Item = (&str, &Json)> {
         self.pending_sets.by_id.get(id).into_iter().flatten()
-            .map(|(name, update)| (name.as_ref(), (update.sequence, update.value.as_ref())))
+            .map(|(name, update)| (name.as_ref(), update.value.as_ref()))
     }
 
     pub(super) fn queued_tags(&self, id: &str) -> Option<&Json> {
@@ -3049,11 +2938,11 @@ fn validate_attribute_snapshot(snapshot: &Json) -> Result<(&JsonMap<String, Json
 // A complete create wins outright. A partial create wins by key, followed
 // by individual edits since the last snapshot, then the snapshot itself.
 pub(super) fn merge_early_attributes<'a>(
-    values: &mut JsonMap<String, Json>, flag: Option<bool>, default_attrs: bool, snapshot: Option<&Json>,
+    values: &mut JsonMap<String, Json>, flag: Option<bool>, snapshot: Option<&Json>,
     edits: impl Iterator<Item = (&'a str, &'a Json)>,
 ) -> bool {
-    if flag == Some(true) && !default_attrs { return true; }
-    let mut known = early_attributes_known(flag, default_attrs, snapshot);
+    if flag == Some(true) { return true; }
+    let mut known = flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true));
     let base = snapshot.and_then(|s| s["attributes"].as_object());
     let mut removed = std::collections::HashSet::new();
     for (key, update) in edits {
@@ -3074,15 +2963,6 @@ pub(super) fn merge_early_attributes<'a>(
     }
     if known { values.retain(|_, value| !value.is_null()); }
     known
-}
-
-// An empty constructor map is a complete baseline only when no snapshot arrived.
-pub(super) fn early_attributes_known(flag: Option<bool>, default_attrs: bool, snapshot: Option<&Json>) -> bool {
-    if default_attrs {
-        snapshot.is_none_or(|s| s["attributes_known"] == true)
-    } else {
-        flag.unwrap_or_else(|| snapshot.is_some_and(|s| s["attributes_known"] == true))
-    }
 }
 
 fn validate_tag_snapshot(snapshot: &Json) -> Result<(bool, Vec<String>), String> {
@@ -3225,31 +3105,9 @@ pub fn apply_delta_with_lua(
     let mut destroyed_nodes = Vec::new();
     let collision = super::avatar_collision::prepare(lua,ctx,actions,starting_sequence);
     let mut adopted = Vec::new();
-    // ClassName is immutable. A create that changes it replaces the object,
-    // unlike a same-class refresh. Don't disturb listeners on rejected deltas.
-    let replaced = {
-        let world = ctx.borrow();
-        actions.iter().filter_map(|a| {
-            if a["kind"] != "create" || a["sequence"].as_u64()? <= starting_sequence {
-                return None;
-            }
-            let id = a["node"]["id"].as_str()?;
-            let old = world.nodes.live_class_name(id)?;
-            (old != a["node"]["class_name"].as_str()?
-                && super::signals::has_instance_signals(lua, ctx, id)).then_some(id)
-        }).collect::<std::collections::HashSet<_>>()
-    };
     ctx.borrow_mut()
         .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
-    for id in replaced {
-        super::signals::detach_replaced(lua, ctx, id)?;
-    }
-    super::signals::reopen_created(lua, ctx, actions.iter().filter_map(|a| {
-        if a["kind"] == "create" && a["sequence"].as_u64()? > starting_sequence {
-            a["node"]["id"].as_str()
-        } else { None }
-    }));
     super::services::player_stream::received_settings(
         lua, ctx, delta, actions, starting_sequence, previous_player.as_deref(),
     );
@@ -3323,7 +3181,7 @@ pub fn apply_delta_with_lua(
         health_events.publish(lua, ctx, action_index)?;
         state_events.publish(lua, ctx, action_index)?;
         for id in &destroyed {
-            cleanup_received_destruction(lua, ctx, id);
+            cleanup_destroyed_bindings(lua, ctx, id);
         }
         destroyed_nodes.extend(destroyed);
     }
@@ -3399,9 +3257,6 @@ thread_local! {
 #[derive(Default)]
 struct ActorSyncState {
     root_uid: u64,
-    root_header_epoch: u64,
-    own_header_epoch: u64,
-    root_header_mark: Option<world_nodes::HeaderMark>,
     root_cursor: world_nodes::SyncCursor,
     own_cursor: world_nodes::SyncCursor,
     root_order_epoch: u64,
@@ -3437,9 +3292,6 @@ impl ActorSyncState {
     /// Record where both sides stand once `fork` matches `root`.
     fn positioned(mut self, root: &World, fork: &World) -> Self {
         self.root_uid = root.uid;
-        self.root_header_epoch = root.nodes.header_epoch();
-        self.own_header_epoch = fork.nodes.header_epoch();
-        self.root_header_mark = Some(root.nodes.header_mark());
         self.root_cursor = root.nodes.sync_cursor();
         self.own_cursor = fork.nodes.sync_cursor();
         self.root_order_epoch = root.order_epoch;
@@ -3473,24 +3325,14 @@ fn root_owned_overlay_key(node: &Node, key: &str) -> bool {
             && matches!(key, "MoveDirection" | "__HumanoidMoveInput" | "__HumanoidMoveSequence")
 }
 
-// Solver observations are not Actor edits. Root may have replaced them
-// with received motion, leaving no local frame or velocity at all.
-fn inherited_motion(root: &Node, actor: &Node, key: &str) -> bool {
-    matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation"
-            | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity")
-        && (actor.local_overrides.solver_field(key)
-            || (root.local_revision == actor.local_revision && root.local_overrides.solver_field(key)))
-}
-
 /// Whether `apply_actor_overlay(root_node, actor_node)` would leave root's record
 /// as it is: the Actor holds no write of its own, only root's overrides (the
 /// record it got from root before root replaced it, or its own write after root
 /// committed it). Then the Actor keeps sharing root's record.
 fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
     root_node.local_revision == actor_node.local_revision
-        && actor_node.local_overrides.keys().all(|key| {
-            root_owned_overlay_key(root_node, key) || inherited_motion(root_node, actor_node, key)
-                || root_node.local_overrides.get(key) == actor_node.local_overrides.get(key)
+        && actor_node.local_overrides.iter().all(|(key, value)| {
+            root_owned_overlay_key(root_node, key) || root_node.local_overrides.get(key) == Some(value)
         })
         && (!actor_node.local_overrides.contains_key("Name") || root_node.name == actor_node.name)
         && (!actor_node.local_overrides.contains_key("Parent") || root_node.parent == actor_node.parent)
@@ -3498,11 +3340,11 @@ fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
 
 /// Lay an Actor's overlay onto root's copy of the instance.
 fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
-    for key in actor_node.local_overrides.keys() {
-        if root_owned_overlay_key(node, key) || inherited_motion(node, actor_node, key) {
+    for (key, value) in actor_node.local_overrides.iter() {
+        if root_owned_overlay_key(node, key) {
             continue;
         }
-        node.local_overrides.insert_ref(key, &actor_node.local_overrides[key]);
+        node.local_overrides.insert_ref(key, value);
     }
     if actor_node.local_overrides.contains_key("Name") {
         node.name = actor_node.name.clone();
@@ -3514,17 +3356,15 @@ fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
     compact_node_data(node);
 }
 
-/// Lua name assignment ends at NUL. Use that otherwise unavailable character
-/// to escape invalid bytes without reserving any valid Unicode name.
+/// Name text for name bytes: valid UTF-8 stays as is; each other byte `b` (always
+/// 0x80..=0xFF) becomes the private-use character U+10FF00 + b, which
+/// `name_bytes` turns back into that byte, so a name reads back as assigned.
 pub(crate) fn name_text_from_bytes(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let bytes = &bytes[..end];
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
         for &byte in chunk.invalid() {
-            text.push('\0');
-            text.push(char::from(byte));
+            text.push(char::from_u32(NAME_BYTE_BASE + u32::from(byte)).unwrap_or('\u{FFFD}'));
         }
     }
     text
@@ -3532,48 +3372,30 @@ pub(crate) fn name_text_from_bytes(bytes: &[u8]) -> String {
 
 /// The bytes a name text stands for (see `name_text_from_bytes`).
 pub(crate) fn name_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
-    if !text.as_bytes().contains(&0) {
+    if !text.chars().any(|c| (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&(c as u32))) {
         return std::borrow::Cow::Borrowed(text.as_bytes());
     }
     let mut bytes = Vec::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\0' {
-            if let Some(byte) = chars.next_if(|ch| ('\u{80}'..='\u{ff}').contains(ch)) {
-                bytes.push(byte as u8);
-                continue;
-            }
+    for c in text.chars() {
+        let code = c as u32;
+        if (NAME_BYTE_BASE + 0x80..=NAME_BYTE_BASE + 0xFF).contains(&code) {
+            bytes.push((code - NAME_BYTE_BASE) as u8);
+        } else {
+            let mut buffer = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
         }
-        let mut buffer = [0u8; 4];
-        bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
     }
     std::borrow::Cow::Owned(bytes)
 }
 
+const NAME_BYTE_BASE: u32 = 0x10_FF00;
+
 fn joint_topology_property(key: &str) -> bool {
     matches!(
         key,
-        "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Attachment0"
+        "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1" | "Attachment0"
             | "Attachment1" | "Mode" | "RelativeTo" | "IsKinematic"
     )
-}
-
-// Direct snapshots and create actions may not have passed through the worker
-// normalizer. Keep their property-based names consistent with projected nodes.
-pub(super) fn received_instance_name(record: &Json) -> Result<Option<std::borrow::Cow<'_, str>>, String> {
-    use std::borrow::Cow;
-    if let Some(name) = record.get("name").and_then(Json::as_str) {
-        return Ok(Some(Cow::Borrowed(name)));
-    }
-    match record["properties"].get("Name") {
-        None => Ok(None),
-        Some(Json::String(name)) => Ok(Some(Cow::Borrowed(name))),
-        Some(Json::Object(encoded)) if encoded.len() == 1 && encoded.contains_key("$bytes_hex") => {
-            let hex = encoded["$bytes_hex"].as_str().ok_or("encoded Name bytes must be hexadecimal text")?;
-            rove_client_core::runtime_snapshot::decode_name_hex(hex).map(|name| Some(Cow::Owned(name)))
-        }
-        Some(_) => Err("world Name property must be a string when present".into()),
-    }
 }
 
 fn create_attributes_known(record: &Json, projected: Option<&ProjectedNode>) -> Option<bool> {
@@ -3696,53 +3518,6 @@ fn other_group_format(key: &str) -> Option<&'static str> {
         "CollisionGroupData" => Some("CollisionGroups"),
         _ => None,
     }
-}
-
-// Use the same revision precedence as packed views. Move only the motion
-// record into the decoder; a part may carry large unrelated property maps.
-fn normalize_initial_motion(
-    properties: &mut JsonMap<String, Json>,
-    revisions: &mut super::small_map::SmallMap<u64>,
-) -> Result<(), String> {
-    let Some(pv) = properties.remove("ReplicationPV") else { return Ok(()) };
-    let sequence = revisions.get("ReplicationPV").copied().unwrap_or(0);
-    let mut row = motion_row(pv, sequence)?;
-    properties.insert("ReplicationPV".into(), row.remove("ReplicationPV").unwrap());
-    for key in MOTION_FIELDS {
-        if properties.contains_key(key) && revisions.get(key).copied().unwrap_or(0) >= sequence {
-            continue;
-        }
-        if let Some(value) = row.remove(key) {
-            properties.insert(key.into(), value);
-            revisions.insert(key.into(), sequence);
-        }
-    }
-    Ok(())
-}
-
-pub(super) const MOTION_FIELDS: [&str; 5] = [
-    "CFrame", "AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity",
-];
-
-pub(super) fn motion_row(pv: Json, sequence: u64) -> Result<JsonMap<String, Json>, String> {
-    let mut row = json!({"properties":{}, "property_revisions":{"ReplicationPV":sequence}});
-    row["properties"]["ReplicationPV"] = pv;
-    rove_client_core::runtime_snapshot::normalize_node_values(&mut row, None)?;
-    Ok(std::mem::take(row["properties"].as_object_mut().unwrap()))
-}
-
-// Packed views normalize ReplicationPV on read. A standalone delta has no
-// projected record, so resolve the same aliases while committing the row.
-fn apply_received_motion(node: &mut Node, pv: &Json, sequence: u64) -> Result<(), String> {
-    let mut values = motion_row(pv.clone(), sequence)?;
-    for key in MOTION_FIELDS {
-        if node.revisions.get(key).is_some_and(|rev| *rev >= sequence) { continue; }
-        if let Some(value) = values.remove(key) {
-            node.properties.insert(key.into(), value);
-            node.revisions.insert(key.into(), sequence);
-        }
-    }
-    Ok(())
 }
 
 /// A committed received property supersedes its script value and linked aliases.
@@ -3943,50 +3718,17 @@ pub fn sync_actor_fork_with_lua(
     // Instances this VM listens to: received changes to any other instance fire
     // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
-    let wiring = super::audio_wiring::before_actor_sync(lua, actor_world);
-    let lifecycle;
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
         &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
-    let watches_tags = collection_service.is_some_and(|id| listened.contains(id.as_str()));
-    let mut tag_snapshot = None;
-    let mut property_snapshot = None;
-    let mut collection_events = if watches_tags {
+    let mut collection_events = if collection_service.is_some_and(|id| listened.contains(id.as_str())) {
         super::collection_events::prepare(actor_world, journal, None)
     } else {
         Default::default()
     };
     let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
-    if journal.is_empty() && !listened.is_empty() {
-        let actor = actor_world.borrow();
-        let root = root_world.borrow();
-        let previous = actor.actor_sync.as_ref().filter(|state| state.root_uid == root.uid);
-        if actor.actor_sync_stamp != Some((root.nodes.epoch(), root.node_order.len(),
-            actor.nodes.epoch(), actor.node_order.len()))
-        {
-            attribute_events = super::attribute_events::prepare_snapshot(
-                lua, actor_world, &actor, &root, &listened,
-            );
-            property_snapshot = Some(super::property_events::Snapshot::capture(
-                lua, actor_world, &actor, &root, &listened,
-            ));
-            if watches_tags {
-                let cursors = previous.filter(|state|
-                    state.root_header_epoch == root.nodes.header_epoch()
-                        && state.own_header_epoch == actor.nodes.header_epoch())
-                    .map(|state| (state.own_cursor, state.root_cursor));
-                tag_snapshot = super::collection_events::Snapshot::capture(&actor, &root, cursors);
-            }
-        }
-        if previous.is_none_or(|state| state.root_header_epoch != root.nodes.header_epoch()) {
-            hierarchy_events = super::hierarchy_events::prepare_snapshot(
-                lua, actor_world, &actor, &root, previous.and_then(|state| state.root_header_mark),
-                &actor.local_namespace,
-            )?;
-        }
-    }
     let mut custom = super::custom_events::Replay::prepare(lua, actor_world, journal, actor_world.borrow().sequence);
     let mut health_events = super::humanoid_health::prepare(actor_world, journal, None, &Default::default(), &Default::default());
     let mut state_events = super::humanoid_state::prepare(actor_world, journal, None, &Default::default(), &Default::default(), &mut health_events)?;
@@ -4007,13 +3749,6 @@ pub fn sync_actor_fork_with_lua(
         let mut actor = actor_world.borrow_mut();
         workspace_changed = actor.services.get("Workspace") != root.services.get("Workspace");
         sequence_changed = actor.sequence != root.sequence;
-        lifecycle = if actor.actor_sync.as_ref().is_some_and(|state|
-            state.root_uid == root.uid && state.root_header_epoch == root.nodes.header_epoch())
-        {
-            Default::default()
-        } else {
-            super::signals::actor_lifecycle(lua, actor_world, &actor, &root)
-        };
         if sequence_changed && actor.nodes.is_live(SNAPSHOT_ROOT)
             && (root.nodes.class_count(&["DataModel"]) > 1 || actor.nodes.class_count(&["DataModel"]) > 1)
             && world_globals::preferred_game(&actor) != world_globals::preferred_game(&root)
@@ -4067,17 +3802,7 @@ pub fn sync_actor_fork_with_lua(
             }
         }
         actor.sync_actor_fork(&root);
-        if let Some(snapshot) = property_snapshot {
-            property_events = snapshot.finish(&actor);
-        }
-        if let Some(snapshot) = tag_snapshot {
-            collection_events = snapshot.finish(&actor);
-        }
     }
-    for id in lifecycle.replaced {
-        super::signals::detach_replaced(lua, actor_world, &id)?;
-    }
-    super::signals::reopen_created(lua, actor_world, lifecycle.reopened.iter().map(AsRef::as_ref));
     let game = if loaded || workspace_changed || (sequence_changed && world_globals::root_changed(lua, actor_world)) {
         world_globals::refresh(lua, actor_world, None, true)?
     } else {
@@ -4139,7 +3864,7 @@ pub fn sync_actor_fork_with_lua(
             replay.publish(lua, actor_world, row, &destroyed)?;
         }
         for id in destroyed {
-            cleanup_received_destruction(lua, actor_world, &id);
+            cleanup_destroyed_bindings(lua, actor_world, &id);
         }
         property_events.publish(lua, actor_world, row_index)?;
         health_events.publish(lua, actor_world, row_index)?;
@@ -4148,26 +3873,7 @@ pub fn sync_actor_fork_with_lua(
             super::curves::replay_events(lua, actor_world, row)?;
         }
     }
-    if journal.is_empty() {
-        collection_events.publish(lua, actor_world, 0)?;
-        attribute_events.publish(lua, actor_world, 0)?;
-        for id in hierarchy_events.publish(lua, actor_world, 0)? {
-            cleanup_received_destruction(lua, actor_world, &id);
-        }
-        property_events.publish(lua, actor_world, 0)?;
-    }
-    // Explicit removals already cleaned their listeners. Check the merged
-    // fork, not just root: Actor-local instances are absent from root.
-    for id in lifecycle.removed {
-        if !actor_world.borrow().nodes.is_live(&id)
-            && super::signals::has_instance_signals(lua, actor_world, &id)
-        {
-            super::signals::fire(lua, actor_world, &id, "Destroying", MultiValue::new())?;
-            cleanup_received_destruction(lua, actor_world, &id);
-        }
-    }
     service_moves.sort_unstable();
-    super::audio_wiring::publish(lua, actor_world, wiring)?;
     for (id, old, new) in service_moves {
         super::hierarchy_events::local_parent(lua, actor_world, &id, Some(old), Some(new))?;
     }
@@ -4358,20 +4064,6 @@ fn interned_or_owned_class(class: &str) -> std::borrow::Cow<'static, str> {
         }
     }
     std::borrow::Cow::Owned(class.to_owned())
-}
-
-// Track the properties declared by physics classes, not inherited Instance
-// metadata such as names or tags. This includes legacy BodyMover aliases
-// after the setter has canonicalized them.
-fn actuator_input(class: &str, key: &str) -> bool {
-    // Look up the declaring class once, including inherited controller
-    // properties such as MoveSpeedFactor and sensor update settings.
-    super::reflection::property(class, key).is_some_and(|(owner, _)| {
-        class_chain(owner.name).iter().any(|base| matches!(
-            base.as_str(),
-            "Constraint" | "BodyMover" | "ControllerManager" | "ControllerBase" | "SensorBase"
-        ))
-    })
 }
 
 fn mover_property<'a>(class: &str, key: &'a str) -> &'a str {
@@ -5276,7 +4968,7 @@ fn child_wait_function(lua: &Lua) -> mlua::Result<mlua::Function> {
         return Ok(function.0.clone());
     }
     let register = lua.create_function(
-        |lua, (receiver, name, timeout): (AnyUserData, mlua::LuaString, Value)| {
+        |lua, (receiver, name, timeout): (AnyUserData, String, Value)| {
             let handle = receiver.borrow::<InstanceHandle>().map_err(|_| {
                 mlua::Error::RuntimeError("WaitForChild requires an Instance receiver".into())
             })?;
@@ -5286,7 +4978,6 @@ fn child_wait_function(lua: &Lua) -> mlua::Result<mlua::Function> {
                 Value::Number(n) => Some(n),
                 _ => None,
             };
-            let name = name_text_from_bytes(&name.as_bytes());
             begin_instance_wait(lua, &handle.world, &handle.id, Some(name), timeout)
         },
     )?;
@@ -5687,63 +5378,6 @@ fn session_player_default(world: &World, id: &str, key: &str) -> Option<Json> {
     Some(value.clone())
 }
 
-type FieldAliases = (&'static str, &'static [&'static str]);
-
-pub(super) type QueuedFields<'a> = HashMap<&'a str, (u64, std::borrow::Cow<'a, Json>)>;
-
-// A later PV may update only the frame. Retain each sampled velocity at
-// its own revision, just as for a live part. Already expanded rows and
-// explicit same-packet writes need neither decoding nor replacement.
-pub(super) fn queue_motion_samples(fields: &mut QueuedFields<'_>, sequence: u64) {
-    let Some((seq, pv)) = fields.get("ReplicationPV") else { return };
-    if *seq != sequence { return; }
-    let missing = |key: &str| fields.get(key).is_none_or(|(date, _)| *date < sequence);
-    if !MOTION_FIELDS[1..].iter().any(|key| missing(key)) { return; }
-    let Some(mut row) = motion_row(pv.as_ref().clone(), sequence).ok() else { return };
-    for &key in &MOTION_FIELDS[1..] {
-        if fields.get(key).is_some_and(|(date, _)| *date >= sequence) { continue; }
-        if let Some(value) = row.remove(key) {
-            fields.insert(key, (sequence, std::borrow::Cow::Owned(value)));
-        }
-    }
-}
-
-pub(super) fn resolve_queued_aliases(
-    early: &mut QueuedFields<'_>, node: &Json, projected: Option<&ProjectedNode>,
-) {
-    if early.is_empty() { return; }
-    let Some(class_name) = node["class_name"].as_str() else { return; };
-    for &(class, keys) in received_field_aliases(class_name) {
-        let Some((_,winner)) = keys.iter().rev().copied()
-            .filter_map(|key| early.get(key).map(|(seq,_)| (*seq,key)))
-            .max_by_key(|(seq,_)| *seq) else { continue; };
-        if !class_is_a(class_name, class) { continue; }
-        let supplied = keys.iter().any(|&key| node["properties"].get(key).is_some()
-            || projected.is_some_and(|p| p.has_property(key)));
-        for &key in keys {
-            if supplied || winner != key {
-                early.remove(key);
-            }
-        }
-    }
-}
-
-fn received_field_aliases(class: &str) -> impl Iterator<Item = &'static FieldAliases> + use<> {
-    let movers = if class.starts_with("Body") { super::world_aliases::MOVER_FIELDS } else { &[] };
-    RECEIVED_FIELD_ALIASES.iter().chain(movers).chain(rove_client_core::world::ordered_numeric_aliases(class))
-}
-
-// First spelling wins equal revisions, as in ReadOnlyNode::latest_key.
-const RECEIVED_FIELD_ALIASES: &[FieldAliases] = &[
-    ("Instance", &["Archivable", "archivable"]),
-    ("WeldConstraint", &["Part0Internal", "Part0"]),
-    ("WeldConstraint", &["Part1Internal", "Part1"]),
-    ("Part", &["Shape", "shape"]),
-    ("BasePart", &["MaterialVariant", "MaterialVariantSerialized"]),
-    ("BasePart", &["Color", "Color3uint8"]),
-    ("BasePart", &["CollisionGroup", "CollisionGroupReplicate", "CollisionGroupId"]),
-];
-
 // A numeric membership can precede its group table. Resolve it at read
 // time, and prefer named rows on snapshots where revisions are tied.
 pub(super) fn received_group_id(world: &World, id: &str) -> Option<u8> {
@@ -5755,17 +5389,10 @@ pub(super) fn received_group_id(world: &World, id: &str) -> Option<u8> {
     let key = "CollisionGroupId";
     let value = if let Some(projected) = entry.projected() {
         let raw = projected.raw();
-        if raw.has_property(key) {
-            let name = raw.latest_key("CollisionGroup", "CollisionGroupReplicate");
-            if raw.latest_key(name, key) != key { return None; }
-            raw.property(key)?.as_u64()?
-        } else {
-            let queued = data?.properties.local(key)?;
-            if raw.has_property("CollisionGroup") || raw.has_property("CollisionGroupReplicate") {
-                return None;
-            }
-            queued.as_u64()?
-        }
+        if !raw.has_property(key) { return None; }
+        let name = raw.latest_key("CollisionGroup", "CollisionGroupReplicate");
+        if raw.latest_key(name, key) != key { return None; }
+        raw.property(key)?.as_u64()?
     } else {
         let d = data?;
         let number = d.properties.get(key)?.as_u64()?;
@@ -5783,28 +5410,15 @@ pub(super) fn newer_group_wire(node: &Node) -> bool {
     newer_wire(node, "CollisionGroup", "CollisionGroupReplicate")
 }
 
-pub(super) fn wire_wins_tie(wire: &str) -> bool {
-    matches!(wire, "Part0Internal" | "Part1Internal")
-}
-
-fn projected_wire_wins(p: &ProjectedNode, public: &str, wire: &str) -> bool {
-    if wire_wins_tie(wire) {
-        p.has_property(wire) && p.raw().latest_key(wire, public) == wire
-    } else {
-        p.raw().latest_key(public, wire) == wire
-    }
-}
-
 pub(super) fn newer_wire(node: &Node, public: &str, wire: &str) -> bool {
     if node.local_overrides.contains_key(public) { return false; }
     if let Some(p) = &node.projected {
-        return projected_wire_wins(p, public, wire);
+        return crate::physics_properties::latest_key(p.raw(),public,wire)
+            == wire;
     }
     node.properties.contains_key(wire) &&
         (!node.properties.contains_key(public) ||
-            node.revisions.get(wire) > node.revisions.get(public) ||
-            (wire_wins_tie(wire)
-                && node.revisions.get(wire) == node.revisions.get(public)))
+            node.revisions.get(wire) > node.revisions.get(public))
 }
 
 fn read_entry_property(
@@ -5824,7 +5438,8 @@ fn read_entry_property(
             newer_wire(node, key, wire)
         } else {
             !entry_local_data(entry).is_some_and(|d| d.local_overrides.contains_key(key))
-                && entry.projected().is_some_and(|p| projected_wire_wins(p,key,wire))
+                && entry.projected().is_some_and(|p|
+                    crate::physics_properties::latest_key(p.raw(),key,wire) == wire)
         };
         if use_wire {
             let raw = read_entry_property(world,id,wire,entry)?;
@@ -6518,18 +6133,6 @@ fn workspace_physics_setting(world: &World, key: &str) -> Option<Json> {
     }
 }
 
-/// Extra motion and size fields received before the shared record existed.
-/// Spatial readers must prefer the current projection, including derived
-/// aliases and explicit nil, just like get_property_from_projected.
-pub(super) fn queued_spatial_field<'a>(node: &'a Node, key: &str) -> Option<&'a Json> {
-    let view = node.projected.as_ref()?;
-    let value = node.properties.local(key)?;
-    if view.has_property(key) || view.property(key).ok()?.is_some() {
-        return None;
-    }
-    Some(value)
-}
-
 fn get_property_from_projected(
     world: &World,
     class_name: &str,
@@ -6538,11 +6141,11 @@ fn get_property_from_projected(
     projected: &ProjectedNode,
     key: &str,
 ) -> mlua::Result<Json> {
-    let mut received = projected.property(key).map_err(mlua::Error::RuntimeError)?;
+    let received = projected.property(key).map_err(mlua::Error::RuntimeError)?;
     if received.is_none() && !projected.has_property(key) {
-        // Queued fields are still received data: normalize enum numbers just
-        // as for a value read directly from the shared snapshot.
-        received = local_properties.and_then(|props| props.local(key)).cloned();
+        if let Some(value) = local_properties.and_then(|props| props.local(key)) {
+            return Ok(value.clone());
+        }
     }
     let received = received
         .filter(|value| !value.is_null() || value_object_default(class_name, key).is_none());
@@ -6574,11 +6177,6 @@ fn get_property_from_projected(
         if let Some(value) = projected
             .property(wire_key)
             .map_err(mlua::Error::RuntimeError)?
-            .or_else(|| {
-                let queued = local_properties?.local(wire_key)?;
-                (!projected.has_property(wire_key) && !projected.has_property(key))
-                    .then(|| queued.clone())
-            })
         {
             validate_wire_alias_value(class_name, wire_key, &value)
                 .map_err(mlua::Error::RuntimeError)?;
@@ -6995,14 +6593,9 @@ pub(crate) fn revisions_to_json(revisions: &super::small_map::SmallMap<u64>) -> 
 
 pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> {
     match key {
-        "Archivable" => Some("archivable"),
-        "Color" if class_is_a(class, "BasePart") => Some("Color3uint8"),
-        "Part0" | "Part1" if class == "WeldConstraint" => super::world_aliases::wire_key(class, key),
         "CollisionGroup" if class_is_a(class, "BasePart") => Some("CollisionGroupReplicate"),
         "MaterialVariant" if class_is_a(class, "BasePart") => Some("MaterialVariantSerialized"),
         "Shape" if class_is_a(class, "Part") => Some("shape"),
-        "Value" | "MaxFrictionTorque" | "Heat" | "Size" | "Opacity" | "RiseVelocity"
-        | "RollOffMinDistance" | "RollOffMaxDistance" => super::world_aliases::ordered_numeric_wire(class, key),
         _ => super::world_aliases::mover_wire(class, key),
     }
 }
@@ -7298,13 +6891,7 @@ fn hierarchy_changed(
     super::hierarchy_events::local_parent(lua, ctx, id, old, new)
 }
 
-fn cleanup_received_destruction(lua: &Lua, ctx: &WorldRef, id: &str) {
-    // A destroy and recreate may both be present in one committed batch.
-    let replaced = ctx.borrow().nodes.is_live(id);
-    cleanup_destroyed_bindings(lua, ctx, id, replaced);
-}
-
-fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: bool) {
+fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str) {
     ctx.borrow().debris.forget(id);
     super::engine_methods::forget(lua,id);
     super::player_lifecycle::forget(lua, ctx, id);
@@ -7335,11 +6922,7 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: boo
         ctx.borrow_mut().motion_actions.remove(id);
         ctx.borrow_mut().pointer_impulses.remove(id);
     }
-    if replaced {
-        let _ = super::signals::detach_replaced(lua, ctx, id);
-    } else {
-        let _ = super::signals::cleanup_instance(lua, ctx, id);
-    }
+    let _ = super::signals::cleanup_instance(lua, ctx, id);
 }
 
 fn rocket_rearm_key(key: &str) -> bool {
@@ -7784,30 +7367,6 @@ fn set_property_value_watched(
     }
     let mut mutation = json!({"kind":"set","id":id,"property":key,"value":value});
     if world.local_namespace.starts_with("local:actor:") {
-        if key == "Parent" {
-            mutation["_base_parent"] = json!(old_parent);
-        } else if matches!(
-            key,
-            "PivotOffset" | "PrimaryPart" | "Part0" | "Part1" | "Attachment0" | "Attachment1"
-            | "Anchored" | "Massless" | "RootPriority" | "CanCollide" | "CanTouch" | "CanQuery"
-        ) || (matches!(
-            key,
-            "Size" | "Shape" | "CollisionGroup" | "CollisionGroupId"
-            | "Material" | "MaterialVariant" | "CustomPhysicalProperties"
-        ) && class.as_deref().is_some_and(|c| class_is_a(c, "BasePart")))
-            || (class.as_deref() == Some("MaterialVariant")
-                && matches!(key, "BaseMaterial" | "CustomPhysicalProperties"))
-            // Host workspace settings can change without a node revision.
-            || (class.as_deref() == Some("Workspace") && matches!(
-                key,
-                "Gravity" | "GlobalWind" | "AirDensity" | "AirTurbulenceIntensity"
-                | "FluidForces" | "TouchesUseCollisionGroups"
-                | "FallHeightEnabled" | "FallenPartsDestroyHeight"
-            ))
-            || class.as_deref().is_some_and(|c| actuator_input(c, key))
-        {
-            mutation["_base_physics_input"] = json!(old_value);
-        }
         mutation["_base_local_revision"] = json!(base_local_revision);
         mutation["_result_local_revision"] = json!(revision);
     }
@@ -7827,7 +7386,7 @@ fn set_property_value_watched(
     }
     let changed = !old_value
         .as_ref()
-        .is_some_and(|old| super::property_events::member_equal(class.as_deref().unwrap_or(""), key, old, &value));
+        .is_some_and(|old| super::property_events::property_equal(key, old, &value));
     if key == "CurrentCamera" {
         super::camera::refresh(lua, ctx)?;
     }
@@ -7842,11 +7401,6 @@ fn set_property_value_watched(
     if character_property {
         super::player_lifecycle::local_character(lua, ctx, id, old_value.as_ref(), &value)?;
     } else if changed && key != "Parent" {
-        if class.as_deref() == Some("ControllerPartSensor")
-            && matches!(key, "SensedPart" | "HitFrame" | "HitNormal" | "UpdateType" | "SensorMode")
-        {
-            super::frame_phases::local_physics::manual_contact_changed(lua, ctx, id);
-        }
         if class.as_deref() == Some("RocketPropulsion") && rocket_rearm_key(key) {
             ctx.borrow_mut().rocket_arrivals.remove(id);
         }
@@ -8001,42 +7555,6 @@ pub fn descendants(ctx: &WorldRef, id: &str) -> Vec<String> {
 /// `children` for a World already borrowed.
 pub(crate) fn world_children(world: &World, id: &str) -> Vec<String> {
     world.nodes.children(id, &world.node_order)
-}
-
-// Memoize borrowed parents only. A provisional false breaks cycles; once
-// the walk ends, propagate its result back through just the new entries.
-pub(super) fn ancestor_match<'w, K>(
-    world: &'w World,
-    mut cursor: Option<&'w str>,
-    memo: &mut HashMap<K, bool>,
-    classify: impl Fn(&str, &str) -> Option<bool>,
-) -> bool
-where
-    K: From<&'w str> + std::borrow::Borrow<str> + Eq + std::hash::Hash,
-{
-    let start = cursor;
-    let mut added = 0;
-    let answer = loop {
-        let Some(id) = cursor else { break false };
-        if let Some(&known) = memo.get(id) { break known; }
-        let Some((class, true, parent)) = world.nodes.ancestry_ref(id) else { break false };
-        if let Some(result) = classify(id, class) {
-            memo.insert(id.into(), result);
-            break result;
-        }
-        memo.insert(id.into(), false);
-        added += 1;
-        cursor = parent;
-    };
-    if answer {
-        cursor = start;
-        for _ in 0..added {
-            let Some(id) = cursor else { break };
-            *memo.get_mut(id).unwrap() = true;
-            cursor = world.nodes.ancestry_ref(id).and_then(|(_, _, parent)| parent);
-        }
-    }
-    answer
 }
 
 /// `IsA` on class names.
@@ -8350,8 +7868,11 @@ fn constructor_class(class: &str) -> Option<&'static Json> {
 /// must get it too (Work at a Pizza Place / Grow a Garden read
 /// `Lighting.Blur`, which Rove had named "BlurEffect").
 pub(crate) fn default_instance_name(class: &str) -> &str {
-    // Name lookups alone should not decode a class's full property catalog.
-    rove_client_core::default_names::default_name(class)
+    constructor_catalog::class(class)
+        .and_then(|description| description.get("name"))
+        .and_then(Json::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(class)
 }
 
 fn local_player_constructor() -> &'static Json {
@@ -9464,9 +8985,13 @@ fn remap_clone_refs(
     if let Some(object) = value.as_object_mut() {
         if object.len() == 1 {
             for key in ["$ref", "$instance_handle"] {
-                if let Some(Json::String(id)) = object.get_mut(key) {
-                    if let Some(clone_id) = id_map.get(id.as_str()) {
-                        id.clone_from(clone_id);
+                if let Some(id) = object
+                    .get(key)
+                    .and_then(Json::as_str)
+                    .map(ToOwned::to_owned)
+                {
+                    if let Some(clone_id) = id_map.get(&id) {
+                        object.insert(key.into(), json!(clone_id));
                     }
                     return Ok(());
                 }
@@ -9510,7 +9035,7 @@ pub fn clone_instance_tree(
         if !seen.insert(id.clone()) {
             continue;
         }
-        if respect_archivable && id != root_id && !is_archivable(ctx, &id)? {
+        if respect_archivable && !is_archivable(ctx, &id)? {
             continue;
         }
         let kids = children(ctx, &id);
@@ -9526,14 +9051,6 @@ pub fn clone_instance_tree(
     // copied source IDs large. Neither is needed during the clone peak.
     drop(pending);
     drop(seen);
-    clone_selected(lua, ctx, root_id, selected)
-}
-
-// Only selected instances receive new IDs. References to everything else
-// stay external, including children of an Instance.fromExisting source.
-fn clone_selected(
-    lua: &Lua, ctx: &WorldRef, root_id: &str, selected: Vec<String>,
-) -> mlua::Result<Value> {
     let mut id_map = HashMap::with_capacity(selected.len());
     {
         let mut world = ctx.borrow_mut();
@@ -9587,55 +9104,17 @@ fn clone_selected(
             Some(projected) => super::record_base::base_for(source_id, projected, &properties, defaults),
             None => original.properties.shared().cloned(),
         };
-        // Pre-create receipts live outside the projected record. Copy them
-        // above the shared layer, before local overrides and reference remaps.
-        // A projected value (even nil or a derived field) still wins.
-        if let Some(projected) = &original.projected {
-            for (key, _) in original.revisions.iter() {
-                let Some(value) = original.properties.local(key) else { continue; };
-                if properties.contains_key(key) || projected.has_property(key)
-                    || projected.property(key).map_err(mlua::Error::RuntimeError)?.is_some()
-                {
-                    continue;
-                }
-                properties.insert(key.clone(), value.clone());
-                // Constructor defaults on the clone can otherwise hide a
-                // queued wire-only value such as shape or MaterialVariant.
-                if let Some(public) = super::world_aliases::canonical_key(&original.class_name, key) {
-                    if !properties.contains_key(public) {
-                        if let Ok(value) = get_property(ctx, source_id, public) {
-                            properties.insert(public.into(), value);
-                        }
-                    }
-                }
-            }
-        }
         properties.extend(original.local_overrides.snapshots());
-        if newer_wire(&original, "Archivable", "archivable") {
-            properties.insert("Archivable".into(), get_property(ctx, source_id, "Archivable")?);
-        }
         let keys: &[&str] = match original.class_name.as_ref() {
-            "WeldConstraint" => {
-                // Clones lose revision ordering. Store only the effective
-                // endpoint, including a queued reference or explicit nil.
-                for (key, wire) in [("Part0","Part0Internal"),("Part1","Part1Internal")] {
-                    if let Ok(value) = get_property(ctx, source_id, key) {
-                        properties.remove(wire);
-                        properties.insert(key.into(),value);
-                    }
-                }
-                &[]
-            },
             "BodyForce" => &["Force"],
             "BodyThrust" => &["Force", "Location"],
             "BodyGyro" => &["CFrame", "MaxTorque"],
             "BodyAngularVelocity" => &["AngularVelocity", "MaxTorque"],
             "BodyPosition" => &["Position", "MaxForce"],
             "BodyVelocity" => &["Velocity", "MaxForce"],
-            _ => &["CollisionGroup", "Shape", "MaterialVariant", "Color"],
+            _ => &["CollisionGroup", "Shape", "MaterialVariant"],
         };
-        let numeric = rove_client_core::world::ordered_numeric_aliases(&original.class_name);
-        for key in keys.iter().copied().chain(numeric.iter().map(|(_,pair)| pair[0])) {
+        for &key in keys {
             if latest_wire_alias(key, &original.class_name)
                 .is_some_and(|wire| newer_wire(&original, key, wire))
             {
@@ -9684,14 +9163,9 @@ fn clone_selected(
         for value in properties.values_mut() {
             remap_clone_refs(value, &id_map, 0)?;
         }
-        // The source wrapper is already a private copy. Move its compact
-        // metadata directly instead of serializing and rebuilding each map.
-        let (mut attributes, collection_tags) = original.data.as_mut()
-            .map(|data| (std::mem::take(&mut data.attributes), std::mem::take(&mut data.collection_tags)))
-            .unwrap_or_default();
-        for (_, value) in attributes.iter_mut() {
-            remap_clone_refs(value, &id_map, 1)?;
-        }
+        let attrs = serde_json::to_value(&original.attributes).map_err(mlua::Error::external)?;
+        let mut attributes = attrs;
+        remap_clone_refs(&mut attributes, &id_map, 0)?;
         let parent = if source_id == root_id {
             None
         } else {
@@ -9711,6 +9185,11 @@ fn clone_selected(
             }}));
         }
         let clone_id = id_map[source_id].clone();
+        let collection_tags = original
+            .data
+            .as_mut()
+            .map(|data| std::mem::take(&mut data.collection_tags))
+            .unwrap_or_default();
         // A clone shares its class defaults again instead of keeping the full
         // map built above (identical contents), and reads the values it got
         // from its source from `layer`, or else shares them with the other
@@ -9741,7 +9220,7 @@ fn clone_selected(
             data: crate::rust_host::world::NodeData {
                 properties,
                 local_overrides: Default::default(),
-                attributes,
+                attributes: attributes.as_object().cloned().unwrap_or_default().into(),
                 revisions: Default::default(),
                 local_revision: 0,
                 collection_tags,
@@ -9852,7 +9331,6 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
     let seats = super::seats::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = journal && uses_actor_namespace(ctx);
-    let base_parent = actor_internal_revision.then(|| ctx.borrow().nodes.parent(root_id).flatten());
     let base_revisions = if actor_internal_revision {
         let world = ctx.borrow();
         selected
@@ -9963,7 +9441,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     // Preserve the old ancestry until every descendant's removal event has
     // been queued; detaching the root first loses its ancestors for children.
     for id in &selected {
-        cleanup_destroyed_bindings(lua, ctx, id, false);
+        cleanup_destroyed_bindings(lua, ctx, id);
         ctx.borrow_mut().nodes.destroy_by_script(id);
     }
     if removes_model {
@@ -10000,8 +9478,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     drop(seen);
     if journal {
         let mut mutation = json!({"kind":"destroy","ids":selected});
-        if let Some(parent) = base_parent {
-            mutation["_base_parent"] = json!(parent);
+        if actor_internal_revision {
             mutation["_base_local_revisions"] = Json::Object(base_revisions);
         }
         emit(ctx, "mutations", mutation);
@@ -10381,7 +9858,8 @@ impl InstanceHandle {
             // names are text: such bytes are kept as `name_text_from_bytes` marks.
             Value::String(name) => {
                 let bytes = name.as_bytes();
-                name_text_from_bytes(&bytes[..bytes.len().min(100)])
+                let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+                name_text_from_bytes(&bytes[..end.min(100)])
             }
             other => {
                 return Err(mlua::Error::RuntimeError(format!(
@@ -10466,19 +9944,8 @@ impl UserData for InstanceHandle {
             // Only error paths need the key as text.
             let key_text_of = || raw_key.to_string_lossy().to_string();
             let result = (|| -> mlua::Result<Value> {
-            let raw_key = match raw_key.to_str() {
-                Ok(text) => text,
-                Err(error) => {
-                    let ctx = this.ctx()?;
-                    let name = name_text_from_bytes(&raw_key.as_bytes());
-                    let child = child_for_index(&ctx.borrow(), &this.id, &name);
-                    return match child {
-                        Some(id) => instance(lua, &ctx, &id),
-                        None => Err(error),
-                    };
-                }
-            };
-            let raw_key: &str = raw_key.split_once('\0').map_or(&raw_key, |(prefix, _)| prefix);
+            let raw_key = raw_key.to_str()?;
+            let raw_key: &str = &raw_key;
             let ctx = this.ctx()?;
             // Deprecated spellings (`:clone()`, `:destroy()`, `:getService()`)
             // resolve exactly like the canonical member, including built-in
@@ -11159,9 +10626,6 @@ impl UserData for InstanceHandle {
                 )));
             }
             let key = canonical_member(&class, &raw_key);
-            // A reset is a write, including when a custom setter handles it
-            // before the normal property assignment path.
-            super::reflection::check_property_write(lua, &class, key)?;
             let (default, writable) = constructor_default(&class, key).map_err(|error| {
                 mlua::Error::RuntimeError(format!("ResetPropertyToDefault failed: {error}"))
             })?;
@@ -11201,7 +10665,7 @@ impl UserData for InstanceHandle {
         methods.add_method(
             "FindFirstChild",
             |lua, this, (name, recursive): (RString, RBool)| {
-                let name = name.instance_name(lua, 1)?;
+                let name = name.text(lua, 1)?;
                 let recursive = recursive.get(lua)?;
                 let ctx = this.ctx()?;
                 // Roblox (checked): attributes are no children, so
@@ -11267,11 +10731,10 @@ impl UserData for InstanceHandle {
             name.text(lua, 1)?;
             Err(mlua::Error::RuntimeError("FindFirstDescendant is not enabled".into()))
         });
-        methods.add_method("GetFullName", |lua, this, ()| {
+        methods.add_method("GetFullName", |_, this, ()| {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
-            let path = instance_full_name(&world, &this.id)?;
-            lua.create_string(name_bytes(&path))
+            instance_full_name(&world, &this.id)
         });
         methods.add_method("IsDescendantOf", |lua, this, args: MultiValue| {
             // Roblox (checked): no argument is "Argument 1 missing or nil",
@@ -11380,7 +10843,7 @@ impl UserData for InstanceHandle {
             Ok(is_a(&this.ctx()?, &this.id, &class))
         });
         methods.add_method("FindFirstAncestor", |lua, this, name: RString| {
-            let name = name.instance_name(lua, 1)?;
+            let name = name.text(lua, 1)?;
             let ctx = this.ctx()?;
             let found = {
                 let world = ctx.borrow();
@@ -11670,7 +11133,7 @@ fn enum_property(world: &World, class: &str, key: &str) -> bool {
 }
 
 /// Resolve an enum item by the schema's enum name for `class.key`.
-pub(super) fn enum_item_for(class: &str, key: &str, value: i64) -> Option<Json> {
+fn enum_item_for(class: &str, key: &str, value: i64) -> Option<Json> {
     let enum_name = class_chain(class)
         .iter()
         .find_map(|current| super::enums::property_enum_ref(current, key));
@@ -12173,6 +11636,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     instance_table.set(
         "fromExisting",
         lua.create_function(|lua, args: MultiValue| {
+            use mlua::ObjectLike as _;
             let Some(first) = args.front() else {
                 return Err(mlua::Error::RuntimeError(
                     "missing argument #1 to 'fromExisting' (Instance expected)".into(),
@@ -12184,23 +11648,28 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     luau_typeof(lua, first)
                 )));
             };
-            let Ok(handle) = ud.borrow::<InstanceHandle>() else {
+            if ud.borrow::<InstanceHandle>().is_err() {
                 return Err(mlua::Error::RuntimeError(format!(
                     "invalid argument #1 to 'fromExisting' (Instance expected, got {})",
                     luau_typeof(lua, first)
                 )));
-            };
-            let ctx = handle.ctx()?;
-            let id = handle.id.clone();
-            drop(handle);
-            require_serial(lua, &ctx, "Instance.fromExisting")?;
-            if matches!(ctx.borrow().nodes.class_name(&id), Some("RunService" | "LogService")) {
-                return Ok(Value::Nil);
             }
-            if let Some(message) = locked_instance_error(&ctx, &id, LockedAction::Clone) {
-                return Err(mlua::Error::RuntimeError(message));
+            let archivable: bool = ud.get("Archivable").unwrap_or(true);
+            if !archivable {
+                ud.set("Archivable", true)?;
             }
-            clone_selected(lua, &ctx, &id, vec![id.to_string()])
+            let copy: Value = ud.call_method("Clone", ())?;
+            let copy = copy;
+            if !archivable {
+                ud.set("Archivable", false)?;
+            }
+            if let Value::UserData(c) = &copy {
+                c.call_method::<()>("ClearAllChildren", ())?;
+                if !archivable {
+                    c.set("Archivable", false)?;
+                }
+            }
+            Ok(copy)
         })?,
     )?;
     globals.set("Instance", instance_table)?;
@@ -13438,8 +12907,6 @@ fn assign_declared_type(
             let gui_line_height = key == "LineHeight" && class_is_a(class, "GuiObject");
             Ok(Value::Number(match expected {
                 _ if key == "WinchSpeed" && class == "RopeConstraint" && number < 0.0 => 0.0,
-                _ if class == "ControllerPartSensor" && number < 0.0
-                    && matches!(key, "LadderSearchHeight" | "LadderSearchOffset") => 0.0,
                 _ if gui_text_size => super::enums::roblox_int32(number).clamp(1, 100) as f64,
                 _ if gui_line_height => (number as f32 as f64).clamp(0.0, 3.0),
                 "float" => number as f32 as f64,

@@ -990,58 +990,6 @@ fn status_queries_use_session_values_and_independent_memory_counters() -> Result
 }
 
 #[test]
-fn test_service_session_clock_restarts_and_stays_stopped() -> Result<()> {
-    let (lua, _w) = setup()?;
-    lua.load(r#"
-        local t=game:GetService("TestService")
-        t:StartTestSession()
-        t:StopTestSession()
-        local finished=t:ScopeTime().Elapsed
-        assert(finished>=0)
-        assert(t:getTestSessionProviderStats("Runner").Elapsed==finished)
-        t:StartTestSession()
-        local current=t:ScopeTime().Elapsed
-        assert(current>=0,"previous stop time leaked into the new session")
-        local stats=t:getTestSessionProviderStats("Runner")
-        assert(stats.Active and stats.Elapsed>=current)
-        t:Done()
-        local done=t:ScopeTime().Elapsed
-        t:Done()
-        assert(t:ScopeTime().Elapsed==done)
-        t:StopTestSession()
-        assert(t:ScopeTime().Elapsed==done,"stopping an already finished session changed its duration")
-        t:StartTestSession()
-        assert(not pcall(t.Fail,t,"failed session"))
-        local failed=t:ScopeTime().Elapsed
-        t:StopTestSession()
-        assert(t:ScopeTime().Elapsed==failed and t.ErrorCount==1)
-    "#).exec()
-}
-
-#[test]
-fn test_service_controls_reflect_live_properties_across_sessions() -> Result<()> {
-    let (lua, _w) = setup()?;
-    lua.load(r#"
-        local t=game:GetService("TestService")
-        t:SetTestControl("TestService","Timeout",4)
-        t.Timeout=7
-        t.AutoRuns=false
-        t.SimulateSecondsLag=0.25
-        local controls=t:GetTestControls("TestService")
-        assert(controls.Timeout==7 and not controls.AutoRuns and controls.SimulateSecondsLag==0.25)
-        controls.Timeout=99
-        assert(t.Timeout==7)
-        t:StartTestSession()
-        local ok,live=t:FetchTestControlsAsync("TestService")
-        assert(ok and live.Timeout==t.Timeout and live.AutoRuns==false)
-        assert(t:GetTestControlSchema("TestService").Timeout.Default==10)
-        t:ResetTestControl("TestService","Timeout")
-        assert(t.Timeout==10 and t:GetTestControls("TestService").Timeout==10)
-        t:StopTestSession()
-    "#).exec()
-}
-
-#[test]
 fn profiles_control_resets_and_threshold_failures() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(
@@ -2970,73 +2918,6 @@ fn public_catalog_decodes_typed_fields_and_unblocks_all_waiters() -> Result<()> 
 }
 
 #[test]
-fn marketplace_pages_use_display_names_without_overriding_explicit_masks() -> Result<()> {
-    let (lua,w) = setup()?;
-    world::set_engine_property(&w,"game","GameId",json!(301),None)?;
-    w.borrow_mut().snapshot["client_api"] = json!({
-        "developerProducts":{"301":{"data":[
-            {"productId":10,"displayName":"Coins","priceInRobux":0},
-            {"ProductId":11,"Name":null,"DisplayName":"Masked"},
-            {"ProductId":12,"DisplayName":"Old","displayName":"New"}
-        ],"nextPageCursor":"tail"}},
-        "developerProductPages":{"301":{"tail":{"data":[
-            {"productId":13,"DisplayName":"Paint","PriceInRobux":7},
-            {"productId":14,"DisplayName":"Foreign","UniverseId":302}
-        ]}}}
-    });
-    lua.load(r#"
-        local m=game:GetService("MarketplaceService")
-        local rows=m:GetDeveloperProductsAsync():GetCurrentPage()
-        assert(#rows==2 and rows[1].Name=="Coins" and rows[2].Name=="Paint")
-        for _,row in rows do
-            local info=m:GetProductInfoAsync(row.ProductId,Enum.InfoType.Product)
-            assert(info.Name==row.Name and info.PriceInRobux==row.PriceInRobux)
-        end
-        for _,id in {11,12,14} do assert(not pcall(m.GetProductInfo,m,id,Enum.InfoType.Product)) end
-    "#).exec()?;
-    w.borrow_mut().snapshot["client_api"] = json!({
-        "developerProducts":{"301":[10,11,12,{"ProductId":13,"DisplayName":"Fresh"}]},
-        "productInfo":{"Product":{
-            "10":{"displayName":"Coins","priceInRobux":0},
-            "11":{"DisplayName":"Wrong","targetId":12},
-            "12":{"DisplayName":"Foreign","universeId":302},
-            "13":{"Name":"Old","priceInRobux":7}
-        }}
-    });
-    lua.load(r#"
-        local rows=game.MarketplaceService:GetDeveloperProductsAsync():GetCurrentPage()
-        assert(#rows==2 and rows[1].Name=="Coins" and rows[1].PriceInRobux==0)
-        assert(rows[2].Name=="Fresh" and rows[2].PriceInRobux==7)
-    "#).exec()
-}
-
-#[test]
-fn marketplace_host_fields_accept_consistent_aliases_only() -> Result<()> {
-    let (lua,w) = setup()?;
-    w.borrow_mut().snapshot["client_api"] = json!({"productInfo":{"GamePass":{
-        "12":{"gamePassId":12,"displayName":"Access","productId":123,"assetId":99,
-            "isForSale":false,"isLimited":true,"created":"yesterday","sales":0,
-            "priceStatus":"OffSale","hasVerifiedBadge":true,"owned":true,
-            "creator":{"name":"Studio","creatorType":"Group","creatorTargetId":7}},
-        "13":{"gamePassId":13,"name":"Other","IsForSale":true,"isForSale":false,
-            "Sales":9,"sales":3,"Created":"A","created":"B","priceInRobux":-1},
-        "14":{"GamePassId":14,"gamePassId":15,"Name":"Wrong"}
-    }}});
-    lua.load(r#"
-        local m=game:GetService("MarketplaceService")
-        local kind=Enum.InfoType.GamePass
-        local p=m:GetProductInfo(12,kind)
-        assert(p.Name=="Access" and p.GamePassId==12 and p.AssetId==99 and p.ProductId==123)
-        assert(p.IsForSale==false and p.IsLimited and p.Created=="yesterday" and p.Sales==0)
-        assert(p.PriceStatus=="OffSale" and p.Creator.CreatorTargetId==7)
-        assert(p.owned==nil and p.Owned==nil and p.hasVerifiedBadge==nil)
-        local q=m:GetProductInfoAsync(13,kind)
-        assert(q.IsForSale==nil and q.Sales==nil and q.Created==nil and q.PriceInRobux==nil)
-        assert(not pcall(m.GetProductInfo,m,14,kind))
-    "#).exec()
-}
-
-#[test]
 fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
     use crate::rust_host::web_lookup::{set_fetch, Fetch, Request};
     use std::sync::Arc;
@@ -3045,11 +2926,11 @@ fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
         fn fetch(&self, req: &Request) -> std::result::Result<serde_json::Value, String> {
             Ok(match req.url() {
                 "https://apis.roblox.com/game-passes/v1/game-passes/42/product-info" =>
-                    json!({"targetId":42,"productId":100,"name":"Access","priceInRobux":5,"Owned":true}),
+                    json!({"TargetId":42,"ProductId":100,"Name":"Access","PriceInRobux":5,"Owned":true}),
                 "https://apis.roblox.com/game-passes/v1/game-passes/43/product-info" =>
                     json!({"TargetId":42,"ProductId":43,"Name":"Wrong pass"}),
                 "https://apis.roblox.com/developer-products/v1/developer-products/42/details" =>
-                    json!({"productId":42,"displayName":"Paint","universeId":301,"priceInRobux":3}),
+                    json!({"ProductId":42,"DisplayName":"Paint","UniverseId":301,"PriceInRobux":3}),
                 "https://apis.roblox.com/developer-products/v1/developer-products/43/details" =>
                     json!({"ProductId":43,"Name":"Wrong game","UniverseId":302}),
                 "https://apis.roblox.com/developer-products/v1/developer-products/44/details" =>

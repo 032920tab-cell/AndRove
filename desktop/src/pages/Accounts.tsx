@@ -300,17 +300,46 @@ function EditAccounts({ targets, onClose, groups, onRemove }: { targets: Account
   const [note, setNote] = useState("");
   const [group, setGroup] = useState("");
   const [color, setColor] = useState("");
+  const [device, setDevice] = useState("macos");
+  const [ProxyEnabled, SetProxyEnabled] = useState(false);
+  const [ProxyProtocol, SetProxyProtocol] = useState("http");
+  const [ProxyHost, SetProxyHost] = useState("");
+  const [ProxyPort, SetProxyPort] = useState(8080);
+  const [ProxyUsername, SetProxyUsername] = useState("");
+  const [ProxyPassword, SetProxyPassword] = useState("");
+  const [ProxyPasswordTouched, SetProxyPasswordTouched] = useState(false);
+  const [ProxyPath, SetProxyPath] = useState("");
+  const [ProxyRemoteDns, SetProxyRemoteDns] = useState(true);
   useEffect(() => {
     if (!targets) return;
     setAlias(single?.alias ?? "");
     setNote(single?.note ?? "");
     setGroup(single?.group ?? (targets.every((t) => t.group === targets[0].group) ? targets[0].group : ""));
     setColor(single?.color ?? "");
+    setDevice((single?.device as string) || "macos");
+    const Proxy = single?.proxy;
+    SetProxyEnabled(!!Proxy?.Enabled);
+    SetProxyProtocol((Proxy?.Protocol as string) || "http");
+    SetProxyHost(Proxy?.Host ?? "");
+    SetProxyPort(Proxy?.Port && Proxy.Port > 0 ? Proxy.Port : 8080);
+    SetProxyUsername(Proxy?.Username ?? "");
+    SetProxyPassword("");
+    SetProxyPasswordTouched(false);
+    SetProxyPath(Proxy?.Path ?? "");
+    SetProxyRemoteDns(Proxy?.RemoteDns ?? true);
   }, [targets, single]);
   const save = async () => {
     if (!targets) return;
     const patch: Record<string, unknown> = { group, color };
-    if (single) Object.assign(patch, { alias, note });
+    if (single) {
+      Object.assign(patch, { alias, note, device });
+      const ProxyPatch: Record<string, unknown> = {
+        Enabled: ProxyEnabled, Protocol: ProxyProtocol, Host: ProxyHost.trim(),
+        Port: Number(ProxyPort) || 0, Username: ProxyUsername, Path: ProxyPath, RemoteDns: ProxyRemoteDns,
+      };
+      if (ProxyPasswordTouched) ProxyPatch.Password = ProxyPassword;
+      patch.proxy = ProxyPatch;
+    }
     try {
       setAccounts(await call<Account[]>("accounts_update", { ids: targets.map((t) => t.id), patch }));
       onClose();
@@ -352,6 +381,57 @@ function EditAccounts({ targets, onClose, groups, onRemove }: { targets: Account
           <span>Note</span>
           <textarea className="textarea" rows={3} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Anything you want to remember" style={{ fontFamily: "var(--font)", fontSize: 13.5 }} />
         </label>
+      )}
+      {single && (
+        <label className="field">
+          <span>Device (User-Agent)</span>
+          <select className="input" value={device} onChange={(e) => setDevice(e.target.value)}>
+            <option value="windows">Windows (WindowsPlayer)</option>
+            <option value="macos">macOS (MacPlayer)</option>
+            <option value="android">Android (AndroidApp)</option>
+            <option value="ios">iOS (iPhoneApp)</option>
+          </select>
+        </label>
+      )}
+      {single && (
+        <div className="field" style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+          <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+            <span style={{ fontWeight: 600 }}>Proxy (this profile only)</span>
+            <label className="row" style={{ gap: 8 }}>
+              <input type="checkbox" checked={ProxyEnabled} onChange={(e) => SetProxyEnabled(e.target.checked)} />
+              <span className="muted">enabled</span>
+            </label>
+          </div>
+          <label className="field"><span>Protocol</span>
+            <select className="input" value={ProxyProtocol} onChange={(e) => SetProxyProtocol(e.target.value)} disabled={!ProxyEnabled}>
+              <option value="http">HTTP</option><option value="https">HTTPS</option>
+              <option value="socks5">SOCKS5</option><option value="socks4">SOCKS4</option>
+            </select>
+          </label>
+          <div className="row" style={{ gap: 10 }}>
+            <label className="field" style={{ flex: 2 }}><span>Host / IP</span>
+              <input className="input" value={ProxyHost} onChange={(e) => SetProxyHost(e.target.value)} disabled={!ProxyEnabled} />
+            </label>
+            <label className="field" style={{ flex: 1 }}><span>Port</span>
+              <input className="input" type="number" min={1} max={65535} value={ProxyPort} onChange={(e) => SetProxyPort(Number(e.target.value) || 0)} disabled={!ProxyEnabled} />
+            </label>
+          </div>
+          <div className="row" style={{ gap: 10 }}>
+            <label className="field" style={{ flex: 1 }}><span>Username</span>
+              <input className="input" value={ProxyUsername} onChange={(e) => SetProxyUsername(e.target.value)} disabled={!ProxyEnabled} autoComplete="off" />
+            </label>
+            <label className="field" style={{ flex: 1 }}><span>Password</span>
+              <input className="input" type="password" value={ProxyPassword} onChange={(e) => { SetProxyPassword(e.target.value); SetProxyPasswordTouched(true); }} disabled={!ProxyEnabled} autoComplete="new-password" />
+            </label>
+          </div>
+          <label className="field"><span>Path</span>
+            <input className="input" value={ProxyPath} onChange={(e) => SetProxyPath(e.target.value)} disabled={!ProxyEnabled} />
+          </label>
+          <label className="row" style={{ gap: 8, marginTop: 6 }}>
+            <input type="checkbox" checked={ProxyRemoteDns} onChange={(e) => SetProxyRemoteDns(e.target.checked)} disabled={!ProxyEnabled} />
+            <span className="muted">Resolve DNS through the proxy (SOCKS5)</span>
+          </label>
+        </div>
       )}
     </Modal>
   );

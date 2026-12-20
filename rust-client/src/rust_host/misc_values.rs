@@ -1455,9 +1455,6 @@ fn strict_collision_group(value: Value) -> Result<String> {
     let text = s
         .to_str()
         .map_err(|_| err("invalid CollisionGroup name"))?;
-    checked_group_name(&text)
-}
-fn checked_group_name(text: &str) -> Result<String> {
     if text.is_empty() || text.len() > 100 || text.as_bytes().contains(&0) {
         return Err(err("invalid CollisionGroup name"));
     }
@@ -1686,48 +1683,21 @@ fn parse_ids(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     };
     let owner = w.upgrade().ok_or_else(|| err("world released"))?;
     let mut ids = Vec::new();
-    collect_filter_ids(&t, &owner, &mut ids, 0, &mut Default::default())?;
+    collect_filter_ids(&t, &owner, &mut ids, 0)?;
     validate_world_ids(&ids, w)?;
     Ok(ids)
 }
 /// Roblox's reading of a filter list (checked): the array items 1..#t in
 /// order, nils skipped, nested tables flattened, keyed entries ignored;
 /// anything else in the array is refused.
-fn collect_filter_ids(
-    t: &mlua::Table,
-    owner: &WorldRef,
-    ids: &mut Vec<String>,
-    depth: usize,
-    seen: &mut std::collections::HashMap<usize, Option<(std::ops::Range<usize>, usize)>>,
-) -> Result<usize> {
+fn collect_filter_ids(t: &mlua::Table, owner: &WorldRef, ids: &mut Vec<String>, depth: usize) -> Result<()> {
     if depth > 64 {
         return Err(err("spatial query filter limit exceeded"));
     }
-    // Only nested tables need memoization. None marks a table on the
-    // current path. Keep subtree height so sharing can't bypass depth limits.
-    let key = t.to_pointer() as usize;
-    let start = ids.len();
-    if depth != 0 {
-        if let Some(entry) = seen.get(&key) {
-            let Some((range, height)) = entry else {
-                return Err(err("spatial query filter limit exceeded"));
-            };
-            if depth + height > 64 || start + range.len() > 4096 {
-                return Err(err("spatial query filter limit exceeded"));
-            }
-            ids.extend_from_within(range.clone());
-            return Ok(*height);
-        }
-        seen.insert(key, None);
-    }
-    let mut height = 0;
     for index in 1..=t.raw_len() {
         match t.raw_get::<Value>(index)? {
             Value::Nil => {}
-            Value::Table(inner) => {
-                let child = collect_filter_ids(&inner, owner, ids, depth + 1, seen)?;
-                height = height.max(child + 1);
-            }
+            Value::Table(inner) => collect_filter_ids(&inner, owner, ids, depth + 1)?,
             x => {
                 let id = world::instance_id_in(&x, owner)
                     .ok_or_else(|| err("Invalid value type; table must only contain Instances and other tables"))?;
@@ -1738,10 +1708,7 @@ fn collect_filter_ids(
             }
         }
     }
-    if depth != 0 {
-        seen.insert(key, Some((start..ids.len(), height)));
-    }
-    Ok(height)
+    Ok(())
 }
 fn parse_ids_single_or_table(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     if let Some(id) = world::instance_id(&v) {
@@ -1858,19 +1825,16 @@ fn dec_query(lua: &Lua, j: &Json) -> Result<Value> {
     };
     let parse = |k: &str| b.get(k).ok_or_else(|| err(format!("missing {k}")));
     let list = |k: &str| -> Result<Vec<String>> {
-        let values = parse(k)?
+        Ok(parse(k)?
             .as_array()
-            .ok_or_else(|| err("invalid filter"))?;
-        if values.len() > 4096 {
-            return Err(err("spatial query filter limit exceeded"));
-        }
-        values.iter()
+            .ok_or_else(|| err("invalid filter"))?
+            .iter()
             .map(|x| {
                 x.as_str()
                     .map(str::to_owned)
                     .ok_or_else(|| err("invalid filter id"))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?)
     };
     let legacy = list("legacy")?;
     let include = if parse("include")?.is_null() {
@@ -1888,36 +1852,33 @@ fn dec_query(lua: &Lua, j: &Json) -> Result<Value> {
         .map(|w| w.clone())
         .ok_or_else(|| err("spatial query params require a World"))?;
     let weak = Rc::downgrade(&context);
-    for ids in [Some(&legacy), include.as_ref(), exclude.as_ref()].into_iter().flatten() {
-        validate_world_ids(ids, &weak)?;
-    }
-    let boolean = |key: &str| parse(key)?.as_bool().ok_or_else(|| err(format!("invalid {key}")));
-    let number = |key: &str| parse(key)?.as_f64().filter(|n| n.is_finite())
-        .ok_or_else(|| err(format!("invalid {key}")));
-    let filter_type = parse("filter_type")?.as_i64().filter(|&v| matches!(v, 0 | 1))
-        .ok_or_else(|| err("invalid FilterType"))?;
-    let margin = number("margin")?;
-    let size_gradient = number("size_gradient")?;
-    if margin < 0. { return Err(err("invalid Margin")); }
-    if size_gradient < -1. { return Err(err("invalid SizeGradient")); }
+    let all_ids = legacy
+        .iter()
+        .chain(include.iter().flatten())
+        .chain(exclude.iter().flatten())
+        .cloned()
+        .collect::<Vec<_>>();
+    validate_world_ids(&all_ids, &weak)?;
     let p = QueryParams {
         world: weak,
-        filter_type: filter_type as i32,
+        filter_type: parse("filter_type")?.as_i64().unwrap_or(0) as i32,
         legacy: legacy.into(),
         include: include.map(Into::into),
         exclude: exclude.map(Into::into),
-        respect: boolean("respect_can_collide")?,
-        brute: boolean("brute_force")?,
-        group: checked_group_name(parse("collision_group")?.as_str()
-            .ok_or_else(|| err("invalid CollisionGroup name"))?)?,
-        ignore_water: boolean("ignore_water")?,
-        margin,
-        size_gradient,
+        respect: parse("respect_can_collide")?.as_bool().unwrap_or(false),
+        brute: parse("brute_force")?.as_bool().unwrap_or(false),
+        group: parse("collision_group")?
+            .as_str()
+            .unwrap_or("Default")
+            .into(),
+        ignore_water: parse("ignore_water")?.as_bool().unwrap_or(false),
+        margin: parse("margin")?.as_f64().unwrap_or(0.),
+        size_gradient: parse("size_gradient")?.as_f64().unwrap_or(0.),
         max_parts: parse("max_parts")?
             .as_i64()
-            .ok_or_else(|| err("invalid MaxParts"))?
+            .unwrap_or(0)
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-        tolerance: number("tolerance")?.clamp(0., 0.05),
+        tolerance: parse("tolerance")?.as_f64().unwrap_or(0.),
     };
     if j.get("$overlap_params").is_some() {
         Ok(Value::UserData(lua.create_userdata(OverlapParamsValue(p))?))

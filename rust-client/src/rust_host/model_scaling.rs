@@ -723,7 +723,6 @@ fn apply(
     root: &str,
     target: f64,
     replay: Option<ScaleCache>,
-    replay_revisions: Option<(&WorldRef, &Json, &mut HashMap<(String, u64), u64>)>,
 ) -> mlua::Result<()> {
     // Roblox's message (checked: ScaleTo(0)).
     if !target.is_finite() || target <= 0. {
@@ -949,7 +948,6 @@ fn apply(
         let w = ctx.borrow();
         Some(
             json!({"kind":"model_scale","id":root,"target":target,"sequence":w.sequence,
-            "_batch_results":batch_results(ctx, &writes),
             "reads":reads,
             "baseline":old.as_deref()}),
         )
@@ -957,9 +955,6 @@ fn apply(
         None
     };
     let changes = world::apply_scale_batch(ctx, &writes, state, command)?;
-    if let Some((actor, results, revisions)) = replay_revisions {
-        reconcile_batch(ctx, actor, &writes, results, revisions);
-    }
     world::pose_events(lua, ctx, changes)
 }
 
@@ -968,7 +963,6 @@ pub(crate) fn replay_scale(
     root: &WorldRef,
     actor: &WorldRef,
     row: &Json,
-    revisions: &mut HashMap<(String, u64), u64>,
 ) -> mlua::Result<bool> {
     let id = row["id"]
         .as_str()
@@ -1019,7 +1013,7 @@ pub(crate) fn replay_scale(
     } else {
         Some(serde_json::from_value(row["baseline"].clone()).map_err(mlua::Error::external)?)
     };
-    apply(lua, root, id, target, cache, Some((actor, &row["_batch_results"], revisions)))?;
+    apply(lua, root, id, target, cache)?;
     Ok(true)
 }
 
@@ -1039,7 +1033,7 @@ pub(super) fn install(ctx: &WorldRef) {
             Some(Value::Integer(v)) => *v as f64,
             _ => return Err(err("ScaleTo expects one positive finite number")),
         };
-        apply(lua, ctx, id, target, None, None)?;
+        apply(lua, ctx, id, target, None)?;
         Ok(MultiValue::new())
     });
     world::register_getter(ctx, "Scale", |_, ctx, id| {

@@ -449,14 +449,6 @@ impl RuntimeDeltaNormalizer {
                     let node = action
                         .get_mut("node")
                         .ok_or("create action node is missing")?;
-                    // Both worker formats synthesize a display name. Let the host
-                    // distinguish that fallback from an explicit rename on creation.
-                    if source_node.get("name").is_none()
-                        && source_node["properties"].get("Name").is_none()
-                        && !record.world_delta.has_shared_field(action_index, "Name")
-                    {
-                        node["_default_name"] = Value::Bool(true);
-                    }
                     // Mirror canonical creation semantics before compacting the
                     // VM view. Explicit malformed blobs must remain unknown.
                     let mut fresh_origin_cached: Option<bool> = None;
@@ -477,7 +469,6 @@ impl RuntimeDeltaNormalizer {
                             let attr_blob = post_node.property("AttributesReplicate");
                             let fresh_attrs = attr_blob.is_none()
                                 && !node_obj.contains_key("attributes_known")
-                                && !node_obj.contains_key("attributes")
                                 && is_fresh_complete(node_obj);
                             apply_creation_attributes(node_obj, attr_blob.as_ref(), fresh_attrs);
 
@@ -498,7 +489,6 @@ impl RuntimeDeltaNormalizer {
                                 );
                                 node_obj.extend(snap);
                             } else if !node_obj.contains_key("attributes_known")
-                                && !node_obj.contains_key("attributes")
                                 && is_fresh_complete(node_obj)
                             {
                                 apply_creation_attributes(node_obj, None, true);
@@ -1560,27 +1550,6 @@ mod tests {
             regions: vec![],
             metadata: vec![],
             property_changes: vec![],
-        }
-    }
-
-    #[test]
-    fn complete_creation_preserves_partial_attribute_map_in_both_worker_formats() {
-        let schema = schema();
-        let mut normalizer = RuntimeDeltaNormalizer::new(&schema).unwrap();
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
-        let before = store.view();
-        let receipt = record(json!({"version":1,"delta":true,"sequence":1,"actions":[
-            {"sequence":1,"kind":"create","id":"p","node":{"id":"p","class_name":"Part",
-             "received_creation_complete":true,"attributes":{"Score":42},"properties":{}}}]}),1);
-        store.apply_delta(&receipt.world_delta).unwrap();
-        let full = normalizer.normalize(&before, &receipt, false).unwrap();
-        let compact = normalizer.normalize_for_shared_view(&before, &store.view(), &receipt, false).unwrap();
-        for result in [full, compact] {
-            let node = &result.worker_delta["actions"][0]["node"];
-            assert_eq!(node["attributes"], json!({"Score":42}));
-            assert_eq!(node["_default_name"], true);
-            assert!(node.get("attributes_known").is_none());
-            assert!(node.get("attributes_origin").is_none());
         }
     }
 

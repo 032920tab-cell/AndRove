@@ -347,7 +347,14 @@ impl Air {
         let mut node = Some(target.to_owned());
         while let Some(id) = node {
             if world::is_a(ctx,&id,"BasePart") {
-                let flow = sub3(local.wind, air_point_velocity(ctx, &id, pos));
+                let velocity = read_vec3_prop(ctx,&id,"AssemblyLinearVelocity").unwrap_or_default();
+                let spin = read_vec3_prop(ctx,&id,"AssemblyAngularVelocity").unwrap_or_default();
+                let flow = if spin == ZERO {
+                    sub3(local.wind,velocity)
+                } else {
+                    let center = geometry::assembly_center_for_motion(ctx,&id).unwrap_or(pos);
+                    sub3(local.wind,add3(velocity,cross3(spin,sub3(pos,center))))
+                };
                 return Some(len3(flow));
             }
             if id == root { break; }
@@ -592,35 +599,18 @@ fn evaluate(
         read_part_size(ctx, &part).ok_or_else(|| err("Missing part size"))?,
         0.5,
     );
-    let vector = |i: usize| {
-        let Some(Value::Vector(v)) = args.get(i) else { return Err(err("Expected a Vector3 velocity")); };
-        let xyz = [v.x(),v.y(),v.z()];
-        if !xyz.iter().all(|x| x.is_finite()) { return Err(err("Expected a finite velocity")); }
-        Ok(xyz.map(f64::from))
-    };
-    let velocity = vector(0)?;
-    let spin = vector(1)?;
-    let Some(frame @ Value::UserData(ud)) = args.get(2) else { return Err(err("Expected a CFrame")); };
-    let cf = crate::rust_host::cframe::userdata_value(ud).map_err(|_| err("Expected a CFrame"))?;
-    let (pos, rot) = if cf.rotation_known {
-        if !cf.position.iter().chain(cf.rotation.iter()).all(|n| n.is_finite()) {
-            return Err(err("Expected a finite frame"));
-        }
-        (cf.position, cf.rotation)
-    } else {
-        parse_cframe_json(&values::to_json(lua, frame)?).ok_or_else(|| err("Expected a finite frame"))?
-    };
+    let arg =
+        |i: usize| values::to_json(lua, args.get(i).ok_or_else(|| err("Missing fluid input"))?);
+    let vector =
+        |i| parse_vec3_any(Some(&arg(i)?)).ok_or_else(|| err("Expected a finite velocity"));
+    let (pos, rot) = parse_cframe_json(&arg(2)?).ok_or_else(|| err("Expected a finite frame"))?;
     let ws = ctx
         .borrow()
         .services
         .get("Workspace")
         .cloned()
         .ok_or_else(|| err("No Workspace"))?;
-    // Explicit poses still have a valid air field when the parent chain
-    // is streaming. Use workspace time as for an unparented part.
-    let root = joint_graph::sensor_root(ctx, &part)?;
-    // The requested velocity, pressure arm and torque refer to the pose
-    // origin. Live assembly samples instead use their mass center.
+    let root = joint_graph::container(ctx, &part, false)?;
     let mut load = Load::default();
     load.sample(
         ctx,
@@ -630,12 +620,12 @@ fn evaluate(
         half,
         rot,
         ZERO,
-        velocity,
-        spin,
+        vector(0)?,
+        vector(1)?,
     );
     let mut out = MultiValue::new();
     for v in [load.force, load.torque, load.center()] {
-        out.push_back(Value::Vector(mlua::Vector::new(v[0] as f32,v[1] as f32,v[2] as f32)));
+        out.push_back(values::from_json(lua, &vec_json(v))?);
     }
     Ok(out)
 }
@@ -721,44 +711,21 @@ fn activity(lua: &Lua, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
         return false;
     };
     let scan = workspace_scan(ctx, &state.0, root);
-    // Start with moving candidates so idle scenes need no graph walk.
-    // Only the root may have received the latest local velocity; any
-    // member of that body can be inside the probe.
+    // A conveyor can have nonzero assembly velocity even though its
+    // unanchored children are held fixed by a remote weld. Only walk
+    // rigid links for moving candidates that actually overlap the sensor.
     let mut pins = WakePins::default();
     if let Some(scene) = state.0.borrow().scene.as_ref().filter(|scene|
         scene.topology.get() == joint_graph::Graph::topology_mark(ctx))
     {
         pins.cached = Some((scan.clone(), scene.clone()));
     }
-    let moving = |part: &str| ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
-        .iter().any(|key| read_vec3_prop(ctx, part, key).is_some_and(non_zero_vec3));
-    let graph = std::cell::OnceCell::new();
-    let mut seen = HashSet::default();
-    let mut members = Vec::new();
     scan.parts.iter().any(|p| {
-        let id = p.as_ref();
-        let received = ctx.borrow().nodes.server_owned(id) == Some(true);
-        if (!received && seen.contains(id)) || read_bool(ctx,id,"Anchored") != Some(false) || !moving(id) {
-            return false;
-        }
-        // As in GetVelocityAtPosition, a received part owns its observation.
-        // The visited set only covers the local members' shared motion.
-        if received {
-            if activity_overlap(ctx,id,&bounds,&region,&mut pins) { return true; }
-            if seen.contains(id) { return false; }
-        }
-        let graph = graph.get_or_init(|| joint_graph::Graph::build(ctx,joint_graph::Scope::Rigid).ok());
-        if let Some(g) = graph.as_ref().filter(|g| g.incident.contains_key(id)) {
-            if g.connected_into(id, &mut seen, &mut members).is_ok() && !members.is_empty() {
-                let local = |part: &&str| ctx.borrow().nodes.server_owned(part) == Some(false);
-                let mut parts = std::iter::once(id).chain(members.iter().copied()).filter(local).peekable();
-                if parts.peek().is_none() { return false; }
-                let source = choose_assembly_root(ctx,id,&members);
-                if !moving(&source) || !pins.free(ctx,&source) { return false; }
-                return parts.any(|part| activity_overlap(ctx,part,&bounds,&region,&mut pins));
-            }
-        }
-        !received && activity_overlap(ctx,id,&bounds,&region,&mut pins)
+        read_bool(ctx, p, "Anchored") == Some(false)
+            && ["AssemblyLinearVelocity", "AssemblyAngularVelocity"]
+                .iter()
+                .any(|key| read_vec3_prop(ctx, p, key).is_some_and(non_zero_vec3))
+            && activity_overlap(ctx, p, &bounds, &region, &mut pins)
     })
 }
 
@@ -784,31 +751,8 @@ fn activity_overlap(ctx: &world::WorldRef, id: &str, bounds: &Aabb3,
     }).unwrap_or(true)
 }
 
-fn air_motion(ctx: &world::WorldRef, part: &str) -> (V, V) {
-    (read_vec3_prop(ctx,part,"AssemblyLinearVelocity").unwrap_or_default(),
-     read_vec3_prop(ctx,part,"AssemblyAngularVelocity").unwrap_or_default())
-}
-
-fn air_point_velocity(ctx: &world::WorldRef, part: &str, pos: V) -> V {
-    geometry::velocity_at_point(ctx, part, pos).unwrap_or_else(|_| {
-        // A partial snapshot can still supply linear motion without a
-        // complete mass report or both velocity fields.
-        let members = geometry::mass_assembly_members(ctx, part).unwrap_or_default();
-        let root = (!members.is_empty()).then(|| geometry::mass_assembly_root(ctx, &members, part).ok())
-            .flatten();
-        let root = root.as_deref().unwrap_or(part);
-        let source = if ctx.borrow().nodes.server_owned(part) == Some(true) { part } else { root };
-        let (v, w) = air_motion(ctx, source);
-        if w == ZERO { return v; }
-        let center = geometry::assembly_center_for_members(ctx,part,&members)
-            .or_else(|| read_part_frame(ctx,root).map(|frame| frame.0))
-            .unwrap_or(pos);
-        add3(v,cross3(w,sub3(pos,center)))
-    })
-}
-
 fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
-    let root = joint_graph::sensor_root(ctx, id)?;
+    let root = joint_graph::container(ctx, id, false)?;
     let at = time(lua, ctx, root.as_deref());
     // A workspaceSettings patch can change the air field without a node
     // write or a clock tick, including between two reads of one sensor.
@@ -841,11 +785,20 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
         let mut buoyancy = ZERO;
         let mut torque = ZERO;
         if let (Some(part), Some(root)) = (part.filter(|p| world::is_a(ctx, p, "BasePart")), root) {
+            let motion = || (
+                read_vec3_prop(ctx, &part, "AssemblyLinearVelocity").unwrap_or_default(),
+                read_vec3_prop(ctx, &part, "AssemblyAngularVelocity").unwrap_or_default(),
+            );
             if class == "AtmosphereSensor" {
+                let (v, w) = motion();
                 let pos = read_part_frame(ctx, &part).unwrap_or_default().0;
                 let local = Air::read(ctx, &root).at(pos, at);
                 density = local.density;
-                relative = sub3(local.wind, air_point_velocity(ctx, &part, pos));
+                relative = sub3(local.wind, v);
+                if w != ZERO {
+                    let center = geometry::assembly_center_for_motion(ctx, &part).unwrap_or(pos);
+                    relative = sub3(relative, cross3(w, sub3(pos, center)));
+                }
             } else if class == "FluidForceSensor" {
                 let terrain = ctx
                     .borrow()
@@ -859,49 +812,34 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
                 let air = Air::simulation(ctx, &root);
                 // Still publish zero loads below to clear previous readings.
                 if air.is_some() || !terrain.is_empty() {
+                    let (v, w) = if air.is_some() { motion() } else { (ZERO, ZERO) };
                     let members = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid)?
                         .connected(&part, true)?;
-                    // Local members share one root motion. Received members
-                    // carry their own observations, independent of which
-                    // member hosts the sensor. Resolve the root only if used.
-                    let source = std::cell::OnceCell::new();
-                    let root_part = || source.get_or_init(||
-                        geometry::mass_assembly_root(ctx, &members, &part).ok()
-                    ).as_deref().unwrap_or(&part);
-                    let local_motion = std::cell::OnceCell::new();
-                    // Missing received mass must not put the torque origin
-                    // at a different location for every sensor in the weld.
                     let center = geometry::assembly_center_for_members(ctx, &part, &members)
-                        .or_else(|| read_part_frame(ctx, root_part()).map(|frame| frame.0))
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| read_part_frame(ctx, &part).unwrap_or_default().0);
                     let gravity = if !terrain.is_empty() { read_gravity(ctx, &root) } else { 0. };
-                    for p in std::iter::once(&part).chain(&members) {
-                        let aerodynamic = air.filter(|_| read_bool(ctx, p, "EnableFluidForces") != Some(false));
+                    for p in std::iter::once(part).chain(members) {
+                        let aerodynamic = air.filter(|_| read_bool(ctx, &p, "EnableFluidForces") != Some(false));
                         if aerodynamic.is_none() && terrain.is_empty() { continue; }
                         let (Some((pos, rot)), Some(size)) =
-                            (read_part_frame(ctx, p), read_part_size(ctx, p))
+                            (read_part_frame(ctx, &p), read_part_size(ctx, &p))
                         else {
                             continue;
                         };
                         let half = scale3(size, 0.5);
-                        let shape = geometry::simulation_shape(&ctx.borrow(), p);
+                        let shape = geometry::simulation_shape(&ctx.borrow(), &p);
                         if let Some(air) = aerodynamic {
                             let local = air.at(pos, at);
-                            let (v, w) = if members.is_empty() || ctx.borrow().nodes.server_owned(p) == Some(true) {
-                                air_motion(ctx, p)
-                            } else {
-                                *local_motion.get_or_init(|| air_motion(ctx, root_part()))
-                            };
-                            load.sample(ctx, p, &local, shape, half, rot, sub3(pos, center), v, w);
+                            load.sample(ctx, &p, &local, shape, half, rot, sub3(pos, center), v, w);
                         }
                         if !terrain.is_empty() {
-                            let wet=physics_water::pool_sample(ctx,&terrain,p,shape,pos,&rot,half,None).1;
+                            let wet=physics_water::pool_sample(ctx,&terrain,&p,shape,pos,&rot,half,None).1;
                             if wet.fraction > 0. {
                                 let force = [
                                     0.,
                                     gravity
                                         * wet.fraction
-                                        * geometry::part_mass_properties::volume(ctx, p, size),
+                                        * geometry::part_mass_properties::volume(ctx, &p, size),
                                     0.,
                                 ];
                                 buoyancy = add3(buoyancy, force);
@@ -973,104 +911,6 @@ thread_local! {
 #[cfg(test)]
 mod checks {
     use super::*;
-    #[test]
-    fn sensors_clear_and_recover_across_unresolved_world_ancestry() {
-        let (lua, ctx, _) = tests::setup_world(vec![
-            json!({"id":"carrier","class_name":"Folder","name":"Carrier","parent":"ws"})
-        ]);
-        lua.load(r#"
-            workspace.GlobalWind = Vector3.xAxis * 7
-            workspace.Gravity = 100
-            workspace.Terrain:FillBlock(CFrame.new(2,22,2), Vector3.one*16, Enum.Material.Water)
-            local p = Instance.new("Part", workspace.Carrier)
-            p.Position = Vector3.new(2,22,2)
-            p.Size = Vector3.one*2
-            local force = Instance.new("FluidForceSensor", p)
-            local wet = Instance.new("BuoyancySensor", p)
-            local air = Instance.new("AtmosphereSensor", p)
-            local activity = Instance.new("PhysicsActivitySensor", workspace.Carrier)
-            local foot = Instance.new("Part", workspace.Carrier)
-            foot.Position = Vector3.new(40, 3, 0)
-            local ground = Instance.new("ControllerPartSensor", foot)
-            ground.SearchDistance = 6
-            function checkGround(connected)
-                ground:Sense()
-                assert(ground.SensedPart == (connected and workspace.Baseplate or nil))
-            end
-            function evaluateLoad()
-                return force:EvaluateAsync(Vector3.xAxis*20, Vector3.zero, CFrame.identity)
-            end
-            local baseline = table.pack(evaluateLoad())
-            function checkLoad()
-                local load = table.pack(evaluateLoad())
-                assert(load.n == 3 and load[1].Magnitude > 0)
-                for i = 1, 3 do assert(load[i] == baseline[i]) end
-            end
-            function checkWorld(connected)
-                force:Sense()
-                air:Sense()
-                activity:Sense()
-                assert(wet.FullySubmerged == connected)
-                assert(math.abs(force.BuoyancyForce.Y - (connected and 800 or 0)) < .01)
-                assert(air.RelativeWindVelocity.X == (connected and 7 or 0))
-                if not connected then assert(not activity.Active) end
-                checkGround(connected)
-                checkLoad()
-            end
-            checkWorld(true)
-        "#).exec().unwrap();
-        let parent = |id: &str| {
-            ctx.borrow_mut().nodes.get_mut("carrier").unwrap().parent = Some(id.into());
-        };
-        parent("streaming");
-        assert!(joint_graph::container(&ctx, "carrier", false).is_err());
-        lua.load("checkWorld(false)").exec().unwrap();
-        parent("ws");
-        lua.load("checkWorld(true)").exec().unwrap();
-        ctx.borrow_mut().nodes.get_mut("carrier").unwrap().destroyed = true;
-        lua.load("checkWorld(false)").exec().unwrap();
-        ctx.borrow_mut().nodes.get_mut("carrier").unwrap().destroyed = false;
-        lua.load("checkWorld(true)").exec().unwrap();
-        parent("carrier");
-        for call in ["checkWorld(false)", "checkGround(false)", "checkLoad()"] {
-            assert!(lua.load(call).exec().unwrap_err().to_string().contains("cycle"));
-        }
-    }
-
-    #[test]
-    fn sensor_banks_reuse_unchanged_readings_and_refresh_after_edits() {
-        let (lua, ctx, _) = tests::setup_world(Vec::new());
-        ensure_state(&lua).borrow_mut().ensure_world(&ctx);
-        lua.load(r#"
-            local p=Instance.new("Part",workspace)
-            p.Anchored=true
-            p.Position=Vector3.new(2,22,2)
-            local bank={}
-            for i=1,24 do
-                bank[i]={Instance.new("AtmosphereSensor",p),Instance.new("BuoyancySensor",p)}
-            end
-            function readBank(wind,wet)
-                for _,pair in bank do
-                    assert(pair[1].RelativeWindVelocity.X==wind)
-                    assert(pair[2].FullySubmerged==wet)
-                end
-            end
-            readBank(0,false)
-            readBank(0,false)
-        "#).exec().unwrap();
-        SAMPLES.with(|n| n.set(0));
-        buoyancy_sensor::PROBES.with(|n| n.set(0));
-        lua.load("for i=1,32 do readBank(0,false) end").exec().unwrap();
-        assert_eq!((SAMPLES.with(|n| n.get()), buoyancy_sensor::PROBES.with(|n| n.get())), (0,0));
-        lua.load(r#"
-            workspace.GlobalWind=Vector3.xAxis*7
-            workspace.Terrain:FillBlock(CFrame.new(2,22,2),Vector3.one*16,Enum.Material.Water)
-            readBank(7,true)
-            workspace.Terrain:Clear()
-            readBank(7,false)
-        "#).exec().unwrap();
-    }
-
     #[test]
     fn alternating_environment_sensors_keep_time_and_terrain_current() {
         let (lua, ctx, _) = tests::setup_world(Vec::new());
@@ -1189,162 +1029,6 @@ mod checks {
             s.Position=v(6,30,0)
             assert(s.Active,"solid rim")
         "#).exec().unwrap();
-    }
-
-    #[test]
-    fn partial_rotating_weld_uses_root_origin_until_mass_arrives() {
-        let (lua,ctx,_) = tests::setup_world(vec![json!({
-            "id":"hub","class_name":"Part","name":"Hub","parent":"ws",
-            "received_creation_complete":true,"properties":{
-                "Anchored":false,"Massless":false,"RootPriority":20,"Size":{"$vector3":[4,2,2]},
-                "Shape":{"$enum":{"type":"PartType","value":1}},
-                "CFrame":{"$cframe":{"position":[5,20,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
-                "AssemblyLinearVelocity":{"$vector3":[4,0,0]},
-                "AssemblyAngularVelocity":{"$vector3":[0,2,0]}
-            }
-        })]);
-        lua.load(r#"
-            local hub=workspace.Hub
-            local tip=Instance.new("Part",workspace)
-            tip.Name="WindTip"
-            tip.Size=hub.Size
-            tip.Position=Vector3.new(25,20,0)
-            local link=Instance.new("WeldConstraint",tip)
-            link.Part0,link.Part1=hub,tip
-            local wind=Instance.new("AtmosphereSensor",tip)
-            assert(tip.AssemblyRootPart==hub)
-            assert(wind.RelativeWindVelocity==Vector3.new(-4,0,40),tostring(wind.RelativeWindVelocity))
-        "#).exec().unwrap();
-        let tip = ctx.borrow().nodes.class_ids("Part").into_iter()
-            .find(|id| world::get_property(&ctx,id,"Name").unwrap()=="WindTip").unwrap();
-        assert_eq!(air_point_velocity(&ctx,&tip,[27.,20.,0.]), [4.,0.,-44.]);
-        lua.load(r#"
-            local hub,tip=workspace.Hub,workspace.WindTip
-            local wind=tip:FindFirstChildOfClass("AtmosphereSensor")
-            hub.CustomPhysicalProperties=PhysicalProperties.new(.7,.3,.5)
-            tip.CustomPhysicalProperties=hub.CustomPhysicalProperties
-            assert(wind.RelativeWindVelocity==Vector3.new(-4,0,20))
-            assert(wind.RelativeWindVelocity==-tip:GetVelocityAtPosition(tip.Position))
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn mixed_weld_loads_sum_each_members_observed_motion() {
-        let (lua,ctx,_) = tests::setup_world(vec![json!({
-            "id":"hub","class_name":"Part","name":"Hub","parent":"ws",
-            "received_creation_complete":true,"properties":{
-                "Anchored":false,"Massless":false,"RootPriority":0,"Size":{"$vector3":[4,2,2]},
-                "Material":{"$enum":{"type":"Material","value":256}},
-                "Shape":{"$enum":{"type":"PartType","value":1}},
-                "CFrame":{"$cframe":{"position":[0,20,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
-                "AssemblyLinearVelocity":{"$vector3":[4,0,0]},
-                "AssemblyAngularVelocity":{"$vector3":[0,0,0]}
-            }
-        })]);
-        world::set_engine_property(&ctx,"ws","FluidForces",
-            json!({"$enum":{"type":"FluidForces","value":1}}),None).unwrap();
-        lua.load(r#"
-            local hub=workspace.Hub
-            local tip=Instance.new("Part",workspace)
-            tip.Size=hub.Size
-            tip.Position=Vector3.new(20,20,0)
-            tip.RootPriority=40
-            tip.AssemblyLinearVelocity=Vector3.zAxis*8
-            local a=Instance.new("FluidForceSensor",hub)
-            local b=Instance.new("FluidForceSensor",tip)
-            local fa,fb=a.Force,b.Force
-            assert(fa.X<0 and fb.Z<0)
-            local link=Instance.new("WeldConstraint",tip)
-            link.Part0,link.Part1=hub,tip
-            assert(tip.AssemblyRootPart==tip)
-            assert(hub:GetVelocityAtPosition(hub.Position)==Vector3.xAxis*4)
-            assert(tip:GetVelocityAtPosition(tip.Position)==Vector3.zAxis*8)
-            assert((a.Torque-b.Torque).Magnitude<1e-5,"different torque origins without mass")
-            assert((a.Force-fa-fb).Magnitude<1e-5 and (b.Force-fa-fb).Magnitude<1e-5)
-            hub.CustomPhysicalProperties=PhysicalProperties.new(0.7,0.3,0.5)
-            tip.CustomPhysicalProperties=hub.CustomPhysicalProperties
-            assert(math.abs(tip.AssemblyCenterOfMass.X-10)<1e-4)
-            for _,sensor in {a,b} do
-                assert((sensor.Force-fa-fb).Magnitude<1e-5,tostring(sensor.Force))
-                assert(math.abs(sensor.Torque.Y+10*fb.Z)<1e-4,tostring(sensor.Torque))
-            end
-            tip.EnableFluidForces=false
-            assert((a.Force-fa).Magnitude<1e-5 and (b.Force-fa).Magnitude<1e-5)
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn activity_keeps_received_observations_separate_from_local_weld_motion() {
-        let (lua,ctx,_) = tests::setup_world(vec![json!({
-            "id":"hub","class_name":"Part","name":"Hub","parent":"ws",
-            "received_creation_complete":true,"properties":{
-                "Anchored":false,"Massless":false,"RootPriority":20,"Size":{"$vector3":[4,2,2]},
-                "CFrame":{"$cframe":{"position":[0,20,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
-                "AssemblyLinearVelocity":{"$vector3":[4,0,0]},
-                "AssemblyAngularVelocity":{"$vector3":[0,0,0]}
-            }
-        })]);
-        assert_eq!(ctx.borrow().nodes.server_owned("hub"),Some(true));
-        lua.load(r#"
-            local hub=workspace.Hub
-            local tip=Instance.new("Part",workspace)
-            tip.Position=Vector3.new(30,20,0)
-            local link=Instance.new("WeldConstraint",tip)
-            link.Part0,link.Part1=hub,tip
-            probe=Instance.new("PhysicsActivitySensor",workspace)
-            probe.Size=Vector3.one*2
-            probe.Position=tip.Position
-            assert(tip.AssemblyRootPart==hub and tip:GetVelocityAtPosition(tip.Position).X==4)
-            assert(probe.Active,"moving received root did not reach local member")
-            tip.RootPriority=40
-            assert(tip.AssemblyRootPart==tip and tip:GetVelocityAtPosition(tip.Position)==Vector3.zero)
-            assert(not probe.Active,"stationary local root inherited received motion")
-            probe.Position=Vector3.new(0,20,0)
-            assert(probe.Active,"lost received motion")
-            tip.AssemblyLinearVelocity=Vector3.yAxis*8
-            assert(probe.Active)
-            probe.Position=tip.Position
-            assert(probe.Active)
-            link.Enabled=false
-            assert(probe.Active)
-            link.Enabled=true
-            probe.Position=Vector3.new(0,20,0)
-        "#).exec().unwrap();
-        world::set_engine_property(&ctx,"hub","AssemblyLinearVelocity",vec_json(ZERO),None).unwrap();
-        lua.load("assert(not probe.Active, 'local motion leaked into stationary received part')").exec().unwrap();
-    }
-
-    #[test]
-    fn activity_resolves_remote_root_velocity_without_stale_member_motion() {
-        let (lua, ctx, _) = tests::setup_world(vec![]);
-        lua.load(r#"
-            hub=Instance.new("Part",workspace)
-            hub.Name="Hub"
-            hub.RootPriority=30
-            hub.Position=Vector3.new(0,20,0)
-            tip=Instance.new("Part",workspace)
-            tip.Name="Tip"
-            tip.Position=Vector3.new(30,20,0)
-            weld=Instance.new("WeldConstraint",hub)
-            weld.Part0,weld.Part1=hub,tip
-            probe=Instance.new("PhysicsActivitySensor",workspace)
-            probe.Position=tip.Position
-            probe.Size=Vector3.one*2
-            assert(not probe.Active)
-        "#).exec().unwrap();
-        let write = |name:&str, key:&str, velocity:V| {
-            let id = ctx.borrow().nodes.class_ids("Part").into_iter()
-                .find(|id| world::get_property(&ctx,id,"Name").unwrap()==name).unwrap();
-            world::set_engine_property(&ctx,&id,key,vec_json(velocity),None).unwrap();
-        };
-        for key in ["AssemblyLinearVelocity","AssemblyAngularVelocity"] {
-            write("Hub",key,[0.,3.,0.]);
-            lua.load("assert(probe.Active, 'moving root outside probe')").exec().unwrap();
-            write("Hub",key,ZERO);
-            write("Tip",key,[1.,0.,0.]);
-            lua.load("assert(not probe.Active, 'stale tip velocity')").exec().unwrap();
-            write("Tip",key,ZERO);
-        }
     }
 
     #[test]
@@ -1477,37 +1161,6 @@ mod checks {
     }
 
     #[test]
-    fn explicit_wedge_loads_agree_with_live_loads_after_origin_shift() {
-        let (lua,ctx,_) = tests::setup_world(vec![]);
-        world::set_engine_property(&ctx,"ws","FluidForces",
-            json!({"$enum":{"type":"FluidForces","value":1}}),None).unwrap();
-        lua.load(r#"
-            local v=Vector3.new
-            for _,class in {"WedgePart","CornerWedgePart"} do
-                local p=Instance.new(class,workspace)
-                p.Size=v(4,6,8)
-                local s=Instance.new("FluidForceSensor",p)
-                local velocity=v(13,-5,17)
-                for _,pose in {CFrame.new(0,20,0),CFrame.new(7,31,6)*CFrame.Angles(.3,-.6,.2)} do
-                    for _,spin in {Vector3.zero,v(1,3,-4)} do
-                        p.CFrame=CFrame.new(40,0,0)
-                        local arm=pose:VectorToWorldSpace(-p.CenterOfMass)
-                        local force,torque,center=s:EvaluateAsync(velocity+spin:Cross(arm),spin,pose)
-                        assert(p.Position.X==40)
-                        p.CFrame=pose
-                        p.AssemblyLinearVelocity=velocity
-                        p.AssemblyAngularVelocity=spin
-                        assert((s.Force-force).Magnitude<1e-4,class.." force")
-                        assert((s.Torque-torque-arm:Cross(force)).Magnitude<1e-4,class.." torque")
-                        assert((s.CenterOfPressure-center-arm).Magnitude<1e-4,class.." pressure")
-                    end
-                end
-                p:Destroy()
-            end
-        "#).exec().unwrap();
-    }
-
-    #[test]
     fn evaluation_yields_and_preserves_each_requested_load() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
         lua.load(
@@ -1519,10 +1172,6 @@ mod checks {
             local call=f.EvaluateAsync
             assert(call==f.EvaluateAsync)
             assert(not pcall(call,p,Vector3.one,Vector3.zero,CFrame.identity))
-            assert(not pcall(call,f,{1,2,3},Vector3.zero,CFrame.identity))
-            assert(not pcall(call,f,Vector3.zero,{0,0,0},CFrame.identity))
-            assert(not pcall(call,f,Vector3.zero,Vector3.zero,{position={0,0,0}}))
-            assert(not pcall(call,f,Vector3.new(math.huge,0,0),Vector3.zero,CFrame.identity))
             results={}
             for i=1,2 do
                 task.spawn(function()
@@ -2230,42 +1879,6 @@ mod checks {
             assert(localFluid.Force == Vector3.zero)
             workspace.GlobalWind = -Vector3.zAxis * 10
             assert((localWeather.RelativeWindVelocity + b.AssemblyLinearVelocity - workspace.GlobalWind).Magnitude < 0.001)
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn sensors_follow_root_only_motion_updates_and_root_changes() {
-        let (lua, ctx, _) = tests::setup_world(vec![]);
-        world::set_engine_property(&ctx, "ws", "FluidForces",
-            json!({"$enum":{"type":"FluidForces","value":1}}), None).unwrap();
-        lua.load(r#"
-            a,b = Instance.new("Part",workspace), Instance.new("Part",workspace)
-            a.Name="MovingHub"
-            a.Position,b.Position = Vector3.zero,Vector3.yAxis*10
-            a.RootPriority = 10
-            wind = Instance.new("AtmosphereSensor",b)
-            load = Instance.new("FluidForceSensor",b)
-            ref = Instance.new("FluidForceSensor",a)
-            assert(wind.RelativeWindVelocity==Vector3.zero and load.Force==Vector3.zero)
-            weld = Instance.new("WeldConstraint",a)
-            weld.Part0,weld.Part1=a,b
-            assert(b.AssemblyRootPart==a)
-        "#).exec().unwrap();
-        let hub = ctx.borrow().nodes.class_ids("Part").into_iter()
-            .find(|id| world::get_property(&ctx,id,"Name").unwrap()=="MovingHub").unwrap();
-        world::set_engine_property(&ctx,&hub,"AssemblyLinearVelocity",vec_json([20.,0.,0.]),None).unwrap();
-        world::set_engine_property(&ctx,&hub,"AssemblyAngularVelocity",vec_json([0.,0.,2.]),None).unwrap();
-        lua.load(r#"
-            assert(b:GetVelocityAtPosition(b.Position)==Vector3.xAxis*10)
-            assert(wind.RelativeWindVelocity==-Vector3.xAxis*10,tostring(wind.RelativeWindVelocity))
-            assert(ref.Force.Magnitude>0 and (load.Force-ref.Force).Magnitude<.0001)
-            assert(ref.Torque.Magnitude>0 and (load.Torque-ref.Torque).Magnitude<.0001)
-            b.RootPriority=20
-            assert(a.AssemblyRootPart==b)
-            assert(wind.RelativeWindVelocity==-b:GetVelocityAtPosition(b.Position))
-            assert((load.Force-ref.Force).Magnitude<.0001)
-            weld:Destroy()
-            assert(wind.RelativeWindVelocity==-b:GetVelocityAtPosition(b.Position))
         "#).exec().unwrap();
     }
 

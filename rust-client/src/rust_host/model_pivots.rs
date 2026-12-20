@@ -103,35 +103,7 @@ impl Frame {
     // large inverse translation can erase the spacing between nearby parts.
     fn move_from(self, source: Self) -> mlua::Result<impl Fn(Frame) -> mlua::Result<Frame>> {
         let delta = self.mul(Frame { p: [0.; 3], ..source }.inv())?;
-        Ok(move |member: Frame| {
-            let relative = member.relative_to(source.p);
-            let mut pose = super::super::cframe::compose_roblox(&delta.value(), &relative.value());
-            for (i, out) in pose.position.iter_mut().enumerate() {
-                // A distant target can cancel the rotated offset, exposing
-                // coordinates lost even before the float32 composition.
-                if out.is_finite() && delta.p[i].abs() <= out.abs() * 1024. {
-                    continue;
-                }
-                let mut sum = delta.p[i];
-                let mut tail = 0.;
-                for j in 0..3 {
-                    let r = delta.r[3 * i + j];
-                    for x in [member.p[j], -source.p[j]] {
-                        let term = r * x;
-                        let next = sum + term;
-                        tail += if sum.abs() >= term.abs() {
-                            (sum - next) + term
-                        } else {
-                            (term - next) + sum
-                        };
-                        tail += r.mul_add(x, -term);
-                        sum = next;
-                    }
-                }
-                *out = (sum + tail) as f32 as f64;
-            }
-            Self::from_cf(&pose)
-        })
+        Ok(move |member: Frame| delta.mul(member.relative_to(source.p)))
     }
 
     // Cache the inverse basis, not an inverse translation rounded in world space.
@@ -697,162 +669,20 @@ fn records(ctx: &WorldRef, ids: &[String], legacy: bool) -> mlua::Result<Vec<Rec
             frame: pose,
         });
     }
-    // The hierarchy determines the pivot and bounds, but a pose change
-    // carries the entire rigid component, even across model boundaries.
-    if out.iter().any(|r| r.kind == Kind::Part) {
-        use crate::rust_host::joint_graph::{Graph, Scope};
-        let graph = Graph::build(ctx, Scope::Rigid)?;
-        if !graph.incident.is_empty() {
-            let mut covered = HashSet::default();
-            let mut connected = Vec::new();
-            let mut extra = Vec::new();
-            // Only incident parts can appear in a connected walk. Avoid
-            // indexing every loose part in a large scenery model.
-            let seeds = out.iter().filter(|r| {
-                r.kind == Kind::Part && graph.incident.contains_key(&r.id)
-            });
-            let members: HashSet<_> = seeds.clone()
-                .map(|r| r.id.as_str()).collect();
-            for record in seeds {
-                graph.connected_into(&record.id, &mut covered, &mut connected)?;
-                for &part in &connected {
-                    if members.contains(part) { continue; }
-                    if ids.len() + extra.len() >= MAX_NODES {
-                        return Err(err("model movement node limit exceeded"));
-                    }
-                    extra.push(Record {
-                        id: part.to_owned(),
-                        parent: ctx.borrow().nodes.parent(part).flatten(),
-                        kind: Kind::Part,
-                        frame: frame(ctx, part, "CFrame")?,
-                    });
-                }
-            }
-            out.extend(extra);
-        }
-    }
     Ok(out)
-}
-// Physics feedback can replace frames without advancing the script revision.
-// Keep a fixed-size digest rather than duplicating every pose in the journal.
-fn pose_digest(records: &[Record], source: Option<Frame>) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    // PivotTo uses the composed pivot, which can change independently
-    // of the world frames (e.g. a primary part's PivotOffset).
-    if let Some(source) = source {
-        for n in source.p.into_iter().chain(source.r) {
-            hash.update(n.to_le_bytes());
-        }
-    }
-    for record in records {
-        hash.update((record.id.len() as u64).to_le_bytes());
-        hash.update(record.id.as_bytes());
-        for n in record.frame.p.into_iter().chain(record.frame.r) {
-            hash.update(n.to_le_bytes());
-        }
-    }
-    format!("{:x}", hash.finalize())
-}
-
-fn actor_pose_digest(ctx: &WorldRef, records: &[Record], source: Option<Frame>) -> Option<String> {
-    world::uses_actor_namespace(ctx).then(|| pose_digest(records, source))
-}
-
-pub(crate) fn move_members_match(
-    ctx: &WorldRef, root: &str, operation: world::ModelMove, writes: &[world::PoseWrite], digest: &str,
-) -> bool {
-    use world::ModelMove;
-    // A direct WorldPivot assignment changes only the pivot. Its source
-    // can be automatic, so compare the effective frame, not the raw field.
-    if matches!(operation, ModelMove::SetWorldPivot) {
-        return writes.len() == 1 && writes[0].id == root
-            && writes[0].fields.contains_key("WorldPivot")
-            && pose_digest(&[], world_pivot(ctx, root, None).ok()) == digest;
-    }
-    let Ok(ids) = descendants(ctx, root) else { return false };
-    if let ModelMove::Primary(ref anchor) = operation {
-        if !ids.contains(anchor) || !matches!(primary(ctx, root), Ok(Some(id)) if &id == anchor) {
-            return false;
-        }
-    }
-    let legacy = matches!(operation, ModelMove::Primary(_) | ModelMove::Translate);
-    let Ok(mut current) = records(ctx, &ids, legacy) else { return false };
-    if current.len() != writes.len() { return false; }
-    let source = if matches!(operation, ModelMove::Pivot) {
-        let Ok(frame) = pivot(ctx, root, Some(&ids)) else { return false };
-        Some(frame)
-    } else {
-        None
-    };
-    if pose_digest(&current, source) != digest { return false; }
-    if let ModelMove::MoveTo(position) = operation {
-        // MoveTo also depends on obstacles outside the model. Recompute
-        // placement without publishing any fields or movement intents.
-        let Ok(Some(anchor)) = move_to::move_root(ctx, root, &ids) else { return false };
-        if move_to::place(ctx, root, &ids, &anchor, position, &mut current).is_err() {
-            return false;
-        }
-        return current.iter().zip(writes).all(|(record, write)| {
-            let key = if record.kind == Kind::Model { "WorldPivot" } else { "CFrame" };
-            record.id == write.id && write.fields.get(key) == Some(&record.frame.json())
-        });
-    }
-    let mut expected: HashSet<_> = writes.iter().map(|w| w.id.as_str()).collect();
-    current.iter().all(|r| expected.remove(r.id.as_str()))
-}
-
-// Keep the worker's actual output fences even if replay rejects the batch
-// or the root solver writes a different subset of the model.
-fn batch_results(ctx: &WorldRef, writes: &[world::PoseWrite]) -> Json {
-    let mut stamp = ctx.borrow().local_revision_stamp();
-    let mut results = serde_json::Map::new();
-    for write in writes {
-        for _ in &write.fields {
-            stamp = stamp.wrapping_add(1).max(1);
-        }
-        results.insert(write.id.clone(), json!(stamp));
-    }
-    Json::Object(results)
-}
-
-fn reconcile_batch(
-    ctx: &WorldRef, actor: &WorldRef, writes: &[world::PoseWrite], results: &Json,
-    revisions: &mut HashMap<(String, u64), u64>,
-) {
-    let root = ctx.borrow();
-    let mut worker = actor.borrow_mut();
-    for write in writes {
-        let Some(stamp) = results[&write.id].as_u64() else { continue };
-        let Some(actual) = root.nodes.local_revision(&write.id) else { continue };
-        if actual != stamp {
-            revisions.insert((write.id.clone(), stamp), actual);
-            if worker.nodes.local_revision(&write.id) == Some(stamp) {
-                if let Some(node) = worker.nodes.get_mut(&write.id) {
-                    node.local_revision = actual;
-                }
-            }
-        }
-    }
-}
-
-struct PivotBaseline {
-    pivot: Frame,
-    frames: Vec<Frame>,
 }
 struct Cache {
     world: Weak<RefCell<world::World>>,
     id: String,
     pivot: Frame,
     expected: Vec<Record>,
-    baseline: Rc<PivotBaseline>,
+    offsets: Rc<Vec<Frame>>,
 }
 impl Cache {
     fn bytes(&self) -> usize {
         self.id.capacity()
             + self.expected.capacity() * std::mem::size_of::<Record>()
-            + std::mem::size_of::<PivotBaseline>()
-            + self.baseline.frames.capacity() * std::mem::size_of::<Frame>()
+            + self.offsets.capacity() * std::mem::size_of::<Frame>()
             + self
                 .expected
                 .iter()
@@ -862,13 +692,13 @@ impl Cache {
 }
 #[derive(Default)]
 struct Caches(VecDeque<Cache>);
-fn cached_baseline(
+fn cached_offsets(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
     source: Frame,
     current: &[Record],
-) -> Option<Rc<PivotBaseline>> {
+) -> Option<Rc<Vec<Frame>>> {
     let caches = lua.app_data_ref::<RefCell<Caches>>()?;
     let mut caches = caches.borrow_mut();
     caches.0.retain(|c| {
@@ -881,7 +711,7 @@ fn cached_baseline(
         .iter()
         .position(|c| c.id == id && c.world.upgrade().is_some_and(|w| Rc::ptr_eq(&w, ctx)))?;
     let c = caches.0.remove(index)?;
-    let result = (c.pivot == source && c.expected == current).then(|| c.baseline.clone());
+    let result = (c.pivot == source && c.expected == current).then(|| c.offsets.clone());
     caches.0.push_back(c);
     result
 }
@@ -1065,34 +895,20 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     }
     let source = pivot(ctx, id, Some(&ids))?;
     let current = records(ctx, &ids, false)?;
-    let digest = actor_pose_digest(ctx, &current, Some(source));
-    // Cache original world poses. Even f64 offsets can lose small part
-    // coordinates when the pivot is arbitrarily far from the geometry.
-    let baseline = cached_baseline(lua, ctx, id, source, &current).unwrap_or_else(|| {
-        Rc::new(PivotBaseline {
-            pivot: source,
-            frames: current.iter().map(|r| r.frame).collect(),
-        })
-    });
-    let mut next = current;
-    if target.r == baseline.pivot.r {
-        let shift = target.relative_to(baseline.pivot.p).p;
-        // TwoDiff: retain the low bits of target - source. A small target
-        // otherwise vanishes when the part and source are both far away.
-        let residual: [f64; 3] = std::array::from_fn(|i| {
-            let source = target.p[i] - shift[i];
-            (target.p[i] - (shift[i] + source)) + (source - baseline.pivot.p[i])
-        });
-        for (record, original) in next.iter_mut().zip(&baseline.frames) {
-            let mut moved = *original;
-            moved.p = std::array::from_fn(|i| (original.p[i] + shift[i]) + residual[i]);
-            record.frame = Frame::from_cf(&moved.value())?;
-        }
+    let offsets = if let Some(cached) = cached_offsets(lua, ctx, id, source, &current) {
+        cached
     } else {
-        let relocate = target.move_from(baseline.pivot)?;
-        for (record, original) in next.iter_mut().zip(&baseline.frames) {
-            record.frame = relocate(*original)?;
-        }
+        // Subtract in world space before rotating. Rotating two large
+        // positions independently can lose the entire local displacement.
+        let inverse_rotation = Frame { p: [0.; 3], ..source }.inv();
+        Rc::new(current
+            .iter()
+            .map(|r| inverse_rotation.mul(r.frame.relative_to(source.p)))
+            .collect::<mlua::Result<Vec<_>>>()?)
+    };
+    let mut next = current;
+    for (record, offset) in next.iter_mut().zip(offsets.iter()) {
+        record.frame = target.mul(*offset)?;
     }
     // Preserve the requested pivot exactly for an unprimaried model.
     if model(ctx, id) && primary.is_none() {
@@ -1101,7 +917,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         }
     }
     let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_model_pose(ctx, writes(&next), id, digest, world::ModelMove::Pivot)?;
+    let changes = world::apply_pose_batch(ctx, writes(&next), true)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
@@ -1113,7 +929,7 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
             id: id.into(),
             pivot: pivot(ctx, id, None)?,
             expected: next,
-            baseline,
+            offsets,
         });
     }
     world::pose_events(lua, ctx, changes)?;
@@ -1138,28 +954,28 @@ fn legacy_move(
         return Ok(MultiValue::new());
     }
     let ids = descendants(ctx, id)?;
-    let mut target = Frame::identity();
-    let mut source = Frame::identity();
+    let mut delta = Frame::identity();
+    let mut origin = [0.; 3];
     let mut exact = None;
     if primary_mode {
         let primary = primary(ctx, id)?.ok_or_else(|| err("Model:SetPrimaryPartCFrame() failed because no PrimaryPart has been set, or the PrimaryPart no longer exists. Please set Model.PrimaryPart before using this."))?;
         if !ids.contains(&primary) {
             return Err(err("PrimaryPart must be inside the model"));
         }
-        target = Frame::from_cf(&cframe_arg(&args[0])?)?;
-        source = frame(ctx, &primary, "CFrame")?;
-        exact = Some(primary);
+        let target = Frame::from_cf(&cframe_arg(&args[0])?)?;
+        let source = frame(ctx, &primary, "CFrame")?;
+        origin = source.p;
+        delta = target.mul(Frame { p: [0.; 3], ..source }.inv())?;
+        exact = Some((primary, target));
     } else {
-        target.p = vector(&args[0], "TranslateBy")?;
+        delta.p = vector(&args[0], "TranslateBy")?;
     }
-    let relocate = target.move_from(source)?;
     let mut next = records(ctx, &ids, true)?;
-    let digest = actor_pose_digest(ctx, &next, None);
     for r in &mut next {
-        r.frame = if exact.as_ref() == Some(&r.id) {
-            target
+        r.frame = if let Some((_, f)) = exact.as_ref().filter(|(id, _)| id == &r.id) {
+            *f
         } else {
-            relocate(r.frame)?
+            delta.mul(r.frame.relative_to(origin))?
         };
     }
     let intent = if primary_mode {
@@ -1167,8 +983,7 @@ fn legacy_move(
     } else {
         None
     };
-    let operation = exact.map_or(world::ModelMove::Translate, world::ModelMove::Primary);
-    let changes = world::apply_model_pose(ctx, writes(&next), id, digest, operation)?;
+    let changes = world::apply_pose_batch(ctx, writes(&next), false)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;
     }
@@ -1207,10 +1022,7 @@ fn set_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::R
         kind: Kind::Model,
         frame: value,
     };
-    let digest = actor_pose_digest(ctx, &[], before);
-    let mut changes = world::apply_model_pose(
-        ctx, writes(&[record]), id, digest, world::ModelMove::SetWorldPivot,
-    )?;
+    let mut changes = world::apply_pose_batch(ctx, writes(&[record]), false)?;
     if before.is_some_and(|v| v != value) && !changes.iter().any(|(_, key)| key == "WorldPivot") {
         changes.push((id.into(), "WorldPivot".into()));
     }

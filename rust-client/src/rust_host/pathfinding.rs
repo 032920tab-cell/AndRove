@@ -198,7 +198,7 @@ impl AgentParameters {
         };
         #[cfg(test)]
         LANDING_PROBES.with(|count| count.set(count.get() + 1));
-        NavWorld::build_for(ctx, self, bounds, Some(&[])).is_some_and(|nav| {
+        NavWorld::build(ctx, self, bounds).is_some_and(|nav| {
             // Cache only a proven empty volume, never a negative search
             // caused by agent height, costs or clearance. The point probe
             // needs a solid directly under the feet, regardless of radius.
@@ -2016,46 +2016,45 @@ fn polygon_disk_intersects(pts: &mut [[f64; 2]], center: [f64; 2], radius: f64) 
     inside
 }
 
-#[test]
-fn navigation_membership_survives_deep_paths_and_skips_leaf_storage() {
-    let mut nodes = vec![
-        json!({"id":"ws","class_name":"Workspace"}),
-        json!({"id":"shallow","class_name":"Part","parent":"n2"}),
-        json!({"id":"cycle","class_name":"Folder","parent":"cycle"}),
-        json!({"id":"lost","class_name":"Part","parent":"cycle"}),
-    ];
-    for i in 0..4100 {
-        let parent = if i == 0 { "ws".to_owned() } else { format!("n{}", i - 1) };
-        nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","parent":parent}));
-    }
-    let world = World::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes}), None).unwrap();
-    let mut memo = HashMap::new();
-    assert!(in_workspace_root(&world, "n4099", "ws", &mut memo));
-    assert!(in_workspace_root(&world, "shallow", "ws", &mut memo));
-    assert!(!memo.contains_key("shallow"));
-    assert!(!in_workspace_root(&world, "lost", "ws", &mut memo));
-    let roots = HashSet::from(["n0".to_owned()]);
-    let mut characters = HashMap::<&str, bool>::new();
-    assert!(under_any(&world, "n4099", &roots, &mut characters));
-    assert!(under_any(&world, "shallow", &roots, &mut characters));
-    assert!(!under_any(&world, "lost", &roots, &mut characters));
-}
-
-use super::world::ancestor_match;
-
-fn in_workspace_root<'w>(
-    world: &'w World,
+fn in_workspace_root(
+    world: &World,
     id: &str,
     workspace_id: &str,
-    memo: &mut HashMap<&'w str, bool>,
+    memo: &mut HashMap<String, bool>,
 ) -> bool {
-    let Some((class, true, parent)) = world.nodes.ancestry_ref(id) else { return false };
-    if matches!(class, "Workspace" | "WorldModel") { return false; }
-    ancestor_match(world, parent, memo, |node, class| match class {
-        "Workspace" => Some(node == workspace_id),
-        "WorldModel" => Some(false),
-        _ => None,
-    })
+    if id == workspace_id {
+        return false;
+    }
+    let mut cursor = id.to_owned();
+    let mut chain = Vec::new();
+    let mut steps = 0usize;
+    let answer = loop {
+        if let Some(&known) = memo.get(&cursor) {
+            break known;
+        }
+        steps += 1;
+        if steps > 4096 || !world.nodes.is_live(&cursor) {
+            break false;
+        }
+        let Some(cls) = world.nodes.class_name(&cursor) else {
+            break false;
+        };
+        if cls == "Workspace" {
+            break cursor == workspace_id;
+        }
+        if cls == "WorldModel" {
+            break false;
+        }
+        chain.push(cursor.clone());
+        let Some(parent) = world.nodes.live_parent(&cursor) else {
+            break false;
+        };
+        cursor = parent;
+    };
+    for item in chain {
+        memo.insert(item, answer);
+    }
+    answer
 }
 
 fn character_roots(world: &World, workspace_id: &str) -> HashSet<String> {
@@ -2066,18 +2065,34 @@ fn character_roots(world: &World, workspace_id: &str) -> HashSet<String> {
 }
 
 /// Whether `id` is a descendant of any of `roots` (memoized per ancestor).
-fn under_any<'w, K>(
-    world: &'w World,
+fn under_any(
+    world: &World,
     id: &str,
     roots: &HashSet<String>,
-    memo: &mut HashMap<K, bool>,
-) -> bool
-where
-    // The monitor retains owned keys between frames; a single build borrows.
-    K: From<&'w str> + std::borrow::Borrow<str> + Eq + std::hash::Hash,
-{
-    let Some((_, true, parent)) = world.nodes.ancestry_ref(id) else { return false };
-    ancestor_match(world, parent, memo, |node, _| roots.contains(node).then_some(true))
+    memo: &mut HashMap<String, bool>,
+) -> bool {
+    let mut chain = Vec::new();
+    let mut cursor = world.nodes.live_parent(id);
+    let answer = loop {
+        let Some(current) = cursor else {
+            break false;
+        };
+        if let Some(&known) = memo.get(&current) {
+            break known;
+        }
+        if roots.contains(&current) {
+            break true;
+        }
+        if chain.len() > 4096 {
+            break false;
+        }
+        cursor = world.nodes.live_parent(&current);
+        chain.push(current);
+    };
+    for item in chain {
+        memo.insert(item, answer);
+    }
+    answer
 }
 
 #[derive(Debug, PartialEq)]
@@ -2971,17 +2986,6 @@ impl NavWorld {
         params: &AgentParameters,
         query_bounds: Bounds,
     ) -> Option<Self> {
-        Self::build_for(ctx, params, query_bounds, None)
-    }
-
-    // None builds a search graph. A known route needs only its crossings;
-    // ground probes and ordinary walks need no links at all.
-    fn build_for(
-        ctx: &WorldRef,
-        params: &AgentParameters,
-        query_bounds: Bounds,
-        route: Option<&[ComputedWaypoint]>,
-    ) -> Option<Self> {
         let world = ctx.borrow();
         let workspace_id = world
             .services
@@ -2990,7 +2994,7 @@ impl NavWorld {
             .cloned()
             .or_else(|| world.nodes.first_live_id_of_class("Workspace"))?;
 
-        let mut ws_memo = HashMap::new();
+        let mut ws_memo: HashMap<String, bool> = HashMap::new();
         let mut is_basepart_cache: HashMap<String, bool> = HashMap::new();
 
         // Cached class lists keep these passes independent of the size of
@@ -2998,13 +3002,9 @@ impl NavWorld {
         let mut part_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut model_modifiers: HashMap<String, ModifierInfo> = HashMap::new();
         let mut link_ids = Vec::new();
-        let need_links = route.is_none_or(|points| points.windows(2).any(|p| p[0].action == ACTION_CUSTOM));
-        let modifiers = world.nodes.class_ids_any(match (params.navigation_links, need_links) {
-            (true, true) => &["PathfindingModifier", "PathfindingLink", "NavigationLink", "NavigationModifier"],
-            (false, true) => &["PathfindingModifier", "PathfindingLink"],
-            (true, false) => &["PathfindingModifier", "NavigationModifier"],
-            (false, false) => &["PathfindingModifier"],
-        });
+        let modifiers = world.nodes.class_ids_any(if params.navigation_links {
+            &["PathfindingModifier", "PathfindingLink", "NavigationLink", "NavigationModifier"]
+        } else { &["PathfindingModifier", "PathfindingLink"] });
         for mod_id in modifiers.iter().map(String::as_str) {
             if !in_workspace_root(&world, mod_id, &workspace_id, &mut ws_memo) {
                 continue;
@@ -3072,21 +3072,17 @@ impl NavWorld {
         // floor under it, and a wall inside a Humanoid model doesn't block).
         // So an agent's own character never blocks its path.
         let character_roots = character_roots(&world, &workspace_id);
-        let mut character_memo = HashMap::<&str, bool>::new();
+        let mut character_memo: HashMap<String, bool> = HashMap::new();
         // Share nearest-ancestor lookups across sibling obstacles, including
         // misses. Keep this cache local so reparenting takes effect next scan.
         let mut inherited = HashMap::new();
         let mut ancestors = Vec::new();
 
-        // Select after expanding for modifier clearance. Nearby route checks
-        // can then reuse the same rows, including moved and streamed parts.
-        let (rows, windowed) = super::geometry::RayCache::spatial_rows(
-            &world, candidates.low, candidates.high,
-        );
+        let rows = super::geometry::RayCache::navigation_rows(&world);
         let mut mesh_work = 0;
         let mut mesh_index_budget = 256 * 1024;
         let mut pending_meshes = Vec::new();
-        for id in rows.spatial_candidates(windowed, candidates.low, candidates.high) {
+        for id in rows.navigation_candidates(candidates.low, candidates.high) {
             if !world.nodes.is_live(id) {
                 continue;
             }
@@ -3283,7 +3279,9 @@ impl NavWorld {
                 solids.swap_remove(slot);
             }
         }
+        let anchors = links::anchors(ctx, &workspace_id, &mut ws_memo, link_ids, params, query_bounds);
         drop(rows);
+        drop(world);
 
         let origin_x = expanded_bounds.low[0];
         let origin_z = expanded_bounds.low[2];
@@ -3363,9 +3361,7 @@ impl NavWorld {
             reduced_clearance,
             zone_buckets,
         };
-        nav.links = links::project(
-            &nav, ctx, &world, &workspace_id, &mut ws_memo, link_ids, params, query_bounds, route,
-        );
+        nav.links = links::project(&nav, params, anchors);
         Some(nav)
     }
 
@@ -4621,12 +4617,6 @@ fn landing_cache_clips_nearby_raised_platforms() -> mlua::Result<()> {
     Ok(())
 }
 
-pub(super) struct CoverageCache {
-    stamp: (u64, u64),
-    configuration: Option<Rc<str>>,
-    regions: Rc<Vec<GeneratorRegion>>,
-}
-
 #[derive(Debug, PartialEq)]
 struct GeneratorRegion {
     center: [f64; 3],
@@ -4639,8 +4629,6 @@ impl GeneratorRegion {
     }
 
     fn read(ctx: &WorldRef, generator: &str) -> Option<Self> {
-        #[cfg(test)]
-        GENERATOR_READS.with(|n| n.set(n.get() + 1));
         let radius = {
             let w = ctx.borrow();
             let workspace = w.services.get("Workspace")?;
@@ -4650,16 +4638,8 @@ impl GeneratorRegion {
             prop("Radius")?.as_f64()?
         };
         if radius <= 0. { return None; }
-        // Spherical coverage needs only the generator's world position.
-        // Its parent still rotates the offset while the local rotation streams in.
-        let center = super::movement::attachment_world_position(ctx, generator).ok()?;
-        Some(Self { center, radius })
+        Some(Self { center: super::movement::spatial_frame(ctx, generator)?.position, radius })
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static GENERATOR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl AgentParameters {
@@ -4675,34 +4655,15 @@ impl AgentParameters {
     pub(super) fn refresh_coverage(
         &mut self, ctx: &WorldRef, automatic: bool,
         generators: &std::collections::BTreeMap<String, BTreeSet<String>>,
-        cache: &mut Option<CoverageCache>,
     ) -> bool {
         if automatic { return self.coverage.take().is_some(); }
-        let stamp = {
-            let w = ctx.borrow();
-            (w.uid, w.nodes.epoch())
-        };
-        if let Some(hit) = cache.as_ref().filter(|hit|
-            hit.stamp == stamp && hit.configuration == self.configuration
-        ) {
-            if self.coverage.as_ref().is_some_and(|old| Rc::ptr_eq(old, &hit.regions)) {
-                return false;
-            }
-            let changed = self.coverage.as_ref() != Some(&hit.regions);
-            self.coverage = Some(hit.regions.clone());
-            return changed;
-        }
         let regions: Vec<_> = generators.iter().filter_map(|(id, configs)| {
             if !configs.contains(self.configuration.as_deref()?) { return None; }
             GeneratorRegion::read(ctx, id)
         }).collect();
-        let changed = self.coverage.as_deref() != Some(&regions);
-        if changed { self.coverage = Some(Rc::new(regions)); }
-        *cache = Some(CoverageCache {
-            stamp, configuration: self.configuration.clone(),
-            regions: self.coverage.as_ref().unwrap().clone(),
-        });
-        changed
+        if self.coverage.as_deref() == Some(&regions) { return false; }
+        self.coverage = Some(Rc::new(regions));
+        true
     }
 
     pub(super) fn covered(&self, point: [f64; 3]) -> bool {
@@ -4790,7 +4751,7 @@ pub(crate) fn navigation_parameters(ctx: &WorldRef, options: Option<Value>) -> m
     };
     let mut params = parse_agent_parameters(options)?;
     if !config.is_nil() {
-        let id = world::instance_id_in(&config, ctx)
+        let id = world::instance_id(&config).filter(|_| world::instance_belongs_to(&config, ctx))
             .ok_or_else(|| err("Expected a NavigationMeshConfiguration"))?;
         params.configuration = Some(id.into());
         params.refresh_configuration(ctx)?;
@@ -4884,7 +4845,7 @@ pub(crate) fn navigation_project(
         low: [position[0] - 64.0, position[1] - 64.0, position[2] - 64.0],
         high: [position[0] + 64.0, position[1] + 64.0, position[2] + 64.0],
     };
-    let nav = NavWorld::build_for(ctx, params, bounds, Some(&[]))?;
+    let nav = NavWorld::build(ctx, params, bounds)?;
     let (ground, ..) = nav.snap_endpoint(position, params)?;
     params.covered_edge(position, ground).then_some(ground)
 }
@@ -5902,7 +5863,7 @@ fn blocked_indices(
 ) -> Option<(Vec<monitor::Block>, Option<usize>)> {
     let begin = start_index - usize::from(check_incoming);
     let bounds = occlusion_bounds(params, &waypoints[(begin - 1)..]);
-    let Some(nav) = NavWorld::build_for(ctx, params, bounds, Some(&waypoints[begin-1..])) else {
+    let Some(nav) = NavWorld::build(ctx, params, bounds) else {
         return None;
     };
 

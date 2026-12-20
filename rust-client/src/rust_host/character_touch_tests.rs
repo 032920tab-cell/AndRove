@@ -215,40 +215,6 @@ fn a_disabled_connection_is_skipped_and_runs_again_once_enabled() {
 }
 
 #[test]
-fn deep_touch_tracks_world_transfers_in_events_and_polling() {
-    let mut nodes = vec![json!({"id":"preview","class_name":"WorldModel","parent":"ws"})];
-    for i in 0..600 {
-        let parent = if i == 0 { "ws".to_owned() } else { format!("layer{}", i-1) };
-        nodes.push(json!({"id":format!("layer{i}"),"class_name":"Folder","parent":parent}));
-    }
-    nodes.push(part("wall","Wall","layer599",true,[3.,1.,2.],[0.,5.,0.]));
-    let (lua,ctx,sched) = setup_with(true,nodes);
-    lua.globals().set("wall",world::instance(&lua,&ctx,"wall").unwrap()).unwrap();
-    lua.load(r#"
-        events = {}
-        local head = workspace.Tester.Head
-        head.Touched:Connect(function(p) if p == wall then table.insert(events,"+") end end)
-        wall.TouchEnded:Connect(function(p) if p == head then table.insert(events,"-") end end)
-        function touching()
-            return table.find(head:GetTouchingParts(),wall) ~= nil
-        end
-    "#).exec().unwrap();
-    for (parent, expected) in [("ws","+"),("preview","+-"),("ws","+-+")] {
-        if expected != "+" {
-            let seq = ctx.borrow().sequence + 1;
-            world::apply_delta_with_lua(&lua,&ctx,&json!({
-                "version":1,"delta":true,"sequence":seq,"actions":[
-                    {"kind":"set","id":"layer0","sequence":seq,"fields":{"Parent":parent}}
-                ]
-            }),None).unwrap();
-        }
-        pump(&lua,&ctx,&sched,2);
-        assert_eq!(eval::<String>(&lua,"return table.concat(events)"),expected);
-        assert_eq!(eval::<bool>(&lua,"return touching()"),parent == "ws");
-    }
-}
-
-#[test]
 fn character_contacts_follow_local_and_received_world_transfers() {
     let (lua, ctx, sched) = setup(true);
     lua.load(r#"
@@ -434,126 +400,6 @@ fn live_touch_excludes_indirect_welds_and_rechecks_stationary_pairs() {
 }
 
 #[test]
-fn stats_include_character_contacts_and_drop_invalidated_pairs() {
-    let wall = part("wall","Wall","ws",true,[3.,1.,2.],[0.,5.,0.]);
-    let (lua,ctx,sched) = setup_with(true,vec![wall]);
-    lua.load(r#"
-        stats = game:GetService("Stats")
-        local head = workspace.Tester.Head
-        workspace.Wall.Touched:Connect(function() end)
-        head.Touched:Connect(function() end)
-    "#).exec().unwrap();
-    pump(&lua,&ctx,&sched,2);
-    let duplicate = BTreeSet::from([(Arc::from("head"), Arc::from("wall"))]);
-    assert_eq!(additional_contacts(&lua, &ctx, "ws", Some((&duplicate,&CountCache::default()))), 0);
-    assert_eq!(additional_contacts(&lua, &ctx, "ws", None), 1);
-    lua.load(r#"
-        assert(stats.ContactsCount == 1, tostring(stats.ContactsCount))
-        assert(stats.ContactsCount == 1)
-        workspace.Wall.CanTouch = false
-        assert(stats.ContactsCount == 0)
-        workspace.Wall.CanTouch = true
-    "#).exec().unwrap();
-    pump(&lua,&ctx,&sched,2);
-    lua.load(r#"
-        assert(stats.ContactsCount == 1)
-        workspace.Wall.Parent = Instance.new("WorldModel", workspace)
-        assert(stats.ContactsCount == 0)
-    "#).exec().unwrap();
-}
-
-#[test]
-fn character_loss_does_not_end_unrelated_movers_or_emit_stale_limb_events() {
-    for moving in [false, true] {
-        let mut body = part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);
-        body["server_owned"] = json!(true);
-        let wall = part("wall","Wall","ws",true,[3.,1.,2.],[0.,5.,0.]);
-        let (lua,ctx,sched) = setup_with(true,vec![body,wall]);
-        if moving { note_owned_mover(&lua,&ctx,"body"); }
-        lua.load(r#"
-            limbs, movers = "", ""
-            local head, body = workspace.Tester.Head, workspace.Body
-            workspace.Wall.Touched:Connect(function(p) if p==head then limbs..="+" end end)
-            workspace.Wall.TouchEnded:Connect(function(p) if p==head then limbs..="-" end end)
-            workspace.Sensor.Touched:Connect(function(p) if p==body then movers..="+" end end)
-            workspace.Sensor.TouchEnded:Connect(function(p) if p==body then movers..="-" end end)
-        "#).exec().unwrap();
-        let check = |limbs: &str, movers: &str| {
-            step(&lua,&ctx).unwrap();
-            let result = scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
-            assert!(result.errors.is_empty());
-            assert_eq!(eval::<(String,String)>(&lua,"return limbs,movers"),
-                (limbs.to_owned(),if moving { movers.to_owned() } else { String::new() }));
-        };
-        check("+","+");
-        world::set_engine_property(&ctx, "lp", "Character", Json::Null, None).unwrap();
-        check("+","+");
-        lua.load("workspace.Sensor.Position=Vector3.new(100,200,0)").exec().unwrap();
-        check("+","+-");
-        world::set_engine_property(&ctx, "lp", "Character", json!({"$ref":"char"}), None).unwrap();
-        check("++","+-");
-    }
-}
-
-#[test]
-fn received_owner_change_retires_mover_contacts_and_does_not_rearm() {
-    let mut body=part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);
-    body["server_owned"]=json!(true);
-    body["properties"]["NetworkOwnerV3"]=json!(7);
-    let (lua,ctx,sched)=setup_with(true,vec![body]);
-    note_owned_mover(&lua,&ctx,"body");
-    lua.load(r#"
-        events=""
-        local s=workspace.Sensor
-        s.Touched:Connect(function(p) if p==workspace.Body then events..="+" end end)
-        s.TouchEnded:Connect(function(p) if p==workspace.Body then events..="-" end end)
-        function check(n)
-            assert(#s:GetTouchingParts()==n,"query")
-            assert(game:GetService("Stats").ContactsCount==n,"stats")
-        end
-    "#).exec().unwrap();
-    let check=|n:usize,events:&str| {
-        lua.load(format!("check({n})")).exec().unwrap();
-        for _ in 0..2 { step(&lua,&ctx).unwrap(); }
-        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
-        assert!(result.errors.is_empty());
-        assert_eq!(eval::<String>(&lua,"return events"),events);
-    };
-    check(1,"+");
-    for (seq,owner) in [(1,8),(2,7)] {
-        world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":seq,
-            "actions":[{"kind":"set","sequence":seq,"id":"body","fields":{"NetworkOwnerV3":owner}}]}),None).unwrap();
-        check(0,"+-");
-    }
-    note_owned_mover(&lua,&ctx,"body");
-    check(1,"+-+");
-    // No physics tick between transfer and return. Repeated assignments
-    // of the original owner, including an explicit field override, are safe.
-    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":4,
-        "actions":[
-            {"kind":"set","sequence":3,"id":"body","fields":{"NetworkOwnerV3":7}},
-            {"kind":"set","sequence":4,"id":"body","fields":{"NetworkOwnerV3":8},
-                "property":"NetworkOwnerV3","value":7}
-        ]}),None).unwrap();
-    check(1,"+-+");
-    world::set_engine_property(&ctx,"lp","Character",Json::Null,None).unwrap();
-    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":6,
-        "actions":[
-            {"kind":"set_property","sequence":5,"id":"body","key":"NetworkOwnerV3","value":8},
-            {"kind":"set","sequence":6,"id":"body","fields":{"NetworkOwnerV3":7}}
-        ]}),None).unwrap();
-    check(0,"+-+-");
-    note_owned_mover(&lua,&ctx,"body");
-    check(1,"+-+-+");
-    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":8,
-        "actions":[
-            {"kind":"set","sequence":7,"id":"body","fields":{"Anchored":true}},
-            {"kind":"set","sequence":8,"id":"body","fields":{"Anchored":false}}
-        ]}),None).unwrap();
-    check(0,"+-+-+-");
-}
-
-#[test]
 fn owned_movers_are_unique_and_scoped_to_their_world() {
     let body = part("body","Body","ws",false,[1.;3],[-84.,211.,-544.]);
     let (lua,first,_) = setup_with(false,vec![body.clone()]);
@@ -581,8 +427,6 @@ fn scattered_mover_listeners_find_passive_scenery_and_each_other() {
     let listeners = ids.iter().map(String::as_str).collect();
     let active = || sample(&lua,&ctx,&listeners).unwrap();
     let expected = BTreeSet::from([("deck".into(),"moving0".into())]);
-    let stats = || eval::<i64>(&lua,"return game:GetService('Stats').ContactsCount");
-    assert_eq!(stats(),1);
     assert_eq!(active(),expected);
     let start = Instant::now();
     for _ in 0..10 { assert_eq!(active(),expected); }
@@ -591,11 +435,8 @@ fn scattered_mover_listeners_find_passive_scenery_and_each_other() {
     let pairs = active();
     assert_eq!(pairs.len(),3);
     assert!(pairs.contains(&("moving0".into(),"moving511".into())));
-    assert_eq!(stats(),3);
     lua.load("workspace.Deck.Size=Vector3.new(4,1,3200)").exec().unwrap();
     assert_eq!(active().len(),513);
-    assert_eq!(stats(),513);
-    assert!(lua.app_data_ref::<ActiveContacts>().is_none());
 }
 
 #[test]
@@ -637,10 +478,10 @@ fn polling_one_sensor_tracks_movers_entering_and_leaving_cached_bounds() {
     assert!(active().is_empty());
     lua.load("workspace.Moving77.Anchored=true").exec().unwrap();
     assert!(active().is_empty());
-    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains_key("moving77"));
+    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains("moving77"));
     lua.load("workspace.Moving78.Parent=game.Store").exec().unwrap();
     assert!(active().is_empty());
-    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains_key("moving78"));
+    assert!(!lua.app_data_ref::<OwnedMovers>().unwrap().ids.contains("moving78"));
     lua.load(r#"
         local terrain = workspace.Terrain
         terrain:FillBlock(CFrame.new(1502,82,2),Vector3.one*4,Enum.Material.Rock)
@@ -706,9 +547,6 @@ fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
     pump(&lua,&ctx,&sched,2);
     lua.load(r#"
         root, floor = workspace.Tester.HumanoidRootPart, workspace.Floor
-        stats=game:GetService("Stats")
-        assert(stats.ContactsCount==2,tostring(stats.ContactsCount))
-        assert(stats.ContactsCount==2)
         function check(expected)
             local a,b = root:GetTouchingParts(), floor:GetTouchingParts()
             assert((table.find(a,floor) ~= nil) == expected, "missing floor")
@@ -723,7 +561,7 @@ fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
     pump(&lua,&ctx,&sched,2);
     lua.load("assert(hits==1); floor.Position=Vector3.new(0,-5,0)").exec().unwrap();
     pump(&lua,&ctx,&sched,1);
-    lua.load("check(false); assert(stats.ContactsCount==0)").exec().unwrap();
+    lua.load("check(false)").exec().unwrap();
 }
 
 #[test]
@@ -780,29 +618,6 @@ fn character_poll_returns_all_contacts_without_changing_history() {
 }
 
 #[test]
-fn character_touch_resumes_in_full_row_order_when_a_window_opens_mid_poll() {
-    let extra = (0..1600).map(|i| {
-        let x = if i % 5 == 0 { 0. } else { 500. + i as f64 };
-        part(&format!("zone{i}"),"Zone","ws",true,[0.5;3],[x,4.5,0.])
-    }).collect();
-    let (lua,ctx,_) = setup_with(true,extra);
-    let mut expected: Vec<_> = (0..1600).step_by(5).map(|i| format!("zone{i}")).collect();
-    expected.sort();
-    let poll = || {
-        let mut hits = Vec::new();
-        append_contacts(&lua,&ctx,"head",&mut hits);
-        hits
-    };
-    assert_eq!(poll(),expected);
-    {
-        let w = ctx.borrow();
-        let (_,windowed) = geometry::RayCache::spatial_rows(&w,[-1.,4.,-1.],[1.,5.,1.]);
-        assert!(windowed);
-    }
-    assert_eq!(poll(),expected);
-}
-
-#[test]
 fn passive_batches_resume_after_empty_sphere_corners() {
     let extra = (0..400).map(|i| {
         let mut node = part(&format!("ball{i}"),"Ball","ws",true,[2.;3],[1.8,4.5,1.3]);
@@ -813,7 +628,7 @@ fn passive_batches_resume_after_empty_sphere_corners() {
     let last = {
         let w = ctx.borrow();
         let rows = geometry::RayCache::navigation_rows(&w);
-        rows.spatial_candidates(false, [-1.,4.,-1.],[1.,5.,1.])
+        rows.navigation_candidates([-1.,4.,-1.],[1.,5.,1.])
             .filter(|id| id.starts_with("ball")).last().unwrap().to_owned()
     };
     lua.globals().set("target",world::instance(&lua,&ctx,&last).unwrap()).unwrap();
@@ -835,7 +650,7 @@ fn passive_scenery_cannot_hide_a_later_touch_from_a_limb() {
     let last = {
         let w = ctx.borrow();
         let rows = geometry::RayCache::navigation_rows(&w);
-        rows.spatial_candidates(false, [-1.,4.,-1.],[1.,5.,1.])
+        rows.navigation_candidates([-1.,4.,-1.],[1.,5.,1.])
             .filter(|id| id.starts_with("prop")).last().unwrap().to_owned()
     };
     world::set_engine_property(&ctx,&last,"CanTouch",json!(true),None).unwrap();
@@ -1073,64 +888,6 @@ fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
     world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^-1\\Ghost^3^-1"),None).unwrap();
     pump(&lua,&ctx,&sched,3);
     lua.load("check('Ghost',true); assert(events=='+-+-+',events)").exec().unwrap();
-}
-
-#[test]
-fn listener_free_stats_follow_group_and_membership_changes() {
-    // Keep the bottom face clear of the torso and root at Y=4.
-    let mut pad = part("pad","Pad","ws",true,[0.5;3],[0.,4.5,0.]);
-    // A noncolliding pad requires a TouchTransmitter for GetTouchingParts.
-    pad["properties"]["CanCollide"]=json!(true);
-    let (lua,ctx,_) = setup_with(true,vec![pad]);
-    let patch = |mask:&str| ctx.borrow_mut().snapshot.patch_client_data(
-        [("workspaceSettings".to_owned(),json!({"CollisionGroups":mask,"TouchesUseCollisionGroups":true}))]
-            .into_iter().collect());
-    patch("Default^0^1\\Ghost^1^2");
-    lua.load(r#"
-        local pad=workspace.Pad
-        local stats=game:GetService("Stats")
-        function check(n)
-            local parts=pad:GetTouchingParts()
-            assert(#parts==n,tostring(#parts))
-            if n==1 then assert(parts[1]==workspace.Tester.Head) end
-            assert(stats.ContactsCount==n,tostring(stats.ContactsCount))
-        end
-        check(1)
-        pad.CollisionGroup="Ghost"
-        check(0)
-    "#).exec().unwrap();
-    patch("Default^0^3\\Ghost^1^3");
-    lua.load("check(1)").exec().unwrap();
-    patch("Default^0^1\\Ghost^1^2");
-    lua.load("check(0)").exec().unwrap();
-    assert!(lua.app_data_ref::<ActiveContacts>().is_none());
-}
-
-#[test]
-fn character_filter_swap_retires_previous_sensor_before_new_entry() {
-    let (lua, ctx, sched) = setup(true);
-    world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
-    world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(true),None).unwrap();
-    lua.load(r#"
-        root=workspace.Tester.HumanoidRootPart
-        seen=""
-        for _,name in {"A","B"} do
-            local pad=Instance.new("Part",workspace)
-            pad.Name=name
-            pad.Anchored=true
-            pad.CanCollide=false
-            pad.Position=root.Position
-            if name=="B" then pad.CollisionGroup="Ghost" end
-            pad.Touched:Connect(function(p) if p==root then seen..="+"..name end end)
-            pad.TouchEnded:Connect(function(p) if p==root then seen..="-"..name end end)
-        end
-    "#).exec().unwrap();
-    pump(&lua,&ctx,&sched,2);
-    for (group, expected) in [("Ghost","+A-A+B"),("Default","+A-A+B-B+A")] {
-        world::set_engine_property(&ctx,"hrp","CollisionGroup",json!(group),None).unwrap();
-        pump(&lua,&ctx,&sched,2);
-        assert_eq!(eval::<String>(&lua,"return seen"),expected);
-    }
 }
 
 #[test]

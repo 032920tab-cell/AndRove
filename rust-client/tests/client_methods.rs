@@ -1633,75 +1633,6 @@ fn marketplace_reads_public_catalog_fields_without_guessing_sale_status() {
 }
 
 #[test]
-fn marketplace_catalog_fallback_respects_explicit_masks_and_nested_aliases() {
-    let mut data=snapshot();
-    data["client_api"]=json!({"items":{
-        "7":{"id":7,"displayName":"Blue","assetTypeId":8,"isLimited":true,"sales":0,
-            "product":{"productId":21,"priceInRobux":0,"owned":true},
-            "creator":{"creatorTargetId":33,"id":4,"creatorType":"Group","name":"Studio","hasVerifiedBadge":false}},
-        "8":{"id":8,"name":"Hidden","PriceInRobux":null,"price":5,
-            "ProductId":9,"productId":10,"product":{"id":22,"priceInRobux":7},
-            "CreatorName":null,"creator":{"name":"Old","id":12,"Id":13,"type":"User"}},
-        "9":{"id":9,"name":"Conflict","Name":"Other"},
-        "10":{"id":10,"name":"Conflict","price":null,"product":{"priceInRobux":50}}
-    }});
-    let mut vm=Runtime::new(data,32).unwrap();
-    run(&mut vm,r#"
-        local m=game:GetService("MarketplaceService")
-        local a=m:GetProductInfoAsync(7)
-        assert(a.Name=="Blue" and a.AssetTypeId==8 and a.IsLimited and a.Sales==0)
-        assert(a.PriceInRobux==0 and a.ProductId==21 and a.Owned==nil)
-        assert(a.Creator.CreatorTargetId==33 and a.Creator.CreatorType=="Group")
-        assert(a.Creator.HasVerifiedBadge==false and a.Creator.Name=="Studio")
-        local b=m:GetProductInfo(8)
-        assert(b.PriceInRobux==nil and b.ProductId==nil and b.Creator.Name==nil)
-        assert(b.Creator.CreatorTargetId==nil and b.Creator.CreatorType=="User")
-        assert(not pcall(m.GetProductInfo,m,9))
-        assert(m:GetProductInfo(10).PriceInRobux==nil)
-    "#);
-}
-
-#[test]
-fn typed_catalog_ids_resolve_across_asset_bundle_and_marketplace_views() {
-    let data = json!({
-        "items":{"7":{"assetId":7,"displayName":"Hat","assetTypeId":8,"owned":true},
-            "8":{"Id":8,"BundleId":8,"Name":"Wrong"},
-            "9":{"AssetId":9,"assetId":10,"Name":"Mixed"}},
-        "bundles":{"7":{"BundleId":7,"DisplayName":"Set","Items":[{"assetId":7}]},
-            "8":{"Id":8,"assetId":8,"Name":"Wrong"}},
-        "avatarCatalog":[7,{"BundleId":7},8,9],
-        "recommendedBundles":{"0":[{"bundleId":7},{"bundleId":8,"assetId":8}]},
-        "recommendedAssets":{"Hat":{"0":[{"assetId":7}]}},
-        "bundlesByAsset":{"7":[{"bundleId":7}]}
-    });
-    for provider in [false,true] {
-        let mut world = snapshot();
-        world["client_api"] = json!({});
-        let mut vm = Runtime::new(world,32).unwrap();
-        if provider {
-            vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
-        } else { vm.patch_client_data(data.clone()).unwrap(); }
-        run_to_completion(&mut vm,r#"
-            local a=game:GetService("AvatarEditorService")
-            local t=Enum.AvatarItemType
-            local hat=a:GetItemDetailsAsync(7,t.Asset)
-            assert(hat.Id==7 and hat.Name=="Hat" and hat.AssetType=="Hat" and not hat.Owned)
-            local sets=a:GetBatchItemDetailsAsync({7,8,7},t.Bundle)
-            assert(#sets==2 and sets[1].Id==7 and sets[1].Name=="Set" and sets[1]~=sets[2])
-            assert(#a:GetBatchItemDetailsAsync({8,9},t.Asset)==0)
-            assert(#a:SearchCatalog():GetCurrentPage()==2)
-            assert(a:GetRecommendedAssets(Enum.AvatarAssetType.Hat)[1].Item.Name=="Hat")
-            local rec=a:GetRecommendedBundlesAsync(0)
-            assert(#rec==1 and rec[1].Id==7 and rec[1].Name=="Set")
-            local set=game:GetService("AssetService"):GetBundleDetailsAsync(7)
-            assert(set.Name=="Set" and set.Items[1].Id==7 and set.Items[1].Name=="Hat")
-            assert(a:GetBundlesByAssetIdAsync(7):GetCurrentPage()[1].Name=="Set")
-            assert(game:GetService("MarketplaceService"):GetProductInfo(7).Name=="Hat")
-        "#);
-    }
-}
-
-#[test]
 fn catalog_details_validate_snapshot_and_provider_records_consistently() {
     let data = json!({
         "items":{
@@ -1742,7 +1673,7 @@ fn wire_creator_and_asset_metadata_agree_across_services() {
         "71":{"assetTypeId":9,"assetId":71,"name":"Lobby","universeId":12,
               "creator":{"id":8,"creatorTargetId":33,"creatorType":"Group","name":"Studio",
                          "hasVerifiedBadge":false,"private":true}},
-        "72":{"displayName":"Hat","assetTypeId":8,"productId":41,"priceInRobux":0,"description":"Blue"},
+        "72":{"name":"Hat","assetTypeId":8,"productId":41,"priceInRobux":0,"description":"Blue"},
         "73":{"Name":"Conflict","AssetId":73,"assetId":74},
         "74":{"Name":"Wrong kind","infoType":"Bundle"},
         "75":{"Name":"Wrong target","targetId":76}
@@ -1985,192 +1916,6 @@ fn recommendation_chunks_follow_the_selected_context_and_deduplicate() {
 }
 
 #[test]
-fn catalog_search_respects_sale_and_category_details_across_host_sources() {
-    let mut data=snapshot();
-    data["client_api"]=json!({
-        "avatarCatalog":[{"Id":1,"Name":"First"},{"Id":2,"Name":"Second"},
-            {"Id":3,"Name":"Third","Category":"Recommended","SalesType":3},
-            {"Id":4,"Category":null,"SalesType":null},5,6],
-        "items":{
-            "1":{"id":1,"categoryFilter":"Featured","salesTypeFilter":4,"timedOptions":[1]},
-            "2":{"id":2,"categories":["Featured","Recommended"],"salesType":"Premium"},
-            "3":{"id":3,"categoryFilter":"Featured","salesTypeFilter":4},
-            "4":{"id":4,"name":"Fourth","categoryFilter":"Featured","salesTypeFilter":4},
-            "5":{"id":5,"name":"Hidden","priceStatus":"OffSale"},
-            "6":{"id":6,"name":"Hidden too","itemStatus":["Off Sale"]}
-        }
-    });
-    let mut vm=Runtime::new(data,32).unwrap();
-    run(&mut vm,r#"
-        local a=game:GetService("AvatarEditorService")
-        local cat,sale=Enum.CatalogCategoryFilter,Enum.SalesTypeFilter
-        local function rows(p) return a:SearchCatalogAsync(p):GetCurrentPage() end
-        assert(#rows({})==4 and #rows({IncludeOffSale=true})==6)
-        local featured=rows({CategoryFilter=cat.Featured})
-        assert(#featured==2 and featured[1].Id==1 and featured[2].Id==2)
-        local timed=rows({SalesTypeFilter=sale.TimedOptions})
-        assert(#timed==1 and timed[1].Id==1 and timed[1].TimedOptions==nil)
-        local premium=rows({SalesTypeFilter=sale.Premium,CategoryFilter=cat.Recommended})
-        assert(#premium==2 and premium[1].Id==2 and premium[2].Id==3)
-    "#);
-    vm.patch_client_data(json!({"items":null,"avatarCatalog":[7,{"Id":8,"Name":"Visible"}],
-        "productInfo":{"Asset":{"7":{"name":"Not sold","isForSale":false},
-            "8":{"name":"Older","isForSale":true,"sales":10}}}})).unwrap();
-    run(&mut vm,r#"
-        local a=game.AvatarEditorService
-        local rows=a:SearchCatalog():GetCurrentPage()
-        assert(#rows==1 and rows[1].Id==8 and rows[1].IsForSale==true)
-        assert(#a:SearchCatalog({IncludeOffSale=true}):GetCurrentPage()==2)
-    "#);
-}
-
-#[test]
-fn catalog_detail_ranking_uses_period_and_preserves_inline_scores() {
-    let mut data=snapshot();
-    data["client_api"]=json!({
-        "avatarCatalog":{"data":[{"Id":7,"Favorites":0,"CreateTime":1},
-            {"Id":8,"Sales":null}],"nextPageCursor":"tail"},
-        "avatarCatalogPages":{"tail":{"data":[{"Id":9,"Name":"C"}]}},
-        "items":{
-            "7":{"id":7,"name":"A","favoriteCount":90,"purchaseCount":2,"created":100,
-                "aggregates":{"pastWeek":{"sales":10,"favorites":3,"debug":true}}},
-            "8":{"id":8,"name":"B","favorites":12,"purchaseCount":200,"created":3,
-                "Aggregates":{"PastWeek":{"Sales":5,"FavoriteCount":4}}},
-            "9":{"id":9,"favorites":1,"sales":30,"createTime":2,
-                "aggregates":{"pastWeek":{"purchaseCount":6,"favoriteCount":4}}}
-        }
-    });
-    let mut vm=Runtime::new(data,32).unwrap();
-    run(&mut vm,r#"
-        local a=game:GetService("AvatarEditorService")
-        local orders=Enum.CatalogSortType
-        local function check(sort,period,ids)
-            local p=CatalogSearchParams.new()
-            p.SortType,p.SortAggregation=sort,period
-            local rows=a:SearchCatalogAsync(p):GetCurrentPage()
-            assert(#rows==3)
-            for i,id in ids do
-                assert(rows[i].Id==id,tostring(sort).." "..tostring(period).." at "..i)
-                assert(rows[i].Aggregates==nil and rows[i].Debug==nil)
-            end
-        end
-        local all,week=Enum.CatalogSortAggregation.AllTime,Enum.CatalogSortAggregation.PastWeek
-        check(orders.MostFavorited,all,{8,9,7})
-        check(orders.Bestselling,all,{9,7,8})
-        check(orders.RecentlyCreated,all,{8,9,7})
-        check(orders.MostFavorited,week,{8,9,7})
-        check(orders.Bestselling,week,{7,9,8})
-    "#);
-}
-
-#[test]
-fn catalog_search_filters_nested_products_and_creators_before_paging() {
-    let data = json!({
-        "avatarCatalog":[1,{"Id":2,"Name":"Current"},{"bundleId":3},
-            {"Id":4,"creator":{"name":"New"},"product":{"priceInRobux":0}},
-            {"Id":5,"Name":"Masked","product":{"priceInRobux":null},"creator":null},
-            {"Id":6,"Name":"Inline","creator":{"name":"Team"},"priceInRobux":15}],
-        "items":{
-            "1":{"Id":1,"Name":"Off","product":{"isForSale":false}},
-            "2":{"Id":2,"Creator":{"CreatorTargetId":12,"Name":"Team","Private":true},
-                 "Product":{"PriceInRobux":25,"Private":true}},
-            "4":{"Id":4,"Name":"Overlay","Price":90,"CreatorName":"Old","CreatorId":31},
-            "5":{"Id":5,"Price":60,"CreatorName":"Hidden","CreatorId":5}
-        },
-        "bundles":{"3":{"BundleId":3,"Name":"Pack","creator":{"id":8,"name":"Team"},
-            "product":{"priceInRobux":20}}}
-    });
-    for provider in [false, true] {
-        let mut world = snapshot();
-        world["client_api"] = if provider { json!({}) } else { data.clone() };
-        let mut vm = Runtime::new(world,32).unwrap();
-        if provider {
-            vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
-        }
-        run(&mut vm,r#"
-            local a=game:GetService("AvatarEditorService")
-            local rows=a:SearchCatalog({CreatorName="Team",MinPrice=16,
-                SortType=Enum.CatalogSortType.PriceLowToHigh}):GetCurrentPage()
-            assert(#rows==2 and rows[1].Id==3 and rows[2].Id==2)
-            assert(rows[1].CreatorTargetId==8 and rows[2].CreatorTargetId==12)
-            assert(rows[2].Name=="Current" and rows[2].Creator==nil and rows[2].Product==nil)
-            local all=a:SearchCatalogAsync():GetCurrentPage()
-            assert(#all==5 and all[3].Price==0 and all[3].CreatorName=="New" and all[3].CreatorId==31)
-            assert(all[4].Price==nil and all[4].CreatorName==nil and all[4].CreatorTargetId==nil)
-            assert(all[5].Price==15 and all[5].CreatorName=="Team")
-            assert(#a:SearchCatalog({IncludeOffSale=true}):GetCurrentPage()==6)
-        "#);
-    }
-}
-
-#[test]
-fn named_catalog_results_fill_missing_filters_without_replacing_inline_fields() {
-    let mut data=snapshot();
-    data["client_api"]=json!({
-        "avatarCatalog":[
-            {"id":7,"name":"Current","Price":0},
-            {"id":8,"Name":"Pricey","assetType":8},
-            {"Id":9,"Name":"Masked","CreatorName":null,"AssetTypeId":8},
-            {"Id":10,"Name":"Independent"},
-            {"Id":11,"Name":"Bundle","ItemType":"Bundle"}
-        ],
-        "items":{
-            "7":{"id":7,"name":"Older","price":35,"assetType":8,"creatorName":"Sky","debug":"private"},
-            "8":{"id":8,"price":50,"assetType":9,"creatorName":"Sky"},
-            "9":{"id":9,"price":5,"assetType":9,"creatorName":"Sky"},
-            "10":{"id":99,"price":85,"creatorName":"Wrong"}
-        },
-        "bundles":{"11":{"id":11,"bundleType":1,"price":12,"creatorName":"Sky"}}
-    });
-    let mut vm=Runtime::new(data,32).unwrap();
-    run(&mut vm,r#"
-        local a=game:GetService("AvatarEditorService")
-        local rows=a:SearchCatalogAsync({CreatorName="Sky",MaxPrice=10}):GetCurrentPage()
-        assert(#rows==1 and rows[1].Name=="Current" and rows[1].Price==0)
-        assert(rows[1].AssetType=="Hat" and rows[1].Debug==nil)
-        local all=a:SearchCatalog():GetCurrentPage()
-        assert(#all==5 and all[2].Price==50 and all[2].AssetType=="Hat")
-        assert(all[3].CreatorName==nil and all[3].AssetType==nil and all[3].AssetTypeId==8)
-        assert(all[4].Price==nil and all[4].CreatorName==nil)
-        assert(all[5].BundleType=="BodyParts" and all[5].Price==12)
-    "#);
-}
-
-#[test]
-fn catalog_search_hydrates_partial_references_before_filtering() {
-    let mut data=snapshot();
-    data["client_api"]=json!({
-        "avatarCatalog":{"data":[
-            {"assetId":7,"price":0,"creatorName":null},
-            {"bundleId":7,"price":8},
-            {"Id":8,"Name":null},{"Id":9,"Price":4},
-            {"assetId":7,"bundleId":7,"name":"Ambiguous"},
-            {"Id":10,"displayName":"Inline","Price":3}
-        ],"nextPageCursor":"next"},
-        "avatarCatalogPages":{"next":{"data":[{"Id":7,"Name":"Duplicate"},{"Id":11,"assetType":8}]}},
-        "items":{
-            "7":{"id":7,"displayName":"Blue Hat","price":45,"assetType":8,"creatorName":"Old","owned":true},
-            "8":{"id":8,"name":"Masked"},
-            "9":{"id":99,"name":"Wrong"},
-            "11":{"id":11,"name":"Blue Cap","price":2}
-        },
-        "bundles":{"7":{"id":7,"name":"Blue Set","bundleType":1,"price":50}}
-    });
-    let mut vm=Runtime::new(data,32).unwrap();
-    run(&mut vm,r#"
-        local a=game:GetService("AvatarEditorService")
-        local rows=a:SearchCatalogAsync({SortType=Enum.CatalogSortType.PriceLowToHigh}):GetCurrentPage()
-        assert(#rows==4,#rows)
-        assert(rows[1].Name=="Blue Hat" and rows[1].Price==0 and rows[1].ItemType=="Asset")
-        assert(rows[1].CreatorName==nil and rows[1].Owned==nil)
-        assert(rows[2].Name=="Blue Cap" and rows[2].AssetType=="Hat")
-        assert(rows[3].Name=="Inline" and rows[4].Name=="Blue Set" and rows[4].ItemType=="Bundle")
-        local hats=a:SearchCatalog({SearchKeyword="Blue",MaxPrice=2,AssetTypes={Enum.AvatarAssetType.Hat}})
-        assert(#hats:GetCurrentPage()==2)
-    "#);
-}
-
-#[test]
 fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
     let rows: Vec<_> = (1..=10).map(|id| json!({"Id":id,"Name":"Hat","Price":id})).collect();
@@ -2179,8 +1924,8 @@ fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
         "avatarCatalogPages":{
             "more":{"data":[],"nextPageCursor":"tail"},
             "tail":{"data":[{"Id":1,"Name":"Duplicate","Price":0},
-                {"id":1,"name":"Set","itemType":"Bundle","product":{"priceInRobux":0},"owned":true},
-                {"Id":11,"Name":"Last","Product":{"PriceInRobux":10}}],"nextPageCursor":""}
+                {"id":1,"name":"Set","itemType":"Bundle","price":0,"owned":true},
+                {"Id":11,"Name":"Last","Price":10}],"nextPageCursor":""}
         }
     }))))).unwrap();
     run(&mut vm,r#"
@@ -2189,7 +1934,6 @@ fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
         local first=_G.search:GetCurrentPage()
         assert(#first==10 and not _G.search.IsFinished)
         assert(first[1].ItemType=="Bundle" and first[1].Name=="Set" and first[1].Owned==nil)
-        assert(first[1].Price==0)
         assert(first[2].Id==1 and first[2].Name=="Hat")
         assert(a:SearchCatalog({SearchKeyword="last"}):GetCurrentPage()[1].Id==11)
     "#);
@@ -2198,7 +1942,6 @@ fn catalog_search_combines_host_chunks_before_sorting_and_paging() {
         _G.search:AdvanceToNextPageAsync()
         local last=_G.search:GetCurrentPage()
         assert(#last==2 and last[1].Id==10 and last[2].Id==11 and _G.search.IsFinished)
-        assert(last[2].Price==10)
         local a=game.AvatarEditorService
         assert(not pcall(a.SearchCatalog,a),"missing continuation")
     "#);
@@ -2307,38 +2050,6 @@ fn audio_flat_aliases_preserve_search_filters_and_reject_mixed_identities() {
         local hits=svc:SearchAudioAsync(p):GetCurrentPage()
         assert(#hits==2 and hits[1].Id==13 and hits[2].Id==7)
         assert(hits[2].Creator.Name=="Maker" and hits[2].Creator.Id==2 and not hits[2].Creator.private)
-    "#);
-}
-
-#[test]
-fn audio_partial_rows_use_matching_metadata_before_filtering_and_paging() {
-    let mut initial = snapshot();
-    initial["client_api"] = json!({
-        "audioCatalog":[{"Id":7,"name":"New","durationInSeconds":4},
-            {"assetId":8,"uses":100},{"Id":9,"tags":null},{"Id":10,"Title":"Wrong"},
-            {"Id":11,"durationSeconds":0},7],
-        "audioMetadata":{
-            "7":{"Title":"Old","Artist":"Sky","Duration":50,"Tags":["Wind"],"private":true},
-            "8":{"asset":{"id":8,"assetTypeId":3,"title":"Cloud","artist":"Sky",
-                "durationSeconds":6,"tags":["Wind"]}},
-            "9":{"Artist":"Sky","Duration":8,"Tags":["Wind"]},
-            "10":{"Id":7,"Artist":"Sky","Duration":9,"Tags":["Wind"]},
-            "11":{"Artist":"Sky","Duration":10,"Tags":["Wind"]}
-        }
-    });
-    let mut vm = Runtime::new(initial, 32).unwrap();
-    run_to_completion(&mut vm, r#"
-        local a=game:GetService("AssetService")
-        local p=Instance.new("AudioSearchParams")
-        p.Artist,p.Tag,p.MinDuration,p.MaxPageSize="sky","wind",1,1
-        p.SortType=Enum.AudioSortType.LongestToShortest
-        local pages=a:SearchAudioAsync(p)
-        local first=pages:GetCurrentPage()[1]
-        assert(first and first.Id==8 and first.Title=="Cloud" and first.Uses==100)
-        pages:AdvanceToNextPageAsync()
-        local last=pages:GetCurrentPage()[1]
-        assert(pages.IsFinished and last.Id==7 and last.Title=="New" and not last.private)
-        assert(a:GetAudioMetadataAsync({7})[1].Title=="Old")
     "#);
 }
 
@@ -2792,47 +2503,6 @@ fn free_store_checks_all_price_and_identity_aliases_before_paging() {
 }
 
 #[test]
-fn partial_free_store_rows_join_only_matching_available_assets() {
-    let mut initial = snapshot();
-    initial["client_api"] = json!({
-        "freeModels":{"data":[
-            {"assetId":1,"creatorName":"Local"},
-            {"Id":2,"Name":"Tree New","Price":0},
-            {"Id":3,"Price":0},{"Id":4,"AssetTypeId":10},
-            {"Id":5,"assetVersionId":8},{"Id":6,"Price":0},
-            {"Id":7,"price":1},{"Id":8,"isForSale":false},
-            {"Id":9,"Price":0},{"Id":10,"name":null}
-        ]},
-        "freeDecals":[{"Id":11,"AssetVersionId":44}],
-        "items":{
-            "1":{"name":"Tree A","assetTypeId":10,"price":0,"creatorName":"Old","assetVersionId":3},
-            "2":{"name":"Old","assetTypeId":10,"creator":{"name":"Artist"}},
-            "3":{"name":"Tree Paid","assetTypeId":10,"price":4},
-            "4":{"name":"Tree Leaf","assetTypeId":13,"price":0},
-            "5":{"asset":{"id":5,"name":"Tree B","assetTypeId":10,"assetVersionId":1},
-                 "creatorStoreProduct":{"purchasePrice":{"quantity":{"significand":0}}}},
-            "6":{"id":99,"name":"Tree Bad","assetTypeId":10},
-            "7":{"name":"Tree Paid","assetTypeId":10,"price":0},
-            "8":{"name":"Tree Off","assetTypeId":10,"price":0},
-            "9":{"name":"Tree Unknown"},
-            "10":{"name":"Tree Masked","assetTypeId":10,"price":0},
-            "11":{"Name":"Tree Decal","AssetTypeId":13,"Price":0}
-        }
-    });
-    let mut vm = Runtime::new(initial, 32).unwrap();
-    run(&mut vm, r#"
-        local ins=game:GetService("InsertService")
-        local rows=ins:GetFreeModelsAsync("tree",0)[1].Results
-        assert(#rows==3,tostring(#rows))
-        assert(rows[1].AssetId==1 and rows[1].CreatorName=="Local" and rows[1].AssetVersionId==3)
-        assert(rows[2].Name=="Tree New" and rows[2].CreatorName=="Artist")
-        assert(rows[3].Name=="Tree B" and rows[3].AssetVersionId==8)
-        local decals=ins:GetFreeDecalsAsync("Tree",0)[1].Results
-        assert(#decals==1 and decals[1].AssetId==11 and decals[1].AssetVersionId==44)
-    "#);
-}
-
-#[test]
 fn store_references_resolve_local_assets_without_assuming_type_or_price() {
     let mut data = snapshot();
     data["client_api"] = json!({
@@ -3087,52 +2757,6 @@ fn bundle_membership_pages_and_search_check_all_identity_fields() {
         assert(p.IsFinished and #rows==2 and rows[1].Name=="Set" and rows[2].Id==6)
         assert(rows[1].BundledItems[1].Name==nil)
     "#);
-}
-
-#[test]
-fn partial_bundle_members_and_recommendations_respect_inline_masks() {
-    let data = json!({
-        "items":{
-            "1":{"Id":1,"Name":"Original","AssetType":"DynamicHead","SupportsHeadShapes":true},
-            "2":{"Id":2,"Name":"Hat","Creator":{"creatorTargetId":31,"creatorType":"Group","name":"Team"},
-                 "Product":{"productId":42,"priceInRobux":0,"isForSale":false}},
-            "3":{"Id":3,"Name":"Masked","price":null,"creatorName":null,
-                 "product":{"priceInRobux":4},"creator":{"name":"Hidden"}}
-        },
-        "bundles":{"9":{"Id":9,"Items":[
-            {"Id":1,"Name":"Custom"},{"Id":1,"assetTypeId":8},
-            {"Id":1,"name":null,"supportsHeadShapes":false},
-            {"Id":1,"assetType":null},{"Id":1,"Type":"UserOutfit"}
-        ],"Price":null,"product":{"priceInRobux":10,"productId":43},
-        "creator":{"creatorType":"User","creatorTargetId":7}}},
-        "bundlesByAsset":{"1":[9]},
-        "recommendedAssets":{"Hat":{"0":[2,3]}}
-    });
-    for provider in [false, true] {
-        let mut initial = snapshot();
-        initial["client_api"] = if provider { json!({}) } else { data.clone() };
-        let mut vm = Runtime::new(initial, 32).unwrap();
-        if provider {
-            vm.set_client_data_provider(Some(Box::new(LocalCatalog(data.clone())))).unwrap();
-        }
-        run(&mut vm, r#"
-            local a=game:GetService("AvatarEditorService")
-            local b=a:GetBundlesByAssetIdAsync(1):GetCurrentPage()[1]
-            local m=b.BundledItems
-            assert(m[1].Name=="Custom" and m[1].AssetType=="DynamicHead" and m[1].SupportsHeadShapes)
-            assert(m[2].Name=="Original" and m[2].AssetType=="Hat" and m[2].SupportsHeadShapes==nil)
-            assert(m[3].Name==nil and m[3].AssetType=="DynamicHead" and m[3].SupportsHeadShapes==false)
-            assert(m[4].Name=="Original" and m[4].AssetType==nil)
-            assert(m[5].Name==nil and m[5].AssetType==nil)
-            assert(b.Price==nil and b.ProductId==43 and b.CreatorType=="User" and b.CreatorTargetId==7)
-            local r=a:GetRecommendedAssets(Enum.AvatarAssetType.Hat)
-            assert(r[1].Creator.CreatorId==31 and r[1].Creator.CreatorType=="Group" and r[1].Creator.Name=="Team")
-            assert(r[1].Item.Price==0 and r[1].Product.IsFree and r[1].Product.Id==42 and r[1].Product.IsForSale==false)
-            assert(r[2].Item.Price==nil and r[2].Product.IsFree==nil and r[2].Creator.Name==nil)
-            local p=game:GetService("MarketplaceService"):GetProductInfo(2)
-            assert(p.Creator.CreatorTargetId==31 and p.ProductId==42 and p.PriceInRobux==0 and p.IsForSale==false)
-        "#);
-    }
 }
 
 #[test]

@@ -89,6 +89,10 @@ pub(super) fn resolve(lua: &Lua, uri: &str) -> Option<Rc<Pcm>> {
 }
 fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
     let links = audio_wiring::audio_inputs(lua, ctx);
+    let mut sources: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (to, from, _, _) in links.inputs() {
+        sources.entry(to).or_default().push(from);
+    }
     let mut found = Vec::new();
     let mut emitters = None;
     let mut stack = vec![id];
@@ -105,7 +109,9 @@ fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
             // Include muted and distant physical sources as well: moving
             // the listener must not change the recording permission.
             let wired = emitters.get_or_insert_with(|| {
-                links.targets()
+                sources
+                    .keys()
+                    .copied()
                     .filter(|id| world::is_a(ctx, id, "AudioEmitter"))
                     .collect::<Vec<_>>()
             });
@@ -116,7 +122,7 @@ fn blocked(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<String> {
                     .filter(|id| crate::rust_host::audio_attenuation::same_group(ctx, id, node)),
             );
         }
-        stack.extend(links.inputs(node).map(|(from,_,_)| from));
+        stack.extend(sources.get(node).into_iter().flatten().copied());
     }
     found
 }
@@ -214,7 +220,7 @@ fn content(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
 
 // Sample the upcoming interval without advancing the live player. The mixer
 // consumes the actions later, once, to drive its public events and clock.
-pub(super) struct Input<'a> {
+struct Input<'a> {
     channel: Option<usize>,
     player: &'a Player,
     samples: &'a Pcm,
@@ -225,7 +231,7 @@ pub(super) struct Input<'a> {
     bounds: ([f64; 2], [f64; 2]),
 }
 impl<'a> Input<'a> {
-    pub(super) fn new(m: &'a Mixer, id: &str, gain: f64, pin: Option<&str>) -> Option<Self> {
+    fn new(m: &'a Mixer, id: &str, gain: f64, pin: Option<&str>) -> Option<Self> {
         let p = m.players.get(id)?;
         if !p.active() || p.speed <= 0. || p.volume * gain == 0. {
             return None;
@@ -247,18 +253,12 @@ impl<'a> Input<'a> {
         })
     }
 
-    pub(super) fn mix(&mut self, dest: &mut [f64], start: f64, offset: usize) {
-        self.render(dest, start, offset, 0);
-    }
-
-    // Advance past frames discarded by a full reader without decoding them.
-    pub(super) fn render(&mut self, dest: &mut [f64], start: f64, offset: usize, skip: usize) {
-        let total = skip + dest.len();
+    fn mix(&mut self, dest: &mut [f64], start: f64, offset: usize) {
         let ([begin, end], [lo, hi]) = self.bounds;
         let step = self.player.speed / RATE;
         let mut i = 0;
-        while i < total {
-            let mut until = total;
+        while i < dest.len() {
+            let mut until = dest.len();
             if self.next > 0 {
                 let action = &self.player.actions[self.next - 1];
                 let at = ((action.at - start) * RATE).round() as usize;
@@ -282,9 +282,8 @@ impl<'a> Input<'a> {
                         at
                     }
                 };
-                let visible = i.saturating_sub(skip)..until.saturating_sub(skip);
-                for (j, dst) in dest[visible].iter_mut().enumerate() {
-                    let at = advance(skip.saturating_sub(i) + j, self.position);
+                for (j, dst) in dest[i..until].iter_mut().enumerate() {
+                    let at = advance(j, self.position);
                     if at >= end {
                         break;
                     }
@@ -407,11 +406,7 @@ pub(in crate::rust_host::playback) fn record(
                 histories,
                 first,
                 &mut mix[..n],
-                |i, src, gain, pin, dest| {
-                    if ctx.borrow().nodes.live_class_name(src) == Some(streams::WRITER) {
-                        streams::mix(lua, src, gain, pin, offset as isize, dest);
-                        return Ok(());
-                    }
+                |i, _, _, _, dest| {
                     if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
                         src.mix(dest, start, offset);
                     } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {

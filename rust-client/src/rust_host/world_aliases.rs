@@ -43,17 +43,8 @@ macro_rules! property_aliases {
     };
 }
 
-// Emit the same ordered spellings for pre-create receipts as for getters.
-macro_rules! mover_aliases {
-    ($(($class:literal, $stored:literal, $public:literal)),+ $(,)?) => {
-        property_aliases! { mover_public, mover_wire, $(($class, $stored, $public)),+ }
-        pub(super) const MOVER_FIELDS: &[(&str, &[&str])] = &[
-            $(($class, &[$public, $stored])),+
-        ];
-    }
-}
-
-mover_aliases! {
+property_aliases! {
+    mover_public, mover_wire,
     ("BodyForce", "force", "Force"),
     ("BodyThrust", "force", "Force"),
     ("BodyThrust", "location", "Location"),
@@ -67,15 +58,19 @@ mover_aliases! {
     ("BodyVelocity", "velocity", "Velocity"),
 }
 
-fn numeric_public(class: &str, key: &str) -> Option<&'static str> {
-    if (class,key) == ("Humanoid","Health_XML") { return Some("Health"); }
-    rove_client_core::world::ordered_numeric_aliases(class).iter()
-        .find_map(|(_, pair)| (pair[1] == key).then_some(pair[0]))
-}
-
-pub(super) fn ordered_numeric_wire(class: &str, key: &str) -> Option<&'static str> {
-    rove_client_core::world::ordered_numeric_aliases(class).iter()
-        .find_map(|(_, pair)| (pair[0] == key).then_some(pair[1]))
+property_aliases! {
+    numeric_public, numeric_wire,
+    ("IntConstrainedValue", "value", "Value"),
+    ("DoubleConstrainedValue", "value", "Value"),
+    ("Fire", "heat_xml", "Heat"),
+    ("Fire", "size_xml", "Size"),
+    ("Smoke", "opacity_xml", "Opacity"),
+    ("Smoke", "riseVelocity_xml", "RiseVelocity"),
+    ("Smoke", "size_xml", "Size"),
+    ("Sound", "xmlRead_MinDistance_3", "RollOffMinDistance"),
+    ("Sound", "xmlRead_MaxDistance_3", "RollOffMaxDistance"),
+    ("Humanoid", "Health_XML", "Health"),
+    ("BallSocketConstraint", "MaxFrictionTorqueXml", "MaxFrictionTorque"),
 }
 
 pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<Value>, String> {
@@ -144,23 +139,32 @@ fn color3uint8(value: &Value) -> Result<Value, String> {
     if value.is_null() {
         return Ok(Value::Null);
     }
-    let err = || format!("received Color3uint8 must be a tagged Color3 (got {value})");
-    let raw = match value.get("$color3").unwrap_or(value) {
-        Value::Array(items) => {
-            let [r,g,b] = items.as_slice() else { return Err(err()); };
-            [r,g,b]
-        }
-        Value::Object(map) => [
-            map.get("r").ok_or_else(err)?,
-            map.get("g").ok_or_else(err)?,
-            map.get("b").ok_or_else(err)?,
-        ],
-        _ => return Err(err()),
+    let err = format!("received Color3uint8 must be a tagged Color3 (got {value})");
+    let body = if let Some(tagged) = value.get("$color3") {
+        tagged
+    } else if value.is_array() || value.get("r").is_some() {
+        value
+    } else {
+        return Err(err.clone());
     };
+    let raw: Vec<&Value> = match body {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(map) => {
+            let mut out = Vec::with_capacity(3);
+            for key in ["r", "g", "b"] {
+                out.push(map.get(key).ok_or_else(|| err.clone())?);
+            }
+            out
+        }
+        _ => return Err(err.into()),
+    };
+    if raw.len() != 3 {
+        return Err(err.clone());
+    }
     let mut out = [0f64; 3];
     let mut byte_scale = false;
     for (i, item) in raw.iter().enumerate() {
-        let number = item.as_f64().ok_or_else(err)?;
+        let number = item.as_f64().ok_or_else(|| err.clone())?;
         if !number.is_finite() {
             return Err("received Color3uint8 component is out of range".into());
         }
@@ -332,9 +336,7 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
         "Color" => "Color3uint8",
         "CollisionGroup" => "CollisionGroupReplicate",
         "MaterialVariant" => "MaterialVariantSerialized",
-        // An explicit Health takes priority over Health_XML across receipts.
-        "Health" if class == "Humanoid" => return Some("Health_XML"),
-        _ => return ordered_numeric_wire(class, public_key).or_else(|| mover_wire(class, public_key)),
+        _ => return numeric_wire(class, public_key).or_else(|| mover_wire(class, public_key)),
     };
     is_part(class).then_some(key)
 }

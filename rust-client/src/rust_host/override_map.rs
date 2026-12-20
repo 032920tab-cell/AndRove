@@ -38,34 +38,26 @@ impl<T: Copy> Clone for Packed<T> {
 #[derive(Clone, Debug)]
 enum Field {
     Raw(Json),
-    // Provenance lives in the enum's existing padding, not on every node.
-    Frame(Box<Packed<Frame>>, bool),
-    Vector(Box<Packed<Vec3>>, bool),
+    Frame(Box<Packed<Frame>>),
+    Vector(Box<Packed<Vec3>>),
     // Exact f32 triples fit alongside a lazy view in the existing slot.
     // Wider values (e.g. solver velocities) are never rounded to fit.
-    Inline([f32; 3], OnceCell<Box<Json>>, bool),
+    Inline([f32; 3], OnceCell<Box<Json>>),
 }
 
 impl Field {
-    fn mark_solver(&mut self, solver: bool) {
-        match self {
-            Self::Frame(_, flag) | Self::Vector(_, flag) | Self::Inline(_, _, flag) => *flag = solver,
-            Self::Raw(_) => {}
-        }
-    }
-
     fn from_ref(key: &str, value: &Json) -> Self {
         if key == "CFrame" {
             if let Some(cf) = frame(value) {
-                return Self::Frame(Packed::new(cf), false);
+                return Self::Frame(Packed::new(cf));
             }
         } else if vector_key(key) {
             if let Some(v) = vector(value) {
                 let small = v.map(|n| n as f32);
                 return if small.map(f64::from) == v {
-                    Self::Inline(small, OnceCell::new(), false)
+                    Self::Inline(small, OnceCell::new())
                 } else {
-                    Self::Vector(Packed::new(v), false)
+                    Self::Vector(Packed::new(v))
                 };
             }
         }
@@ -74,9 +66,9 @@ impl Field {
 
     fn matches(&self, proposed: &Json) -> bool {
         let same = match self {
-            Self::Frame(f, _) => frame(proposed).map(|next| f.numbers == next),
-            Self::Vector(v, _) => vector(proposed).map(|next| v.numbers == next),
-            Self::Inline(v, _, _) => vector(proposed).map(|next| v.map(f64::from) == next),
+            Self::Frame(f) => frame(proposed).map(|next| f.numbers == next),
+            Self::Vector(v) => vector(proposed).map(|next| v.numbers == next),
+            Self::Inline(v, _) => vector(proposed).map(|next| v.map(f64::from) == next),
             Self::Raw(value) => Some(value == proposed),
         };
         same.unwrap_or_else(|| self.json() == proposed)
@@ -84,8 +76,8 @@ impl Field {
 
     fn numbers(&self) -> Option<Vec3> {
         match self {
-            Self::Vector(v, _) => Some(v.numbers),
-            Self::Inline(xyz, _, _) => Some(xyz.map(f64::from)),
+            Self::Vector(v) => Some(v.numbers),
+            Self::Inline(xyz, _) => Some(xyz.map(f64::from)),
             _ => None,
         }
     }
@@ -95,24 +87,24 @@ impl Field {
     fn peek(&self) -> Cow<'_, Json> {
         match self {
             Self::Raw(value) => Cow::Borrowed(value),
-            Self::Frame(f, _) => {
+            Self::Frame(f) => {
                 let (position, rotation) = f.numbers;
                 Cow::Owned(json!({"$cframe":{"position":position,"rotation":rotation}}))
             }
-            Self::Vector(v, _) => Cow::Owned(json!({"$vector3":v.numbers})),
-            Self::Inline(xyz, _, _) => Cow::Owned(json!({"$vector3":xyz.map(f64::from)})),
+            Self::Vector(v) => Cow::Owned(json!({"$vector3":v.numbers})),
+            Self::Inline(xyz, _) => Cow::Owned(json!({"$vector3":xyz.map(f64::from)})),
         }
     }
 
     fn json(&self) -> &Json {
         match self {
             Self::Raw(value) => value,
-            Self::Frame(f, _) => f.encoded.get_or_init(|| {
+            Self::Frame(f) => f.encoded.get_or_init(|| {
                 let (position, rotation) = f.numbers;
                 json!({"$cframe":{"position":position,"rotation":rotation}})
             }),
-            Self::Vector(v, _) => v.encoded.get_or_init(|| json!({"$vector3":v.numbers})),
-            Self::Inline(xyz, cache, _) => {
+            Self::Vector(v) => v.encoded.get_or_init(|| json!({"$vector3":v.numbers})),
+            Self::Inline(xyz, cache) => {
                 cache.get_or_init(|| Box::new(json!({"$vector3":xyz.map(f64::from)})))
             }
         }
@@ -231,7 +223,7 @@ impl CloneFields {
     }
     pub(super) fn packed_frame(&self) -> Option<Frame> {
         match self.0.get("CFrame")? {
-            Field::Frame(f, _) => Some(f.numbers),
+            Field::Frame(f) => Some(f.numbers),
             _ => None,
         }
     }
@@ -267,20 +259,6 @@ pub struct Overrides {
 }
 
 impl Overrides {
-    pub(super) fn solver_field(&self, key: &str) -> bool {
-        let key = match key {
-            "Position" | "Orientation" | "Rotation" if !self.contains_key(key) => "CFrame",
-            "Velocity" if !self.contains_key(key) => "AssemblyLinearVelocity",
-            "RotVelocity" if !self.contains_key(key) => "AssemblyAngularVelocity",
-            _ => key,
-        };
-        matches!(self.fields.get(key), Some(Field::Frame(_, true) | Field::Vector(_, true) | Field::Inline(_, _, true)))
-    }
-
-    pub(super) fn mark_solver(&mut self, key: &str) {
-        if let Some(field) = self.fields.get_mut(key) { field.mark_solver(true); }
-    }
-
     pub(crate) fn collision_geometry_mut(&mut self) -> Option<&mut Json> {
         match self.fields.get_mut("CollisionGeometry")? {
             Field::Raw(value) => Some(value),
@@ -304,13 +282,13 @@ impl Overrides {
     pub(crate) fn pose_matches(&self, key: &str, proposed: &Json) -> Option<bool> {
         let field = self.fields.get(key)?;
         match field {
-            Field::Frame(f, _) => {
+            Field::Frame(f) => {
                 if let Some((p, r)) = frame(proposed) {
                     return Some(f.numbers.0.map(|x| x as f32) == p.map(|x| x as f32)
                         && f.numbers.1.map(|x| x as f32) == r.map(|x| x as f32));
                 }
             }
-            Field::Vector(_, _) | Field::Inline(..) => {
+            Field::Vector(_) | Field::Inline(..) => {
                 if let Some(next) = vector(proposed) {
                     return Some(field.numbers()?.map(|x| x as f32) == next.map(|x| x as f32));
                 }
@@ -360,7 +338,7 @@ impl Overrides {
 
     pub(crate) fn packed_matrix(&self, key: &str) -> Option<Frame> {
         match self.fields.get(key)? {
-            Field::Frame(f, _) => Some(f.numbers),
+            Field::Frame(f) => Some(f.numbers),
             _ => None,
         }
     }
@@ -386,7 +364,7 @@ impl Overrides {
         let (mut frame, mut size, mut linear, mut angular) = (None, None, None, None);
         for (key, value) in self.fields.iter() {
             match key.as_ref() {
-                "CFrame" => if let Field::Frame(f, _) = value { frame = Some(f.numbers) },
+                "CFrame" => if let Field::Frame(f) = value { frame = Some(f.numbers) },
                 "Size" => size = value.numbers(),
                 "AssemblyLinearVelocity" => linear = value.numbers(),
                 "AssemblyAngularVelocity" => angular = value.numbers(),
@@ -406,20 +384,17 @@ impl Overrides {
         let (mut cf, mut lin, mut ang) = (None, None, None);
         for (key, value) in self.fields.iter_mut() {
             match key.as_ref() {
-                "CFrame" => if let Field::Frame(f, flag) = value { cf = Some((f, flag)) },
+                "CFrame" => if let Field::Frame(f) = value { cf = Some(f) },
                 "AssemblyLinearVelocity" => lin = Some(value),
                 "AssemblyAngularVelocity" => ang = Some(value),
                 "Position" | "Orientation" | "Rotation" => return false,
                 _ => {}
             }
         }
-        let (Some((cf, flag)), Some(lin), Some(ang)) = (cf, lin, ang) else { return false };
-        *flag = true;
+        let (Some(cf), Some(lin), Some(ang)) = (cf, lin, ang) else { return false };
         Self::update_matrix(cf, frame.0, frame.1);
         Self::update_vector(lin, linear);
         Self::update_vector(ang, angular);
-        lin.mark_solver(true);
-        ang.mark_solver(true);
         true
     }
 
@@ -467,15 +442,14 @@ impl Overrides {
             let (mut cf, mut pos, mut ori, mut rot) = (None, None, None, None);
             for (key, field) in self.fields.iter_mut() {
                 match key.as_ref() {
-                    "CFrame" => if let Field::Frame(f, flag) = field { cf = Some((f, flag)) },
+                    "CFrame" => if let Field::Frame(f) = field { cf = Some(f) },
                     "Position" => pos = Some(field),
                     "Orientation" => ori = Some(field),
                     "Rotation" => rot = Some(field),
                     _ => {}
                 }
             }
-            if let (Some((cf, flag)), Some(pos), Some(ori), Some(rot)) = (cf, pos, ori, rot) {
-                *flag = false;
+            if let (Some(cf), Some(pos), Some(ori), Some(rot)) = (cf, pos, ori, rot) {
                 Self::update_matrix(cf, frame.0, frame.1);
                 Self::update_vector(pos, frame.0);
                 Self::update_vector(ori, orientation);
@@ -490,13 +464,12 @@ impl Overrides {
     }
 
     pub(crate) fn write_matrix(&mut self, key: &str, position: Vec3, rotation: [f64; 9]) {
-        if let Some(Field::Frame(f, flag)) = self.fields.get_mut(key) {
-            *flag = false;
+        if let Some(Field::Frame(f)) = self.fields.get_mut(key) {
             Self::update_matrix(f, position, rotation);
         } else {
             self.fields.insert(
                 name(key),
-                Field::Frame(Packed::new((position, rotation)), false),
+                Field::Frame(Packed::new((position, rotation))),
             );
         }
     }
@@ -519,8 +492,7 @@ impl Overrides {
     }
 
     fn update_vector(slot: &mut Field, xyz: Vec3) {
-        slot.mark_solver(false);
-        if let Field::Vector(v, _) = slot {
+        if let Field::Vector(v) = slot {
             // Once upgraded by physics, keep the existing allocation.
             v.numbers = xyz;
             if let Some(json) = v.encoded.get_mut() {
@@ -528,7 +500,7 @@ impl Overrides {
             }
             return;
         }
-        if let Field::Inline(old, cache, _) = slot {
+        if let Field::Inline(old, cache) = slot {
             let small = xyz.map(|n| n as f32);
             if let Some(json) = cache.get_mut() {
                 fill(&mut json["$vector3"], xyz);
@@ -540,7 +512,7 @@ impl Overrides {
                 if let Some(json) = cache.take() {
                     let _ = v.encoded.set(*json);
                 }
-                *slot = Field::Vector(v, false);
+                *slot = Field::Vector(v);
             }
             return;
         }
@@ -550,9 +522,9 @@ impl Overrides {
     fn new_vector(xyz: Vec3) -> Field {
         let small = xyz.map(|n| n as f32);
         if small.map(f64::from) == xyz {
-            Field::Inline(small, OnceCell::new(), false)
+            Field::Inline(small, OnceCell::new())
         } else {
-            Field::Vector(Packed::new(xyz), false)
+            Field::Vector(Packed::new(xyz))
         }
     }
 }
@@ -619,7 +591,7 @@ mod tests {
         let mut f = Overrides::default();
         let key = "AssemblyLinearVelocity";
         f.write_vector(key, [1., 2., -0.]);
-        assert!(matches!(f.fields.get(key),Some(Field::Inline(_,cache, _)) if cache.get().is_none()));
+        assert!(matches!(f.fields.get(key),Some(Field::Inline(_,cache)) if cache.get().is_none()));
         let ptr = f[key]["$vector3"].as_array().unwrap().as_ptr();
         assert!(f.packed_vector(key).unwrap()[2].is_sign_negative());
         for xyz in [
@@ -632,7 +604,7 @@ mod tests {
             assert_eq!(f[key]["$vector3"], json!(xyz));
             assert_eq!(f[key]["$vector3"].as_array().unwrap().as_ptr(), ptr);
         }
-        assert!(matches!(f.fields.get(key), Some(Field::Vector(_, _))));
+        assert!(matches!(f.fields.get(key), Some(Field::Vector(_))));
         assert!(matches!(f.fields.keys().next(), Some(Cow::Borrowed(_))));
         f.insert_ref("UserDefined", &json!("test"));
         assert!(matches!(f.fields.keys().last(), Some(Cow::Owned(_))));
@@ -697,9 +669,9 @@ mod tests {
         assert_eq!(f.matches("AssemblyLinearVelocity", &speed), Some(false));
         assert_eq!(f.matches("Missing", &speed), None);
         assert!(f.fields.values().all(|field| match field {
-            Field::Frame(v, _) => v.encoded.get().is_none(),
-            Field::Vector(v, _) => v.encoded.get().is_none(),
-            Field::Inline(_, cell, _) => cell.get().is_none(),
+            Field::Frame(v) => v.encoded.get().is_none(),
+            Field::Vector(v) => v.encoded.get().is_none(),
+            Field::Inline(_, cell) => cell.get().is_none(),
             Field::Raw(_) => false,
         }));
     }
@@ -740,9 +712,9 @@ mod tests {
         for (k, v) in &map {
             assert_eq!(fields.matches(k, v), Some(true));
             match fields.0.get(k).unwrap() {
-                Field::Frame(v, _) => assert!(v.encoded.get().is_none()),
-                Field::Vector(v, _) => assert!(v.encoded.get().is_none()),
-                Field::Inline(_, cell, _) => assert!(cell.get().is_none()),
+                Field::Frame(v) => assert!(v.encoded.get().is_none()),
+                Field::Vector(v) => assert!(v.encoded.get().is_none()),
+                Field::Inline(_, cell) => assert!(cell.get().is_none()),
                 Field::Raw(_) => assert!(matches!(k.as_str(), "Position" | "Material")),
             }
         }
@@ -774,7 +746,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&f).unwrap(), old.to_string());
         let mut clone = f.clone();
         assert!(
-            matches!(clone.fields.get("CFrame"),Some(Field::Frame(v, _)) if v.encoded.get().is_none())
+            matches!(clone.fields.get("CFrame"),Some(Field::Frame(v)) if v.encoded.get().is_none())
         );
         assert_eq!(clone.packed_frame(), Some((p, ID)));
         let updated = [4., 5., 6.];

@@ -4,14 +4,16 @@
 use super::super::movement;
 use super::*;
 
-// Each crossing requires two stop nodes. Do not reserve their storage
-// up front: the graph grows only with the distinct crossings in range.
-const MAX_LINKS: usize = MAX_EXPANDED_NODES / 2;
-const MAX_EXACT_RIDES: usize = 1024;
-const _: () = assert!(MAX_LINKS <= i16::MAX as usize);
+const MAX_LINKS: usize = 512;
 const STOP_LAYER: u16 = u16::MAX;
 
-#[derive(Clone)]
+pub(super) struct Anchors {
+    ends: [[f64; 3]; 2],
+    label: String,
+    cost: f32,
+    both: bool,
+}
+
 pub(super) struct Stop {
     pub pos: [f64; 3],
     pub cost: f64,
@@ -25,60 +27,35 @@ pub(super) struct Link {
     both: bool,
 }
 
-pub(super) fn project<'w>(
-    nav: &NavWorld,
+pub(super) fn anchors(
     ctx: &WorldRef,
-    world: &'w World,
     workspace: &str,
-    membership: &mut HashMap<&'w str, bool>,
+    membership: &mut HashMap<String, bool>,
     mut ids: Vec<&str>,
     params: &AgentParameters,
     bounds: Bounds,
-    route: Option<&[ComputedWaypoint]>,
-) -> Vec<Link> {
+) -> Vec<Anchors> {
     if ids.is_empty() {
         return Vec::new();
     }
     // The backing node table has no stable iteration order. Break ties
     // between equivalent links consistently across runs.
-    if route.is_none() { ids.sort_unstable(); }
-    // Store references, not waypoint copies. A matching link can satisfy
-    // repeated trips and a two-way link can satisfy both directions.
-    let mut pending: Vec<_> = route.unwrap_or_default().windows(2)
-        .filter(|pair| pair[0].action == ACTION_CUSTOM).collect();
-    let mut result: Vec<Link> = Vec::new();
-    // Index the retained links instead of copying positions and labels.
-    // Keep the first slot for each crossing and break equal fares by ID.
-    let mut by_crossing = Vec::<u16>::new();
-    // Shared endpoints have the same pose, support and clearance throughout
-    // this build. Bound scratch space even if every link names a new stop.
-    let cache_stops = ids.len() >= 8;
-    let mut stops = HashMap::<String, Option<Stop>>::new();
+    ids.sort_unstable();
+    let world = ctx.borrow();
+    let mut result = Vec::new();
     for id in ids {
-        let prop = |key| world::get_property_from_world(world, id, key).ok();
-        let label = route.map(|_| bounded_label(prop("Label")));
-        if label.as_ref().is_some_and(|name|
-            !pending.iter().any(|p| p[0].label == name.as_bytes())
-        ) { continue; }
+        let prop = |key| world::get_property_from_world(&world, id, key).ok();
         let mut anchor = |key| {
             let att = world::ref_id(&prop(key)?)?;
-            if cache_stops {
-                if let Some(hit) = stops.get(&att) { return hit.clone(); }
+            if !in_workspace_root(&world, &att, workspace, membership)
+                || !world::is_a(ctx, &att, "Attachment")
+            {
+                return None;
             }
-            let stop = (|| {
-                if !in_workspace_root(world, &att, workspace, membership)
-                    || !world::is_a(ctx, &att, "Attachment")
-                {
-                    return None;
-                }
-                let p = movement::attachment_world_position(ctx, &att).ok()?;
-                if !(0..3).all(|i| p[i] >= bounds.low[i] && p[i] <= bounds.high[i]) {
-                    return None;
-                }
-                project_stop(nav, params, p)
-            })();
-            if cache_stops && stops.len() < 256 { stops.insert(att, stop.clone()); }
-            stop
+            let p = movement::spatial_frame(ctx, &att)?.position;
+            (0..3)
+                .all(|i| p[i] >= bounds.low[i] && p[i] <= bounds.high[i])
+                .then_some(p)
         };
         let modern = world.nodes.class_name(id) == Some("NavigationLink");
         if modern {
@@ -88,62 +65,67 @@ pub(super) fn project<'w>(
                 || (kind == "Jump" && !params.can_jump) || (kind == "Climb" && !params.can_climb)
             { continue; }
         }
-        let label = label.unwrap_or_else(|| bounded_label(prop("Label")));
+        let Some(a) = anchor(if modern { "StartAttachment" } else { "Attachment0" }) else {
+            continue;
+        };
+        let Some(b) = anchor(if modern { "EndAttachment" } else { "Attachment1" }) else {
+            continue;
+        };
+        let label = bounded_label(prop("Label"));
         let cost = resolve_cost(&params.costs, &label, None) as f32;
-        if !cost.is_finite() {
+        if a == b || !cost.is_finite() {
             continue;
         }
-        // Only usable crossings consume graph slots. Project one pair at
-        // a time so rejected markers never accumulate in a staging list.
-        let Some(first) = anchor(if modern { "StartAttachment" } else { "Attachment0" }) else { continue };
-        let Some(last) = anchor(if modern { "EndAttachment" } else { "Attachment1" }) else { continue };
-        if coincident(first.pos, last.pos) { continue; }
         let both = prop(if modern { "Bidirectional" } else { "IsBidirectional" })
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let crossing = Link {
-            stops: [first, last],
+        result.push(Anchors {
+            ends: [a, b],
             label,
             cost,
             both,
-        };
-        if route.is_some() {
-            let before = pending.len();
-            pending.retain(|pair| !crossing.still_connects(&pair[0], &pair[1]));
-            if pending.len() < before { result.push(crossing); }
-            if pending.is_empty() { break; }
-            continue;
-        }
-        match by_crossing.binary_search_by(|&index|
-            result[index as usize].compare_crossing(&crossing)
-        ) {
-            Ok(slot) => {
-                // Identical stops and directions have identical approaches
-                // and transfers. Only the agent-specific fare can improve
-                // a search. Keep checking fares even when the graph is full.
-                let chosen = &mut result[by_crossing[slot] as usize];
-                if crossing.cost < chosen.cost {
-                    chosen.cost = crossing.cost;
-                    chosen.label = crossing.label;
-                }
-            }
-            Err(slot) if result.len() < MAX_LINKS => {
-                by_crossing.insert(slot, result.len() as u16);
-                result.push(crossing);
-            }
-            Err(_) => {}
+        });
+        if result.len() == MAX_LINKS {
+            break;
         }
     }
     result
 }
 
-fn project_stop(nav: &NavWorld, params: &AgentParameters, [x,y,z]: [f64;3]) -> Option<Stop> {
-    // Markers may sit above or inside a deck, but must not snap sideways across water.
-    let (floor, _, _) = nav.supporting_storey(
-        [x, y, z], params.height.clamp(4.0, 12.0), STEP_CLIMB, params,
-    )?;
-    let (cost, label) = nav.evaluate_standing(x, floor, z, params)?;
-    Some(Stop { pos: [x, floor, z], cost, label })
+pub(super) fn project(
+    nav: &NavWorld,
+    params: &AgentParameters,
+    anchors: Vec<Anchors>,
+) -> Vec<Link> {
+    let project_stop = |[x, y, z]: [f64; 3]| {
+        // Accept markers just above the deck or embedded in its floor.
+        // Unlike a query endpoint, never search sideways across open space.
+        let (floor, _, _) = nav.supporting_storey(
+            [x, y, z], params.height.clamp(4.0, 12.0), STEP_CLIMB, params,
+        )?;
+        let (cost, label) = nav.evaluate_standing(x, floor, z, params)?;
+        Some(Stop {
+            pos: [x, floor, z],
+            cost,
+            label,
+        })
+    };
+    anchors
+        .into_iter()
+        .filter_map(|a| {
+            let first = project_stop(a.ends[0])?;
+            let last = project_stop(a.ends[1])?;
+            if coincident(first.pos, last.pos) {
+                return None;
+            }
+            Some(Link {
+                stops: [first, last],
+                label: a.label,
+                cost: a.cost,
+                both: a.both,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn coincident(a: [f64; 3], b: [f64; 3]) -> bool {
@@ -151,18 +133,6 @@ pub(super) fn coincident(a: [f64; 3], b: [f64; 3]) -> bool {
 }
 
 impl Link {
-    fn compare_crossing(&self, other: &Self) -> std::cmp::Ordering {
-        // Projection provides finite coordinates. Only a two-way ride
-        // can reverse its stops without changing which trips are allowed.
-        // Existing paths check their original label separately in still_connects.
-        let key = |link: &Self| {
-            let [a, b] = link.stops.each_ref().map(|stop| stop.pos);
-            if link.both && a > b { [b, a] } else { [a, b] }
-        };
-        self.both.cmp(&other.both)
-            .then_with(|| key(self).partial_cmp(&key(other)).expect("finite link stops"))
-    }
-
     // Project each ride onto the straight walk. If every ride costs
     // strictly more than its forward progress, transfers cannot help:
     // projected progress sums to the start-to-goal distance.
@@ -333,21 +303,6 @@ impl Estimate {
                 axis.prepare(finish[i]);
             }
         }
-        // Reverse Dijkstra below compares every pair of discounted rides.
-        // On large networks use the cheapest possible distance rate as a
-        // lower bound instead. The graph still charges each actual fare.
-        if nav.links.len() > MAX_EXACT_RIDES / 2 {
-            let mut count = 0;
-            let mut cheapest = walk;
-            for link in nav.links.iter().filter(|l| l.cost < walk) {
-                count += 1 + usize::from(link.both);
-                cheapest = cheapest.min(link.cost);
-            }
-            if count > MAX_EXACT_RIDES {
-                result.walk = cheapest;
-                return result;
-            }
-        }
         let rides = &mut result.rides;
         for link in &nav.links {
             if link.cost >= walk {
@@ -483,36 +438,6 @@ fn crowded_transfer_skips_nearer_unreachable_island() {
 }
 
 #[test]
-fn shared_stops_project_once_per_build_and_refresh_after_edits() {
-    let (lua, ctx, _sched) = crate::rust_host::pathfinding_tests::setup();
-    lua.load(r#"
-        local floor = Instance.new("Part",workspace)
-        floor.Anchored, floor.Size, floor.Position = true, Vector3.new(80,2,80), Vector3.new(0,-1,0)
-        stations = {}
-        for i=1,16 do
-            local a = Instance.new("Attachment",floor)
-            a.Position = Vector3.new(i*2,1,0)
-            stations[i] = a
-            for j=1,i-1 do
-                local link = Instance.new("PathfindingLink",workspace)
-                link.Attachment0, link.Attachment1 = a, stations[j]
-            end
-        end
-    "#).exec().unwrap();
-    let build = || {
-        FLOOR_CHECKS.with(|c| c.set(0));
-        let nav = NavWorld::build(&ctx, &AgentParameters::default(),
-            Bounds { low: [-64.;3], high: [64.;3] }).unwrap();
-        (nav.links.len(), FLOOR_CHECKS.with(|c| c.get()))
-    };
-    assert_eq!(build(), (120,16));
-    lua.load("stations[1].Position = Vector3.new(50,1,0)").exec().unwrap();
-    assert_eq!(build(), (105,15));
-    lua.load("stations[1].Position = Vector3.new(2,1,0)").exec().unwrap();
-    assert_eq!(build(), (120,16));
-}
-
-#[test]
 fn crowded_transfer_dense_decks() {
     let (lua, ctx, _) = crate::rust_host::pathfinding_tests::setup();
     lua.load(r#"
@@ -525,9 +450,8 @@ fn crowded_transfer_dense_decks() {
     let bounds = Bounds { low: [-16.; 3], high: [16.; 3] };
     let mut nav = NavWorld::build(&ctx, &params, bounds).unwrap();
     let stop = |x| Stop { pos: [x, 0., 1.], cost: 1., label: String::new() };
-    const COUNT: usize = 1025;
-    for i in 0..COUNT {
-        let x = if i < COUNT - 1 { -0.75 + i as f64 * 0.0001 } else { 0.75 };
+    for i in 0..MAX_LINKS {
+        let x = if i < MAX_LINKS - 1 { -0.75 + i as f64 * 0.0001 } else { 0.75 };
         nav.links.push(Link {
             stops: [stop(x), stop(-0.85)],
             cost: 1.,
@@ -536,15 +460,8 @@ fn crowded_transfer_dense_decks() {
         });
     }
     let graph = Graph::build(&nav, &params, [0.; 3], 2., bounds, |_, _| ColumnLayers::default());
-    assert_eq!(graph.from(key(COUNT - 2, 0)).len(), 17);
-    assert_eq!(graph.from(key(COUNT - 1, 0)).len(), 1);
-    for link in &mut nav.links { link.cost = 0.5; }
-    nav.links.last_mut().unwrap().cost = 0.125;
-    let goal = [-0.85, 0., 1.];
-    let estimate = Estimate::new(&nav, goal, params.radius);
-    assert!(estimate.rides.is_empty());
-    assert_eq!(estimate.at(goal), 0.);
-    assert_eq!(estimate.at([0.75, 0., 1.]), distance([0.75, 0., 1.], goal) * 0.125);
+    assert_eq!(graph.from(key(MAX_LINKS - 2, 0)).len(), 17);
+    assert_eq!(graph.from(key(MAX_LINKS - 1, 0)).len(), 1);
 }
 
 // A level walk with just one interior sample tests the same midpoint

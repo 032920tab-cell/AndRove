@@ -225,7 +225,6 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
     hierarchy: &crate::rust_host::hierarchy_events::Receipt) {
     use super::super::character_touch;
     let w = ctx.borrow();
-    character_touch::received_movers(lua, w.uid, actions, previous, hierarchy);
     let state = lua.app_data_ref::<LocalPhysicsRef>();
     let mut local = state.as_ref().and_then(|state| state.0.try_borrow_mut().ok())
         .filter(|st| st.world_uid == w.uid &&

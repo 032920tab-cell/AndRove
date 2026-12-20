@@ -31,7 +31,7 @@ fn part(body: &mut Vec<u8>, name: &str, value: &[u8]) {
     body.extend_from_slice(format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes());
     body.extend_from_slice(value);
     body.extend_from_slice(b"\r\n");
-    // Only the final file part may terminate the multipart body.
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
 }
 
 pub(crate) fn encode_multipart(request: &PlatformContentRequest) -> Result<(String, Vec<u8>), SessionError> {
@@ -161,14 +161,6 @@ mod tests {
         let (content_type, body) = encode_multipart(&request).unwrap();
         assert_eq!(content_type, format!("multipart/form-data; boundary={BOUNDARY}"));
         let text = String::from_utf8_lossy(&body);
-        let delimiter = format!("--{BOUNDARY}");
-        let parts: Vec<_> = text.split(&delimiter).collect();
-        assert_eq!(parts.len(), 5);
-        assert_eq!(parts[0], "");
-        assert!(parts[1].starts_with("\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n"));
-        assert!(parts[2].starts_with("\r\nContent-Disposition: form-data; name=\"additionalParameters\"\r\n\r\n"));
-        assert!(parts[3].ends_with("\r\n\r\n<roblox!\r\n"));
-        assert_eq!(parts[4], "--\r\n");
         assert!(text.contains("name=\"request\""));
         assert!(text.contains("\"assetType\":\"Model\""));
         assert!(text.contains("\"userId\":42"));

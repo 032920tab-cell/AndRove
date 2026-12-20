@@ -39,32 +39,7 @@ fn field_name(key: &str) -> String {
 
 // Translate the catalog's lowerCamelCase dictionaries. Do not interpret
 // arbitrary response fields as engine values or object references.
-fn item_view(lua: &Lua, row: &Json, kind: &str, id: i64) -> Result<Value> {
-    let value = convert(lua, row, 0)?;
-    if let Value::Table(item) = &value {
-        item.raw_set("Id", id)?;
-        item.raw_set("Name", product_info::product_name(row).and_then(Json::as_str))?;
-        let (ty, lower, key, alias) = if kind == "Asset" {
-            ("AssetType", "assetType", "AssetTypeId", "assetTypeId")
-        } else {
-            ("BundleType", "bundleType", "BundleTypeId", "bundleTypeId")
-        };
-        if product_info::page_field(row, ty, lower).is_none() {
-            if let Some(n) = product_info::page_field(row, key, alias).and_then(Json::as_i64) {
-                item.raw_set(ty, enums::catalog_name(ty, n))?;
-            }
-        }
-    }
-    Ok(value)
-}
-
 fn convert(lua: &Lua, v: &Json, depth: u8) -> Result<Value> {
-    convert_into(lua, v, depth, None)
-}
-
-// Apply inline search fields to a freshly converted detail table. Explicit
-// null clears a detail value, including across different key spellings.
-fn convert_into(lua: &Lua, v: &Json, depth: u8, base: Option<mlua::Table>) -> Result<Value> {
     if depth > 16 {
         return Err(err("Catalog response too deeply nested"));
     }
@@ -77,17 +52,9 @@ fn convert_into(lua: &Lua, v: &Json, depth: u8, base: Option<mlua::Table>) -> Re
             Ok(Value::Table(t))
         }
         Json::Object(map) => {
-            let overlay = base.is_some();
-            let t = match base {
-                Some(table) => table,
-                None => lua.create_table_with_capacity(0, map.len())?,
-            };
+            let t = lua.create_table_with_capacity(0, map.len())?;
             for (key, value) in map {
                 let field = field_name(key);
-                if overlay && value.is_null() {
-                    t.raw_set(field, Value::Nil)?;
-                    continue;
-                }
                 if value.is_null()
                     || matches!(
                         field.as_str(),
@@ -129,7 +96,7 @@ fn convert_into(lua: &Lua, v: &Json, depth: u8, base: Option<mlua::Table>) -> Re
 fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json> {
     use product_info::{field, page_field};
     product_info::metadata(lua, ctx, kind, id, |row| {
-        let Some(name) = product_info::product_name(row).and_then(Json::as_str) else { return Json::Null };
+        let Some(name) = field(row, "Name", "name").as_str() else { return Json::Null };
         if product_info::validate_target(row, kind, id).is_err() {
             return Json::Null;
         }
@@ -138,7 +105,6 @@ fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json
         for (key, v) in [
             ("Description", field(row, "Description", "description")),
             ("PriceStatus", field(row, "PriceStatus", "priceStatus")),
-            ("Created", field(row, "Created", "created")),
             ("CreatorName", field(creator, "Name", "name")),
             ("CreatorType", field(creator, "CreatorType", "creatorType")),
             ("CollectibleItemId", field(row, "CollectibleItemId", "collectibleItemId")),
@@ -147,7 +113,6 @@ fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json
         }
         for (key, v) in [
             ("Price", field(row, "PriceInRobux", "priceInRobux")),
-            ("Sales", field(row, "Sales", "sales")),
             ("ProductId", field(row, "ProductId", "productId")),
             ("CreatorTargetId", page_field(creator, "CreatorTargetId", "creatorTargetId")
                 .unwrap_or_else(|| field(creator, "Id", "id"))),
@@ -155,9 +120,6 @@ fn product_detail(lua: &Lua, ctx: &WorldRef, kind: &str, id: i64) -> Option<Json
             if v.as_i64().is_some_and(|n| (0..=9_007_199_254_740_991).contains(&n)) {
                 out[key] = v.clone();
             }
-        }
-        if let Some(flag) = field(row, "IsForSale", "isForSale").as_bool() {
-            out["IsForSale"] = flag.into();
         }
         if let Some(flag) = field(creator, "HasVerifiedBadge", "hasVerifiedBadge").as_bool() {
             out["CreatorHasVerifiedBadge"] = flag.into();
@@ -191,139 +153,6 @@ fn local_list(
     Ok(Value::Table(out))
 }
 
-// Ranking fields use alternate names. An inline zero or null in either
-// spelling takes precedence over all matching detail fields.
-fn fill_ranking(item: &mlua::Table, source: &Json, detail: &Json) -> Result<()> {
-    use product_info::page_field;
-    for (key,alias,other,other_alias) in [
-        ("FavoriteCount","favoriteCount","Favorites","favorites"),
-        ("PurchaseCount","purchaseCount","Sales","sales"),
-    ] {
-        if page_field(source,key,alias).is_some() || page_field(source,other,other_alias).is_some() {
-            continue;
-        }
-        if let Some(n) = page_field(detail,key,alias)
-            .or_else(|| page_field(detail,other,other_alias))
-            .and_then(Json::as_u64).filter(|n| *n < 1<<53) {
-            item.raw_set(key,n)?;
-        }
-    }
-    Ok(())
-}
-
-// Named search rows stand on their own. Supplement only public search
-// fields, never copy an entire optional detail record into the result.
-fn fill_search_fields(
-    lua: &Lua, item: &mlua::Table, source: &Json, detail: &Json, kind: &str,
-) -> Result<()> {
-    use product_info::page_field;
-    let present = |key, alias| page_field(source, key, alias).is_some();
-    for (key,alias,other,other_alias) in [
-        ("CategoryFilter","categoryFilter","Category","category"),
-        ("SalesTypeFilter","salesTypeFilter","SalesType","salesType"),
-    ] {
-        if present(key,alias) || present(other,other_alias) { continue; }
-        if let Some(v) = page_field(detail,key,alias).or_else(|| page_field(detail,other,other_alias))
-            .filter(|v| v.is_string() || v.is_i64()) {
-            item.raw_set(key,convert(lua,v,2)?)?;
-        }
-    }
-    fill_ranking(item,source,detail)?;
-    if !present("Created","created") && !present("CreateTime","createTime") {
-        if let Some(time) = page_field(detail,"Created","created")
-            .or_else(|| page_field(detail,"CreateTime","createTime"))
-            .filter(|v| v.is_string() || v.is_number()) {
-            item.raw_set("Created",convert(lua,time,2)?)?;
-        }
-    }
-    if !present("Aggregates","aggregates") {
-        if let Some(stats) = page_field(detail,"Aggregates","aggregates").filter(|v|v.is_object()) {
-            let periods = lua.create_table()?;
-            for (key,alias) in [
-                ("Past12Hours","past12Hours"), ("PastDay","pastDay"),
-                ("Past3Days","past3Days"), ("PastWeek","pastWeek"),
-                ("PastMonth","pastMonth"), ("AllTime","allTime"),
-            ] {
-                if let Some(row) = page_field(stats,key,alias).filter(|v| v.is_object()) {
-                    let counts = lua.create_table()?;
-                    fill_ranking(&counts,&Json::Null,row)?;
-                    periods.raw_set(key,counts)?;
-                }
-            }
-            item.raw_set("Aggregates",periods)?;
-        }
-    }
-    let (ty, alias, ty_id, id_alias) = if kind == "Bundle" {
-        ("BundleType", "bundleType", "BundleTypeId", "bundleTypeId")
-    } else {
-        ("AssetType", "assetType", "AssetTypeId", "assetTypeId")
-    };
-    if !present(ty,alias) && !present(ty_id,id_alias) {
-        if let Some(value) = page_field(detail,ty,alias).or_else(|| page_field(detail,ty_id,id_alias)) {
-            if let Some(name) = value.as_str().or_else(|| enums::catalog_name(ty,value.as_i64()?)) {
-                item.raw_set(ty,name)?;
-            }
-        }
-    }
-    for (key,alias) in [
-        ("IsOffSale","isOffSale"), ("IsPremium","isPremium"),
-        ("ItemRestrictions","itemRestrictions"), ("ItemStatus","itemStatus"),
-        ("Categories","categories"),
-    ] {
-        if present(key,alias) { continue; }
-        let Some(v) = page_field(detail,key,alias) else { continue };
-        let valid = match key {
-            "IsPremium" | "IsOffSale" => v.is_boolean(),
-            "ItemRestrictions" | "ItemStatus" | "Categories" =>
-                v.as_array().is_some_and(|a| a.iter().all(Json::is_string)),
-            _ => false,
-        };
-        if valid { item.raw_set(key,convert(lua,v,2)?)?; }
-    }
-    Ok(())
-}
-
-// Resolve page fields before filters run. An explicit null masks an older
-// detail value; a partial nested dictionary replaces only the keys it supplies.
-fn search_metadata(lua: &Lua, item: &mlua::Table, source: &Json, detail: Option<&Json>) -> Result<()> {
-    use product_info::{catalog_value, page_field};
-    let price = catalog_value(source, "Price", "price");
-    let lowest = page_field(source, "LowestPrice", "lowestPrice");
-    if price.is_some() || lowest.is_some() || detail.is_some() {
-        let fallback = detail.filter(|_| price.is_none() && lowest.is_none());
-        for (key, value) in [
-            ("Price", price.or_else(|| catalog_value(fallback?, "Price", "price"))),
-            ("LowestPrice", lowest.or_else(|| page_field(fallback?, "LowestPrice", "lowestPrice"))),
-        ] {
-            item.raw_set(key, value.and_then(Json::as_u64).filter(|n| *n < 1<<53))?;
-        }
-    }
-    let creator = catalog_value(source, "CreatorTargetId", "creatorTargetId");
-    if creator.is_some() || detail.is_some() {
-        let id = creator.or_else(|| catalog_value(detail?, "CreatorTargetId", "creatorTargetId"))
-            .and_then(Json::as_i64).filter(|n| (1..1<<53).contains(n));
-        item.raw_set("CreatorTargetId", id)?;
-        if creator.is_some() && page_field(source, "CreatorId", "creatorId").is_none() {
-            item.raw_set("CreatorId", Value::Nil)?;
-        }
-    }
-    for (key, alias) in [
-        ("CreatorName","creatorName"), ("CreatorType","creatorType"),
-        ("PriceStatus","priceStatus"), ("IsForSale","isForSale"),
-        ("CollectibleItemId","collectibleItemId"),
-    ] {
-        let Some(v) = catalog_value(source,key,alias).or_else(|| catalog_value(detail?,key,alias))
-            else { continue };
-        let valid = match key {
-            "IsForSale" => v.is_boolean(),
-            "CreatorType" => v.is_string() || v.is_i64(),
-            _ => v.is_string(),
-        };
-        item.raw_set(key, if valid { convert(lua,v,2)? } else { Value::Nil })?;
-    }
-    Ok(())
-}
-
 fn append_rows(
     lua: &Lua,
     ctx: &WorldRef,
@@ -334,8 +163,6 @@ fn append_rows(
 ) -> Result<()> {
     let world = ctx.borrow();
     let api = &world.snapshot["client_api"];
-    let has_fallback = fixed.is_none()
-        && (api.get("productInfo").is_some() || client_data::installed(lua));
     let identity = |row: &Json| {
         row.get("Id")
             .or_else(|| row.get("id"))
@@ -355,22 +182,14 @@ fn append_rows(
     };
     for source in rows {
         let explicit = kind_of(source);
-        let search = fixed.is_none();
-        let asset_id = product_info::page_field(source, "AssetId", "assetId");
-        let bundle_id = product_info::page_field(source, "BundleId", "bundleId");
-        let kind = fixed.or(explicit).unwrap_or(if search && bundle_id.is_some() { "Bundle" } else { "Asset" });
-        if search && ((kind == "Asset" && bundle_id.is_some()) || (kind == "Bundle" && asset_id.is_some())) {
-            continue;
-        }
+        let kind = fixed.or(explicit).unwrap_or("Asset");
         if kind == "Invalid" || explicit.is_some_and(|v| v != kind) {
             continue;
         }
         let nested = source.get("Item").or_else(|| source.get("item"));
         let nested_id = nested.and_then(|v| v.get("AssetId").or_else(|| v.get("assetId")));
         let asset_rec = fixed == Some("Asset");
-        let id = source.as_i64().or_else(|| identity(source)).or_else(|| {
-            asset_id.or(bundle_id)?.as_i64()
-        });
+        let id = source.as_i64().or_else(|| identity(source));
         let id = if asset_rec {
             let asset = source.get("AssetId").or_else(|| source.get("assetId"));
             let id = id.or_else(|| asset.or(nested_id).and_then(Json::as_i64));
@@ -385,6 +204,10 @@ fn append_rows(
             id
         };
         let Some(id) = id else {
+            // Recommendations may already have the nested Item/Creator/Product shape.
+            if fixed.is_some() && source.is_object() {
+                out.raw_push(convert(lua, source, 1)?)?;
+            }
             continue;
         };
         if !(1..=9_007_199_254_740_991).contains(&id)
@@ -394,20 +217,15 @@ fn append_rows(
         {
             continue;
         }
-        let inline_name = product_info::product_name(source);
-        let reference = source.is_number() || (search && inline_name.is_none())
-            || (!search && source.as_object().is_some_and(|m| {
+        let reference = source.is_number()
+            || source.as_object().is_some_and(|m| {
                 m.keys()
-                    .all(|k| matches!(k.as_str(), "id" | "Id" | "ItemType" | "itemType"
-                        | "AssetId" | "assetId" | "BundleId" | "bundleId"))
-            }));
+                    .all(|k| matches!(k.as_str(), "id" | "Id" | "ItemType" | "itemType"))
+            });
         let host;
         let mut row = source;
-        let mut supplement = None;
-        let topic = if kind == "Bundle" { "bundles" } else { "items" };
-        if reference || (search && inline_name.is_some_and(Json::is_string)
-            && (has_fallback || api.get(topic).is_some()))
-        {
+        if reference {
+            let topic = if kind == "Bundle" { "bundles" } else { "items" };
             let key = id.to_string();
             let detail = if let Some(records) = api.get(topic) {
                 records.get(&key)
@@ -417,52 +235,22 @@ fn append_rows(
                 host.as_ref()
             };
             if let Some(detail) = detail {
-                if product_info::matches_catalog_item(detail, kind, id)
-                    && kind_of(detail).is_none_or(|v| v == kind) {
-                    if reference { row = detail; } else { supplement = Some(detail); }
-                } else if reference {
+                if !product_info::matches_catalog_item(detail, kind, id)
+                    || kind_of(detail).is_some_and(|v| v != kind)
+                {
                     continue;
                 }
-            } else if reference && (source.is_number() || search || asset_id.is_some() || bundle_id.is_some()) {
+                row = detail;
+            } else if source.is_number() || fixed.is_none() {
                 continue;
             }
         }
-        let name = if search {
-            let Some(name) = product_info::product_name(row).and_then(Json::as_str) else { continue };
-            Some(name)
-        } else { None };
+        if fixed.is_none() && !row.get("Name").or_else(|| row.get("name")).is_some_and(Json::is_string) {
+            continue;
+        }
         let Value::Table(item) = convert(lua, row, 1)? else {
             continue;
         };
-        if let Some(name) = name {
-            if let Some(detail) = supplement {
-                fill_search_fields(lua, &item, source, detail, kind)?;
-            }
-            if reference && source.is_object() {
-                // Clear alternate spellings before applying the page. Otherwise
-                // Luau's preferred key can shadow a newer alias, even a null.
-                for (a,lower_a,b,lower_b) in [
-                    ("FavoriteCount","favoriteCount","Favorites","favorites"),
-                    ("PurchaseCount","purchaseCount","Sales","sales"),
-                    ("Created","created","CreateTime","createTime"),
-                    ("AssetType","assetType","AssetTypeId","assetTypeId"),
-                    ("BundleType","bundleType","BundleTypeId","bundleTypeId"),
-                    ("CategoryFilter","categoryFilter","Category","category"),
-                    ("SalesTypeFilter","salesTypeFilter","SalesType","salesType"),
-                ] {
-                    if product_info::page_field(source,a,lower_a).is_some()
-                        || product_info::page_field(source,b,lower_b).is_some() {
-                        item.raw_set(a,Value::Nil)?;
-                        item.raw_set(b,Value::Nil)?;
-                    }
-                }
-                convert_into(lua, source, 1, Some(item.clone()))?;
-            }
-            search_metadata(lua, &item, source, if reference { Some(row) } else { supplement })?;
-            item.raw_set("Name", name)?;
-        } else if let Some(name) = product_info::product_name(row) {
-            item.raw_set("Name", name.as_str())?;
-        }
         item.raw_set("Id", id)?;
         item.raw_set("ItemType", kind)?;
         if asset_rec && nested.is_none() {
@@ -675,7 +463,7 @@ fn read_item(lua: &Lua, ctx: &WorldRef, args: MultiValue, batch: bool) -> Result
             };
             if records.is_some() || row.is_some() {
                 let value = match row.filter(|v| product_info::matches_catalog_item(v, kind, n)) {
-                    Some(v) => item_view(lua, v, kind, n)?,
+                    Some(v) => convert(lua, v, 0)?,
                     None if batch => Value::Boolean(false),
                     None => return Err(err("Item not available in this session")),
                 };
@@ -733,7 +521,7 @@ pub(super) fn batch(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Res
             if let Some(row) = records.get(n.to_string())
                 .filter(|v| product_info::matches_catalog_item(v, kind, n))
             {
-                out.raw_push(item_view(lua, row, kind, n)?)?;
+                out.raw_push(convert(lua, row, 0)?)?;
             }
         }
         return Ok(Start::Ready(values(vec![Value::Boolean(true), Value::Table(out)])));
@@ -908,10 +696,12 @@ fn relationships(lua: &Lua, ctx: &WorldRef, args: MultiValue, kind: &'static str
 // Both flat host details and public rows expose the same nested result.
 // Leave absent sale flags unset: missing pricing is not evidence of a free item.
 fn fill_recommendation(lua: &Lua, result: &mlua::Table, row: &Json, id: i64) -> Result<()> {
-    let field = |camel: &str, pascal: &str| product_info::catalog_field(row, pascal, camel);
+    let field = |camel: &str, pascal: &str| {
+        row.get(pascal).or_else(|| row.get(camel)).unwrap_or(&Json::Null)
+    };
     let item = lua.create_table_with_capacity(0, 4)?;
     item.raw_set("AssetId", id)?;
-    item.raw_set("Name", product_info::product_name(row).and_then(Json::as_str))?;
+    item.raw_set("Name", field("name", "Name").as_str())?;
     item.raw_set("Price", field("price", "Price").as_i64())?;
     item.raw_set("PremiumPrice", field("premiumPrice", "PremiumPrice").as_i64())?;
     let creator = lua.create_table_with_capacity(0, 3)?;

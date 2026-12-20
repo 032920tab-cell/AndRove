@@ -23,8 +23,6 @@ mod speech;
 pub(in crate::rust_host) use speech::speech_clip;
 #[path = "audio_recording.rs"]
 mod recording;
-#[path = "audio_streams.rs"]
-pub(super) mod streams;
 pub(in crate::rust_host) use recording::forget;
 pub(super) use recording::record;
 #[cfg(test)]
@@ -366,7 +364,7 @@ pub(super) struct Mixer {
 pub(super) fn storage_bytes(lua: &Lua, mixer: Option<&Mixer>) -> usize {
     use std::mem::size_of;
     let mut seen = HashSet::new();
-    let mut pcm_bytes = recording::history_bytes(lua) + streams::storage_bytes(lua);
+    let mut pcm_bytes = recording::history_bytes(lua);
     let mut count = |pcm: &Rc<audio_samples::Pcm>| {
         if seen.insert(Rc::as_ptr(pcm)) {
             pcm_bytes += size_of::<audio_samples::Pcm>() + pcm.samples.capacity() * size_of::<i16>();
@@ -773,7 +771,6 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
 
 pub(super) fn install(ctx: &WorldRef) {
     recording::install(ctx);
-    streams::install(ctx);
     reverb::install(ctx);
     world::register_keyed_setter(ctx, "Pitch", pitch::setter);
     for key in ["Rate", "Mix", "Depth"] {

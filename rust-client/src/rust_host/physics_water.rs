@@ -208,6 +208,13 @@ fn plane_cut(
     }
 }
 
+pub(super) fn probe_part(ctx: &world::WorldRef, terrain: &str, id: &str, sensor: bool) -> Option<water::Immersion> {
+    let (pos, rot) = read_part_frame(ctx, id)?;
+    let half = scale3(read_part_size(ctx, id)?, 0.5);
+    let shape = geometry::simulation_shape(&ctx.borrow(), id);
+    Some(immersion(ctx, terrain, id, shape, pos, &rot, half, sensor))
+}
+
 // At a flat waterline the wet box occupies exactly its lowest f layers.
 // This is the minimum possible vertical centroid for that volume, so the
 // check excludes shorelines, holes and separated layers.

@@ -80,10 +80,6 @@ pub(crate) fn property_in_world(ctx: &world::World, id: &str, key: &str) -> mlua
     let Some(projected) = ctx.nodes.projected(id) else {
         return world::get_property_from_world(ctx, id, key);
     };
-    if class == "WeldConstraint" && matches!(key, "Part0" | "Part1") {
-        // Select by revision before decoding: a newer null disconnects.
-        return world::get_property_from_world(ctx, id, key);
-    }
     if let Some(value) = projected.property(key).map_err(mlua::Error::RuntimeError)? {
         return Ok(value);
     }
@@ -126,21 +122,6 @@ fn container_in(
     start: &str,
     allow_service: bool,
 ) -> mlua::Result<Option<String>> {
-    walk_container(ctx, start, allow_service, false)
-}
-
-/// A streamed sensor has no environment until its world root resolves.
-/// Still reject cycles and overlong chains, just as for joint operations.
-pub(super) fn sensor_root(ctx: &WorldRef, start: &str) -> mlua::Result<Option<String>> {
-    walk_container(&ctx.borrow(), start, false, true)
-}
-
-fn walk_container(
-    ctx: &world::World,
-    start: &str,
-    allow_service: bool,
-    allow_missing: bool,
-) -> mlua::Result<Option<String>> {
     // Most pose writes only cross a few parents. Borrow their IDs and
     // read each header once. Start tracking visited IDs on longer paths;
     // a cycle wholly in the short prefix still repeats after that point.
@@ -153,9 +134,6 @@ fn walk_container(
             return Err(err("joint ancestry contains a cycle or exceeds its limit"));
         }
         let Some((class, live, parent)) = ctx.nodes.ancestry_header(&id) else {
-            if allow_missing {
-                return Ok(None);
-            }
             return Err(err("joint ancestry is unresolved"));
         };
         if !live {
@@ -1832,11 +1810,19 @@ pub(super) fn break_attached_joints(
 /// The Workspace or WorldModel `id` is in, if any: joints only act there.
 pub(super) fn world_root(ctx: &WorldRef, id: &str) -> Option<String> {
     let w = ctx.borrow();
-    // Start above the object: a nested WorldModel belongs to its enclosing
-    // world, but its children belong to the model. Retained destroyed nodes
-    // must not bridge a disconnected subtree back into a simulation.
-    let parent = w.nodes.live_parent_str(id)?;
-    walk_container(&w, &parent, false, true).ok().flatten()
+    let mut current = w.nodes.parent(id).flatten();
+    let mut remaining = w.nodes.len();
+    while let Some(node) = current {
+        if w.nodes.class_name(&node).is_some_and(|class| world::class_is_a_pub(class, "WorldRoot")) {
+            return Some(node);
+        }
+        if remaining == 0 {
+            return None;
+        }
+        remaining -= 1;
+        current = w.nodes.parent(&node).flatten();
+    }
+    None
 }
 
 // Both public queries use the solver's registration rule: two distinct

@@ -3504,14 +3504,12 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
             let force_fallback_for_group = cf.blocks_fast_cull();
             let mut membership = HashMap::new();
             let mut root_work = 0usize;
-            let mut path = FilterPath::default();
-            let mut matched = OverlapHits::new(max_parts);
+            let mut matched: Vec<&str> = Vec::new();
             RayCache::refresh(&world);
             let windowed = !force_fallback_for_group && RayCache::select_window(&world, query_aabb, true);
             let cache = world.ray_cache.borrow();
 
             for row in cache.candidates(windowed) {
-                if !query_geometry_available(&world, row) { continue; }
                 let candidate: &str = &row.id;
                 if candidate == root || candidate == id || row.part_class() == PartClass::Terrain {
                     continue;
@@ -3527,7 +3525,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                     FastCull::Culled => continue,
                     FastCull::Candidate(pose) => {
                         if !in_root_fast(&world, candidate, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, candidate, class_name, &cf, &mut path)?
+                            || !filtered_in_world(&world, candidate, class_name, &cf)?
                         {
                             continue;
                         }
@@ -3539,7 +3537,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                     }
                     FastCull::Fallback => {
                         if !in_root_fast(&world, candidate, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, candidate, class_name, &cf, &mut path)?
+                            || !filtered_in_world(&world, candidate, class_name, &cf)?
                         {
                             continue;
                         }
@@ -3551,7 +3549,13 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                     }
                 }
             }
-            matched.finish()
+            if matched.len() > 1 {
+                matched.sort_unstable();
+            }
+            if max_parts > 0 && matched.len() > max_parts {
+                matched.truncate(max_parts);
+            }
+            matched.into_iter().map(str::to_owned).collect()
         }
     };
 
@@ -3699,7 +3703,6 @@ fn are_parts_touching_others(
     let windowed = RayCache::select_window(&world, union_aabb, true);
     let cache = world.ray_cache.borrow();
     for row in cache.candidates(windowed) {
-        if !query_geometry_available(&world, row) { continue; }
         let candidate: &str = &row.id;
         if candidate == root || row.part_class() == PartClass::Terrain || part_set.contains(candidate) {
             continue;
@@ -3984,7 +3987,6 @@ fn sweep_world(
 
             let mut membership = HashMap::new();
             let mut root_work = 0usize;
-            let mut path = FilterPath::default();
             let mut best: Option<(ConvexHit, &str, Option<i64>)> = None;
             RayCache::refresh(&world);
             let windowed = !force_fallback_for_group && RayCache::select_window(&world, swept_aabb, true);
@@ -4001,7 +4003,6 @@ fn sweep_world(
                 };
 
             for row in cache.candidates(windowed) {
-                if !query_geometry_available(&world, row) { continue; }
                 let candidate: &str = &row.id;
                 if candidate == root || exclude_id == Some(candidate) {
                     continue;
@@ -4019,7 +4020,7 @@ fn sweep_world(
                     FastCull::Culled => continue,
                     FastCull::Candidate(pose) => {
                         if !in_root_fast(&world, candidate, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, candidate, class_name, &cf, &mut path)?
+                            || !filtered_in_world(&world, candidate, class_name, &cf)?
                         {
                             continue;
                         }
@@ -4045,7 +4046,7 @@ fn sweep_world(
                     }
                     FastCull::Fallback => {
                         if !in_root_fast(&world, candidate, root, &mut membership, &mut root_work)?
-                            || !filtered_in_world(&world, candidate, class_name, &cf, &mut path)?
+                            || !filtered_in_world(&world, candidate, class_name, &cf)?
                         {
                             continue;
                         }
@@ -4226,9 +4227,7 @@ fn sweep_world(
             if let Some((hit, id, mat)) = best {
                 let material = match mat {
                     Some(code) => code,
-                    // A streamed part may have a pose before its material.
-                    // Use the same Plastic fallback as a zero-margin ray.
-                    None => part_hit_material(&world, id).unwrap_or(256),
+                    None => part_hit_material(&world, id)?,
                 };
                 Some((hit, id.to_owned(), material))
             } else {
@@ -4414,18 +4413,16 @@ fn spherecast(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::
     // Spherecast scales the whole inflated radius, unlike block and part
     // sweeps where the margin stays constant throughout the cast.
     let radius = radius + std::mem::take(&mut filter.margin);
+    sweep_sphere(lua, ctx, root, position, radius, direction, filter)
+}
+
+pub(super) fn sweep_sphere(
+    lua: &Lua, ctx: &WorldRef, root: &str, position: V3, radius: f64, direction: V3, filter: Filter,
+) -> mlua::Result<MultiValue> {
     let length = length3(direction);
     if length > MAX_SWEEP {
         return Err(err(format!("Attempt to shapecast with distance {length:.6}. The maximum distance is 1024.")));
     }
-    sweep_sphere(lua, ctx, root, position, radius, direction, length, filter)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sweep_sphere(
-    lua: &Lua, ctx: &WorldRef, root: &str, position: V3, radius: f64,
-    direction: V3, length: f64, filter: Filter,
-) -> mlua::Result<MultiValue> {
     let diameter = 2. * radius;
     if diameter * (1. + filter.size_gradient).max(1.) > MAX_SIDE {
         return Err(err(

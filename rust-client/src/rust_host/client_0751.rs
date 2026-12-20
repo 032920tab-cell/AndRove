@@ -20,11 +20,9 @@ use std::{
 #[derive(Default)]
 struct State {
     place_settings: BTreeMap<String, bool>,
-    avatar_ranges: BTreeMap<&'static str, super::value_types::NumberRange>,
     hit_touch_mode: Option<i32>,
     plugin_settings: BTreeMap<String, Json>,
     navigation_configs: BTreeMap<String, BTreeSet<String>>,
-    navigation_coverage: Option<pathfinding::CoverageCache>,
     followers: BTreeMap<String, Follower>,
     follower_gc: Option<mlua::Table>,
     navigation_monitor: Option<Box<pathfinding::NavigationMonitor>>,
@@ -503,7 +501,7 @@ fn slim_eligibility_problems(
     _: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let model = args.front().and_then(|v| world::instance_id_in(v, ctx)).ok_or_else(|| {
+    let model = args.front().and_then(world::instance_id).ok_or_else(|| {
         mlua::Error::RuntimeError("GetSlimEligibilityProblems expects a Model".into())
     })?;
     expect_class(ctx, &model, "Model", "GetSlimEligibilityProblems")?;
@@ -666,7 +664,7 @@ fn navigation_add(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let configuration = args.front().and_then(|v| world::instance_id_in(v, ctx)).ok_or_else(|| {
+    let configuration = args.front().and_then(world::instance_id).ok_or_else(|| {
         mlua::Error::RuntimeError(
             "AddNavigationMeshConfiguration expects a NavigationMeshConfiguration".into(),
         )
@@ -680,10 +678,9 @@ fn navigation_add(
     if !ctx.borrow().nodes.is_live(id) || !ctx.borrow().nodes.is_live(&configuration) {
         return Err(mlua::Error::RuntimeError("Cannot register destroyed navigation objects".into()));
     }
-    let s = state(lua);
-    let mut s = s.borrow_mut();
-    s.navigation_coverage = None;
-    s.navigation_configs
+    state(lua)
+        .borrow_mut()
+        .navigation_configs
         .entry(id.to_owned()).or_default()
         .insert(configuration);
     Ok(MultiValue::new())
@@ -695,7 +692,7 @@ fn navigation_remove(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let configuration = args.front().and_then(|v| world::instance_id_in(v, ctx)).ok_or_else(|| {
+    let configuration = args.front().and_then(world::instance_id).ok_or_else(|| {
         mlua::Error::RuntimeError(
             "RemoveNavigationMeshConfiguration expects a NavigationMeshConfiguration".into(),
         )
@@ -703,7 +700,6 @@ fn navigation_remove(
     expect_class(ctx, &configuration, "NavigationMeshConfiguration", "RemoveNavigationMeshConfiguration")?;
     let s = state(lua);
     let mut s = s.borrow_mut();
-    s.navigation_coverage = None;
     if let Some(configs) = s.navigation_configs.get_mut(id) {
         configs.remove(&configuration);
         if configs.is_empty() { s.navigation_configs.remove(id); }
@@ -734,14 +730,11 @@ pub(super) fn clone_navigation_generator(
     // Remap references inside this clone, retaining external configurations.
     let copied = configs.iter().map(|id| ids.get(id).unwrap_or(id).clone()).collect();
     state.navigation_configs.insert(target.to_owned(), copied);
-    state.navigation_coverage = None;
 }
 
 pub(super) fn forget_navigation_object(lua: &Lua, id: &str) {
     let Some(s) = lua.app_data_ref::<Rc<RefCell<State>>>() else { return };
-    let mut state = s.borrow_mut();
-    state.navigation_coverage = None;
-    state.navigation_configs.retain(|generator, configs| {
+    s.borrow_mut().navigation_configs.retain(|generator, configs| {
         configs.remove(id);
         generator != id && !configs.is_empty()
     });
@@ -799,10 +792,7 @@ pub(super) fn navigation_query_parameters(
 ) -> mlua::Result<AgentParameters> {
     let mut agent = pathfinding::navigation_parameters(ctx, options.cloned())?;
     if !auto_generation(options)? {
-        let s = state(lua);
-        let mut s = s.borrow_mut();
-        let State { navigation_configs, navigation_coverage, .. } = &mut *s;
-        agent.refresh_coverage(ctx, false, navigation_configs, navigation_coverage);
+        agent.refresh_coverage(ctx, false, &state(lua).borrow().navigation_configs);
     }
     Ok(agent)
 }
@@ -925,14 +915,6 @@ fn follower_status(lua: &Lua, ctx: &WorldRef, id: &str, status: i32) -> mlua::Re
         5 => ("Failed", 5),
         _ => ("Ready", 0),
     };
-    // Rewriting an unchanged status dirties the world on every Update,
-    // invalidating coverage for all other followers on the same frame.
-    if world::stored_property(ctx, id, "Status").is_some_and(|current|
-        current["$enum"]["name"].as_str() == Some(name)
-            && current["$enum"]["value"].as_i64() == Some(i64::from(value))
-    ) {
-        return Ok(());
-    }
     let encoded = values::to_json(
         lua,
         &enum_value(lua, "NavigationPathFollowerStatus", name, value)?,
@@ -978,14 +960,14 @@ fn follower_update(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
     let state = state(lua);
     let (previous, compute, can_generate) = {
         let mut state = state.borrow_mut();
-        let State { followers, navigation_monitor, navigation_configs, navigation_coverage, .. } = &mut *state;
+        let State { followers, navigation_monitor, navigation_configs, .. } = &mut *state;
         let follower = match followers.get_mut(id) {
             Some(follower) => follower,
             None if ctx.borrow().nodes.is_live(id) => register_follower(followers, id),
             None => return Err(mlua::Error::RuntimeError("NavigationPathFollower was destroyed".into())),
         };
         let previous = follower.position.replace(position);
-        if follower.agent.refresh_coverage(ctx, auto_generate, navigation_configs, navigation_coverage) {
+        if follower.agent.refresh_coverage(ctx, auto_generate, navigation_configs) {
             follower.checked = None;
         }
         let can_generate = auto_generate || follower.destination.is_some_and(|goal| {
@@ -1553,19 +1535,24 @@ fn discovery_is_open(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::R
 
 fn discovery_report_error(
     lua: &Lua,
-    ctx: &WorldRef,
+    _: &WorldRef,
     _: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
     let source = args
         .front()
-        .and_then(|v| world::instance_id_in(v, ctx))
-        .ok_or_else(|| mlua::Error::RuntimeError("ReportError expects a local Instance".into()))?;
+        .and_then(world::instance_id)
+        .unwrap_or_default();
     let message = args
         .get(1)
         .and_then(|value| value.as_string())
-        .ok_or_else(|| mlua::Error::RuntimeError("ReportError expects a message string".into()))?
-        .to_str()?.to_owned();
+        .map(|value| {
+            value
+                .to_str()
+                .map(|text| text.to_owned())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     let id = format!("{source}:{message}");
     state(lua).borrow_mut().tests.insert(
         id.clone(),
@@ -2453,37 +2440,6 @@ pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "SaveScreenshotCaptureWithId",
         save_screenshot_id,
     );
-    // World height is measured in studs, independently of build height scale.
-    for (get, set, field) in [
-        ("GetCustomBodyTypeScale", "SetCustomBodyTypeScale", "CustomBuildBodyType"),
-        ("GetCustomHeadScale", "SetCustomHeadScale", "CustomBuildHead"),
-        ("GetCustomHeight", "SetCustomHeight", "CustomWorldHeight"),
-        ("GetCustomHeightScale", "SetCustomHeightScale", "CustomBuildHeight"),
-        ("GetCustomProportionsScale", "SetCustomProportionsScale", "CustomBuildProportions"),
-        ("GetCustomWidthScale", "SetCustomWidthScale", "CustomBuildWidth"),
-    ] {
-        world::register_method_closure(ctx, "PlaceSettings", get, move |lua, ctx, id, _| {
-            expect_class(ctx, id, "PlaceSettings", get)?;
-            let saved = state(lua).borrow().avatar_ranges.get(field).copied();
-            let value = match saved {
-                Some(range) => Value::UserData(lua.create_userdata(range)?),
-                None => {
-                    let default = world::instance_new_default("AvatarBodyRules", field)
-                        .ok_or_else(|| mlua::Error::RuntimeError(format!("missing default for {field}")))?;
-                    values::from_json(lua, &default)?
-                }
-            };
-            Ok(MultiValue::from_vec(vec![value]))
-        });
-        world::register_method_closure(ctx, "PlaceSettings", set, move |lua, ctx, id, args| {
-            expect_class(ctx, id, "PlaceSettings", set)?;
-            let range = args.front().and_then(Value::as_userdata)
-                .and_then(|ud| ud.borrow::<super::value_types::NumberRange>().ok().map(|v| *v))
-                .ok_or_else(|| mlua::Error::RuntimeError(format!("{set} expects a NumberRange")))?;
-            state(lua).borrow_mut().avatar_ranges.insert(field, range);
-            Ok(MultiValue::new())
-        });
-    }
     for (get, set) in [
         ("GetEnableClimbing", "SetEnableClimbing"),
         ("GetEnableCrouching", "SetEnableCrouching"),
@@ -2554,35 +2510,6 @@ mod tests {
         let lua = Lua::new();
         super::super::install_bindings(&lua, &world).unwrap();
         (lua, world)
-    }
-
-    #[test]
-    fn place_avatar_ranges_are_typed_independent_and_session_local() {
-        for _ in 0..2 {
-            let (lua, _world) = setup();
-            lua.load(r##"
-                local p = game:GetService("PlaceSettings")
-                local ranges = {
-                    BodyTypeScale = {NumberRange.new(0,1), NumberRange.new(.1,.7)},
-                    HeadScale = {NumberRange.new(.95,1), NumberRange.new(.96,.99)},
-                    Height = {NumberRange.new(5.5), NumberRange.new(5,6)},
-                    HeightScale = {NumberRange.new(.9,1.05), NumberRange.new(.93,1.02)},
-                    ProportionsScale = {NumberRange.new(0,1), NumberRange.new(.3,.5)},
-                    WidthScale = {NumberRange.new(.7,1), NumberRange.new(.8,.9)},
-                }
-                for name,pair in ranges do
-                    local get, set = p["GetCustom"..name], p["SetCustom"..name]
-                    assert(get(p)==pair[1],name)
-                    assert(select("#",set(p,pair[2]))==0)
-                    assert(not pcall(set,p))
-                    assert(not pcall(set,p,{Min=0,Max=1}))
-                    assert(not pcall(set,p,Vector2.new(0,1)))
-                end
-                for name,pair in ranges do
-                    assert(p["GetCustom"..name](p)==pair[2],name)
-                end
-            "##).exec().unwrap();
-        }
     }
 
     #[test]
@@ -3562,80 +3489,6 @@ mod tests {
     }
 
     #[test]
-    fn navigation_rejects_foreign_configuration_with_matching_local_id() {
-        let (lua, ctx) = setup();
-        let (_other_lua, other) = setup();
-        let config = world::create_instance(&lua, &ctx, "NavigationMeshConfiguration", None).unwrap();
-        let foreign = world::create_instance(&lua, &other, "NavigationMeshConfiguration", None).unwrap();
-        assert_eq!(world::instance_id(&config), world::instance_id(&foreign));
-        lua.globals().set("cfg", config).unwrap();
-        lua.globals().set("foreign", foreign).unwrap();
-        lua.load(r#"
-            local nav = game:GetService("NavigationService")
-            local floor = Instance.new("Part", workspace)
-            floor.Anchored, floor.Size = true, Vector3.new(80,1,20)
-            local g = Instance.new("NavigationGenerator",floor)
-            local options = {AutoGenerateNavigation=false, NavigationMeshConfiguration=cfg}
-            local function covered()
-                return nav:ProjectToNavMesh(Vector3.new(0,.5,0),options) ~= nil
-            end
-            assert(not covered())
-            assert(not pcall(function() g:AddNavigationMeshConfiguration(foreign) end), "foreign add")
-            assert(not covered())
-            g:AddNavigationMeshConfiguration(cfg)
-            assert(covered())
-            assert(not pcall(function() g:RemoveNavigationMeshConfiguration(foreign) end), "foreign removal")
-            assert(covered())
-            options.NavigationMeshConfiguration = foreign
-            assert(not pcall(covered))
-            assert(not pcall(function() nav:CreatePathFollower(options) end))
-        "#).exec().unwrap();
-    }
-
-    #[test]
-    fn navigation_followers_share_unchanged_generator_coverage() {
-        let (lua, _ctx) = setup();
-        lua.load(r#"
-            floor = Instance.new("Part", workspace)
-            floor.Anchored, floor.Size = true, Vector3.new(100,1,20)
-            g = Instance.new("NavigationGenerator", floor)
-            g.Radius = 25
-            cfg = Instance.new("NavigationMeshConfiguration")
-            g:AddNavigationMeshConfiguration(cfg)
-            local nav = game:GetService("NavigationService")
-            local followers = {}
-            for i=1,12 do
-                local f = nav:CreatePathFollower({NavigationMeshConfiguration=cfg,AutoGenerateNavigation=false})
-                f:SetDestination(Vector3.new(10,.5,0))
-                followers[i] = f
-            end
-            function stepAll(status)
-                for _,f in followers do
-                    f:Update(Vector3.new(-10,.5,0))
-                    assert(f.Status.Name==status,f.Status.Name)
-                end
-            end
-            stepAll("TraversingPath")
-        "#).exec().unwrap();
-        pathfinding::GENERATOR_READS.with(|n| n.set(0));
-        lua.load("for i=1,10 do stepAll('TraversingPath') end").exec().unwrap();
-        assert!(pathfinding::GENERATOR_READS.with(|n| n.get()) <= 1,
-            "{} reads", pathfinding::GENERATOR_READS.with(|n| n.get()));
-        lua.load(r#"
-            g:RemoveNavigationMeshConfiguration(cfg)
-            stepAll("Waiting")
-            g:AddNavigationMeshConfiguration(cfg)
-            stepAll("TraversingPath")
-            floor.Position = Vector3.new(32,0,0)
-            stepAll("Waiting")
-            floor.Position = Vector3.zero
-            stepAll("TraversingPath")
-            g.Enabled = false
-            stepAll("Waiting")
-        "#).exec().unwrap();
-    }
-
-    #[test]
     fn navigation_manual_follower_tracks_registered_generator_coverage() {
         let (lua, _) = setup();
         lua.load(r#"
@@ -3940,30 +3793,6 @@ mod tests {
     }
 
     #[test]
-    fn model_checks_and_discovery_reject_other_world_handles() {
-        let (lua, _ctx) = setup();
-        let (_other_lua, other) = setup();
-        lua.globals().set("foreign", world::instance(&lua, &other, "model").unwrap()).unwrap();
-        lua.load(r#"
-            local info = game:GetService("ModelInfoService")
-            local discovery = game:GetService("TestDiscovery")
-            local request = game:GetService("TestRunRequest")
-            assert(#info:GetSlimEligibilityProblems(workspace.Model) > 0)
-            local modelOK = pcall(function() info:GetSlimEligibilityProblems(foreign) end)
-            local reportOK = pcall(function() discovery:ReportError(foreign,"wrong world") end)
-            assert(not modelOK and not reportOK, tostring(modelOK).."/"..tostring(reportOK))
-            assert(not pcall(function() discovery:ReportError(nil,"missing source") end))
-            assert(not pcall(function() discovery:ReportError(workspace.Model,nil) end))
-            assert(#request:GetTests() == 0)
-            local id = discovery:ReportError(workspace.Model,"local")
-            assert(type(id) == "string" and #request:GetTests() == 1)
-            discovery:ReportError(workspace.Model,{})
-            local reports = request:GetTests()
-            assert(#reports == 2 and (reports[1].error == "{}" or reports[2].error == "{}"))
-        "#).exec().unwrap();
-    }
-
-    #[test]
     fn test_suites_execute_callbacks_and_report_real_results() {
         let (lua, _) = setup();
         let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
@@ -4119,14 +3948,10 @@ mod tests {
             super::super::services::tick(&lua, &world).unwrap();
             super::super::host_io_bindings::pump(&lua).unwrap();
             super::super::frame_phases::step(&lua, &world, &scheduler, Instant::now(), 0.01, Duration::from_millis(20)).unwrap();
-            if lua.load("return not resume_ok or result ~= nil or upload_error ~= nil").eval::<bool>().unwrap() { break; }
+            if lua.load("return result ~= nil").eval::<bool>().unwrap() { break; }
             std::thread::sleep(Duration::from_millis(2));
         }
-        lua.load(r#"
-            assert(resume_ok, resume_error)
-            assert(result, upload_error or "decal upload did not resume before the test deadline")
-            assert(result.Uri == "rbxassetid://456", result.Uri)
-        "#).exec().unwrap();
+        assert_eq!(lua.load("return result.Uri").eval::<String>().unwrap(), "rbxassetid://456");
         let (_, method, path, _, body) = crate::allocation::tests::captured_request(&mock, 0);
         assert_eq!(method, "POST");
         assert_eq!(path, "/assets/user-auth/v1/assets");
@@ -4134,7 +3959,6 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("\"assetType\":\"Image\""));
         assert!(text.contains("Content-Type: image/png"));
-        assert_eq!(text.matches("---------PublishServiceCreateAsset--\r\n").count(), 1);
         assert!(body.windows(8).any(|window| window == b"\x89PNG\r\n\x1a\n"));
     }
 

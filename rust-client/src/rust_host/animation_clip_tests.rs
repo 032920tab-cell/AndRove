@@ -7,24 +7,6 @@ fn input() -> Json {
     ]})
 }
 #[test]
-fn authored_corrections_never_change_playback_samples() {
-    let mut source = input();
-    let pose = &mut source["keyframes"][0]["poses"][0];
-    pose["rotation"][8] = json!(1.001);
-    pose["weight"] = json!(2.);
-    let clip = Clip::compile_preview(&source, false, true).unwrap();
-    assert_eq!(&*clip.originals, &[1.001, 2.]);
-    let poses = clip.poses();
-    let channel = &poses.channels[0];
-    let mut key = channel.key_at_frame(0).unwrap();
-    clip.restore_authored_values(0, &mut key);
-    assert_eq!((key.frame.rotation[8], key.weight), (1.001, 2.));
-    let (frame, weight) = channel.sample(0.).unwrap();
-    assert_eq!((frame.rotation[8], weight), (1., 1.));
-    assert!(Clip::compile(&source).unwrap().originals.is_empty());
-}
-
-#[test]
 fn replay_does_not_reenable_rejected_compression() {
     let clip = Clip::compile(&input()).unwrap();
     assert!(!clip.sweep(50., 30.));
@@ -170,15 +152,15 @@ fn number_channels_interpolate_clamp_and_validate() {
     }));
     let compiled = Clip::compile(&duplicate).unwrap();
     for i in 0..2 {
-        assert_eq!(compiled.keyframes()[i].preview_number_count(false).unwrap(), 1);
+        assert_eq!(compiled.keyframes()[i].preview_number_count().unwrap(), 1);
         assert_eq!(compiled.keyframe_json(i).unwrap()["number_poses"], duplicate["keyframes"][i]["number_poses"]);
     }
     assert!(compiled.keyframes()[2].numbers.is_some());
-    assert_eq!(compiled.keyframes()[2].preview_number_count(false).unwrap(), 3);
+    assert_eq!(compiled.keyframes()[2].preview_number_count().unwrap(), 3);
     let repeated = duplicate["keyframes"][2]["number_poses"][0].clone();
     duplicate["keyframes"][2]["number_poses"].as_array_mut().unwrap().push(repeated);
     let repeated = Clip::compile(&duplicate).unwrap();
-    assert!(repeated.keyframes()[2].preview_number_count(false).is_err());
+    assert!(repeated.keyframes()[2].preview_number_count().is_err());
     assert!(compiled.keyframes()[2].field("number_poses").is_none());
     let third = compiled.keyframe_json(2).unwrap();
     for i in 0..3 {

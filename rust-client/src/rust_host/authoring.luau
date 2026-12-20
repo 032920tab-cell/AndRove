@@ -70,8 +70,7 @@ function M.Sit(seat,h)
 end
 
 local function label(d,l)
-    assert(typeof(l)=="EnumItem" and l.EnumType==Enum.RigLabel and l~=Enum.RigLabel.Invalid
-        and (l.Value>=30)==d:IsA("DigitsRigDescription"),"Invalid rig label")
+    assert(l~=Enum.RigLabel.Invalid and (l.Value>=30)==d:IsA("DigitsRigDescription"),"Invalid rig label")
     return l.Name
 end
 function M.GetR15JointLabels(d)
@@ -81,7 +80,6 @@ function M.GetR15JointLabels(d)
 end
 function M.SetJoint(d,l,j)
     assert(j==nil or is(j,"Motor6D") or is(j,"Bone") or is(j,"AnimationConstraint"),"Expected a rig joint")
-    if j then owned(j) end -- validate lifetime and world; replicated joints are valid too
     d[label(d,l)]=j
 end
 function M.GetJoint(d,l) return d[label(d,l)] end
@@ -105,22 +103,11 @@ end
 
 function M.LoadFromModel(rig,model)
     assert(is(model,"Model"),"Expected Model")
-    owned(model)
     local joints,parents,names,pre,post,transforms,labels={},{},{},{},{},{},{}
     local incoming={}
-    local mapped
     for _,j in model:GetDescendants() do
         local a,b,c0,c1
-        if is(j,"HumanoidRigDescription") or is(j,"DigitsRigDescription") then
-            local digits=is(j,"DigitsRigDescription")
-            mapped=mapped or {}
-            for _,item in Enum.RigLabel:GetEnumItems() do
-                if item~=Enum.RigLabel.Invalid and (item.Value>=30)==digits then
-                    local joint=j[item.Name]
-                    if joint and not mapped[joint] then mapped[joint]=item end
-                end
-            end
-        elseif is(j,"Motor6D") then
+        if is(j,"Motor6D") then
             a,b,c0,c1=j.Part0,j.Part1,j.C0,j.C1
         elseif is(j,"Bone") then
             if j.Parent==model then
@@ -154,7 +141,7 @@ function M.LoadFromModel(rig,model)
         names[i],parents[i],pre[i],post[i],transforms[i]=j.child.Name,p,j.pre,j.post,j.joint.Transform
         -- Indexing the enum directly can return a method instead of a label.
         local labelName=j.joint.Name:gsub(" ","")
-        labels[i]=(mapped and mapped[j.joint]) or Enum.RigLabel:FromName(labelName) or Enum.RigLabel.Invalid
+        labels[i]=Enum.RigLabel:FromName(labelName) or Enum.RigLabel.Invalid
         index[j]=i
         return i
     end

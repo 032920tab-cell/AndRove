@@ -688,100 +688,10 @@ pub(super) fn has_signal_key(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> 
     state.signals.contains_key(&SignalKeyRef(world_key(ctx), id, key))
 }
 
-pub(super) fn property_interest(
-    lua: &Lua, ctx: &WorldRef, id: &str, mut visit: impl FnMut(&str),
-) -> bool {
-    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return false };
-    let state = hub.borrow();
-    let uid = world_key(ctx);
-    let mut all = false;
-    if let Some(names) = state.keyed_instances.get(&ClosedKeyRef(uid, id)) {
-        names.visit(|name| {
-            all |= name.as_ref() == "Changed";
-            if let Some(key) = name.strip_prefix("property:") { visit(key); }
-        });
-    }
-    all
-}
-
-/// Return true for a whole-map subscription. Otherwise visit only the
-/// attribute keys this instance has individual signals for.
-pub(super) fn attribute_interest(
-    lua: &Lua, ctx: &WorldRef, id: &str, mut visit: impl FnMut(&str),
-) -> bool {
-    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return false };
-    let state = hub.borrow();
-    let uid = world_key(ctx);
-    if state.signals.contains_key(&SignalKeyRef(uid, id, "AttributeChanged")) {
-        return true;
-    }
-    if let Some(names) = state.keyed_instances.get(&ClosedKeyRef(uid, id)) {
-        names.visit(|name| {
-            if let Some(key) = name.strip_prefix("attribute:") { visit(key); }
-        });
-    }
-    false
-}
-
 pub(super) fn has_instance_signals(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
     lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
         hub.borrow().keyed_instances.contains_key(&ClosedKeyRef(world_key(ctx), id))
     })
-}
-
-/// Reopen committed replicas only. Compact the eviction queue once per batch:
-/// a stale queue entry could otherwise evict a later destruction of the same ID.
-pub(super) fn reopen_created<'a>(
-    lua: &Lua, ctx: &WorldRef, ids: impl Iterator<Item = &'a str>,
-) {
-    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return };
-    let mut state = hub.borrow_mut();
-    if state.closed_instances.is_empty() { return; }
-    let world = ctx.borrow();
-    let uid = world_key(ctx);
-    let mut changed = false;
-    for id in ids {
-        if world.nodes.is_live(id) {
-            changed |= state.closed_instances.remove(&ClosedKeyRef(uid, id)).is_some();
-        }
-    }
-    if changed {
-        let SignalHub { closed_order, closed_instances, .. } = &mut *state;
-        closed_order.retain(|key| closed_instances.contains_key(key));
-    }
-}
-
-/// Compare only subscribed or closed keys when an Actor receives new headers.
-/// Snapshot sync may have no journal, including for native-only subscriptions.
-#[derive(Default)]
-pub(super) struct ActorLifecycle {
-    pub replaced: Vec<Arc<str>>,
-    pub removed: Vec<Arc<str>>,
-    pub reopened: Vec<Arc<str>>,
-}
-
-pub(super) fn actor_lifecycle(
-    lua: &Lua, ctx: &WorldRef, actor: &World, root: &World,
-) -> ActorLifecycle {
-    let mut changes = ActorLifecycle::default();
-    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return changes };
-    let state = hub.borrow();
-    let uid = world_key(ctx);
-    for (owner, id) in state.keyed_instances.keys() {
-        if *owner != uid { continue; }
-        let Some(old) = actor.nodes.live_class_name(id) else { continue };
-        match root.nodes.live_class_name(id) {
-            Some(new) if old != new => changes.replaced.push(id.clone()),
-            None => changes.removed.push(id.clone()),
-            _ => {}
-        }
-    }
-    for ((owner, id), entry) in &state.closed_instances {
-        if *owner == uid && entry.was_in_world && root.nodes.is_live(id) {
-            changes.reopened.push(id.clone());
-        }
-    }
-    changes
 }
 
 pub(super) fn is_instance_closed(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
@@ -1247,22 +1157,11 @@ pub(super) fn disable_touches(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 /// Drop an instance's callbacks and wake parked Wait coroutines with an empty
 /// tuple so destroying a node cannot leave scheduler tasks parked forever.
 pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
-    detach_instance(lua, ctx, id, true)
-}
-
-/// A replacement owns the same lookup key, so it must remain open to new listeners.
-pub(super) fn detach_replaced(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
-    detach_instance(lua, ctx, id, false)
-}
-
-fn detach_instance(lua: &Lua, ctx: &WorldRef, id: &str, close: bool) -> Result<usize> {
     let hub = app_hub(lua)?;
     let world_id = world_key(ctx);
     let waiters = {
         let mut state = hub.borrow_mut();
-        if close {
-            state.record_closed_instance(ctx, id);
-        }
+        state.record_closed_instance(ctx, id);
         let mut waiters = Vec::new();
         let instance = ClosedKeyRef(world_id, id);
         if let Some(entry) = state.keyed_instances.remove(&instance) {

@@ -473,9 +473,8 @@ function M.search(params,rows)
         end
         local price=tonumber(row.Price or row.LowestPrice) or 0
         if price<low or price>high then return false end
-        if not off and (row.IsOffSale or row.IsForSale==false
-            or row.PriceStatus=="Off Sale" or row.PriceStatus=="OffSale"
-            or hasLabel(row.ItemStatus,"OffSale") or hasLabel(row.ItemStatus,"Off Sale")) then return false end
+        if not off and (row.IsOffSale or row.IsForSale==false or row.PriceStatus=="Off Sale"
+            or hasLabel(row.ItemStatus,"OffSale")) then return false end
         if creatorId~=0 and creatorId~=(row.CreatorTargetId or row.CreatorId) then return false end
         if creatorName~="" and (type(row.CreatorName)~="string" or string.lower(row.CreatorName)~=creatorName) then return false end
         if creator.Name~="All" and not matches(row.CreatorType,creator) then return false end

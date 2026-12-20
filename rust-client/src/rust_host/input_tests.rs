@@ -37,127 +37,6 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
-fn touch_samples_keep_each_fingers_position_through_focus_cancellation() -> mlua::Result<()> {
-    let lua=Lua::new();
-    let ctx=fixture();
-    let sched=install(&lua,&ctx)?;
-    input::update_capabilities(&lua,&json!({"TouchEnabled":true}))?;
-    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
-    lua.load(r#"
-        started,ended={},{}
-        uis.TouchStarted:Connect(function(i) table.insert(started,i) end)
-        uis.TouchEnded:Connect(function(i) ended[i]=i.Position end)
-    "#).exec()?;
-    let send=|events| {
-        input::action(&lua,&ctx,&events)?;
-        let step=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
-        assert!(step.errors.is_empty(),"{:?}",step.errors);
-        Ok::<_,mlua::Error>(())
-    };
-    send(json!([
-        {"input_type":"Touch","phase":"begin","input_id":"a","position":[10,40,0]},
-        {"input_type":"Touch","phase":"begin","input_id":"b","position":[80,20,0]}
-    ]))?;
-    lua.load("v=vector.create; started[1].Position=v(999,999,0)").exec()?;
-    send(json!([
-        {"input_type":"Touch","phase":"change","input_id":"b","position":[90,30,0],"delta":[3,2,0]},
-        {"input_type":"Touch","phase":"change","input_id":"a","position":[16,32,0]}
-    ]))?;
-    lua.load(r#"
-        assert(started[1].Delta==v(6,-8,0),"missing inferred movement")
-        assert(started[2].Delta==v(3,2,0),"explicit delta lost")
-    "#).exec()?;
-    send(json!([{"input_type":"Focus","phase":"end"}]))?;
-    lua.load(r#"
-        assert(ended[started[1]]==v(16,32,0) and ended[started[2]]==v(90,30,0))
-        for _,i in started do
-            assert(i.UserInputState==Enum.UserInputState.Cancel and i.Delta==v(0,0,0))
-        end
-    "#).exec()
-}
-
-#[test]
-fn mouse_delta_accumulates_only_mouse_motion_and_expires_between_frames() -> mlua::Result<()> {
-    let lua=Lua::new();
-    let ctx=fixture();
-    let sched=Rc::new(RefCell::new(Scheduler::new()));
-    scheduler::install(&lua,&sched)?;
-    crate::rust_host::install_bindings(&lua,&ctx)?;
-    input::update_capabilities(&lua,&json!({"MouseEnabled":true,"TouchEnabled":true}))?;
-    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
-    lua.load(r#"
-        uis.MouseBehavior=Enum.MouseBehavior.LockCenter
-        uis.MouseDeltaSensitivity=0.5
-        function expect(x,y)
-            local d=uis:GetMouseDelta()
-            assert(d.X==x and d.Y==y,tostring(d))
-        end
-    "#).exec()?;
-    let motion=|x:i32,y:i32| input::action(&lua,&ctx,&json!([{
-        "input_type":"MouseMovement","phase":"change","delta":[x,y,0]
-    }]));
-    motion(6,-8)?;
-    motion(2,2)?;
-    lua.load("expect(4,-3)").exec()?;
-    input::action(&lua,&ctx,&json!([
-        {"input_type":"Touch","input_id":"a","phase":"begin","position":[10,10,0]},
-        {"input_type":"Touch","input_id":"a","phase":"change","position":[12,14,0],"delta":[2,4,0]},
-        {"input_type":"MouseWheel","phase":"change","delta":[0,0,1]}
-    ]))?;
-    let now=Instant::now();
-    input::step(&lua,&ctx,now,now)?;
-    lua.load("expect(4,-3); expect(4,-3)").exec()?;
-    motion(-4,0)?;
-    input::step(&lua,&ctx,now+Duration::from_millis(16),now)?;
-    lua.load("expect(-2,0)").exec()?;
-    input::step(&lua,&ctx,now+Duration::from_millis(32),now)?;
-    lua.load("expect(0,0)").exec()?;
-    motion(6,4)?;
-    input::action(&lua,&ctx,&json!([{"input_type":"Focus","phase":"end"}]))?;
-    lua.load("expect(0,0)").exec()
-}
-
-#[test]
-fn held_inputs_notify_changed_fields_and_keep_script_metadata() -> mlua::Result<()> {
-    let lua=Lua::new();
-    let ctx=fixture();
-    let sched=install(&lua,&ctx)?;
-    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
-    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
-    let send=|phase:&str,z:f64| {
-        input::action(&lua,&ctx,&json!([{"phase":phase,"input_type":"Gamepad1",
-            "key_code":"ButtonR2","position":[0,0,z]}]))?;
-        let report=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
-        assert!(report.errors.is_empty(),"{:?}",report.errors);
-        Ok::<_,mlua::Error>(())
-    };
-    send("begin",0.25)?;
-    lua.load(r#"
-        trigger=uis:GetGamepadState("Gamepad1")[1]
-        trigger:SetAttribute("Gesture",7)
-        changes,states={},{}
-        trigger.Changed:Connect(function(k) changes[k]=(changes[k] or 0)+1 end)
-        trigger:GetPropertyChangedSignal("UserInputState"):Connect(function()
-            table.insert(states,trigger.UserInputState.Name)
-            pressed=uis:IsGamepadButtonDown("Gamepad1",Enum.KeyCode.ButtonR2)
-        end)
-    "#).exec()?;
-    send("change",0.5)?;
-    lua.load(r#"
-        assert(states[1]=="Change" and pressed,"missing trigger change")
-        assert(trigger:GetAttribute("Gesture")==7)
-    "#).exec()?;
-    send("change",0.75)?;
-    send("end",0.)?;
-    lua.load(r#"
-        assert(#states==2 and states[2]=="End" and not pressed)
-        assert(changes.Position==3 and changes.Delta==1 and changes.UserInputState==2)
-        assert(not changes.KeyCode and not changes.UserInputType)
-        assert(trigger:GetAttribute("Gesture")==7)
-    "#).exec()
-}
-
-#[test]
 fn gamepad_deltas_follow_delivered_samples_per_control_and_slot() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();
@@ -195,48 +74,6 @@ fn gamepad_deltas_follow_delivered_samples_per_control_and_slot() -> mlua::Resul
         {"phase":"change","input_type":"Gamepad1","key_code":"Thumbstick1","position":[0.5,0,0]}
     ]))?;
     lua.load("assert(uis:GetGamepadState('Gamepad1')[1].Delta==v(.5,0,0))").exec()
-}
-
-#[test]
-fn reconnecting_idle_pads_releases_only_disconnected_samples() -> mlua::Result<()> {
-    let lua=Lua::new();
-    let ctx=fixture();
-    let _scheduler=install(&lua,&ctx)?;
-    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
-    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
-    let data=json!({"gamepadKeys":{"Gamepad1":["ButtonA"],"Gamepad2":["ButtonB","Thumbstick1"]}});
-    ctx.borrow_mut().snapshot.patch_client_data(data.as_object().unwrap().clone());
-    let device=|pad:&str,phase:&str| input::action(&lua,&ctx,&json!([{"phase":phase,"input_type":pad}]));
-    let count=||ctx.borrow().nodes.live_class_ids("InputObject").len();
-    let initial=count();
-    for keep_first in [true,false] {
-        if keep_first {
-            device("Gamepad1","connect")?;
-            lua.load("first=uis:GetGamepadState('Gamepad1')[1]").exec()?;
-        } else {
-            device("Gamepad1","disconnect")?;
-        }
-        for _ in 0..40 {
-            device("Gamepad2","connect")?;
-            lua.load(r#"
-                local samples=uis:GetGamepadState("Gamepad2")
-                assert(#samples==2 and samples[1]~=saved)
-                saved=saved or samples[1]
-            "#).exec()?;
-            device("Gamepad2","disconnect")?;
-        }
-        lua.gc_collect()?;
-        lua.gc_collect()?;
-        device("Gamepad2","connect")?;
-        lua.load(r#"
-            assert(#uis:GetGamepadState("Gamepad2")==2)
-            assert(saved.KeyCode==Enum.KeyCode.ButtonB and first.KeyCode==Enum.KeyCode.ButtonA)
-            if uis:GetGamepadConnected("Gamepad1") then assert(uis:GetGamepadState("Gamepad1")[1]==first) end
-        "#).exec()?;
-        assert!(count()<=initial+4,"{} retained samples",count()-initial);
-        device("Gamepad2","disconnect")?;
-    }
-    Ok(())
 }
 
 #[test]
@@ -697,7 +534,7 @@ fn pointer_actions_keep_touch_slots_and_reset_only_frame_deltas() -> mlua::Resul
     input::action(&lua,&ctx,&json!([
         {"phase":"end","input_type":"MouseButton1"},
         {"phase":"cancel","input_type":"Touch","input_id":"a"},
-        {"phase":"change","input_type":"Touch","input_id":"b","position":[16,49,0]}
+        {"phase":"change","input_type":"Touch","input_id":"b","position":[16,49,0],"delta":[4,7,0]}
     ]))?;
     lua.load(r#"
         assert(not click:GetState() and first:GetState().Magnitude==0)

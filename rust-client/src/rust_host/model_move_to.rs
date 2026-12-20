@@ -502,9 +502,7 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
     }
     let mut tree = Vec::new();
     index_parts(&mut moving, 0, &mut tree);
-    let mut excluded: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    // Welded members outside the model move with it, not against it.
-    excluded.extend(next.iter().map(|record| record.id.as_str()));
+    let excluded: HashSet<&str> = ids.iter().map(String::as_str).collect();
     // Only test overhead obstacles once a lower collision can reach them.
     // A rotated box's projected bottom is a lower bound, not proof of contact.
     let mut overhead = Vec::new();
@@ -679,23 +677,6 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
         return Ok(MultiValue::new());
     }
     let ids = descendants(ctx, id)?;
-    let Some(root) = move_root(ctx, id, &ids)? else {
-        return Ok(MultiValue::new());
-    };
-    let mut next = records(ctx, &ids, false)?;
-    let digest = actor_pose_digest(ctx, &next, None);
-    place(ctx, id, &ids, &root, position, &mut next)?;
-    // Prepare before committing any pose, including queue capacity validation.
-    let intent = prepare_character_pivot(lua, ctx, id, &next)?;
-    let changes = world::apply_model_pose(ctx, writes(&next), id, digest, world::ModelMove::MoveTo(position))?;
-    if let Some(intent) = intent {
-        queue_intent(lua, ctx, intent)?;
-    }
-    world::pose_events(lua, ctx, changes)?;
-    Ok(MultiValue::new())
-}
-
-pub(super) fn move_root(ctx: &WorldRef, id: &str, ids: &[String]) -> mlua::Result<Option<String>> {
     let primary = primary(ctx, id)?;
     if primary.as_ref().is_some_and(|part| !ids.contains(part)) {
         return Err(err("MoveTo requires PrimaryPart inside the model"));
@@ -710,33 +691,38 @@ pub(super) fn move_root(ctx: &WorldRef, id: &str, ids: &[String]) -> mlua::Resul
                 .find(|part| world::is_a(ctx, part, "BasePart"))
                 .cloned()
         });
-    Ok(root)
-}
-
-pub(super) fn place(
-    ctx: &WorldRef, id: &str, ids: &[String], root: &str, position: [f64; 3], next: &mut [Record],
-) -> mlua::Result<()> {
+    let Some(root) = root else {
+        return Ok(MultiValue::new());
+    };
     // MoveTo targets the part origin, not its PivotOffset, and resets the root
     // orientation. Every other part keeps its transform relative to that root.
     let target = Frame {
         p: position,
         ..Frame::identity()
     };
-    let source = frame(ctx, root, "CFrame")?;
-    let relocate = target.move_from(source)?;
-    for record in next.iter_mut() {
+    let source = frame(ctx, &root, "CFrame")?;
+    let delta = target.mul(Frame { p: [0.; 3], ..source }.inv())?;
+    let mut next = records(ctx, &ids, false)?;
+    for record in &mut next {
         record.frame = if record.id == root {
             target
         } else {
-            relocate(record.frame)?
+            delta.mul(record.frame.relative_to(source.p))?
         };
     }
-    let height = lift(ctx, id, ids, next)?;
-    for record in next {
+    let height = lift(ctx, id, &ids, &next)?;
+    for record in &mut next {
         record.frame.p[1] += height;
         record.frame = Frame::from_cf(&record.frame.value())?;
     }
-    Ok(())
+    // Prepare before committing any pose, including queue capacity validation.
+    let intent = prepare_character_pivot(lua, ctx, id, &next)?;
+    let changes = world::apply_pose_batch(ctx, writes(&next), false)?;
+    if let Some(intent) = intent {
+        queue_intent(lua, ctx, intent)?;
+    }
+    world::pose_events(lua, ctx, changes)?;
+    Ok(MultiValue::new())
 }
 
 #[test]

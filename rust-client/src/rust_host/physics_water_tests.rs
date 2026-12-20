@@ -783,32 +783,6 @@ fn pool_geometry(centers: [i32; 2]) -> Json {
 }
 
 #[test]
-fn mesh_pool_and_scripted_extension_keep_narrow_drain_and_lift_arm() {
-    let mut mesh = pool_geometry([-8,8]);
-    for v in mesh["vertices"].as_array_mut().unwrap() {
-        for i in [0,2] { v[i] = json!(v[i].as_i64().unwrap()*64); }
-    }
-    let (lua,ctx,_) = tests::setup_world(vec![json!({
-        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
-        "properties":{"CanCollide":true,"CollisionGeometry":mesh}
-    })]);
-    // The original mesh ends at X=-256. Extend its top layer to -64.
-    lua.load(format!("{SETUP}\nt:FillBlock(cf(-160,22,0),v(192,4,384),Enum.Material.Water)"))
-        .exec().unwrap();
-    for material in ["Rock","Water","Air","Water"] {
-        lua.load(format!("{SETUP}\nt:FillBlock(cf(-66,22,0),v(4,4,384),Enum.Material.{material})"))
-            .exec().unwrap();
-        let dry = if material=="Water" {0.} else {4.};
-        let wet = geometry::terrain_voxels::water::sample(
-            &ctx,"pond",[-448.,23.,-192.],[-64.,25.,192.],false);
-        let fraction = (384.-dry)/768.;
-        assert!((wet.fraction-fraction).abs()<1e-9,"{material}: {wet:?}");
-        assert!((wet.gradient-fraction).abs()<1e-9);
-        assert!((wet.center[0]+256.+dry*0.5).abs()<1e-9);
-    }
-}
-
-#[test]
 fn closed_terrain_water_mesh_large_lake_edits() {
     let mut mesh = pool_geometry([-8,8]);
     for v in mesh["vertices"].as_array_mut().unwrap() {
@@ -1118,65 +1092,6 @@ fn sloping_water_preserves_primitive_cuts_between_distant_edits() {
 }
 
 #[test]
-fn edited_mesh_water_checks_the_actual_submerged_silhouette() {
-    let (lua,ctx,_) = tests::setup_world(vec![json!({
-        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
-        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
-            "vertices":[[-20,0,-8],[20,0,-8],[20,40,-8],[-20,0,8],[20,0,8],[20,40,8]],
-            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}
-    })]);
-    let h = 0.5_f64.sqrt();
-    let rot = [h,0.,-h,0.,1.,0.,h,0.,h];
-    let sense = |shape,d:f64| physics_water::immersion(&ctx,"pond","probe",shape,
-        [-d,8.,-d],&rot,[1.;3],true);
-    // Both the overhead column and the body intersect the positive X/Z
-    // quadrant only through empty corners of their bounding boxes.
-    for y in [14,10] {
-        lua.load(format!("{SETUP}\nt:FillBlock(cf(2,{y},2),v(4,4,4),Enum.Material.Rock)"))
-            .exec().unwrap();
-        for shape in [0,1] {
-            let builds = || geometry::terrain_voxels::water::SHORE_BUILDS.with(|n| n.get());
-            let before = builds();
-            let clear = sense(shape,0.8);
-            assert!(clear.submerged,"{shape} at {y}: {clear:?}");
-            assert!(builds()-before<=1,"rebuilt the same shoreline for shape {shape} at {y}");
-            let blocked = sense(shape,0.6);
-            assert!(blocked.touches && !blocked.submerged,"{shape} at {y}: {blocked:?}");
-        }
-    }
-}
-
-#[test]
-fn distant_water_islands_preserve_rotated_shore_moments() {
-    let mut vertices = Vec::new();
-    let mut triangles = Vec::new();
-    for i in 0..65 {
-        let base = vertices.len();
-        for [x,y,z] in [[-4,8,-4],[4,8,-4],[4,16,-4],[-4,8,4],[4,8,4],[4,16,4]] {
-            vertices.push([x + 12*i,y,z]);
-        }
-        for face in [[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]] {
-            triangles.push(face.map(|j| base+j));
-        }
-    }
-    let (_lua,ctx,_) = tests::setup_world(vec![json!({
-        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
-        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
-            "vertices":vertices,"triangles":triangles}}
-    })]);
-    // The water clips local Y and Z at their midpoints. About local X
-    // the wet prism has unit-mass inertia (1² + 1²)/12.
-    let h = 0.5_f64.sqrt();
-    let r = [h,-h,0.,h,h,0.,0.,0.,1.];
-    let wet = geometry::terrain_voxels::water::sample_bounds(
-        &ctx,"pond",[-2.*h,12.-2.*h,3.],[2.*h,12.+2.*h,5.],false,None,None,
-        Some(([0.,12.,4.],r,[1.;3],1)),None,Some([h,h,0.]),None);
-    assert!((wet.fraction-0.25).abs()<1e-10,"{wet:?}");
-    assert!(len3(sub3(wet.center,[h/2.,12.-h/2.,3.5]))<1e-10,"{wet:?}");
-    assert!(len3(sub3(wet.spin_load.unwrap(),[h/6.,h/6.,0.]))<1e-10,"{wet:?}");
-}
-
-#[test]
 fn sloping_water_shell_local_buoyancy_and_sensor() {
     let (lua,ctx,_) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
@@ -1185,13 +1100,6 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
             "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}
     })]);
     let wet = geometry::terrain_voxels::water::sample(&ctx,"pond",[-1.,11.,-1.],[1.,13.,1.],false);
-    // The sloping shore and the Z bank cut two different faces. A fitted
-    // box with the same centroid would miss the XY product of inertia.
-    let corner = geometry::terrain_voxels::water::sample_bounds(
-        &ctx,"pond",[-1.,11.,3.],[1.,13.,5.],false,None,None,None,None,Some([1.,2.,-3.]),None);
-    assert!((corner.fraction-0.25).abs()<1e-10,"{corner:?}");
-    let load=corner.spin_load.unwrap();
-    assert!(len3(sub3(load,[1./12.,0.5,-4./3.]))<1e-10,"{load:?}");
     assert!((wet.fraction-0.5).abs()<1e-10,"{wet:?}");
     assert!((wet.gradient-0.5).abs()<1e-10,"{wet:?}");
     for (a,b) in wet.center.into_iter().zip([1./3.,12.-1./3.,0.]) {
@@ -1322,23 +1230,6 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         [1.,9.,z],[3.,11.,z+2.],false).fraction;
     assert_eq!(sample(1.),0.);
     assert!((sample(-3.)-1.).abs()<1e-10);
-    // Rock replaces the positive X half of the rotated cube. The
-    // remaining triangular prism has variances (1/9, 1/3, 1/3).
-    let drained = geometry::terrain_voxels::water::sample_bounds(
-        &ctx,"pond",[-2.*h,10.-2.*h,1.],[2.*h,10.+2.*h,3.],false,None,None,
-        Some(([0.,10.,2.],rot,[1.;3],1)),None,Some([1.,2.,-3.]),None);
-    assert!((drained.fraction-0.5).abs()<1e-10,"{drained:?}");
-    assert!(len3(sub3(drained.center,[-2.*h/3.,10.,2.]))<1e-10,"{drained:?}");
-    assert!(len3(sub3(drained.spin_load.unwrap(),[2./3.,8./9.,-4./3.]))<1e-10,"{drained:?}");
-    let hemisphere = ball([0.,10.,2.],false);
-    assert!((hemisphere.center[0]+0.375).abs()<1e-8,"{hemisphere:?}");
-    // At the bank the nearest remaining water is either across the
-    // drain wall or above it. Both edges miss the first sphere even
-    // though its bounding cube crosses both of them.
-    let bank = |d: f64| ball([d,12.-d,4.+d],true);
-    assert!(!bank(0.8).touches,"{:?}",bank(0.8));
-    assert!(bank(h).touches,"missing tangent at the drained bank");
-    assert!(bank(0.6).touches);
     lua.load(format!("{SETUP}\n{}",r#"
         local r=Region3.new(v(-4,8,-4),v(4,16,0))
         local m,o=t:ReadVoxels(r,4)
@@ -1405,8 +1296,6 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     "#)).exec().unwrap();
     assert_eq!(sample(1.),0.);
     assert!((sample(-3.)-1.).abs()<1e-10);
-    assert!(!bank(0.8).touches,"air drain left a phantom contact");
-    assert!(bank(h).touches);
     lua.load(format!("{SETUP}\n{}",r#"
         t:FillBlock(cf(2,10,-2),v(4,4,4),Enum.Material.Air)
         local params=RaycastParams.new()
@@ -1565,44 +1454,6 @@ fn mixed_pool_projected_headroom_excludes_dry_corners() {
             assert_eq!(wet.submerged,height==10.,"{shape}: {height} {rot:?}");
         }
     }
-}
-
-#[test]
-fn long_snapshot_channels_preserve_dry_gaps_across_compaction() {
-    let lakes = [0,1].map(|i| json!({
-        "id":format!("lake{i}"),"class_name":"Terrain","parent":"ws","server_owned":true,
-        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[0,8,0],
-            "cell_size":[1,1,1],"dimensions":[300,1,128],
-            "occupancy":(0..300*128).map(|n|n%4==i).collect::<Vec<_>>(),
-            "materials":vec![2048;300*128]}}
-    }));
-    let (_,ctx,_) = tests::setup_world(lakes.into());
-    let ids = ["lake0","lake1"].map(Arc::from);
-    let center = [150.,8.5,64.];
-    let half = [150.,0.5,64.];
-    let (_,wet) = physics_water::pool_sample(&ctx,&ids,"probe",1,center,&IDENTITY_ROT,half,None);
-    assert!((wet.fraction-0.5).abs()<1e-9,"wet fraction {}",wet.fraction);
-    assert!(len3(sub3(wet.center,[150.,8.5,63.]))<1e-8);
-}
-
-#[test]
-fn wide_snapshot_pools_merge_before_the_fragment_budget() {
-    let lakes = [0,4].map(|z| json!({
-        "id":format!("lake{z}"),"class_name":"Terrain","parent":"ws","server_owned":true,
-        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[0,8,z],
-            "cell_size":[4,4,4],"dimensions":[96,96,1],
-            "occupancy":vec![true;96*96],"materials":vec![2048;96*96]}}
-    }));
-    let (_,ctx,_) = tests::setup_world(lakes.into());
-    let center = [192.,200.,4.];
-    let half = [192.,192.,4.];
-    let ids = ["lake0","lake4"].map(Arc::from);
-    let bounds = Aabb3::from_center_extents(center,half);
-    let (_,depth) = physics_water::pool_depth(&ctx,&ids,bounds);
-    assert!((depth-1.).abs()<1e-9,"combined depth {depth}");
-    let (_,wet) = physics_water::pool_sample(&ctx,&ids,"probe",1,center,&IDENTITY_ROT,half,None);
-    assert!((wet.fraction-1.).abs()<1e-9,"wet fraction {}",wet.fraction);
-    assert!(len3(sub3(wet.center,center))<1e-8);
 }
 
 #[test]
@@ -3044,65 +2895,6 @@ fn distant_raft_lift_is_independent_of_world_origin() {
 }
 
 #[test]
-fn large_scripted_overrides_keep_unedited_snapshot_water() {
-    let lakes = [("Left",-384),("Right",0)].map(|(name,x)| json!({
-        "id":name,"class_name":"Terrain","name":name,"parent":"ws","server_owned":true,
-        "properties":{"CollisionGeometry":{"kind":"voxel_grid","origin":[x,36,-128],
-            "cell_size":[4,4,4],"dimensions":[96,2,64],"occupancy":vec![true;96*2*64],
-            "material":{"$enum":{"type":"Material","value":2048}}}}
-    }));
-    let (lua,ctx,_) = tests::setup_world(lakes.into());
-    let check = |dry:f64| {
-        for ids in [["Left","Right"],["Right","Left"]] {
-            let ids=ids.map(Arc::from);
-            let (_,wet)=physics_water::pool_sample(&ctx,&ids,"probe",1,
-                [0.,40.,0.],&IDENTITY_ROT,[384.,4.,128.],None);
-            assert!((wet.fraction-(768.-dry)/768.).abs()<1e-9,"dry {dry}: {wet:?}");
-            assert!((wet.center[0]+dry/2.).abs()<1e-8);
-        }
-    };
-    check(0.);
-    for material in ["Rock","Air","Rock","Water","Air","Water"] {
-        lua.load(format!("workspace.Right:FillBlock(CFrame.new(240,40,0),Vector3.new(288,8,256),Enum.Material.{material})"))
-            .exec().unwrap();
-        check(if material=="Water" {0.} else {288.});
-    }
-}
-
-#[test]
-fn joined_scripted_pools_track_large_fills_drains_and_refills() {
-    let lakes = ["Left","Right"].map(|name| json!({
-        "id":name,"class_name":"Terrain","name":name,"parent":"ws","server_owned":true
-    }));
-    let (lua,ctx,_) = tests::setup_world(lakes.into());
-    lua.load(r#"
-        local v,cf=Vector3.new,CFrame.new
-        workspace.Left:FillBlock(cf(-96,40,0),v(192,8,256),Enum.Material.Water)
-        workspace.Right:FillBlock(cf(96,40,0),v(192,8,256),Enum.Material.Water)
-        local p=Instance.new("Part",workspace)
-        p.Anchored,p.Size,p.Position=true,v(384,4,256),v(0,38,0)
-        sensor=Instance.new("BuoyancySensor",p)
-        function strip(material)
-            workspace.Right:FillBlock(cf(180,40,0),v(24,8,256),material)
-        end
-    "#).exec().unwrap();
-    let ids = ["Left","Right"].map(Arc::from);
-    let center = [0.,40.,0.];
-    let half = [192.,4.,128.];
-    let check = |dry:f64| {
-        let (_,wet) = physics_water::pool_sample(&ctx,&ids,"probe",1,center,&IDENTITY_ROT,half,None);
-        assert!((wet.fraction-(384.-dry)/384.).abs()<1e-9,"wet fraction {}",wet.fraction);
-        assert!((wet.center[0]+dry/2.).abs()<1e-8);
-        assert_eq!(lua.load("return sensor.FullySubmerged").eval::<bool>().unwrap(),dry==0.);
-    };
-    check(0.);
-    for material in ["Air","Water","Rock","Water"] {
-        lua.load(format!("strip(Enum.Material.{material})")).exec().unwrap();
-        check(if material=="Water" {0.} else {24.});
-    }
-}
-
-#[test]
 fn wide_scripted_pool_keeps_shores_and_refreshes_after_edits() {
     let (lua, ctx, _) = tests::setup_world(vec![json!({
         "id":"lake", "class_name":"Terrain", "name":"Terrain", "parent":"ws",
@@ -3156,31 +2948,6 @@ fn wide_raft_keeps_narrow_snapshot_shore_and_local_edits() {
                 .exec().unwrap();
             check(dry);
         }
-    }
-}
-
-#[test]
-fn wide_raft_keeps_a_thin_drain_among_thousands_of_scripted_cells() {
-    let (lua,ctx,_) = tests::setup_world(vec![json!({
-        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws",
-        "server_owned":true,"properties":{"CanCollide":true,"CollisionGeometry":{
-            "kind":"voxel_grid","origin":[-192,36,-192],"cell_size":[4,4,4],
-            "dimensions":[96,1,96],"occupancy":vec![true;96*96],
-            "material":{"$enum":{"type":"Material","value":2048}}
-        }}
-    })]);
-    lua.load(format!("{SETUP}\nt:FillBlock(cf(96,38,0),v(192,4,384),Enum.Material.Air)\nt:FillBlock(cf(96,38,0),v(192,4,384),Enum.Material.Water)"))
-        .exec().unwrap();
-    for material in ["Rock","Water","Air","Water"] {
-        lua.load(format!("{SETUP}\nt:FillBlock(cf(190,38,0),v(4,4,384),Enum.Material.{material})"))
-            .exec().unwrap();
-        let dry = if material=="Water" {0.} else {4.};
-        let wet = geometry::terrain_voxels::water::sample(
-            &ctx,"lake",[-192.,39.,-192.],[192.,41.,192.],false);
-        let fraction = (384.-dry)/768.;
-        assert!((wet.fraction-fraction).abs()<1e-9,"{material}: {wet:?}");
-        assert!((wet.gradient-fraction).abs()<1e-9);
-        assert!((wet.center[0]+dry*0.5).abs()<1e-9);
     }
 }
 

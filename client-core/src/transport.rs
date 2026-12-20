@@ -504,12 +504,19 @@ mod quinn_socket {
     impl RuppUdpSocket {
         pub async fn bind(allocation: &IssuedAllocation) -> Result<Arc<Self>, TransportError> {
             let route = RuppTransport::new(allocation)?;
-            let socket = std::net::UdpSocket::bind(if allocation.endpoint.is_ipv4() {
-                "0.0.0.0:0"
+            let candidates: &[&str] = if allocation.endpoint.is_ipv4() {
+                &["0.0.0.0:0", "127.0.0.1:0"]
             } else {
-                "[::]:0"
-            })
-            .map_err(|_| TransportError::InvalidEndpoint)?;
+                &["[::]:0", "[::1]:0"]
+            };
+            let mut socket = None;
+            for addr in candidates {
+                if let Ok(s) = std::net::UdpSocket::bind(addr) {
+                    socket = Some(s);
+                    break;
+                }
+            }
+            let socket = socket.ok_or(TransportError::InvalidEndpoint)?;
             socket
                 .set_nonblocking(true)
                 .map_err(|_| TransportError::InvalidEndpoint)?;
@@ -681,14 +688,9 @@ pub enum TransportMode {
 pub fn transport_mode() -> TransportMode {
     match std::env::var("ROVE_TRANSPORT").ok().as_deref() {
         Some("webtransport") => TransportMode::WebTransport,
-        // The `/wt` H3 CONNECT variant, kept reachable for A/B testing. As of
-        // 2026-12-19 Roblox rejects this CONNECT with HTTP 403; the raw rbx-rtcio
-        // ALPN binding (below) is accepted and reaches full spawn, so it is the
-        // default. Flip back only if a live capture shows `/wt` accepted again.
-        Some("rbx-rtcio-wt") => TransportMode::RbxRtcioWt,
-        // unset or "rbx-rtcio" or "rbx-rtcio-raw": the raw quic_mux channel
-        // transport (the real 0.751 client's binding), which joins and spawns.
-        _ => TransportMode::RbxRtcioRaw,
+        Some("rbx-rtcio-raw") => TransportMode::RbxRtcioRaw,
+        // unset or "rbx-rtcio": the OpenSSL-handshake WebTransport variant.
+        _ => TransportMode::RbxRtcioWt,
     }
 }
 
@@ -880,9 +882,12 @@ pub async fn connect_rbx_rtcio_raw(
         eprintln!("[raw] handshake complete; bringing up quic_mux ...");
     }
     // Channel payloads go out as plain RUPP frames under QUIC's own packet
-    // protection. The raw rbx-rtcio binding reaches full spawn with plaintext
-    // channel bytes (confirmed 2026-12-19: player_spawned, schema, 1000+
-    // replication messages), so the mux uses the identity transform.
+    // protection — NO second EXPORTER-RBX AEAD layer. The proven full-spawn raw
+    // path (17 Dec) reached player_spawned with plaintext channel bytes; the
+    // server does not require the extra AEAD to accept and replicate. Keeping the
+    // identity transform (MultiplexConfig default) matches that proven behavior.
+    // (The session_crypto module stays available for a later parity pass once a
+    // live capture pins the exact AEAD construction.)
     let config = rbx_transport::MultiplexConfig {
         capabilities: allocation.capabilities,
         ..Default::default()

@@ -157,14 +157,6 @@ use physics_passive::{PassiveIndex, Passives};
 
 #[path = "physics_pose.rs"]
 mod physics_pose;
-
-#[cfg(test)]
-pub(crate) fn publish_test_motion(ctx: &world::WorldRef, id: &str, x: f64) -> mlua::Result<()> {
-    physics_pose::Motion {
-        position: [x, 0., 0.], rotation: IDENTITY_ROT,
-        linear: [x, 0., 0.], angular: [0.; 3],
-    }.publish(ctx, id, None)
-}
 #[path = "physics_walk.rs"]
 mod physics_walk;
 pub(crate) use physics_walk::triangle as walk_triangle;
@@ -291,7 +283,6 @@ struct LocalPhysicsRef(Rc<RefCell<LocalPhysicsState>>);
 
 #[derive(Clone, Debug)]
 struct MoveToGoal {
-    pending_rotation: bool,
     climbing: bool,
     sequence: u64,
     point: [f64; 3],
@@ -328,7 +319,6 @@ struct HumanoidController {
 
 #[derive(Default)]
 struct LocalPhysicsState {
-    manual_samples: HashMap<String, controller::ManualSample>,
     positions: HashMap<String, position::Record>,
     loads: HashMap<Arc<str>, loads::Reading>,
     // Braking impulses are observable for their final step, not a static
@@ -1093,9 +1083,7 @@ fn err(msg: impl Into<String>) -> mlua::Error {
 struct SensorHistory<T> {
     stamp: (u64, u64),
     entries: [Option<(Arc<str>, T)>; 4],
-    // Allocate only on the fifth distinct sensor. Keep the first bank
-    // resident so even an oversized sequential scan can't evict every hit.
-    overflow: HashMap<Arc<str>, T>,
+    next: usize,
 }
 
 impl<T: Copy + 'static> SensorHistory<T> {
@@ -1104,7 +1092,6 @@ impl<T: Copy + 'static> SensorHistory<T> {
         let w = ctx.borrow();
         if cache.stamp != (w.uid, w.nodes.epoch()) { return None; }
         cache.entries.iter().flatten().find(|(key, _)| key.as_ref() == id).map(|(_, v)| *v)
-            .or_else(|| cache.overflow.get(id).copied())
     }
 
     fn record(lua: &Lua, ctx: &world::WorldRef, id: &str, value: T) {
@@ -1116,20 +1103,18 @@ impl<T: Copy + 'static> SensorHistory<T> {
             if cache.stamp != stamp {
                 cache.entries.fill(None);
                 cache.stamp = stamp;
-                cache.overflow.clear();
+                cache.next = 0;
             }
-            if let Some(slot) = cache.entries.iter_mut().find(|entry|
-                entry.as_ref().is_none_or(|(k, _)| k == &key))
-            {
-                *slot = Some((key, value));
-            } else if cache.overflow.len() < 60 {
-                cache.overflow.insert(key, value);
-            } else if let Some(slot) = cache.overflow.get_mut(id) {
-                *slot = value;
-            }
+            let slot = cache.entries.iter().position(|entry| entry.as_ref()
+                .is_some_and(|(k, _)| k == &key)).unwrap_or_else(|| {
+                    let next = cache.next;
+                    cache.next = (next + 1) % cache.entries.len();
+                    next
+                });
+            cache.entries[slot] = Some((key, value));
         } else {
             drop(cache);
-            lua.set_app_data(Self { stamp, entries: [Some((key, value)), None, None, None], overflow: HashMap::new() });
+            lua.set_app_data(Self { stamp, entries: [Some((key, value)), None, None, None], next: 1 });
         }
     }
 }
@@ -1252,22 +1237,11 @@ pub(crate) fn parent_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, previou
     }
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
-    if st.active_touches.is_empty() && st.loads.is_empty() && st.positions.is_empty()
-        && st.manual_samples.is_empty() { return; }
+    if st.active_touches.is_empty() && st.loads.is_empty() && st.positions.is_empty() { return; }
     if st.world_uid != w.uid { return; }
     // A part may leave and re-enter between steps. Drop the old sample
     // immediately but defer signals until the solver releases its borrows.
     let has_children = w.has_live_children(id);
-    if !st.manual_samples.is_empty() {
-        st.manual_samples.retain(|sensor, sample| {
-            if has_children {
-                in_world_root(&w, sensor, &sample.scene) && in_world_root(&w, &sample.support, &sample.scene)
-            } else {
-                (sensor != id && sample.support != id) || in_world_root(&w, id, &sample.scene)
-            }
-        });
-        trim_samples(&mut st.manual_samples);
-    }
     if !st.active_touches.is_empty() && (has_children
         || w.nodes.class_name(id).is_some_and(|c| world::class_is_a_pub(c, "BasePart")))
     {
@@ -1526,14 +1500,6 @@ pub(crate) fn wake_released(lua: &Lua, ctx: &world::WorldRef, root: &str) {
     st.ensure_world(ctx);
     st.active_roots.insert(root.to_owned());
     st.paused_activity = false;
-}
-
-pub(crate) fn manual_contact_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
-    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
-    let Ok(mut st) = state.0.try_borrow_mut() else { return };
-    if st.world_uid == ctx.borrow().uid && st.manual_samples.remove(id).is_some() {
-        trim_samples(&mut st.manual_samples);
-    }
 }
 
 pub(crate) fn position_goal_changed(lua: &Lua, ctx: &world::WorldRef, id: &str) {
@@ -2547,7 +2513,6 @@ fn apply_humanoid_intent(
                     .and_then(Json::as_str)
                     .map(str::to_owned);
                 entry.move_to = Some(MoveToGoal {
-                    pending_rotation: intent["pending_rotation"] == true,
                     climbing: false,
                     sequence: intent["sequence"].as_u64().unwrap_or(0),
                     point: pt,
@@ -5300,13 +5265,10 @@ fn run_simulation(
                     .and_then(|id| root_set.get_key_value(id))
                     .filter(|(_, slot)| scene.moving_slot(**slot).is_some())
                     .map(|(key, _)| key.as_ref());
-                let destination = ctrl.move_to.as_mut()
-                    .and_then(|goal| resolve_move_to_goal(ctx, &hid, goal));
                 let (walk_vel, jump_v, finished) = prepare_humanoid_controls(
                     ctx,
                     &hid,
                     ctrl,
-                    destination,
                     root_pos,
                     root_half[1] + foot_clearance,
                     gravity,
@@ -5342,7 +5304,7 @@ fn run_simulation(
                         }
                         gait.goal_swimming = swim_goal;
                         gait.climbing_goal = goal.climbing;
-                        gait.destination = destination;
+                        gait.destination = resolve_move_to_goal(ctx, &hid, goal);
                         if let Some(part) = moving_marker.filter(|_| gait.destination.is_some()) {
                             goal_parts.push((assemblies.len(), part, goal.point));
                         }
@@ -5646,10 +5608,7 @@ fn run_simulation(
     for drive in controllers {
         if let Some(&(index, member)) = member_lookup.get(drive.root.as_str()) {
             let body = &mut assemblies[index];
-            // Keep probing automatic sensors, but an invalid manual sample
-            // alone must not keep a stationary assembly awake. A moving
-            // support can still activate the drive during a later substep.
-            body.controller_driven |= drive.active() || drive.needs_probe();
+            body.controller_driven = true;
             if drive.active() {
                 body.walk = None;
                 body.humanoid_walk_vel = None;
@@ -5658,21 +5617,6 @@ fn run_simulation(
             bound_controllers.push((index, member, drive));
         }
     }
-    let manual_supports: Vec<_> = {
-        let mut state = state_rc.borrow_mut();
-        let samples = &mut state.manual_samples;
-        if !samples.is_empty() {
-            let w = ctx.borrow();
-            samples.retain(|id, sample| w.nodes.is_live(id) && w.nodes.is_live(&sample.support));
-            trim_samples(samples);
-        }
-        bound_controllers.iter_mut().enumerate()
-        .filter_map(|(slot, (index, _, drive))| {
-            let (floor, member, frame) = drive.manual_frame(ctx, world_root_id, &member_lookup, &assemblies, samples)?;
-            if floor == *index { return None; }
-            Some((slot, floor, member, frame))
-        }).collect()
-    };
     let controller_lookup = (!bound_controllers.is_empty()).then_some(member_lookup);
 
     // Only the bound endpoints need angular response. Unrelated boxes
@@ -6083,13 +6027,9 @@ fn run_simulation(
                 drive.refresh(ctx, world_root_id, *index, &assemblies, lookup, scene)?;
             }
         }
-        for &(slot, floor, member, ref frame) in &manual_supports {
-            bound_controllers[slot].2.refresh_manual(&assemblies[floor], member, frame);
-        }
         for (index, member, drive) in &mut bound_controllers {
             if drive.active() {
                 let body = &mut assemblies[*index];
-                body.controller_driven = true;
                 body.walk = None;
                 body.humanoid_walk_vel = None;
                 drive.apply(body, *member, h, gravity);
@@ -6406,7 +6346,7 @@ fn run_simulation(
 
     // The world still contains the starting poses. A script may have
     // separated a pair between frames before this step swept it back.
-    if observe_touches && has_contacts {
+    if track_visits && has_contacts && !visits.last.is_empty() {
         if let Some(sample)=state_rc.borrow().active_touches.get(world_root_id) {
             visits.check_start_contacts(ctx,&scene,world_root_id,sample);
         }
@@ -8788,7 +8728,6 @@ fn prepare_humanoid_controls(
     ctx: &world::WorldRef,
     hid: &str,
     ctrl: &mut HumanoidController,
-    world_goal: Option<[f64; 3]>,
     root_pos: [f64; 3],
     goal_feet: f64,
     gravity: f64,
@@ -8824,6 +8763,7 @@ fn prepare_humanoid_controls(
     let walk_vel;
 
     if let Some(goal) = ctrl.move_to.as_ref() {
+        let world_goal = resolve_move_to_goal(ctx, hid, goal);
         if let Some(target) = world_goal {
             let dx = target[0] - root_pos[0];
             let dz = target[2] - root_pos[2];
@@ -9423,7 +9363,6 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
     let Ok(st) = state.0.try_borrow() else { return (0, 0) };
     if st.world_uid != ctx.borrow().uid { return (0, 0); }
     let mut parts = st.positions.capacity() * size_of::<(String, position::Record)>()
-        + st.manual_samples.capacity() * size_of::<(String, controller::ManualSample)>()
         + st.model_times.capacity() * size_of::<(Arc<str>, f64)>()
         + st.loads.capacity() * size_of::<(Arc<str>, loads::Reading)>()
         + st.sleeping_brakes.capacity() * size_of::<Arc<str>>()
@@ -9470,24 +9409,22 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
 /// Each persistent pair is stored once. Contact callbacks can destroy or
 /// reparent either part before the next physics step refreshes the set.
 pub(crate) fn contact_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return 0 };
+    let Ok(st) = state.0.try_borrow() else { return 0 };
     let w = ctx.borrow();
-    let state = lua.app_data_ref::<LocalPhysicsRef>().map(|s|s.0.clone());
-    let st = state.as_ref().and_then(|state| state.try_borrow().ok());
-    let sample = st.as_ref().filter(|s| s.world_uid == w.uid)
-        .and_then(|s| s.active_touches.get(workspace));
-    let extra = super::character_touch::additional_contacts(lua, ctx, workspace, sample.map(|s| (&s.pairs,&s.extra_count)));
-    let Some(sample) = sample else { return extra };
+    if st.world_uid != w.uid { return 0; }
+    let Some(sample) = st.active_touches.get(workspace) else { return 0 };
     // A sample is replaced on each step. Between steps its pairs can
     // only be removed (e.g. CanTouch changes without a hierarchy edit).
     let epoch = w.nodes.header_epoch();
     if let Some((prior, len, count)) = sample.live_count.get() {
-        if prior == epoch && len == sample.pairs.len() { return count + extra; }
+        if prior == epoch && len == sample.pairs.len() { return count; }
     }
     let count = sample.pairs.iter().filter(|(a, b)|
         in_world_root(&w, a, workspace) && in_world_root(&w, b, workspace)
     ).count() as i64;
     sample.live_count.set(Some((epoch, sample.pairs.len(), count)));
-    count + extra
+    count
 }
 
 /// Snapshot of the most recent solver contacts for a live part. Validate
@@ -9641,9 +9578,8 @@ fn persistent_pair(w:&world::World,a:&str,b:&str)->Option<PersistentPair> {
 
 struct ContactSample {
     boundary_hits: BTreeSet<PersistentPair>,
-    pose_cursor: (u64, u64),
+    pose_epoch: u64,
     live_count: std::cell::Cell<Option<(u64, usize, i64)>>,
-    extra_count: super::character_touch::CountCache,
     topology: (u64, usize),
     pairs: BTreeSet<PersistentPair>,
     controller_contacts: Vec<physics_walk::ControllerContact>,
@@ -9732,24 +9668,10 @@ impl SensorVisits {
     fn check_start_contacts(&mut self,ctx:&world::WorldRef,scene:&Scene,root:&str,
         sample:&ContactSample) {
         // A frame without intervening edits starts at the published poses.
-        // A teleport can change sensors without any subsequent travel.
-        // Recheck only pairs with an edited endpoint, unless the change
-        // log rolled over. Keep the common single-edit case allocation free.
-        let world = ctx.borrow();
-        let mut first = None;
-        let mut more = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
-        let known = world.nodes.physics_changes_with_pose_since(sample.pose_cursor, |id, _| {
-            if first.as_deref()==Some(id) || more.contains(id) {return;}
-            let Some(key)=world.nodes.shared_id(id) else {return;};
-            if first.is_none() {first=Some(key);} else {more.insert(key);}
-        });
-        drop(world);
-        if known && first.is_none() {return;}
-        let edited = |id:&str| first.as_deref()==Some(id) || more.contains(id);
+        if sample.pose_epoch==ctx.borrow().nodes.epoch() {return;}
         // Avoid reusing meshes posed at the start after simulation writeback.
         let meshes=RefCell::new(precise::MeshCache::default());
         for pair in &sample.pairs {
-            if known && !edited(&pair.0) && !edited(&pair.1) {continue;}
             let entry=self.last.get(pair).map(|visit|visit.2);
             if entry.is_some_and(|t|t<=0.) {continue;}
             let (a,b)=pair;
@@ -9963,9 +9885,8 @@ fn process_touch_events(
         }
         let mut departures=Vec::new();
         for pair in previous.difference(&new_overlaps) {
-            if visits.separated.contains(pair) || suppress(&pair.0, &pair.1) {
-                // A changed group matrix can retire a pair at frame start
-                // even when neither endpoint moved. End it before new entries.
+            if visits.separated.contains(pair) {
+                // Already apart before the step: dispatch before time-zero entries.
                 departures.push((f64::NEG_INFINITY,false,pair.clone()));
             } else if let Some(visit)=transient.get(pair) {
                 departures.push((visit.3,false,pair.clone()));
@@ -10028,8 +9949,8 @@ fn process_touch_events(
                 !stepped.contains(pair.0.as_ref()) && !stepped.contains(pair.1.as_ref())
                     && new_overlaps.contains(*pair)).cloned());
         }
-        let sample = ContactSample { boundary_hits, pose_cursor:ctx.borrow().nodes.sync_cursor(), topology,
-            pairs: new_overlaps, controller_contacts, live_count: Default::default(), extra_count: Default::default() };
+        let sample = ContactSample { boundary_hits, pose_epoch:ctx.borrow().nodes.epoch(), topology,
+            pairs: new_overlaps, controller_contacts, live_count: Default::default() };
         if let Some(slot) = st.active_touches.get_mut(world_root_id) {
             *slot = sample;
         } else {
@@ -10553,14 +10474,14 @@ fn valid_floor_parent(w: &world::World, support: &str, scene: &str, humanoid: &s
     in_world_root_except(w, support, scene, Some(character.as_ref()))
 }
 
-pub(super) fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
-    let mut cur = start;
+fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
+    let mut cur = std::borrow::Cow::Borrowed(start);
     for _ in 0..=w.nodes.len() {
-        if exclude == Some(cur) { return false; }
+        if exclude == Some(cur.as_ref()) { return false; }
         if cur == ancestor {
-            return w.nodes.is_live(cur);
+            return true;
         }
-        let Some((class, true, Some(parent))) = w.nodes.ancestry_ref(cur) else {
+        let Some((class, true, Some(parent))) = w.nodes.ancestry_header(&cur) else {
             return false;
         };
         if matches!(class, "WorldModel" | "Workspace") {
@@ -10744,7 +10665,7 @@ fn clear_walk_input(ctx: &world::WorldRef, hid: &str) {
     let _ = world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!([0.,0.,0.]), None);
 }
 
-fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &mut MoveToGoal) -> Option<[f64; 3]> {
+fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &MoveToGoal) -> Option<[f64; 3]> {
     let Some(ref part_id) = goal.part_id else {
         return Some(goal.point);
     };
@@ -10753,29 +10674,9 @@ fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &mut MoveToGoal)
     {
         return None;
     }
-    // Collision geometry can use an identity fallback, but it would aim
-    // a relative walk at the wrong point until the rotation arrives.
-    let packed = world::local_fields(&ctx.borrow(), part_id).and_then(|f| f.packed_frame());
-    let (p, r) = if let Some(frame) = packed {
-        frame
-    } else if goal.point == [0.; 3] || ctx.borrow().nodes.class_name(part_id) == Some("Terrain") {
-        read_part_frame(ctx, part_id)?
-    } else {
-        let value = world::get_property(ctx, part_id, "CFrame").ok()?;
-        let raw = value.get("$cframe").unwrap_or(&value);
-        if raw.get("rotation").is_none() && raw.get("rotation_id").is_none() {
-            return None;
-        }
-        parse_cframe_json(&value)?
-    };
-    if !crate::physics_sender::validate_rotation(r) { return None; }
-    if goal.pending_rotation {
-        goal.point = crate::movement_math::part_offset(&r, goal.point);
-        goal.pending_rotation = false;
-        let _ = world::set_engine_property(ctx, hid, "WalkToPoint", json!({"$vector3":goal.point}), None);
-    }
-    let target = add3(p, mul_mat_vec(&r, goal.point));
-    target.iter().all(|v| v.is_finite() && v.abs() < 1e9).then_some(target)
+    let (p, r) = read_part_frame(ctx, part_id)?;
+    let offset = mul_mat_vec(&r, goal.point);
+    Some([p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]])
 }
 
 fn read_humanoid_move_input(ctx: &world::WorldRef, hid: &str) -> [f64; 3] {
@@ -11822,32 +11723,6 @@ mod tests {
         )
         .exec()
         .unwrap();
-    }
-
-    #[test]
-    fn local_move_to_waits_for_rotation_only_for_offsets() {
-        let (_lua, ctx, _sched) = hero_with_map(vec![json!({
-            "id":"marker","class_name":"Part","parent":"ws",
-            "properties":{"Anchored":true,"CFrame":{"$cframe":{"position":[7,2,-3]}}}
-        })]);
-        let mut goal = MoveToGoal {
-            pending_rotation: false,
-            climbing: false, sequence: 1, point: [0.;3],
-            part_id: Some("marker".into()), elapsed: 0.,
-        };
-        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), Some([7.,2.,-3.]));
-        goal.point = [0.,2.,0.];
-        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), None);
-        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
-            {"kind":"set","sequence":1,"id":"marker","fields":{
-                "CFrame":{"$cframe":{"position":[8,2,-3],"rotation_id":3}}
-            }}
-        ]}), None).unwrap();
-        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), Some([8.,2.,-1.]));
-        goal.pending_rotation = true;
-        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), Some([8.,4.,-3.]));
-        assert_eq!(goal.point, [0.,0.,-2.]);
-        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), Some([8.,4.,-3.]));
     }
 
     pub(super) fn hero_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
@@ -16316,9 +16191,8 @@ mod tests {
 
     #[test]
     fn moved_sensor_separates_old_contact_before_crossing_again() {
-        for (start,finish) in [(-5,-5),(-10,-5),(-10,-2),(-10,0),(-10,10)] {
+        for finish in [-5,-2,0,10] {
             let (lua,_ctx,sched)=setup_world(Vec::new());
-            lua.globals().set("start",start).unwrap();
             lua.globals().set("finish",finish).unwrap();
             lua.load(r#"
                 workspace.Gravity=0
@@ -16340,8 +16214,8 @@ mod tests {
                 p.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
                 workspace:StepPhysics(.004,{p})
                 assert(#p:GetTouchingParts()==1)
-                p.Position=Vector3.new(start,30,0)
-                p.AssemblyLinearVelocity=Vector3.xAxis*((finish-start)/.004)
+                p.Position=Vector3.new(-10,30,0)
+                p.AssemblyLinearVelocity=Vector3.xAxis*((finish+10)/.004)
                 workspace:StepPhysics(.004,{p})
                 assert(#p:GetTouchingParts()==(if finish==0 or finish==-5 then 1 else 0))
             "#).exec().unwrap();
@@ -16353,7 +16227,7 @@ mod tests {
                 0=>"+A-A+B-B+A",
                 _=>"+A-A+B-B+A-A",
             };
-            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"start={start} finish={finish}");
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"finish={finish}");
         }
     }
 
@@ -16613,50 +16487,6 @@ mod tests {
                 assert(#hits==1 and hits[1]==valid)
             end
         "#).exec().unwrap();
-    }
-
-    #[test]
-    fn stationary_sensor_switch_ends_filtered_contact_before_replacement() {
-        for mode in ["matrix","membership","touch"] {
-            let (lua,ctx,sched)=setup_world(Vec::new());
-            let matrix = |groups| world::set_engine_property(&ctx,"ws","CollisionGroups",json!(groups),None).unwrap();
-            matrix("Default^0^1\\Ghost^1^2");
-            world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(mode!="touch"),None).unwrap();
-            lua.globals().set("mode",mode).unwrap();
-            lua.load(r#"
-                workspace.Gravity=0
-                local function part(name,anchored)
-                    local p=Instance.new("Part",workspace)
-                    p.Name=name
-                    p.Anchored=anchored
-                    p.CanCollide=false
-                    p.Size=Vector3.one
-                    p.Position=Vector3.yAxis*30
-                    return p
-                end
-                a,b,p=part("A",true),part("B",true),part("P",false)
-                b.CollisionGroup="Ghost"
-                if mode=="touch" then b.CanTouch=false end
-                seen=""
-                p.Touched:Connect(function(o) seen..="+"..o.Name end)
-                p.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
-                workspace:StepPhysics(.004,{p})
-                assert(#p:GetTouchingParts()==1 and p:GetTouchingParts()[1]==a)
-            "#).exec().unwrap();
-            match mode {
-                "matrix"=>matrix("Default^0^2\\Ghost^1^3"),
-                "membership"=>lua.load("p.CollisionGroup='Ghost'").exec().unwrap(),
-                _=>lua.load("a.CanTouch=false; b.CanTouch=true").exec().unwrap(),
-            }
-            lua.load(r#"
-                workspace:StepPhysics(.004,{p})
-                assert(#p:GetTouchingParts()==1 and p:GetTouchingParts()[1]==b)
-                workspace:StepPhysics(.004,{p})
-            "#).exec().unwrap();
-            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
-            assert!(result.errors.is_empty());
-            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+A-A+B","{mode}");
-        }
     }
 
     #[test]

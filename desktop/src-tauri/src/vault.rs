@@ -1,8 +1,9 @@
-//! The account vault. The whole vault file is AES-256-GCM encrypted; its
-//! random 256-bit key lives in the macOS Keychain (never on disk). A copied
-//! `vault.bin` is unreadable without this user's Keychain item. Cookies never
-//! leave the backend except in a one-launch 0600 handoff file for a worker.
+//! The account vault. AES-256-GCM encrypted.
+//! Key storage: macOS Keychain / Windows Credential Manager / Linux Secret Service;
+//! on Android — Android Keystore only (never macOS Keychain).
+//! Cookies never leave the backend except in a one-launch handoff for a worker.
 use crate::util;
+use crate::ProxyConfig::{ProxyConfig, ProxyConfigView};
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
@@ -45,9 +46,24 @@ pub struct Account {
     #[serde(default)]
     pub robux: Option<i64>,
     pub cookie: String,
+    #[serde(default)]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default = "default_device")]
+    pub device: String,
 }
 
-/// What the interface sees: everything except the cookie.
+fn default_device() -> String { "macos".into() }
+
+pub fn NormalizeDevice(Raw: &str) -> String {
+    match Raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "windowsplayer" | "win" => "windows".into(),
+        "android" | "androidapp" => "android".into(),
+        "ios" | "iphone" | "iphoneapp" | "ipad" => "ios".into(),
+        _ => "macos".into(),
+    }
+}
+
+/// What the interface sees: everything except the cookie and proxy password.
 #[derive(Serialize, Clone)]
 pub struct AccountView {
     pub id: String,
@@ -64,6 +80,9 @@ pub struct AccountView {
     pub checked_at: u64,
     pub status: String,
     pub robux: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfigView>,
+    pub device: String,
 }
 
 impl From<&Account> for AccountView {
@@ -83,6 +102,8 @@ impl From<&Account> for AccountView {
             checked_at: a.checked_at,
             status: a.status.clone(),
             robux: a.robux,
+            proxy: a.proxy.as_ref().map(|P| P.PublicView()),
+            device: NormalizeDevice(&a.device),
         }
     }
 }
@@ -144,30 +165,55 @@ impl Vault {
     }
 }
 
-/// The vault key: in the system keychain (macOS Keychain, Windows
-/// Credential Manager, the Secret Service on Linux). Linux desktops without
-/// a Secret Service (a bare window manager, no gnome-keyring or KWallet)
-/// keep it in an owner-only file beside the vault instead.
 fn vault_key(dir: &Path) -> Result<[u8; 32], String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = dir;
+        return android_keystore_key();
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = dir;
-        keychain_key()
+        return desktop_keychain_key();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
     {
         let file = dir.join("vault.key");
         if file.exists() {
             return file_key(&file);
         }
-        match keychain_key() {
+        match desktop_keychain_key() {
             Ok(key) => Ok(key),
             Err(_) => file_key(&file),
         }
     }
 }
 
-fn keychain_key() -> Result<[u8; 32], String> {
+#[cfg(target_os = "android")]
+fn android_keystore_key() -> Result<[u8; 32], String> {
+    if let Some(key) = android_keystore_jni_load() { return Ok(key); }
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    if android_keystore_jni_store(&key) { return Ok(key); }
+    Err("Android Keystore is unavailable; cannot protect .ROBLOSECURITY cookies without it".into())
+}
+
+#[cfg(target_os = "android")]
+fn android_keystore_jni_load() -> Option<[u8; 32]> {
+    extern "C" { fn RoveAndroidLoadVaultKey(out: *mut u8, out_len: usize) -> i32; }
+    let mut buf = [0u8; 32];
+    let rc = unsafe { RoveAndroidLoadVaultKey(buf.as_mut_ptr(), buf.len()) };
+    if rc == 1 { Some(buf) } else { None }
+}
+
+#[cfg(target_os = "android")]
+fn android_keystore_jni_store(key: &[u8; 32]) -> bool {
+    extern "C" { fn RoveAndroidStoreVaultKey(data: *const u8, len: usize) -> i32; }
+    unsafe { RoveAndroidStoreVaultKey(key.as_ptr(), key.len()) == 1 }
+}
+
+#[cfg(not(target_os = "android"))]
+fn desktop_keychain_key() -> Result<[u8; 32], String> {
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
         .map_err(|e| format!("Keychain is unavailable: {e}"))?;
     match entry.get_password() {
@@ -196,7 +242,7 @@ fn keychain_key() -> Result<[u8; 32], String> {
 }
 
 /// A key kept in an owner-only file (created on first use).
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
 fn file_key(path: &Path) -> Result<[u8; 32], String> {
     if let Ok(text) = fs::read_to_string(path) {
         let bytes = B64
@@ -235,7 +281,7 @@ fn decrypt(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, String> {
     let nonce = &blob[MAGIC.len()..MAGIC.len() + 12];
     cipher
         .decrypt(Nonce::from_slice(nonce), &blob[MAGIC.len() + 12..])
-        .map_err(|_| "The vault could not be unlocked with this Mac's Keychain key".into())
+        .map_err(|_| "The vault could not be unlocked with this device's vault key".into())
 }
 
 /// Accept the usual shapes people paste: a bare value, `.ROBLOSECURITY=…`,

@@ -5,7 +5,7 @@
 use super::world::{self, WorldRef};
 use mlua::{Lua, ObjectLike, Result, Value};
 use serde_json::{json, Value as Json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const MAX_ROWS: usize = 4096;
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
@@ -73,25 +73,7 @@ fn revision_matches(root_world: &WorldRef, id: &str, base: u64) -> bool {
         .is_some_and(|node| !node.destroyed && node.local_revision == base)
 }
 
-// Replicated hierarchy edits do not advance the local revision counter.
-fn parent_changed(root: &WorldRef, id: &str, row: &Json) -> bool {
-    row.get("_base_parent").is_some_and(|base| {
-        root.borrow().nodes.parent_str(id).flatten().as_deref() != base.as_str()
-    })
-}
-
 fn translate_revision_fences(row: &mut Json, revisions: &HashMap<(String, u64), u64>) {
-    if row.get("kind").and_then(Json::as_str) == Some("model_scale") {
-        if let Some(reads) = row.get_mut("reads").and_then(Json::as_array_mut) {
-            for read in reads {
-                if let (Some(id), Some(base)) = (read["id"].as_str(), read["revision"].as_u64()) {
-                    if let Some(actual) = revisions.get(&(id.to_owned(), base)) {
-                        read["revision"] = json!(actual);
-                    }
-                }
-            }
-        }
-    }
     if let (Some(id), Some(base)) = (
         row.get("id").and_then(Json::as_str),
         row.get("_base_local_revision").and_then(Json::as_u64),
@@ -109,46 +91,6 @@ fn translate_revision_fences(row: &mut Json, revisions: &HashMap<(String, u64), 
     }
     if let Some(writes) = row.get_mut("writes").and_then(Json::as_array_mut) {
         for write in writes { translate_revision_fences(write, revisions); }
-    }
-}
-
-// A rejected result is not a valid base even if the root independently
-// assigned the same number. Test worker IDs before translating any fences.
-fn depends_on_rejected(row: &Json, rejected: &HashMap<String, HashSet<u64>>) -> bool {
-    let stale = |id: &str, revision: &Json| {
-        revision.as_u64().is_some_and(|n| rejected.get(id).is_some_and(|set| set.contains(&n)))
-    };
-    row["id"].as_str().is_some_and(|id| stale(id, &row["_base_local_revision"]))
-        || row["writes"].as_array().is_some_and(|writes| writes.iter().any(|w| {
-            w["id"].as_str().is_some_and(|id| stale(id, &w["_base_local_revision"]))
-        }))
-        || row["_base_local_revisions"].as_object().is_some_and(|bases| {
-            bases.iter().any(|(id, n)| stale(id, n))
-        })
-        || (row["kind"] == "model_scale" && row["reads"].as_array().is_some_and(|reads| {
-            reads.iter().any(|r| r["id"].as_str().is_some_and(|id| stale(id, &r["revision"])))
-        }))
-}
-
-fn remember_rejected(row: &Json, rejected: &mut HashMap<String, HashSet<u64>>) {
-    // Destroy has no result revision. Still restore every tombstone from
-    // root, including when a rejected dependency skipped the whole row.
-    if row["kind"] == "destroy" {
-        for id in row["ids"].as_array().into_iter().flatten().filter_map(Json::as_str) {
-            rejected.entry(id.to_owned()).or_default();
-        }
-    }
-    for write in std::iter::once(row).chain(row["writes"].as_array().into_iter().flatten()) {
-        if let (Some(id), Some(n)) = (write["id"].as_str(), write["_result_local_revision"].as_u64()) {
-            rejected.entry(id.to_owned()).or_default().insert(n);
-        }
-    }
-    if let Some(results) = row["_batch_results"].as_object() {
-        for (id, n) in results {
-            if let Some(n) = n.as_u64() {
-                rejected.entry(id.clone()).or_default().insert(n);
-            }
-        }
     }
 }
 
@@ -267,7 +209,7 @@ fn destroy(lua: &Lua, root_world: &WorldRef, actor_id: &str, row: &Json) -> Resu
     if ids.len() > 100_000 {
         return Err(error("Actor destroy mutation exceeds the instance limit"));
     }
-    let mut remaining = HashSet::with_capacity(ids.len());
+    let mut selected = Vec::with_capacity(ids.len());
     for value in ids {
         let id = value
             .as_str()
@@ -279,35 +221,27 @@ fn destroy(lua: &Lua, root_world: &WorldRef, actor_id: &str, row: &Json) -> Resu
         if !revision_matches(root_world, id, base) {
             return Err(error(format!("stale Actor destroy mutation for {id}")));
         }
-        if !remaining.insert(id) {
-            return Err(error("Actor destroy mutation has a duplicate ID"));
-        }
+        selected.push(id.to_owned());
     }
-    // destroy_with_journal emits one subtree, root first. Never promote a
-    // child moved out by replication to a second destruction target.
-    let root = ids.first().and_then(Json::as_str)
-        .ok_or_else(|| error("Actor destroy mutation needs a root"))?;
-    if parent_changed(root_world, root, row) {
-        return Err(error(format!("stale Actor destroy mutation for {root}: parent changed")));
-    }
-    {
+    let selected_set = selected.iter().collect::<std::collections::HashSet<_>>();
+    let roots = {
         let world = root_world.borrow();
-        let mut pending = vec![root];
-        remaining.remove(root);
-        while let Some(id) = pending.pop() {
-            for child in world.live_children(id) {
-                let Some(recorded) = remaining.take(child.as_str()) else {
-                    return Err(error(format!("stale Actor destroy mutation for {id}: children changed")));
-                };
-                pending.push(recorded);
-            }
-        }
-        if !remaining.is_empty() {
-            return Err(error(format!("stale Actor destroy mutation for {root}: descendants moved")));
-        }
-    }
+        selected
+            .iter()
+            .filter(|id| {
+                !world
+                    .nodes
+                    .get(*id)
+                    .and_then(|node| node.parent.as_ref())
+                    .is_some_and(|parent| selected_set.contains(parent))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let cursor = mutation_rows(root_world);
-    world::destroy_instance(lua, root_world, root)?;
+    for id in roots {
+        world::destroy_instance(lua, root_world, &id)?;
+    }
     tag_new_root_mutations(root_world, cursor, actor_id)
 }
 
@@ -356,15 +290,8 @@ pub(crate) fn merge_actor_journal_traced(
     // produced by writes this journal has already committed successfully; an
     // unrelated root write still fails the ordinary optimistic fence.
     let mut revisions = HashMap::<(String, u64), u64>::new();
-    let mut rejected = HashMap::new();
     for (index, row) in journal.iter().enumerate() {
         if trace {report.mutation_cursors.push(mutation_rows(root_world));}
-        if !rejected.is_empty() && depends_on_rejected(row, &rejected) {
-            remember_rejected(row, &mut rejected);
-            report.first_conflict.get_or_insert(index);
-            report.conflicts.push(format!("{}:rejected_dependency", row["kind"].as_str().unwrap_or("mutation")));
-            continue;
-        }
         let retiring = |id: &str| retirements.get(id).is_some_and(|last| *last > index);
         let mut translated;
         let row = if revisions.is_empty() {
@@ -399,32 +326,12 @@ pub(crate) fn merge_actor_journal_traced(
                     .and_then(Json::as_str)
                     .ok_or_else(|| error("Actor set row needs a property"))?;
                 let base = base_revision(row)?;
-                // Moving or deleting the destination does not bump the child's
-                // revision. Recheck the live hierarchy before calling the setter.
-                let invalid_parent = property == "Parent"
-                    && row["value"]["$ref"].as_str().is_some_and(|parent| {
-                        !root_world.borrow().nodes.is_live(parent)
-                            || world::is_inside(root_world, parent, id)
-                    });
                 if !source_node_matches(actor_world, root_world, id, retiring(id))
                     || !revision_matches(root_world, id, base)
-                    || invalid_parent
-                    || (property == "Parent" && parent_changed(root_world, id, row))
-                    // Compare the effective property, including wire aliases
-                    // and alternate encodings of enums and CFrames.
-                    || row.get("_base_physics_input").is_some_and(|base| {
-                        let root = root_world.borrow();
-                        let current = world::get_property_from_world(&root, id, property).unwrap_or(Json::Null);
-                        let class = root.nodes.class_name(id).unwrap_or_default();
-                        !super::property_events::member_equal(class, property, base, &current)
-                            || row["value"]["$ref"].as_str()
-                                .is_some_and(|target| !root.nodes.is_live(target))
-                    })
                 {
                     clear_stale_override(actor_world, id, property);
                     report.first_conflict.get_or_insert(index);
                     report.conflicts.push(format!("set:{id}.{property}"));
-                    remember_rejected(row, &mut rejected);
                     continue;
                 }
                 set_property(lua, root_world, actor_id, row)?;
@@ -459,16 +366,6 @@ pub(crate) fn merge_actor_journal_traced(
                         fields: fields.clone(),
                     });
                 }
-                if let Some(root) = row.get("move_root") {
-                    let id = root.as_str().ok_or_else(|| error("Actor move needs a root ID"))?;
-                    let operation = <world::ModelMove as serde::Deserialize>::deserialize(&row["operation"])
-                        .map_err(|_| error("Actor move needs a valid operation"))?;
-                    let digest = row.get("pose_digest").and_then(Json::as_str)
-                        .ok_or_else(|| error("Actor move needs its original pose digest"))?;
-                    conflict = conflict || !super::movement::move_members_match(
-                        root_world, id, operation, &writes, digest,
-                    );
-                }
                 if conflict {
                     for write in writes {
                         for key in write.fields.keys() {
@@ -477,25 +374,10 @@ pub(crate) fn merge_actor_journal_traced(
                     }
                     report.first_conflict.get_or_insert(index);
                     report.conflicts.push("pose_batch:stale_target".into());
-                    remember_rejected(row, &mut rejected);
                     continue;
                 }
                 let cursor = mutation_rows(root_world);
                 let changes = world::apply_pose_batch(root_world, writes, cframe_only)?;
-                // Map only revisions actually committed, before callbacks can
-                // modify a target again. Never translate a rejected batch.
-                for record in list {
-                    let Some(result) = record["_result_local_revision"].as_u64() else { continue };
-                    let id = record["id"].as_str().unwrap();
-                    if let Some(actual) = root_world.borrow().nodes.local_revision(id) {
-                        if result != actual {
-                            revisions.insert((id.to_owned(), result), actual);
-                            if let Some(node) = actor_world.borrow_mut().nodes.get_mut(id) {
-                                if node.local_revision == result { node.local_revision = actual; }
-                            }
-                        }
-                    }
-                }
                 tag_new_root_mutations(root_world, cursor, actor_id)?;
                 world::pose_events(lua, root_world, changes)?;
                 report.applied += 1;
@@ -512,7 +394,7 @@ pub(crate) fn merge_actor_journal_traced(
             }
             "model_scale" => {
                 let cursor = mutation_rows(root_world);
-                if super::movement::replay_scale(lua, root_world, actor_world, row, &mut revisions)? {
+                if super::movement::replay_scale(lua, root_world, actor_world, row)? {
                     tag_new_root_mutations(root_world, cursor, actor_id)?;
                     report.applied += 1;
                 } else {
@@ -522,7 +404,7 @@ pub(crate) fn merge_actor_journal_traced(
             }
             "bulk_move" => {
                 let cursor = mutation_rows(root_world);
-                if super::movement::replay_bulk_move(lua, root_world, actor_world, row, &mut revisions)? {
+                if super::movement::replay_bulk_move(lua, root_world, actor_world, row)? {
                     tag_new_root_mutations(root_world, cursor, actor_id)?;
                     report.applied += 1;
                 } else {
@@ -543,27 +425,7 @@ pub(crate) fn merge_actor_journal_traced(
             "joint_offset" | "joint_target" | "joint_flush" | "joint_rebase"
             | "joint_animation" => {
                 let cursor = mutation_rows(root_world);
-                let before = root_world.borrow().local_revision_stamp();
                 if super::movement::replay_joint_pose(lua, root_world, actor_world, row)? {
-                    // A motor may drive several limbs. Only translate revisions
-                    // for objects actually written by both solvers: a checkpoint
-                    // can produce a different set after root motion.
-                    if let Some(results) = row.get("_batch_results").and_then(Json::as_object) {
-                        let root = root_world.borrow();
-                        let mut worker = actor_world.borrow_mut();
-                        for (id, result) in results {
-                            let Some(result) = result.as_u64() else { continue };
-                            let Some(actual) = root.nodes.local_revision(id) else { continue };
-                            if actual > before && actual != result {
-                                revisions.insert((id.clone(), result), actual);
-                                if worker.nodes.local_revision(id) == Some(result) {
-                                    if let Some(node) = worker.nodes.get_mut(id) {
-                                        node.local_revision = actual;
-                                    }
-                                }
-                            }
-                        }
-                    }
                     tag_new_root_mutations(root_world, cursor, actor_id)?;
                     report.applied += 1;
                 } else {
@@ -582,7 +444,6 @@ pub(crate) fn merge_actor_journal_traced(
                 {
                     report.first_conflict.get_or_insert(index);
                     report.conflicts.push(format!("attribute:{id}"));
-                    remember_rejected(row, &mut rejected);
                     continue;
                 }
                 set_attribute(lua, root_world, actor_id, row)?;
@@ -599,7 +460,6 @@ pub(crate) fn merge_actor_journal_traced(
                 {
                     report.first_conflict.get_or_insert(index);
                     report.conflicts.push(format!("tags:{id}"));
-                    remember_rejected(row, &mut rejected);
                     continue;
                 }
                 set_tags(lua, root_world, actor_id, row)?;
@@ -621,9 +481,7 @@ pub(crate) fn merge_actor_journal_traced(
                 )))
             }
         }
-        if report.applied == applied_before {
-            remember_rejected(row, &mut rejected);
-        } else {
+        if report.applied > applied_before {
             if let (Some(id), Some(result)) = (
                 row.get("id").and_then(Json::as_str),
                 row.get("_result_local_revision").and_then(Json::as_u64),
@@ -644,13 +502,7 @@ pub(crate) fn merge_actor_journal_traced(
     // Actor-local property overlay rejected by a revision fence.
     {
         let root = root_world.borrow();
-        let mut worker = actor_world.borrow_mut();
-        for id in rejected.keys() {
-            if let Some(node) = root.nodes.get(id) {
-                worker.nodes.insert(id.clone(), node.clone());
-            }
-        }
-        worker.sync_actor_fork(&root);
+        actor_world.borrow_mut().sync_actor_fork(&root);
     }
     Ok(report)
 }
@@ -670,27 +522,27 @@ pub fn sync_peer(
 /// response. Root mutations retain actor_origin as their public ownership tag.
 pub fn strip_internal_fields(status: &mut Json) {
     let actor_origin = status.get("actor_id").cloned().unwrap_or(Json::Null);
-    fn strip_fences(row: &mut Json) {
-        if let Some(object) = row.as_object_mut() {
-            object.remove("_base_local_revision");
-            object.remove("_base_parent");
-            object.remove("_base_physics_input");
-            object.remove("_base_local_revisions");
-            object.remove("_result_local_revision");
-            object.remove("_batch_results");
-        }
-    }
-    for path in ["/mutations", "/world_effects/mutations"] {
-        let Some(rows) = status.pointer_mut(path).and_then(Json::as_array_mut) else { continue };
+    if let Some(rows) = status.get_mut("mutations").and_then(Json::as_array_mut) {
         for row in rows {
             world::expand_create_row(row);
-            strip_fences(row);
-            if row["kind"] == "pose_batch" {
-                if let Some(writes) = row.get_mut("writes").and_then(Json::as_array_mut) {
-                    writes.iter_mut().for_each(strip_fences);
-                }
-            }
             if let Some(object) = row.as_object_mut() {
+                object.remove("_base_local_revision");
+                object.remove("_base_local_revisions");
+                object.remove("_result_local_revision");
+                object.insert("actor_origin".into(), actor_origin.clone());
+            }
+        }
+    }
+    if let Some(rows) = status
+        .pointer_mut("/world_effects/mutations")
+        .and_then(Json::as_array_mut)
+    {
+        for row in rows {
+            world::expand_create_row(row);
+            if let Some(object) = row.as_object_mut() {
+                object.remove("_base_local_revision");
+                object.remove("_base_local_revisions");
+                object.remove("_result_local_revision");
                 object.insert("actor_origin".into(), actor_origin.clone());
             }
         }

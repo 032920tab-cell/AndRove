@@ -12,6 +12,18 @@ export interface AppInfo {
   web?: { idle_minutes: number; max_clients: number; owner?: boolean };
 }
 
+export type ProxyProtocol = "http" | "https" | "socks5" | "socks4";
+export interface ProxyConfigView {
+  Enabled: boolean;
+  Protocol: ProxyProtocol;
+  Host: string;
+  Port: number;
+  Username: string;
+  HasPassword: boolean;
+  Path: string;
+  RemoteDns: boolean;
+  Bypass: string[];
+}
 export interface Account {
   id: string;
   user_id: number;
@@ -27,6 +39,8 @@ export interface Account {
   checked_at: number;
   status: "valid" | "expired" | "unchecked" | string;
   robux: number | null;
+  proxy?: ProxyConfigView | null;
+  device?: string;
 }
 
 export interface Presence {

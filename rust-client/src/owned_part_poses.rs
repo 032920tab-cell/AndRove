@@ -306,7 +306,7 @@ impl OwnedPartPoses {
         view: &WorldView,
         parents: &HashMap<String, String>,
         scope: u64,
-        pv_sendable: bool,
+        legacy_pv_enabled: bool,
     ) -> Vec<PartFrame> {
         if self.pending.is_empty() {
             return Vec::new();
@@ -314,13 +314,10 @@ impl OwnedPartPoses {
         let pending = std::mem::take(&mut self.pending);
         let mut frames = Vec::with_capacity(pending.len());
         for (id, intent) in pending {
-            // Frames are format-agnostic geometry; the legacy-vs-AdaptivePV
-            // encoding is picked per record at send time. We only decline to
-            // build when neither PV format is sendable yet.
-            let result = if pv_sendable {
+            let result = if legacy_pv_enabled {
                 self.frame(view, parents, scope, &id, &intent)
             } else {
-                Err("physics_format_not_sendable")
+                Err("negotiated_physics_format_unsupported")
             };
             match result {
                 Ok((frame, source)) => {

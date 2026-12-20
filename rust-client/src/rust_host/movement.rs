@@ -49,8 +49,8 @@ pub(crate) fn finish_local_walk(ctx: &WorldRef, id: &str, sequence: u64) -> mlua
 }
 #[path = "model_pivots.rs"]
 mod pivots;
-pub(super) use pivots::attachments::{animated_frame, animated_point, world_position as attachment_world_position};
-pub(super) use pivots::{animated_spatial_frame, move_members_match, spatial_frame};
+pub(super) use pivots::attachments::animated_frame;
+pub(super) use pivots::{animated_spatial_frame, spatial_frame};
 #[path = "tool_grip.rs"]
 mod tool_grip;
 pub(crate) use pivots::scaling::scale_or_one as model_scale_or_one;
@@ -247,11 +247,6 @@ pub(super) fn orthonormalize_rotation(r: [f64; 9]) -> Option<[f64; 9]> {
 }
 
 pub(super) fn cframe_from_json(value: &Json) -> mlua::Result<CFrameValue> {
-    let (raw, position) = frame_position(value)?;
-    frame_with_rotation(raw, position)
-}
-
-fn frame_position(value: &Json) -> mlua::Result<(&serde_json::Map<String, Json>, [f64; 3])> {
     let raw = value.get("$cframe").and_then(Json::as_object)
         .ok_or_else(|| err("CFrame is unavailable in snapshot"))?;
     let p = raw
@@ -270,10 +265,6 @@ fn frame_position(value: &Json) -> mlua::Result<(&serde_json::Map<String, Json>,
     if !position.iter().all(|x| x.is_finite()) {
         return Err(err("CFrame components must be finite"));
     }
-    Ok((raw, position))
-}
-
-fn frame_with_rotation(raw: &serde_json::Map<String, Json>, position: [f64; 3]) -> mlua::Result<CFrameValue> {
     let r = match raw.get("rotation").and_then(Json::as_array) {
         Some(r) => r,
         None => {
@@ -848,6 +839,13 @@ fn humanoid_move(
     queue_intent(_lua, ctx, intent)?;
     Ok(MultiValue::new())
 }
+/// A world point in a part's object space (`CFrame:PointToObjectSpace`).
+fn world_to_part_space(frame: &CFrameValue, point: [f64; 3]) -> [f64; 3] {
+    let d = [point[0] - frame.position[0], point[1] - frame.position[1], point[2] - frame.position[2]];
+    let r = &frame.rotation;
+    std::array::from_fn(|j| (0..3).map(|i| r[i * 3 + j] * d[i]).sum())
+}
+
 fn humanoid_move_to(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -859,31 +857,14 @@ fn humanoid_move_to(
         return Err(err("MoveTo expects a target Vector3 and an optional BasePart"));
     }
     let mut target = vector(&args[0], "MoveTo")?;
-    let mut pending_rotation = false;
     let part = humanoid_walk_target::part(ctx, args.get(1).unwrap_or(&Value::Nil))?;
     // As in Roblox, MoveTo(location, part) takes a world location and keeps
     // it relative to the part (WalkToPoint reads part space), so the walk
     // follows the part if it moves. The walk target resolves WalkToPoint
     // through the part's pose.
     if let Some(part) = part.as_deref() {
-        if let Ok(value) = property(ctx, part, "CFrame") {
-            if let Ok((raw, position)) = frame_position(&value) {
-                // Lua exposes Position as float32. The part origin is always
-                // zero in object space, even before its rotation arrives.
-                if target == position.map(|v| v as f32 as f64) {
-                    target = [0.; 3];
-                } else {
-                    let delta = std::array::from_fn(|i| target[i] - position[i]);
-                    if let Some(frame) = frame_with_rotation(raw, position).ok()
-                        .filter(|f| crate::physics_sender::validate_rotation(f.rotation))
-                    {
-                        target = crate::movement_math::part_offset(&frame.rotation, delta);
-                    } else {
-                        target = delta;
-                        pending_rotation = true;
-                    }
-                }
-            }
+        if let Some(frame) = property(ctx, part, "CFrame").ok().and_then(|v| cframe_from_json_lenient(&v).ok()) {
+            target = world_to_part_space(&frame, target);
         }
     }
     validate_intent_queue(_lua, ctx)?;
@@ -891,7 +872,6 @@ fn humanoid_move_to(
     world::set_property(_lua, ctx, id, "WalkToPart",
         part.as_ref().map_or(Json::Null, |part| json!({"$ref":part})))?;
     let mut intent = json!({"kind":"MoveTo","instance_id":id,"vector":target});
-    if pending_rotation { intent["pending_rotation"] = json!(true); }
     if let Some(part) = part { intent["part_id"] = json!(part); }
     queue_intent(
         _lua,

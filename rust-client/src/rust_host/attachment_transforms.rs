@@ -624,28 +624,6 @@ fn components(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     })
 }
 
-pub(crate) fn animated_point(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
-    // A bone's own Transform can translate along its rotated axes. It
-    // needs the full pose; only ordinary sockets can omit that rotation.
-    if !ctx.borrow().nodes.is_live(id) || !attachment(ctx, id) || world::is_a(ctx, id, "Bone") {
-        return None;
-    }
-    let raw = world::get_property(ctx, id, "CFrame").ok()?;
-    transformed_position(parent_frame(ctx, id, true).ok()?, &raw).ok()
-}
-
-fn transformed_position(parent: Frame, raw: &Json) -> mlua::Result<[f64; 3]> {
-    let p = rotated(parent, position(raw)?);
-    Ok(std::array::from_fn(|i| parent.p[i] + p[i]))
-}
-
-// A point needs the parents' rotations but not the leaf's own rotation.
-pub(crate) fn world_position(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
-    readable_attachment(ctx, id)?;
-    let raw = world::get_property(ctx, id, "CFrame")?;
-    transformed_position(parent_frame(ctx, id, false)?, &raw)
-}
-
 pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     readable_attachment(ctx, id)?;
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
@@ -673,7 +651,8 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     }
     let parent = property_parent(ctx, id, key)?;
     if key == "WorldPosition" {
-        return Ok(json!({"$vector3":transformed_position(parent, &raw)?}));
+        let p = rotated(parent, position(&raw)?);
+        return Ok(json!({"$vector3":std::array::from_fn::<_,3,_>(|i|parent.p[i]+p[i])}));
     }
     local_value(
         &parent.mul(Frame::decode(&raw)?)?.json(),
@@ -688,13 +667,19 @@ fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
     } else {
         None
     };
-    let (node_parent, node_class) = ctx
+    let (node_parent, node_class, node_revision) = ctx
         .borrow()
         .nodes
-        .with_node(id, |node| (node.parent.clone(), node.class_name.clone()))
+        .with_node(id, |node| {
+            (
+                node.parent.clone(),
+                node.class_name.clone(),
+                node.local_revision,
+            )
+        })
         .ok_or_else(|| err("attachment unavailable"))?;
     let raw = components(ctx, id).ok();
-    let input = json!({"frame":raw,"parent_frame":parent,"parent":node_parent,"class":node_class,
+    let input = json!({"frame":raw,"parent_frame":parent,"parent":node_parent,"class":node_class,"revision":node_revision,
         "sequence":ctx.borrow().sequence,"transform":if node_class=="Bone"{world::get_property(ctx,id,"Transform").ok()}else{None}});
     Ok(format!(
         "{:x}",
@@ -768,15 +753,8 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
         }
     };
     let command = if world::uses_actor_namespace(ctx) {
-        // Actor and root allocate revisions independently. Keep the fence
-        // outside the pose fingerprint so earlier accepted edits can remap it.
-        let w = ctx.borrow();
-        let base = w.nodes.local_revision(id).ok_or_else(|| err("attachment unavailable"))?;
-        let result = fields.keys().fold(w.local_revision_stamp(), |rev, _| rev.wrapping_add(1).max(1));
         Some(
-            json!({"kind":"attachment_pose","id":id,"property":key,"value":input,
-                "_base_local_revision":base,"_result_local_revision":result,
-                "fingerprint":fingerprint(ctx,id,key)?}),
+            json!({"kind":"attachment_pose","id":id,"property":key,"value":input,"fingerprint":fingerprint(ctx,id,key)?}),
         )
     } else {
         None
@@ -821,9 +799,7 @@ pub(crate) fn replay_attachment_pose(
     let input = row
         .get("value")
         .ok_or_else(|| err("attachment command needs a value"))?;
-    let base = row["_base_local_revision"].as_u64()
-        .ok_or_else(|| err("attachment command needs a revision"))?;
-    let matched = root.borrow().nodes.local_revision(id) == Some(base) && row["fingerprint"]
+    let matched = row["fingerprint"]
         .as_str()
         .is_some_and(|expected| fingerprint(root, id, key).is_ok_and(|actual| actual == expected));
     if !matched {

@@ -71,7 +71,7 @@ impl UserData for Path2DControlPoint {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct NumberRange {
+struct NumberRange {
     min: f32,
     max: f32,
 }

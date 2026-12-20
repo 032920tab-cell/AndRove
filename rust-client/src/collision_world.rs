@@ -70,8 +70,6 @@ pub(crate) struct Collider {
     pub maximum: Vec3,
     /// A TrussPart: Humanoids climb it.
     pub climbable: bool,
-    // The remaining six bytes fit in the existing aligned collider layout.
-    source: [u8;6],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -688,7 +686,7 @@ impl Collider {
                 minimum[i] += (-y - base).min(top_min);
                 maximum[i] += (-y + base).max(top_max);
             }
-            return Self { kind, center, rotation, half, minimum, maximum, climbable, source:[0;6] };
+            return Self { kind, center, rotation, half, minimum, maximum, climbable };
         }
         // A cylinder projects to its axial segment plus the projected disk.
         let extent: Vec3 = match kind {
@@ -712,7 +710,6 @@ impl Collider {
             minimum: sub(center, extent),
             maximum: std::array::from_fn(|i| center[i] + extent[i]),
             climbable,
-            source: [0;6],
         }
     }
 
@@ -782,50 +779,6 @@ impl Collider {
             _ => {}
         }
         (out, n)
-    }
-
-    /// Split a vertical scan wherever its entering wedge face changes.
-    /// Retain shallow faces too: they can hide another rung behind the wedge.
-    pub(crate) fn wedge_scan(&self, origin: Vec3, dir: Vec3, reach: f64,
-        mut cut: impl FnMut(f64) -> bool) -> bool {
-        let start = self.to_local([origin[0],self.center[1],origin[2]]);
-        let ray = self.dir_to_local(dir);
-        let up = self.dir_to_local([0.,1.,0.]);
-        let (planes,n) = self.planes();
-        // Each half-space becomes a*t + b*y <= d, where y is launch
-        // height relative to the center and t is distance along the ray.
-        let constraints = planes.map(|(normal,d)|
-            (dot(normal,ray),dot(normal,up),d-dot(normal,start)));
-        'faces: for (i,&(a,b,d)) in constraints[..n].iter().enumerate() {
-            if a >= -EPS { continue; }
-            let t = d/a;
-            let slope = -b/a;
-            let (mut lo,mut hi) = (f64::NEG_INFINITY,f64::INFINITY);
-            for (j,&(u,v,w)) in constraints[..n].iter().enumerate() {
-                if i == j { continue; }
-                let k = v+u*slope;
-                let limit = w-u*t;
-                if k.abs() < 1e-12 {
-                    if limit < -EPS { continue 'faces; }
-                } else if k > 0. {
-                    hi = hi.min(limit/k);
-                } else {
-                    lo = lo.max(limit/k);
-                }
-            }
-            if slope.abs() < 1e-12 {
-                if !(0. ..=reach).contains(&t) { continue; }
-            } else {
-                let start = -t/slope;
-                let end = (reach-t)/slope;
-                lo = lo.max(start.min(end));
-                hi = hi.min(start.max(end));
-            }
-            if lo < hi && (!cut(self.center[1]+lo) || !cut(self.center[1]+hi)) {
-                return false;
-            }
-        }
-        true
     }
 
     /// First hit of the ray `origin + t*dir` (unit `dir`) with `0 <= t <= max`.
@@ -1100,8 +1053,6 @@ pub(crate) struct CollisionWorld {
     pub(crate) water: Option<std::sync::Arc<CollisionWorld>>,
     pub(crate) pools: Vec<crate::rust_host::geometry::terrain_voxels::water::PoolMesh>,
     colliders: Vec<Collider>,
-    /// Only scenes with a scope above u16 need extra identity storage.
-    support_high: Box<[u16]>,
     cell_keys: Vec<(i32, i32)>,
     packed: Vec<u32>,
     /// Optional per-X boundaries when cheaper than repeated full-grid searches.
@@ -1118,23 +1069,6 @@ pub(crate) struct CollisionWorld {
     large: Vec<u32>,
 }
 
-#[test]
-fn support_keys_fit_existing_collision_layout_and_keep_large_scopes() {
-    assert_eq!(std::mem::size_of::<Collider>(),176);
-    let bounds = Aabb::new([0.;3],[1.;3]).unwrap();
-    let mut scene = CollisionWorld::from_aabbs(&[bounds,bounds]);
-    let small = (1u64<<48)-1;
-    scene.set_support_key(0,small);
-    assert!(scene.support_high.is_empty());
-    assert_eq!(scene.support_key(0),small);
-    assert_eq!(scene.support_key(1),0);
-    scene.set_support_key(1,u64::MAX);
-    assert_eq!(scene.support_key(1),u64::MAX);
-    assert_eq!(scene.support_key(0),small);
-    scene.set_support_key(1,7);
-    assert_eq!(scene.support_key(1),7);
-}
-
 fn cell_of(v: f64) -> i64 {
     (v / CELL).floor().clamp(-f64::from(CELL_LIMIT), f64::from(CELL_LIMIT)) as i64
 }
@@ -1144,113 +1078,21 @@ fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
 }
 
 impl CollisionWorld {
-    pub(crate) fn set_support_key(&mut self, index: u32, key: u64) {
-        let high = (key >> 48) as u16;
-        if high != 0 && self.support_high.is_empty() {
-            self.support_high = vec![0;self.len()].into_boxed_slice();
-        }
-        if !self.support_high.is_empty() { self.support_high[index as usize] = high; }
-        self.colliders[index as usize].source.copy_from_slice(&key.to_le_bytes()[..6]);
-    }
-
-    pub(crate) fn support_key(&self, index: u32) -> u64 {
-        let mut bytes = [0;8];
-        bytes[..6].copy_from_slice(&self.collider(index).source);
-        if let Some(high) = self.support_high.get(index as usize) {
-            bytes[6..].copy_from_slice(&high.to_le_bytes());
-        }
-        u64::from_le_bytes(bytes)
-    }
-
-    // Different terrain sources can contribute overlapping runs. Subtract
-    // earlier original boxes (not their fragments) from each later one,
-    // once at build time, so the swimmer and rewind both see disjoint runs.
-    pub(crate) fn disjoint_water(self) -> Self {
-        let mut nearby = Vec::new();
-        let mut pieces = Vec::new();
-        let mut next = Vec::new();
-        let mut result = Vec::new();
-        let mut budget = 1_048_576usize;
-        for (index, tank) in self.colliders.iter().enumerate() {
-            self.query(tank.minimum, tank.maximum, &mut nearby);
-            if nearby.len() > budget { return self; }
-            budget -= nearby.len();
-            pieces.clear();
-            pieces.push((tank.minimum, tank.maximum));
-            for &id in &nearby {
-                if id as usize >= index { continue; }
-                let other = self.collider(id);
-                let overlaps = |a: Vec3, b: Vec3| (0..3).all(|i|
-                    a[i] < other.maximum[i] && b[i] > other.minimum[i]);
-                if !overlaps(tank.minimum, tank.maximum) { continue; }
-                // Keep the original index intact on pathological fragmentation.
-                if pieces.len() > budget { return self; }
-                budget -= pieces.len();
-                for (mut a, mut b) in pieces.drain(..) {
-                    if !overlaps(a,b) {
-                        next.push((a,b));
-                        continue;
-                    }
-                    for i in 0..3 {
-                        if a[i] < other.minimum[i] {
-                            let mut end = b;
-                            end[i] = other.minimum[i];
-                            next.push((a,end));
-                            a[i] = end[i];
-                        }
-                        if b[i] > other.maximum[i] {
-                            let mut start = a;
-                            start[i] = other.maximum[i];
-                            next.push((start,b));
-                            b[i] = start[i];
-                        }
-                    }
-                }
-                std::mem::swap(&mut pieces, &mut next);
-                if pieces.is_empty() { break; }
-            }
-            let retained = if result.is_empty() { index } else { result.len() };
-            if retained + pieces.len() > 65_536 { return self; }
-            if pieces.as_slice() == [(tank.minimum, tank.maximum)] {
-                if !result.is_empty() { result.push(*tank); }
-                continue;
-            }
-            if result.is_empty() { result.extend_from_slice(&self.colliders[..index]); }
-            for &(a,b) in &pieces {
-                let Some(piece) = Aabb::new(a,b).ok().and_then(Collider::from_aabb) else {
-                    return self;
-                };
-                result.push(piece);
-            }
-        }
-        if result.is_empty() { self } else { Self::new(result) }
-    }
-
-    pub(crate) fn water_shell_fraction(&self, lo: Vec3, hi: Vec3) -> f64 {
-        self.pools.iter().filter(|pool| pool.overlaps(lo,hi))
-            .map(|pool| pool.fraction(lo,hi)).sum::<f64>().clamp(0.,1.)
-    }
-
     /// Called on the isolated water index, never the solid scene.
     /// Returns the total wet fraction and whether any of it came from
     /// a mesh. A dry mesh elsewhere must not change the local tank solver.
     pub(crate) fn water_fraction(&self, center: Vec3, half: Vec3, scratch: &mut Vec<u32>) -> (f64, bool) {
         let lo = [0,1,2].map(|i| center[i] - half[i]);
         let hi = [0,1,2].map(|i| center[i] + half[i]);
-        let pools = self.water_shell_fraction(lo,hi);
+        let pools = self.pools.iter().map(|pool| pool.fraction(lo,hi)).sum::<f64>().min(1.);
         self.query(lo, hi, scratch);
-        if pools >= 1. { return (1., true); }
-        // Grid runs are disjoint from one another but may lie inside a
-        // sloped shell. Count only the part not already in the shell.
+        // Runs of a voxel grid are disjoint; query emits each run once.
         let tanks = scratch.iter().map(|&index| {
             let c = self.collider(index);
-            let start = [0,1,2].map(|i| lo[i].max(c.minimum[i]));
-            let end = [0,1,2].map(|i| hi[i].min(c.maximum[i]));
-            let fraction = (0..3).map(|i| {
-                (end[i]-start[i]).max(0.) / (2. * half[i])
-            }).product::<f64>();
-            if pools == 0. || fraction == 0. { return fraction; }
-            fraction * (1. - self.water_shell_fraction(start,end))
+            (0..3).map(|i| {
+                let extent = hi[i].min(c.maximum[i]) - lo[i].max(c.minimum[i]);
+                extent.max(0.) / (2. * half[i])
+            }).product::<f64>()
         }).sum::<f64>();
         ((pools + tanks).min(1.), pools > 0.)
     }

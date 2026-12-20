@@ -396,14 +396,6 @@ impl FromLua for RString {
 }
 
 impl RString {
-    /// Instance names preserve arbitrary Lua bytes, unlike reflected text.
-    pub(crate) fn instance_name(&self, lua: &Lua, position: usize) -> mlua::Result<String> {
-        if let Value::String(value) = &self.0 {
-            return Ok(super::world::name_text_from_bytes(&value.as_bytes()));
-        }
-        self.text(lua, position)
-    }
-
     /// The text; `position` is the argument number warnings name (self not counted).
     pub(crate) fn text(&self, lua: &Lua, position: usize) -> mlua::Result<String> {
         super::services::reflected_string_arg(lua, &self.0, position)

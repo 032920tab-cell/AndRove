@@ -47,7 +47,6 @@ struct Contact {
     pressure: f64,
     order: u64,
     touch_slot: Option<usize>,
-    touch_position: Option<[f32;3]>,
 }
 
 fn button_key(input_type:&str)->Option<&'static str>{
@@ -91,19 +90,15 @@ struct InputState {
     preferred: String,
     mouse: [f32; 2],
     frame_delta: [f32; 2],
-    mouse_motion_pending: bool,
     pointer_clock: Option<Instant>,
     pointer_dt: Option<f64>,
     pinch: pinch::Tracker,
     pan: Option<Box<pinch::Pan>>,
     gesture: Option<Box<gestures::Gesture>>,
     next_id: u64,
-    released: Vec<String>,
-    release_marker: Option<mlua::Table>,
     next_press: u64,
     properties: BTreeMap<String, Json>,
     gui_pointer_target: Option<String>,
-    gui_pointer_input: Option<String>,
     context_actions: BTreeMap<String, ContextBinding>,
     next_context_sequence: u64,
     gui_pointer_position: [f64; 2],
@@ -662,91 +657,54 @@ fn method_delta(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
     input_method(lua, ctx, id, args, "GetMouseDelta")
 }
 
-// A Lua handle, signal, child, tag or ObjectValue can outlive the release.
-pub(super) fn prune_inputs(lua: &Lua, ctx: &WorldRef, ids: &mut Vec<String>) -> mlua::Result<()> {
-    let cache = world::instance_cache_table(lua, ctx)?;
-    let mut gone = Vec::new();
-    {
-        let w = ctx.borrow();
-        for id in ids.iter() {
-            if w.nodes.live_class_name(id) != Some("InputObject")
-                || w.nodes.parent(id).flatten().is_some()
-                || world::instance_belongs_to(&cache.raw_get_existing_str::<Value>(id.as_bytes())?, ctx)
-                || super::signals::has_instance_signals(lua, &ctx, id)
-                || w.nodes.tags_of(id).is_some_and(|tags| !tags.is_empty())
-                || !w.live_children(id).is_empty()
-            { continue; }
-            gone.push(id.clone());
-        }
-        super::pathfinding::protect_object_references(&w, "InputObject", &mut gone);
-    }
-    if !gone.is_empty() {
-        ctx.borrow_mut().forget_unreferenced_paths(&gone);
-    }
-    let w = ctx.borrow();
-    ids.retain(|id| w.nodes.live_class_name(id) == Some("InputObject"));
-    if ids.capacity() > ids.len().saturating_mul(4).max(128) {
-        ids.shrink_to_fit();
-    }
-    Ok(())
-}
-
-impl InputState {
-    fn sweep_released(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
-        // Amortize the world index cleanup and skip scans between collections.
-        if self.released.len() < 32 { return Ok(()); }
-        if self.release_marker.is_none() {
-            let marker = lua.create_table()?;
-            let meta = lua.create_table()?;
-            meta.set("__mode", "v")?;
-            marker.set_metatable(Some(meta))?;
-            self.release_marker = Some(marker);
-        }
-        let marker = self.release_marker.as_ref().unwrap();
-        if marker.raw_get::<Value>(1)?.is_nil() {
-            marker.raw_set(1, lua.create_table()?)?;
-            prune_inputs(lua, ctx, &mut self.released)?;
-        }
-        Ok(())
-    }
-}
-
-const INPUT_FIELDS: [&str;5] = ["UserInputType","KeyCode","Position","Delta","UserInputState"];
-
 fn write_input_object(lua: &Lua, ctx: &WorldRef, id: &str, type_value: Json,
-    key_value: Json, state_name: &str, event: &Json) -> mlua::Result<u8> {
-    let vector = |key: &str| json!({"$vector3":event.get(key).cloned().unwrap_or_else(||json!([0,0,0]))});
-    let fields = [type_value,key_value,vector("position"),vector("delta"),
-        enum_json_lua(lua,"UserInputState",state_name)?];
-    let mut w = ctx.borrow_mut();
-    if w.nodes.live_class_name(id)==Some("InputObject") && w.nodes.server_owned(id)==Some(false) {
-        let data = w.nodes.data_mut(id).ok_or_else(||mlua::Error::runtime("Input unavailable"))?;
-        let mut changed = 0;
-        for (i,(key,value)) in INPUT_FIELDS.into_iter().zip(fields).enumerate() {
-            if data.local_overrides.get(key).or_else(||data.properties.get(key))!=Some(&value) {
-                changed |= 1<<i;
-            }
-            data.local_overrides.remove(key);
-            if data.properties.get(key)!=Some(&value) {
-                data.properties.insert(key.into(),value);
-            }
+    key_value: Json, state_name: &str, event: &Json) -> mlua::Result<()> {
+    let mut node = Node {
+        id: id.to_owned(),
+        class_name: "InputObject".into(),
+        name: "InputObject".into(),
+        parent: None,
+        destroyed: false,
+        parent_locked: false,
+        server_owned: false,
+        received_creation_complete: false,
+        attributes_known: true,
+        collection_tags_known: true,
+        projected: None,
+        data: crate::rust_host::world::NodeData {
+            properties: Default::default(),
+            local_overrides: Default::default(),
+            attributes: Default::default(),
+            revisions: Default::default(),
+            local_revision: 0,
+            collection_tags: Default::default(),
         }
-        return Ok(changed);
-    }
-    if w.nodes.contains_key(id) {
-        return Err(mlua::Error::runtime("Input identity unavailable"));
-    }
-    let mut data = world::NodeData::default();
-    for (key,value) in INPUT_FIELDS.into_iter().zip(fields) {
-        data.properties.insert(key.into(),value);
-    }
-    w.nodes.insert(id.to_owned(),Node {
-        id:id.to_owned(), class_name:"InputObject".into(), name:"InputObject".into(),
-        parent:None, destroyed:false, parent_locked:false, server_owned:false,
-        received_creation_complete:false, attributes_known:true, collection_tags_known:true,
-        projected:None, data:data.pack(),
-    });
-    Ok(0)
+        .pack(),
+    };
+    node.properties.insert("UserInputType".into(), type_value);
+    node.properties.insert("KeyCode".into(), key_value);
+    node.properties.insert(
+        "UserInputState".into(),
+        enum_json_lua(lua, "UserInputState", state_name)?,
+    );
+    node.properties.insert(
+        "Position".into(),
+        event
+            .get("position")
+            .cloned()
+            .map(|a| json!({"$vector3":a}))
+            .unwrap_or(json!({"$vector3":[0,0,0]})),
+    );
+    node.properties.insert(
+        "Delta".into(),
+        event
+            .get("delta")
+            .cloned()
+            .map(|a| json!({"$vector3":a}))
+            .unwrap_or(json!({"$vector3":[0,0,0]})),
+    );
+    ctx.borrow_mut().nodes.insert(id.to_owned(), node);
+    Ok(())
 }
 
 fn get_input(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
@@ -1006,7 +964,6 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
         let input_tag = enum_json_lua(lua, "UserInputType", &input_type)?;
         let key_tag = enum_json_lua(lua, "KeyCode", key_name)?;
         let id;
-        let changed;
         let (old_type, old_preferred);
         let mut connected = false;
         let mut stick_direction = None;
@@ -1056,26 +1013,10 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                     "input must begin before change or end".into(),
                 ));
             }
-            let mut touch_position=None;
             if input_type=="Touch" {
-                let contact=s.contacts.get(&identity);
-                touch_slot=contact.and_then(|c|c.touch_slot).or_else(|| {
+                touch_slot=s.contacts.get(&identity).and_then(|c|c.touch_slot).or_else(|| {
                     (0..MAX_HELD).find(|i| !s.contacts.values().any(|c|c.touch_slot==Some(*i)))
                 });
-                // Use device coordinates, not the script-writable InputObject.
-                // Focus loss and device removal send a phase without a point.
-                let previous=contact.and_then(|c|c.touch_position);
-                if let Some(point)=event.get("position") {
-                    let current=[0,1,2].map(|i|point[i].as_f64().unwrap_or_default() as f32);
-                    if let Some(old)=previous.filter(|_|event.get("delta").is_none()) {
-                        let delta=[0,1,2].map(|i|(current[i]-old[i]).clamp(f32::MIN,f32::MAX));
-                        event["delta"]=json!(delta);
-                    }
-                    touch_position=Some(current);
-                } else if let Some(old)=previous {
-                    event["position"]=json!(old);
-                    touch_position=Some(old);
-                }
             }
             let mut pad_position = [0.;3];
             let existing = if let Some((slot, code)) = controller {
@@ -1091,11 +1032,10 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             id = if let Some(id) = existing {
                 id
             } else {
-                s.sweep_released(lua,ctx)?;
                 s.next_id = s.next_id.saturating_add(1);
                 format!("__input_{}", s.next_id)
             };
-            changed=write_input_object(lua,ctx,&id,input_tag.clone(),key_tag.clone(),&state_name,&event)?;
+            write_input_object(lua,ctx,&id,input_tag.clone(),key_tag.clone(),&state_name,&event)?;
             if let Some((slot, code)) = controller {
                 let pad = s.gamepads.entry(slot).or_default();
                 // A held stick produces Change events even while chat owns
@@ -1127,10 +1067,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                     }
                 }
             } else if stick || state_name == "End" || state_name == "Cancel" {
-                // Gamepads keep stable per-button samples after release.
-                if let Some(contact) = s.contacts.remove(&identity) {
-                    if controller.is_none() { s.released.push(contact.id); }
-                }
+                s.contacts.remove(&identity);
                 if !stick && state_name=="Cancel" {
                     if s.cancelled_contacts.len()>=MAX_HELD {s.cancelled_contacts.pop_front();}
                     s.cancelled_contacts.push_back(identity);
@@ -1157,7 +1094,6 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                         driving: driving && can_drive && (input_type == "Keyboard" ||
                             (controller.is_some() && matches!(key.as_str(), "ButtonL2" | "ButtonR2"))),
                         touch_slot,
-                        touch_position,
                         order,
                         pressure,
                         id: id.clone(),
@@ -1201,29 +1137,16 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             if let Some(delta) = event
                 .get("delta")
                 .and_then(Json::as_array)
-                .filter(|a| input_type=="MouseMovement" && s.window_focused && a.len()>=2)
+                .filter(|a| controller.is_none() && a.len() >= 2)
             {
-                if !playback && !s.mouse_motion_pending {
-                    s.frame_delta=[0.;2];
-                }
-                for i in 0..2 {
-                    s.frame_delta[i]=(s.frame_delta[i]+delta[i].as_f64().unwrap_or(0.) as f32)
-                        .clamp(f32::MIN,f32::MAX);
-                }
-                // Playback runs inside step; host events precede the frame.
-                s.mouse_motion_pending=!playback;
+                s.frame_delta = [
+                    delta[0].as_f64().unwrap_or(0.) as f32,
+                    delta[1].as_f64().unwrap_or(0.) as f32,
+                ];
             }
         }
         let mut args = MultiValue::new();
         args.push_back(world::instance(lua, ctx, &id)?);
-        // Deliver after the contact map and device samples are committed.
-        if changed!=0 && super::signals::has_instance_signals(lua,ctx,&id) {
-            for (i,key) in INPUT_FIELDS.into_iter().enumerate() {
-                if changed & (1<<i)!=0 {
-                    world::emit_property_changed_direct(lua,ctx,&id,key)?;
-                }
-            }
-        }
         args.push_back(Value::Boolean(
             event
                 .get("processed")
@@ -1445,7 +1368,6 @@ fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,only_pad:O
         }
         gui_target=if disabled("MouseEnabled") {
             s.frame_delta=[0.;2];
-            s.mouse_motion_pending=false;
             s.gui_pointer_target.clone()
         } else {None};
     }
@@ -1655,7 +1577,7 @@ fn release_textbox(lua: &Lua, ctx: &WorldRef, id: &str, submitted: bool) -> mlua
     let mut args = MultiValue::new();
     args.push_back(Value::Boolean(submitted));
     if submitted {
-        let input = gui_input(lua, ctx, "Keyboard", "Return", "Begin", [0.,0.], false)?;
+        let input = write_text_submit_input(ctx)?;
         args.push_back(world::instance(lua, ctx, &input)?);
     } else {
         args.push_back(Value::Nil);
@@ -1674,20 +1596,43 @@ fn fire_service_text_event(lua: &Lua, ctx: &WorldRef, key: &str, id: &str) -> ml
     Ok(())
 }
 
-// A captured press owns one object through release. Standalone actions
-// must never rewrite a queued callback's input or the current capture.
-fn gui_input(lua: &Lua, ctx: &WorldRef, kind: &str, key: &str, phase: &str,
-    [x,y]: [f64;2], capture: bool) -> mlua::Result<String> {
-    let data = state(lua)?;
-    let mut s = data.borrow_mut();
-    s.sweep_released(lua,ctx)?;
-    s.next_id = s.next_id.saturating_add(1);
-    let id = format!("__input_{}",s.next_id);
-    write_input_object(lua,ctx,&id,enum_json_lua(lua,"UserInputType",kind)?,
-        enum_json_lua(lua,"KeyCode",key)?,phase,&json!({"position":[x,y,0]}))?;
-    if capture { s.gui_pointer_input=Some(id.clone()); }
-    else { s.released.push(id.clone()); }
-    Ok(id)
+fn write_text_submit_input(ctx: &WorldRef) -> mlua::Result<String> {
+    const ID: &str = "__local_text_submit";
+    let props = json!({"UserInputType":{"$enum":{"type":"UserInputType","name":"Keyboard","value":8}},
+        "KeyCode":{"$enum":{"type":"KeyCode","name":"Return","value":13}},
+        "UserInputState":{"$enum":{"type":"UserInputState","name":"Begin","value":0}},
+        "Position":{"$vector3":[0,0,0]},"Delta":{"$vector3":[0,0,0]}});
+    let mut world = ctx.borrow_mut();
+    if let Some(node) = world.nodes.get_mut(ID) {
+        node.properties = props.as_object().cloned().unwrap_or_default().into();
+    } else {
+        world.nodes.insert(
+            ID.into(),
+            Node {
+                id: ID.into(),
+                class_name: "InputObject".into(),
+                name: "InputObject".into(),
+                parent: None,
+                destroyed: false,
+                parent_locked: false,
+                server_owned: false,
+                received_creation_complete: false,
+                attributes_known: true,
+                collection_tags_known: true,
+                projected: None,
+                data: crate::rust_host::world::NodeData {
+                    properties: props.as_object().cloned().unwrap_or_default().into(),
+                    local_overrides: Default::default(),
+                    attributes: Default::default(),
+                    revisions: Default::default(),
+                    local_revision: 0,
+                    collection_tags: Default::default(),
+                }
+                .pack(),
+            },
+        );
+    }
+    Ok(ID.into())
 }
 
 fn event_input_id(event: &Json) -> Option<&str> {
@@ -1753,7 +1698,7 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
         }
         let bounds = gui::layout_bounds(ctx, id).map_err(mlua::Error::RuntimeError)?;
         let (x, y) = (bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5);
-        let input = gui_input(lua,ctx,"MouseButton1","None","End",[x,y],false)?;
+        let input = write_pointer_input(ctx, "End", x, y)?;
         super::signals::fire(
             lua,
             ctx,
@@ -1809,36 +1754,24 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
             "GUI pointer must begin on this target".into(),
         ));
     }
-    let (x, y, input) = if down {
+    let (x, y) = if down {
         let bounds = gui::layout_bounds(ctx, id).map_err(mlua::Error::RuntimeError)?;
         let pos = [bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5];
-        let input = gui_input(lua,ctx,"MouseButton1","None","Begin",pos,true)?;
         let state = state(lua)?;
         let mut state = state.borrow_mut();
         state.gui_pointer_target = Some(id.to_owned());
         state.gui_pointer_position = pos;
-        (pos[0], pos[1], input)
+        (pos[0], pos[1])
     } else {
         let state = state(lua)?;
         let mut state = state.borrow_mut();
         // A validated release consumes the capture even if the control was
         // removed between frames, or a release callback fails.
         state.gui_pointer_target = None;
-        let input = state.gui_pointer_input.take()
-            .ok_or_else(|| mlua::Error::runtime("GUI pointer input unavailable"))?;
-        state.released.push(input.clone());
-        let phase = if cancel { "Cancel" } else { "End" };
-        let [x,y]=state.gui_pointer_position;
-        drop(state);
-        let value=enum_json_lua(lua,"UserInputState",phase)?;
-        if world::get_property(ctx,&input,"UserInputState")? != value {
-            world::set_engine_property(ctx,&input,"UserInputState",value,None)?;
-            world::emit_property_changed_direct(lua,ctx,&input,"UserInputState")?;
-        }
         if !world::is_a(ctx, id, "GuiObject") {
             return Ok(());
         }
-        (x,y,input)
+        (state.gui_pointer_position[0], state.gui_pointer_position[1])
     };
     gui::interaction::press(lua, ctx, id, down)?;
     if down {
@@ -1855,6 +1788,7 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
     } else {
         "End"
     };
+    let input = write_pointer_input(ctx, phase, x, y)?;
     super::signals::fire(
         lua,
         ctx,
@@ -1897,6 +1831,44 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
     Ok(())
 }
 
+fn write_pointer_input(ctx: &WorldRef, state: &str, x: f64, y: f64) -> mlua::Result<String> {
+    const ID: &str = "__local_gui_pointer";
+    let mut world = ctx.borrow_mut();
+    let props = json!({
+        "UserInputType":{"$enum":{"type":"UserInputType","name":"MouseButton1","value":0}},
+        "KeyCode":{"$enum":{"type":"KeyCode","name":"None","value":0}},
+        "UserInputState":{"$enum":{"type":"UserInputState","name":state,"value":match state{"Begin"=>0,"End"=>2,_=>3}}},
+        "Position":{"$vector3":[x,y,0]},"Delta":{"$vector3":[0,0,0]}
+    });
+    if let Some(node) = world.nodes.get_mut(ID) {
+        node.properties = props.as_object().cloned().unwrap_or_default().into();
+    } else {
+        let node = Node {
+            id: ID.into(),
+            class_name: "InputObject".into(),
+            name: "InputObject".into(),
+            parent: None,
+            destroyed: false,
+            parent_locked: false,
+            server_owned: false,
+                received_creation_complete: false,
+            attributes_known: true,
+            collection_tags_known: true,
+            projected: None,
+            data: crate::rust_host::world::NodeData {
+                properties: props.as_object().cloned().unwrap_or_default().into(),
+                local_overrides: Default::default(),
+                attributes: Default::default(),
+                revisions: Default::default(),
+                local_revision: 0,
+                collection_tags: Default::default(),
+            }
+            .pack(),
+        };
+        world.nodes.insert(ID.into(), node);
+    }
+    Ok(ID.into())
+}
 
 fn scroll_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()> {
     let kind = payload.get("kind").and_then(Json::as_str).unwrap_or("");
@@ -2682,11 +2654,6 @@ pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant, _vm_started: Instant) -> ml
     {
         let state=state(lua)?;
         let mut s=state.borrow_mut();
-        // Keep host motion visible throughout the upcoming render callbacks,
-        // but never repeat it on an idle frame.
-        if !std::mem::take(&mut s.mouse_motion_pending) {
-            s.frame_delta=[0.;2];
-        }
         if let Some(previous)=s.pointer_clock.replace(now) {
             let dt=now.saturating_duration_since(previous).as_secs_f64();
             if dt>0. {s.pointer_dt=Some(dt);}
