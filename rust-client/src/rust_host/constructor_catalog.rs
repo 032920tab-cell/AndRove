@@ -76,6 +76,19 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
     }
     // 751 data objects absent from the measured 745 constructor table.
     // Keep each record lazy and shared, including its typed defaults.
+    if name == "CustomFaceControls" {
+        static CUSTOM_FACE: OnceLock<Value> = OnceLock::new();
+        return Some(CUSTOM_FACE.get_or_init(|| {
+            // Share one inherited channel catalog across local instances.
+            let mut record = class("FaceControls").expect("FaceControls catalog").clone();
+            record["name"] = name.into();
+            record["parent"] = "FaceControls".into();
+            record["create_capability"] = "RobloxScript".into();
+            record["properties"]["CustomControlNames"] =
+                serde_json::json!({"value":"","writable":true});
+            record
+        }));
+    }
     if name == "AnimationBinding" {
         static BINDING: OnceLock<Value> = OnceLock::new();
         return Some(BINDING.get_or_init(|| serde_json::json!({

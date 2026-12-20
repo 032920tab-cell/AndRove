@@ -140,6 +140,25 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn custom_face_controls_inherit_facial_defaults_and_clone_independently() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local head = Instance.new("MeshPart")
+        local face = Instance.new("CustomFaceControls", head)
+        assert(face.Name == "CustomFaceControls" and face:IsA("FaceControls"))
+        assert(face.Parent == head and face.ClassName == "CustomFaceControls")
+        assert(face.JawDrop == 0 and face.EyesLookLeft == 0)
+        face.JawDrop = 0.75
+        local copy = head:Clone().CustomFaceControls
+        assert(copy.ClassName == face.ClassName and copy.JawDrop == 0.75)
+        face:ResetPropertyToDefault("JawDrop")
+        assert(face.JawDrop == 0 and not face:IsPropertyModified("JawDrop"))
+        assert(copy.JawDrop == 0.75)
+        assert(Instance.new("CustomFaceControls").JawDrop == 0)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn restricted_animation_data_uses_pinned_defaults_and_resets() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
