@@ -955,8 +955,18 @@ fn water_partial_refill_preserves_disjoint_snapshot_remainders() {
 }
 
 pub(super) fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
-    for axis in 0..3 {
-        if slabs.len() <= limit { break; }
+    // Joining along Z can make previously staggered X sections identical.
+    // Revisit only invalidated axes. Bound the extra sorting work even
+    // when a staircase of edits exposes just one new join per pass.
+    let mut dirty = 0b111u8;
+    let mut budget = slabs.len().saturating_mul(6);
+    // Finish the original X/Y/Z pass before spending work on retries.
+    for axis in (0usize..3).cycle() {
+        if dirty == 0 || slabs.len() <= limit || slabs.len() > budget { break; }
+        if dirty & (1 << axis) == 0 { continue; }
+        dirty &= !(1 << axis);
+        let before = slabs.len();
+        budget -= before;
         let u = (axis+1)%3;
         let v = (axis+2)%3;
         let section = |&(lo,hi,sign): &Slab| [sign,lo[u],hi[u],lo[v],hi[v]];
@@ -970,6 +980,9 @@ pub(super) fn merge_slabs(slabs: &mut Vec<Slab>, limit: usize) {
             prev.1[axis] = next.1[axis];
             true
         });
+        if slabs.len() < before {
+            dirty |= 0b111 & !(1 << axis);
+        }
     }
 }
 
@@ -1230,6 +1243,40 @@ fn mesh_water_plane_preserves_spin_gradient_and_reversed_winding() {
         assert!(probe.plane(WORLD[1], 5., 4., None).unwrap().submerged);
         for tri in &mut probe.triangles { tri.swap(1,2); }
     }
+}
+
+#[test]
+fn staggered_water_columns_match_one_pool_for_dense_meshes() {
+    let mesh = FixedGeometry::from_hulls(vec![
+        (0..8).map(|i| std::array::from_fn(|j| if i & (1<<j) == 0 { -1. } else { 1. })).collect()
+    ]);
+    let faces = mesh.water_faces().unwrap();
+    // Subdivide each triangle without changing its winding or volume.
+    let mut triangles = faces.to_vec();
+    for _ in 0..3 {
+        triangles = triangles.into_iter().flat_map(|[a,b,c]| {
+            let ab = scale3(add3(a,b),0.5);
+            let bc = scale3(add3(b,c),0.5);
+            let ca = scale3(add3(c,a),0.5);
+            [[a,ab,ca],[ab,b,bc],[ca,bc,c],[ab,bc,ca]]
+        }).collect();
+    }
+    let sample = |split: bool| integrate([0.;3], triangles.iter().copied().map(Some),
+        Some([1.,2.,3.]), |add| {
+            if !split { return add([-1.;3], [1.,0.,1.], 1.); }
+            for i in 0..160 {
+                let x = |j| j as f64 / 80. - 1.;
+                let z = if i%2 == 0 { -0.25 } else { 0.25 };
+                add([x(i),-1.,-1.], [x(i+1),0.,z], 1.);
+                add([x(i),-1.,z], [x(i+1),0.,1.], 1.);
+            }
+        }).unwrap();
+    let whole = sample(false);
+    let split = sample(true);
+    assert!((split.fraction - 0.5).abs() < 1e-10);
+    assert!(length3(sub3(split.center, whole.center)) < 1e-10);
+    assert!((split.gradient - whole.gradient).abs() < 1e-10);
+    assert!(length3(sub3(split.spin_load.unwrap(),whole.spin_load.unwrap())) < 1e-10);
 }
 
 #[test]
