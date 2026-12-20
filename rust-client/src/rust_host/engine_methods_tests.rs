@@ -859,6 +859,45 @@ fn rig_loads_reverse_order_at_limit_and_rejects_cycles_atomically() -> Result<()
 }
 
 #[test]
+fn authored_rigs_resolve_explicit_joint_mappings_before_names() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local model=Instance.new("Model")
+        local base=Instance.new("Part",model)
+        local hand=Instance.new("Part",model)
+        hand.Name="Palm"
+        local wrist=Instance.new("Motor6D",model)
+        wrist.Name="Neck"
+        wrist.Part0,wrist.Part1=base,hand
+        local thumb=Instance.new("Bone",hand)
+        thumb.Name="Custom Thumb"
+        local d=Instance.new("HumanoidRigDescription",model)
+        local f=Instance.new("DigitsRigDescription",model)
+        d:SetJoint(Enum.RigLabel.LeftWrist,wrist)
+        f:SetJoint(Enum.RigLabel.Thumb1,thumb)
+        local rig=Instance.new("AnimationRigData")
+        local function check(source,a,b)
+            assert(rig:LoadFromModel(source))
+            local labels=rig:GetLabels()
+            assert(#labels==2 and labels[1]==a and labels[2]==b)
+            assert(table.concat(rig:GetNames(),",")=="Palm,Custom Thumb")
+        end
+        check(model,Enum.RigLabel.LeftWrist,Enum.RigLabel.Thumb1)
+        local copy=model:Clone()
+        d:SetJoint(Enum.RigLabel.LeftWrist,nil)
+        f:SetJoint(Enum.RigLabel.Thumb1,nil)
+        assert(rig:GetLabels()[1]==Enum.RigLabel.LeftWrist)
+        check(model,Enum.RigLabel.Neck,Enum.RigLabel.Invalid)
+        check(copy,Enum.RigLabel.LeftWrist,Enum.RigLabel.Thumb1)
+        assert(not pcall(d.GetJoint,d,{Name="Name",Value=2}))
+        assert(not pcall(d.GetJoint,d,Enum.RigLabel.Thumb1))
+        assert(not pcall(f.SetJoint,f,Enum.RigLabel.LeftWrist,thumb))
+        wrist:Destroy()
+        assert(not pcall(d.SetJoint,d,Enum.RigLabel.Neck,wrist))
+    "#).exec()
+}
+
+#[test]
 fn mixed_rig_preserves_socket_offsets_and_bone_hierarchy() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
