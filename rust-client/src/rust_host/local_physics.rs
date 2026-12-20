@@ -5298,10 +5298,13 @@ fn run_simulation(
                     .and_then(|id| root_set.get_key_value(id))
                     .filter(|(_, slot)| scene.moving_slot(**slot).is_some())
                     .map(|(key, _)| key.as_ref());
+                let destination = ctrl.move_to.as_ref()
+                    .and_then(|goal| resolve_move_to_goal(ctx, &hid, goal));
                 let (walk_vel, jump_v, finished) = prepare_humanoid_controls(
                     ctx,
                     &hid,
                     ctrl,
+                    destination,
                     root_pos,
                     root_half[1] + foot_clearance,
                     gravity,
@@ -5337,7 +5340,7 @@ fn run_simulation(
                         }
                         gait.goal_swimming = swim_goal;
                         gait.climbing_goal = goal.climbing;
-                        gait.destination = resolve_move_to_goal(ctx, &hid, goal);
+                        gait.destination = destination;
                         if let Some(part) = moving_marker.filter(|_| gait.destination.is_some()) {
                             goal_parts.push((assemblies.len(), part, goal.point));
                         }
@@ -8783,6 +8786,7 @@ fn prepare_humanoid_controls(
     ctx: &world::WorldRef,
     hid: &str,
     ctrl: &mut HumanoidController,
+    world_goal: Option<[f64; 3]>,
     root_pos: [f64; 3],
     goal_feet: f64,
     gravity: f64,
@@ -8818,7 +8822,6 @@ fn prepare_humanoid_controls(
     let walk_vel;
 
     if let Some(goal) = ctrl.move_to.as_ref() {
-        let world_goal = resolve_move_to_goal(ctx, hid, goal);
         if let Some(target) = world_goal {
             let dx = target[0] - root_pos[0];
             let dz = target[2] - root_pos[2];
@@ -10732,9 +10735,24 @@ fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &MoveToGoal) -> 
     {
         return None;
     }
-    let (p, r) = read_part_frame(ctx, part_id)?;
-    let offset = mul_mat_vec(&r, goal.point);
-    Some([p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]])
+    // Collision geometry can use an identity fallback, but it would aim
+    // a relative walk at the wrong point until the rotation arrives.
+    let packed = world::local_fields(&ctx.borrow(), part_id).and_then(|f| f.packed_frame());
+    let (p, r) = if let Some(frame) = packed {
+        frame
+    } else if goal.point == [0.; 3] || ctx.borrow().nodes.class_name(part_id) == Some("Terrain") {
+        read_part_frame(ctx, part_id)?
+    } else {
+        let value = world::get_property(ctx, part_id, "CFrame").ok()?;
+        let raw = value.get("$cframe").unwrap_or(&value);
+        if raw.get("rotation").is_none() && raw.get("rotation_id").is_none() {
+            return None;
+        }
+        parse_cframe_json(&value)?
+    };
+    if !crate::physics_sender::validate_rotation(r) { return None; }
+    let target = add3(p, mul_mat_vec(&r, goal.point));
+    target.iter().all(|v| v.is_finite() && v.abs() < 1e9).then_some(target)
 }
 
 fn read_humanoid_move_input(ctx: &world::WorldRef, hid: &str) -> [f64; 3] {
@@ -11781,6 +11799,27 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn local_move_to_waits_for_rotation_only_for_offsets() {
+        let (_lua, ctx, _sched) = hero_with_map(vec![json!({
+            "id":"marker","class_name":"Part","parent":"ws",
+            "properties":{"Anchored":true,"CFrame":{"$cframe":{"position":[7,2,-3]}}}
+        })]);
+        let mut goal = MoveToGoal {
+            climbing: false, sequence: 1, point: [0.;3],
+            part_id: Some("marker".into()), elapsed: 0.,
+        };
+        assert_eq!(resolve_move_to_goal(&ctx, "hum", &goal), Some([7.,2.,-3.]));
+        goal.point = [0.,2.,0.];
+        assert_eq!(resolve_move_to_goal(&ctx, "hum", &goal), None);
+        ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"kind":"set","sequence":1,"id":"marker","fields":{
+                "CFrame":{"$cframe":{"position":[8,2,-3],"rotation_id":3}}
+            }}
+        ]}), None).unwrap();
+        assert_eq!(resolve_move_to_goal(&ctx, "hum", &goal), Some([8.,2.,-1.]));
     }
 
     pub(super) fn hero_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
