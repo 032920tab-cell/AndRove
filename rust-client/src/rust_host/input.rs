@@ -101,6 +101,7 @@ struct InputState {
     next_press: u64,
     properties: BTreeMap<String, Json>,
     gui_pointer_target: Option<String>,
+    gui_pointer_input: Option<String>,
     context_actions: BTreeMap<String, ContextBinding>,
     next_context_sequence: u64,
     gui_pointer_position: [f64; 2],
@@ -1632,7 +1633,7 @@ fn release_textbox(lua: &Lua, ctx: &WorldRef, id: &str, submitted: bool) -> mlua
     let mut args = MultiValue::new();
     args.push_back(Value::Boolean(submitted));
     if submitted {
-        let input = write_text_submit_input(ctx)?;
+        let input = gui_input(lua, ctx, "Keyboard", "Return", "Begin", [0.,0.], false)?;
         args.push_back(world::instance(lua, ctx, &input)?);
     } else {
         args.push_back(Value::Nil);
@@ -1651,43 +1652,20 @@ fn fire_service_text_event(lua: &Lua, ctx: &WorldRef, key: &str, id: &str) -> ml
     Ok(())
 }
 
-fn write_text_submit_input(ctx: &WorldRef) -> mlua::Result<String> {
-    const ID: &str = "__local_text_submit";
-    let props = json!({"UserInputType":{"$enum":{"type":"UserInputType","name":"Keyboard","value":8}},
-        "KeyCode":{"$enum":{"type":"KeyCode","name":"Return","value":13}},
-        "UserInputState":{"$enum":{"type":"UserInputState","name":"Begin","value":0}},
-        "Position":{"$vector3":[0,0,0]},"Delta":{"$vector3":[0,0,0]}});
-    let mut world = ctx.borrow_mut();
-    if let Some(node) = world.nodes.get_mut(ID) {
-        node.properties = props.as_object().cloned().unwrap_or_default().into();
-    } else {
-        world.nodes.insert(
-            ID.into(),
-            Node {
-                id: ID.into(),
-                class_name: "InputObject".into(),
-                name: "InputObject".into(),
-                parent: None,
-                destroyed: false,
-                parent_locked: false,
-                server_owned: false,
-                received_creation_complete: false,
-                attributes_known: true,
-                collection_tags_known: true,
-                projected: None,
-                data: crate::rust_host::world::NodeData {
-                    properties: props.as_object().cloned().unwrap_or_default().into(),
-                    local_overrides: Default::default(),
-                    attributes: Default::default(),
-                    revisions: Default::default(),
-                    local_revision: 0,
-                    collection_tags: Default::default(),
-                }
-                .pack(),
-            },
-        );
-    }
-    Ok(ID.into())
+// A captured press owns one object through release. Standalone actions
+// must never rewrite a queued callback's input or the current capture.
+fn gui_input(lua: &Lua, ctx: &WorldRef, kind: &str, key: &str, phase: &str,
+    [x,y]: [f64;2], capture: bool) -> mlua::Result<String> {
+    let data = state(lua)?;
+    let mut s = data.borrow_mut();
+    s.sweep_released(lua,ctx)?;
+    s.next_id = s.next_id.saturating_add(1);
+    let id = format!("__input_{}",s.next_id);
+    write_input_object(lua,ctx,&id,enum_json_lua(lua,"UserInputType",kind)?,
+        enum_json_lua(lua,"KeyCode",key)?,phase,&json!({"position":[x,y,0]}))?;
+    if capture { s.gui_pointer_input=Some(id.clone()); }
+    else { s.released.push(id.clone()); }
+    Ok(id)
 }
 
 fn event_input_id(event: &Json) -> Option<&str> {
@@ -1753,7 +1731,7 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
         }
         let bounds = gui::layout_bounds(ctx, id).map_err(mlua::Error::RuntimeError)?;
         let (x, y) = (bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5);
-        let input = write_pointer_input(ctx, "End", x, y)?;
+        let input = gui_input(lua,ctx,"MouseButton1","None","End",[x,y],false)?;
         super::signals::fire(
             lua,
             ctx,
@@ -1809,24 +1787,32 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
             "GUI pointer must begin on this target".into(),
         ));
     }
-    let (x, y) = if down {
+    let (x, y, input) = if down {
         let bounds = gui::layout_bounds(ctx, id).map_err(mlua::Error::RuntimeError)?;
         let pos = [bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5];
+        let input = gui_input(lua,ctx,"MouseButton1","None","Begin",pos,true)?;
         let state = state(lua)?;
         let mut state = state.borrow_mut();
         state.gui_pointer_target = Some(id.to_owned());
         state.gui_pointer_position = pos;
-        (pos[0], pos[1])
+        (pos[0], pos[1], input)
     } else {
         let state = state(lua)?;
         let mut state = state.borrow_mut();
         // A validated release consumes the capture even if the control was
         // removed between frames, or a release callback fails.
         state.gui_pointer_target = None;
+        let input = state.gui_pointer_input.take()
+            .ok_or_else(|| mlua::Error::runtime("GUI pointer input unavailable"))?;
+        state.released.push(input.clone());
+        let phase = if cancel { "Cancel" } else { "End" };
+        if let Some(node) = ctx.borrow_mut().nodes.get_mut(&input) {
+            node.properties.insert("UserInputState".into(),enum_json_lua(lua,"UserInputState",phase)?);
+        }
         if !world::is_a(ctx, id, "GuiObject") {
             return Ok(());
         }
-        (state.gui_pointer_position[0], state.gui_pointer_position[1])
+        (state.gui_pointer_position[0], state.gui_pointer_position[1], input)
     };
     gui::interaction::press(lua, ctx, id, down)?;
     if down {
@@ -1843,7 +1829,6 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
     } else {
         "End"
     };
-    let input = write_pointer_input(ctx, phase, x, y)?;
     super::signals::fire(
         lua,
         ctx,
@@ -1886,44 +1871,6 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
     Ok(())
 }
 
-fn write_pointer_input(ctx: &WorldRef, state: &str, x: f64, y: f64) -> mlua::Result<String> {
-    const ID: &str = "__local_gui_pointer";
-    let mut world = ctx.borrow_mut();
-    let props = json!({
-        "UserInputType":{"$enum":{"type":"UserInputType","name":"MouseButton1","value":0}},
-        "KeyCode":{"$enum":{"type":"KeyCode","name":"None","value":0}},
-        "UserInputState":{"$enum":{"type":"UserInputState","name":state,"value":match state{"Begin"=>0,"End"=>2,_=>3}}},
-        "Position":{"$vector3":[x,y,0]},"Delta":{"$vector3":[0,0,0]}
-    });
-    if let Some(node) = world.nodes.get_mut(ID) {
-        node.properties = props.as_object().cloned().unwrap_or_default().into();
-    } else {
-        let node = Node {
-            id: ID.into(),
-            class_name: "InputObject".into(),
-            name: "InputObject".into(),
-            parent: None,
-            destroyed: false,
-            parent_locked: false,
-            server_owned: false,
-                received_creation_complete: false,
-            attributes_known: true,
-            collection_tags_known: true,
-            projected: None,
-            data: crate::rust_host::world::NodeData {
-                properties: props.as_object().cloned().unwrap_or_default().into(),
-                local_overrides: Default::default(),
-                attributes: Default::default(),
-                revisions: Default::default(),
-                local_revision: 0,
-                collection_tags: Default::default(),
-            }
-            .pack(),
-        };
-        world.nodes.insert(ID.into(), node);
-    }
-    Ok(ID.into())
-}
 
 fn scroll_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()> {
     let kind = payload.get("kind").and_then(Json::as_str).unwrap_or("");
