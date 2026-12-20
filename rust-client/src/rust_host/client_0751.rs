@@ -4119,10 +4119,14 @@ mod tests {
             super::super::services::tick(&lua, &world).unwrap();
             super::super::host_io_bindings::pump(&lua).unwrap();
             super::super::frame_phases::step(&lua, &world, &scheduler, Instant::now(), 0.01, Duration::from_millis(20)).unwrap();
-            if lua.load("return result ~= nil").eval::<bool>().unwrap() { break; }
+            if lua.load("return not resume_ok or result ~= nil or upload_error ~= nil").eval::<bool>().unwrap() { break; }
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(lua.load("return result.Uri").eval::<String>().unwrap(), "rbxassetid://456");
+        lua.load(r#"
+            assert(resume_ok, resume_error)
+            assert(result, upload_error or "decal upload did not resume before the test deadline")
+            assert(result.Uri == "rbxassetid://456", result.Uri)
+        "#).exec().unwrap();
         let (_, method, path, _, body) = crate::allocation::tests::captured_request(&mock, 0);
         assert_eq!(method, "POST");
         assert_eq!(path, "/assets/user-auth/v1/assets");
@@ -4130,6 +4134,7 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("\"assetType\":\"Image\""));
         assert!(text.contains("Content-Type: image/png"));
+        assert_eq!(text.matches("---------PublishServiceCreateAsset--\r\n").count(), 1);
         assert!(body.windows(8).any(|window| window == b"\x89PNG\r\n\x1a\n"));
     }
 
