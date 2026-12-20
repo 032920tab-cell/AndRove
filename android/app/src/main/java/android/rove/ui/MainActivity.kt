@@ -1,80 +1,59 @@
 package android.rove.ui
 
-import android.content.Intent
+import android.annotation.SuppressLint
 import android.os.Bundle
-import android.view.LayoutInflater
-import android.view.View
-import android.view.ViewGroup
-import android.widget.TextView
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
 import android.rove.R
-import android.rove.RoveApp
-import android.rove.model.Profile
 
 /**
- * Accounts list — same role as desktop Accounts page (list + add + open edit).
+ * Shell only: loads the **official Rove desktop UI** (desktop/ React build)
+ * from assets/rove-ui. No custom Accounts/edit screens — that UI is Rove's.
+ *
+ * Outside Tauri the frontend uses its built-in browser mock backend
+ * (desktop/src/lib/mock.ts), same as `npm run dev` in a plain browser.
  */
 class MainActivity : AppCompatActivity() {
-    private lateinit var ProfileList: RecyclerView
-    private lateinit var EmptyHint: TextView
-    private lateinit var Adapter: ProfileAdapter
+    private lateinit var Web: WebView
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(SavedInstanceState: Bundle?) {
         super.onCreate(SavedInstanceState)
-        setContentView(R.layout.activity_main)
-        ProfileList = findViewById(R.id.ProfileList)
-        EmptyHint = findViewById(R.id.EmptyHint)
-        Adapter = ProfileAdapter { Profile ->
-            val Next = Intent(this, ProfileEditActivity::class.java)
-            Next.putExtra(ProfileEditActivity.ExtraProfileId, Profile.Id)
-            startActivity(Next)
+        Web = WebView(this)
+        setContentView(Web)
+
+        val Settings: WebSettings = Web.settings
+        Settings.javaScriptEnabled = true
+        Settings.domStorageEnabled = true
+        Settings.databaseEnabled = true
+        Settings.allowFileAccess = true
+        Settings.allowContentAccess = true
+        Settings.mediaPlaybackRequiresUserGesture = false
+        Settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        Settings.cacheMode = WebSettings.LOAD_DEFAULT
+
+        Web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                return false
+            }
         }
-        ProfileList.layoutManager = LinearLayoutManager(this)
-        ProfileList.adapter = Adapter
-        findViewById<View>(R.id.AddProfileButton).setOnClickListener {
-            startActivity(Intent(this, ProfileEditActivity::class.java))
+        Web.webChromeClient = WebChromeClient()
+
+        // Official Rove UI packaged by CI from desktop/ (vite build, base "./")
+        Web.loadUrl("file:///android_asset/rove-ui/index.html")
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (this::Web.isInitialized && Web.canGoBack()) {
+            Web.goBack()
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
         }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        val List = (application as RoveApp).Profiles.ListAll()
-        Adapter.Submit(List)
-        EmptyHint.visibility = if (List.isEmpty()) View.VISIBLE else View.GONE
-    }
-}
-
-class ProfileAdapter(
-    private val OnClick: (Profile) -> Unit,
-) : RecyclerView.Adapter<ProfileAdapter.Holder>() {
-    private var Items: List<Profile> = emptyList()
-
-    fun Submit(List: List<Profile>) {
-        Items = List
-        notifyDataSetChanged()
-    }
-
-    override fun onCreateViewHolder(Parent: ViewGroup, ViewType: Int): Holder {
-        val Row = LayoutInflater.from(Parent.context).inflate(R.layout.item_profile, Parent, false)
-        return Holder(Row)
-    }
-
-    override fun onBindViewHolder(Holder: Holder, Position: Int) {
-        val Profile = Items[Position]
-        Holder.Name.text = Profile.Label()
-        val ProxyBit = Profile.Proxy?.takeIf { it.Enabled }?.let {
-            " · proxy ${it.Protocol.AsWire()}://${it.Host}:${it.Port}"
-        }.orEmpty()
-        Holder.Meta.text = "@${Profile.Name.ifBlank { "—" }} · id ${Profile.UserId} · ${Profile.Device}$ProxyBit · ${Profile.Status}"
-        Holder.itemView.setOnClickListener { OnClick(Profile) }
-    }
-
-    override fun getItemCount(): Int = Items.size
-
-    class Holder(Row: View) : RecyclerView.ViewHolder(Row) {
-        val Name: TextView = Row.findViewById(R.id.ProfileName)
-        val Meta: TextView = Row.findViewById(R.id.ProfileMeta)
     }
 }
