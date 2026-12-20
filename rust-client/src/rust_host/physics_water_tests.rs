@@ -1135,8 +1135,11 @@ fn edited_mesh_water_checks_the_actual_submerged_silhouette() {
         lua.load(format!("{SETUP}\nt:FillBlock(cf(2,{y},2),v(4,4,4),Enum.Material.Rock)"))
             .exec().unwrap();
         for shape in [0,1] {
+            let builds = || geometry::terrain_voxels::water::SHORE_BUILDS.with(|n| n.get());
+            let before = builds();
             let clear = sense(shape,0.8);
             assert!(clear.submerged,"{shape} at {y}: {clear:?}");
+            assert!(builds()-before<=1,"rebuilt the same shoreline for shape {shape} at {y}");
             let blocked = sense(shape,0.6);
             assert!(blocked.touches && !blocked.submerged,"{shape} at {y}: {blocked:?}");
         }

@@ -826,11 +826,18 @@ pub(in crate::rust_host::geometry) fn edited_shell(ctx: &WorldRef,id: &str) -> O
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHORE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PoolMesh {
     // Build a temporary closed surface for force and contact queries. A local voxel
     // replaces the entire received cell, even for a partial refill.
     fn edited_shore(&self, grid: Option<&TerrainGrid>, min: Vector, max: Vector,
         lo: [i32;3], hi: [i32;3]) -> Option<Self> {
+        #[cfg(test)]
+        SHORE_BUILDS.with(|n| n.set(n.get()+1));
         let mut cells: Vec<_> = self.drains(lo,hi).take(513).collect();
         let mut tiles = Vec::new();
         if let Some(grid) = grid {
@@ -2463,6 +2470,12 @@ pub(crate) fn sample_bounds(
         let mut above = 0.;
         let mut contact = [0.; 2];
         let mut shell_touch = None;
+        // Contact and headroom belong to one sensor read. Build the edited
+        // surface lazily and drop it with the query, including failed builds.
+        let sensor_shore = std::cell::OnceCell::new();
+        let edited_surface = |source: &PoolMesh| {
+            sensor_shore.get_or_init(|| source.edited_shore(grid,low,high,lo,hi)).as_ref()
+        };
         // Accumulate moments relative to the body, not the world origin.
         // Otherwise summing many cells can turn a symmetric raft off-center.
         let p: [f64; 3] = std::array::from_fn(|i| min[i] + size[i] * 0.5);
@@ -2513,9 +2526,10 @@ pub(crate) fn sample_bounds(
             // integral: a tangent point or edge has no displaced volume.
             let check_surface = sensor && volume < total
                 && (sphere.is_some() || cylinder_axis.is_some() || oriented.is_some() || mesh.is_some());
-            // Include refills, but exclude overhead-only edits from the contact
-            // surface. An edit can remove the only wet corner of the probe.
-            let edited = if check_surface && cost>0 {
+            // If the overhead region exhausts the geometry budget, still
+            // try the smaller body region for exact tangent contacts.
+            let shared = if check_surface && cost>0 { edited_surface(shell) } else { None };
+            let edited = if check_surface && cost>0 && shared.is_none_or(|s| s.faces.len()>512) {
                 let top = max.map(|v| v+pad);
                 let end = aabb_cell_bounds(low,top).map_or(hi,|(_,end)|end);
                 shell.edited_shore(grid,low,top,lo,end)
@@ -2523,9 +2537,9 @@ pub(crate) fn sample_bounds(
             let local = if check_surface && cost==0 && shell.faces.len()>512 {
                 shell.local_shore(p,scale3(size,0.5))
             } else { None };
-            let shell = edited.as_ref().or(local.as_ref()).unwrap_or(shell);
+            let shell = edited.as_ref().or(shared).or(local.as_ref()).unwrap_or(shell);
             if check_surface && shell.faces.len()<=512
-                && (edited.is_some() || (cost==0 && contact[0]>0.)) {
+                && (edited.is_some() || shared.is_some() || (cost==0 && contact[0]>0.)) {
                 if shell.faces.is_empty() { return Immersion::default(); }
                 shell_touch = if let Some((part,center,rotation,half))=mesh {
                     box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
@@ -2681,8 +2695,7 @@ pub(crate) fn sample_bounds(
                             let edited;
                             let midpoint = scale3(add3(low,high),0.5);
                             let shore = if cost > 0 {
-                                edited = source.edited_shore(grid,low,high,lo,hi)?;
-                                &edited
+                                edited_surface(source)?
                             } else if source.faces.len()>128 {
                                 edited = source.local_shore(midpoint,scale3(sub3(high,low),0.5))?;
                                 &edited
