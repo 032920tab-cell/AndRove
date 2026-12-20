@@ -848,13 +848,6 @@ fn humanoid_move(
     queue_intent(_lua, ctx, intent)?;
     Ok(MultiValue::new())
 }
-/// A world point in a part's object space (`CFrame:PointToObjectSpace`).
-fn world_to_part_space(frame: &CFrameValue, point: [f64; 3]) -> [f64; 3] {
-    let d = [point[0] - frame.position[0], point[1] - frame.position[1], point[2] - frame.position[2]];
-    let r = &frame.rotation;
-    std::array::from_fn(|j| (0..3).map(|i| r[i * 3 + j] * d[i]).sum())
-}
-
 fn humanoid_move_to(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -866,6 +859,7 @@ fn humanoid_move_to(
         return Err(err("MoveTo expects a target Vector3 and an optional BasePart"));
     }
     let mut target = vector(&args[0], "MoveTo")?;
+    let mut pending_rotation = false;
     let part = humanoid_walk_target::part(ctx, args.get(1).unwrap_or(&Value::Nil))?;
     // As in Roblox, MoveTo(location, part) takes a world location and keeps
     // it relative to the part (WalkToPoint reads part space), so the walk
@@ -878,8 +872,14 @@ fn humanoid_move_to(
                 // zero in object space, even before its rotation arrives.
                 if target == position.map(|v| v as f32 as f64) {
                     target = [0.; 3];
-                } else if let Ok(frame) = frame_with_rotation(raw, position) {
-                    target = world_to_part_space(&frame, target);
+                } else {
+                    let delta = std::array::from_fn(|i| target[i] - position[i]);
+                    if let Ok(frame) = frame_with_rotation(raw, position) {
+                        target = crate::movement_math::part_offset(&frame.rotation, delta);
+                    } else {
+                        target = delta;
+                        pending_rotation = true;
+                    }
                 }
             }
         }
@@ -889,6 +889,7 @@ fn humanoid_move_to(
     world::set_property(_lua, ctx, id, "WalkToPart",
         part.as_ref().map_or(Json::Null, |part| json!({"$ref":part})))?;
     let mut intent = json!({"kind":"MoveTo","instance_id":id,"vector":target});
+    if pending_rotation { intent["pending_rotation"] = json!(true); }
     if let Some(part) = part { intent["part_id"] = json!(part); }
     queue_intent(
         _lua,

@@ -625,6 +625,33 @@ fn humanoid_move_and_move_to_preserve_local_intent_shapes() {
 }
 
 #[test]
+fn move_to_streaming_part_keeps_displacement_until_rotation_arrives() {
+    let (lua, world) = runtime();
+    world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
+        {"kind":"set","sequence":12,"id":"loose","fields":{
+            "CFrame":{"$cframe":{"position":[7,2,-3]}}
+        }}
+    ]}), None).unwrap();
+    lua.load(r#"
+        local h=game:GetService("Players"):FindFirstChild("LocalPlayer").Character.Humanoid
+        h:MoveTo(Vector3.new(7,4,-3), workspace.Loose)
+        assert(h.WalkToPoint == Vector3.new(0,2,0))
+    "#).exec().unwrap();
+    let commands = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(commands[0]["vector"], json!([0.,2.,0.]));
+    assert_eq!(commands[0]["pending_rotation"], true);
+    for (sequence, selector) in [(13, 3), (14, 2)] {
+        world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+            {"kind":"set","sequence":sequence,"id":"loose","fields":{
+                "CFrame":{"$cframe":{"position":[8,2,-3],"rotation_id":selector}}
+            }}
+        ]}), None).unwrap();
+        super::flush_move_to_target(&lua, &world).unwrap();
+        lua.load("assert(workspace.Character.Humanoid.WalkToPoint == Vector3.new(0,0,-2))").exec().unwrap();
+    }
+}
+
+#[test]
 fn move_to_streaming_part_center_queues_zero_offset() {
     let (lua, world) = runtime();
     for (sequence, position) in [(12, [7.,2.,-3.]), (13, [7.1,2.2,-3.3])] {

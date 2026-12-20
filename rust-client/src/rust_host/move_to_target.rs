@@ -17,6 +17,7 @@ struct Watch {
     part: String,
     sequence: u64,
     received: bool,
+    pending: Cell<Option<[f64; 3]>>,
     last: RefCell<Sample>,
 }
 #[derive(Default)]
@@ -36,6 +37,9 @@ pub(super) fn accepted(lua: &Lua, ctx: &WorldRef, intent: &Json, sequence: u64) 
         Some("MoveTo") => {
             *state.0.borrow_mut() = intent["part_id"].as_str().map(|part| Rc::new(Watch {
                 humanoid: id.into(), part: part.into(), sequence,
+                pending: Cell::new(if intent["pending_rotation"] == true {
+                    serde_json::from_value(intent["vector"].clone()).ok()
+                } else { None }),
                 received: ctx.borrow().nodes.get(part).is_some_and(|node| node.server_owned),
                 last: RefCell::new(Sample::Received),
             }));
@@ -68,6 +72,16 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let expected = workspace(ctx, character.as_deref().unwrap());
     let actual = workspace(ctx, &watch.part);
     let live = ctx.borrow().nodes.is_live(&watch.part);
+    if let Some(delta) = watch.pending.get().filter(|_| live && actual.is_some() && actual == expected) {
+        if let Some(frame) = property(ctx, &watch.part, "CFrame").ok()
+            .and_then(|v| cframe_from_json(&v).ok())
+            .filter(|f| crate::physics_sender::validate_rotation(f.rotation))
+        {
+            let offset = crate::movement_math::part_offset(&frame.rotation, delta);
+            world::set_engine_property(ctx, &watch.humanoid, "WalkToPoint", json!({"$vector3":offset}), None)?;
+            watch.pending.set(None);
+        }
+    }
     let local = !watch.received || world::raw_property_origin(ctx, &watch.part, "CFrame").ok().as_deref() == Some("local");
     let saved = if live && actual.is_some() && actual == expected && !local {
         Sample::Received

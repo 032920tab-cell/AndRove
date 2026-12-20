@@ -13,6 +13,11 @@ const MAX_STEP_SECONDS: f64 = 0.25;
 const MAX_CATCH_UP_STEPS: usize = 256;
 const STEP_EPSILON: f64 = 1.0e-12;
 
+/// Convert a world displacement once the target's initial basis is known.
+pub(crate) fn part_offset(r: &[f64; 9], d: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|j| (0..3).map(|i| r[i * 3 + j] * d[i]).sum())
+}
+
 /// Callers validate finite, bounded components first. Preserve analog strength
 /// below one and cap diagonal/oversized input at the full horizontal speed.
 pub(crate) fn horizontal_input(direction: [f64; 3]) -> [f64; 3] {

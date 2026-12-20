@@ -4149,6 +4149,7 @@ struct WalkWindow {
 
 #[derive(Clone, Debug)]
 struct MoveToState {
+    pending_rotation: bool,
     climbed: bool,
     target: [f64; 3],
     part: Option<String>,
@@ -4158,11 +4159,19 @@ struct MoveToState {
 }
 
 impl MoveToState {
-    fn resolve(&self, view: &WorldView, parents: &HashMap<String, String>, workspace: &str) -> Option<[f64; 3]> {
+    fn resolve(&mut self, view: &WorldView, parents: &HashMap<String, String>, workspace: &str) -> Option<[f64; 3]> {
         let Some(part) = self.part.as_deref() else { return Some(self.target); };
+        let origin = self.target == [0.; 3];
+        let mut bind = |rotation: &[f64; 9]| {
+            if self.pending_rotation {
+                self.target = crate::movement_math::part_offset(rotation, self.target);
+                self.pending_rotation = false;
+            }
+            self.target
+        };
         if let Some(local) = self.local.as_ref().filter(|pose| !pose.received) {
-            return (view.class_name(part).is_none() && local.workspace.as_deref()==Some(workspace))
-                .then(|| local.resolve(self.target)).flatten();
+            if view.class_name(part).is_some() || local.workspace.as_deref()!=Some(workspace) { return None; }
+            return local.resolve(bind(&local.frame?.1));
         }
         let mut class = view.class_name(part)?;
         for _ in 0..64 {
@@ -4173,21 +4182,22 @@ impl MoveToState {
             return None;
         }
         if let Some(local) = self.local.as_ref().filter(|pose| !pose.stale(view,part)) {
-            return (local.workspace.as_deref()==Some(workspace))
-                .then(|| local.resolve(self.target)).flatten();
+            if local.workspace.as_deref()!=Some(workspace) { return None; }
+            return local.resolve(bind(&local.frame?.1));
         }
         let frame = received::frame(view, part)?;
         let position = received_vector_ref(frame.get("position"))?;
         // The part origin is rotation-independent. A position-only update
         // can resolve it, but never substitute an identity for invalid data.
-        if self.target == [0.; 3] && frame.get("rotation").is_none()
+        if origin && frame.get("rotation").is_none()
             && frame.get("rotation_id").is_none() && frame.get("packed_rotation").is_none()
         {
             return position.iter().all(|v| v.is_finite() && v.abs() < 1e9).then_some(position);
         }
         let rotation = parse_frame_rotation(&frame)?;
+        let offset = bind(&rotation);
         let goal = std::array::from_fn(|i| position[i]
-            + (0..3).map(|j| rotation[i * 3 + j] * self.target[j]).sum::<f64>());
+            + (0..3).map(|j| rotation[i * 3 + j] * offset[j]).sum::<f64>());
         goal.iter().all(|v| v.is_finite() && v.abs() < 1e9).then_some(goal)
     }
 }
@@ -5067,6 +5077,7 @@ impl LocalPrediction {
                         .ok_or(LivePhysicsError::InvalidIntent)?.to_owned()),
                 };
                 self.move_to = Some(MoveToState {
+                    pending_rotation: intent["pending_rotation"] == true,
                     climbed: false,
                     target: received_vector_ref(intent.get("vector"))
                         .ok_or(LivePhysicsError::InvalidIntent)?,
@@ -5732,7 +5743,7 @@ impl LocalPrediction {
         let mut server_arrival = None;
         let mut walk_window = None;
         let mut walk_goal = None;
-        if let Some(target) = self.move_to.as_ref().filter(|target| {
+        if let Some(target) = self.move_to.as_mut().filter(|target| {
             let deadline = target.started_at + 8.;
             !expired || server_cutoff.is_some() || (!server_authority && !pivoted && simulator.last_frame_at.is_some_and(|last|
                 last.max(now_monotonic - MAX_DELTA_SECONDS) < deadline))
@@ -7622,40 +7633,58 @@ mod tests {
         let view = world.view();
         let surfaces = received_surfaces_excluding(&view, &parents, Some("1:3"), Some("1:6"));
         assert_eq!(surfaces.len(), 1, "preview floor shouldn't collide");
-        let target = MoveToState { climbed: false, target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
+        let mut target = MoveToState { pending_rotation: false, climbed: false, target: [0.;3], part: Some("1:10".into()), local: None, started_at: 1., sequence: 1 };
         assert!(target.resolve(&view, &parents, "1:4").is_none());
+    }
+
+    #[test]
+    fn relative_move_to_binds_the_first_received_rotation_once() {
+        let mut world = received_world(7.);
+        let mut target = MoveToState { pending_rotation: true, climbed: false,
+            target: [0.,2.,0.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
+        for (sequence, selector, expected) in [
+            (11, 3, [8.,4.,-3.]), (12, 2, [8.,2.,-5.])
+        ] {
+            world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"1:7","fields":{
+                    "CFrame":{"position":[8,2,-3],"rotation_id":selector}
+                }}
+            ]})).unwrap();
+            assert_eq!(target.resolve(&world.view(), &test_parents(), "1:4"), Some(expected));
+            assert_eq!(target.target, [0.,0.,-2.]);
+        }
     }
 
     #[test]
     fn relative_move_to_center_works_before_rotation_arrives() {
         let mut world = received_world(7.);
-        let mut target = MoveToState { climbed: false, target: [0.;3], part: Some("1:7".into()),
+        let mut target = MoveToState { pending_rotation: false, climbed: false, target: [0.;3], part: Some("1:7".into()),
             local: None, started_at: 1., sequence: 1 };
         let parents = test_parents();
-        let resolve = |target: &MoveToState, world: &rove_client_core::world::WorldStore|
+        let resolve = |target: &mut MoveToState, world: &rove_client_core::world::WorldStore|
             target.resolve(&world.view(), &parents, "1:4");
         world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":11,"actions":[
             {"kind":"set","sequence":11,"id":"1:7","fields":{"CFrame":{"position":[7,2,-3]}}}
         ]})).unwrap();
-        assert_eq!(resolve(&target, &world), Some([7.,2.,-3.]));
+        assert_eq!(resolve(&mut target, &world), Some([7.,2.,-3.]));
         assert_eq!(target.resolve(&world.view(), &parents, "other"), None);
         target.target = [1.,0.,0.];
-        assert_eq!(resolve(&target, &world), None);
+        assert_eq!(resolve(&mut target, &world), None);
         world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":12,"actions":[
             {"kind":"set","sequence":12,"id":"1:7","fields":{"CFrame":{"position":[8,2,-3],"rotation_id":2}}}
         ]})).unwrap();
-        assert_eq!(resolve(&target, &world), Some([9.,2.,-3.]));
+        assert_eq!(resolve(&mut target, &world), Some([9.,2.,-3.]));
         target.target = [0.;3];
         world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":13,"actions":[
             {"kind":"set","sequence":13,"id":"1:7","fields":{"CFrame":{"position":[8,2,-3],"rotation":[0,0,0]}}}
         ]})).unwrap();
-        assert_eq!(resolve(&target, &world), None);
+        assert_eq!(resolve(&mut target, &world), None);
     }
 
     #[test]
     fn relative_move_to_requires_a_valid_received_part_pose_in_the_same_workspace() {
         let mut world = received_world(7.);
-        let mut target = MoveToState { climbed: false, target: [2., 3., 4.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
+        let mut target = MoveToState { pending_rotation: false, climbed: false, target: [2., 3., 4.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
         assert_eq!(target.resolve(&world.view(), &test_parents(), "1:4"), Some([2., 2.5, 4.]));
         assert_eq!(target.resolve(&world.view(), &test_parents(), "other"), None);
         target.part = Some("1:3".into());
@@ -11606,7 +11635,8 @@ mod tests {
         assert!((settled.position[1] - 2.0).abs() < 1e-5);
 
         // MoveToState::resolve also decodes non-identity rotation_id on target BaseParts.
-        let rel = MoveToState {
+        let mut rel = MoveToState {
+            pending_rotation: false,
             climbed: false,
             target: [1.0, 2.0, 3.0],
             part: Some("1:7".into()),

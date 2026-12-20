@@ -291,6 +291,7 @@ struct LocalPhysicsRef(Rc<RefCell<LocalPhysicsState>>);
 
 #[derive(Clone, Debug)]
 struct MoveToGoal {
+    pending_rotation: bool,
     climbing: bool,
     sequence: u64,
     point: [f64; 3],
@@ -2546,6 +2547,7 @@ fn apply_humanoid_intent(
                     .and_then(Json::as_str)
                     .map(str::to_owned);
                 entry.move_to = Some(MoveToGoal {
+                    pending_rotation: intent["pending_rotation"] == true,
                     climbing: false,
                     sequence: intent["sequence"].as_u64().unwrap_or(0),
                     point: pt,
@@ -5298,7 +5300,7 @@ fn run_simulation(
                     .and_then(|id| root_set.get_key_value(id))
                     .filter(|(_, slot)| scene.moving_slot(**slot).is_some())
                     .map(|(key, _)| key.as_ref());
-                let destination = ctrl.move_to.as_ref()
+                let destination = ctrl.move_to.as_mut()
                     .and_then(|goal| resolve_move_to_goal(ctx, &hid, goal));
                 let (walk_vel, jump_v, finished) = prepare_humanoid_controls(
                     ctx,
@@ -10726,7 +10728,7 @@ fn clear_walk_input(ctx: &world::WorldRef, hid: &str) {
     let _ = world::set_engine_property(ctx, hid, "__HumanoidMoveInput", json!([0.,0.,0.]), None);
 }
 
-fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &MoveToGoal) -> Option<[f64; 3]> {
+fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &mut MoveToGoal) -> Option<[f64; 3]> {
     let Some(ref part_id) = goal.part_id else {
         return Some(goal.point);
     };
@@ -10751,6 +10753,11 @@ fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &MoveToGoal) -> 
         parse_cframe_json(&value)?
     };
     if !crate::physics_sender::validate_rotation(r) { return None; }
+    if goal.pending_rotation {
+        goal.point = crate::movement_math::part_offset(&r, goal.point);
+        goal.pending_rotation = false;
+        let _ = world::set_engine_property(ctx, hid, "WalkToPoint", json!({"$vector3":goal.point}), None);
+    }
     let target = add3(p, mul_mat_vec(&r, goal.point));
     target.iter().all(|v| v.is_finite() && v.abs() < 1e9).then_some(target)
 }
@@ -11808,18 +11815,23 @@ mod tests {
             "properties":{"Anchored":true,"CFrame":{"$cframe":{"position":[7,2,-3]}}}
         })]);
         let mut goal = MoveToGoal {
+            pending_rotation: false,
             climbing: false, sequence: 1, point: [0.;3],
             part_id: Some("marker".into()), elapsed: 0.,
         };
-        assert_eq!(resolve_move_to_goal(&ctx, "hum", &goal), Some([7.,2.,-3.]));
+        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), Some([7.,2.,-3.]));
         goal.point = [0.,2.,0.];
-        assert_eq!(resolve_move_to_goal(&ctx, "hum", &goal), None);
+        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), None);
         ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
             {"kind":"set","sequence":1,"id":"marker","fields":{
                 "CFrame":{"$cframe":{"position":[8,2,-3],"rotation_id":3}}
             }}
         ]}), None).unwrap();
-        assert_eq!(resolve_move_to_goal(&ctx, "hum", &goal), Some([8.,2.,-1.]));
+        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), Some([8.,2.,-1.]));
+        goal.pending_rotation = true;
+        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), Some([8.,4.,-3.]));
+        assert_eq!(goal.point, [0.,0.,-2.]);
+        assert_eq!(resolve_move_to_goal(&ctx, "hum", &mut goal), Some([8.,4.,-3.]));
     }
 
     pub(super) fn hero_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
