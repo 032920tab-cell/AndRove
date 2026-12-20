@@ -1303,6 +1303,13 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     assert!(len3(sub3(drained.spin_load.unwrap(),[2./3.,8./9.,-4./3.]))<1e-10,"{drained:?}");
     let hemisphere = ball([0.,10.,2.],false);
     assert!((hemisphere.center[0]+0.375).abs()<1e-8,"{hemisphere:?}");
+    // At the bank the nearest remaining water is either across the
+    // drain wall or above it. Both edges miss the first sphere even
+    // though its bounding cube crosses both of them.
+    let bank = |d: f64| ball([d,12.-d,4.+d],true);
+    assert!(!bank(0.8).touches,"{:?}",bank(0.8));
+    assert!(bank(h).touches,"missing tangent at the drained bank");
+    assert!(bank(0.6).touches);
     lua.load(format!("{SETUP}\n{}",r#"
         local r=Region3.new(v(-4,8,-4),v(4,16,0))
         local m,o=t:ReadVoxels(r,4)
@@ -1369,6 +1376,8 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
     "#)).exec().unwrap();
     assert_eq!(sample(1.),0.);
     assert!((sample(-3.)-1.).abs()<1e-10);
+    assert!(!bank(0.8).touches,"air drain left a phantom contact");
+    assert!(bank(h).touches);
     lua.load(format!("{SETUP}\n{}",r#"
         t:FillBlock(cf(2,10,-2),v(4,4,4),Enum.Material.Air)
         local params=RaycastParams.new()

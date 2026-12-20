@@ -827,7 +827,7 @@ pub(in crate::rust_host::geometry) fn edited_shell(ctx: &WorldRef,id: &str) -> O
 }
 
 impl PoolMesh {
-    // Build a temporary closed surface for force queries. A local voxel
+    // Build a temporary closed surface for force and contact queries. A local voxel
     // replaces the entire received cell, even for a partial refill.
     fn edited_shore(&self, grid: Option<&TerrainGrid>, min: Vector, max: Vector,
         lo: [i32;3], hi: [i32;3]) -> Option<Self> {
@@ -2511,7 +2511,22 @@ pub(crate) fn sample_bounds(
             // A partially wet bounding box can enclose a dry part.
             // Keep the exact surface test separate from the volume
             // integral: a tangent point or edge has no displaced volume.
-            if sensor && cost==0 && shell.faces.len()<=512 && contact[0]>0. && volume<total {
+            let check_surface = sensor && volume < total
+                && (sphere.is_some() || cylinder_axis.is_some() || oriented.is_some() || mesh.is_some());
+            // Include refills, but exclude overhead-only edits from the contact
+            // surface. An edit can remove the only wet corner of the probe.
+            let edited = if check_surface && cost>0 {
+                let top = max.map(|v| v+pad);
+                let end = aabb_cell_bounds(low,top).map_or(hi,|(_,end)|end);
+                shell.edited_shore(grid,low,top,lo,end)
+            } else { None };
+            let local = if check_surface && cost==0 && shell.faces.len()>512 {
+                shell.local_shore(p,scale3(size,0.5))
+            } else { None };
+            let shell = edited.as_ref().or(local.as_ref()).unwrap_or(shell);
+            if check_surface && shell.faces.len()<=512
+                && (edited.is_some() || (cost==0 && contact[0]>0.)) {
+                if shell.faces.is_empty() { return Immersion::default(); }
                 shell_touch = if let Some((part,center,rotation,half))=mesh {
                     box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
                         .and_then(|probe|probe.touches_shell(shell))
@@ -2532,6 +2547,7 @@ pub(crate) fn sample_bounds(
                     };
                     part.and_then(|part|part_queries::shell_contact(&shell.faces,part_queries::ShellProbe::Part(&part)))
                 };
+                if shell_touch == Some(false) { return Immersion::default(); }
             }
             intersects |= volume > 0.;
         }
