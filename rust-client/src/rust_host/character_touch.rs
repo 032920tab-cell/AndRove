@@ -345,6 +345,51 @@ impl OwnedMovers {
     }
 }
 
+// Inspect accepted actions in order: comparing only the final snapshot
+// misses a transfer and return (or an anchor toggle) in one batch.
+pub(in crate::rust_host) fn received_movers(
+    lua: &Lua, uid: u64, actions: &[serde_json::Value], previous: u64,
+    hierarchy: &crate::rust_host::hierarchy_events::Receipt,
+) {
+    let Some(mut movers) = lua.app_data_mut::<OwnedMovers>() else { return };
+    if movers.world != uid || movers.ids.is_empty() { return; }
+    let before = movers.ids.len();
+    for (index, action) in actions.iter().enumerate() {
+        if movers.ids.is_empty() { break; }
+        if action["sequence"].as_u64().unwrap_or(0) <= previous { continue; }
+        match action["kind"].as_str() {
+            Some("remove" | "destroy") => {
+                for id in action["id"].as_str().into_iter()
+                    .chain(action["ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str()))
+                    .chain(hierarchy.removed(index))
+                {
+                    movers.ids.remove(id);
+                }
+            }
+            Some("set" | "set_property") => {
+                let Some(id) = action["id"].as_str() else { continue };
+                let Some(receipt) = movers.ids.get(id) else { continue };
+                // Explicit property/key takes precedence over fields.
+                let explicit = action.get("property").or_else(|| action.get("key")).and_then(|v| v.as_str());
+                let field = |key: &str| {
+                    action.get("value").filter(|_| explicit == Some(key))
+                        .or_else(|| action["fields"].get(key))
+                };
+                if field("Anchored").is_some_and(|v| v.as_bool()==Some(true))
+                    || field("NetworkOwnerV3").is_some_and(|v| {
+                        let owner = crate::rust_host::instance_helpers::parse_owner_peer(v);
+                        owner.is_none() || owner != receipt.owner.map(u64::from)
+                    })
+                {
+                    movers.ids.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    if movers.ids.len() != before { movers.changed(); }
+}
+
 /// Remember a received part this client owns that a script just moved, so its
 /// contacts with listening parts fire Touched and TouchEnded locally.
 pub(crate) fn note_owned_mover(lua: &Lua, ctx: &world::WorldRef, id: &str) {
@@ -455,9 +500,10 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
     }
     let listeners = observed.values().flatten().map(String::as_str).collect();
     let mut current = ActiveContacts { world: world_key, ..Default::default() };
-    if sample_into(lua, ctx, &listeners, Contacts::Events(&mut current)).is_none() {
-        return Ok(());
-    }
+    // Even when the last tracked mover was retired by a received batch,
+    // diff its old pairs against the empty sample. Respawn filtering below
+    // still discards previous character limbs without sending departures.
+    sample_into(lua, ctx, &listeners, Contacts::Events(&mut current));
     // Respawn retires the old character silently, even when unrelated
     // movers keep the sampler alive. Their own history must survive.
     if character != current.character && !limbs.is_empty() {

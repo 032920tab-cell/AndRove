@@ -527,6 +527,30 @@ fn received_owner_change_retires_mover_contacts_and_does_not_rearm() {
     }
     note_owned_mover(&lua,&ctx,"body");
     check(1,"+-+");
+    // No physics tick between transfer and return. Repeated assignments
+    // of the original owner, including an explicit field override, are safe.
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":4,
+        "actions":[
+            {"kind":"set","sequence":3,"id":"body","fields":{"NetworkOwnerV3":7}},
+            {"kind":"set","sequence":4,"id":"body","fields":{"NetworkOwnerV3":8},
+                "property":"NetworkOwnerV3","value":7}
+        ]}),None).unwrap();
+    check(1,"+-+");
+    world::set_engine_property(&ctx,"lp","Character",Json::Null,None).unwrap();
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":6,
+        "actions":[
+            {"kind":"set_property","sequence":5,"id":"body","key":"NetworkOwnerV3","value":8},
+            {"kind":"set","sequence":6,"id":"body","fields":{"NetworkOwnerV3":7}}
+        ]}),None).unwrap();
+    check(0,"+-+-");
+    note_owned_mover(&lua,&ctx,"body");
+    check(1,"+-+-+");
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":8,
+        "actions":[
+            {"kind":"set","sequence":7,"id":"body","fields":{"Anchored":true}},
+            {"kind":"set","sequence":8,"id":"body","fields":{"Anchored":false}}
+        ]}),None).unwrap();
+    check(0,"+-+-+-");
 }
 
 #[test]
