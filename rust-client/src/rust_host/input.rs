@@ -96,6 +96,8 @@ struct InputState {
     pan: Option<Box<pinch::Pan>>,
     gesture: Option<Box<gestures::Gesture>>,
     next_id: u64,
+    released: Vec<String>,
+    release_marker: Option<mlua::Table>,
     next_press: u64,
     properties: BTreeMap<String, Json>,
     gui_pointer_target: Option<String>,
@@ -657,6 +659,55 @@ fn method_delta(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
     input_method(lua, ctx, id, args, "GetMouseDelta")
 }
 
+// A Lua handle, signal, child, tag or ObjectValue can outlive the release.
+pub(super) fn prune_inputs(lua: &Lua, ctx: &WorldRef, ids: &mut Vec<String>) -> mlua::Result<()> {
+    let cache = world::instance_cache_table(lua, ctx)?;
+    let mut gone = Vec::new();
+    {
+        let w = ctx.borrow();
+        for id in ids.iter() {
+            if w.nodes.live_class_name(id) != Some("InputObject")
+                || w.nodes.parent(id).flatten().is_some()
+                || world::instance_belongs_to(&cache.raw_get_existing_str::<Value>(id.as_bytes())?, ctx)
+                || super::signals::has_instance_signals(lua, &ctx, id)
+                || w.nodes.tags_of(id).is_some_and(|tags| !tags.is_empty())
+                || !w.live_children(id).is_empty()
+            { continue; }
+            gone.push(id.clone());
+        }
+        super::pathfinding::protect_object_references(&w, "InputObject", &mut gone);
+    }
+    if !gone.is_empty() {
+        ctx.borrow_mut().forget_unreferenced_paths(&gone);
+    }
+    let w = ctx.borrow();
+    ids.retain(|id| w.nodes.live_class_name(id) == Some("InputObject"));
+    if ids.capacity() > ids.len().saturating_mul(4).max(128) {
+        ids.shrink_to_fit();
+    }
+    Ok(())
+}
+
+impl InputState {
+    fn sweep_released(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        // Amortize the world index cleanup and skip scans between collections.
+        if self.released.len() < 32 { return Ok(()); }
+        if self.release_marker.is_none() {
+            let marker = lua.create_table()?;
+            let meta = lua.create_table()?;
+            meta.set("__mode", "v")?;
+            marker.set_metatable(Some(meta))?;
+            self.release_marker = Some(marker);
+        }
+        let marker = self.release_marker.as_ref().unwrap();
+        if marker.raw_get::<Value>(1)?.is_nil() {
+            marker.raw_set(1, lua.create_table()?)?;
+            prune_inputs(lua, ctx, &mut self.released)?;
+        }
+        Ok(())
+    }
+}
+
 fn write_input_object(lua: &Lua, ctx: &WorldRef, id: &str, type_value: Json,
     key_value: Json, state_name: &str, event: &Json) -> mlua::Result<()> {
     let mut node = Node {
@@ -1032,6 +1083,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             id = if let Some(id) = existing {
                 id
             } else {
+                s.sweep_released(lua,ctx)?;
                 s.next_id = s.next_id.saturating_add(1);
                 format!("__input_{}", s.next_id)
             };
@@ -1067,7 +1119,10 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                     }
                 }
             } else if stick || state_name == "End" || state_name == "Cancel" {
-                s.contacts.remove(&identity);
+                // Gamepads keep stable per-button samples after release.
+                if let Some(contact) = s.contacts.remove(&identity) {
+                    if controller.is_none() { s.released.push(contact.id); }
+                }
                 if !stick && state_name=="Cancel" {
                     if s.cancelled_contacts.len()>=MAX_HELD {s.cancelled_contacts.pop_front();}
                     s.cancelled_contacts.push_back(identity);

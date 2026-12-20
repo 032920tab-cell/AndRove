@@ -3580,6 +3580,46 @@ fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
 }
 
 #[test]
+fn released_keyboard_inputs_do_not_accumulate_or_invalidate_saved_events() -> Result<()> {
+    use crate::rust_host::input;
+    use serde_json::json;
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    input::update_capabilities(&lua,&json!({"KeyboardEnabled":true}))?;
+    lua.load(r#"
+        local u=game:GetService("UserInputService")
+        holder=Instance.new("ObjectValue",workspace)
+        u.InputEnded:Connect(function(i)
+            if i.KeyCode==Enum.KeyCode.E then saved=i end
+            if i.KeyCode==Enum.KeyCode.Q then holder.Value=i end
+        end)
+    "#).exec()?;
+    let count = || w.borrow().nodes.live_class_ids("InputObject").len();
+    let initial=count();
+    let key = |name:&str,phase:&str| input::action(&lua,&w,&json!([{
+        "input_type":"Keyboard","key_code":name,"phase":phase
+    }]));
+    key("W","begin")?;
+    for i in 0..192 {
+        let name=match i {0=>"E",1=>"Q",_=>"A"};
+        key(name,"begin")?;
+        key(name,"end")?;
+        if i%64==63 {
+            tick(&lua,&s);
+            lua.gc_collect()?;
+            lua.gc_collect()?;
+        }
+    }
+    key("S","begin")?;
+    lua.load(r#"
+        assert(saved.KeyCode==Enum.KeyCode.E and holder.Value.KeyCode==Enum.KeyCode.Q)
+        assert(#game:GetService("UserInputService"):GetKeysPressed()==2)
+    "#).exec()?;
+    assert!(count()<=initial+4,"{} retained input objects",count()-initial);
+    Ok(())
+}
+
+#[test]
 fn offline_touch_bursts_release_unreferenced_input_objects() -> Result<()> {
     let (lua,w) = setup()?;
     let s = scheduler_for(&lua)?;

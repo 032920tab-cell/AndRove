@@ -21,31 +21,7 @@ pub(super) fn touch_factory(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
         // Skip scans between collections. Active gestures and queued
         // callbacks keep a strong handle until delivery completes.
         if !ids.borrow().is_empty() && marker.raw_get::<Value>(1)?.is_nil() {
-            let cache = world::instance_cache_table(lua, &ctx)?;
-            let mut gone = Vec::new();
-            {
-                let w = ctx.borrow();
-                for id in ids.borrow().iter() {
-                    if w.nodes.live_class_name(id) != Some("InputObject")
-                        || w.nodes.parent(id).flatten().is_some()
-                        || world::instance_belongs_to(&cache.raw_get_existing_str::<Value>(id.as_bytes())?, &ctx)
-                        || signals::has_instance_signals(lua, &ctx, id)
-                        || w.nodes.tags_of(id).is_some_and(|tags| !tags.is_empty())
-                        || !w.live_children(id).is_empty()
-                    { continue; }
-                    gone.push(id.clone());
-                }
-                super::super::pathfinding::protect_object_references(&w, "InputObject", &mut gone);
-            }
-            if !gone.is_empty() {
-                ctx.borrow_mut().forget_unreferenced_paths(&gone);
-            }
-            let w = ctx.borrow();
-            let mut ids = ids.borrow_mut();
-            ids.retain(|id| w.nodes.live_class_name(id) == Some("InputObject"));
-            if ids.capacity() > ids.len().saturating_mul(4).max(128) {
-                ids.shrink_to_fit();
-            }
+            super::super::input::prune_inputs(lua, &ctx, &mut ids.borrow_mut())?;
         }
         if marker.raw_get::<Value>(1)?.is_nil() {
             marker.raw_set(1, lua.create_table()?)?;
