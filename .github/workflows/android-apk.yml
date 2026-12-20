@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -29,7 +32,6 @@ jobs:
 
       - name: Place APK in repository root
         run: |
-          mkdir -p artifacts
           APK=$(find android/app/build/outputs/apk -name "*.apk" | head -1)
           echo "Found APK: $APK"
           cp "$APK" AndRove-debug.apk

@@ -12,21 +12,20 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Profile store: every profile (including `.ROBLOSECURITY` cookies) is written
- * only as AES-GCM ciphertext under the Android Keystore-backed vault key.
- * Plaintext cookies never sit on disk.
+ * Profile store: profiles and `.ROBLOSECURITY` cookies are AES-GCM encrypted
+ * under the Android Keystore-backed vault key.
  */
-class ProfileStore(Context: Context) {
-    private val File = File(Context.filesDir, "profiles.vault")
-    private val Gson = Gson()
-    private val Type = object : TypeToken<MutableList<Profile>>() {}.type
+class ProfileStore(AppCtx: Context) {
+    private val VaultFile = File(AppCtx.filesDir, "profiles.vault")
+    private val GsonInst = Gson()
+    private val ListType = object : TypeToken<MutableList<Profile>>() {}.type
 
     @Synchronized
     fun ListAll(): List<Profile> {
-        if (!File.exists()) return emptyList()
+        if (!VaultFile.exists()) return emptyList()
         return try {
-            val Plain = Decrypt(File.readBytes())
-            Gson.fromJson<MutableList<Profile>>(String(Plain, Charsets.UTF_8), Type) ?: emptyList()
+            val Plain = Decrypt(VaultFile.readBytes())
+            GsonInst.fromJson<MutableList<Profile>>(String(Plain, Charsets.UTF_8), ListType) ?: emptyList()
         } catch (_: Exception) {
             emptyList()
         }
@@ -34,8 +33,8 @@ class ProfileStore(Context: Context) {
 
     @Synchronized
     fun SaveAll(Profiles: List<Profile>) {
-        val Json = Gson.toJson(Profiles).toByteArray(Charsets.UTF_8)
-        File.writeBytes(Encrypt(Json))
+        val Json = GsonInst.toJson(Profiles).toByteArray(Charsets.UTF_8)
+        VaultFile.writeBytes(Encrypt(Json))
     }
 
     @Synchronized
@@ -55,20 +54,20 @@ class ProfileStore(Context: Context) {
     fun Get(Id: String): Profile? = ListAll().find { it.Id == Id }
 
     @Synchronized
-    fun SetProxy(Id: String, Proxy: ProxyConfig?) {
+    fun SetProxy(Id: String, Config: ProxyConfig?) {
         val Profile = Get(Id) ?: return
-        Proxy?.Validate()
-        Upsert(Profile.copy(Proxy = Proxy))
+        Config?.Validate()
+        Upsert(Profile.copy(Proxy = Config))
     }
 
     private fun VaultKey(): ByteArray = VaultKeystore.LoadOrCreateVaultKey()
 
     private fun Encrypt(Plain: ByteArray): ByteArray {
         val Key = SecretKeySpec(VaultKey(), "AES")
-        val Cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        Cipher.init(Cipher.ENCRYPT_MODE, Key)
-        val Iv = Cipher.iv
-        return Iv + Cipher.doFinal(Plain)
+        val CipherInst = Cipher.getInstance("AES/GCM/NoPadding")
+        CipherInst.init(Cipher.ENCRYPT_MODE, Key)
+        val Iv = CipherInst.iv
+        return Iv + CipherInst.doFinal(Plain)
     }
 
     private fun Decrypt(Blob: ByteArray): ByteArray {
@@ -76,8 +75,8 @@ class ProfileStore(Context: Context) {
         val Key = SecretKeySpec(VaultKey(), "AES")
         val Iv = Blob.copyOfRange(0, 12)
         val Ct = Blob.copyOfRange(12, Blob.size)
-        val Cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        Cipher.init(Cipher.DECRYPT_MODE, Key, GCMParameterSpec(128, Iv))
-        return Cipher.doFinal(Ct)
+        val CipherInst = Cipher.getInstance("AES/GCM/NoPadding")
+        CipherInst.init(Cipher.DECRYPT_MODE, Key, GCMParameterSpec(128, Iv))
+        return CipherInst.doFinal(Ct)
     }
 }

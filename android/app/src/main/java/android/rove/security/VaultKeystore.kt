@@ -13,16 +13,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Android Keystore wrapper for the Rove vault AES key that protects every
- * `.ROBLOSECURITY` cookie. Replaces macOS Keychain on mobile — never calls
- * into desktop `keyring` / Keychain APIs.
- *
- * Layout:
- * - Keystore entry alias [Alias] holds an AES-256 key that never leaves TEE/StrongBox.
- * - App-private file `vault_key.enc` stores the 32-byte vault key encrypted under that
- *   Keystore key (IV || ciphertext).
- *
- * Native (Rust) side can also call [nativeLoadKey] / [nativeStoreKey] via JNI
- * symbols `RoveAndroidLoadVaultKey` / `RoveAndroidStoreVaultKey`.
+ * `.ROBLOSECURITY` cookie. Replaces macOS Keychain on mobile.
  */
 object VaultKeystore {
     const val Alias = "wtf.rove.android.vault-key"
@@ -33,39 +24,36 @@ object VaultKeystore {
     @Volatile
     private var AppContext: Context? = null
 
-    fun Init(Context: Context) {
-        AppContext = Context.applicationContext
+    fun Init(AppCtx: Context) {
+        AppContext = AppCtx.applicationContext
         EnsureKeystoreKey()
     }
 
-    /** Load or create the 32-byte vault key used to AES-GCM encrypt the cookie vault. */
     fun LoadOrCreateVaultKey(): ByteArray {
-        val Context = AppContext
+        val Ctx = AppContext
             ?: throw IllegalStateException("VaultKeystore.Init was not called")
-        val File = File(Context.filesDir, EncFileName)
-        if (File.exists()) {
-            return Decrypt(File.readBytes())
+        val EncFile = File(Ctx.filesDir, EncFileName)
+        if (EncFile.exists()) {
+            return Decrypt(EncFile.readBytes())
         }
-        val Key = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
-        File.writeBytes(Encrypt(Key))
-        return Key
+        val KeyBytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        EncFile.writeBytes(Encrypt(KeyBytes))
+        return KeyBytes
     }
 
-    fun StoreVaultKey(Key: ByteArray) {
-        require(Key.size == 32) { "Vault key must be 32 bytes" }
-        val Context = AppContext
+    fun StoreVaultKey(KeyBytes: ByteArray) {
+        require(KeyBytes.size == 32) { "Vault key must be 32 bytes" }
+        val Ctx = AppContext
             ?: throw IllegalStateException("VaultKeystore.Init was not called")
-        File(Context.filesDir, EncFileName).writeBytes(Encrypt(Key))
+        File(Ctx.filesDir, EncFileName).writeBytes(Encrypt(KeyBytes))
     }
-
-    // --- JNI entry points (called from Rust when the native lib is linked) ---
 
     @JvmStatic
     fun nativeLoadKey(Out: ByteArray): Int {
         return try {
-            val Key = LoadOrCreateVaultKey()
+            val KeyBytes = LoadOrCreateVaultKey()
             if (Out.size < 32) return 0
-            System.arraycopy(Key, 0, Out, 0, 32)
+            System.arraycopy(KeyBytes, 0, Out, 0, 32)
             1
         } catch (_: Exception) {
             0
@@ -86,7 +74,7 @@ object VaultKeystore {
     private fun EnsureKeystoreKey() {
         val Ks = KeyStore.getInstance(AndroidKeyStore).apply { load(null) }
         if (Ks.containsAlias(Alias)) return
-        val KeyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, AndroidKeyStore)
+        val Generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, AndroidKeyStore)
         val Spec = KeyGenParameterSpec.Builder(
             Alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
@@ -96,8 +84,8 @@ object VaultKeystore {
             .setKeySize(256)
             .setUserAuthenticationRequired(false)
             .build()
-        KeyGenerator.init(Spec)
-        KeyGenerator.generateKey()
+        Generator.init(Spec)
+        Generator.generateKey()
     }
 
     private fun Secret(): SecretKey {
@@ -107,10 +95,10 @@ object VaultKeystore {
     }
 
     private fun Encrypt(Plain: ByteArray): ByteArray {
-        val Cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        Cipher.init(Cipher.ENCRYPT_MODE, Secret())
-        val Iv = Cipher.iv
-        val Ct = Cipher.doFinal(Plain)
+        val CipherInst = Cipher.getInstance("AES/GCM/NoPadding")
+        CipherInst.init(Cipher.ENCRYPT_MODE, Secret())
+        val Iv = CipherInst.iv
+        val Ct = CipherInst.doFinal(Plain)
         return Iv + Ct
     }
 
@@ -118,15 +106,14 @@ object VaultKeystore {
         require(Blob.size > 12) { "Encrypted vault key is damaged" }
         val Iv = Blob.copyOfRange(0, 12)
         val Ct = Blob.copyOfRange(12, Blob.size)
-        val Cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        Cipher.init(Cipher.DECRYPT_MODE, Secret(), GCMParameterSpec(GcmTagBits, Iv))
-        return Cipher.doFinal(Ct)
+        val CipherInst = Cipher.getInstance("AES/GCM/NoPadding")
+        CipherInst.init(Cipher.DECRYPT_MODE, Secret(), GCMParameterSpec(GcmTagBits, Iv))
+        return CipherInst.doFinal(Ct)
     }
 
-    /** Encode for diagnostics only — never log the raw key. */
     fun Fingerprint(): String {
-        val Key = LoadOrCreateVaultKey()
-        val Digest = java.security.MessageDigest.getInstance("SHA-256").digest(Key)
+        val KeyBytes = LoadOrCreateVaultKey()
+        val Digest = java.security.MessageDigest.getInstance("SHA-256").digest(KeyBytes)
         return Base64.encodeToString(Digest, Base64.NO_WRAP).take(16)
     }
 }
