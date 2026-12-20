@@ -1118,6 +1118,36 @@ fn sloping_water_preserves_primitive_cuts_between_distant_edits() {
 }
 
 #[test]
+fn distant_water_islands_preserve_rotated_shore_moments() {
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..65 {
+        let base = vertices.len();
+        for [x,y,z] in [[-4,8,-4],[4,8,-4],[4,16,-4],[-4,8,4],[4,8,4],[4,16,4]] {
+            vertices.push([x + 12*i,y,z]);
+        }
+        for face in [[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]] {
+            triangles.push(face.map(|j| base+j));
+        }
+    }
+    let (_lua,ctx,_) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":vertices,"triangles":triangles}}
+    })]);
+    // The water clips local Y and Z at their midpoints. About local X
+    // the wet prism has unit-mass inertia (1² + 1²)/12.
+    let h = 0.5_f64.sqrt();
+    let r = [h,-h,0.,h,h,0.,0.,0.,1.];
+    let wet = geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",[-2.*h,12.-2.*h,3.],[2.*h,12.+2.*h,5.],false,None,None,
+        Some(([0.,12.,4.],r,[1.;3],1)),None,Some([h,h,0.]),None);
+    assert!((wet.fraction-0.25).abs()<1e-10,"{wet:?}");
+    assert!(len3(sub3(wet.center,[h/2.,12.-h/2.,3.5]))<1e-10,"{wet:?}");
+    assert!(len3(sub3(wet.spin_load.unwrap(),[h/6.,h/6.,0.]))<1e-10,"{wet:?}");
+}
+
+#[test]
 fn sloping_water_shell_local_buoyancy_and_sensor() {
     let (lua,ctx,_) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,

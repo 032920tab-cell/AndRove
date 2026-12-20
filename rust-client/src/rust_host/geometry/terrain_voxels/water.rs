@@ -2201,6 +2201,15 @@ pub(crate) fn sample_bounds(
             if cost == 0 {
                 if let Some(cut) = plane_cut(high,true) { return cut; }
                 if !sensor {
+                    // Spend the face budget on the nearby shore, not distant
+                    // islands. Aligned boxes already use indexed columns.
+                    let needs_shape = sphere.is_some() || cylinder_axis.is_some()
+                        || oriented.is_some() || mesh.is_some();
+                    let local = if needs_shape && shell.faces.len() > 128 {
+                        shell.local_shore(scale3(add3(min,max),0.5),scale3(size,0.5))
+                            .filter(|shore| shore.faces.len() < shell.faces.len())
+                    } else { None };
+                    let shell = local.as_ref().unwrap_or(shell);
                     if let Some((center,r))=sphere {
                         if let Some(wet)=sphere::shell(shell,center,r,omega) { return wet; }
                     }
