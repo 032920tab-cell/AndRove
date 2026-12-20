@@ -72,26 +72,24 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let expected = workspace(ctx, character.as_deref().unwrap());
     let actual = workspace(ctx, &watch.part);
     let live = ctx.borrow().nodes.is_live(&watch.part);
-    if let Some(delta) = watch.pending.get().filter(|_| live && actual.is_some() && actual == expected) {
-        if let Some(frame) = property(ctx, &watch.part, "CFrame").ok()
-            .and_then(|v| cframe_from_json(&v).ok())
-            .filter(|f| crate::physics_sender::validate_rotation(f.rotation))
-        {
-            let offset = crate::movement_math::part_offset(&frame.rotation, delta);
-            world::set_engine_property(ctx, &watch.humanoid, "WalkToPoint", json!({"$vector3":offset}), None)?;
-            watch.pending.set(None);
-        }
+    let available = live && actual.is_some() && actual == expected;
+    let use_received = available && watch.received
+        && world::raw_property_origin(ctx, &watch.part, "CFrame").ok().as_deref() != Some("local");
+    // Bind the offset and report the override from the same validated pose.
+    let frame = if available && (!use_received || watch.pending.get().is_some()) {
+        property(ctx, &watch.part, "CFrame").ok().and_then(|v| cframe_from_json(&v).ok())
+            .filter(|v| v.rotation_known && v.position.iter().all(|x| x.is_finite() && x.abs()<1e9)
+                && crate::physics_sender::validate_rotation(v.rotation))
+            .map(|v| (v.position, v.rotation))
+    } else { None };
+    if let (Some(delta), Some((_, rotation))) = (watch.pending.get(), frame) {
+        let offset = crate::movement_math::part_offset(&rotation, delta);
+        world::set_engine_property(ctx, &watch.humanoid, "WalkToPoint", json!({"$vector3":offset}), None)?;
+        watch.pending.set(None);
     }
-    let local = !watch.received || world::raw_property_origin(ctx, &watch.part, "CFrame").ok().as_deref() == Some("local");
-    let saved = if live && actual.is_some() && actual == expected && !local {
+    let saved = if use_received {
         Sample::Received
     } else {
-        let frame = if live && actual.is_some() && actual == expected {
-            property(ctx, &watch.part, "CFrame").ok().and_then(|v| cframe_from_json(&v).ok())
-                .filter(|v| v.rotation_known && v.position.iter().all(|x| x.is_finite() && x.abs()<1e9)
-                    && crate::physics_sender::validate_rotation(v.rotation))
-                .map(|v| (v.position, v.rotation))
-        } else { None };
         let revision = ["CFrame","ReplicationPV","Position","Orientation","Rotation"].iter()
             .filter_map(|key| world::get_property_revision(ctx,&watch.part,key)).max().unwrap_or(0);
         Sample::Override { pose: frame, workspace: expected, revision }

@@ -874,7 +874,9 @@ fn humanoid_move_to(
                     target = [0.; 3];
                 } else {
                     let delta = std::array::from_fn(|i| target[i] - position[i]);
-                    if let Ok(frame) = frame_with_rotation(raw, position) {
+                    if let Some(frame) = frame_with_rotation(raw, position).ok()
+                        .filter(|f| crate::physics_sender::validate_rotation(f.rotation))
+                    {
                         target = crate::movement_math::part_offset(&frame.rotation, delta);
                     } else {
                         target = delta;

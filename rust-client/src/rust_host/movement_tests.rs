@@ -625,6 +625,32 @@ fn humanoid_move_and_move_to_preserve_local_intent_shapes() {
 }
 
 #[test]
+fn move_to_rejects_degenerate_bases_until_a_valid_rotation_arrives() {
+    let (lua, world) = runtime();
+    for (sequence, rotation) in [
+        (12, [0; 9]),
+        (13, [1,0,0, 0,2,0, 0,0,1]),
+        (14, [1,0,0, 0,0,-1, 0,1,0]),
+    ] {
+        world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+            {"kind":"set","sequence":sequence,"id":"loose","fields":{
+                "CFrame":{"$cframe":{"position":[7,2,-3],"rotation":rotation}}
+            }}
+        ]}), None).unwrap();
+        if sequence == 12 {
+            lua.load("workspace.Character.Humanoid:MoveTo(Vector3.new(7,4,-3), workspace.Loose)").exec().unwrap();
+            let commands = world.borrow_mut().effects.remove("movement_intents").unwrap();
+            assert_eq!(commands[0]["vector"], json!([0.,2.,0.]));
+            assert_eq!(commands[0]["pending_rotation"], true);
+        }
+        super::flush_move_to_target(&lua, &world).unwrap();
+        let point = world::get_property(&world, "hum", "WalkToPoint").unwrap();
+        let expected = if sequence == 14 { [0.,0.,-2.] } else { [0.,2.,0.] };
+        assert_eq!(point["$vector3"], json!(expected));
+    }
+}
+
+#[test]
 fn move_to_streaming_part_keeps_displacement_until_rotation_arrives() {
     let (lua, world) = runtime();
     world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[
