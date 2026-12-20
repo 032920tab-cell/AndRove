@@ -709,54 +709,42 @@ impl InputState {
     }
 }
 
+const INPUT_FIELDS: [&str;5] = ["UserInputType","KeyCode","Position","Delta","UserInputState"];
+
 fn write_input_object(lua: &Lua, ctx: &WorldRef, id: &str, type_value: Json,
-    key_value: Json, state_name: &str, event: &Json) -> mlua::Result<()> {
-    let mut node = Node {
-        id: id.to_owned(),
-        class_name: "InputObject".into(),
-        name: "InputObject".into(),
-        parent: None,
-        destroyed: false,
-        parent_locked: false,
-        server_owned: false,
-        received_creation_complete: false,
-        attributes_known: true,
-        collection_tags_known: true,
-        projected: None,
-        data: crate::rust_host::world::NodeData {
-            properties: Default::default(),
-            local_overrides: Default::default(),
-            attributes: Default::default(),
-            revisions: Default::default(),
-            local_revision: 0,
-            collection_tags: Default::default(),
+    key_value: Json, state_name: &str, event: &Json) -> mlua::Result<u8> {
+    let vector = |key: &str| json!({"$vector3":event.get(key).cloned().unwrap_or_else(||json!([0,0,0]))});
+    let fields = [type_value,key_value,vector("position"),vector("delta"),
+        enum_json_lua(lua,"UserInputState",state_name)?];
+    let mut w = ctx.borrow_mut();
+    if w.nodes.live_class_name(id)==Some("InputObject") && w.nodes.server_owned(id)==Some(false) {
+        let data = w.nodes.data_mut(id).ok_or_else(||mlua::Error::runtime("Input unavailable"))?;
+        let mut changed = 0;
+        for (i,(key,value)) in INPUT_FIELDS.into_iter().zip(fields).enumerate() {
+            if data.local_overrides.get(key).or_else(||data.properties.get(key))!=Some(&value) {
+                changed |= 1<<i;
+            }
+            data.local_overrides.remove(key);
+            if data.properties.get(key)!=Some(&value) {
+                data.properties.insert(key.into(),value);
+            }
         }
-        .pack(),
-    };
-    node.properties.insert("UserInputType".into(), type_value);
-    node.properties.insert("KeyCode".into(), key_value);
-    node.properties.insert(
-        "UserInputState".into(),
-        enum_json_lua(lua, "UserInputState", state_name)?,
-    );
-    node.properties.insert(
-        "Position".into(),
-        event
-            .get("position")
-            .cloned()
-            .map(|a| json!({"$vector3":a}))
-            .unwrap_or(json!({"$vector3":[0,0,0]})),
-    );
-    node.properties.insert(
-        "Delta".into(),
-        event
-            .get("delta")
-            .cloned()
-            .map(|a| json!({"$vector3":a}))
-            .unwrap_or(json!({"$vector3":[0,0,0]})),
-    );
-    ctx.borrow_mut().nodes.insert(id.to_owned(), node);
-    Ok(())
+        return Ok(changed);
+    }
+    if w.nodes.contains_key(id) {
+        return Err(mlua::Error::runtime("Input identity unavailable"));
+    }
+    let mut data = world::NodeData::default();
+    for (key,value) in INPUT_FIELDS.into_iter().zip(fields) {
+        data.properties.insert(key.into(),value);
+    }
+    w.nodes.insert(id.to_owned(),Node {
+        id:id.to_owned(), class_name:"InputObject".into(), name:"InputObject".into(),
+        parent:None, destroyed:false, parent_locked:false, server_owned:false,
+        received_creation_complete:false, attributes_known:true, collection_tags_known:true,
+        projected:None, data:data.pack(),
+    });
+    Ok(0)
 }
 
 fn get_input(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
@@ -1016,6 +1004,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
         let input_tag = enum_json_lua(lua, "UserInputType", &input_type)?;
         let key_tag = enum_json_lua(lua, "KeyCode", key_name)?;
         let id;
+        let changed;
         let (old_type, old_preferred);
         let mut connected = false;
         let mut stick_direction = None;
@@ -1088,7 +1077,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 s.next_id = s.next_id.saturating_add(1);
                 format!("__input_{}", s.next_id)
             };
-            write_input_object(lua,ctx,&id,input_tag.clone(),key_tag.clone(),&state_name,&event)?;
+            changed=write_input_object(lua,ctx,&id,input_tag.clone(),key_tag.clone(),&state_name,&event)?;
             if let Some((slot, code)) = controller {
                 let pad = s.gamepads.entry(slot).or_default();
                 // A held stick produces Change events even while chat owns
@@ -1203,6 +1192,14 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
         }
         let mut args = MultiValue::new();
         args.push_back(world::instance(lua, ctx, &id)?);
+        // Deliver after the contact map and device samples are committed.
+        if changed!=0 && super::signals::has_instance_signals(lua,ctx,&id) {
+            for (i,key) in INPUT_FIELDS.into_iter().enumerate() {
+                if changed & (1<<i)!=0 {
+                    world::emit_property_changed_direct(lua,ctx,&id,key)?;
+                }
+            }
+        }
         args.push_back(Value::Boolean(
             event
                 .get("processed")
@@ -1806,13 +1803,17 @@ fn pointer_action(lua: &Lua, ctx: &WorldRef, payload: &Json) -> mlua::Result<()>
             .ok_or_else(|| mlua::Error::runtime("GUI pointer input unavailable"))?;
         state.released.push(input.clone());
         let phase = if cancel { "Cancel" } else { "End" };
-        if let Some(node) = ctx.borrow_mut().nodes.get_mut(&input) {
-            node.properties.insert("UserInputState".into(),enum_json_lua(lua,"UserInputState",phase)?);
+        let [x,y]=state.gui_pointer_position;
+        drop(state);
+        let value=enum_json_lua(lua,"UserInputState",phase)?;
+        if world::get_property(ctx,&input,"UserInputState")? != value {
+            world::set_engine_property(ctx,&input,"UserInputState",value,None)?;
+            world::emit_property_changed_direct(lua,ctx,&input,"UserInputState")?;
         }
         if !world::is_a(ctx, id, "GuiObject") {
             return Ok(());
         }
-        (state.gui_pointer_position[0], state.gui_pointer_position[1], input)
+        (x,y,input)
     };
     gui::interaction::press(lua, ctx, id, down)?;
     if down {

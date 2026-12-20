@@ -37,6 +37,46 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn held_inputs_notify_changed_fields_and_keep_script_metadata() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=install(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    let send=|phase:&str,z:f64| {
+        input::action(&lua,&ctx,&json!([{"phase":phase,"input_type":"Gamepad1",
+            "key_code":"ButtonR2","position":[0,0,z]}]))?;
+        let report=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+        assert!(report.errors.is_empty(),"{:?}",report.errors);
+        Ok::<_,mlua::Error>(())
+    };
+    send("begin",0.25)?;
+    lua.load(r#"
+        trigger=uis:GetGamepadState("Gamepad1")[1]
+        trigger:SetAttribute("Gesture",7)
+        changes,states={},{}
+        trigger.Changed:Connect(function(k) changes[k]=(changes[k] or 0)+1 end)
+        trigger:GetPropertyChangedSignal("UserInputState"):Connect(function()
+            table.insert(states,trigger.UserInputState.Name)
+            pressed=uis:IsGamepadButtonDown("Gamepad1",Enum.KeyCode.ButtonR2)
+        end)
+    "#).exec()?;
+    send("change",0.5)?;
+    lua.load(r#"
+        assert(states[1]=="Change" and pressed,"missing trigger change")
+        assert(trigger:GetAttribute("Gesture")==7)
+    "#).exec()?;
+    send("change",0.75)?;
+    send("end",0.)?;
+    lua.load(r#"
+        assert(#states==2 and states[2]=="End" and not pressed)
+        assert(changes.Position==3 and changes.Delta==1 and changes.UserInputState==2)
+        assert(not changes.KeyCode and not changes.UserInputType)
+        assert(trigger:GetAttribute("Gesture")==7)
+    "#).exec()
+}
+
+#[test]
 fn gamepad_deltas_follow_delivered_samples_per_control_and_slot() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();
