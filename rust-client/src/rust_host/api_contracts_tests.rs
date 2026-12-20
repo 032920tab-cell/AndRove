@@ -990,6 +990,35 @@ fn status_queries_use_session_values_and_independent_memory_counters() -> Result
 }
 
 #[test]
+fn test_service_session_clock_restarts_and_stays_stopped() -> Result<()> {
+    let (lua, _w) = setup()?;
+    lua.load(r#"
+        local t=game:GetService("TestService")
+        t:StartTestSession()
+        t:StopTestSession()
+        local finished=t:ScopeTime().Elapsed
+        assert(finished>=0)
+        assert(t:getTestSessionProviderStats("Runner").Elapsed==finished)
+        t:StartTestSession()
+        local current=t:ScopeTime().Elapsed
+        assert(current>=0,"previous stop time leaked into the new session")
+        local stats=t:getTestSessionProviderStats("Runner")
+        assert(stats.Active and stats.Elapsed>=current)
+        t:Done()
+        local done=t:ScopeTime().Elapsed
+        t:Done()
+        assert(t:ScopeTime().Elapsed==done)
+        t:StopTestSession()
+        assert(t:ScopeTime().Elapsed==done,"stopping an already finished session changed its duration")
+        t:StartTestSession()
+        assert(not pcall(t.Fail,t,"failed session"))
+        local failed=t:ScopeTime().Elapsed
+        t:StopTestSession()
+        assert(t:ScopeTime().Elapsed==failed and t.ErrorCount==1)
+    "#).exec()
+}
+
+#[test]
 fn test_service_controls_reflect_live_properties_across_sessions() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

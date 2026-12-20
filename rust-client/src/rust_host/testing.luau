@@ -247,7 +247,12 @@ function M.RunTestsAsync(o,filter)
     return result("TestRunResult",r)
 end
 
-function M.Done(o) internal(o).done=os.clock() end
+function M.Done(o)
+    local s=internal(o)
+    -- StopTestSession also calls Done. Teardown after Done or Fail
+    -- must not extend the measured duration of a finished session.
+    if not s.done then s.done=os.clock() end
+end
 function M.Checkpoint(o,text,source,line) o:Message(text,source,line) end
 function M.Error(o,text,source,line) bump(o,"ErrorCount"); o:Message(text,source,line) end
 function M.Fail(o,text,source,line) M.Error(o,text,source,line); M.Done(o); error(text,2) end
