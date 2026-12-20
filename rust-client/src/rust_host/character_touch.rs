@@ -247,20 +247,36 @@ pub(super) fn has_contacts(lua: &Lua, uid: u64) -> bool {
     lua.app_data_ref::<ActiveContacts>().is_some_and(|active| active.world == uid && !active.pairs.is_empty())
 }
 
-/// Count the last sample only. Polling here would invent new contacts
-/// between physics steps and repeat the geometry scan on every stats read.
+#[derive(Default)]
+pub(super) struct CountCache(std::cell::Cell<Option<([u64; 8], i64)>>);
+
+// Event history only covers subscribed endpoints. Count the complete
+// live set on demand without subscribing or retaining a second pair set.
 pub(super) fn additional_contacts(
-    lua: &Lua, w: &world::World, workspace: &str, solver: Option<&ContactPairs>,
+    lua: &Lua, ctx: &world::WorldRef, workspace: &str, solver: Option<(&ContactPairs, &CountCache)>,
 ) -> i64 {
-    let Some(active) = lua.app_data_ref::<ActiveContacts>() else { return 0 };
-    if active.world != w.uid || w.services.get("Workspace").map(String::as_str) != Some(workspace) {
+    let w=ctx.borrow();
+    if w.services.get("Workspace").map(String::as_str) != Some(workspace) || world::uses_actor_namespace(ctx) {
         return 0;
     }
-    active.pairs.iter().filter(|pair| {
-        !solver.is_some_and(|pairs| pairs.contains(*pair))
-            && local_physics::in_world_root_except(w, &pair.0, workspace, None)
-            && local_physics::in_world_root_except(w, &pair.1, workspace, None)
-    }).count() as i64
+    let movers=lua.app_data_ref::<OwnedMovers>().filter(|m|m.world==w.uid).map_or(0,|m|m.ids.len());
+    if movers==0 && w.snapshot.get("local_player").and_then(|v|v.as_str()).is_none() {return 0;}
+    let stamp=[w.uid,w.nodes.nonvisual_epoch(),w.snapshot_revision,w.joint_topology_revision,
+        w.snapshot.workspace_revision,w.sequence,movers as u64,solver.map_or(0,|(s,_)|s.len() as u64)];
+    drop(w);
+    let cached=match solver {
+        Some((_,cache))=>cache.0.get(),
+        None=>lua.app_data_ref::<CountCache>().and_then(|cache|cache.0.get()),
+    };
+    if let Some((key,n))=cached {
+        if key==stamp {return n;}
+    }
+    let mut count=0;
+    sample_into(lua,ctx,&BTreeSet::new(),Contacts::Count(solver.map(|(s,_)|s),&mut count));
+    let value=Some((stamp,count));
+    if let Some((_,cache))=solver {cache.0.set(value);}
+    else {lua.set_app_data(CountCache(std::cell::Cell::new(value)));}
+    count
 }
 
 pub(super) fn retain_contacts(lua: &Lua, uid: u64, member: impl Fn(&str) -> bool) {
@@ -442,11 +458,20 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
 enum Contacts<'a> {
     Events(&'a mut ActiveContacts),
     Poll(&'a str, &'a mut Vec<String>),
+    Count(Option<&'a ContactPairs>, &'a mut i64),
 }
 
 impl Contacts<'_> {
     fn record(&mut self, ctx: &world::WorldRef, a: &str, b: &Arc<str>, limb_a: bool, limb_b: bool) {
         match self {
+            Self::Count(solver, count) => {
+                if let Some(pairs)=solver {
+                    let Some(other)=ctx.borrow().nodes.shared_id(a) else {return};
+                    let key=if a<b.as_ref() {(other,b.clone())} else {(b.clone(),other)};
+                    if pairs.contains(&key) {return;}
+                }
+                **count+=1;
+            }
             Self::Events(active) => {
                 let Some(other) = ctx.borrow().nodes.shared_id(a) else { return };
                 if limb_a { active.limbs.insert(other.clone()); }
@@ -477,7 +502,8 @@ fn touch_groups(ctx: &world::WorldRef, workspace: &str) -> Option<geometry::Phys
 
 fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
     mut current: Contacts<'_>) -> Option<()> {
-    let poll = matches!(current,Contacts::Poll(..));
+    let count_all = matches!(current,Contacts::Count(..));
+    let poll = count_all || matches!(current,Contacts::Poll(..));
     let character = local_physics::live_driven_character(lua, ctx);
     let has_movers = lua.app_data_ref::<OwnedMovers>()
         .is_some_and(|movers| movers.world == ctx.borrow().uid && !movers.ids.is_empty());
@@ -514,7 +540,7 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         // CanQuery and CanCollide are independent of touch eligibility.
         let mut watched = Vec::new();
         for (index,(id, shape, _)) in parts.iter().enumerate() {
-            if listeners.contains(id.as_ref()) { watched.push((index,*shape)); }
+            if count_all || listeners.contains(id.as_ref()) { watched.push((index,*shape)); }
         }
         let region = (!watched.is_empty()).then(|| {
             let low = std::array::from_fn(|i| watched.iter().map(|(_,s)| s.center[i]-s.extents[i])
@@ -584,12 +610,12 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         // Sort a compact index, not the parts: the character prefix and
         // watched indices must remain stable. Expand by the largest mover
         // radius on this axis so wide or rotated bodies cannot be skipped.
-        let spatial = (parts.len() >= 64 && listeners.len() >= 16).then(|| {
+        let spatial = (parts.len() >= 64 && (count_all || listeners.len() >= 16)).then(|| {
             let axis = (0..3).max_by(|&a,&b| (max[a]-min[a]).total_cmp(&(max[b]-min[b]))).unwrap();
             let mut radius = 0.0_f64;
             let mut rows: Vec<_> = parts.iter().enumerate().map(|(index,(id,b,_))| {
                 radius = radius.max(b.extents[axis]);
-                (b.center[axis],index,listeners.contains(id.as_ref()))
+                (b.center[axis],index,count_all || listeners.contains(id.as_ref()))
             }).collect();
             rows.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
             (axis,radius+CONTACT_MARGIN,rows)
@@ -606,14 +632,18 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
                     || local_physics::read_bool(ctx,listener,"CanTouch") == Some(false) { continue; }
                 let mesh = terrain_surface(lua,ctx,listener);
                 for (index, (id, bounds, cached)) in parts.iter_mut().enumerate() {
-                    if passive && !listeners.contains(id.as_ref()) { continue; }
+                    if passive && !count_all && !listeners.contains(id.as_ref()) { continue; }
                     if !excluded(id,listener) && on_terrain(ctx,listener,id,bounds,cached,mesh.as_deref()) {
                         current.record(ctx,listener,id,false,index < character_count);
                     }
                 }
                 continue;
             }
-            let (shape,own_limb) = if let Some(&i) = known.as_ref().and_then(|m| m.get(listener)) {
+            let own_index = known.as_ref().and_then(|m| m.get(listener).copied())
+                .or_else(|| if count_all && known.is_none() {
+                    parts.iter().position(|(id,_,_)| id.as_ref()==listener)
+                } else {None});
+            let (shape,own_limb) = if let Some(i) = own_index {
                 (parts[i].1,i < character_count)
             } else {
                 if !ctx.borrow().nodes.is_live(listener)
@@ -644,6 +674,9 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
                     if passive && !listening { continue; }
                     index
                 } else if passive { watched[i].0 } else { i };
+                // Both live endpoints appear as spatial candidates. Only
+                // visit one direction when counting without a pair set.
+                if count_all && own_index.is_some_and(|i| index <= i) {continue;}
                 let (id, part_shape, cached) = &mut parts[index];
                 let part = &*id;
                 if part.as_ref() == listener || (own_limb && index < character_count) {

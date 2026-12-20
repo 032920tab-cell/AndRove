@@ -445,8 +445,8 @@ fn stats_include_character_contacts_and_drop_invalidated_pairs() {
     "#).exec().unwrap();
     pump(&lua,&ctx,&sched,2);
     let duplicate = BTreeSet::from([(Arc::from("head"), Arc::from("wall"))]);
-    assert_eq!(additional_contacts(&lua, &ctx.borrow(), "ws", Some(&duplicate)), 0);
-    assert_eq!(additional_contacts(&lua, &ctx.borrow(), "ws", None), 1);
+    assert_eq!(additional_contacts(&lua, &ctx, "ws", Some((&duplicate,&CountCache::default()))), 0);
+    assert_eq!(additional_contacts(&lua, &ctx, "ws", None), 1);
     lua.load(r#"
         assert(stats.ContactsCount == 1, tostring(stats.ContactsCount))
         assert(stats.ContactsCount == 1)
@@ -523,6 +523,8 @@ fn scattered_mover_listeners_find_passive_scenery_and_each_other() {
     let listeners = ids.iter().map(String::as_str).collect();
     let active = || sample(&lua,&ctx,&listeners).unwrap();
     let expected = BTreeSet::from([("deck".into(),"moving0".into())]);
+    let stats = || eval::<i64>(&lua,"return game:GetService('Stats').ContactsCount");
+    assert_eq!(stats(),1);
     assert_eq!(active(),expected);
     let start = Instant::now();
     for _ in 0..10 { assert_eq!(active(),expected); }
@@ -531,8 +533,11 @@ fn scattered_mover_listeners_find_passive_scenery_and_each_other() {
     let pairs = active();
     assert_eq!(pairs.len(),3);
     assert!(pairs.contains(&("moving0".into(),"moving511".into())));
+    assert_eq!(stats(),3);
     lua.load("workspace.Deck.Size=Vector3.new(4,1,3200)").exec().unwrap();
     assert_eq!(active().len(),513);
+    assert_eq!(stats(),513);
+    assert!(lua.app_data_ref::<ActiveContacts>().is_none());
 }
 
 #[test]
@@ -643,6 +648,9 @@ fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
     pump(&lua,&ctx,&sched,2);
     lua.load(r#"
         root, floor = workspace.Tester.HumanoidRootPart, workspace.Floor
+        stats=game:GetService("Stats")
+        assert(stats.ContactsCount==2,tostring(stats.ContactsCount))
+        assert(stats.ContactsCount==2)
         function check(expected)
             local a,b = root:GetTouchingParts(), floor:GetTouchingParts()
             assert((table.find(a,floor) ~= nil) == expected, "missing floor")
@@ -657,7 +665,7 @@ fn polling_contacts_needs_no_connections_and_does_not_consume_events() {
     pump(&lua,&ctx,&sched,2);
     lua.load("assert(hits==1); floor.Position=Vector3.new(0,-5,0)").exec().unwrap();
     pump(&lua,&ctx,&sched,1);
-    lua.load("check(false)").exec().unwrap();
+    lua.load("check(false); assert(stats.ContactsCount==0)").exec().unwrap();
 }
 
 #[test]
@@ -1007,6 +1015,37 @@ fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
     world::set_engine_property(&ctx,"phys","CollisionGroups",json!("Default^0^-1\\Ghost^3^-1"),None).unwrap();
     pump(&lua,&ctx,&sched,3);
     lua.load("check('Ghost',true); assert(events=='+-+-+',events)").exec().unwrap();
+}
+
+#[test]
+fn listener_free_stats_follow_group_and_membership_changes() {
+    // Keep the bottom face clear of the torso and root at Y=4.
+    let mut pad = part("pad","Pad","ws",true,[0.5;3],[0.,4.5,0.]);
+    // A noncolliding pad requires a TouchTransmitter for GetTouchingParts.
+    pad["properties"]["CanCollide"]=json!(true);
+    let (lua,ctx,_) = setup_with(true,vec![pad]);
+    let patch = |mask:&str| ctx.borrow_mut().snapshot.patch_client_data(
+        [("workspaceSettings".to_owned(),json!({"CollisionGroups":mask,"TouchesUseCollisionGroups":true}))]
+            .into_iter().collect());
+    patch("Default^0^1\\Ghost^1^2");
+    lua.load(r#"
+        local pad=workspace.Pad
+        local stats=game:GetService("Stats")
+        function check(n)
+            local parts=pad:GetTouchingParts()
+            assert(#parts==n,tostring(#parts))
+            if n==1 then assert(parts[1]==workspace.Tester.Head) end
+            assert(stats.ContactsCount==n,tostring(stats.ContactsCount))
+        end
+        check(1)
+        pad.CollisionGroup="Ghost"
+        check(0)
+    "#).exec().unwrap();
+    patch("Default^0^3\\Ghost^1^3");
+    lua.load("check(1)").exec().unwrap();
+    patch("Default^0^1\\Ghost^1^2");
+    lua.load("check(0)").exec().unwrap();
+    assert!(lua.app_data_ref::<ActiveContacts>().is_none());
 }
 
 #[test]

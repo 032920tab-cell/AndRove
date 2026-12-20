@@ -9471,11 +9471,11 @@ pub(crate) fn storage_bytes(lua: &Lua, ctx: &world::WorldRef) -> (usize, usize) 
 /// reparent either part before the next physics step refreshes the set.
 pub(crate) fn contact_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
     let w = ctx.borrow();
-    let state = lua.app_data_ref::<LocalPhysicsRef>();
-    let st = state.as_ref().and_then(|state| state.0.try_borrow().ok());
+    let state = lua.app_data_ref::<LocalPhysicsRef>().map(|s|s.0.clone());
+    let st = state.as_ref().and_then(|state| state.try_borrow().ok());
     let sample = st.as_ref().filter(|s| s.world_uid == w.uid)
         .and_then(|s| s.active_touches.get(workspace));
-    let extra = super::character_touch::additional_contacts(lua, &w, workspace, sample.map(|s| &s.pairs));
+    let extra = super::character_touch::additional_contacts(lua, ctx, workspace, sample.map(|s| (&s.pairs,&s.extra_count)));
     let Some(sample) = sample else { return extra };
     // A sample is replaced on each step. Between steps its pairs can
     // only be removed (e.g. CanTouch changes without a hierarchy edit).
@@ -9643,6 +9643,7 @@ struct ContactSample {
     boundary_hits: BTreeSet<PersistentPair>,
     pose_cursor: (u64, u64),
     live_count: std::cell::Cell<Option<(u64, usize, i64)>>,
+    extra_count: super::character_touch::CountCache,
     topology: (u64, usize),
     pairs: BTreeSet<PersistentPair>,
     controller_contacts: Vec<physics_walk::ControllerContact>,
@@ -10028,7 +10029,7 @@ fn process_touch_events(
                     && new_overlaps.contains(*pair)).cloned());
         }
         let sample = ContactSample { boundary_hits, pose_cursor:ctx.borrow().nodes.sync_cursor(), topology,
-            pairs: new_overlaps, controller_contacts, live_count: Default::default() };
+            pairs: new_overlaps, controller_contacts, live_count: Default::default(), extra_count: Default::default() };
         if let Some(slot) = st.active_touches.get_mut(world_root_id) {
             *slot = sample;
         } else {
