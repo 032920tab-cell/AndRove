@@ -77,6 +77,48 @@ fn gamepad_deltas_follow_delivered_samples_per_control_and_slot() -> mlua::Resul
 }
 
 #[test]
+fn reconnecting_idle_pads_releases_only_disconnected_samples() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let _scheduler=install(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"GamepadEnabled":true}))?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    let data=json!({"gamepadKeys":{"Gamepad1":["ButtonA"],"Gamepad2":["ButtonB","Thumbstick1"]}});
+    ctx.borrow_mut().snapshot.patch_client_data(data.as_object().unwrap().clone());
+    let device=|pad:&str,phase:&str| input::action(&lua,&ctx,&json!([{"phase":phase,"input_type":pad}]));
+    let count=||ctx.borrow().nodes.live_class_ids("InputObject").len();
+    let initial=count();
+    for keep_first in [true,false] {
+        if keep_first {
+            device("Gamepad1","connect")?;
+            lua.load("first=uis:GetGamepadState('Gamepad1')[1]").exec()?;
+        } else {
+            device("Gamepad1","disconnect")?;
+        }
+        for _ in 0..40 {
+            device("Gamepad2","connect")?;
+            lua.load(r#"
+                local samples=uis:GetGamepadState("Gamepad2")
+                assert(#samples==2 and samples[1]~=saved)
+                saved=saved or samples[1]
+            "#).exec()?;
+            device("Gamepad2","disconnect")?;
+        }
+        lua.gc_collect()?;
+        lua.gc_collect()?;
+        device("Gamepad2","connect")?;
+        lua.load(r#"
+            assert(#uis:GetGamepadState("Gamepad2")==2)
+            assert(saved.KeyCode==Enum.KeyCode.ButtonB and first.KeyCode==Enum.KeyCode.ButtonA)
+            if uis:GetGamepadConnected("Gamepad1") then assert(uis:GetGamepadState("Gamepad1")[1]==first) end
+        "#).exec()?;
+        assert!(count()<=initial+4,"{} retained samples",count()-initial);
+        device("Gamepad2","disconnect")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn gamepad_declared_keys_expose_idle_state_without_synthesizing_presses() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();

@@ -204,6 +204,9 @@ pub(super) fn connection(
     if connected {
         let mut state=data.borrow_mut();
         let existing=state.gamepads.contains_key(&index);
+        // A newly connected pad may only be queried for idle samples and
+        // never produce an input event that would normally trigger cleanup.
+        if !existing { state.sweep_released(lua,ctx)?; }
         let pad=state.gamepads.entry(index).or_default();
         if let Some((buttons,sticks,rumble))=standard {
             for key in crate::input_bridge::pad_keys(buttons,sticks) {
@@ -222,8 +225,10 @@ pub(super) fn connection(
             disconnect_all(lua, ctx, service)?;
             return update_vehicle(lua, ctx);
         }
-        if let Some(mut pad)=data.borrow_mut().gamepads.remove(&index) {
+        let mut state=data.borrow_mut();
+        if let Some(mut pad)=state.gamepads.remove(&index) {
             stop(ctx,index,&mut pad,0);
+            state.released.extend(pad.inputs.into_values().map(|sample|sample.id));
         }
     }
     update_vehicle(lua, ctx)?;
@@ -251,7 +256,14 @@ pub(super) fn disconnect_all(lua: &Lua, ctx: &WorldRef, service: &str) -> Result
         }
         (std::mem::take(&mut state.gamepads), changed)
     };
-    for (&slot,pad) in &mut disconnected { stop(ctx,slot,pad,0); }
+    {
+        let mut state=data.borrow_mut();
+        for (&slot,pad) in &mut disconnected {
+            stop(ctx,slot,pad,0);
+            let samples=std::mem::take(&mut pad.inputs);
+            state.released.extend(samples.into_values().map(|sample|sample.id));
+        }
+    }
     if preferred_changed {
         crate::rust_host::styling::query::preferred(ctx, &data.borrow().preferred);
         world::emit_property_changed(lua, ctx, service, "PreferredInput")?;
