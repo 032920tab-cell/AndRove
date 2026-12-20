@@ -37,6 +37,47 @@ fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<SchedulerRef> {
 }
 
 #[test]
+fn mouse_delta_accumulates_only_mouse_motion_and_expires_between_frames() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua,&sched)?;
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"MouseEnabled":true,"TouchEnabled":true}))?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    lua.load(r#"
+        uis.MouseBehavior=Enum.MouseBehavior.LockCenter
+        uis.MouseDeltaSensitivity=0.5
+        function expect(x,y)
+            local d=uis:GetMouseDelta()
+            assert(d.X==x and d.Y==y,tostring(d))
+        end
+    "#).exec()?;
+    let motion=|x:i32,y:i32| input::action(&lua,&ctx,&json!([{
+        "input_type":"MouseMovement","phase":"change","delta":[x,y,0]
+    }]));
+    motion(6,-8)?;
+    motion(2,2)?;
+    lua.load("expect(4,-3)").exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"input_type":"Touch","input_id":"a","phase":"begin","position":[10,10,0]},
+        {"input_type":"Touch","input_id":"a","phase":"change","position":[12,14,0],"delta":[2,4,0]},
+        {"input_type":"MouseWheel","phase":"change","delta":[0,0,1]}
+    ]))?;
+    let now=Instant::now();
+    input::step(&lua,&ctx,now,now)?;
+    lua.load("expect(4,-3); expect(4,-3)").exec()?;
+    motion(-4,0)?;
+    input::step(&lua,&ctx,now+Duration::from_millis(16),now)?;
+    lua.load("expect(-2,0)").exec()?;
+    input::step(&lua,&ctx,now+Duration::from_millis(32),now)?;
+    lua.load("expect(0,0)").exec()?;
+    motion(6,4)?;
+    input::action(&lua,&ctx,&json!([{"input_type":"Focus","phase":"end"}]))?;
+    lua.load("expect(0,0)").exec()
+}
+
+#[test]
 fn held_inputs_notify_changed_fields_and_keep_script_metadata() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();

@@ -90,6 +90,7 @@ struct InputState {
     preferred: String,
     mouse: [f32; 2],
     frame_delta: [f32; 2],
+    mouse_motion_pending: bool,
     pointer_clock: Option<Instant>,
     pointer_dt: Option<f64>,
     pinch: pinch::Tracker,
@@ -1182,12 +1183,17 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             if let Some(delta) = event
                 .get("delta")
                 .and_then(Json::as_array)
-                .filter(|a| controller.is_none() && a.len() >= 2)
+                .filter(|a| input_type=="MouseMovement" && s.window_focused && a.len()>=2)
             {
-                s.frame_delta = [
-                    delta[0].as_f64().unwrap_or(0.) as f32,
-                    delta[1].as_f64().unwrap_or(0.) as f32,
-                ];
+                if !playback && !s.mouse_motion_pending {
+                    s.frame_delta=[0.;2];
+                }
+                for i in 0..2 {
+                    s.frame_delta[i]=(s.frame_delta[i]+delta[i].as_f64().unwrap_or(0.) as f32)
+                        .clamp(f32::MIN,f32::MAX);
+                }
+                // Playback runs inside step; host events precede the frame.
+                s.mouse_motion_pending=!playback;
             }
         }
         let mut args = MultiValue::new();
@@ -1421,6 +1427,7 @@ fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,only_pad:O
         }
         gui_target=if disabled("MouseEnabled") {
             s.frame_delta=[0.;2];
+            s.mouse_motion_pending=false;
             s.gui_pointer_target.clone()
         } else {None};
     }
@@ -2657,6 +2664,11 @@ pub fn step(lua: &Lua, ctx: &WorldRef, now: Instant, _vm_started: Instant) -> ml
     {
         let state=state(lua)?;
         let mut s=state.borrow_mut();
+        // Keep host motion visible throughout the upcoming render callbacks,
+        // but never repeat it on an idle frame.
+        if !std::mem::take(&mut s.mouse_motion_pending) {
+            s.frame_delta=[0.;2];
+        }
         if let Some(previous)=s.pointer_clock.replace(now) {
             let dt=now.saturating_duration_since(previous).as_secs_f64();
             if dt>0. {s.pointer_dt=Some(dt);}
