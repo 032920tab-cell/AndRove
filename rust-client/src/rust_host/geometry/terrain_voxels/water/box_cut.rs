@@ -729,7 +729,7 @@ pub(super) fn replace_slabs(
     mut liquid: Vec<Slab>,
 ) -> Option<Vec<Slab>> {
     merge_slabs(&mut edits, 1);
-    liquid.extend(subtract_slabs(water, &edits)?);
+    liquid.extend(subtract_slabs(water, &mut edits)?);
     merge_slabs(&mut liquid, 1);
     Some(liquid)
 }
@@ -739,7 +739,7 @@ pub(super) fn replace_slabs(
 pub(super) fn union_slabs(water: Vec<Slab>, mut incoming: Vec<Slab>) -> Option<Vec<Slab>> {
     merge_slabs(&mut incoming, 1);
     if water.is_empty() { return Some(incoming); }
-    let remaining = subtract_slabs(water, &incoming)?;
+    let remaining = subtract_slabs(water, &mut incoming)?;
     if !remaining.is_empty() {
         incoming.extend(remaining);
         merge_slabs(&mut incoming, 1);
@@ -747,13 +747,48 @@ pub(super) fn union_slabs(water: Vec<Slab>, mut incoming: Vec<Slab>) -> Option<V
     Some(incoming)
 }
 
-fn subtract_slabs(mut water: Vec<Slab>, edits: &[Slab]) -> Option<Vec<Slab>> {
+fn subtract_slabs(mut water: Vec<Slab>, edits: &mut [Slab]) -> Option<Vec<Slab>> {
     merge_slabs(&mut water, 1);
     let mut next = Vec::new();
     let mut work = 32768usize;
-    for &(min, max, _) in edits {
+    // For large walks sweep along the axis with the narrowest relative
+    // edit spans. A fragment can only shrink, so once its upper edge is
+    // behind the sweep it cannot intersect a later edit.
+    let mut pending = Vec::new();
+    let mut finished = Vec::new();
+    let sweep = water.len().saturating_mul(edits.len()) > 4096;
+    let mut axis = 0;
+    if sweep {
+        if water.len() > 8192 { return None; }
+        let mut best = 0.;
+        for i in 0..3 {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            let mut span = 0.;
+            for &(a,b,_) in edits.iter() {
+                lo = lo.min(a[i]);
+                hi = hi.max(b[i]);
+                span += b[i] - a[i];
+            }
+            let score = (hi - lo) / span;
+            if score > best { best = score; axis = i; }
+        }
+        edits.sort_unstable_by(|a,b| a.0[axis].total_cmp(&b.0[axis]));
+        water.sort_unstable_by(|a,b| b.0[axis].total_cmp(&a.0[axis]));
+        pending = std::mem::take(&mut water);
+    }
+    for &(min, max, _) in edits.iter() {
+        if sweep {
+            while pending.last().is_some_and(|s| s.0[axis] < max[axis]) {
+                water.push(pending.pop().unwrap());
+            }
+        }
         work = work.checked_sub(water.len())?;
         for (mut a, mut b, sign) in water.drain(..) {
+            if sweep && b[axis] <= min[axis] {
+                finished.push((a,b,sign));
+                continue;
+            }
             if (0..3).any(|i| b[i] <= min[i] || a[i] >= max[i]) {
                 next.push((a, b, sign));
                 continue;
@@ -773,15 +808,46 @@ fn subtract_slabs(mut water: Vec<Slab>, edits: &[Slab]) -> Option<Vec<Slab>> {
                 }
             }
         }
-        if next.len() > 8192 {
+        if next.len() + finished.len() + pending.len() > 8192 {
             return None;
         }
         std::mem::swap(&mut water, &mut next);
-        if water.is_empty() {
+        if water.is_empty() && pending.is_empty() {
             break;
         }
     }
+    if sweep {
+        pending.extend(finished);
+        pending.extend(water);
+        return Some(pending);
+    }
     Some(water)
+}
+
+#[test]
+fn dense_water_strips_preserve_buoyancy_across_overlapping_grids() {
+    for axis in [0, 2] {
+        for reverse in [false, true] {
+            let mut pool = OwnedPool::default();
+            for shift in if reverse { [0.5, 0.] } else { [0., 0.5] } {
+                pool.add_grid((0..200).map(|i| {
+                    let mut lo = [0.; 3];
+                    lo[axis] = 2. * i as f64 + shift;
+                    (lo, add3(lo, [1.; 3]))
+                }).collect());
+            }
+            let mut center = [0.5; 3];
+            center[axis] = 200.;
+            let mut size = [1.; 3];
+            size[axis] = 400.;
+            let wet = pool.owned(&Default::default(), 1, center, &IDENTITY_ROT, size,
+                None, Some([0., 1., 0.])).expect("sparse overlap lost map water");
+            center[axis] -= 0.25;
+            assert!((wet.fraction - 0.75).abs() < 1e-10);
+            assert!(length3(sub3(wet.center, center)) < 1e-9);
+            assert!(wet.spin_load.unwrap()[1] > 0.);
+        }
+    }
 }
 
 #[test]
