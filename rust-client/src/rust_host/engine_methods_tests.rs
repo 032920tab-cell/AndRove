@@ -3580,6 +3580,48 @@ fn media_timelines_sample_pause_and_signal_completion() -> Result<()> {
 }
 
 #[test]
+fn offline_touch_bursts_release_unreferenced_input_objects() -> Result<()> {
+    let (lua,w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        layer=Instance.new("ScreenGui",game.Players.LocalPlayer.PlayerGui)
+        layer.IgnoreGuiInset=true
+        local button=Instance.new("TextButton",layer)
+        button.Size=UDim2.fromOffset(160,140)
+        holder=Instance.new("ObjectValue",layer)
+        local n=0
+        button.InputBegan:Connect(function(i)
+            n+=1
+            if n==1 then saved=i elseif n==2 then holder.Value=i end
+        end)
+    "#).exec()?;
+    let root = super::world::instance_id(&lua.globals().get::<mlua::Value>("layer")?).unwrap();
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({"virtualInputRoot":{"$ref":root}});
+    w.borrow_mut().snapshot["offline_sandbox"] = serde_json::json!(true);
+    let count = || w.borrow().nodes.live_class_ids("InputObject").len();
+    let initial = count();
+    lua.load(r#"
+        local adapter=game:GetService("UserInputService"):CreateVirtualInput()
+        local S=Enum.UserInputState
+        function tap(x)
+            adapter:SendTouch(1,S.Begin,v(x,40))
+            adapter:SendTouch(1,S.End,v(x,40))
+        end
+    "#).exec()?;
+    for _ in 0..3 {
+        lua.load("for x=1,64 do tap(x) end").exec()?;
+        tick(&lua,&s);
+        lua.gc_collect()?;
+        lua.gc_collect()?;
+    }
+    lua.load("tap(90)").exec()?;
+    tick(&lua,&s);
+    lua.load("assert(saved.Position.X==1 and holder.Value.Position.X==2)").exec()?;
+    assert!(count()<=initial+3,"{} input objects after GC",count()-initial);
+    Ok(())
+}
+
+#[test]
 fn offline_virtual_touch_tracks_independent_contacts_and_cancellation() -> Result<()> {
     let (lua,w) = setup()?;
     let s = scheduler_for(&lua)?;

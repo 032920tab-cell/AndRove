@@ -3,6 +3,61 @@ const STYLE: &str = "__DragStyle";
 const CONSTRAINT: &str = "__DragConstraint";
 const INPUT: &str = "Rove.InterfaceInput";
 const SOURCE: &str = include_str!("interface_input.luau");
+
+// Only track objects created by this adapter. Device sensors and real input
+// events use separate lifetimes, even when they have no Lua handle.
+pub(super) fn touch_factory(lua: &Lua, ctx: &WorldRef) -> Result<Function> {
+    let weak = std::rc::Rc::downgrade(ctx);
+    let ids = std::cell::RefCell::new(Vec::<String>::new());
+    let marker = lua.create_table()?;
+    let meta = lua.create_table()?;
+    meta.set("__mode", "v")?;
+    marker.set_metatable(Some(meta))?;
+    lua.create_function(move |lua, ()| {
+        let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+        if ctx.borrow().snapshot["offline_sandbox"] != true {
+            return Err(mlua::Error::runtime("Virtual input unavailable"));
+        }
+        // Skip scans between collections. Active gestures and queued
+        // callbacks keep a strong handle until delivery completes.
+        if !ids.borrow().is_empty() && marker.raw_get::<Value>(1)?.is_nil() {
+            let cache = world::instance_cache_table(lua, &ctx)?;
+            let mut gone = Vec::new();
+            {
+                let w = ctx.borrow();
+                for id in ids.borrow().iter() {
+                    if w.nodes.live_class_name(id) != Some("InputObject")
+                        || w.nodes.parent(id).flatten().is_some()
+                        || world::instance_belongs_to(&cache.raw_get_existing_str::<Value>(id.as_bytes())?, &ctx)
+                        || signals::has_instance_signals(lua, &ctx, id)
+                        || w.nodes.tags_of(id).is_some_and(|tags| !tags.is_empty())
+                        || !w.live_children(id).is_empty()
+                    { continue; }
+                    gone.push(id.clone());
+                }
+                super::super::pathfinding::protect_object_references(&w, "InputObject", &mut gone);
+            }
+            if !gone.is_empty() {
+                ctx.borrow_mut().forget_unreferenced_paths(&gone);
+            }
+            let w = ctx.borrow();
+            let mut ids = ids.borrow_mut();
+            ids.retain(|id| w.nodes.live_class_name(id) == Some("InputObject"));
+            if ids.capacity() > ids.len().saturating_mul(4).max(128) {
+                ids.shrink_to_fit();
+            }
+        }
+        if marker.raw_get::<Value>(1)?.is_nil() {
+            marker.raw_set(1, lua.create_table()?)?;
+        }
+        let input = world::create_internal_instance(lua, &ctx, "InputObject", None)?;
+        if let Some(id) = world::instance_id(&input) {
+            ids.borrow_mut().push(id);
+        }
+        Ok(input)
+    })
+}
+
 pub(super) fn install(ctx: &WorldRef) {
     world::register_method(
         ctx,
