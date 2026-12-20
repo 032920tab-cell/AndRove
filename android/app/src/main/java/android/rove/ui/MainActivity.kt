@@ -68,13 +68,13 @@ class ProfileAdapter(
             " · proxy ${it.Protocol.AsWire()}://${it.Host}:${it.Port}"
         }.orEmpty()
         Holder.Meta.text = "@${Profile.Name.ifBlank { "—" }} · id ${Profile.UserId} · ${Profile.Device}$ProxyBit · ${Profile.Status}"
-        Holder.ItemView.setOnClickListener { OnClick(Profile) }
+        Holder.itemView.setOnClickListener { OnClick(Profile) }
     }
 
     override fun getItemCount(): Int = Items.size
 
-    class Holder(ItemView: View) : RecyclerView.ViewHolder(ItemView) {
-        val Name: TextView = ItemView.findViewById(R.id.ProfileName)
-        val Meta: TextView = ItemView.findViewById(R.id.ProfileMeta)
+    class Holder(Row: View) : RecyclerView.ViewHolder(Row) {
+        val Name: TextView = Row.findViewById(R.id.ProfileName)
+        val Meta: TextView = Row.findViewById(R.id.ProfileMeta)
     }
 }
