@@ -12,168 +12,220 @@
         android:padding="16dp">
 
         <TextView
+            android:id="@+id/EditTitle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:paddingBottom="12dp"
-            android:text="@string/edit_profile"
+            android:text="Edit account"
             android:textColor="@color/rove_text"
-            android:textSize="22sp"
+            android:textSize="18sp"
             android:textStyle="bold" />
-
-        <com.google.android.material.textfield.TextInputLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Display name">
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/DisplayNameInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="textPersonName" />
-        </com.google.android.material.textfield.TextInputLayout>
-
-        <com.google.android.material.textfield.TextInputLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Alias">
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/AliasInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="text" />
-        </com.google.android.material.textfield.TextInputLayout>
-
-        <com.google.android.material.textfield.TextInputLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:hint="Cookie (.ROBLOSECURITY)">
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/CookieInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="textPassword" />
-        </com.google.android.material.textfield.TextInputLayout>
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingTop="16dp"
-            android:text="@string/device_section"
+            android:text="ALIAS"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <EditText
+            android:id="@+id/AliasInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@color/rove_bg2"
+            android:hint="Optional label"
+            android:inputType="text"
+            android:padding="12dp"
             android:textColor="@color/rove_text"
-            android:textSize="16sp"
-            android:textStyle="bold" />
+            android:textColorHint="@color/rove_faint" />
 
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="NOTE"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <EditText
+            android:id="@+id/NoteInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@color/rove_bg2"
+            android:gravity="top"
+            android:inputType="textMultiLine"
+            android:minLines="2"
+            android:padding="12dp"
+            android:textColor="@color/rove_text"
+            android:textColorHint="@color/rove_faint" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text=".ROBLOSECURITY"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <EditText
+            android:id="@+id/CookieInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@color/rove_well"
+            android:fontFamily="monospace"
+            android:gravity="top"
+            android:hint="Paste cookie"
+            android:inputType="textMultiLine"
+            android:minLines="3"
+            android:padding="12dp"
+            android:textColor="@color/rove_text"
+            android:textColorHint="@color/rove_faint"
+            android:textSize="12sp" />
+
+        <!-- Targeted: device for User-Agent (same idea as desktop EditAccounts) -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="DEVICE (USER-AGENT)"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
         <Spinner
             android:id="@+id/DeviceSpinner"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content" />
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:background="@color/rove_bg2"
+            android:padding="8dp" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginBottom="12dp"
+            android:background="@color/rove_line" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Proxy (this profile only)"
+                android:textColor="@color/rove_text"
+                android:textStyle="bold" />
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/ProxyEnabledSwitch"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+        </LinearLayout>
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingTop="16dp"
-            android:text="@string/proxy_section"
-            android:textColor="@color/rove_text"
-            android:textSize="16sp"
-            android:textStyle="bold" />
+            android:layout_marginTop="8dp"
+            android:text="PROTOCOL"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <Spinner
+            android:id="@+id/ProxyProtocolSpinner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/rove_bg2" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingBottom="8dp"
-            android:text="@string/proxy_hint"
-            android:textColor="@color/rove_muted"
-            android:textSize="12sp" />
-
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/ProxyEnabledSwitch"
+            android:layout_marginTop="8dp"
+            android:text="HOST / IP"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <EditText
+            android:id="@+id/ProxyHostInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="@string/proxy_enabled"
+            android:background="@color/rove_bg2"
+            android:inputType="text"
+            android:padding="12dp"
             android:textColor="@color/rove_text" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingTop="8dp"
-            android:text="@string/proxy_protocol"
-            android:textColor="@color/rove_muted" />
-
-        <Spinner
-            android:id="@+id/ProxyProtocolSpinner"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content" />
-
-        <com.google.android.material.textfield.TextInputLayout
+            android:layout_marginTop="8dp"
+            android:text="PORT"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <EditText
+            android:id="@+id/ProxyPortInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="@string/proxy_host">
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/ProxyHostInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="textUri" />
-        </com.google.android.material.textfield.TextInputLayout>
+            android:background="@color/rove_bg2"
+            android:inputType="number"
+            android:padding="12dp"
+            android:textColor="@color/rove_text" />
 
-        <com.google.android.material.textfield.TextInputLayout
+        <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="@string/proxy_port">
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/ProxyPortInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="number"
-                android:text="8080" />
-        </com.google.android.material.textfield.TextInputLayout>
-
-        <com.google.android.material.textfield.TextInputLayout
+            android:layout_marginTop="8dp"
+            android:text="USERNAME"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <EditText
+            android:id="@+id/ProxyUsernameInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="@string/proxy_username">
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/ProxyUsernameInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="text"
-                android:importantForAutofill="no" />
-        </com.google.android.material.textfield.TextInputLayout>
+            android:background="@color/rove_bg2"
+            android:inputType="text"
+            android:padding="12dp"
+            android:textColor="@color/rove_text" />
 
-        <com.google.android.material.textfield.TextInputLayout
+        <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="@string/proxy_password">
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/ProxyPasswordInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="textPassword"
-                android:importantForAutofill="no" />
-        </com.google.android.material.textfield.TextInputLayout>
-
-        <com.google.android.material.textfield.TextInputLayout
+            android:layout_marginTop="8dp"
+            android:text="PASSWORD"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <EditText
+            android:id="@+id/ProxyPasswordInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="@string/proxy_path">
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/ProxyPathInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:inputType="textUri" />
-        </com.google.android.material.textfield.TextInputLayout>
+            android:background="@color/rove_bg2"
+            android:inputType="textPassword"
+            android:padding="12dp"
+            android:textColor="@color/rove_text" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="PATH (optional)"
+            android:textColor="@color/rove_faint"
+            android:textSize="11sp" />
+        <EditText
+            android:id="@+id/ProxyPathInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/rove_bg2"
+            android:inputType="text"
+            android:padding="12dp"
+            android:textColor="@color/rove_text" />
 
         <com.google.android.material.checkbox.MaterialCheckBox
             android:id="@+id/ProxyRemoteDnsCheck"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:checked="true"
-            android:text="@string/proxy_remote_dns"
-            android:textColor="@color/rove_text" />
+            android:layout_marginTop="8dp"
+            android:text="Resolve DNS through proxy"
+            android:textColor="@color/rove_muted" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/SaveButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="@string/save" />
+            android:layout_marginTop="20dp"
+            android:text="Save"
+            android:textAllCaps="false" />
     </LinearLayout>
 </ScrollView>

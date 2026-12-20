@@ -1,9 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="rove_bg">#121214</color>
-    <color name="rove_surface">#1C1C1F</color>
-    <color name="rove_accent">#F5A623</color>
-    <color name="rove_text">#F2F2F2</color>
-    <color name="rove_muted">#9A9AA0</color>
-    <color name="ic_launcher_background">#121214</color>
+    <!-- From Rove desktop aurora theme (desktop/src/styles/app.css) -->
+    <color name="rove_bg">#0E0E16</color>
+    <color name="rove_bg2">#161620</color>
+    <color name="rove_bg3">#1C1B27</color>
+    <color name="rove_raised">#292338</color>
+    <color name="rove_well">#0A0A11</color>
+    <color name="rove_text">#F2EFF7</color>
+    <color name="rove_muted">#9B96A8</color>
+    <color name="rove_faint">#6E6A7A</color>
+    <color name="rove_accent">#A78BFA</color>
+    <color name="rove_line">#2A2736</color>
+    <color name="rove_surface">#161620</color>
 </resources>

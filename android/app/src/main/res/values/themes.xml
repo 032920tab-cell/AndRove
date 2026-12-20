@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Rove" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#F5A623</item>
-        <item name="colorSecondary">#2A2A2E</item>
-        <item name="android:statusBarColor">#121214</item>
-        <item name="android:navigationBarColor">#121214</item>
-        <item name="android:windowBackground">#121214</item>
+        <item name="colorPrimary">@color/rove_accent</item>
+        <item name="colorOnPrimary">@color/rove_bg</item>
+        <item name="colorSecondary">@color/rove_raised</item>
+        <item name="android:statusBarColor">@color/rove_bg</item>
+        <item name="android:navigationBarColor">@color/rove_bg</item>
+        <item name="android:windowBackground">@color/rove_bg</item>
+        <item name="android:textColorPrimary">@color/rove_text</item>
+        <item name="android:textColorSecondary">@color/rove_muted</item>
+        <item name="colorSurface">@color/rove_bg2</item>
     </style>
 </resources>

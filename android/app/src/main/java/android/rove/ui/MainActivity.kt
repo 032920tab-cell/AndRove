@@ -13,18 +13,23 @@ import android.rove.R
 import android.rove.RoveApp
 import android.rove.model.Profile
 
+/**
+ * Accounts list — same role as desktop Accounts page (list + add + open edit).
+ */
 class MainActivity : AppCompatActivity() {
     private lateinit var ProfileList: RecyclerView
+    private lateinit var EmptyHint: TextView
     private lateinit var Adapter: ProfileAdapter
 
     override fun onCreate(SavedInstanceState: Bundle?) {
         super.onCreate(SavedInstanceState)
         setContentView(R.layout.activity_main)
         ProfileList = findViewById(R.id.ProfileList)
+        EmptyHint = findViewById(R.id.EmptyHint)
         Adapter = ProfileAdapter { Profile ->
-            val Intent = Intent(this, ProfileEditActivity::class.java)
-            Intent.putExtra(ProfileEditActivity.ExtraProfileId, Profile.Id)
-            startActivity(Intent)
+            val Next = Intent(this, ProfileEditActivity::class.java)
+            Next.putExtra(ProfileEditActivity.ExtraProfileId, Profile.Id)
+            startActivity(Next)
         }
         ProfileList.layoutManager = LinearLayoutManager(this)
         ProfileList.adapter = Adapter
@@ -35,8 +40,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val Store = (application as RoveApp).Profiles
-        Adapter.Submit(Store.ListAll())
+        val List = (application as RoveApp).Profiles.ListAll()
+        Adapter.Submit(List)
+        EmptyHint.visibility = if (List.isEmpty()) View.VISIBLE else View.GONE
     }
 }
 
@@ -51,29 +57,24 @@ class ProfileAdapter(
     }
 
     override fun onCreateViewHolder(Parent: ViewGroup, ViewType: Int): Holder {
-        val View = LayoutInflater.from(Parent.context).inflate(R.layout.item_profile, Parent, false)
-        return Holder(View)
+        val Row = LayoutInflater.from(Parent.context).inflate(R.layout.item_profile, Parent, false)
+        return Holder(Row)
     }
 
     override fun onBindViewHolder(Holder: Holder, Position: Int) {
         val Profile = Items[Position]
-        Holder.Label.text = Profile.Label()
-        Holder.Meta.text = "@${Profile.Name} · ${Profile.UserId} · ${Profile.Status} · ${Profile.Device}"
-        val Proxy = Profile.Proxy
-        if (Proxy != null && Proxy.Enabled) {
-            Holder.ProxyBadge.visibility = View.VISIBLE
-            Holder.ProxyBadge.text = "proxy · ${Proxy.Protocol.AsWire()}://${Proxy.Host}:${Proxy.Port}"
-        } else {
-            Holder.ProxyBadge.visibility = View.GONE
-        }
-        Holder.itemView.setOnClickListener { OnClick(Profile) }
+        Holder.Name.text = Profile.Label()
+        val ProxyBit = Profile.Proxy?.takeIf { it.Enabled }?.let {
+            " · proxy ${it.Protocol.AsWire()}://${it.Host}:${it.Port}"
+        }.orEmpty()
+        Holder.Meta.text = "@${Profile.Name.ifBlank { "—" }} · id ${Profile.UserId} · ${Profile.Device}$ProxyBit · ${Profile.Status}"
+        Holder.ItemView.setOnClickListener { OnClick(Profile) }
     }
 
     override fun getItemCount(): Int = Items.size
 
     class Holder(ItemView: View) : RecyclerView.ViewHolder(ItemView) {
-        val Label: TextView = ItemView.findViewById(R.id.ProfileLabel)
+        val Name: TextView = ItemView.findViewById(R.id.ProfileName)
         val Meta: TextView = ItemView.findViewById(R.id.ProfileMeta)
-        val ProxyBadge: TextView = ItemView.findViewById(R.id.ProfileProxyBadge)
     }
 }
