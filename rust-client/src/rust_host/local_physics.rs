@@ -9962,8 +9962,9 @@ fn process_touch_events(
         }
         let mut departures=Vec::new();
         for pair in previous.difference(&new_overlaps) {
-            if visits.separated.contains(pair) {
-                // Already apart before the step: dispatch before time-zero entries.
+            if visits.separated.contains(pair) || suppress(&pair.0, &pair.1) {
+                // A changed group matrix can retire a pair at frame start
+                // even when neither endpoint moved. End it before new entries.
                 departures.push((f64::NEG_INFINITY,false,pair.clone()));
             } else if let Some(visit)=transient.get(pair) {
                 departures.push((visit.3,false,pair.clone()));
@@ -16611,6 +16612,50 @@ mod tests {
                 assert(#hits==1 and hits[1]==valid)
             end
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn stationary_sensor_switch_ends_filtered_contact_before_replacement() {
+        for mode in ["matrix","membership","touch"] {
+            let (lua,ctx,sched)=setup_world(Vec::new());
+            let matrix = |groups| world::set_engine_property(&ctx,"ws","CollisionGroups",json!(groups),None).unwrap();
+            matrix("Default^0^1\\Ghost^1^2");
+            world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(mode!="touch"),None).unwrap();
+            lua.globals().set("mode",mode).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local function part(name,anchored)
+                    local p=Instance.new("Part",workspace)
+                    p.Name=name
+                    p.Anchored=anchored
+                    p.CanCollide=false
+                    p.Size=Vector3.one
+                    p.Position=Vector3.yAxis*30
+                    return p
+                end
+                a,b,p=part("A",true),part("B",true),part("P",false)
+                b.CollisionGroup="Ghost"
+                if mode=="touch" then b.CanTouch=false end
+                seen=""
+                p.Touched:Connect(function(o) seen..="+"..o.Name end)
+                p.TouchEnded:Connect(function(o) seen..="-"..o.Name end)
+                workspace:StepPhysics(.004,{p})
+                assert(#p:GetTouchingParts()==1 and p:GetTouchingParts()[1]==a)
+            "#).exec().unwrap();
+            match mode {
+                "matrix"=>matrix("Default^0^2\\Ghost^1^3"),
+                "membership"=>lua.load("p.CollisionGroup='Ghost'").exec().unwrap(),
+                _=>lua.load("a.CanTouch=false; b.CanTouch=true").exec().unwrap(),
+            }
+            lua.load(r#"
+                workspace:StepPhysics(.004,{p})
+                assert(#p:GetTouchingParts()==1 and p:GetTouchingParts()[1]==b)
+                workspace:StepPhysics(.004,{p})
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty());
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),"+A-A+B","{mode}");
+        }
     }
 
     #[test]

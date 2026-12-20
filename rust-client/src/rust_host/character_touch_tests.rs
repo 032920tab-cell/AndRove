@@ -1010,6 +1010,33 @@ fn numeric_sensor_groups_follow_received_membership_and_service_edits() {
 }
 
 #[test]
+fn character_filter_swap_retires_previous_sensor_before_new_entry() {
+    let (lua, ctx, sched) = setup(true);
+    world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();
+    world::set_engine_property(&ctx,"ws","TouchesUseCollisionGroups",json!(true),None).unwrap();
+    lua.load(r#"
+        root=workspace.Tester.HumanoidRootPart
+        seen=""
+        for _,name in {"A","B"} do
+            local pad=Instance.new("Part",workspace)
+            pad.Name=name
+            pad.Anchored=true
+            pad.CanCollide=false
+            pad.Position=root.Position
+            if name=="B" then pad.CollisionGroup="Ghost" end
+            pad.Touched:Connect(function(p) if p==root then seen..="+"..name end end)
+            pad.TouchEnded:Connect(function(p) if p==root then seen..="-"..name end end)
+        end
+    "#).exec().unwrap();
+    pump(&lua,&ctx,&sched,2);
+    for (group, expected) in [("Ghost","+A-A+B"),("Default","+A-A+B-B+A")] {
+        world::set_engine_property(&ctx,"hrp","CollisionGroup",json!(group),None).unwrap();
+        pump(&lua,&ctx,&sched,2);
+        assert_eq!(eval::<String>(&lua,"return seen"),expected);
+    }
+}
+
+#[test]
 fn live_character_queries_and_events_follow_collision_group_changes() {
     let (lua, ctx, sched) = setup(true);
     world::set_engine_property(&ctx,"ws","CollisionGroups",json!("Default^0^1\\Ghost^1^2"),None).unwrap();

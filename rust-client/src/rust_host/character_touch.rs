@@ -411,7 +411,19 @@ pub(super) fn step(lua: &Lua, ctx: &world::WorldRef) -> mlua::Result<()> {
         departed.retain(keep);
     }
     let began: Vec<_> = current.pairs.difference(&previous).cloned().collect();
-    let ended: Vec<_> = previous.difference(&current.pairs).cloned().collect();
+    let mut ended: Vec<_> = previous.difference(&current.pairs).cloned().collect();
+    // Filtering takes effect before motion. Classify against this frame's
+    // matrix before any callback can change membership again.
+    if !began.is_empty() && !ended.is_empty() {
+        let workspace = ctx.borrow().services.get("Workspace").cloned();
+        if let Some(groups) = workspace.and_then(|id| touch_groups(ctx, &id)) {
+            ended.retain(|(a,b)| {
+                if !groups.excludes(a,b) { return true; }
+                departed.push((a.clone(), b.clone()));
+                false
+            });
+        }
+    }
     lua.set_app_data(current);
     for (listener, part) in departed {
         fire_pair(lua, ctx, &listener, &part, "TouchEnded")?;
@@ -455,6 +467,12 @@ fn sample(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>)
     let mut active = ActiveContacts::default();
     sample_into(lua,ctx,listeners,Contacts::Events(&mut active))?;
     Some(active.pairs)
+}
+
+fn touch_groups(ctx: &world::WorldRef, workspace: &str) -> Option<geometry::PhysicsGroups> {
+    if local_physics::read_bool(ctx, workspace, "TouchesUseCollisionGroups") == Some(true) {
+        geometry::PhysicsGroups::read(ctx, workspace)
+    } else { None }
 }
 
 fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
@@ -528,11 +546,8 @@ fn sample_into(lua: &Lua, ctx: &world::WorldRef, listeners: &BTreeSet<&str>,
         });
         let mut groups = None;
         let mut excluded = |a: &str, b: &str| {
-            groups.get_or_insert_with(|| {
-                if local_physics::read_bool(ctx, &workspace, "TouchesUseCollisionGroups") == Some(true) {
-                    geometry::PhysicsGroups::read(ctx, &workspace)
-                } else { None }
-            }).as_ref().is_some_and(|g| g.excludes(a,b))
+            groups.get_or_insert_with(|| touch_groups(ctx, &workspace))
+                .as_ref().is_some_and(|g| g.excludes(a,b))
         };
         // A rigid assembly cannot touch itself, even through intermediate
         // parts without CanTouch. Only label components for overlapping pairs.
