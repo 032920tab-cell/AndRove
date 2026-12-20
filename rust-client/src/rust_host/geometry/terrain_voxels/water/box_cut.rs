@@ -724,15 +724,34 @@ pub(super) type Slab = (V,V,f64);
 // Subtract whole edited cell footprints before adding back their liquid.
 // Each intersecting box leaves at most two disjoint strips per axis.
 pub(super) fn replace_slabs(
-    mut water: Vec<Slab>,
+    water: Vec<Slab>,
     mut edits: Vec<Slab>,
     mut liquid: Vec<Slab>,
 ) -> Option<Vec<Slab>> {
-    merge_slabs(&mut water, 1);
     merge_slabs(&mut edits, 1);
+    liquid.extend(subtract_slabs(water, &edits)?);
+    merge_slabs(&mut liquid, 1);
+    Some(liquid)
+}
+
+// For additive pools the edit mask is the incoming water itself. Borrow
+// the merged regions while cutting, then reuse their allocation for output.
+pub(super) fn union_slabs(water: Vec<Slab>, mut incoming: Vec<Slab>) -> Option<Vec<Slab>> {
+    merge_slabs(&mut incoming, 1);
+    if water.is_empty() { return Some(incoming); }
+    let remaining = subtract_slabs(water, &incoming)?;
+    if !remaining.is_empty() {
+        incoming.extend(remaining);
+        merge_slabs(&mut incoming, 1);
+    }
+    Some(incoming)
+}
+
+fn subtract_slabs(mut water: Vec<Slab>, edits: &[Slab]) -> Option<Vec<Slab>> {
+    merge_slabs(&mut water, 1);
     let mut next = Vec::new();
     let mut work = 32768usize;
-    for (min, max, _) in edits {
+    for &(min, max, _) in edits {
         work = work.checked_sub(water.len())?;
         for (mut a, mut b, sign) in water.drain(..) {
             if (0..3).any(|i| b[i] <= min[i] || a[i] >= max[i]) {
@@ -762,9 +781,22 @@ pub(super) fn replace_slabs(
             break;
         }
     }
-    liquid.extend(water);
-    merge_slabs(&mut liquid, 1);
-    Some(liquid)
+    Some(water)
+}
+
+#[test]
+fn additive_water_preserves_volume_and_reuses_the_first_pool() {
+    let incoming = vec![([1.;3], [2.,3.,3.], 1.), ([2.,1.,1.], [3.;3], 1.)];
+    let allocation = incoming.as_ptr();
+    let first = union_slabs(Vec::new(), incoming).unwrap();
+    assert_eq!(first.as_ptr(), allocation);
+    assert_eq!(first, vec![([1.;3], [3.;3], 1.)]);
+    let combined = union_slabs(vec![([0.;3], [2.;3], 1.)], first).unwrap();
+    let volume = |slabs: &[Slab]| slabs.iter().map(|&(a,b,s)|
+        s * sub3(b,a).into_iter().product::<f64>()).sum::<f64>();
+    assert_eq!(volume(&combined), 15.);
+    let repeated = union_slabs(combined, vec![([1.;3], [3.;3], 1.)]).unwrap();
+    assert_eq!(volume(&repeated), 15.);
 }
 
 #[test]

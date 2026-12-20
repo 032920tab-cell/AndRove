@@ -227,7 +227,7 @@ impl OwnedPool {
         let mut slabs:Option<Vec<box_cut::Slab>>=None;
         let mut union=|extra:Vec<box_cut::Slab>|->Option<()> {
             let old=slabs.take().unwrap_or_else(||nearby.by_ref().map(|(a,b)|(a,b,1.)).collect());
-            slabs=Some(box_cut::replace_slabs(old,extra.clone(),extra)?);
+            slabs=Some(box_cut::union_slabs(old,extra)?);
             Some(())
         };
         for region in regions {
@@ -1985,7 +1985,7 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
         let extra=pool_slabs(ctx,id,low,high,&mut shells)?;
         if shells.len()>ids.len() {ids.push(id.clone());}
         if extra.is_empty() {continue;}
-        slabs=box_cut::replace_slabs(slabs,extra.clone(),extra)?;
+        slabs=box_cut::union_slabs(slabs,extra)?;
         if slabs.len()>8192 {return None;}
     }
     if slabs.len()>512 {return None;}
