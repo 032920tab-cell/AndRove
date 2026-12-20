@@ -625,6 +625,27 @@ fn humanoid_move_and_move_to_preserve_local_intent_shapes() {
 }
 
 #[test]
+fn move_to_streaming_part_center_queues_zero_offset() {
+    let (lua, world) = runtime();
+    for (sequence, position) in [(12, [7.,2.,-3.]), (13, [7.1,2.2,-3.3])] {
+        world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+            {"kind":"set","sequence":sequence,"id":"loose","fields":{
+                "CFrame":{"$cframe":{"position":position}}
+            }}
+        ]}), None).unwrap();
+        lua.load(r#"
+            local h=game:GetService("Players"):FindFirstChild("LocalPlayer").Character.Humanoid
+            local part=workspace.Loose
+            h:MoveTo(part.Position, part)
+            assert(h.WalkToPart == part and h.WalkToPoint == Vector3.zero, tostring(h.WalkToPoint))
+        "#).exec().unwrap();
+        let commands = world.borrow_mut().effects.remove("movement_intents").unwrap();
+        assert_eq!(commands[0]["part_id"], "loose");
+        assert_eq!(commands[0]["vector"], json!([0.,0.,0.]));
+    }
+}
+
+#[test]
 fn move_to_part_validates_before_mutating_properties_or_queue() {
     let (lua, world) = runtime();
     lua.load(r#"

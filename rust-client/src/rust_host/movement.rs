@@ -247,6 +247,11 @@ pub(super) fn orthonormalize_rotation(r: [f64; 9]) -> Option<[f64; 9]> {
 }
 
 pub(super) fn cframe_from_json(value: &Json) -> mlua::Result<CFrameValue> {
+    let (raw, position) = frame_position(value)?;
+    frame_with_rotation(raw, position)
+}
+
+fn frame_position(value: &Json) -> mlua::Result<(&serde_json::Map<String, Json>, [f64; 3])> {
     let raw = value.get("$cframe").and_then(Json::as_object)
         .ok_or_else(|| err("CFrame is unavailable in snapshot"))?;
     let p = raw
@@ -265,6 +270,10 @@ pub(super) fn cframe_from_json(value: &Json) -> mlua::Result<CFrameValue> {
     if !position.iter().all(|x| x.is_finite()) {
         return Err(err("CFrame components must be finite"));
     }
+    Ok((raw, position))
+}
+
+fn frame_with_rotation(raw: &serde_json::Map<String, Json>, position: [f64; 3]) -> mlua::Result<CFrameValue> {
     let r = match raw.get("rotation").and_then(Json::as_array) {
         Some(r) => r,
         None => {
@@ -863,8 +872,16 @@ fn humanoid_move_to(
     // follows the part if it moves. The walk target resolves WalkToPoint
     // through the part's pose.
     if let Some(part) = part.as_deref() {
-        if let Some(frame) = property(ctx, part, "CFrame").ok().and_then(|v| cframe_from_json_lenient(&v).ok()) {
-            target = world_to_part_space(&frame, target);
+        if let Ok(value) = property(ctx, part, "CFrame") {
+            if let Ok((raw, position)) = frame_position(&value) {
+                // Lua exposes Position as float32. The part origin is always
+                // zero in object space, even before its rotation arrives.
+                if target == position.map(|v| v as f32 as f64) {
+                    target = [0.; 3];
+                } else if let Ok(frame) = frame_with_rotation(raw, position) {
+                    target = world_to_part_space(&frame, target);
+                }
+            }
         }
     }
     validate_intent_queue(_lua, ctx)?;
