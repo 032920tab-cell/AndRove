@@ -2671,6 +2671,57 @@ pub(crate) fn sample_bounds(
             };
             if sensor {
                 let mut covered = above >= size[0] * size[2] * CELL_SIZE * FULL;
+                // In a mesh pool the slab visitor contains only local edits.
+                // Test the body and its projected column against the same
+                // closed surface, including overrides above the body.
+                if let Some(Pool::Shell(source)) = &pool {
+                    if wet.touches && above > 0. && (shaped || sphere.is_some())
+                        && (!covered || wet.fraction < FULL) {
+                        let exact = || -> Option<bool> {
+                            let edited;
+                            let midpoint = scale3(add3(low,high),0.5);
+                            let shore = if cost > 0 {
+                                edited = source.edited_shore(grid,low,high,lo,hi)?;
+                                &edited
+                            } else if source.faces.len()>128 {
+                                edited = source.local_shore(midpoint,scale3(sub3(high,low),0.5))?;
+                                &edited
+                            } else { source.as_ref() };
+                            let (shape,rotation,half) = if let Some(b) = oriented {
+                                (b.shape,std::array::from_fn(|i|b.axes[i%3][i/3]),b.half)
+                            } else if let Some((_,_,rot,h)) = mesh {
+                                (1,rot,h)
+                            } else if let Some(axis) = cylinder_axis {
+                                let mut rot = IDENTITY_ROT;
+                                for row in [0,3,6] { rot.swap(row,row+axis); }
+                                let mut h = scale3(size,0.5);
+                                h.swap(0,axis);
+                                (2,rot,h)
+                            } else { (0,IDENTITY_ROT,scale3(size,0.5)) };
+                            let local = match mesh {
+                                Some((id,..)) => Some(FixedGeometry::local(ctx,id)?),
+                                None => None,
+                            };
+                            if wet.fraction < FULL {
+                                let body = shore.owned_with_slabs(&Default::default(),shape,p,
+                                    &rotation,scale3(half,2.),local.as_ref(),None,&[])?;
+                                if body.fraction < FULL { return Some(false); }
+                            }
+                            if covered { return Some(true); }
+                            if sphere.is_some() || cylinder_axis == Some(1) {
+                                let top = [p[0],max[1]+CELL_SIZE*0.5,p[2]];
+                                return tilted::shell(shore,top,[0.,1.,0.],CELL_SIZE*0.5,half[1],None)
+                                    .map(|column|column.fraction>=FULL);
+                            }
+                            let body = box_cut::Bounds {shape,center:p,axes:axes_rot(&rotation),half};
+                            body.shell_overhead(local.as_ref(),max[1],shore,&[],scale3(size,0.5))
+                        };
+                        if let Some(submerged) = exact() {
+                            wet.submerged = submerged;
+                            return wet;
+                        }
+                    }
+                }
                 if !covered && above > 0. && cost <= 512 && (sphere.is_some() || cylinder_axis == Some(1)) {
                     // The overhead column has the same disk as the silhouette.
                     let top = [p[0], max[1] + CELL_SIZE * 0.5, p[2]];

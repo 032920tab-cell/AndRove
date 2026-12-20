@@ -1118,6 +1118,32 @@ fn sloping_water_preserves_primitive_cuts_between_distant_edits() {
 }
 
 #[test]
+fn edited_mesh_water_checks_the_actual_submerged_silhouette() {
+    let (lua,ctx,_) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":[[-20,0,-8],[20,0,-8],[20,40,-8],[-20,0,8],[20,0,8],[20,40,8]],
+            "triangles":[[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]]}}
+    })]);
+    let h = 0.5_f64.sqrt();
+    let rot = [h,0.,-h,0.,1.,0.,h,0.,h];
+    let sense = |shape,d:f64| physics_water::immersion(&ctx,"pond","probe",shape,
+        [-d,8.,-d],&rot,[1.;3],true);
+    // Both the overhead column and the body intersect the positive X/Z
+    // quadrant only through empty corners of their bounding boxes.
+    for y in [14,10] {
+        lua.load(format!("{SETUP}\nt:FillBlock(cf(2,{y},2),v(4,4,4),Enum.Material.Rock)"))
+            .exec().unwrap();
+        for shape in [0,1] {
+            let clear = sense(shape,0.8);
+            assert!(clear.submerged,"{shape} at {y}: {clear:?}");
+            let blocked = sense(shape,0.6);
+            assert!(blocked.touches && !blocked.submerged,"{shape} at {y}: {blocked:?}");
+        }
+    }
+}
+
+#[test]
 fn distant_water_islands_preserve_rotated_shore_moments() {
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
