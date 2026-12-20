@@ -1293,6 +1293,16 @@ fn sloping_water_shell_local_buoyancy_and_sensor() {
         [1.,9.,z],[3.,11.,z+2.],false).fraction;
     assert_eq!(sample(1.),0.);
     assert!((sample(-3.)-1.).abs()<1e-10);
+    // Rock replaces the positive X half of the rotated cube. The
+    // remaining triangular prism has variances (1/9, 1/3, 1/3).
+    let drained = geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",[-2.*h,10.-2.*h,1.],[2.*h,10.+2.*h,3.],false,None,None,
+        Some(([0.,10.,2.],rot,[1.;3],1)),None,Some([1.,2.,-3.]),None);
+    assert!((drained.fraction-0.5).abs()<1e-10,"{drained:?}");
+    assert!(len3(sub3(drained.center,[-2.*h/3.,10.,2.]))<1e-10,"{drained:?}");
+    assert!(len3(sub3(drained.spin_load.unwrap(),[2./3.,8./9.,-4./3.]))<1e-10,"{drained:?}");
+    let hemisphere = ball([0.,10.,2.],false);
+    assert!((hemisphere.center[0]+0.375).abs()<1e-8,"{hemisphere:?}");
     lua.load(format!("{SETUP}\n{}",r#"
         local r=Region3.new(v(-4,8,-4),v(4,16,0))
         local m,o=t:ReadVoxels(r,4)

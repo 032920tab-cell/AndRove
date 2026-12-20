@@ -489,7 +489,9 @@ impl PoolMesh {
     fn candidates(&self, lo: [f64;3], hi: [f64;3]) -> impl Iterator<Item=&[[f64;3];3]> {
         let (mut pos,mut start) = (0,0);
         std::iter::from_fn(move || {
-            if self.index.is_empty() && start == 0 {
+            // Removing every wet cell leaves an empty, unindexed shell.
+            // Never yield its empty slice repeatedly to flatten().
+            if self.index.is_empty() && start < self.faces.len() {
                 start = self.faces.len();
                 return Some(self.faces.as_slice());
             }
@@ -825,6 +827,38 @@ pub(in crate::rust_host::geometry) fn edited_shell(ctx: &WorldRef,id: &str) -> O
 }
 
 impl PoolMesh {
+    // Build a temporary closed surface for force queries. A local voxel
+    // replaces the entire received cell, even for a partial refill.
+    fn edited_shore(&self, grid: Option<&TerrainGrid>, min: Vector, max: Vector,
+        lo: [i32;3], hi: [i32;3]) -> Option<Self> {
+        let mut cells: Vec<_> = self.drains(lo,hi).take(513).collect();
+        let mut tiles = Vec::new();
+        if let Some(grid) = grid {
+            for_each_cell_in_grid_aabb(grid,min,max,|cell,voxel| {
+                cells.push(cell);
+                if let Some((base,top)) = layer(voxel) {
+                    let [x,y,z] = cell.map(|v| f64::from(v)*CELL_SIZE);
+                    let a = [x,y+base,z];
+                    let b = [x+CELL_SIZE,y+top,z+CELL_SIZE];
+                    if (0..3).all(|i| a[i]<max[i] && b[i]>min[i]) {
+                        tiles.push((a,b,1.));
+                    }
+                }
+                cells.len() <= 512
+            });
+        }
+        if cells.len()>512 { return None; }
+        cells.sort_unstable();
+        cells.dedup();
+        let center = scale3(add3(min,max),0.5);
+        let ext = scale3(sub3(max,min),0.5);
+        let local = if self.faces.len()>128 { Some(self.local_shore(center,ext)?) } else { None };
+        let cut = local.as_ref().unwrap_or(self).without_edits(&cells)?;
+        if tiles.is_empty() { return Some(cut); }
+        box_cut::merge_slabs(&mut tiles,1);
+        cut.corner_tiles(center,ext,&tiles)
+    }
+
     pub(in crate::rust_host::geometry) fn sweep_edits(&self,ctx: &WorldRef,id: &str,
         low: Vector,high: Vector) -> Vec<[i32;3]> {
         let Some((lo,hi)) = aabb_cell_bounds(low,high) else { return Vec::new() };
@@ -2155,6 +2189,12 @@ pub(crate) fn sample_bounds(
             }
         }
         if let Some(Pool::Shell(shell)) = &pool {
+            let needs_shape = sphere.is_some() || cylinder_axis.is_some()
+                || oriented.is_some() || mesh.is_some();
+            let edited = if cost>0 && !sensor && needs_shape {
+                shell.edited_shore(grid,min,max,lo,hi)
+            } else { None };
+            let shell = edited.as_ref().unwrap_or(shell);
             let plane_cut = |upper: Vector, headroom:bool| {
                 let margin = pad.max(1e-9);
                 let lower = min.map(|v| v-margin);
@@ -2198,13 +2238,11 @@ pub(crate) fn sample_bounds(
                 }
                 Some(cap)
             };
-            if cost == 0 {
+            if cost == 0 || edited.is_some() {
                 if let Some(cut) = plane_cut(high,true) { return cut; }
                 if !sensor {
                     // Spend the face budget on the nearby shore, not distant
                     // islands. Aligned boxes already use indexed columns.
-                    let needs_shape = sphere.is_some() || cylinder_axis.is_some()
-                        || oriented.is_some() || mesh.is_some();
                     let local = if needs_shape && shell.faces.len() > 128 {
                         shell.local_shore(scale3(add3(min,max),0.5),scale3(size,0.5))
                             .filter(|shore| shore.faces.len() < shell.faces.len())
