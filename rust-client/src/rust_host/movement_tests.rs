@@ -788,6 +788,33 @@ fn full_move_queue_makes_room_for_the_newest_move() {
 }
 
 #[test]
+fn move_to_target_reports_rotation_only_changes_once_per_walk() {
+    let (lua, world) = runtime();
+    lua.load(r#"
+        h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid
+        t=Instance.new('Part',workspace)
+        t.CFrame=CFrame.new(2,3,4)
+        h:MoveTo(Vector3.zero,t)
+    "#).exec().unwrap();
+    let flush = || {
+        super::flush_move_to_target(&lua, &world).unwrap();
+        world.borrow_mut().effects.remove("movement_intents")
+    };
+    let first = flush().unwrap();
+    assert_eq!(first[1]["kind"], "MoveToTarget");
+    assert!(flush().is_none());
+    lua.load("t.CFrame=t.CFrame*CFrame.Angles(0,1,0)").exec().unwrap();
+    let rotated = flush().unwrap();
+    assert_eq!(rotated[0]["cframe"]["$cframe"]["position"], json!([2.,3.,4.]));
+    assert_ne!(rotated[0]["cframe"], first[1]["cframe"]);
+    assert!(flush().is_none());
+    lua.load("h:MoveTo(Vector3.zero,t)").exec().unwrap();
+    let restarted = flush().unwrap();
+    assert_eq!(restarted[1]["cframe"], rotated[0]["cframe"]);
+    assert_ne!(restarted[1]["request_sequence"], rotated[0]["request_sequence"]);
+}
+
+#[test]
 fn target_observation_waits_for_queue_capacity_and_coalesces_pending_edits() {
     let (lua, world)=runtime();
     lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid;t=workspace.Loose;h:MoveTo(Vector3.zero,t);t.Position=Vector3.new(40,0,0)").exec().unwrap();

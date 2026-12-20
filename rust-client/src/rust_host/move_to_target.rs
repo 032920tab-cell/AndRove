@@ -2,16 +2,25 @@
 use super::*;
 use std::cell::RefCell;
 
-#[derive(Clone)]
+#[derive(PartialEq)]
+enum Sample {
+    Received,
+    Override {
+        pose: Option<([f64; 3], [f64; 9])>,
+        workspace: Option<String>,
+        revision: u64,
+    },
+}
+
 struct Watch {
     humanoid: String,
     part: String,
     sequence: u64,
     received: bool,
-    last: Json,
+    last: RefCell<Sample>,
 }
 #[derive(Default)]
-struct State(RefCell<Option<Watch>>);
+struct State(RefCell<Option<Rc<Watch>>>);
 pub(super) fn install(lua: &Lua) { lua.set_app_data(State::default()); }
 
 pub(super) fn accepted(lua: &Lua, ctx: &WorldRef, intent: &Json, sequence: u64) {
@@ -25,11 +34,11 @@ pub(super) fn accepted(lua: &Lua, ctx: &WorldRef, intent: &Json, sequence: u64) 
     let state = lua.app_data_ref::<State>().unwrap();
     match intent["kind"].as_str() {
         Some("MoveTo") => {
-            *state.0.borrow_mut() = intent["part_id"].as_str().map(|part| Watch {
+            *state.0.borrow_mut() = intent["part_id"].as_str().map(|part| Rc::new(Watch {
                 humanoid: id.into(), part: part.into(), sequence,
                 received: ctx.borrow().nodes.get(part).is_some_and(|node| node.server_owned),
-                last: json!({"use_received":true}),
-            });
+                last: RefCell::new(Sample::Received),
+            }));
         }
         Some("Move" | "CancelMoveTo") => { state.0.borrow_mut().take(); }
         _ => {}
@@ -55,33 +64,39 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         lua.app_data_ref::<State>().unwrap().0.borrow_mut().take();
         return Ok(());
     }
+    if remaining_intents(lua, ctx) == 0 { return Ok(()); }
     let expected = workspace(ctx, character.as_deref().unwrap());
     let actual = workspace(ctx, &watch.part);
     let live = ctx.borrow().nodes.is_live(&watch.part);
     let local = !watch.received || world::raw_property_origin(ctx, &watch.part, "CFrame").ok().as_deref() == Some("local");
-    let mut sample = if live && actual.is_some() && actual == expected && !local {
-        json!({"use_received":true})
+    let saved = if live && actual.is_some() && actual == expected && !local {
+        Sample::Received
     } else {
         let frame = if live && actual.is_some() && actual == expected {
             property(ctx, &watch.part, "CFrame").ok().and_then(|v| cframe_from_json(&v).ok())
                 .filter(|v| v.rotation_known && v.position.iter().all(|x| x.is_finite() && x.abs()<1e9)
                     && crate::physics_sender::validate_rotation(v.rotation))
-                .map(|v| encode_frame(&v))
+                .map(|v| (v.position, v.rotation))
         } else { None };
         let revision = ["CFrame","ReplicationPV","Position","Orientation","Rotation"].iter()
             .filter_map(|key| world::get_property_revision(ctx,&watch.part,key)).max().unwrap_or(0);
-        json!({"use_received":false,"cframe":frame,"received":watch.received,"workspace_id":expected,"pose_revision":revision})
+        Sample::Override { pose: frame, workspace: expected, revision }
     };
-    if sample == watch.last || remaining_intents(lua, ctx) == 0 { return Ok(()); }
-    let saved = sample.clone();
+    if saved == *watch.last.borrow() { return Ok(()); }
+    let mut sample = match &saved {
+        Sample::Received => json!({"use_received":true}),
+        Sample::Override { pose, workspace, revision } => {
+            let frame = pose.map(|(p,r)| encode_frame(&CFrameValue::new(p,r)));
+            json!({"use_received":false,"cframe":frame,"received":watch.received,
+                "workspace_id":workspace,"pose_revision":revision})
+        }
+    };
     sample["kind"] = json!("MoveToTarget");
     sample["instance_id"] = json!(watch.humanoid);
     sample["part_id"] = json!(watch.part);
     sample["request_sequence"] = json!(watch.sequence);
     sample["received_sequence"] = json!(ctx.borrow().sequence);
     queue_intent(lua, ctx, sample)?;
-    if let Some(active) = lua.app_data_ref::<State>().unwrap().0.borrow_mut().as_mut() {
-        active.last = saved;
-    }
+    *watch.last.borrow_mut() = saved;
     Ok(())
 }
