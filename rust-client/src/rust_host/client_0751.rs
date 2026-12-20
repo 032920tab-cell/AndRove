@@ -20,6 +20,7 @@ use std::{
 #[derive(Default)]
 struct State {
     place_settings: BTreeMap<String, bool>,
+    avatar_ranges: BTreeMap<&'static str, super::value_types::NumberRange>,
     hit_touch_mode: Option<i32>,
     plugin_settings: BTreeMap<String, Json>,
     navigation_configs: BTreeMap<String, BTreeSet<String>>,
@@ -2452,6 +2453,37 @@ pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "SaveScreenshotCaptureWithId",
         save_screenshot_id,
     );
+    // World height is measured in studs, independently of build height scale.
+    for (get, set, field) in [
+        ("GetCustomBodyTypeScale", "SetCustomBodyTypeScale", "CustomBuildBodyType"),
+        ("GetCustomHeadScale", "SetCustomHeadScale", "CustomBuildHead"),
+        ("GetCustomHeight", "SetCustomHeight", "CustomWorldHeight"),
+        ("GetCustomHeightScale", "SetCustomHeightScale", "CustomBuildHeight"),
+        ("GetCustomProportionsScale", "SetCustomProportionsScale", "CustomBuildProportions"),
+        ("GetCustomWidthScale", "SetCustomWidthScale", "CustomBuildWidth"),
+    ] {
+        world::register_method_closure(ctx, "PlaceSettings", get, move |lua, ctx, id, _| {
+            expect_class(ctx, id, "PlaceSettings", get)?;
+            let saved = state(lua).borrow().avatar_ranges.get(field).copied();
+            let value = match saved {
+                Some(range) => Value::UserData(lua.create_userdata(range)?),
+                None => {
+                    let default = world::instance_new_default("AvatarBodyRules", field)
+                        .ok_or_else(|| mlua::Error::RuntimeError(format!("missing default for {field}")))?;
+                    values::from_json(lua, &default)?
+                }
+            };
+            Ok(MultiValue::from_vec(vec![value]))
+        });
+        world::register_method_closure(ctx, "PlaceSettings", set, move |lua, ctx, id, args| {
+            expect_class(ctx, id, "PlaceSettings", set)?;
+            let range = args.front().and_then(Value::as_userdata)
+                .and_then(|ud| ud.borrow::<super::value_types::NumberRange>().ok().map(|v| *v))
+                .ok_or_else(|| mlua::Error::RuntimeError(format!("{set} expects a NumberRange")))?;
+            state(lua).borrow_mut().avatar_ranges.insert(field, range);
+            Ok(MultiValue::new())
+        });
+    }
     for (get, set) in [
         ("GetEnableClimbing", "SetEnableClimbing"),
         ("GetEnableCrouching", "SetEnableCrouching"),
@@ -2522,6 +2554,35 @@ mod tests {
         let lua = Lua::new();
         super::super::install_bindings(&lua, &world).unwrap();
         (lua, world)
+    }
+
+    #[test]
+    fn place_avatar_ranges_are_typed_independent_and_session_local() {
+        for _ in 0..2 {
+            let (lua, _world) = setup();
+            lua.load(r##"
+                local p = game:GetService("PlaceSettings")
+                local ranges = {
+                    BodyTypeScale = {NumberRange.new(0,1), NumberRange.new(.1,.7)},
+                    HeadScale = {NumberRange.new(.95,1), NumberRange.new(.96,.99)},
+                    Height = {NumberRange.new(5.5), NumberRange.new(5,6)},
+                    HeightScale = {NumberRange.new(.9,1.05), NumberRange.new(.93,1.02)},
+                    ProportionsScale = {NumberRange.new(0,1), NumberRange.new(.3,.5)},
+                    WidthScale = {NumberRange.new(.7,1), NumberRange.new(.8,.9)},
+                }
+                for name,pair in ranges do
+                    local get, set = p["GetCustom"..name], p["SetCustom"..name]
+                    assert(get(p)==pair[1],name)
+                    assert(select("#",set(p,pair[2]))==0)
+                    assert(not pcall(set,p))
+                    assert(not pcall(set,p,{Min=0,Max=1}))
+                    assert(not pcall(set,p,Vector2.new(0,1)))
+                end
+                for name,pair in ranges do
+                    assert(p["GetCustom"..name](p)==pair[2],name)
+                end
+            "##).exec().unwrap();
+        }
     }
 
     #[test]
