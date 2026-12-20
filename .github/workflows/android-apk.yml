@@ -23,18 +23,33 @@ jobs:
       - name: Build official Rove desktop UI
         working-directory: desktop
         run: |
-          # Relative paths so file:///android_asset/rove-ui works
-          if ! grep -q 'base:' vite.config.ts; then
-            sed -i 's/export default defineConfig({/export default defineConfig({\n  base: ".\/",/' vite.config.ts
-          fi
+          # White-screen fix: ES modules must load over https via WebViewAssetLoader.
+          # URL shape: https://appassets.androidplatform.net/assets/rove-ui/index.html
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("vite.config.ts")
+          t = p.read_text()
+          if "base:" in t:
+              t = re.sub(r'base:\s*["\'][^"\']*["\']', 'base: "/assets/rove-ui/"', t, count=1)
+          else:
+              t = t.replace(
+                  "export default defineConfig({",
+                  'export default defineConfig({\n  base: "/assets/rove-ui/",',
+                  1,
+              )
+          p.write_text(t)
+          print(p.read_text())
+          PY
           npm install --no-fund --no-audit
-          # Skip tsc typecheck to save time/memory; vite bundles the same sources
           npx vite build
           rm -rf ../android/app/src/main/assets/rove-ui
           mkdir -p ../android/app/src/main/assets/rove-ui
           cp -a dist/. ../android/app/src/main/assets/rove-ui/
           test -f ../android/app/src/main/assets/rove-ui/index.html
-          echo "Rove UI files:" && find ../android/app/src/main/assets/rove-ui -type f | wc -l
+          echo "--- index.html ---"
+          head -25 ../android/app/src/main/assets/rove-ui/index.html
+          echo "file count:" $(find ../android/app/src/main/assets/rove-ui -type f | wc -l)
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -73,6 +88,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No APK changes to commit"
           else
-            git commit -m "ci: add AndRove-debug.apk (official Rove UI WebView)"
+            git commit -m "ci: AndRove-debug.apk (Rove UI + white-screen fix)"
             git push
           fi

@@ -30,8 +30,26 @@ let accounts: Account[] = [
 ].slice(0, empty ? 0 : 6).map(([display, name, group, color, fav, robux], i) => ({
   id: `acc${i + 1}`, user_id: 1_000_000 + i * 7919, name: name as string, display_name: display as string, alias: "", note: "",
   group: group as string, color: color as string, favorite: fav as boolean, order: i, added_at: Date.now() - (i + 2) * 86400e3,
-  checked_at: Date.now() - (i + 1) * 3600e3, status: i === 5 ? "expired" : "valid", robux: robux as number | null,
+  checked_at: Date.now() - (i + 1) * 3600e3, status: i === 5 ? "expired" : "valid", robux: robux as number | null, device: "macos", proxy: null,
 }));
+
+const ACCOUNTS_KEY = "rove.android.accounts";
+function loadAccounts(): Account[] | null {
+  try {
+    const raw = localStorage.getItem(ACCOUNTS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed as Account[] : null;
+  } catch { return null; }
+}
+function saveAccounts() {
+  try { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts)); } catch { /* ignore */ }
+}
+{
+  const stored = loadAccounts();
+  if (stored && stored.length) accounts = stored;
+}
+
 
 let scripts: ScriptMeta[] = [
   { id: "s1", name: "hello world", autoexec: false, created: Date.now(), updated: Date.now() },
@@ -211,17 +229,34 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
         const n = accounts.length + 1;
         const acc: Account = { id: `acc${Date.now()}${i}`, user_id: 2_000_000 + n, name: `wizard_apprentice${n}`, display_name: `Apprentice ${n}`, alias: "", note: "", group: a.group ?? "", color: "", favorite: false, order: n, added_at: Date.now(), checked_at: Date.now(), status: "valid", robux: 0 };
         accounts = [...accounts, acc];
+        saveAccounts();
         return { index: i, ok: true, name: acc.name, display_name: acc.display_name, user_id: acc.user_id, updated: false };
       });
     }
-    case "accounts_update":
-      accounts = accounts.map((x) => ((a.ids as string[]).includes(x.id) ? { ...x, ...a.patch } : x));
+    case "accounts_update": {
+      const patch = { ...(a.patch as Record<string, unknown>) };
+      // Real wiring: device + proxy from Edit account modal
+      if (typeof patch.device === "string") {
+        const d = String(patch.device).toLowerCase();
+        patch.device = ["windows", "macos", "android", "ios"].includes(d) ? d : "macos";
+      }
+      if (patch.proxy && typeof patch.proxy === "object") {
+        const pr = patch.proxy as Record<string, unknown>;
+        if (pr.Enabled === false && !(pr.Host as string)?.toString().trim()) {
+          patch.proxy = null;
+        }
+      }
+      accounts = accounts.map((x) => ((a.ids as string[]).includes(x.id) ? { ...x, ...patch } as Account : x));
+      saveAccounts();
       return accounts;
+    }
     case "accounts_remove":
       accounts = accounts.filter((x) => !(a.ids as string[]).includes(x.id));
+      saveAccounts();
       return accounts;
     case "accounts_reorder":
       accounts = (a.ids as string[]).map((id, i) => ({ ...accounts.find((x) => x.id === id)!, order: i }));
+      saveAccounts();
       return accounts;
     case "games_search":
       return GAMES.filter((g) => g.name.toLowerCase().includes(String(a.query).toLowerCase()) || String(a.query).length < 3);
