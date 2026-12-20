@@ -777,8 +777,27 @@ fn subtract_slabs(mut water: Vec<Slab>, edits: &mut [Slab]) -> Option<Vec<Slab>>
         water.sort_unstable_by(|a,b| b.0[axis].total_cmp(&a.0[axis]));
         pending = std::mem::take(&mut water);
     }
-    for &(min, max, _) in edits.iter() {
+    for (index, &(min, max, _)) in edits.iter().enumerate() {
         if sweep {
+            // Lower edges advance monotonically, but the upper edge can
+            // retreat after a wide layer. Defer distant fragments again
+            // instead of charging them against every subsequent strip.
+            if index > 0 && max[axis] < edits[index-1].1[axis] {
+                let before = pending.len();
+                water.retain(|s| {
+                    if s.0[axis] < max[axis] { return true; }
+                    pending.push(*s);
+                    false
+                });
+                if pending.len() != before {
+                    // The old prefix is already sorted. Only fragments
+                    // reaching past the previous edge can overlap it.
+                    let farthest = pending[before..].iter()
+                        .map(|s| s.0[axis]).fold(f64::NEG_INFINITY, f64::max);
+                    let start = pending[..before].partition_point(|s| s.0[axis] > farthest);
+                    pending[start..].sort_unstable_by(|a,b| b.0[axis].total_cmp(&a.0[axis]));
+                }
+            }
             while pending.last().is_some_and(|s| s.0[axis] < max[axis]) {
                 water.push(pending.pop().unwrap());
             }
@@ -822,6 +841,53 @@ fn subtract_slabs(mut water: Vec<Slab>, edits: &mut [Slab]) -> Option<Vec<Slab>>
         return Some(pending);
     }
     Some(water)
+}
+
+#[test]
+fn alternating_water_widths_preserve_split_fragments() {
+    let water: Vec<_> = (0..240).map(|i| {
+        let x = i as f64 * 4.;
+        ([x,0.,0.], [x+3.,2.,1.], 1.)
+    }).collect();
+    let mut edits = Vec::new();
+    for i in 0..40 {
+        let x = i as f64 * 24.;
+        edits.push(([x,1.,0.], [x+18.,2.,1.], 1.));
+        edits.push(([x+1.,0.,0.], [x+2.,1.,1.], 1.));
+        edits.push(([x+18.,0.,0.], [x+19.,1.,1.], 1.));
+    }
+    let remaining = subtract_slabs(water, &mut edits).unwrap();
+    for x in 0..960 {
+        for y in 0..2 {
+            let p = [x as f64+0.5, y as f64+0.5, 0.5];
+            let count = remaining.iter().filter(|(a,b,_)|
+                (0..3).all(|i| a[i] <= p[i] && p[i] < b[i])).count();
+            let cut = if y == 1 { x%24 < 18 } else { matches!(x%24, 1 | 18) };
+            assert_eq!(count, usize::from(x%4 < 3 && !cut), "at {p:?}");
+        }
+    }
+}
+
+#[test]
+fn wide_water_layer_does_not_exhaust_the_strip_sweep() {
+    for reverse in [false, true] {
+        let mut pool = OwnedPool::default();
+        for shift in if reverse { [0.5, 0.] } else { [0., 0.5] } {
+            let mut runs: Vec<_> = (0..300).map(|i| {
+                let x = 2. * i as f64 + shift;
+                ([x,0.,0.], [x+1.,1.,1.])
+            }).collect();
+            if shift != 0. {
+                runs.push(([-1.,1.,0.], [601.,2.,1.]));
+            }
+            pool.add_grid(runs);
+        }
+        let wet = pool.owned(&Default::default(), 1, [300.,1.,0.5], &IDENTITY_ROT,
+            [600.,2.,1.], None, None).expect("wide layer lost map water");
+        // A full upper layer over a lower layer with 75% coverage.
+        assert!((wet.fraction - 0.875).abs() < 1e-10);
+        assert!((wet.center[1] - 15./14.).abs() < 1e-10);
+    }
 }
 
 #[test]
