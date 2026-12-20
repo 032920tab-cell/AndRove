@@ -214,7 +214,7 @@ fn content(lua: &Lua, _: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValu
 
 // Sample the upcoming interval without advancing the live player. The mixer
 // consumes the actions later, once, to drive its public events and clock.
-struct Input<'a> {
+pub(super) struct Input<'a> {
     channel: Option<usize>,
     player: &'a Player,
     samples: &'a Pcm,
@@ -225,7 +225,7 @@ struct Input<'a> {
     bounds: ([f64; 2], [f64; 2]),
 }
 impl<'a> Input<'a> {
-    fn new(m: &'a Mixer, id: &str, gain: f64, pin: Option<&str>) -> Option<Self> {
+    pub(super) fn new(m: &'a Mixer, id: &str, gain: f64, pin: Option<&str>) -> Option<Self> {
         let p = m.players.get(id)?;
         if !p.active() || p.speed <= 0. || p.volume * gain == 0. {
             return None;
@@ -247,12 +247,18 @@ impl<'a> Input<'a> {
         })
     }
 
-    fn mix(&mut self, dest: &mut [f64], start: f64, offset: usize) {
+    pub(super) fn mix(&mut self, dest: &mut [f64], start: f64, offset: usize) {
+        self.render(dest, start, offset, 0);
+    }
+
+    // Advance past frames discarded by a full reader without decoding them.
+    pub(super) fn render(&mut self, dest: &mut [f64], start: f64, offset: usize, skip: usize) {
+        let total = skip + dest.len();
         let ([begin, end], [lo, hi]) = self.bounds;
         let step = self.player.speed / RATE;
         let mut i = 0;
-        while i < dest.len() {
-            let mut until = dest.len();
+        while i < total {
+            let mut until = total;
             if self.next > 0 {
                 let action = &self.player.actions[self.next - 1];
                 let at = ((action.at - start) * RATE).round() as usize;
@@ -276,8 +282,9 @@ impl<'a> Input<'a> {
                         at
                     }
                 };
-                for (j, dst) in dest[i..until].iter_mut().enumerate() {
-                    let at = advance(j, self.position);
+                let visible = i.saturating_sub(skip)..until.saturating_sub(skip);
+                for (j, dst) in dest[visible].iter_mut().enumerate() {
+                    let at = advance(skip.saturating_sub(i) + j, self.position);
                     if at >= end {
                         break;
                     }
@@ -400,7 +407,11 @@ pub(in crate::rust_host::playback) fn record(
                 histories,
                 first,
                 &mut mix[..n],
-                |i, _, _, _, dest| {
+                |i, src, gain, pin, dest| {
+                    if ctx.borrow().nodes.live_class_name(src) == Some(streams::WRITER) {
+                        streams::mix(lua, src, gain, pin, offset as isize, dest);
+                        return Ok(());
+                    }
                     if let Some((_, src)) = players.next_if(|(index, _)| *index == i) {
                         src.mix(dest, start, offset);
                     } else if let Some((_, src)) = speech.next_if(|(index, _)| *index == i) {

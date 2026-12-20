@@ -83,6 +83,20 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
     }
     // 751 data objects absent from the measured 745 constructor table.
     // Keep each record lazy and shared, including its typed defaults.
+    if matches!(name, "AudioStreamReader" | "AudioStreamWriter") {
+        static READER: OnceLock<Value> = OnceLock::new();
+        static WRITER: OnceLock<Value> = OnceLock::new();
+        let slot = if name == "AudioStreamReader" { &READER } else { &WRITER };
+        return Some(slot.get_or_init(|| serde_json::json!({
+            "name":name,"creatable":true,"properties":{
+                "archivable":{"value":true,"writable":true},
+                "Layout":{"value":{"$enum":{"type":"AudioChannelLayout","name":"Mono","value":0}},"writable":true},
+                "WindowSize":{"value":{"$enum":{"type":"AudioWindowSize","name":"Medium","value":1}},"writable":true},
+                "SampleFormat":{"value":{"$enum":{"type":"AudioSampleFormat","name":"Float32","value":1}},"writable":false},
+                "SampleRate":{"value":48000,"writable":false}
+            }
+        })));
+    }
     if name == "CustomFaceControls" {
         static CUSTOM_FACE: OnceLock<Value> = OnceLock::new();
         return Some(CUSTOM_FACE.get_or_init(|| {

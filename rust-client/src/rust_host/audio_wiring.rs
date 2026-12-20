@@ -38,6 +38,8 @@ const PORTS: &[(&str, Pins, Pins)] = &[
     ("AudioDeviceInput", &[], OUT),
     ("AudioListener", &[], OUT),
     ("AudioPlayer", &[], OUT),
+    ("AudioStreamWriter", &[], OUT),
+    ("AudioStreamReader", IN, &[]),
     ("AudioWindSynthesizer", &[], OUT),
     ("VideoPlayer", &[], OUT),
     ("VideoDisplay", IN, &[]),

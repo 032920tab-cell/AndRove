@@ -4486,7 +4486,9 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     discover_playing_sounds(lua, ctx)?;
     animation_player::step(lua, ctx, elapsed)?;
     let audio_status = modern_audio::prepare(lua, elapsed);
+    modern_audio::streams::prepare(lua, ctx);
     modern_audio::record(lua, ctx, elapsed)?;
+    modern_audio::streams::step(lua, ctx, elapsed)?;
     super::engine_methods::step(lua,ctx,elapsed)?;
     super::camera::step_interpolations(lua, ctx, elapsed)?;
     let mut store = ensure_store(lua);

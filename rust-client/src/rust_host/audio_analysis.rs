@@ -169,7 +169,7 @@ pub(super) fn upstream(lua: &Lua, ctx: &WorldRef, analyzer: &str) -> Option<Vec<
                     // wires from the same listener are independent mixes.
                     stack.push((src, gain, filters.clone(), Listen, None));
                 }
-                Some(PLAYER | "AudioTextToSpeech" | wind::CLASS) => {
+                Some(PLAYER | "AudioTextToSpeech" | wind::CLASS | streams::WRITER) => {
                     sources += 1;
                     if sources > 128 {
                         return None;
@@ -494,7 +494,9 @@ fn mix(
         first,
         &mut out,
         |_, src, gain, pin, dest| {
-            if ctx.borrow().nodes.live_class_name(src) == Some(wind::CLASS) {
+            if ctx.borrow().nodes.live_class_name(src) == Some(streams::WRITER) {
+                streams::mix(lua, src, gain, pin, -(len as isize), dest);
+            } else if ctx.borrow().nodes.live_class_name(src) == Some(wind::CLASS) {
                 if let Some(w) = wind::Source::read(lua, ctx, src, gain) {
                     w.mix(dest, first as i64);
                 }
