@@ -20,14 +20,19 @@ const GAMES: GameCard[] = [
   { place_id: 142823291, universe_id: 66654135, name: "Murder Mystery 2", creator: "Nikilis", verified: true, players: 98110, approval: 87.9, icon: null },
 ];
 
-let accounts: Account[] = [
-  ["Orbit", "orbitfox", "main", "#bca0ff", true, 1284],
-  ["Lumen", "lumen_alt01", "alts", "", false, 0],
-  ["Quill", "quillstack", "alts", "#85d5cb", false, 45],
-  ["Nova Byte", "novabyte_dev", "testing", "#e8c391", false, 0],
-  ["Ash", "ashgrove22", "alts", "", false, 12],
-  ["Kite", "kite_runner07", "", "", false, null],
-].slice(0, empty ? 0 : 6).map(([display, name, group, color, fav, robux], i) => ({
+const demoMode = params.get("demo") === "1";
+let accounts: Account[] = (
+  demoMode
+    ? ([
+        ["Orbit", "orbitfox", "main", "#bca0ff", true, 1284],
+        ["Lumen", "lumen_alt01", "alts", "", false, 0],
+        ["Quill", "quillstack", "alts", "#85d5cb", false, 45],
+        ["Nova Byte", "novabyte_dev", "testing", "#e8c391", false, 0],
+        ["Ash", "ashgrove22", "alts", "", false, 12],
+        ["Kite", "kite_runner07", "", "", false, null],
+      ] as const)
+    : []
+).map(([display, name, group, color, fav, robux], i) => ({
   id: `acc${i + 1}`, user_id: 1_000_000 + i * 7919, name: name as string, display_name: display as string, alias: "", note: "",
   group: group as string, color: color as string, favorite: fav as boolean, order: i, added_at: Date.now() - (i + 2) * 86400e3,
   checked_at: Date.now() - (i + 1) * 3600e3, status: i === 5 ? "expired" : "valid", robux: robux as number | null, device: "macos", proxy: null,
@@ -46,8 +51,14 @@ function saveAccounts() {
   try { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts)); } catch { /* ignore */ }
 }
 {
-  const stored = loadAccounts();
-  if (stored && stored.length) accounts = stored;
+  // ?state=empty forces a clean vault (used by Android WebView).
+  if (empty) {
+    try { localStorage.removeItem(ACCOUNTS_KEY); } catch { /* ignore */ }
+    accounts = [];
+  } else {
+    const stored = loadAccounts();
+    if (stored && stored.length) accounts = stored;
+  }
 }
 
 
@@ -90,7 +101,7 @@ function makeInstance(label: string, accountId: string | null, game: GameCard | 
 
 // ?clients=N seeds N running clients (default: three games and a sandbox);
 // ?logs=N adds about N lines of output a second, for testing the console.
-const seedCount = empty ? 0 : Math.max(0, Number(params.get("clients") ?? 4) || 0);
+const seedCount = empty ? 0 : Math.max(0, Number(params.get("clients") ?? 0) || 0);
 const logRate = Math.max(0, Number(params.get("logs") ?? 0) || 0);
 if (seedCount > 0) {
   const seeds: [string, string | null, GameCard | null][] = [
@@ -210,7 +221,7 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
   await new Promise((r) => setTimeout(r, 120));
   switch (cmd) {
     case "app_info":
-      return { version: "0.1.0", worker: "~/Applications/Rove.app/Contents/MacOS/rove-session-worker", worker_found: true, data_dir: "~/Library/Application Support/wtf.rove.desktop", vault_error: null, platform: "macos", arch: "aarch64" };
+      return { version: "0.1.0-design-preview", worker: null, worker_found: false, data_dir: "localStorage", vault_error: "Design preview: no Rust worker (Android WebView / browser). Accounts and execute are simulated.", platform: "android-webview", arch: "wasm" };
     case "settings_get":
     case "settings_set":
       return mockSettings(a.patch);
@@ -227,7 +238,9 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
         if (text.length < 100 || /\s/.test(text)) return { index: i, ok: false, error: "That doesn't look like a .ROBLOSECURITY cookie" };
         if (/EXPIRED/.test(text)) return { index: i, ok: false, error: "Roblox says this sign-in has expired" };
         const n = accounts.length + 1;
-        const acc: Account = { id: `acc${Date.now()}${i}`, user_id: 2_000_000 + n, name: `wizard_apprentice${n}`, display_name: `Apprentice ${n}`, alias: "", note: "", group: a.group ?? "", color: "", favorite: false, order: n, added_at: Date.now(), checked_at: Date.now(), status: "valid", robux: 0 };
+        // Mock has no Roblox HTTP API: cookie is accepted as opaque text only.
+        // Name/display_name are synthetic placeholders, not resolved from .ROBLOSECURITY.
+        const acc: Account = { id: `acc${Date.now()}${i}`, user_id: 2_000_000 + n, name: `pending_cookie_${n}`, display_name: `Cookie ${n} (preview)`, alias: "", note: "Design preview — not a live Roblox login", group: a.group ?? "", color: "", favorite: false, order: n, added_at: Date.now(), checked_at: Date.now(), status: "unchecked", robux: null, device: "macos", proxy: null };
         accounts = [...accounts, acc];
         saveAccounts();
         return { index: i, ok: true, name: acc.name, display_name: acc.display_name, user_id: acc.user_id, updated: false };
@@ -336,18 +349,34 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     }
     case "logs_get":
       return logs.slice(-1500);
-    case "execute": {
-      const src: string = a.source;
+        case "execute": {
+      // Design-preview only: there is no Luau VM and no live Roblox client here.
+      // Real execution happens only inside the Tauri desktop app (Rust worker).
+      const src: string = String(a.source ?? "");
       return (a.ids as number[]).map((id) => {
         const inst = instances.find((i) => i.id === id);
         if (!inst || inst.ended_at) return { id, state: "ended" };
-        log(id, "input", src.split("\n").find((l) => l.trim()) ?? "");
+        const first = src.split("\n").find((l) => l.trim()) ?? "";
+        log(id, "input", first.slice(0, 200));
         setTimeout(() => {
-          const prints = [...src.matchAll(/print\(([^\n]*)\)/g)].slice(0, 3);
-          for (const p of prints) log(id, "print", p[1].replace(/["']/g, "").slice(0, 80) || "(empty)");
-          if (/error\(/.test(src)) log(id, "error", `LocalScript:1: ${src.match(/error\(["'](.*?)["']/)?.[1] ?? "error"}`);
-          if (/return /.test(src)) log(id, "result", String(Math.floor(200 + Math.random() * 400)));
-        }, 300 + Math.random() * 400);
+          log(
+            id,
+            "warn",
+            "[design preview] Scripts are not executed. This Android build hosts the Rove UI without the Rust client / Tauri backend, so there is no Luau VM and no live Roblox session.",
+          );
+          log(
+            id,
+            "notice",
+            "To run Luau for real, use the desktop Rove app (Tauri). Output below is only a static preview of print() text in the source — not game results.",
+          );
+          const prints = [...src.matchAll(/print\(([^\n]*)\)/g)].slice(0, 5);
+          for (const p of prints) {
+            log(id, "print", `[source text] ${p[1].trim().slice(0, 120)}`);
+          }
+          if (!prints.length) {
+            log(id, "notice", "No print() calls found in the source to preview.");
+          }
+        }, 50);
         return { id, state: "sent" };
       });
     }

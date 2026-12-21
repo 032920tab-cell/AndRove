@@ -87,7 +87,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Matches vite base "/assets/rove-ui/" and assets on disk under assets/rove-ui/
-        Web.loadUrl("https://appassets.androidplatform.net/assets/rove-ui/index.html")
+        // state=empty: no demo accounts/clients. mock backend only (no Tauri).
+        Web.loadUrl("https://appassets.androidplatform.net/assets/rove-ui/index.html?state=empty")
     }
 
     @Deprecated("Deprecated in Java")
