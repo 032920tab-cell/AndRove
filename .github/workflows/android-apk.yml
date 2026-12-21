@@ -107,7 +107,7 @@ jobs:
           # vendored openssl-sys cross compile
           export OPENSSL_STATIC=1
           # rust-host + transport (webtransport). No rbx-rtcio on NDK.
-          cargo build --release --locked \
+          cargo build --release \
             --target aarch64-linux-android \
             --no-default-features \
             --features rust-host \
