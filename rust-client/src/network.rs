@@ -693,7 +693,8 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                     if v["RobloxHeaders"].as_bool() == Some(true)
                         && v["Identify"].as_bool() != Some(true)
                     {
-                        crate::client_version::user_agent()
+                        // Platform User-Agent from ROVE_CLIENT_PLATFORM
+                        Box::leak(crate::client_version::user_agent().into_boxed_str()) as &str
                     } else {
                         headless_luau::EXECUTOR_USER_AGENT
                     },
