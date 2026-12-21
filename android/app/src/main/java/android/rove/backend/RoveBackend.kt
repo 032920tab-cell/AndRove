@@ -37,7 +37,7 @@ class RoveBackend(
         return when (Cmd) {
             "app_info" -> JSONObject()
                 .put("version", "0.2.0-android")
-                .put("worker", if (Sessions.HasWorkerBinary()) Sessions.WorkerPath().absolutePath else JSONObject.NULL)
+                .put("worker", if (Sessions.HasWorkerBinary()) Sessions.WorkerPath().absolutePath else "")
                 .put("worker_found", Sessions.HasWorkerBinary())
                 .put("data_dir", AppCtx.filesDir.absolutePath)
                 .put("vault_error", JSONObject.NULL)
@@ -140,6 +140,23 @@ class RoveBackend(
             "open_data_dir" -> AppCtx.filesDir.absolutePath
             "demo_mode" -> "off"
             "selftest_enabled" -> false
+            // Boot handshake used by desktop/src/lib/store.ts init()
+            "instances_list" -> Sessions.ListInstances()
+            "logs_get" -> {
+                val Limit = Args.optInt("limit", 1500).coerceIn(0, 5000)
+                val Arr = Sessions.DrainLogs()
+                // DrainLogs returns recent lines; also expose stored buffer if empty
+                if (Arr.length() > 0) Arr
+                else {
+                    val Out = org.json.JSONArray()
+                    synchronized(Logs) {
+                        val Start = (Logs.size - Limit).coerceAtLeast(0)
+                        for (I in Start until Logs.size) Out.put(Logs[I])
+                    }
+                    Out
+                }
+            }
+            "logs_poll" -> Sessions.DrainLogs()
             else -> throw IllegalArgumentException("Unsupported command on Android backend: $Cmd")
         }
     }
@@ -288,10 +305,38 @@ class RoveBackend(
     }
 
     private fun loadSettings(): JSONObject {
-        if (!SettingsFile.exists()) {
-            return JSONObject("""{"launch":{"lightweight":false,"physics":true,"lua_memory_mib":64,"minutes":60,"stagger_seconds":6,"auto_rejoin":true,"endless":true,"server_mode":"same"},"execution":{"autoexec":true,"clear_on_run":false}}""")
+        val Defaults = JSONObject(
+            """
+            {
+              "launch": {
+                "lightweight": false,
+                "physics": true,
+                "lua_memory_mib": 64,
+                "minutes": 60,
+                "stagger_seconds": 6,
+                "auto_rejoin": true,
+                "endless": true,
+                "server_mode": "same"
+              },
+              "execution": { "autoexec": true, "clear_on_run": false },
+              "appearance": {
+                "accent": "lavender",
+                "cursor": true,
+                "grain": true,
+                "reduced_motion": false,
+                "sounds": true
+              },
+              "onboarding": { "completed": true, "skipped": false },
+              "identity": { "hwid": "android-androver" }
+            }
+            """.trimIndent()
+        )
+        if (!SettingsFile.exists()) return Defaults
+        return try {
+            deepMerge(Defaults, JSONObject(SettingsFile.readText()))
+        } catch (_: Exception) {
+            Defaults
         }
-        return JSONObject(SettingsFile.readText())
     }
 
     private fun loadScripts() {

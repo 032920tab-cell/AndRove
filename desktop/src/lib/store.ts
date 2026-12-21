@@ -209,12 +209,64 @@ export const useStore = create<State>((set, get) => ({
         if (batch.cancelled) get().toast("info", `Launch stopped after ${batch.launched} of ${batch.total}`, "Clients already launched keep running.");
       }
     });
-    const [info, settings, instances, logs] = await Promise.all([
-      call<AppInfo>("app_info"),
-      call<Settings>("settings_get"),
-      call<Instance[]>("instances_list"),
-      call<LogLine[]>("logs_get", { limit: 1500 }),
-    ]);
+    // Never leave the UI on "starting rove…" if one IPC command fails.
+    const FallbackSettings: Settings = {
+      launch: {
+        lightweight: false,
+        physics: true,
+        lua_memory_mib: 64,
+        minutes: 60,
+        stagger_seconds: 6,
+        auto_rejoin: true,
+        endless: true,
+        server_mode: "same",
+      },
+      execution: { autoexec: true, clear_on_run: false },
+      appearance: { accent: "lavender", cursor: true, grain: true, reduced_motion: false, sounds: true },
+      onboarding: { completed: true, skipped: false },
+      identity: { hwid: "android-androver" },
+    };
+    const FallbackInfo: AppInfo = {
+      version: "0.2.0-android",
+      worker: "",
+      worker_found: false,
+      data_dir: "",
+      vault_error: null,
+      platform: "android",
+      arch: "arm64",
+    };
+    let info = FallbackInfo;
+    let settings = FallbackSettings;
+    let instances: Instance[] = [];
+    let logs: LogLine[] = [];
+    try {
+      const Settled = await Promise.allSettled([
+        call<AppInfo>("app_info"),
+        call<Settings>("settings_get"),
+        call<Instance[]>("instances_list"),
+        call<LogLine[]>("logs_get", { limit: 1500 }),
+      ]);
+      if (Settled[0].status === "fulfilled") info = Settled[0].value;
+      if (Settled[1].status === "fulfilled" && Settled[1].value) {
+        settings = {
+          ...FallbackSettings,
+          ...Settled[1].value,
+          appearance: { ...FallbackSettings.appearance, ...(Settled[1].value as Settings).appearance },
+          launch: { ...FallbackSettings.launch, ...(Settled[1].value as Settings).launch },
+          execution: { ...FallbackSettings.execution, ...(Settled[1].value as Settings).execution },
+          onboarding: { ...FallbackSettings.onboarding, ...(Settled[1].value as Settings).onboarding },
+          identity: { ...FallbackSettings.identity, ...(Settled[1].value as Settings).identity },
+        };
+      }
+      if (Settled[2].status === "fulfilled" && Array.isArray(Settled[2].value)) instances = Settled[2].value;
+      if (Settled[3].status === "fulfilled" && Array.isArray(Settled[3].value)) logs = Settled[3].value;
+      const Failed = Settled.filter((s) => s.status === "rejected") as PromiseRejectedResult[];
+      if (Failed.length) {
+        console.warn("Rove init partial failure", Failed.map((f) => String(f.reason)));
+      }
+    } catch (e) {
+      console.warn("Rove init failed", e);
+    }
     heard = instances;
     set({ info, settings, instances, logs, targets: instances.filter((i) => !i.ended_at).map((i) => i.id) });
     soundsReady = true;

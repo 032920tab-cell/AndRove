@@ -53,32 +53,47 @@ class MainActivity : AppCompatActivity() {
                 return Request?.url?.let { AssetLoader.shouldInterceptRequest(it) }
             }
 
-            override fun onPageFinished(View: WebView?, Url: String?) {
-                super.onPageFinished(View, Url)
-                // Install async result trampoline used by desktop/src/lib/ipc.ts
+            private fun InstallTrampoline(View: WebView?) {
+                // Must exist BEFORE React init() fires invokeAsync, or boot hangs on "starting rove…".
                 View?.evaluateJavascript(
                     """
                     (function(){
-                      if (window.__ANDROVE_HOOKED__) return;
-                      window.__ANDROVE_HOOKED__ = true;
                       window.__ANDROVE_ASYNC__ = window.__ANDROVE_ASYNC__ || new Map();
                       window.AndRoveOnResult = function(id, ok, body) {
                         var entry = window.__ANDROVE_ASYNC__ && window.__ANDROVE_ASYNC__.get(id);
-                        if (!entry) return;
+                        if (!entry) {
+                          console.warn('AndRoveOnResult: no pending callback', id);
+                          return;
+                        }
                         window.__ANDROVE_ASYNC__.delete(id);
                         try {
-                          var data = (typeof body === 'string') ? JSON.parse(body) : body;
+                          var data = body;
+                          if (typeof body === 'string') {
+                            try { data = JSON.parse(body); } catch (_) { data = body; }
+                          }
                           if (ok) entry.resolve(data);
-                          else entry.reject(new Error((data && data.message) || String(body)));
+                          else entry.reject(new Error((data && (data.message || data.error)) || String(body)));
                         } catch (e) {
                           if (ok) entry.resolve(body);
                           else entry.reject(e);
                         }
                       };
+                      window.__ANDROVE_HOOKED__ = true;
                     })();
                     """.trimIndent(),
                     null,
                 )
+            }
+
+            override fun onPageStarted(View: WebView?, Url: String?, Favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(View, Url, Favicon)
+                InstallTrampoline(View)
+                Log.i(Tag, "page started $Url")
+            }
+
+            override fun onPageFinished(View: WebView?, Url: String?) {
+                super.onPageFinished(View, Url)
+                InstallTrampoline(View)
                 Log.i(Tag, "page finished $Url")
             }
         }
