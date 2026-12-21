@@ -13,20 +13,16 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebViewAssetLoader
+import android.rove.RoveApp
+import android.rove.backend.RoveBackend
+import android.rove.backend.RoveBridge
 
-/**
- * Hosts the **official Rove desktop UI** (React build from desktop/).
- *
- * White-screen fix: do NOT use file:///android_asset (ES modules fail there).
- * Use WebViewAssetLoader so scripts load as https://appassets.androidplatform.net/...
- */
 class MainActivity : AppCompatActivity() {
     private lateinit var Web: WebView
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(SavedInstanceState: Bundle?) {
         super.onCreate(SavedInstanceState)
-
         WebView.setWebContentsDebuggingEnabled(true)
 
         val AssetLoader = WebViewAssetLoader.Builder()
@@ -37,65 +33,72 @@ class MainActivity : AppCompatActivity() {
         Web.setBackgroundColor(Color.parseColor("#0e0e16"))
         setContentView(Web)
 
+        val Backend = RoveBackend(applicationContext, (application as RoveApp).Profiles)
+        Web.addJavascriptInterface(RoveBridge(Web, Backend), "AndRoveBridge")
+
         val Settings = Web.settings
         Settings.javaScriptEnabled = true
         Settings.domStorageEnabled = true
         Settings.databaseEnabled = true
         Settings.allowFileAccess = true
         Settings.allowContentAccess = true
-        Settings.mediaPlaybackRequiresUserGesture = false
         Settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         Settings.cacheMode = WebSettings.LOAD_DEFAULT
-        Settings.useWideViewPort = true
-        Settings.loadWithOverviewMode = true
-        Settings.builtInZoomControls = false
-        Settings.displayZoomControls = false
-        // Needed for modern Vite/React bundles on older WebViews
-        Settings.javaScriptCanOpenWindowsAutomatically = true
 
         Web.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 View: WebView?,
                 Request: WebResourceRequest?,
             ): WebResourceResponse? {
-                val Url = Request?.url ?: return null
-                return AssetLoader.shouldInterceptRequest(Url)
+                return Request?.url?.let { AssetLoader.shouldInterceptRequest(it) }
             }
 
             override fun onPageFinished(View: WebView?, Url: String?) {
                 super.onPageFinished(View, Url)
-                Log.i(Tag, "page finished: $Url")
-            }
-
-            override fun onReceivedError(
-                View: WebView?,
-                ErrorCode: Int,
-                Description: String?,
-                FailingUrl: String?,
-            ) {
-                Log.e(Tag, "error $ErrorCode $Description url=$FailingUrl")
+                // Install async result trampoline used by desktop/src/lib/ipc.ts
+                View?.evaluateJavascript(
+                    """
+                    (function(){
+                      if (window.__ANDROVE_HOOKED__) return;
+                      window.__ANDROVE_HOOKED__ = true;
+                      window.__ANDROVE_ASYNC__ = window.__ANDROVE_ASYNC__ || new Map();
+                      window.AndRoveOnResult = function(id, ok, body) {
+                        var entry = window.__ANDROVE_ASYNC__ && window.__ANDROVE_ASYNC__.get(id);
+                        if (!entry) return;
+                        window.__ANDROVE_ASYNC__.delete(id);
+                        try {
+                          var data = (typeof body === 'string') ? JSON.parse(body) : body;
+                          if (ok) entry.resolve(data);
+                          else entry.reject(new Error((data && data.message) || String(body)));
+                        } catch (e) {
+                          if (ok) entry.resolve(body);
+                          else entry.reject(e);
+                        }
+                      };
+                    })();
+                    """.trimIndent(),
+                    null,
+                )
+                Log.i(Tag, "page finished $Url")
             }
         }
-
         Web.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(Message: ConsoleMessage?): Boolean {
                 if (Message != null) {
-                    Log.i(Tag, "console ${Message.messageLevel()}: ${Message.message()} @${Message.sourceId()}:${Message.lineNumber()}")
+                    Log.i(Tag, "console ${Message.message()}")
                 }
                 return true
             }
         }
 
-        // Matches vite base "/assets/rove-ui/" and assets on disk under assets/rove-ui/
-        // state=empty: no demo accounts/clients. mock backend only (no Tauri).
-        Web.loadUrl("https://appassets.androidplatform.net/assets/rove-ui/index.html?state=empty")
+        // Official Rove UI; backend is AndRoveBridge (not mock)
+        Web.loadUrl("https://appassets.androidplatform.net/assets/rove-ui/index.html")
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (this::Web.isInitialized && Web.canGoBack()) {
-            Web.goBack()
-        } else {
+        if (this::Web.isInitialized && Web.canGoBack()) Web.goBack()
+        else {
             @Suppress("DEPRECATION")
             super.onBackPressed()
         }

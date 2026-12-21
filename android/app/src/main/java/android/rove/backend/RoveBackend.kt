@@ -1,0 +1,376 @@
+package android.rove.backend
+
+import android.content.Context
+import android.rove.model.Profile
+import android.rove.model.ProxyConfig
+import android.rove.model.ProxyProtocol
+import android.rove.net.RobloxApi
+import android.rove.net.UserAgent
+import android.rove.store.ProfileStore
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Real IPC backend for Rove UI on Android — not mock.ts. */
+class RoveBackend(
+    private val AppCtx: Context,
+    private val Store: ProfileStore,
+) {
+    private val Api = RobloxApi()
+    private val SettingsFile = File(AppCtx.filesDir, "settings.json")
+    private val ScriptsFile = File(AppCtx.filesDir, "scripts.json")
+    private val ScriptsSources = ConcurrentHashMap<String, String>()
+    private val Instances = ConcurrentHashMap<Int, JSONObject>()
+    private val Logs = mutableListOf<JSONObject>()
+    private val NextInstanceId = AtomicInteger(1)
+    private val LogSeq = AtomicInteger(1)
+    private var Settings: JSONObject = loadSettings()
+
+    init { loadScripts() }
+
+    fun Handle(Cmd: String, Args: JSONObject): Any? {
+        return when (Cmd) {
+            "app_info" -> JSONObject()
+                .put("version", "0.1.0-android")
+                .put("worker", JSONObject.NULL)
+                .put("worker_found", false)
+                .put("data_dir", AppCtx.filesDir.absolutePath)
+                .put("vault_error", JSONObject.NULL)
+                .put("platform", "android")
+                .put("arch", System.getProperty("os.arch") ?: "arm64")
+            "settings_get" -> Settings
+            "settings_set" -> {
+                val Patch = Args.optJSONObject("patch")
+                if (Patch != null) {
+                    Settings = deepMerge(Settings, Patch)
+                    SettingsFile.writeText(Settings.toString())
+                }
+                Settings
+            }
+            "accounts_list" -> accountsJson()
+            "accounts_info" -> JSONObject().put("avatars", JSONObject()).put("presence", JSONObject())
+            "accounts_check" -> {
+                val Ids = Args.optJSONArray("ids")
+                val List = Store.ListAll().map { Profile ->
+                    if (Ids != null && !jsonArrayContains(Ids, Profile.Id)) return@map Profile
+                    try {
+                        val Auth = Api.Authenticated(Profile.Cookie, Profile.Proxy, Profile.Device)
+                        val Updated = Profile.copy(
+                            UserId = Auth.UserId, Name = Auth.Name, DisplayName = Auth.DisplayName, Status = "valid",
+                        )
+                        Store.Upsert(Updated)
+                        Updated
+                    } catch (_: Exception) {
+                        val Bad = Profile.copy(Status = "expired")
+                        Store.Upsert(Bad)
+                        Bad
+                    }
+                }
+                profilesToJson(List)
+            }
+            "accounts_add" -> accountsAdd(Args)
+            "accounts_update" -> accountsUpdate(Args)
+            "accounts_remove" -> {
+                val Ids = Args.getJSONArray("ids")
+                for (I in 0 until Ids.length()) Store.Remove(Ids.getString(I))
+                accountsJson()
+            }
+            "accounts_reorder" -> {
+                val Ids = Args.getJSONArray("ids")
+                val Map = Store.ListAll().associateBy { it.Id }
+                val Ordered = mutableListOf<Profile>()
+                for (I in 0 until Ids.length()) Map[Ids.getString(I)]?.let { Ordered.add(it) }
+                Store.SaveAll(Ordered)
+                accountsJson()
+            }
+            "vault_retry" -> null
+            "games_search" -> {
+                val Q = Args.optString("query", "")
+                val First = Store.ListAll().firstOrNull()
+                Api.SearchGames(Q, First?.Proxy, First?.Device)
+            }
+            "game_details" -> {
+                val PlaceId = Args.optLong("placeId", Args.optLong("place_id", 0))
+                Api.GameDetails(PlaceId, null, "macos")
+            }
+            "games_saved" -> JSONObject().put("favorites", JSONArray()).put("recents", JSONArray())
+            "game_favorite" -> true
+            "servers_list" -> JSONObject().put("servers", JSONArray()).put("next", JSONObject.NULL)
+            "scripts_list" -> loadScriptsMeta()
+            "script_read" -> ScriptsSources[Args.getString("id")] ?: ""
+            "script_create" -> {
+                val Id = "s${System.currentTimeMillis()}"
+                val Meta = JSONObject().put("id", Id).put("name", Args.optString("name", "untitled"))
+                    .put("autoexec", false).put("created", System.currentTimeMillis()).put("updated", System.currentTimeMillis())
+                ScriptsSources[Id] = Args.optString("source", "")
+                persistScripts(Meta, true)
+                Meta
+            }
+            "script_save" -> {
+                ScriptsSources[Args.getString("id")] = Args.optString("source", "")
+                persistScriptsSourcesOnly(); null
+            }
+            "script_rename" -> { updateScriptMeta(Args.getString("id")) { it.put("name", Args.getString("name")) }; null }
+            "script_autoexec" -> { updateScriptMeta(Args.getString("id")) { it.put("autoexec", Args.optBoolean("on")) }; null }
+            "script_delete" -> {
+                ScriptsSources.remove(Args.getString("id"))
+                val Arr = loadScriptsMeta(); val Out = JSONArray()
+                for (I in 0 until Arr.length()) if (Arr.getJSONObject(I).getString("id") != Args.getString("id")) Out.put(Arr.getJSONObject(I))
+                ScriptsFile.writeText(JSONObject().put("meta", Out).put("sources", sourcesJson()).toString()); null
+            }
+            "launch" -> launch(Args)
+            "execute" -> execute(Args)
+            "instances_stop", "instances_stop_all", "instances_clear" -> {
+                if (Cmd != "instances_stop") Instances.clear()
+                else {
+                    val Ids = Args.optJSONArray("ids")
+                    if (Ids != null) for (I in 0 until Ids.length()) Instances.remove(Ids.getInt(I))
+                }
+                null
+            }
+            "batch_cancel" -> null
+            "open_data_dir" -> AppCtx.filesDir.absolutePath
+            "demo_mode" -> "off"
+            "selftest_enabled" -> false
+            else -> throw IllegalArgumentException("Unsupported command on Android backend: $Cmd")
+        }
+    }
+
+    private fun accountsAdd(Args: JSONObject): JSONArray {
+        val Cookies = Args.getJSONArray("cookies")
+        val Out = JSONArray()
+        for (I in 0 until Cookies.length()) {
+            val Raw = Cookies.getString(I)
+            try {
+                val Auth = Api.Authenticated(Raw, null, "macos")
+                val Robux = Api.Robux(Raw, Auth.UserId, null, "macos")
+                val Profile = Profile(
+                    Id = UUID.randomUUID().toString().replace("-", ""),
+                    UserId = Auth.UserId, Name = Auth.Name, DisplayName = Auth.DisplayName,
+                    Alias = "", Note = if (Robux != null) "robux=$Robux" else "",
+                    Cookie = cleanCookie(Raw), Device = "macos", Proxy = null, Status = "valid",
+                )
+                Store.Upsert(Profile)
+                Out.put(JSONObject().put("index", I).put("ok", true).put("name", Auth.Name)
+                    .put("display_name", Auth.DisplayName).put("user_id", Auth.UserId).put("updated", false))
+            } catch (E: Exception) {
+                Out.put(JSONObject().put("index", I).put("ok", false).put("error", E.message ?: "Auth failed"))
+            }
+        }
+        return Out
+    }
+
+    private fun accountsUpdate(Args: JSONObject): JSONArray {
+        val Ids = Args.getJSONArray("ids")
+        val Patch = Args.getJSONObject("patch")
+        for (I in 0 until Ids.length()) {
+            val Id = Ids.getString(I)
+            val Prev = Store.Get(Id) ?: continue
+            var Next = Prev
+            if (Patch.has("alias")) Next = Next.copy(Alias = Patch.optString("alias"))
+            if (Patch.has("note")) Next = Next.copy(Note = Patch.optString("note"))
+            if (Patch.has("device")) Next = Next.copy(Device = UserAgent.NormalizeDevice(Patch.optString("device")))
+            if (Patch.has("cookie")) {
+                val C = Patch.optString("cookie")
+                if (C.isNotBlank()) Next = Next.copy(Cookie = cleanCookie(C))
+            }
+            if (Patch.has("proxy")) {
+                val P = Patch.optJSONObject("proxy")
+                Next = if (P == null) Next.copy(Proxy = null) else {
+                    val Enabled = P.optBoolean("Enabled", false)
+                    val Cfg = ProxyConfig(
+                        Enabled = Enabled,
+                        Protocol = ProxyProtocol.FromWire(P.optString("Protocol", "http")),
+                        Host = P.optString("Host", ""),
+                        Port = P.optInt("Port", 0),
+                        Username = P.optString("Username", ""),
+                        Password = if (P.has("Password")) P.optString("Password") else (Prev.Proxy?.Password ?: ""),
+                        Path = P.optString("Path", ""),
+                        RemoteDns = P.optBoolean("RemoteDns", true),
+                    )
+                    if (Enabled) Cfg.Validate()
+                    Next.copy(Proxy = if (Enabled || Cfg.Host.isNotBlank()) Cfg else null)
+                }
+            }
+            if (Next.Cookie.isNotBlank() && (Patch.has("device") || Patch.has("proxy") || Patch.has("cookie"))) {
+                try {
+                    val Auth = Api.Authenticated(Next.Cookie, Next.Proxy, Next.Device)
+                    Next = Next.copy(UserId = Auth.UserId, Name = Auth.Name, DisplayName = Auth.DisplayName, Status = "valid")
+                } catch (_: Exception) {
+                    Next = Next.copy(Status = "expired")
+                }
+            }
+            Store.Upsert(Next)
+        }
+        return accountsJson()
+    }
+
+    private fun launch(Args: JSONObject): String {
+        val Req = Args.optJSONObject("request") ?: throw IllegalArgumentException("missing request")
+        val AccountIds = Req.optJSONArray("accounts") ?: JSONArray()
+        val PlaceId = Req.optJSONObject("target")?.optLong("place_id") ?: 0L
+        val BatchId = UUID.randomUUID().toString().replace("-", "").take(10)
+        for (I in 0 until AccountIds.length()) {
+            val AccId = AccountIds.optString(I) ?: continue
+            val Profile = Store.Get(AccId) ?: continue
+            if (Profile.Cookie.isBlank()) continue
+            try {
+                Api.Authenticated(Profile.Cookie, Profile.Proxy, Profile.Device)
+            } catch (E: Exception) {
+                appendLog(0, "error", "Auth failed for ${Profile.DisplayName}: ${E.message}")
+                continue
+            }
+            val Id = NextInstanceId.getAndIncrement()
+            Instances[Id] = JSONObject()
+                .put("id", Id).put("account_id", AccId).put("label", Profile.DisplayName.ifBlank { Profile.Name })
+                .put("sandbox", false).put("user_name", Profile.Name).put("display_name", Profile.DisplayName)
+                .put("user_id", Profile.UserId).put("place_id", PlaceId).put("job_id", JSONObject.NULL)
+                .put("private", false).put("game_name", "place $PlaceId").put("phase", "authenticated")
+                .put("status", "running").put("luau_ready", false).put("rss", 0).put("peak", 0).put("cpu", 0)
+                .put("rtt_ms", JSONObject.NULL).put("active_jobs", 0).put("started_at", System.currentTimeMillis())
+                .put("connected_at", System.currentTimeMillis()).put("ended_at", JSONObject.NULL)
+                .put("end_reason", JSONObject.NULL).put("failed", false).put("rejoin_at", JSONObject.NULL)
+                .put("generation", 1).put("pending", 0).put("ram", JSONArray())
+            appendLog(Id, "notice", "Authenticated ${Profile.Name} device=${UserAgent.NormalizeDevice(Profile.Device)}" +
+                if (Profile.Proxy?.Enabled == true) " proxy=${Profile.Proxy!!.Host}:${Profile.Proxy!!.Port}" else " direct")
+            appendLog(Id, "warn", "Session worker (rust-client Luau + game protocol) is not linked in this APK. HTTP auth/proxy/UA are real.")
+        }
+        return BatchId
+    }
+
+    private fun execute(Args: JSONObject): JSONArray {
+        val Ids = Args.getJSONArray("ids")
+        val Source = Args.optString("source", "")
+        val Out = JSONArray()
+        for (I in 0 until Ids.length()) {
+            val Id = Ids.getInt(I)
+            val Inst = Instances[Id]
+            if (Inst == null) { Out.put(JSONObject().put("id", Id).put("state", "ended")); continue }
+            val Profile = Store.Get(Inst.optString("account_id"))
+            appendLog(Id, "input", Source.lineSequence().firstOrNull { it.isNotBlank() }?.take(200) ?: "")
+            if (Profile == null || Profile.Cookie.isBlank()) {
+                appendLog(Id, "error", "No cookie"); Out.put(JSONObject().put("id", Id).put("state", "failed")); continue
+            }
+            try { Api.Authenticated(Profile.Cookie, Profile.Proxy, Profile.Device) }
+            catch (E: Exception) {
+                appendLog(Id, "error", "Cookie auth failed: ${E.message}")
+                Out.put(JSONObject().put("id", Id).put("state", "failed")); continue
+            }
+            appendLog(Id, "error", "Luau VM / game session worker not linked in this APK — cannot execute in a live data model.")
+            Out.put(JSONObject().put("id", Id).put("state", "failed"))
+        }
+        return Out
+    }
+
+    private fun appendLog(InstanceId: Int, Level: String, Text: String) {
+        synchronized(Logs) {
+            Logs.add(JSONObject().put("seq", LogSeq.getAndIncrement()).put("instance", InstanceId)
+                .put("ts", System.currentTimeMillis()).put("level", Level).put("text", Text))
+        }
+    }
+
+    fun DrainLogs(): JSONArray {
+        val Arr = JSONArray()
+        synchronized(Logs) { Logs.forEach { Arr.put(it) }; Logs.clear() }
+        return Arr
+    }
+
+    fun ListInstances(): JSONArray {
+        val Arr = JSONArray(); Instances.values.forEach { Arr.put(it) }; return Arr
+    }
+
+    private fun accountsJson(): JSONArray = profilesToJson(Store.ListAll())
+
+    private fun profilesToJson(List: List<Profile>): JSONArray {
+        val Arr = JSONArray()
+        List.forEachIndexed { Index, P ->
+            val ProxyJson = P.Proxy?.let {
+                JSONObject().put("Enabled", it.Enabled).put("Protocol", it.Protocol.AsWire())
+                    .put("Host", it.Host).put("Port", it.Port).put("Username", it.Username)
+                    .put("HasPassword", it.Password.isNotEmpty()).put("Path", it.Path).put("RemoteDns", it.RemoteDns)
+            }
+            Arr.put(JSONObject().put("id", P.Id).put("user_id", P.UserId).put("name", P.Name)
+                .put("display_name", P.DisplayName).put("alias", P.Alias).put("note", P.Note)
+                .put("group", "").put("color", "").put("favorite", false).put("order", Index)
+                .put("added_at", System.currentTimeMillis()).put("checked_at", System.currentTimeMillis())
+                .put("status", P.Status).put("robux", JSONObject.NULL)
+                .put("device", UserAgent.NormalizeDevice(P.Device))
+                .put("proxy", ProxyJson ?: JSONObject.NULL))
+        }
+        return Arr
+    }
+
+    private fun cleanCookie(Raw: String): String {
+        var T = Raw.trim().trim('"')
+        val Idx = T.indexOf(".ROBLOSECURITY=", ignoreCase = true)
+        if (Idx >= 0) T = T.substring(Idx + ".ROBLOSECURITY=".length)
+        val Semi = T.indexOf(';'); if (Semi >= 0) T = T.substring(0, Semi)
+        return T.trim()
+    }
+
+    private fun loadSettings(): JSONObject {
+        if (!SettingsFile.exists()) {
+            return JSONObject("""{"launch":{"lightweight":false,"physics":true,"lua_memory_mib":64,"minutes":60,"stagger_seconds":6,"auto_rejoin":true,"endless":true,"server_mode":"same"},"execution":{"autoexec":true,"clear_on_run":false}}""")
+        }
+        return JSONObject(SettingsFile.readText())
+    }
+
+    private fun loadScripts() {
+        if (!ScriptsFile.exists()) {
+            ScriptsSources["s1"] = "-- Rove on Android\nprint(\"hello\")\n"
+            val Meta = JSONArray().put(
+                JSONObject().put("id", "s1").put("name", "hello world").put("autoexec", false)
+                    .put("created", System.currentTimeMillis()).put("updated", System.currentTimeMillis())
+            )
+            ScriptsFile.writeText(JSONObject().put("meta", Meta).put("sources", sourcesJson()).toString())
+            return
+        }
+        val Root = JSONObject(ScriptsFile.readText())
+        val Sources = Root.optJSONObject("sources") ?: JSONObject()
+        Sources.keys().forEach { Key -> ScriptsSources[Key] = Sources.getString(Key) }
+    }
+
+    private fun loadScriptsMeta(): JSONArray {
+        if (!ScriptsFile.exists()) return JSONArray()
+        return JSONObject(ScriptsFile.readText()).optJSONArray("meta") ?: JSONArray()
+    }
+
+    private fun sourcesJson(): JSONObject {
+        val O = JSONObject(); ScriptsSources.forEach { (K, V) -> O.put(K, V) }; return O
+    }
+
+    private fun persistScripts(MetaNew: JSONObject, Append: Boolean) {
+        val Meta = if (Append) loadScriptsMeta().put(MetaNew) else JSONArray().put(MetaNew)
+        ScriptsFile.writeText(JSONObject().put("meta", Meta).put("sources", sourcesJson()).toString())
+    }
+
+    private fun persistScriptsSourcesOnly() {
+        ScriptsFile.writeText(JSONObject().put("meta", loadScriptsMeta()).put("sources", sourcesJson()).toString())
+    }
+
+    private fun updateScriptMeta(Id: String, Mut: (JSONObject) -> Unit) {
+        val Meta = loadScriptsMeta(); val Out = JSONArray()
+        for (I in 0 until Meta.length()) {
+            val O = Meta.getJSONObject(I); if (O.getString("id") == Id) Mut(O); Out.put(O)
+        }
+        ScriptsFile.writeText(JSONObject().put("meta", Out).put("sources", sourcesJson()).toString())
+    }
+
+    private fun jsonArrayContains(Arr: JSONArray, Value: String): Boolean {
+        for (I in 0 until Arr.length()) if (Arr.getString(I) == Value) return true
+        return false
+    }
+
+    private fun deepMerge(Base: JSONObject, Patch: JSONObject): JSONObject {
+        val Out = JSONObject(Base.toString())
+        Patch.keys().forEach { Key ->
+            val V = Patch.get(Key)
+            if (V is JSONObject && Out.opt(Key) is JSONObject) Out.put(Key, deepMerge(Out.getJSONObject(Key), V))
+            else Out.put(Key, V)
+        }
+        return Out
+    }
+}
