@@ -8,9 +8,14 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_API: "26"
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -23,8 +28,6 @@ jobs:
       - name: Build official Rove desktop UI
         working-directory: desktop
         run: |
-          # White-screen fix: ES modules must load over https via WebViewAssetLoader.
-          # URL shape: https://appassets.androidplatform.net/assets/rove-ui/index.html
           python3 <<'PY'
           from pathlib import Path
           import re
@@ -39,7 +42,6 @@ jobs:
                   1,
               )
           p.write_text(t)
-          print(p.read_text())
           PY
           npm install --no-fund --no-audit
           npx vite build
@@ -47,9 +49,68 @@ jobs:
           mkdir -p ../android/app/src/main/assets/rove-ui
           cp -a dist/. ../android/app/src/main/assets/rove-ui/
           test -f ../android/app/src/main/assets/rove-ui/index.html
-          echo "--- index.html ---"
-          head -25 ../android/app/src/main/assets/rove-ui/index.html
-          echo "file count:" $(find ../android/app/src/main/assets/rove-ui -type f | wc -l)
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88.0"
+          targets: aarch64-linux-android
+
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27b
+          link-to-sdk: true
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build clang protobuf-compiler pkg-config
+
+      - name: Configure cargo for Android NDK
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          NDK="$ANDROID_NDK_HOME"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          API="${ANDROID_API}"
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<CFG
+          [target.aarch64-linux-android]
+          linker = "${TOOLCHAIN}/bin/aarch64-linux-android${API}-clang"
+          ar = "${TOOLCHAIN}/bin/llvm-ar"
+          CFG
+          echo "CC_aarch64_linux_android=${TOOLCHAIN}/bin/aarch64-linux-android${API}-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=${TOOLCHAIN}/bin/aarch64-linux-android${API}-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=${TOOLCHAIN}/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "CMAKE_ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+
+      - name: Build session worker (aarch64-linux-android)
+        working-directory: rust-client
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          # cmake for rove-runtime-sys / Luau
+          CMAKE_SYSTEM_NAME: Android
+          CMAKE_ANDROID_ARCH_ABI: arm64-v8a
+          CMAKE_ANDROID_API: ${{ env.ANDROID_API }}
+        run: |
+          set -e
+          # rust-host + transport (webtransport). No OpenSSL rbx-rtcio on NDK.
+          cargo build --release --locked \
+            --target aarch64-linux-android \
+            --no-default-features \
+            --features rust-host \
+            -p headless-luau \
+            2>&1 | tee /tmp/worker-build.log
+          BIN=target/aarch64-linux-android/release/headless-luau
+          test -f "$BIN"
+          ls -lh "$BIN"
+          mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
+          # Android extracts lib*.so; we execute it as the session worker process.
+          cp "$BIN" ../android/app/src/main/jniLibs/arm64-v8a/librove_session_worker.so
+          ls -lh ../android/app/src/main/jniLibs/arm64-v8a/
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -88,6 +149,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No APK changes to commit"
           else
-            git commit -m "ci: AndRove-debug.apk (Rove UI + white-screen fix)"
+            git commit -m "ci: AndRove-debug.apk (session worker + real backend)"
             git push
           fi

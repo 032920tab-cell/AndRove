@@ -7,6 +7,7 @@ import android.rove.model.ProxyProtocol
 import android.rove.net.RobloxApi
 import android.rove.net.UserAgent
 import android.rove.store.ProfileStore
+import android.rove.session.SessionWorkerManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -20,6 +21,7 @@ class RoveBackend(
     private val Store: ProfileStore,
 ) {
     private val Api = RobloxApi()
+    private val Sessions = SessionWorkerManager(AppCtx)
     private val SettingsFile = File(AppCtx.filesDir, "settings.json")
     private val ScriptsFile = File(AppCtx.filesDir, "scripts.json")
     private val ScriptsSources = ConcurrentHashMap<String, String>()
@@ -124,10 +126,13 @@ class RoveBackend(
             "launch" -> launch(Args)
             "execute" -> execute(Args)
             "instances_stop", "instances_stop_all", "instances_clear" -> {
-                if (Cmd != "instances_stop") Instances.clear()
-                else {
+                if (Cmd == "instances_stop") {
                     val Ids = Args.optJSONArray("ids")
-                    if (Ids != null) for (I in 0 until Ids.length()) Instances.remove(Ids.getInt(I))
+                    val List = mutableListOf<Int>()
+                    if (Ids != null) for (I in 0 until Ids.length()) List.add(Ids.getInt(I))
+                    Sessions.Stop(List)
+                } else {
+                    Sessions.Stop(null)
                 }
                 null
             }
@@ -209,34 +214,27 @@ class RoveBackend(
     }
 
     private fun launch(Args: JSONObject): String {
+        if (!Sessions.HasWorkerBinary()) {
+            throw IllegalStateException(
+                "Session worker binary is not packaged in this APK (librove_session_worker.so). " +
+                    "The CI job must build rust-client for aarch64-linux-android.",
+            )
+        }
         val Req = Args.optJSONObject("request") ?: throw IllegalArgumentException("missing request")
         val AccountIds = Req.optJSONArray("accounts") ?: JSONArray()
         val PlaceId = Req.optJSONObject("target")?.optLong("place_id") ?: 0L
-        val BatchId = UUID.randomUUID().toString().replace("-", "").take(10)
+        val JobId = Req.optJSONObject("target")?.optString("job_id")
+        val Opts = Req.optJSONObject("options")
+        val Seconds = Opts?.optInt("minutes", 60)?.let { it * 60 } ?: 3600
+        val LuaMem = Opts?.optInt("lua_memory_mib", 64) ?: 64
+        val BatchId = java.util.UUID.randomUUID().toString().replace("-", "").take(10)
         for (I in 0 until AccountIds.length()) {
             val AccId = AccountIds.optString(I) ?: continue
             val Profile = Store.Get(AccId) ?: continue
             if (Profile.Cookie.isBlank()) continue
-            try {
-                Api.Authenticated(Profile.Cookie, Profile.Proxy, Profile.Device)
-            } catch (E: Exception) {
-                appendLog(0, "error", "Auth failed for ${Profile.DisplayName}: ${E.message}")
-                continue
-            }
-            val Id = NextInstanceId.getAndIncrement()
-            Instances[Id] = JSONObject()
-                .put("id", Id).put("account_id", AccId).put("label", Profile.DisplayName.ifBlank { Profile.Name })
-                .put("sandbox", false).put("user_name", Profile.Name).put("display_name", Profile.DisplayName)
-                .put("user_id", Profile.UserId).put("place_id", PlaceId).put("job_id", JSONObject.NULL)
-                .put("private", false).put("game_name", "place $PlaceId").put("phase", "authenticated")
-                .put("status", "running").put("luau_ready", false).put("rss", 0).put("peak", 0).put("cpu", 0)
-                .put("rtt_ms", JSONObject.NULL).put("active_jobs", 0).put("started_at", System.currentTimeMillis())
-                .put("connected_at", System.currentTimeMillis()).put("ended_at", JSONObject.NULL)
-                .put("end_reason", JSONObject.NULL).put("failed", false).put("rejoin_at", JSONObject.NULL)
-                .put("generation", 1).put("pending", 0).put("ram", JSONArray())
-            appendLog(Id, "notice", "Authenticated ${Profile.Name} device=${UserAgent.NormalizeDevice(Profile.Device)}" +
-                if (Profile.Proxy?.Enabled == true) " proxy=${Profile.Proxy!!.Host}:${Profile.Proxy!!.Port}" else " direct")
-            appendLog(Id, "warn", "Session worker (rust-client Luau + game protocol) is not linked in this APK. HTTP auth/proxy/UA are real.")
+            // Auth check through profile proxy + device UA
+            Api.Authenticated(Profile.Cookie, Profile.Proxy, Profile.Device)
+            Sessions.Launch(Profile, PlaceId, JobId, Seconds, LuaMem)
         }
         return BatchId
     }
@@ -244,43 +242,20 @@ class RoveBackend(
     private fun execute(Args: JSONObject): JSONArray {
         val Ids = Args.getJSONArray("ids")
         val Source = Args.optString("source", "")
-        val Out = JSONArray()
-        for (I in 0 until Ids.length()) {
-            val Id = Ids.getInt(I)
-            val Inst = Instances[Id]
-            if (Inst == null) { Out.put(JSONObject().put("id", Id).put("state", "ended")); continue }
-            val Profile = Store.Get(Inst.optString("account_id"))
-            appendLog(Id, "input", Source.lineSequence().firstOrNull { it.isNotBlank() }?.take(200) ?: "")
-            if (Profile == null || Profile.Cookie.isBlank()) {
-                appendLog(Id, "error", "No cookie"); Out.put(JSONObject().put("id", Id).put("state", "failed")); continue
-            }
-            try { Api.Authenticated(Profile.Cookie, Profile.Proxy, Profile.Device) }
-            catch (E: Exception) {
-                appendLog(Id, "error", "Cookie auth failed: ${E.message}")
-                Out.put(JSONObject().put("id", Id).put("state", "failed")); continue
-            }
-            appendLog(Id, "error", "Luau VM / game session worker not linked in this APK — cannot execute in a live data model.")
-            Out.put(JSONObject().put("id", Id).put("state", "failed"))
-        }
-        return Out
+        val List = mutableListOf<Int>()
+        for (I in 0 until Ids.length()) List.add(Ids.getInt(I))
+        return Sessions.Execute(List, Source)
     }
-
-    private fun appendLog(InstanceId: Int, Level: String, Text: String) {
+(InstanceId: Int, Level: String, Text: String) {
         synchronized(Logs) {
             Logs.add(JSONObject().put("seq", LogSeq.getAndIncrement()).put("instance", InstanceId)
                 .put("ts", System.currentTimeMillis()).put("level", Level).put("text", Text))
         }
     }
 
-    fun DrainLogs(): JSONArray {
-        val Arr = JSONArray()
-        synchronized(Logs) { Logs.forEach { Arr.put(it) }; Logs.clear() }
-        return Arr
-    }
+    fun DrainLogs(): JSONArray = Sessions.DrainLogs()
 
-    fun ListInstances(): JSONArray {
-        val Arr = JSONArray(); Instances.values.forEach { Arr.put(it) }; return Arr
-    }
+    fun ListInstances(): JSONArray = Sessions.ListInstances()
 
     private fun accountsJson(): JSONArray = profilesToJson(Store.ListAll())
 
