@@ -66,7 +66,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cmake ninja-build clang protobuf-compiler pkg-config
+          sudo apt-get install -y -qq cmake ninja-build clang protobuf-compiler pkg-config perl make
 
       - name: Configure cargo for Android NDK
         env:
@@ -97,7 +97,16 @@ jobs:
           CMAKE_ANDROID_API: ${{ env.ANDROID_API }}
         run: |
           set -e
-          # rust-host + transport (webtransport). No OpenSSL rbx-rtcio on NDK.
+          NDK="$ANDROID_NDK_HOME"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$TOOLCHAIN/bin:$PATH"
+          export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang"
+          export CXX_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang++"
+          export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang"
+          # vendored openssl-sys cross compile
+          export OPENSSL_STATIC=1
+          # rust-host + transport (webtransport). No rbx-rtcio on NDK.
           cargo build --release --locked \
             --target aarch64-linux-android \
             --no-default-features \

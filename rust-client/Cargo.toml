@@ -81,6 +81,11 @@ codegen-units = 1
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_System_Time"] }
 
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Cross-compile OpenSSL for the session worker (tungstenite/native-tls).
+openssl-sys = { version = "=0.9.118", features = ["vendored"] }
+
 [patch.crates-io]
 # Small JSON objects as sorted vectors instead of B-tree leaves (see its src/compact.rs).
 serde_json = { path = "../vendor/serde_json" }
