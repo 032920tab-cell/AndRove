@@ -54,6 +54,29 @@ fn main() {
         config.define("CMAKE_CXX_COMPILER", "clang++");
         config.define("CMAKE_C_COMPILER", "clang");
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        if let Ok(cc) = env::var("CC_aarch64_linux_android") {
+            config.define("CMAKE_C_COMPILER", &cc);
+            config.define("CMAKE_ASM_COMPILER", &cc);
+        }
+        if let Ok(cxx) = env::var("CXX_aarch64_linux_android") {
+            config.define("CMAKE_CXX_COMPILER", &cxx);
+        }
+        config.define("CMAKE_SYSTEM_NAME", "Android");
+        config.define("CMAKE_SYSTEM_PROCESSOR", "aarch64");
+        if let Ok(api) = env::var("ANDROID_API") {
+            config.define("CMAKE_ANDROID_API", &api);
+        }
+        if let Ok(ndk) = env::var("ANDROID_NDK_HOME") {
+            config.define("CMAKE_ANDROID_NDK", &ndk);
+        }
+        // Prefer system cmake (never Homebrew paths on Linux CI).
+        if PathBuf::from("/usr/bin/cmake").is_file() {
+            // cmake-rs respects CMAKE env
+            // set via workflow; nothing else needed here
+        }
+    }
+
     let dst = config.build();
     println!(
         "cargo:rustc-link-search=native={}",
@@ -74,6 +97,11 @@ fn main() {
     match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => println!("cargo:rustc-link-lib=c++"),
         Ok("linux") => println!("cargo:rustc-link-lib=stdc++"),
+        Ok("android") => {
+            // NDK uses libc++
+            println!("cargo:rustc-link-lib=c++");
+            println!("cargo:rustc-link-lib=c++abi");
+        }
         Ok("windows") => {}
         other => panic!("unsupported target OS: {other:?}"),
     }
