@@ -36,9 +36,9 @@ class RoveBackend(
     fun Handle(Cmd: String, Args: JSONObject): Any? {
         return when (Cmd) {
             "app_info" -> JSONObject()
-                .put("version", "0.1.0-android")
-                .put("worker", JSONObject.NULL)
-                .put("worker_found", false)
+                .put("version", "0.2.0-android")
+                .put("worker", if (Sessions.HasWorkerBinary()) Sessions.WorkerPath().absolutePath else JSONObject.NULL)
+                .put("worker_found", Sessions.HasWorkerBinary())
                 .put("data_dir", AppCtx.filesDir.absolutePath)
                 .put("vault_error", JSONObject.NULL)
                 .put("platform", "android")
@@ -246,7 +246,8 @@ class RoveBackend(
         for (I in 0 until Ids.length()) List.add(Ids.getInt(I))
         return Sessions.Execute(List, Source)
     }
-(InstanceId: Int, Level: String, Text: String) {
+
+    private fun AppendLog(InstanceId: Int, Level: String, Text: String) {
         synchronized(Logs) {
             Logs.add(JSONObject().put("seq", LogSeq.getAndIncrement()).put("instance", InstanceId)
                 .put("ts", System.currentTimeMillis()).put("level", Level).put("text", Text))

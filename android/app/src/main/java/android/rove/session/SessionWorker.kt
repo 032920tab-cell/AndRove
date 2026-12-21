@@ -149,7 +149,7 @@ class SessionWorkerManager(private val AppCtx: Context) {
             UserId = Profile.UserId,
         )
         Workers[Id] = W
-        appendLog(Id, "notice", "Started session worker pid=${Proc.pid()} device=$Device proxy=${Proxy?.Enabled == true}")
+        appendLog(Id, "notice", "Started session worker device=$Device proxy=${Proxy?.Enabled == true}")
 
         IoPool.execute { pumpStdout(W) }
         IoPool.execute { pumpStderr(W) }
