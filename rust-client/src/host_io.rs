@@ -35,6 +35,11 @@ fn clipboard_command() -> Result<Command, String> {
         }
         Err("clipboard needs a graphical session (wl-copy on Wayland or xclip on X11)".into())
     }
+    #[cfg(target_os = "android")]
+    {
+        // Clipboard is handled by the Android host app via session control frames.
+        Err("clipboard is handled by the Android host".into())
+    }
 }
 
 fn copy(text: &[u8]) -> Result<(), String> {

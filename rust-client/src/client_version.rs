@@ -55,6 +55,15 @@ pub fn valid_version(text: &str) -> bool {
         && text.split('.').all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Legacy static-looking agent used by network.rs RobloxHeaders path.
+pub fn agent_prefix() -> String {
+    ClientPlatform::FromEnvOrDefault().AgentPrefix().to_string()
+}
+
+/// Kept for call sites that historically used a const; now platform-aware.
+#[allow(non_upper_case_globals)]
+pub fn AGENT_PREFIX() -> String { agent_prefix() }
+
 pub fn user_agent() -> String {
     let Platform = ClientPlatform::FromEnvOrDefault();
     format!("{} RobloxApp/{} ({})", Platform.AgentPrefix(), current_version(), Platform.PlayerName())

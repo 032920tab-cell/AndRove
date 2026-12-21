@@ -176,10 +176,10 @@ impl UreqTransport {
             .timeout(HTTPS_BUDGET)
             .redirects(0);
         if let Some(Url) = ProxyUrl.filter(|U| !U.is_empty()) {
-            match Url.parse::<ureq::Proxy>() {
+            match ureq::Proxy::new(Url) {
                 Ok(Proxy) => { Builder = Builder.proxy(Proxy); }
                 Err(_) => {
-                    if let Ok(Proxy) = "http://127.0.0.1:1".parse::<ureq::Proxy>() {
+                    if let Ok(Proxy) = ureq::Proxy::new("http://127.0.0.1:1") {
                         Builder = Builder.proxy(Proxy);
                     }
                 }

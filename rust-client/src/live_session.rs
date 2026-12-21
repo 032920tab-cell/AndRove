@@ -4764,6 +4764,7 @@ pub fn run_with_options(
             // rove-client-core is always built with the rbx-rtcio feature (see
             // rust-client Cargo.toml), so the raw path is unconditionally
             // available; ROVE_TRANSPORT=rbx-rtcio-raw selects it at runtime.
+            #[cfg(feature = "rtcio")]
             if rove_client_core::transport::transport_mode()
                 == rove_client_core::transport::TransportMode::RbxRtcioRaw
             {
