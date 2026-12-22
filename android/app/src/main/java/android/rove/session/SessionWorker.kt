@@ -160,6 +160,11 @@ class SessionWorkerManager(private val AppCtx: Context) {
         Env.remove("ROVE_TRANSPORT")
         Env["ROVE_TRANSPORT"] = "rbx-rtcio-raw"
         Env["OPENSSL_CONF"] = "/dev/null"
+        // Pinned PlayerScripts + runtime data (required after join; missing →
+        // engine-update-owner-stopped when the VM cannot load builtins).
+        val DataRoot = EnsureRoveDataRoot()
+        Env.remove("ROVE_DATA_ROOT")
+        Env["ROVE_DATA_ROOT"] = DataRoot.absolutePath
         Env.remove("ROVE_CLIENT_PLATFORM")
         Env["ROVE_CLIENT_PLATFORM"] = Device
         listOf(
@@ -392,13 +397,20 @@ class SessionWorkerManager(private val AppCtx: Context) {
                     val Report = J.optJSONObject("report") ?: J
                     val Ok = if (Report.has("ok")) Report.optBoolean("ok") else true
                     val Stage = Report.optString("stage", if (Ok) "ended" else "error")
-                    val Err = Report.optString("error", Report.optString("message", ""))
+                    var Err = Report.optString("error", Report.optString("message", ""))
+                    // Surface nested live_session failure details when present
+                    val Live = Report.optJSONObject("live_session")
+                    if (Err.isBlank() && Live != null) {
+                        Err = Live.optString("error", Live.optString("stage", ""))
+                    }
                     if (Report.optBoolean("luau_ready") || Report.optBoolean("player_spawned") || Stage == "receive_duration_complete") {
                         W.LuauReady = true
                         if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
                     }
+                    val Detail = Err.ifBlank { Stage.ifBlank { "Join finished with error" } }
                     if (!Ok) {
-                        MarkEnded(W, 1, Err.ifBlank { Stage.ifBlank { "Join finished with error" } })
+                        appendLog(W.Id, "error", Detail)
+                        MarkEnded(W, 1, Detail)
                     } else {
                         MarkEnded(W, 0, Stage.ifBlank { "Session finished" })
                     }
