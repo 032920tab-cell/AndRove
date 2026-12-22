@@ -149,7 +149,11 @@ class SessionWorkerManager(private val AppCtx: Context) {
         val PrevLd = Env["LD_LIBRARY_PATH"]
         Env["LD_LIBRARY_PATH"] = if (PrevLd.isNullOrBlank()) LibDir else "$LibDir:$PrevLd"
         Env["ROVE_TOLERATE_UNKNOWN_SETS"] = "1"
-        Env["ROVE_TRANSPORT"] = "webtransport"
+        // Original Rove defaults to rbx-rtcio (byte-identical Roblox QUIC/TLS).
+        // WebTransport /wt H3 CONNECT is rejected by Roblox with HTTP 403
+        // (see connection_probe.rs, 2026-12-19). Never force webtransport.
+        Env.remove("ROVE_TRANSPORT")
+        Env["ROVE_TRANSPORT"] = "rbx-rtcio-raw"
         Env["OPENSSL_CONF"] = "/dev/null"
         Env.remove("ROVE_CLIENT_PLATFORM")
         Env["ROVE_CLIENT_PLATFORM"] = Device

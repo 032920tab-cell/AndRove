@@ -106,13 +106,43 @@ jobs:
           export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN"
           which cmake
           cmake --version
-          # rust-host + transport (webtransport). No rbx-rtcio on NDK.
-          # Build the `rove` join binary (join_cli) — real game sessions.
-          # headless-luau alone is only the Luau VM worker and cannot join places.
+
+          # ---- OpenSSL 3.5+ static for aarch64-linux-android (required by rbx-rtcio) ----
+          # Roblox rejects WebTransport (HTTP 403); real joins need the rbx-rtcio
+          # QUIC/TLS handshake which links against OpenSSL 3.5 static libs.
+          OSSL_PREFIX="$GITHUB_WORKSPACE/openssl-android-aarch64"
+          if [ ! -f "$OSSL_PREFIX/lib/libssl.a" ] && [ ! -f "$OSSL_PREFIX/lib64/libssl.a" ]; then
+            OSSL_SRC="$GITHUB_WORKSPACE/openssl-src"
+            rm -rf "$OSSL_SRC"
+            git clone --depth 1 --branch openssl-3.5.0 https://github.com/openssl/openssl.git "$OSSL_SRC"
+            (
+              cd "$OSSL_SRC"
+              export ANDROID_NDK_ROOT="$NDK"
+              export PATH="$TOOLCHAIN/bin:$PATH"
+              ./Configure android-arm64 \
+                -D__ANDROID_API__=${ANDROID_API} \
+                --prefix="$OSSL_PREFIX" \
+                --openssldir="$OSSL_PREFIX/ssl" \
+                no-shared no-tests no-apps no-docs no-ui-console \
+                no-stdio no-autoload-config
+              make -j"$(nproc)"
+              make install_sw
+            )
+          fi
+          export RBX_OPENSSL_DIR="$OSSL_PREFIX"
+          export OPENSSL_DIR="$OSSL_PREFIX"
+          export OPENSSL_LIB_DIR="$OSSL_PREFIX/lib"
+          if [ -d "$OSSL_PREFIX/lib64" ]; then export OPENSSL_LIB_DIR="$OSSL_PREFIX/lib64"; fi
+          export OPENSSL_INCLUDE_DIR="$OSSL_PREFIX/include"
+          ls -la "$OSSL_PREFIX/lib" "$OSSL_PREFIX/lib64" 2>/dev/null || true
+          test -f "$OPENSSL_LIB_DIR/libssl.a"
+          test -f "$OPENSSL_LIB_DIR/libcrypto.a"
+
+          # Build join CLI with real rbx-rtcio transport (same as desktop Rove).
           cargo build --release \
             --target aarch64-linux-android \
             --no-default-features \
-            --features rust-host \
+            --features rust-host,rtcio \
             -p headless-luau \
             --bin rove \
             2>&1 | tee /tmp/worker-build.log
