@@ -56,27 +56,27 @@ class SessionWorkerManager(private val AppCtx: Context) {
         @Volatile var EndedAt: Long? = null,
     )
 
+    /**
+     * Android blocks exec from app data paths (/data/user/.../files, cache, …)
+     * with errno 13 even when the file is +x (W^X / noexec). The only reliable
+     * in-app executable location without root/Shizuku is the package native
+     * library dir where PackageManager extracts jniLibs (lib*.so).
+     */
     fun WorkerPath(): File {
-        val Exec = File(AppCtx.filesDir, "rove-session-worker")
         val Native = File(AppCtx.applicationInfo.nativeLibraryDir, "librove_session_worker.so")
-        try {
-            if (Native.isFile && Native.length() > 1024) {
-                val NeedCopy = !Exec.isFile || Exec.length() != Native.length() ||
-                    Exec.lastModified() < Native.lastModified()
-                if (NeedCopy) {
-                    Native.inputStream().use { In ->
-                        Exec.outputStream().use { Out -> In.copyTo(Out) }
-                    }
-                }
-                Exec.setReadable(true, true)
-                Exec.setExecutable(true, false)
-                if (Exec.canExecute() && Exec.length() > 1024) return Exec
-            }
-        } catch (E: Exception) {
-            Log.w(Tag, "copy worker failed: ${E.message}")
-        }
         if (Native.isFile && Native.length() > 1024) return Native
-        return Exec
+        // Last-resort: sourceDir's lib folder variants (split APKs / instant)
+        val Candidates = listOf(
+            File(AppCtx.applicationInfo.nativeLibraryDir),
+            File(AppCtx.applicationInfo.dataDir, "lib"),
+            File(AppCtx.applicationInfo.sourceDir).parentFile?.let { File(it, "lib/arm64") },
+            File(AppCtx.applicationInfo.sourceDir).parentFile?.let { File(it, "lib/arm64-v8a") },
+        ).filterNotNull()
+        for (Dir in Candidates) {
+            val F = File(Dir, "librove_session_worker.so")
+            if (F.isFile && F.length() > 1024) return F
+        }
+        return Native
     }
 
     fun HasWorkerBinary(): Boolean {
@@ -91,10 +91,13 @@ class SessionWorkerManager(private val AppCtx: Context) {
                 "Session worker binary missing (librove_session_worker.so). Rebuild the APK with the Android NDK worker job.",
             )
         }
-        if (!Bin.canExecute()) Bin.setExecutable(true, false)
-        if (!Bin.canExecute()) {
-            throw IllegalStateException("Session worker is not executable: ${Bin.absolutePath}")
+        // nativeLibraryDir .so is already +x from PackageManager; do not copy it
+        // into filesDir (that path is non-executable on modern Android).
+        if (!Bin.isFile || Bin.length() < 1024) {
+            throw IllegalStateException("Session worker binary missing at ${Bin.absolutePath}")
         }
+        try { Bin.setExecutable(true, false) } catch (_: Exception) {}
+
 
         val Handoff = File(AppCtx.filesDir, "handoff")
         if (!Handoff.exists()) Handoff.mkdirs()
@@ -161,7 +164,10 @@ class SessionWorkerManager(private val AppCtx: Context) {
         val Proc = try {
             Pb.start()
         } catch (E: Exception) {
-            throw IllegalStateException("Could not start session worker: ${E.message}")
+            throw IllegalStateException(
+                "Could not start session worker at ${Bin.absolutePath}: ${E.message}. " +
+                    "Worker must live under nativeLibraryDir (jniLibs), not filesDir.",
+            )
         }
 
         val Id = NextId.getAndIncrement()
