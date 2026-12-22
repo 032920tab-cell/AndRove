@@ -147,11 +147,38 @@ jobs:
             find "$NDK" -name 'libc++_shared.so' 2>/dev/null | head -20 || true
             exit 1
           fi
-          # Show dynamic deps for the log (non-fatal if llvm-readelf missing)
+          # Package any other non-system shared libs the worker NEEDs (scan DT_NEEDED).
+          # System Android libs stay on the device; everything else must ship in jniLibs.
+          SYSTEM_LIBS='libc.so|libm.so|libdl.so|liblog.so|libz.so|libandroid.so|libEGL.so|libGLESv2.so|libGLESv3.so|libOpenSLES.so|libstdc++.so|libgcc.so|libjnigraphics.so|libmediandk.so|libaaudio.so|libcamera2ndk.so|libnativewindow.so|libneuralnetworks.so|libvulkan.so|libbinder_ndk.so'
           if [ -x "$TOOLCHAIN/bin/llvm-readelf" ]; then
-            "$TOOLCHAIN/bin/llvm-readelf" -d "$JNI/librove_session_worker.so" | grep -E 'NEEDED|SONAME' || true
+            echo "=== DT_NEEDED for librove_session_worker.so ==="
+            "$TOOLCHAIN/bin/llvm-readelf" -d "$JNI/librove_session_worker.so" | grep NEEDED || true
+            NEEDED=$("$TOOLCHAIN/bin/llvm-readelf" -d "$JNI/librove_session_worker.so" 2>/dev/null \
+              | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' || true)
+            for Lib in $NEEDED; do
+              case "$Lib" in
+                libc++_shared.so) continue ;;
+                librove_session_worker.so) continue ;;
+              esac
+              if echo "$Lib" | grep -Eq "^($SYSTEM_LIBS)$"; then
+                echo "system dep ok: $Lib"
+                continue
+              fi
+              # Search NDK / target lib dirs for this dependency
+              Found="$(find "$NDK" "$TOOLCHAIN/sysroot" -name "$Lib" 2>/dev/null | head -1 || true)"
+              if [ -n "$Found" ] && [ -f "$Found" ]; then
+                cp "$Found" "$JNI/$Lib"
+                chmod 755 "$JNI/$Lib"
+                echo "Packaged extra dep $Lib from $Found"
+              else
+                echo "WARNING: non-system NEEDED lib not found to package: $Lib" >&2
+              fi
+            done
           fi
           ls -lh "$JNI/"
+          # Fail the job if the main worker or C++ runtime is missing
+          test -f "$JNI/librove_session_worker.so"
+          test -f "$JNI/libc++_shared.so"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

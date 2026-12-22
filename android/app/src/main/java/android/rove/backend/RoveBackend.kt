@@ -244,11 +244,17 @@ class RoveBackend(
         }
         val Req = Args.optJSONObject("request") ?: throw IllegalArgumentException("missing request")
         val AccountIds = Req.optJSONArray("accounts") ?: JSONArray()
-        val PlaceId = Req.optJSONObject("target")?.optLong("place_id") ?: 0L
-        val JobId = Req.optJSONObject("target")?.optString("job_id")
+        val Target = Req.optJSONObject("target")
+        val PlaceId = Target?.optLong("place_id") ?: 0L
+        // org.json optString maps JSON null → the literal string "null", which
+        // join_cli then rejects as "invalid public server id". Only pass a real UUID.
+        val JobId = ParseOptionalJobId(Target)
         val Opts = Req.optJSONObject("options")
         val Seconds = Opts?.optInt("minutes", 60)?.let { it * 60 } ?: 3600
         val LuaMem = Opts?.optInt("lua_memory_mib", 64) ?: 64
+        if (PlaceId <= 0L && JobId == null) {
+            throw IllegalArgumentException("Nothing to join: pick a place first")
+        }
         val BatchId = java.util.UUID.randomUUID().toString().replace("-", "").take(10)
         for (I in 0 until AccountIds.length()) {
             val AccId = AccountIds.optString(I) ?: continue
@@ -402,5 +408,24 @@ class RoveBackend(
             else Out.put(Key, V)
         }
         return Out
+    }
+
+    /** Accept only a real Roblox game-server UUID; treat null/"null"/blank as absent. */
+    private fun ParseOptionalJobId(Target: JSONObject?): String? {
+        if (Target == null || !Target.has("job_id") || Target.isNull("job_id")) return null
+        val Raw = Target.opt("job_id") ?: return null
+        val S = when (Raw) {
+            is String -> Raw.trim()
+            else -> Raw.toString().trim()
+        }
+        if (S.isEmpty() || S.equals("null", ignoreCase = true) || S.equals("undefined", ignoreCase = true)) {
+            return null
+        }
+        val UuidRe = Regex(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        )
+        if (!UuidRe.matches(S)) return null
+        if (S.replace("-", "").all { it == '0' }) return null
+        return S.lowercase()
     }
 }

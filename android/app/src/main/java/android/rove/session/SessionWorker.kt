@@ -115,8 +115,15 @@ class SessionWorkerManager(private val AppCtx: Context) {
             "--credential-file", Cred.absolutePath,
             "--physics",
         )
-        if (!JobId.isNullOrBlank()) {
-            Cmd.add("--job-id"); Cmd.add(JobId)
+        // Only forward a real server UUID. Never pass "null"/blank (join_cli error).
+        val CleanJob = JobId?.trim()?.takeIf { S ->
+            S.isNotEmpty()
+                && !S.equals("null", ignoreCase = true)
+                && S.matches(Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
+                && S.replace("-", "").any { it != '0' }
+        }
+        if (CleanJob != null) {
+            Cmd.add("--job-id"); Cmd.add(CleanJob.lowercase())
         }
 
         val Device = Profile.Device.ifBlank { "macos" }
