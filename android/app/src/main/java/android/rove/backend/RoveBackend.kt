@@ -95,7 +95,12 @@ class RoveBackend(
                 Api.SearchGames(Q, First?.Proxy, First?.Device)
             }
             "game_details" -> {
-                val PlaceId = Args.optLong("placeId", Args.optLong("place_id", 0))
+                val PlaceId = when {
+                    Args.has("placeId") && !Args.isNull("placeId") -> Args.optLong("placeId")
+                    Args.has("place_id") && !Args.isNull("place_id") -> Args.optLong("place_id")
+                    else -> 0L
+                }
+                if (PlaceId <= 0L) throw IllegalArgumentException("Missing place id")
                 Api.GameDetails(PlaceId, null, "macos")
             }
             "games_saved" -> JSONObject().put("favorites", JSONArray()).put("recents", JSONArray())

@@ -105,18 +105,26 @@ jobs:
           which cmake
           cmake --version
           # rust-host + transport (webtransport). No rbx-rtcio on NDK.
+          # Build the `rove` join binary (join_cli) — real game sessions.
+          # headless-luau alone is only the Luau VM worker and cannot join places.
           cargo build --release \
             --target aarch64-linux-android \
             --no-default-features \
             --features rust-host \
             -p headless-luau \
+            --bin rove \
             2>&1 | tee /tmp/worker-build.log
-          BIN=target/aarch64-linux-android/release/headless-luau
+          BIN=target/aarch64-linux-android/release/rove
+          if [ ! -f "$BIN" ]; then
+            echo "rove bin missing, falling back to package default binary"
+            BIN=target/aarch64-linux-android/release/headless-luau
+          fi
           test -f "$BIN"
           ls -lh "$BIN"
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
           # Android extracts lib*.so; we execute it as the session worker process.
           cp "$BIN" ../android/app/src/main/jniLibs/arm64-v8a/librove_session_worker.so
+          chmod 755 ../android/app/src/main/jniLibs/arm64-v8a/librove_session_worker.so
           ls -lh ../android/app/src/main/jniLibs/arm64-v8a/
 
       - name: Set up JDK 17

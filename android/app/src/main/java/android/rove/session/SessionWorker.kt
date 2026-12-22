@@ -83,13 +83,15 @@ class SessionWorkerManager(private val AppCtx: Context) {
         Cred.writeText(Profile.Cookie.trim())
         Cred.setReadable(true, true)
 
+        // Real join entry is the `rove` binary (join_cli), not headless-luau --worker.
+        // Format: join --place-id N --session-seconds N --credential-file PATH [--job-id] [--proxy-file]
         val Cmd = mutableListOf(
             Bin.absolutePath,
-            "--worker",
-            "--seconds", Seconds.toString(),
-            "--lua-memory-mib", LuaMemoryMib.coerceIn(8, 512).toString(),
+            "join",
             "--place-id", PlaceId.toString(),
+            "--session-seconds", Seconds.coerceIn(1, 2_592_000).toString(),
             "--credential-file", Cred.absolutePath,
+            "--physics",
         )
         if (!JobId.isNullOrBlank()) {
             Cmd.add("--job-id"); Cmd.add(JobId)
