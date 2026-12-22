@@ -280,6 +280,10 @@ class RoveBackend(
 
     fun ListInstances(): JSONArray = Sessions.ListInstances()
 
+    fun SetOnSessionsChanged(Cb: (() -> Unit)?) {
+        Sessions.OnChange = Cb
+    }
+
     private fun accountsJson(): JSONArray = profilesToJson(Store.ListAll())
 
     private fun profilesToJson(List: List<Profile>): JSONArray {

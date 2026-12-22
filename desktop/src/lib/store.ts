@@ -330,6 +330,15 @@ export const useStore = create<State>((set, get) => ({
   launch: async (request) => {
     try {
       await call<string>("launch", { request });
+      try {
+        const list = await call<Instance[]>("instances_list");
+        if (Array.isArray(list)) {
+          set({
+            instances: list,
+            targets: list.filter((i) => !i.ended_at).map((i) => i.id),
+          });
+        }
+      } catch { /* push path still applies */ }
       void get().refreshSaved();
       return true;
     } catch (e) {

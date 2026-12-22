@@ -1,6 +1,7 @@
 package android.rove.session
 
 import android.content.Context
+import android.system.Os
 import android.util.Log
 import android.rove.model.Profile
 import android.rove.model.ProxyConfig
@@ -13,15 +14,16 @@ import java.io.OutputStreamWriter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Manages live `rove-session-worker` processes (the same binary desktop uses).
- * One process per client instance. JSON lines on stdin/stdout.
+ * Live session processes (rove join binary packaged as librove_session_worker.so).
  *
- * Proxy + ROVE_CLIENT_PLATFORM (device / User-Agent) are applied exactly like
- * desktop/src-tauri/src/instances.rs.
+ * Critical: join_cli on Unix requires credential dir mode 0700 and file 0600.
+ * Android defaults (0770/0660) make AccountSession::from_private_file fail immediately
+ * with no UI error — that was the silent "no clients running" bug.
  */
 class SessionWorkerManager(private val AppCtx: Context) {
     private val NextId = AtomicInteger(1)
@@ -29,38 +31,52 @@ class SessionWorkerManager(private val AppCtx: Context) {
     private val Workers = ConcurrentHashMap<Int, Worker>()
     private val PendingLogs = CopyOnWriteArrayList<JSONObject>()
     private val IoPool = Executors.newCachedThreadPool()
+    private val WatchPool: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+
+    @Volatile var OnChange: (() -> Unit)? = null
 
     data class Worker(
         val Id: Int,
         val Process: Process,
         val Stdin: OutputStreamWriter,
         val ProfileId: String,
+        val StartedAt: Long = System.currentTimeMillis(),
         @Volatile var LuauReady: Boolean = false,
         @Volatile var Ended: Boolean = false,
+        @Volatile var Failed: Boolean = false,
+        @Volatile var EndReason: String? = null,
+        @Volatile var ExitCode: Int? = null,
         var Label: String = "",
         var PlaceId: Long = 0,
         var UserName: String? = null,
         var DisplayName: String? = null,
         var UserId: Long = 0,
+        var GameName: String = "",
+        @Volatile var ConnectedAt: Long? = null,
+        @Volatile var EndedAt: Long? = null,
     )
 
     fun WorkerPath(): File {
-        // Packaged as librove_session_worker.so so the package manager extracts it.
+        val Exec = File(AppCtx.filesDir, "rove-session-worker")
         val Native = File(AppCtx.applicationInfo.nativeLibraryDir, "librove_session_worker.so")
-        if (Native.canExecute() || Native.exists()) return Native
-        // Fallback: assets copy (debug without jniLibs)
-        val Dest = File(AppCtx.filesDir, "librove_session_worker.so")
-        if (!Dest.exists()) {
-            try {
-                AppCtx.assets.open("librove_session_worker.so").use { In ->
-                    Dest.outputStream().use { Out -> In.copyTo(Out) }
+        try {
+            if (Native.isFile && Native.length() > 1024) {
+                val NeedCopy = !Exec.isFile || Exec.length() != Native.length() ||
+                    Exec.lastModified() < Native.lastModified()
+                if (NeedCopy) {
+                    Native.inputStream().use { In ->
+                        Exec.outputStream().use { Out -> In.copyTo(Out) }
+                    }
                 }
-                Dest.setExecutable(true, false)
-            } catch (_: Exception) {
-                // missing binary
+                Exec.setReadable(true, true)
+                Exec.setExecutable(true, false)
+                if (Exec.canExecute() && Exec.length() > 1024) return Exec
             }
+        } catch (E: Exception) {
+            Log.w(Tag, "copy worker failed: ${E.message}")
         }
-        return Dest
+        if (Native.isFile && Native.length() > 1024) return Native
+        return Exec
     }
 
     fun HasWorkerBinary(): Boolean {
@@ -75,16 +91,19 @@ class SessionWorkerManager(private val AppCtx: Context) {
                 "Session worker binary missing (librove_session_worker.so). Rebuild the APK with the Android NDK worker job.",
             )
         }
+        if (!Bin.canExecute()) Bin.setExecutable(true, false)
         if (!Bin.canExecute()) {
-            Bin.setExecutable(true, false)
+            throw IllegalStateException("Session worker is not executable: ${Bin.absolutePath}")
         }
-        val Handoff = File(AppCtx.filesDir, "handoff").apply { mkdirs() }
-        val Cred = File(Handoff, "${System.currentTimeMillis()}.cookie")
-        Cred.writeText(Profile.Cookie.trim())
-        Cred.setReadable(true, true)
 
-        // Real join entry is the `rove` binary (join_cli), not headless-luau --worker.
-        // Format: join --place-id N --session-seconds N --credential-file PATH [--job-id] [--proxy-file]
+        val Handoff = File(AppCtx.filesDir, "handoff")
+        if (!Handoff.exists()) Handoff.mkdirs()
+        ForceOwnerOnlyDir(Handoff)
+
+        val Cred = File(Handoff, "${System.currentTimeMillis()}_${Profile.Id}.cookie")
+        Cred.writeText(Profile.Cookie.trim())
+        ForceOwnerOnlyFile(Cred)
+
         val Cmd = mutableListOf(
             Bin.absolutePath,
             "join",
@@ -105,6 +124,7 @@ class SessionWorkerManager(private val AppCtx: Context) {
             Proxy.Validate()
             val ProxyFile = File(Handoff, "${System.currentTimeMillis()}.proxy")
             ProxyFile.writeText(Proxy.ToHandoffJson())
+            ForceOwnerOnlyFile(ProxyFile)
             ProxyFilePath = ProxyFile.absolutePath
             ProxyUrl = Proxy.ToUrl()
             Cmd.add("--proxy-file")
@@ -115,6 +135,9 @@ class SessionWorkerManager(private val AppCtx: Context) {
         Pb.directory(AppCtx.filesDir)
         Pb.redirectErrorStream(false)
         val Env = Pb.environment()
+        val LibDir = AppCtx.applicationInfo.nativeLibraryDir
+        val PrevLd = Env["LD_LIBRARY_PATH"]
+        Env["LD_LIBRARY_PATH"] = if (PrevLd.isNullOrBlank()) LibDir else "$LibDir:$PrevLd"
         Env["ROVE_TOLERATE_UNKNOWN_SETS"] = "1"
         Env["ROVE_TRANSPORT"] = "webtransport"
         Env["OPENSSL_CONF"] = "/dev/null"
@@ -135,7 +158,11 @@ class SessionWorkerManager(private val AppCtx: Context) {
             Env["http_proxy"] = ProxyUrl
         }
 
-        val Proc = Pb.start()
+        val Proc = try {
+            Pb.start()
+        } catch (E: Exception) {
+            throw IllegalStateException("Could not start session worker: ${E.message}")
+        }
 
         val Id = NextId.getAndIncrement()
         val Stdin = OutputStreamWriter(Proc.outputStream, Charsets.UTF_8)
@@ -149,12 +176,19 @@ class SessionWorkerManager(private val AppCtx: Context) {
             UserName = Profile.Name,
             DisplayName = Profile.DisplayName,
             UserId = Profile.UserId,
+            GameName = "place $PlaceId",
         )
         Workers[Id] = W
-        appendLog(Id, "notice", "Started session worker device=$Device proxy=${Proxy?.Enabled == true}")
+        appendLog(Id, "notice", "Started join place=$PlaceId device=$Device proxy=${Proxy?.Enabled == true}")
+        Notify()
 
         IoPool.execute { pumpStdout(W) }
         IoPool.execute { pumpStderr(W) }
+        IoPool.execute { waitForExit(W) }
+        WatchPool.schedule({
+            if (!W.Ended && !W.Process.isAlive) Notify()
+        }, 1500, TimeUnit.MILLISECONDS)
+
         return Id
     }
 
@@ -172,11 +206,9 @@ class SessionWorkerManager(private val AppCtx: Context) {
                     W.Stdin.write("\n")
                     W.Stdin.flush()
                 }
-                appendLog(Id, "input", Source.lineSequence().firstOrNull { it.isNotBlank() }?.take(200) ?: "")
-                Out.put(JSONObject().put("id", Id).put("state", "sent"))
+                Out.put(JSONObject().put("id", Id).put("state", "queued"))
             } catch (E: Exception) {
-                appendLog(Id, "error", "execute send failed: ${E.message}")
-                Out.put(JSONObject().put("id", Id).put("state", "failed"))
+                Out.put(JSONObject().put("id", Id).put("state", "error").put("error", E.message))
             }
         }
         return Out
@@ -197,13 +229,24 @@ class SessionWorkerManager(private val AppCtx: Context) {
             } catch (_: Exception) {
                 W.Process.destroyForcibly()
             }
-            W.Ended = true
-            Workers.remove(Id)
+            if (!W.Ended) {
+                W.Ended = true
+                W.EndedAt = System.currentTimeMillis()
+                W.EndReason = "Stopped"
+                appendLog(Id, "notice", "Stopped")
+            }
         }
+        Notify()
     }
 
     fun ListInstances(): JSONArray {
         val Arr = JSONArray()
+        for (W in Workers.values) {
+            if (!W.Ended && !W.Process.isAlive) {
+                val Code = try { W.Process.exitValue() } catch (_: Exception) { null }
+                MarkEnded(W, Code, if (Code != null && Code != 0) "Worker exited with code $Code" else "Worker exited")
+            }
+        }
         for (W in Workers.values) {
             Arr.put(
                 JSONObject()
@@ -217,16 +260,26 @@ class SessionWorkerManager(private val AppCtx: Context) {
                     .put("place_id", W.PlaceId)
                     .put("job_id", JSONObject.NULL)
                     .put("private", false)
-                    .put("game_name", "place ${W.PlaceId}")
-                    .put("phase", if (W.LuauReady) "playing" else "joining")
-                    .put("status", if (W.Ended) "ended" else "running")
+                    .put("game_name", W.GameName.ifBlank { "place ${W.PlaceId}" })
+                    .put("phase", when {
+                        W.Ended -> "ended"
+                        W.LuauReady -> "playing"
+                        else -> "joining"
+                    })
+                    .put("status", when {
+                        W.Ended && W.Failed -> "failed"
+                        W.Ended -> "ended"
+                        W.LuauReady -> "running"
+                        else -> "starting"
+                    })
                     .put("luau_ready", W.LuauReady)
                     .put("rss", 0).put("peak", 0).put("cpu", 0)
                     .put("rtt_ms", JSONObject.NULL).put("active_jobs", 0)
-                    .put("started_at", System.currentTimeMillis())
-                    .put("connected_at", if (W.LuauReady) System.currentTimeMillis() else JSONObject.NULL)
-                    .put("ended_at", if (W.Ended) System.currentTimeMillis() else JSONObject.NULL)
-                    .put("end_reason", JSONObject.NULL).put("failed", false)
+                    .put("started_at", W.StartedAt)
+                    .put("connected_at", W.ConnectedAt ?: JSONObject.NULL)
+                    .put("ended_at", W.EndedAt ?: JSONObject.NULL)
+                    .put("end_reason", W.EndReason ?: JSONObject.NULL)
+                    .put("failed", W.Failed)
                     .put("rejoin_at", JSONObject.NULL).put("generation", 1).put("pending", 0)
                     .put("ram", JSONArray()),
             )
@@ -242,6 +295,31 @@ class SessionWorkerManager(private val AppCtx: Context) {
         return Arr
     }
 
+    private fun waitForExit(W: Worker) {
+        try {
+            val Code = W.Process.waitFor()
+            MarkEnded(
+                W,
+                Code,
+                if (Code == 0) "Session finished" else "Worker exited with code $Code",
+            )
+            Notify()
+        } catch (E: Exception) {
+            MarkEnded(W, null, "Worker wait failed: ${E.message}")
+            Notify()
+        }
+    }
+
+    private fun MarkEnded(W: Worker, Code: Int?, Reason: String) {
+        if (W.Ended) return
+        W.Ended = true
+        W.ExitCode = Code
+        W.EndedAt = System.currentTimeMillis()
+        W.EndReason = Reason
+        if (Code != null && Code != 0) W.Failed = true
+        appendLog(W.Id, if (W.Failed) "error" else "notice", Reason)
+    }
+
     private fun pumpStdout(W: Worker) {
         try {
             BufferedReader(InputStreamReader(W.Process.inputStream, Charsets.UTF_8)).use { Reader ->
@@ -250,12 +328,8 @@ class SessionWorkerManager(private val AppCtx: Context) {
                     handleWorkerLine(W, Line)
                 }
             }
-        } catch (E: Exception) {
-            appendLog(W.Id, "error", "stdout: ${E.message}")
-        } finally {
-            W.Ended = true
-            appendLog(W.Id, "notice", "Worker exited")
-        }
+        } catch (_: Exception) {}
+        Notify()
     }
 
     private fun pumpStderr(W: Worker) {
@@ -263,32 +337,52 @@ class SessionWorkerManager(private val AppCtx: Context) {
             BufferedReader(InputStreamReader(W.Process.errorStream, Charsets.UTF_8)).use { Reader ->
                 while (true) {
                     val Line = Reader.readLine() ?: break
-                    if (Line.isNotBlank()) appendLog(W.Id, "warn", Line.take(500))
+                    if (Line.isNotBlank()) appendLog(W.Id, "warn", Line.take(800))
                 }
             }
         } catch (_: Exception) {}
+        Notify()
     }
 
     private fun handleWorkerLine(W: Worker, Line: String) {
         if (Line.isBlank()) return
         try {
             val J = JSONObject(Line)
-            when (J.optString("kind", J.optString("op"))) {
+            val Kind = J.optString("kind", J.optString("op", ""))
+            when (Kind) {
                 "log" -> appendLog(W.Id, J.optString("level", "print"), J.optString("text", Line))
-                "ready", "luau_ready" -> {
+                "ready", "luau_ready", "joined" -> {
                     W.LuauReady = true
-                    appendLog(W.Id, "notice", "Luau ready")
+                    if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
+                    appendLog(W.Id, "notice", "Connected / Luau ready")
+                    Notify()
                 }
-                "finished" -> {
-                    W.Ended = true
-                    appendLog(W.Id, "notice", "Session finished")
+                "telemetry" -> {
+                    val Data = J.optJSONObject("data")
+                    if (Data != null) {
+                        if (Data.optBoolean("luau_ready") || Data.optString("phase") == "playing") {
+                            W.LuauReady = true
+                            if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
+                        }
+                    }
+                    Notify()
+                }
+                "finished", "ended" -> {
+                    MarkEnded(W, 0, J.optString("message", "Session finished"))
+                    Notify()
                 }
                 else -> {
-                    // Many worker frames include message / text fields
                     val Msg = J.optString("message", J.optString("text", ""))
                     if (Msg.isNotBlank()) appendLog(W.Id, J.optString("level", "print"), Msg)
-                    if (J.optBoolean("luau_ready") || J.optString("phase") == "playing") W.LuauReady = true
-                    // Forward raw useful print lines
+                    if (J.optBoolean("luau_ready") || J.optString("phase") == "playing") {
+                        W.LuauReady = true
+                        if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
+                    }
+                    if (J.has("ok") && !J.optBoolean("ok")) {
+                        val Err = J.optString("error", Msg.ifBlank { "Join failed" })
+                        MarkEnded(W, 1, Err)
+                        Notify()
+                    }
                     if (J.has("values")) appendLog(W.Id, "result", J.get("values").toString())
                 }
             }
@@ -306,11 +400,43 @@ class SessionWorkerManager(private val AppCtx: Context) {
                 .put("level", Level)
                 .put("text", Text),
         )
-        Log.i("SessionWorker", "#$InstanceId $Level $Text")
+        Log.i(Tag, "#$InstanceId $Level $Text")
+        Notify()
+    }
+
+    private fun Notify() {
+        try { OnChange?.invoke() } catch (_: Exception) {}
+    }
+
+    private fun ForceOwnerOnlyDir(Dir: File) {
+        try {
+            Os.chmod(Dir.absolutePath, 448) // 0700
+        } catch (_: Exception) {
+            Dir.setReadable(true, true)
+            Dir.setWritable(true, true)
+            Dir.setExecutable(true, true)
+        }
+        // Also force parent filesDir if somehow group-writable
+        try {
+            Os.chmod(AppCtx.filesDir.absolutePath, 448)
+        } catch (_: Exception) {}
+    }
+
+    private fun ForceOwnerOnlyFile(F: File) {
+        try {
+            Os.chmod(F.absolutePath, 384) // 0600
+        } catch (_: Exception) {
+            F.setReadable(true, true)
+            F.setWritable(true, true)
+            F.setExecutable(false, false)
+        }
+    }
+
+    companion object {
+        private const val Tag = "SessionWorker"
     }
 }
 
-/** ProxyConfig handoff JSON matching desktop ProxyConfig::ToHandoffJson. */
 private fun ProxyConfig.ToHandoffJson(): String {
     return JSONObject()
         .put("Enabled", Enabled)
