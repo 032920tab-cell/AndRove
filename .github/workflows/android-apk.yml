@@ -88,7 +88,6 @@ jobs:
           echo "CMAKE_ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
 
       - name: Build session worker (aarch64-linux-android)
-        working-directory: rust-client
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
@@ -138,22 +137,33 @@ jobs:
           test -f "$OPENSSL_LIB_DIR/libssl.a"
           test -f "$OPENSSL_LIB_DIR/libcrypto.a"
 
-          # Build join CLI with real rbx-rtcio transport (same as desktop Rove).
+          # Desktop Rove packages terminal --features embedded-worker as
+          # rove-session-worker. That path streams NDJSON phases to stdout.
+          # join_cli does not stream progress (UI stuck on "starting").
           cargo build --release \
             --target aarch64-linux-android \
-            --no-default-features \
-            --features rust-host,rtcio \
-            -p headless-luau \
-            --bin rove \
+            --features embedded-worker \
+            --manifest-path terminal/Cargo.toml \
             2>&1 | tee /tmp/worker-build.log
-          BIN=target/aarch64-linux-android/release/rove
+          BIN=terminal/target/aarch64-linux-android/release/rove-terminal
           if [ ! -f "$BIN" ]; then
-            echo "rove bin missing, falling back to package default binary"
-            BIN=target/aarch64-linux-android/release/headless-luau
+            BIN=target/aarch64-linux-android/release/rove-terminal
+          fi
+          if [ ! -f "$BIN" ]; then
+            echo "terminal worker missing; falling back to join_cli rove bin"
+            cargo build --release \
+              --target aarch64-linux-android \
+              --no-default-features \
+              --features rust-host,rtcio \
+              -p headless-luau \
+              --bin rove \
+              --manifest-path rust-client/Cargo.toml \
+              2>&1 | tee -a /tmp/worker-build.log
+            BIN=rust-client/target/aarch64-linux-android/release/rove
           fi
           test -f "$BIN"
           ls -lh "$BIN"
-          JNI="../android/app/src/main/jniLibs/arm64-v8a"
+          JNI="android/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$JNI"
           # Android extracts lib*.so under nativeLibraryDir; ProcessBuilder runs that path.
           cp "$BIN" "$JNI/librove_session_worker.so"

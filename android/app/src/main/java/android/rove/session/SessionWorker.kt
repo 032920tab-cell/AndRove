@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Live session processes (rove join binary packaged as librove_session_worker.so).
+ * Live session processes (rove-terminal --worker, packaged as librove_session_worker.so).
  *
  * Critical: join_cli on Unix requires credential dir mode 0700 and file 0600.
  * Android defaults (0770/0660) make AccountSession::from_private_file fail immediately
@@ -54,6 +54,11 @@ class SessionWorkerManager(private val AppCtx: Context) {
         var GameName: String = "",
         @Volatile var ConnectedAt: Long? = null,
         @Volatile var EndedAt: Long? = null,
+        @Volatile var Phase: String = "starting",
+        @Volatile var JobId: String? = null,
+        @Volatile var Rss: Long = 0,
+        @Volatile var PeakRss: Long = 0,
+        @Volatile var LoadStage: String? = null,
     )
 
     /**
@@ -107,13 +112,15 @@ class SessionWorkerManager(private val AppCtx: Context) {
         Cred.writeText(Profile.Cookie.trim())
         ForceOwnerOnlyFile(Cred)
 
+        // Desktop Rove uses terminal --worker (streams NDJSON phases).
+        // join_cli only prints one JSON after the session ends → UI stuck on "starting".
         val Cmd = mutableListOf(
             Bin.absolutePath,
-            "join",
+            "--worker",
+            "--seconds", Seconds.coerceIn(1, 2_592_000).toString(),
+            "--lua-memory-mib", LuaMemoryMib.coerceIn(8, 512).toString(),
             "--place-id", PlaceId.toString(),
-            "--session-seconds", Seconds.coerceIn(1, 2_592_000).toString(),
             "--credential-file", Cred.absolutePath,
-            "--physics",
         )
         // Only forward a real server UUID. Never pass "null"/blank (join_cli error).
         val CleanJob = JobId?.trim()?.takeIf { S ->
@@ -137,8 +144,6 @@ class SessionWorkerManager(private val AppCtx: Context) {
             ForceOwnerOnlyFile(ProxyFile)
             ProxyFilePath = ProxyFile.absolutePath
             ProxyUrl = Proxy.ToUrl()
-            Cmd.add("--proxy-file")
-            Cmd.add(ProxyFilePath!!)
         }
 
         val Pb = ProcessBuilder(Cmd)
@@ -275,22 +280,22 @@ class SessionWorkerManager(private val AppCtx: Context) {
                     .put("display_name", W.DisplayName)
                     .put("user_id", W.UserId)
                     .put("place_id", W.PlaceId)
-                    .put("job_id", JSONObject.NULL)
+                    .put("job_id", W.JobId ?: JSONObject.NULL)
                     .put("private", false)
                     .put("game_name", W.GameName.ifBlank { "place ${W.PlaceId}" })
                     .put("phase", when {
-                        W.Ended -> "ended"
-                        W.LuauReady -> "playing"
-                        else -> "joining"
+                        W.Ended -> if (W.Failed) "error" else "ended"
+                        else -> W.Phase.ifBlank { "starting" }
                     })
                     .put("status", when {
                         W.Ended && W.Failed -> "failed"
                         W.Ended -> "ended"
-                        W.LuauReady -> "running"
-                        else -> "starting"
+                        W.LuauReady || W.Phase == "connected" || W.Phase == "playing" -> "running"
+                        else -> W.Phase.ifBlank { "starting" }
                     })
                     .put("luau_ready", W.LuauReady)
-                    .put("rss", 0).put("peak", 0).put("cpu", 0)
+                    .put("load_stage", W.LoadStage ?: JSONObject.NULL)
+                    .put("rss", W.Rss).put("peak", W.PeakRss).put("cpu", 0)
                     .put("rtt_ms", JSONObject.NULL).put("active_jobs", 0)
                     .put("started_at", W.StartedAt)
                     .put("connected_at", W.ConnectedAt ?: JSONObject.NULL)
@@ -367,45 +372,112 @@ class SessionWorkerManager(private val AppCtx: Context) {
             val J = JSONObject(Line)
             val Kind = J.optString("kind", J.optString("op", ""))
             when (Kind) {
-                "log" -> appendLog(W.Id, J.optString("level", "print"), J.optString("text", Line))
-                "ready", "luau_ready", "joined" -> {
+                "notice", "log" -> {
+                    val Msg = J.optString("message", J.optString("text", ""))
+                    if (Msg.isNotBlank()) appendLog(W.Id, J.optString("level", "notice"), Msg)
+                }
+                "joined" -> {
+                    if (J.has("place_id")) W.PlaceId = J.optLong("place_id", W.PlaceId)
+                    val Job = J.optString("job_id", "")
+                    if (Job.isNotBlank() && Job != "null") W.JobId = Job
+                    W.Phase = "connecting"
+                    appendLog(W.Id, "notice", "Joined place=${W.PlaceId} job=${W.JobId ?: "-"}")
+                    Notify()
+                }
+                "telemetry" -> {
+                    val Data = J.optJSONObject("data") ?: J
+                    ApplyTelemetry(W, Data)
+                }
+                "finished", "ended" -> {
+                    val Report = J.optJSONObject("report") ?: J
+                    val Ok = if (Report.has("ok")) Report.optBoolean("ok") else true
+                    val Stage = Report.optString("stage", if (Ok) "ended" else "error")
+                    val Err = Report.optString("error", Report.optString("message", ""))
+                    if (Report.optBoolean("luau_ready") || Report.optBoolean("player_spawned") || Stage == "receive_duration_complete") {
+                        W.LuauReady = true
+                        if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
+                    }
+                    if (!Ok) {
+                        MarkEnded(W, 1, Err.ifBlank { Stage.ifBlank { "Join finished with error" } })
+                    } else {
+                        MarkEnded(W, 0, Stage.ifBlank { "Session finished" })
+                    }
+                    Notify()
+                }
+                "error" -> {
+                    val Msg = J.optString("message", J.optString("error", "Worker error"))
+                    appendLog(W.Id, "error", Msg)
+                    MarkEnded(W, 1, Msg)
+                    Notify()
+                }
+                "ready", "luau_ready" -> {
                     W.LuauReady = true
+                    W.Phase = "connected"
                     if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
                     appendLog(W.Id, "notice", "Connected / Luau ready")
                     Notify()
                 }
-                "telemetry" -> {
-                    val Data = J.optJSONObject("data")
-                    if (Data != null) {
-                        if (Data.optBoolean("luau_ready") || Data.optString("phase") == "playing") {
-                            W.LuauReady = true
-                            if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
-                        }
-                    }
-                    Notify()
-                }
-                "finished", "ended" -> {
-                    MarkEnded(W, 0, J.optString("message", "Session finished"))
-                    Notify()
-                }
                 else -> {
-                    val Msg = J.optString("message", J.optString("text", ""))
-                    if (Msg.isNotBlank()) appendLog(W.Id, J.optString("level", "print"), Msg)
-                    if (J.optBoolean("luau_ready") || J.optString("phase") == "playing") {
-                        W.LuauReady = true
-                        if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
-                    }
-                    if (J.has("ok") && !J.optBoolean("ok")) {
-                        val Err = J.optString("error", Msg.ifBlank { "Join failed" })
+                    if (J.has("phase") || J.has("luau_ready") || J.has("sampled_rss_bytes") || J.has("rss")) {
+                        ApplyTelemetry(W, J)
+                    } else if (J.has("ok") && !J.optBoolean("ok")) {
+                        val Err = J.optString("error", J.optString("message", "Join failed"))
+                        appendLog(W.Id, "error", Err)
                         MarkEnded(W, 1, Err)
                         Notify()
+                    } else {
+                        val Msg = J.optString("message", J.optString("text", ""))
+                        if (Msg.isNotBlank()) appendLog(W.Id, J.optString("level", "print"), Msg)
+                        if (J.optBoolean("luau_ready") || J.optString("phase") == "playing") {
+                            W.LuauReady = true
+                            W.Phase = "connected"
+                            if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
+                            Notify()
+                        }
                     }
-                    if (J.has("values")) appendLog(W.Id, "result", J.get("values").toString())
                 }
             }
         } catch (_: Exception) {
             appendLog(W.Id, "print", Line.take(400))
         }
+    }
+
+    private fun ApplyTelemetry(W: Worker, Data: JSONObject) {
+        val Phase = Data.optString("phase", "")
+        if (Phase.isNotBlank()) {
+            W.Phase = Phase
+            if (Phase == "connected" || Phase == "playing") {
+                W.LuauReady = true
+                if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
+            }
+        }
+        if (Data.optBoolean("luau_ready")) {
+            W.LuauReady = true
+            if (W.Phase in listOf("starting", "joining", "connecting", "allocating", "authenticating", "")) {
+                W.Phase = "connected"
+            }
+            if (W.ConnectedAt == null) W.ConnectedAt = System.currentTimeMillis()
+        }
+        val Job = Data.optString("job_id", "")
+        if (Job.isNotBlank() && Job != "null") W.JobId = Job
+        if (Data.has("place_id")) {
+            val Pid = Data.optLong("place_id", 0)
+            if (Pid > 0) W.PlaceId = Pid
+        }
+        val Load = Data.optString("load_stage", "")
+        if (Load.isNotBlank()) W.LoadStage = Load
+        val Rss = when {
+            Data.has("sampled_rss_bytes") -> Data.optLong("sampled_rss_bytes", 0)
+            Data.has("rss") -> Data.optLong("rss", 0)
+            else -> 0L
+        }
+        if (Rss > 0) {
+            W.Rss = Rss
+            if (Rss > W.PeakRss) W.PeakRss = Rss
+        }
+        val Peak = Data.optLong("peak_sampled_rss_bytes", 0)
+        if (Peak > W.PeakRss) W.PeakRss = Peak
+        Notify()
     }
 
     private fun appendLog(InstanceId: Int, Level: String, Text: String) {
