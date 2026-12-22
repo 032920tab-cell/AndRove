@@ -158,9 +158,12 @@ class SessionWorkerManager(private val AppCtx: Context) {
         // Original Rove defaults to rbx-rtcio (byte-identical Roblox QUIC/TLS).
         // WebTransport /wt H3 CONNECT is rejected by Roblox with HTTP 403
         // (see connection_probe.rs, 2026-12-19). Never force webtransport.
+        // Desktop Rove leaves ROVE_TRANSPORT unset → TransportMode::RbxRtcioWt
+        // (OpenSSL byte-identical handshake + WebTransport/H3). Forcing
+        // "rbx-rtcio-raw" (quic_mux) caused reliable-frame-read-failed on Android
+        // after ~3s. Explicit "webtransport" uses rustls and is rejected (HTTP 403).
         Env.remove("ROVE_TRANSPORT")
-        Env["ROVE_TRANSPORT"] = "rbx-rtcio-raw"
-        // Do NOT blank OPENSSL_CONF — can disrupt rbx-rtcio mid-session streams.
+        // Do NOT blank OPENSSL_CONF — OpenSSL 3.5 shim needs normal defaults.
         Env.remove("OPENSSL_CONF")
         val DataRoot = EnsureRoveDataRoot()
         Env.remove("ROVE_DATA_ROOT")

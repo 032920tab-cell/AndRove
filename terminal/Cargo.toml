@@ -6,8 +6,8 @@ rust-version = "1.88"
 publish = false
 
 [dependencies]
-headless-luau = { path = "../rust-client", optional = true }
-rove-client-core = { path = "../client-core", optional = true }
+headless-luau = { path = "../rust-client", optional = true, default-features = true, features = ["rust-host", "rtcio"] }
+rove-client-core = { path = "../client-core", optional = true, features = ["transport", "rbx-rtcio"] }
 libc = "=0.2.191"
 ratatui = "=0.29.0"
 ratatui-image = { version = "=8.1.1", default-features = false, features = ["crossterm"] }
@@ -22,7 +22,7 @@ mimalloc = { version = "=0.1.52", default-features = false, features = ["overrid
 
 [features]
 default = []
-embedded-worker = ["dep:headless-luau", "dep:rove-client-core"]
+embedded-worker = ["dep:headless-luau", "dep:rove-client-core", "headless-luau/rtcio", "headless-luau/rust-host"]
 # Off by default. A worker for heap profiling (heaptrack): system malloc, no mimalloc.
 heap-profile = ["embedded-worker", "headless-luau/system-allocator"]
 
