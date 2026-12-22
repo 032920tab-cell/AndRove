@@ -220,20 +220,30 @@ jobs:
           test -f "$JNI/librove_session_worker.so"
           test -f "$JNI/libc++_shared.so"
 
-          # Ship pinned Roblox PlayerScripts + runtime metadata (ROVE_DATA_ROOT).
-          # Without these the VM owner exits right after join → engine-update-owner-stopped.
+          # Ship the same data desktop Rove resolves via ROVE_DATA_ROOT:
+          # vendor/roblox-player-scripts-751 (sources + bytecode-v6) and runtime/.
           DATA_ASSETS="android/app/src/main/assets/rove-data"
           rm -rf "$DATA_ASSETS"
-          mkdir -p "$DATA_ASSETS/vendor" "$DATA_ASSETS/runtime"
+          mkdir -p "$DATA_ASSETS/vendor" "$DATA_ASSETS/runtime" "$DATA_ASSETS/inputs"
           test -d vendor/roblox-player-scripts-751
           cp -a vendor/roblox-player-scripts-751 "$DATA_ASSETS/vendor/"
+          # Full bytecode tree is required (not just the manifest).
+          test -d "$DATA_ASSETS/vendor/roblox-player-scripts-751/bytecode-v6"
+          BYTECODE_COUNT=$(find "$DATA_ASSETS/vendor/roblox-player-scripts-751/bytecode-v6" -type f | wc -l)
+          echo "bytecode-v6 files: $BYTECODE_COUNT"
+          test "$BYTECODE_COUNT" -gt 10
           if [ -d runtime ]; then
             cp -a runtime/. "$DATA_ASSETS/runtime/" || true
           fi
-          # Size check (must include the scripts bundle)
+          # Bytecode signature inputs (also include_bytes'd, but keep on disk for parity)
+          if [ -d inputs ]; then
+            cp -a inputs/bytecode-signature-v1-public.bin inputs/bytecode-signature-v1-public.json               "$DATA_ASSETS/inputs/" 2>/dev/null || true
+          fi
           du -sh "$DATA_ASSETS" "$DATA_ASSETS/vendor/roblox-player-scripts-751"
           test -f "$DATA_ASSETS/vendor/roblox-player-scripts-751/provenance.json"
           test -f "$DATA_ASSETS/vendor/roblox-player-scripts-751/bytecode-v6-manifest.json"
+          test -f "$DATA_ASSETS/vendor/roblox-player-scripts-751/PlayerScriptsLoader.rbxp"
+          find "$DATA_ASSETS/vendor/roblox-player-scripts-751" -type f | wc -l
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

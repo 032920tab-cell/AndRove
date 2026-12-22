@@ -118,7 +118,8 @@ class SessionWorkerManager(private val AppCtx: Context) {
             Bin.absolutePath,
             "--worker",
             "--seconds", Seconds.coerceIn(1, 2_592_000).toString(),
-            "--lua-memory-mib", LuaMemoryMib.coerceIn(8, 512).toString(),
+            // Desktop terminal defaults to 512 MiB; tiny heaps fail mid-replication.
+            "--lua-memory-mib", LuaMemoryMib.coerceIn(64, 512).toString(),
             "--place-id", PlaceId.toString(),
             "--credential-file", Cred.absolutePath,
         )
@@ -159,12 +160,18 @@ class SessionWorkerManager(private val AppCtx: Context) {
         // (see connection_probe.rs, 2026-12-19). Never force webtransport.
         Env.remove("ROVE_TRANSPORT")
         Env["ROVE_TRANSPORT"] = "rbx-rtcio-raw"
-        Env["OPENSSL_CONF"] = "/dev/null"
-        // Pinned PlayerScripts + runtime data (required after join; missing →
-        // engine-update-owner-stopped when the VM cannot load builtins).
+        // Do NOT blank OPENSSL_CONF — can disrupt rbx-rtcio mid-session streams.
+        Env.remove("OPENSSL_CONF")
         val DataRoot = EnsureRoveDataRoot()
         Env.remove("ROVE_DATA_ROOT")
         Env["ROVE_DATA_ROOT"] = DataRoot.absolutePath
+        val Workspace = File(AppCtx.filesDir, "workspace").apply { mkdirs() }
+        Env.remove("ROVE_WORKSPACE_DIR")
+        Env["ROVE_WORKSPACE_DIR"] = Workspace.absolutePath
+        val CaDir = File("/system/etc/security/cacerts")
+        if (CaDir.isDirectory) {
+            Env["SSL_CERT_DIR"] = CaDir.absolutePath
+        }
         Env.remove("ROVE_CLIENT_PLATFORM")
         Env["ROVE_CLIENT_PLATFORM"] = Device
         listOf(
@@ -206,7 +213,17 @@ class SessionWorkerManager(private val AppCtx: Context) {
             GameName = "place $PlaceId",
         )
         Workers[Id] = W
-        appendLog(Id, "notice", "Started join place=$PlaceId device=$Device proxy=${Proxy?.Enabled == true}")
+        val ScriptsOk = File(DataRoot, "vendor/roblox-player-scripts-751/provenance.json").isFile
+        val BytecodeOk = File(DataRoot, "vendor/roblox-player-scripts-751/bytecode-v6").isDirectory
+        appendLog(
+            Id,
+            "notice",
+            "Started join place=$PlaceId device=$Device proxy=${Proxy?.Enabled == true} " +
+                "data_root=${DataRoot.absolutePath} scripts=$ScriptsOk bytecode=$BytecodeOk",
+        )
+        if (!ScriptsOk || !BytecodeOk) {
+            appendLog(Id, "error", "ROVE_DATA_ROOT incomplete — PlayerScripts missing; reinstall the APK")
+        }
         Notify()
 
         IoPool.execute { pumpStdout(W) }
@@ -398,10 +415,23 @@ class SessionWorkerManager(private val AppCtx: Context) {
                     val Ok = if (Report.has("ok")) Report.optBoolean("ok") else true
                     val Stage = Report.optString("stage", if (Ok) "ended" else "error")
                     var Err = Report.optString("error", Report.optString("message", ""))
-                    // Surface nested live_session failure details when present
                     val Live = Report.optJSONObject("live_session")
-                    if (Err.isBlank() && Live != null) {
-                        Err = Live.optString("error", Live.optString("stage", ""))
+                    if (Live != null) {
+                        if (Err.isBlank()) Err = Live.optString("error", Live.optString("stage", ""))
+                        val Close = Live.optJSONObject("close") ?: Live.opt("close_kind")
+                        if (Close != null) appendLog(W.Id, "warn", "transport close: $Close")
+                        val FailMeta = Live.optJSONObject("receive_failure")
+                            ?: Live.optJSONObject("failure")
+                        if (FailMeta != null) appendLog(W.Id, "warn", "receive_failure: $FailMeta")
+                    }
+                    // Transport failures often appear only as the static error string.
+                    if (Err.contains("reliable-frame") || Err.contains("stream")) {
+                        val Extra = listOf(
+                            Report.optString("stage", ""),
+                            Report.opt("connect_http_status")?.toString() ?: "",
+                            Report.optString("close_kind", ""),
+                        ).filter { it.isNotBlank() }.joinToString(" ")
+                        if (Extra.isNotBlank()) Err = "$Err ($Extra)"
                     }
                     if (Report.optBoolean("luau_ready") || Report.optBoolean("player_spawned") || Stage == "receive_duration_complete") {
                         W.LuauReady = true
@@ -542,17 +572,28 @@ class SessionWorkerManager(private val AppCtx: Context) {
     private fun EnsureRoveDataRoot(): File {
         val Root = File(AppCtx.filesDir, "rove-data")
         val Marker = File(Root, "vendor/roblox-player-scripts-751/provenance.json")
-        if (Marker.isFile && Marker.length() > 0) {
+        val Bytecode = File(Root, "vendor/roblox-player-scripts-751/bytecode-v6")
+        val Manifest = File(Root, "vendor/roblox-player-scripts-751/bytecode-v6-manifest.json")
+        val Complete = Marker.isFile && Marker.length() > 0
+            && Manifest.isFile
+            && Bytecode.isDirectory
+            && (Bytecode.list()?.size ?: 0) > 0
+        if (Complete) {
             return Root
         }
         try {
             if (Root.exists()) Root.deleteRecursively()
             Root.mkdirs()
             CopyAssetDir("rove-data", Root)
-            if (!Marker.isFile) {
+            val Ok = Marker.isFile && Bytecode.isDirectory
+            if (!Ok) {
                 Log.e(Tag, "ROVE_DATA_ROOT incomplete after extract: ${Root.absolutePath}")
             } else {
-                Log.i(Tag, "ROVE_DATA_ROOT ready at ${Root.absolutePath}")
+                Log.i(
+                    Tag,
+                    "ROVE_DATA_ROOT ready at ${Root.absolutePath} " +
+                        "bytecode_entries=${Bytecode.list()?.size ?: 0}",
+                )
             }
         } catch (E: Exception) {
             Log.e(Tag, "Failed to extract ROVE_DATA_ROOT: ${E.message}", E)
