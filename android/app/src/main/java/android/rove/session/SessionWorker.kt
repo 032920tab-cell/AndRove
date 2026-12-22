@@ -533,6 +533,67 @@ class SessionWorkerManager(private val AppCtx: Context) {
         }
     }
 
+
+    /**
+     * Extract assets/rove-data into filesDir once (or when incomplete) and return
+     * the directory that contains vendor/roblox-player-scripts-751.
+     * Matches desktop ROVE_DATA_ROOT layout used by runtime_sources::data_root().
+     */
+    private fun EnsureRoveDataRoot(): File {
+        val Root = File(AppCtx.filesDir, "rove-data")
+        val Marker = File(Root, "vendor/roblox-player-scripts-751/provenance.json")
+        if (Marker.isFile && Marker.length() > 0) {
+            return Root
+        }
+        try {
+            if (Root.exists()) Root.deleteRecursively()
+            Root.mkdirs()
+            CopyAssetDir("rove-data", Root)
+            if (!Marker.isFile) {
+                Log.e(Tag, "ROVE_DATA_ROOT incomplete after extract: ${Root.absolutePath}")
+            } else {
+                Log.i(Tag, "ROVE_DATA_ROOT ready at ${Root.absolutePath}")
+            }
+        } catch (E: Exception) {
+            Log.e(Tag, "Failed to extract ROVE_DATA_ROOT: ${E.message}", E)
+        }
+        return Root
+    }
+
+    private fun CopyAssetDir(AssetPath: String, DestDir: File) {
+        val Am = AppCtx.assets
+        val Entries = try {
+            Am.list(AssetPath)
+        } catch (_: Exception) {
+            null
+        }
+        if (Entries == null || Entries.isEmpty()) {
+            DestDir.parentFile?.mkdirs()
+            try {
+                Am.open(AssetPath).use { In ->
+                    DestDir.outputStream().use { Out -> In.copyTo(Out) }
+                }
+            } catch (E: Exception) {
+                Log.w(Tag, "skip asset $AssetPath: ${E.message}")
+            }
+            return
+        }
+        DestDir.mkdirs()
+        for (Name in Entries) {
+            val ChildAsset = if (AssetPath.isEmpty()) Name else "$AssetPath/$Name"
+            val ChildDest = File(DestDir, Name)
+            val Sub = try { Am.list(ChildAsset) } catch (_: Exception) { null }
+            if (Sub != null && Sub.isNotEmpty()) {
+                CopyAssetDir(ChildAsset, ChildDest)
+            } else {
+                ChildDest.parentFile?.mkdirs()
+                Am.open(ChildAsset).use { In ->
+                    ChildDest.outputStream().use { Out -> In.copyTo(Out) }
+                }
+            }
+        }
+    }
+
     companion object {
         private const val Tag = "SessionWorker"
     }
