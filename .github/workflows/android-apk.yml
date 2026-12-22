@@ -102,6 +102,8 @@ jobs:
           export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/aarch64-linux-android${ANDROID_API}-clang"
           export OPENSSL_STATIC=1
+          # Look for shared libs next to the executable (nativeLibraryDir on device).
+          export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN"
           which cmake
           cmake --version
           # rust-host + transport (webtransport). No rbx-rtcio on NDK.
@@ -121,11 +123,35 @@ jobs:
           fi
           test -f "$BIN"
           ls -lh "$BIN"
-          mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
-          # Android extracts lib*.so; we execute it as the session worker process.
-          cp "$BIN" ../android/app/src/main/jniLibs/arm64-v8a/librove_session_worker.so
-          chmod 755 ../android/app/src/main/jniLibs/arm64-v8a/librove_session_worker.so
-          ls -lh ../android/app/src/main/jniLibs/arm64-v8a/
+          JNI="../android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI"
+          # Android extracts lib*.so under nativeLibraryDir; ProcessBuilder runs that path.
+          cp "$BIN" "$JNI/librove_session_worker.so"
+          chmod 755 "$JNI/librove_session_worker.so"
+          # The NDK-linked ELF needs libc++_shared.so at runtime. Without it the
+          # device linker fails: CANNOT LINK EXECUTABLE … libc++_shared.so not found.
+          CXX_SHARED=""
+          for Cand in             "$TOOLCHAIN/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"             "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"             "$NDK/sources/cxx-stl/llvm-libc++/libs/arm64-v8a/libc++_shared.so"
+          do
+            if [ -f "$Cand" ]; then CXX_SHARED="$Cand"; break; fi
+          done
+          if [ -z "$CXX_SHARED" ]; then
+            CXX_SHARED="$(find "$NDK" -path '*aarch64*' -name 'libc++_shared.so' 2>/dev/null | head -1 || true)"
+          fi
+          if [ -n "$CXX_SHARED" ] && [ -f "$CXX_SHARED" ]; then
+            cp "$CXX_SHARED" "$JNI/libc++_shared.so"
+            chmod 755 "$JNI/libc++_shared.so"
+            echo "Packaged libc++_shared.so from $CXX_SHARED"
+          else
+            echo "ERROR: libc++_shared.so not found under NDK=$NDK" >&2
+            find "$NDK" -name 'libc++_shared.so' 2>/dev/null | head -20 || true
+            exit 1
+          fi
+          # Show dynamic deps for the log (non-fatal if llvm-readelf missing)
+          if [ -x "$TOOLCHAIN/bin/llvm-readelf" ]; then
+            "$TOOLCHAIN/bin/llvm-readelf" -d "$JNI/librove_session_worker.so" | grep -E 'NEEDED|SONAME' || true
+          fi
+          ls -lh "$JNI/"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
