@@ -504,19 +504,12 @@ mod quinn_socket {
     impl RuppUdpSocket {
         pub async fn bind(allocation: &IssuedAllocation) -> Result<Arc<Self>, TransportError> {
             let route = RuppTransport::new(allocation)?;
-            let candidates: &[&str] = if allocation.endpoint.is_ipv4() {
-                &["0.0.0.0:0", "127.0.0.1:0"]
+            let socket = std::net::UdpSocket::bind(if allocation.endpoint.is_ipv4() {
+                "0.0.0.0:0"
             } else {
-                &["[::]:0", "[::1]:0"]
-            };
-            let mut socket = None;
-            for addr in candidates {
-                if let Ok(s) = std::net::UdpSocket::bind(addr) {
-                    socket = Some(s);
-                    break;
-                }
-            }
-            let socket = socket.ok_or(TransportError::InvalidEndpoint)?;
+                "[::]:0"
+            })
+            .map_err(|_| TransportError::InvalidEndpoint)?;
             socket
                 .set_nonblocking(true)
                 .map_err(|_| TransportError::InvalidEndpoint)?;
@@ -688,9 +681,14 @@ pub enum TransportMode {
 pub fn transport_mode() -> TransportMode {
     match std::env::var("ROVE_TRANSPORT").ok().as_deref() {
         Some("webtransport") => TransportMode::WebTransport,
-        Some("rbx-rtcio-raw") => TransportMode::RbxRtcioRaw,
-        // unset or "rbx-rtcio": the OpenSSL-handshake WebTransport variant.
-        _ => TransportMode::RbxRtcioWt,
+        // The `/wt` H3 CONNECT variant, kept reachable for A/B testing. As of
+        // 2026-12-19 Roblox rejects this CONNECT with HTTP 403; the raw rbx-rtcio
+        // ALPN binding (below) is accepted and reaches full spawn, so it is the
+        // default. Flip back only if a live capture shows `/wt` accepted again.
+        Some("rbx-rtcio-wt") => TransportMode::RbxRtcioWt,
+        // unset or "rbx-rtcio" or "rbx-rtcio-raw": the raw quic_mux channel
+        // transport (the real 0.751 client's binding), which joins and spawns.
+        _ => TransportMode::RbxRtcioRaw,
     }
 }
 
@@ -734,16 +732,30 @@ async fn build_quinn_endpoint(
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_observer(delivery.map(|d| d as std::sync::Arc<dyn quinn_proto::DatagramObserver>));
     transport
-        .receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024))
-        .stream_receive_window(quinn::VarInt::from_u32(1024 * 1024))
+        // These MUST match the transport parameters the handshake advertises on
+        // the wire (rbx_transport::tls::build_rbx_transport_params): quinn
+        // enforces its own TransportConfig regardless of the fingerprint bytes
+        // injected into the ClientHello, so any gap means we promise the server
+        // limits we will not honor. With the old 16 MiB/1 MiB/32/256 values a
+        // successful handshake still collapsed within seconds (stream resets /
+        // reliable-frame-read-failed) because the peer overflowed windows we
+        // advertised but did not actually provide. These mirror the advertised
+        // params exactly:
+        //   0x04 initial_max_data            = 224002320
+        //   0x07 initial_max_stream_data_uni = 32000000
+        //   0x09 initial_max_streams_uni     = 1024
+        //   0x08 initial_max_streams_bidi    = 1024 (WT binding)
+        //   0x01 max_idle_timeout            = 20000 ms
+        .receive_window(quinn::VarInt::from_u32(224_002_320))
+        .stream_receive_window(quinn::VarInt::from_u32(32_000_000))
         // Real-time state must not sit behind seconds of obsolete datagrams
         // while the VM applies reliable world updates. Quinn drops the oldest
         // unread datagrams at this bound; reliable stream windows are separate.
         // Still admit the client's full 64 KiB maximum application datagram.
         .datagram_receive_buffer_size(Some(64 * 1024))
-        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(32))
-        .max_concurrent_uni_streams(quinn::VarInt::from_u32(256))
-        .max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()))
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(1024))
+        .max_idle_timeout(Some(quinn::VarInt::from_u32(20_000).into()))
         .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
     // Transport backend. With the `rbx-rtcio` feature the byte-identical Roblox
     // QUIC/TLS handshake (OpenSSL 3.5 shim) is the default. ROVE_TRANSPORT:

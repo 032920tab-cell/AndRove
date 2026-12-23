@@ -4763,8 +4763,8 @@ pub fn run_with_options(
         let handshake=tokio::time::timeout(Duration::from_secs(20), async {
             // rove-client-core is always built with the rbx-rtcio feature (see
             // rust-client Cargo.toml), so the raw path is unconditionally
-            // available; ROVE_TRANSPORT=rbx-rtcio-raw selects it at runtime.
-            #[cfg(feature = "rtcio")]
+            // available; ROVE_TRANSPORT=rbx-rtcio-raw (or unset, post 2026-12-22)
+            // selects it at runtime.
             if rove_client_core::transport::transport_mode()
                 == rove_client_core::transport::TransportMode::RbxRtcioRaw
             {
